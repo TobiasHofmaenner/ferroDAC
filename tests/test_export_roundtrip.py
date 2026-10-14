@@ -80,15 +80,17 @@ def _assert_series_equal(got, want, what):
     assert np.array_equal(gv, wv), f"{what}: values diverge"
 
 
-def _pipeline():
+def _pipeline(ram_window_s=None):
     """The real durable pipeline: engine → StoreWriter → ZarrStore, plus a RAM
-    ring feeding the resolver exactly like the app wires it."""
+    ring feeding the resolver exactly like the app wires it. `ram_window_s`
+    shrinks the ring (default: HistoryBuffer's own) so a test can force a
+    real RAM/store seam inside its data."""
     root = os.path.join(tempfile.mkdtemp(), "s.zarr")
     store = ZarrStore(root)
     eng = _Engine()
     writer = StoreWriter(store, chunk=256, rollup_every=5_000)
     writer.attach(eng)
-    history = HistoryBuffer()
+    history = HistoryBuffer() if ram_window_s is None else HistoryBuffer(window_s=ram_window_s)
     eng.subscribe(history.feed)
     resolver = Resolver([RamTier(history), store])
     return eng, writer, store, resolver
@@ -149,26 +151,45 @@ def test_full_pipeline_roundtrip_scalars_exact():
 
 
 def test_roundtrip_through_ram_and_store_stitch():
-    """The resolver serves the freshest span from RAM and the rest from the Zarr
-    store. The stitched export must equal the emitted stream exactly — no
-    duplicate and no dropped sample at the tier seam."""
-    eng, writer, store, resolver = _pipeline()
-    t = BASE + np.arange(2000) * 0.1
+    """The resolver serves the freshest span from RAM and the head from the Zarr
+    store. With a RAM ring SHORTER than the data, the export has to cross a real
+    tier seam — and must still equal the emitted stream exactly: no duplicate and
+    no dropped sample at the seam, nor at export-window edges that sit exactly on
+    a sample (on, before, or after the seam)."""
+    eng, writer, store, resolver = _pipeline(ram_window_s=50.0)
+    ram = resolver.tiers[0]
+    # a 0.25 s cadence is exact in binary, so the ring's trim edge (newest - 50 s,
+    # kept inclusively) and every window edge below land EXACTLY on a sample time
+    t = BASE + np.arange(800) * 0.25                        # 199.75 s of data
     v = np.sin(t * 0.01)
-    for i in range(0, 2000, 250):
+    for i in range(0, 800, 100):
         eng.publish([_R("dev/a", tt, float(vv))
-                     for tt, vv in zip(t[i:i + 250], v[i:i + 250])])
-    writer.flush_all()                                      # store has everything;
-    #                                                         the RAM ring ALSO holds
-    #                                                         the recent tail → overlap
-    ram_cov = RamTier(resolver.tiers[0].history).coverage("dev/a")
-    assert ram_cov, "test rig: the RAM ring must actually hold data"
-    dest = os.path.join(tempfile.mkdtemp(), "out")
-    export_window(dest, {"dev/a": {"name": "A", "unit": "V", "dtype": "float"}},
-                  resolver, BASE - 1, t[-1] + 1)
-    rows = _read_csv(os.path.join(dest, "data.csv"))
-    _assert_series_equal(_column_series(rows, "A [V]"), _expect(t, v),
-                         "RAM+store stitched export")
+                     for tt, vv in zip(t[i:i + 100], v[i:i + 100], strict=True)])
+    writer.flush_all()                                      # the store has everything
+
+    seam = t[-1] - 50.0                                     # the ring's oldest sample
+    k = int(np.flatnonzero(t == seam)[0])
+    assert 0 < k < len(t) - 1, "test rig: the seam must be a real interior sample"
+    # the rig really splits the window: RAM holds only [seam, end], the store the
+    # whole span, so the head can ONLY come from the store and the tail from RAM
+    assert ram.coverage("dev/a") == [(seam, t[-1])]
+    assert store.coverage("dev/a") == [(t[0], t[-1])]
+
+    windows = {
+        "whole span, open edges":     (BASE - 1, t[-1] + 1, 0, len(t)),
+        "edges on first/last sample": (t[0], t[-1], 0, len(t)),
+        "edges on interior samples":  (t[100], t[k + 40], 100, k + 41),
+        "ends exactly on the seam":   (t[100], seam, 100, k + 1),
+        "starts exactly on the seam": (seam, t[-1], k, len(t)),
+        "one sample each side":       (t[k - 1], t[k + 1], k - 1, k + 2),
+    }
+    for name, (w0, w1, i0, i1) in windows.items():
+        dest = os.path.join(tempfile.mkdtemp(), "out")
+        export_window(dest, {"dev/a": {"name": "A", "unit": "V", "dtype": "float"}},
+                      resolver, w0, w1)
+        rows = _read_csv(os.path.join(dest, "data.csv"))
+        _assert_series_equal(_column_series(rows, "A [V]"), _expect(t[i0:i1], v[i0:i1]),
+                             f"RAM+store stitched export, {name}")
 
 
 def test_duplicate_timestamps_are_not_collapsed():
