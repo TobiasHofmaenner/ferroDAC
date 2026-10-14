@@ -8,13 +8,19 @@ All headless: a session QApplication only, no MainWindow. Pins:
     curate trigger); user=False (a startup restore) stays silent;
   * the worker then connects + starts streaming on the engine;
   * remove() calls the device's on_forget() cleanup hook (so a removed source's
-    saved def can't come back on restart) and is safe on drivers that lack it.
+    saved def can't come back on restart) and is safe on drivers that lack it;
+  * a user's rename is kept per machine in the registry and re-applied when the
+    device is added again (rediscovery, restart, project switch); a driver's default
+    name is never frozen into the registry, and a session's name only applies when
+    the registry holds no user-set name (SP-5).
 """
+import json
 import time
 
 from ferrodac.core.base import BaseDevice
 from ferrodac.core.device import Interface, Source
 from ferrodac.core.engine import Engine
+from ferrodac.core.identity import DeviceRegistry, Fingerprint
 from ferrodac.core.manager import DeviceManager
 
 
@@ -25,8 +31,9 @@ class _MintedDevice(BaseDevice):
     driver = "test_minted"
     discoverable = False
 
-    def __init__(self, iid="pysrc-1", name="Minted"):
-        super().__init__(iid, name, Interface("sim"), sources=[Source("v", "Value")])
+    def __init__(self, iid="pysrc-1", name="Minted", hardware_id=None):
+        super().__init__(iid, name, Interface("sim"), sources=[Source("v", "Value")],
+                         hardware_id=hardware_id)
         self.connected = False
         self.forgot = False
 
@@ -58,6 +65,11 @@ def _spin(app, cond, timeout=5.0):
         time.sleep(0.005)
     app.processEvents()
     return cond()
+
+
+def _settle(app, *mgrs):
+    """Let every manager's connect/stop workers finish (never drop a running QThread)."""
+    assert _spin(app, lambda: all(not m._workers for m in mgrs))
 
 
 def test_add_user_device_injects_active_and_curates(qapp):
@@ -199,3 +211,144 @@ def test_remove_without_hook_is_safe(qapp):
     mgr.remove(dev.instance_id)                     # no on_forget → must not raise
     assert "plain-1" not in [d.instance_id for d in mgr.active_descriptors()]
     engine.shutdown()
+
+
+# -- device names: per machine, in the registry (SP-5) ------------------------------
+
+def test_rename_survives_rediscovery(qapp):
+    """A rename is stored in the (per-machine) registry: a FRESH driver instance of the
+    same instrument, added by another manager on that registry (a restart, a
+    rediscovery), comes up with the user's name, set before active_changed fires."""
+    reg = DeviceRegistry(None)
+    mgr1 = DeviceManager([], engine=None, registry=reg)
+    dev1 = _MintedDevice("sim:cryo:1", name="Fake Sensor", hardware_id="CRYO-0001")
+    mgr1.add_user_device(dev1, user=False)
+    mgr1.rename(dev1.instance_id, "Cryostat sensor")
+    assert reg.user_friendly(dev1.uuid) == "Cryostat sensor"
+
+    mgr2 = DeviceManager([], engine=None, registry=reg)
+    dev2 = _MintedDevice("sim:cryo:1", name="Fake Sensor", hardware_id="CRYO-0001")
+    names_at_emit = []
+    mgr2.active_changed.connect(lambda: names_at_emit.append(dev2.name))
+    mgr2._merge_found([dev2])                       # rediscovered…
+    mgr2.add(dev2.instance_id)                      # …and activated
+    assert dev2.uuid == dev1.uuid
+    assert dev2.name == "Cryostat sensor"
+    assert names_at_emit and names_at_emit[0] == "Cryostat sensor"
+
+    # the minted-device path re-applies it too
+    mgr3 = DeviceManager([], engine=None, registry=reg)
+    dev3 = _MintedDevice("sim:cryo:1", name="Fake Sensor", hardware_id="CRYO-0001")
+    mgr3.add_user_device(dev3, user=False)
+    assert dev3.name == "Cryostat sensor"
+    _settle(qapp, mgr1, mgr2, mgr3)
+
+
+def test_register_does_not_overwrite_existing_friendly():
+    reg = DeviceRegistry(None)
+    fp = Fingerprint("test_minted", "HW-1")
+    uid = reg.register(fp, friendly="A")
+    assert reg.register(fp, friendly="X") == uid
+    assert reg.friendly_for(uid) == "A"            # the first contact's name is kept
+    assert reg.user_friendly(uid) is None          # …and it is not a user-set name
+
+
+def test_driver_default_not_frozen(qapp):
+    """A record whose friendly is a driver DEFAULT (no friendly_user flag) never renames
+    the device: a dynamic default ('… (host2)') shows as the driver builds it."""
+    reg = DeviceRegistry(None)
+    uid = reg.register(Fingerprint("test_minted", "HW-A"), friendly="A (host1)")
+    mgr = DeviceManager([], engine=None, registry=reg)
+    dev = _MintedDevice("sim:a:1", name="A (host2)", hardware_id="HW-A")
+    mgr.add_user_device(dev, user=False)
+    assert dev.uuid == uid
+    assert dev.name == "A (host2)"
+    assert reg.user_friendly(uid) is None
+    _settle(qapp, mgr)
+
+
+def _entry(dev, uid, friendly, **extra):
+    fp = dev.fingerprint
+    e = {"uuid": uid, "driver": fp.driver, "hardware_id": fp.hardware_id,
+         "friendly": friendly, "options": {}, "rate_hz": None, "sink_values": {}}
+    e.update(extra)
+    return e
+
+
+def test_session_name_applies_only_without_user_name(qapp):
+    """A session's name is a fallback: it applies (and becomes this machine's name)
+    only on first contact, when the registry holds no user-set name. A user name in
+    the registry wins over the session's."""
+    # first contact: an empty registry opens a session carrying a user-set name
+    reg = DeviceRegistry(None)
+    mgr = DeviceManager([], engine=None, registry=reg)
+    dev = _MintedDevice("sim:t:1", name="Fake Temp", hardware_id="T-0001")
+    mgr._merge_found([dev])                          # discovered, not yet active
+    try:
+        mgr.request_devices([_entry(dev, "u-session", "Cryo T", friendly_user=True)])
+        assert _spin(qapp, lambda: not mgr._pending)
+        assert dev.uuid == "u-session"
+        assert dev.name == "Cryo T"
+        assert reg.user_friendly("u-session") == "Cryo T"   # this machine's name now
+        _settle(qapp, mgr)
+    finally:
+        mgr.stop()
+
+    # the registry already holds a user name: it wins over the session's
+    reg = DeviceRegistry(None)
+    dev = _MintedDevice("sim:t:1", name="Fake Temp", hardware_id="T-0001")
+    uid = reg.register(dev.fingerprint, friendly=dev.name)
+    reg.set_friendly(uid, "Chamber T")
+    mgr = DeviceManager([], engine=None, registry=reg)
+    mgr._merge_found([dev])
+    try:
+        mgr.request_devices([_entry(dev, uid, "Cryo T", friendly_user=True)])
+        assert _spin(qapp, lambda: not mgr._pending)
+        assert dev.name == "Chamber T"
+        assert reg.user_friendly(uid) == "Chamber T"
+        _settle(qapp, mgr)
+    finally:
+        mgr.stop()
+
+    # a session whose name was only the driver default (or an older session without
+    # the flag) does not rename the device
+    reg = DeviceRegistry(None)
+    mgr = DeviceManager([], engine=None, registry=reg)
+    dev = _MintedDevice("sim:t:1", name="Fake Temp", hardware_id="T-0001")
+    mgr.add_user_device(dev, user=False)
+    mgr.request_devices([_entry(dev, dev.uuid, "Old default")])
+    assert mgr._pending == {}
+    assert dev.name == "Fake Temp"
+    assert reg.user_friendly(dev.uuid) is None
+    _settle(qapp, mgr)
+
+
+def test_export_marks_user_set_names(qapp):
+    reg = DeviceRegistry(None)
+    mgr = DeviceManager([], engine=None, registry=reg)
+    dev = _MintedDevice("sim:e:1", name="Default", hardware_id="E-1")
+    mgr.add_user_device(dev, user=False)
+    assert mgr.export_active()[0]["friendly_user"] is False
+    mgr.rename(dev.instance_id, "Mine")
+    out = mgr.export_active()[0]
+    assert out["friendly"] == "Mine" and out["friendly_user"] is True
+    _settle(qapp, mgr)
+
+
+def test_registry_persists_friendly_user(tmp_path):
+    path = str(tmp_path / "registry.json")
+    reg = DeviceRegistry(path)
+    fp = Fingerprint("test_minted", "HW-P")
+    uid = reg.register(fp, friendly="Default")
+    reg.set_friendly(uid, "Cryostat sensor")
+    reg.set_friendly("no-such-uuid", "x")           # unknown uuid: a no-op
+    again = DeviceRegistry(path)
+    assert again.user_friendly(uid) == "Cryostat sensor"
+    assert again.friendly_for(uid) == "Cryostat sensor"
+    assert not again.known("no-such-uuid")
+
+    # a registry.json written before the flag existed: no user-set names
+    old = tmp_path / "old.json"
+    old.write_text(json.dumps({"version": 1, "devices": {
+        "u1": {"driver": fp.driver, "hardware_id": fp.hardware_id, "friendly": "PSU"}}}))
+    assert DeviceRegistry(str(old)).user_friendly("u1") is None

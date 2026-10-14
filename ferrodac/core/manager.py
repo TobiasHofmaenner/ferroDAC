@@ -320,6 +320,15 @@ class DeviceManager(QObject):
         if hasattr(device, "set_prompt_withdraw_sink"):
             device.set_prompt_withdraw_sink(self.device_prompt_withdrawn.emit)
 
+    def _apply_user_name(self, device, uid: str) -> None:
+        """Give a device being added the name a user set for it on this machine
+        (the registry's, see rename) — before anything announces it, so its port
+        labels and provenance carry that name from the start. A driver's default
+        name stays when there is none."""
+        name = self._registry.user_friendly(uid)
+        if name and name != device.name and hasattr(device, "set_name"):
+            device.set_name(name)
+
     def add(self, instance_id: str, *, user: bool = False) -> None:
         """Activate a device. ``user=True`` marks an explicit user add (the Devices
         panel) vs. an automatic discovery/session re-add (``_try_resolve``) — only the
@@ -333,6 +342,7 @@ class DeviceManager(QObject):
         if hasattr(device, "fingerprint") and device.uuid is None:
             uid = self._registry.register(device.fingerprint, friendly=device.name)
             device.set_uuid(uid)
+            self._apply_user_name(device, uid)
         self._active[instance_id] = device
         self._wire_tags(device)
         if hasattr(device, "mark_connecting"):
@@ -364,6 +374,7 @@ class DeviceManager(QObject):
         if hasattr(device, "fingerprint") and device.uuid is None:
             uid = self._registry.register(device.fingerprint, friendly=device.name)
             device.set_uuid(uid)
+            self._apply_user_name(device, uid)
         self._active[iid] = device
         self._wire_tags(device)
         if hasattr(device, "mark_connecting"):
@@ -471,6 +482,7 @@ class DeviceManager(QObject):
         if device is None or not hasattr(device, "set_name"):
             return False, "device not found"
         device.set_name(name)
+        self._remember_name(device, name)
         self._emit_gui(self.active_changed)      # raw worker thread — marshal home
         self._emit_gui(self.available_changed)
         return True, ""
@@ -516,12 +528,23 @@ class DeviceManager(QObject):
         )
 
     def rename(self, instance_id: str, name: str) -> None:
+        """Rename a device. The name is kept per machine in the registry (when the
+        device has a uuid), so it survives rediscovery, restarts and project
+        switches, and wins over the name a session or layout carries."""
         device = self._active.get(instance_id) or self._available.get(instance_id)
         if device is None or not hasattr(device, "set_name"):
             return
         device.set_name(name)
+        self._remember_name(device, name)
         self.active_changed.emit()
         self.available_changed.emit()
+
+    def _remember_name(self, device, name: str) -> None:
+        """Store a user's rename as this machine's name for the device (by uuid; a
+        device not yet onboarded has none to key it on)."""
+        uid = getattr(device, "uuid", None)
+        if uid:
+            self._registry.set_friendly(uid, name)
 
     def is_active(self, instance_id: str) -> bool:
         return instance_id in self._active
@@ -557,6 +580,8 @@ class DeviceManager(QObject):
     def export_active(self) -> list[dict]:
         """Serialize active devices (uuid + fingerprint + config) for a session. The
         sink values are saved too, but a restore only offers them (saved_outputs).
+        ``friendly_user`` says whether ``friendly`` is a name a user set (it is then
+        applied on a machine whose registry has no user-set name for the device).
         Secret-kind options are NOT in the result: each non-empty one is put into the
         per-machine SecretStore instead (a restore re-injects it from there), since
         a session lands in layouts, the hub's project record and git history."""
@@ -575,6 +600,7 @@ class DeviceManager(QObject):
             out.append({
                 "uuid": d.uuid, "driver": fp.driver, "hardware_id": fp.hardware_id,
                 "friendly": d.name,
+                "friendly_user": bool(d.uuid and self._registry.user_friendly(d.uuid)),
                 "options": options,
                 "rate_hz": d.rate_hz,
                 "sink_values": {s.id: s.value for s in d.sinks if s.value is not None},
@@ -583,9 +609,9 @@ class DeviceManager(QObject):
 
     def request_devices(self, entries: list[dict]) -> None:
         """Make these devices (by uuid+fingerprint) active as they appear, then
-        apply their saved options and rate. Saved sink values are remembered, never
-        written (see _apply_device_config). The resolver's local branch; the hub
-        branch (Phase 2) plugs in here too.
+        apply their saved options and rate (and a user-set name the registry lacks).
+        Saved sink values are remembered, never written (see _apply_device_config).
+        The resolver's local branch; the hub branch (Phase 2) plugs in here too.
 
         An entry's uuid is resolved to the LOCAL uuid first: a layout from another
         machine may name a device this machine onboarded under its own uuid, which
@@ -622,6 +648,11 @@ class DeviceManager(QObject):
         never actuate an instrument without an operator action. They are remembered
         and announced (saved_outputs_pending); apply_saved_outputs writes them.
 
+        Names are per machine: the session's user-set name (``friendly_user``) is
+        applied, and stored as this machine's, only when the registry holds no
+        user-set name for the device; otherwise the registry's name (applied on
+        add) stays.
+
         Secret-kind options come from the SecretStore: a blank or masked ('***')
         saved secret is ignored (it never clobbers the device's key), and a secret
         the session doesn't carry is injected from the store, after the other
@@ -630,6 +661,13 @@ class DeviceManager(QObject):
         device = self._active.get(instance_id)
         if device is None:
             return
+        uid = getattr(device, "uuid", None)
+        fr = entry.get("friendly")
+        if (fr and entry.get("friendly_user") and uid
+                and self._registry.user_friendly(uid) is None
+                and fr != device.name and hasattr(device, "set_name")):
+            device.set_name(fr)
+            self._registry.set_friendly(uid, fr)
         options = self._restore_options(device, instance_id, entry.get("options") or {})
 
         def apply():

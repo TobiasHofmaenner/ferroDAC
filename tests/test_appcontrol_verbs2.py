@@ -147,6 +147,7 @@ def test_device_config_set_applies_one_option(control_surface):
 def test_device_rename_sets_friendly_name(control_surface):
     w, s = control_surface
     dev = _cfg_device()
+    dev.set_uuid(w.manager.registry.register(dev.fingerprint, friendly=dev.name))
     w.manager._active[dev.instance_id] = dev
 
     out = assert_json_able(
@@ -154,6 +155,7 @@ def test_device_rename_sets_friendly_name(control_surface):
                    scope="control"))
     assert out == {"ok": True, "instance_id": "sim:cfg:1", "name": "Bench A"}
     assert w.manager.descriptor("sim:cfg:1").name == "Bench A"
+    assert w.manager.registry.user_friendly(dev.uuid) == "Bench A"   # kept per machine
 
     with pytest.raises(ControlError):
         s.dispatch("device.rename", {"instance_id": "gone:0", "name": "x"},
