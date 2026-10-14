@@ -2685,8 +2685,13 @@ class MainWindow(QMainWindow):
         p = self._project_mgr.active if getattr(self, "_project_mgr", None) else None
         return p.path if p is not None else None
 
-    def _clip_materializer(self):
+    def _clip_materializer(self, media_dir=None):
+        """A ClipMaterializer over the ambient video store. Its clips go to
+        `media_dir` when one is given, else to the ACTIVE project's media/ as read
+        when each clip is cut."""
         from ..core.media import ClipMaterializer
+        if media_dir is not None:
+            return ClipMaterializer(self._video_store, media_dir=lambda: media_dir)
         return ClipMaterializer(
             self._video_store,
             media_dir=lambda: (self._project_mgr.active.media_dir
@@ -2789,10 +2794,20 @@ class MainWindow(QMainWindow):
     def _do_rematerialize(self, mid: str) -> None:
         """Re-slice the recording's clips whose span differs from the marker's;
         each re-pointed tag's superseded file is deleted once no tag (tombstones
-        included) references it, so a re-slice leaves no orphaned clip behind."""
+        included) references it, so a re-slice leaves no orphaned clip behind.
+
+        Bound to the project active when it is called: the new clips go to that
+        project's media/ and superseded files are deleted from there, even if the
+        user switches project while ffmpeg runs; a superseded file is only deleted
+        once its replacement has landed in that media/."""
         m = self.dashboard.markers.get(mid)
         if m is None or m.t_end is None or self._video_store is None:
             return
+        proj = self._project_root()
+        if not proj:
+            return
+        media_dir = os.path.join(proj, "media")
+        media_root = os.path.join(os.path.abspath(media_dir), "")
         a, b = m.t, m.t_end
         jobs = []
         for tag in list(self.dashboard.markers.all()):
@@ -2804,8 +2819,7 @@ class MainWindow(QMainWindow):
                 jobs.append((tag.id, cam, dict(tag.payload)))
         if not jobs:
             return
-        mat = self._clip_materializer()
-        proj = self._project_root()        # the project the superseded files are in
+        mat = self._clip_materializer(media_dir)
 
         def work(_ctx):
             out = []
@@ -2828,7 +2842,10 @@ class MainWindow(QMainWindow):
                     tag_id, t=a, t_end=b,
                     payload={**payload, "file": res["file"],
                              "files": res["files"]})
-                self._delete_unreferenced_media(proj, old - set(res["files"]))
+                path = res.get("path")
+                if (isinstance(path, str) and path
+                        and os.path.abspath(path).startswith(media_root)):
+                    self._delete_unreferenced_media(proj, old - set(res["files"]))
 
         run_task(work, title="Re-slicing clips", exclusive=f"reclip:{mid}",
                  on_done=done)

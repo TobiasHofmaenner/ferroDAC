@@ -1211,7 +1211,7 @@ def test_no_reslice_when_span_unchanged(qapp):
         assert w._video_store is not None                # tag_changed → re-slice wired
         w._video_store = object()
         mat = _CountingMaterializer()
-        w._clip_materializer = lambda: mat
+        w._clip_materializer = lambda *_a: mat
         mk = w.dashboard.markers
         rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
         _media_tag(w, "media/c.mp4", rec_mid=rec)
@@ -1236,7 +1236,7 @@ def test_reslice_on_span_change_replaces_and_deletes_old_clip(qapp):
         _touch(old)
         w._video_store = object()
         mat = _CountingMaterializer(proj, "media/new.mp4")
-        w._clip_materializer = lambda: mat
+        w._clip_materializer = lambda *_a: mat
         mk = w.dashboard.markers
         rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
         tag = _media_tag(w, "media/old.mp4", rec_mid=rec)
@@ -1250,6 +1250,81 @@ def test_reslice_on_span_change_replaces_and_deletes_old_clip(qapp):
         assert not os.path.exists(old)
         assert os.path.exists(os.path.join(proj, "media", "new.mp4"))
     finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_reslice_keeps_old_clip_when_new_lands_elsewhere(qapp, tmp_path):
+    """The superseded file is only deleted when its replacement is inside the
+    project's media/ — never on the word of a clip written somewhere else."""
+    import os
+    from ferrodac.core.tag import RECORDING
+    w = _mainwindow(qapp)
+    try:
+        proj = w._project_mgr.active.path
+        old = os.path.join(proj, "media", "old.mp4")
+        _touch(old)
+        w._video_store = object()
+        mat = _CountingMaterializer(str(tmp_path), "media/new.mp4")
+        w._clip_materializer = lambda *_a: mat
+        mk = w.dashboard.markers
+        rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
+        _media_tag(w, "media/old.mp4", rec_mid=rec)
+        mk.update(rec, t=12.0)
+        _settle(w, qapp)
+        assert mat.calls == [("cam", 12.0, 20.0)]
+        assert os.path.exists(old)
+    finally:
+        w.close()
+
+
+class _BlockingVideoStore:
+    """An ambient VideoStore stand-in whose segment lookup (run by the re-slice off the
+    GUI thread) waits for `go`, then reports one existing segment file."""
+
+    def __init__(self, seg):
+        import threading
+        self.go, self._seg = threading.Event(), seg
+
+    def segments_overlapping(self, cam, t0, t1):
+        self.go.wait(10)
+        return [{"path": self._seg}]
+
+
+@pytest.mark.ui
+def test_reslice_stays_in_its_project_across_a_switch(qapp, tmp_path):
+    """A project switch while a re-slice runs must not split it across projects: the
+    new clip lands in the project the tag and the old file belong to (so deleting the
+    superseded file leaves the tag pointing at a clip that exists)."""
+    import os
+    from ferrodac.core.tag import RECORDING
+    w = _mainwindow(qapp)
+    seg = tmp_path / "segment.mp4"
+    seg.write_bytes(b"ambient segment")
+    store = _BlockingVideoStore(str(seg))
+    try:
+        p1 = w._project_mgr.active.path
+        old = os.path.join(p1, "media", "old.mp4")
+        _touch(old)
+        w._video_store = store
+        mk = w.dashboard.markers
+        rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
+        tag = _media_tag(w, "media/old.mp4", rec_mid=rec)
+        mk.update(rec, t=12.0)
+        w._clip_rematerialize_pending[rec].stop()       # drive the re-slice directly
+        w._do_rematerialize(rec)                        # blocked in the worker
+        other = w._project_mgr.track(str(tmp_path / "other"), "Other")
+        w._switch_project(other.id)
+        store.go.set()
+        _settle(w, qapp)
+        m = mk.get(tag)
+        new = m.payload["file"]
+        assert new != "media/old.mp4" and (m.t, m.t_end) == (12.0, 20.0)
+        assert os.path.exists(os.path.join(p1, new))    # the tag's clip exists, in P1
+        assert not os.path.exists(os.path.join(other.path, new))
+        assert not os.path.exists(old)                  # superseded + unreferenced
+    finally:
+        store.go.set()
         w.close()
 
 
