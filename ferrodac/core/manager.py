@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import faulthandler
 import logging
+import os
+import sys
+import threading
+import time
 from typing import Callable, Sequence
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
@@ -15,32 +20,55 @@ log = logging.getLogger("manager")
 
 
 class _DiscoveryWorker(QThread):
+    """The background discovery loop: scan every driver, emit what was found, sleep
+    ``interval`` seconds, repeat until stopped.
+
+    The stop flag is a ``threading.Event`` that only :meth:`start` clears (on the
+    calling thread, BEFORE the OS thread exists) and only :meth:`stop` sets; run()
+    never re-arms it. So a stop() that lands before run() has begun still ends the
+    loop. (run() used to set its own running flag True on entry, which undid such
+    an early stop: the worker spun forever and the exit reaper hung on it.)"""
+
     found = Signal(list)  # list[Device]
 
     def __init__(self, drivers: Sequence[type[Device]], interval: float, parent=None):
         super().__init__(parent)
         self._drivers = list(drivers)
         self._interval = interval
-        self._running = False
+        self._stop_evt = threading.Event()
+        self._discover_failures: dict[str, int] = {}   # per driver, worker thread only
+
+    def start(self, *args, **kwargs) -> None:
+        self._stop_evt.clear()          # re-arm HERE, never in run()
+        super().start(*args, **kwargs)
 
     def stop(self) -> None:
-        self._running = False
+        self._stop_evt.set()
 
     def run(self) -> None:
-        self._running = True
-        while self._running:
+        stop = self._stop_evt
+        while not stop.is_set():
             found: list[Device] = []
             for drv in self._drivers:
+                if stop.is_set():
+                    return                  # stopped mid-scan: drop the partial result
                 try:
                     found.extend(drv.discover())
-                except Exception:
-                    pass
-            if self._running:
+                except Exception:           # noqa: BLE001 — one bad driver must not end the scan
+                    self._discover_failed(drv)
+            if not stop.is_set():
                 self.found.emit(found)
-            slept = 0.0
-            while self._running and slept < self._interval:
-                self.msleep(100)
-                slept += 0.1
+            stop.wait(self._interval)       # wakes at once on stop()
+
+    def _discover_failed(self, drv) -> None:
+        """Log a discover() failure (call from the except block, for exc_info).
+        Rate-limited per driver to the first 3 and every 100th failure: a driver
+        that fails on every ~2 s scan would otherwise flood the log."""
+        name = getattr(drv, "__name__", repr(drv))
+        n = self._discover_failures[name] = self._discover_failures.get(name, 0) + 1
+        if n <= 3 or n % 100 == 0:
+            log.warning("discover() failed for driver %s (failure #%d)", name, n,
+                        exc_info=True)
 
 
 class _OpWorker(QThread):
@@ -63,10 +91,22 @@ class _OpWorker(QThread):
 # port, a cloud call mid-timeout). Destroying a RUNNING QThread is a qFatal abort
 # ("QThread: Destroyed while thread is still running") — the app "crashed on exit"
 # whenever a device call ran long. Parked threads are kept alive here and reaped
-# at interpreter exit with an UNBOUNDED wait: every blocking call under them has a
-# finite driver timeout, so this converts a hard abort into (at worst) a few
-# seconds' delay after the window closes.
+# at interpreter exit. Only DeviceManager.stop() parks, after its own bounded waits
+# on the device work, so the reap (and any forced exit) always comes after stop()
+# has waited that work out. The reap is BOUNDED: _REAP_TIMEOUT_S seconds in total (env
+# FERRODAC_REAP_TIMEOUT_S, default 15) across all parked threads. If any is still
+# running after that, the reaper logs the stuck threads, dumps every thread's
+# traceback (faulthandler, to stderr), flushes logging and force-exits the process
+# with exit code 3 (_EXIT_REAP_FORCED: forced exit, a parked thread did not finish)
+# rather than hanging forever or aborting in Qt.
 _parked: list = []
+
+try:
+    _REAP_TIMEOUT_S = float(os.environ.get("FERRODAC_REAP_TIMEOUT_S", "15"))
+except ValueError:
+    _REAP_TIMEOUT_S = 15.0
+
+_EXIT_REAP_FORCED = 3   # process exit code: forced exit, parked thread did not finish
 
 
 def _park_thread(t) -> None:
@@ -76,11 +116,35 @@ def _park_thread(t) -> None:
 
 
 def _reap_parked() -> None:
+    """atexit: wait for the parked threads within one shared _REAP_TIMEOUT_S budget;
+    if any is still running, log it, dump all tracebacks and os._exit(3)."""
+    if not _parked:
+        return
+    deadline = time.monotonic() + _REAP_TIMEOUT_S
+    stuck = []
     for t in list(_parked):
+        left_ms = max(0, int((deadline - time.monotonic()) * 1000))
         try:
-            t.wait()                     # unbounded — bounded in practice by driver timeouts
+            if not t.wait(left_ms):
+                stuck.append(t)
         except Exception:                # noqa: BLE001 — never block exit on a broken thread
             pass
+    if not stuck:
+        return
+    log.error("exit: %d parked thread(s) still running after the %.1f s reap budget, "
+              "forcing exit with code %d: %s", len(stuck), _REAP_TIMEOUT_S,
+              _EXIT_REAP_FORCED, ", ".join(repr(t) for t in stuck))
+    try:
+        faulthandler.dump_traceback(all_threads=True)
+    except Exception:                    # noqa: BLE001 — no usable stderr (windowed build)
+        pass
+    logging.shutdown()
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:                # noqa: BLE001
+            pass
+    os._exit(_EXIT_REAP_FORCED)
 
 
 import atexit  # noqa: E402  (module tail: the reaper must outlive every manager)
