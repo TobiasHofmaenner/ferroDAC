@@ -123,15 +123,20 @@ class ProjectRepo:
         self.last_error = None
 
     # -- low-level -----------------------------------------------------------
-    def _git(self, *args, check=True, timeout=30, extra_env=None):
+    def _git(self, *args, check=True, timeout=30, extra_env=None, encoding=None,
+             errors=None):
         # GIT_TERMINAL_PROMPT=0 → never block on a credential prompt (fail fast instead);
         # a default 30 s ceiling so a local op (add/status/commit) can't hang the caller
         # forever (a huge repo, a slow disk). Network ops (push/pull) pass a larger
         # explicit timeout. A timed-out git is killed and leaves .git/index.lock behind;
         # commit() removes that lock (see _drop_own_lock).
+        # Output is decoded with the locale encoding unless `encoding`/`errors` say
+        # otherwise (the ANSI code page in the Windows build, which runs without UTF-8
+        # mode); a caller that hands paths git printed back to git passes UTF-8.
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
         return subprocess.run(["git", "-C", self.path, *args], check=check,
-                              capture_output=True, text=True, env=env, timeout=timeout)
+                              capture_output=True, text=True, encoding=encoding,
+                              errors=errors, env=env, timeout=timeout)
 
     def is_repo(self) -> bool:
         return os.path.isdir(os.path.join(self.path, ".git"))
@@ -246,7 +251,15 @@ class ProjectRepo:
         if self.is_repo():
             files = set()
             for pat in _UNTRACK:
-                out = self._git("ls-files", "-c", "-i", "-z", "-x", pat).stdout
+                # git prints index paths as their stored bytes (always UTF-8 in Git for
+                # Windows, normally UTF-8 on POSIX). Decode them as UTF-8, never with the
+                # locale: the Windows ANSI code page garbles a non-ASCII name (the rm
+                # below then misses it) or raises on an undefined byte, and either way
+                # every later commit/pull fails. surrogateescape keeps any non-UTF-8
+                # byte, so each name reaches git again exactly: as UTF-16 on Windows,
+                # and via os.fsencode on POSIX.
+                out = self._git("ls-files", "-c", "-i", "-z", "-x", pat,
+                                encoding="utf-8", errors="surrogateescape").stdout
                 files.update(f for f in out.split("\0") if f)
             if files:
                 # forced: a commit stopped after `add -A` (timeout, hook failure, a

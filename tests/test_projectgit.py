@@ -517,6 +517,51 @@ def test_untrack_forced_when_staged_content_differs(tmp_path, git_isolated):
     assert (p / "working.json").read_text() == "v3"
 
 
+@pytest.mark.parametrize("names", [
+    ("layouts/Übersicht.json.tmp",),           # cp1252 mis-decodes it: no pathspec match
+    ("docs/Ángulo.md.tmp",),                   # byte 0x81 is undefined in cp1252
+    ("layouts/Übersicht.json.tmp", "docs/Ángulo.md.tmp"),
+], ids=["misdecoded", "undecodable", "both"])
+def test_untrack_non_ascii_tmp_under_ansi_code_page(tmp_path, git_isolated, monkeypatch,
+                                                    names):
+    """The Windows .exe runs without UTF-8 mode, so text=True output is decoded with
+    the ANSI code page. git lists index paths as UTF-8: decoding a tracked non-ASCII
+    *.tmp that way either garbles it (`git rm --cached` then fails, 'pathspec did not
+    match') or raises UnicodeDecodeError, and every later commit()/pull() fails. The
+    untrack must still drop such files from the index and keep them on disk."""
+    from ferrodac.core import projectgit
+    from ferrodac.core.projectgit import ProjectRepo
+    p = tmp_path / "p"
+    p.mkdir()
+    for n in names:
+        (p / n).parent.mkdir(parents=True, exist_ok=True)
+        (p / n).write_text("half-written\n")
+    (p / "notes.md").write_text("n\n")
+    _plain_commit(p)                                 # tracked by a pre-fix client
+
+    def utf8_ls_files():
+        out = subprocess.run(["git", "-C", str(p), "ls-files", "-z"], check=True,
+                             capture_output=True, encoding="utf-8").stdout
+        return {f for f in out.split("\0") if f}
+    assert set(names) <= utf8_ls_files()
+
+    real = subprocess.run
+
+    def ansi_run(*args, **kw):                       # simulate an ANSI-code-page locale
+        if kw.get("text") and kw.get("encoding") is None:
+            kw["encoding"] = "cp1252"
+        return real(*args, **kw)
+    monkeypatch.setattr(projectgit.subprocess, "run", ansi_run)
+    repo = ProjectRepo(str(p))
+    assert repo.commit("checkpoint"), repo.last_error
+    monkeypatch.setattr(projectgit.subprocess, "run", real)
+
+    tracked = utf8_ls_files()
+    assert not set(names) & tracked and "notes.md" in tracked
+    for n in names:
+        assert (p / n).read_text() == "half-written\n"   # untracked, kept on disk
+
+
 def test_pull_after_remote_untrack_keeps_local_working_json(tmp_path, git_isolated):
     """B (this version) commits + pushes the working.json untrack. A pulls: pull()
     un-versions A's own copy first, so merging B's removal cannot delete A's file."""
