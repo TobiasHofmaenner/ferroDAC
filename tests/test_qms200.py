@@ -443,7 +443,12 @@ def test_control_sinks_map_to_their_commands(clock):
                         ("ref_pressure", 1e-6)):
         rig.dev.write(sink, value)                      # software only
     rig.dev._service_writes()
-    assert rig.fake.sent[-4:] == ["SEM ,1", "SDT ,1", "SHV ,1250", "FIE ,0"]
+    assert rig.fake.sent[-8:] == ["SEM ,1", "SEM", "SDT ,1", "SDT",   # each ACKed
+                                  "SHV ,1250", "SHV", "FIE ,0", "FIE"]  # + read back
+    shown = {k: rig.dev._sink_values[k]
+             for k in ("multiplier", "detector", "sem_voltage", "filament")}
+    assert shown == {"multiplier": True, "detector": "SEM", "sem_voltage": 1250.0,
+                     "filament": False}
     assert (rig.dev._avg_n, rig.dev._smooth_amu, rig.dev._ref_pressure) == (2, 0.1, 1e-6)
 
 

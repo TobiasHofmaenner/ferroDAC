@@ -38,6 +38,14 @@ _FAIL_SEEN_TTL_S = 60.0    # …dropping the entries last reported longer ago th
 SYNC_TIMEOUT_S = 60.0
 
 
+def _write_confirmed(device, sink_id: str, value) -> None:
+    """A lane op's sink write: device.write_confirmed (BaseDevice; it returns once the
+    value is applied, e.g. a QMS 200 control once the instrument ACKed it, and raises
+    when it was not), or device.write for a duck-typed device without it."""
+    confirm = getattr(device, "write_confirmed", None)
+    (confirm if confirm is not None else device.write)(sink_id, value)
+
+
 def _note_op_error(device, key: str, error: Optional[str]) -> None:
     """device.note_op_error(key, error) when the device has it (a BaseDevice); a
     duck-typed device without it is left alone."""
@@ -991,7 +999,7 @@ class DeviceManager(QObject):
         def _write_all(_op):
             for sid, value in writes:
                 try:
-                    device.write(sid, value)
+                    _write_confirmed(device, sid, value)
                 except Exception as exc:        # noqa: BLE001 — reported per sink
                     msg = str(exc) or type(exc).__name__
                     _note_op_error(device, f"sink:{sid}", msg)
@@ -1094,11 +1102,12 @@ class DeviceManager(QObject):
 
     @staticmethod
     def _run_write(device, op: LaneOp) -> None:
-        """Lane thread: write the sink. A failure is noted on the device ('sink:<id>',
-        its descriptor's last_error) and re-raised, so the op fails; a success clears
-        that sink's note."""
+        """Lane thread: write the sink (_write_confirmed), so the op completes once the
+        device has applied it (a QMS 200 control: on the instrument's ACK). A failure is
+        noted on the device ('sink:<id>', its descriptor's last_error) and re-raised, so
+        the op fails; a success clears that sink's note."""
         try:
-            device.write(op.sink_id, op.value)
+            _write_confirmed(device, op.sink_id, op.value)
         except Exception as exc:
             _note_op_error(device, f"sink:{op.sink_id}", str(exc) or type(exc).__name__)
             raise

@@ -162,10 +162,14 @@ def test_qms_write_override_uses_the_contract():
 
     dev = QMS200Device(ProbeResult(port="COM_TEST", baud=19200, analyzer=0))
     dev.write("filament", "off")
-    assert list(dev._write_q) == [("filament", False)]
+
+    def queued():
+        return [(c.sink_id, c.value) for c in dev._write_q]
+
+    assert queued() == [("filament", False)]
     with pytest.raises(SinkValueError):
         dev.write("filament", NAN)
-    assert list(dev._write_q) == [("filament", False)]     # queue unchanged
+    assert queued() == [("filament", False)]               # queue unchanged
     dev.write("ref_pressure", 1e-6)
     with pytest.raises(SinkValueError):
         dev.write("ref_pressure", NAN)
