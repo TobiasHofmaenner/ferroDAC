@@ -3,9 +3,10 @@
 Two layers so the instrument logic is reusable outside ferroDAC (e.g. the LSA
 calibration station drives the same source):
 
-  * :class:`Keithley6221` — a dependency-free (pyserial only) SCPI controller with
-    plain synchronous methods (``set_current``/``output``/``compliance``/``zero``).
-    No ferroDAC/Qt imports — vendor or import it directly from a flasher/cal script.
+  * :class:`Keithley6221` — a SCPI controller needing only pyserial plus the Qt-free
+    ``ferrodac.core.serial_connect.read_line``, with plain synchronous methods
+    (``set_current``/``output``/``compliance``/``zero``). No Qt — vendor it (with
+    ``read_line``) or import it directly from a flasher/cal script.
   * :class:`Keithley6221Device` — the thin ferroDAC ``BaseDevice`` wrapper that
     exposes the controller as sinks (current setpoint, output, compliance, range)
     plus one source (the programmed output current) for logging.
@@ -35,6 +36,7 @@ from typing import Optional
 
 from ..core.base import BaseDevice
 from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_connect import TruncatedLine, read_line
 from .uncertainty_specs import keithley_current_uncertainty
 from ..core.device import (
     Interface,
@@ -73,8 +75,8 @@ class Keithley6221Error(Exception):
 class Keithley6221:
     """Synchronous SCPI control of a 6221 current source over a serial line.
 
-    Pure pyserial — safe to import from non-ferroDAC code. Use as a context
-    manager or call :meth:`open`/:meth:`close`::
+    pyserial plus the Qt-free ``read_line`` — safe to import from non-ferroDAC code.
+    Use as a context manager or call :meth:`open`/:meth:`close`::
 
         with Keithley6221("/dev/ttyUSB0") as k:
             k.compliance(5.0)
@@ -128,9 +130,14 @@ class Keithley6221:
             raise Keithley6221Error(f"write {cmd!r} failed: {exc}") from exc
 
     def _query(self, cmd: str) -> str:
+        """Send a query and return its reply line. The reply must end in CR (CR, CR LF and
+        LF CR terminations all do) or in LF (an instrument set to LF-only); a line cut by
+        the read timeout raises instead of parsing as a value ('1.000000' of '1.000000E-06')."""
         self._write(cmd)
         try:
-            resp = self._ser.read_until(TERM)
+            resp = read_line(self._ser, TERM, also=(b"\n",))
+        except TruncatedLine as exc:
+            raise Keithley6221Error(f"truncated reply to {cmd!r}: {exc.fragment!r}") from exc
         except Exception as exc:  # pragma: no cover - hardware I/O
             raise Keithley6221Error(f"read after {cmd!r} failed: {exc}") from exc
         text = resp.decode("ascii", "replace").strip("\r\n \t")

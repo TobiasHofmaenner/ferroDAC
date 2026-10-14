@@ -648,6 +648,31 @@ def test_reader_hard_resyncs_after_timeout(fake):
         lsc.close()
 
 
+def test_stale_fragment_dropped_on_reader_restart(fake):
+    """A read that timed out mid-line leaves its fragment in _rx_partial. The hard resync
+    flushes the host buffer, so that fragment's tail is gone; the fragment must go too, or
+    it is stitched onto the NEXT reply ('=1.23,4.' + '=ERR,4,...' reads as a value) and a
+    refused write looks accepted (devices-F13)."""
+    dev = _device(fake)
+    dev._lsc._rx_partial = b"=1.23,4."                   # a cut reply from before the timeout
+    dev._lsc._resync_needed = True                       # → the next command restarts the reader
+    fake.refuse = True
+    with pytest.raises(LSCError, match="error 4"):
+        dev.write("vent", True)
+    assert fake.sink_state["vent"] == 0
+
+
+def test_stale_fragment_dropped_on_synchronous_resync(fake):
+    """The synchronous-mode resync (a desynced _send) drops the fragment too (devices-F13)."""
+    with LSC("/dev/ttyUSB0") as lsc:
+        lsc.describe()
+        lsc._rx_partial = b"=1.23,4."
+        lsc._desynced = True
+        fake.refuse = True
+        with pytest.raises(LSCError, match="error 4"):
+            lsc.command("vent", "ON")
+
+
 def test_disconnect_releases_port_even_if_close_raises(fake, monkeypatch):
     """A corrupted port that errors on close() must STILL be released from the shared
     arbiter — else the device stays 'in use' and becomes undiscoverable until restart (#6)."""

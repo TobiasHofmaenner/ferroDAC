@@ -39,6 +39,7 @@ from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from ..core.base import BaseDevice
 from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_connect import TruncatedLine, read_line
 from ..core.reading import Reading
 from ..core.device import (
     Interface,
@@ -154,6 +155,12 @@ class ProtocolError(Exception):
     pass
 
 
+class DataLost(ProtocolError):
+    """The data line an ENQ fetched arrived truncated (cut by the read timeout). The
+    instrument has already handed that line over, so asking again does not repeat it: for
+    MDB it returns the NEXT buffered point. The sweep drain counts it as a lost point."""
+
+
 # Opt-in raw-protocol trace for hardware bring-up: run with FERRODAC_QMS_DEBUG=1
 # to dump every mnemonic + its raw reply to stderr (CRU/MBH/MDB scan draining).
 _DEBUG = bool(os.environ.get("FERRODAC_QMS_DEBUG"))
@@ -190,7 +197,11 @@ class _Link:
                 pass
         self.ser.write(mnemonic.encode("ascii") + CR)
         self.ser.flush()
-        resp = self.ser.read_until(expected=LF).lstrip(b"\r\n\x00")
+        try:
+            resp = read_line(self.ser, LF)
+        except TruncatedLine as exc:       # cut by the read timeout: no complete ACK/NAK
+            raise ProtocolError(f"truncated reply to {mnemonic!r}: {exc.fragment!r}") from exc
+        resp = resp.lstrip(b"\r\n\x00")
         if not resp:
             raise ProtocolError(f"no ACK to {mnemonic!r}")
         if resp[:1] == ACK:
@@ -202,12 +213,19 @@ class _Link:
     def _enquire(self) -> str:
         self.ser.write(ENQ)
         self.ser.flush()
-        line = self.ser.read_until(expected=LF)
+        try:
+            line = read_line(self.ser, LF)
+        except TruncatedLine as exc:       # '+1.00300E-1' of '+1.00300E-11' is no value
+            raise DataLost(f"truncated data line {exc.fragment!r}") from exc
         if not line:
             raise ProtocolError("no data after ENQ")
         return line.decode("ascii", "replace").strip("\r\n \t")
 
     def query(self, mnemonic: str, attempts: int = 3, flush: bool = True) -> str:
+        """Send ``mnemonic`` and fetch its data line, retrying a failed exchange (resync +
+        a short back-off) up to ``attempts`` times. With ``attempts=1`` the original error
+        is re-raised as is (a ``DataLost`` stays distinguishable) and the caller owns the
+        recovery; otherwise the last error is wrapped in ``ProtocolError``."""
         last = None
         for _ in range(attempts):
             try:
@@ -218,6 +236,8 @@ class _Link:
             except ProtocolError as exc:
                 last = exc
                 _dbg(f"{mnemonic!r} !! {exc}")
+                if attempts == 1:
+                    raise
                 self.resync()
                 time.sleep(0.05)
         raise ProtocolError(f"{mnemonic} failed: {last}")
@@ -380,6 +400,9 @@ class QMS200Device(BaseDevice):
         # gauge). _norm_scale carries the last scale onto live partial frames.
         self._ref_pressure = 0.0
         self._norm_scale = None
+        # MDB points the most recent _drain_scan lost to truncated data lines (DataLost):
+        # each one is a point missing from that sweep.
+        self._last_sweep_lost = 0
         self._apply_scan_params()
 
     # -- discovery -----------------------------------------------------------
@@ -783,9 +806,12 @@ class QMS200Device(BaseDevice):
         NOT the end — mid-sweep it momentarily empties, which the old timing
         heuristic mistook for completion and truncated the sweep. Returns
         ``(points, complete)`` and emits throttled partial frames while draining.
+        Each MDB is asked exactly once: a truncated data line (``DataLost``) is a point
+        lost, counted in ``_last_sweep_lost`` — re-asking would return the next point.
         """
         points: list = []
         dropped = emitted = resyncs = 0
+        self._last_sweep_lost = 0
         last_partial = drain_start = last_progress = time.monotonic()
         # Backstop only — normal completion is the field-[0] flag, not a timer.
         # Sized to the expected point count (per-point serial readout dominates).
@@ -818,7 +844,13 @@ class QMS200Device(BaseDevice):
                 if not self._streaming:
                     break
                 try:
-                    raw = self._link.query("MDB", flush=False)
+                    raw = self._link.query("MDB", flush=False, attempts=1)
+                except DataLost as exc:
+                    # The point arrived cut and the instrument has moved past it
+                    # (read_line already dropped its tail): count it, keep draining.
+                    self._last_sweep_lost += 1
+                    _dbg(f"MDB point lost: {exc}")
+                    continue
                 except ProtocolError as exc:
                     self._link.resync()             # genuine desync → re-poll MBH
                     resyncs += 1
@@ -837,7 +869,7 @@ class QMS200Device(BaseDevice):
                 last_progress = now
             if running == 1 and avail == 0:         # ← deterministic completion
                 _dbg(f"complete: {len(points)} pts, {emitted} partial(s), "
-                     f"{dropped} stray(s)")
+                     f"{dropped} stray(s), {self._last_sweep_lost} lost")
                 return points, True
             if avail == 0:
                 # Still measuring (running != 1) but no data. A brief gap is

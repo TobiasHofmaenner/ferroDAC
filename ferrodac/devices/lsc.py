@@ -195,7 +195,10 @@ class LSC:
         #                                        offset by one → resync on the next send (§6)
         self._rx_partial = b""                 # a line whose read_until() timed out mid-line (under
         #                                        load) — stitched to its tail so a truncated line is
-        #                                        never emitted as a bogus '=' reply / '!' / '?' line
+        #                                        never emitted as a bogus '=' reply / '!' / '?' line;
+        #                                        dropped with the host buffer on a resync (start_reader,
+        #                                        a desynced _send): its tail is gone, so it would glue
+        #                                        onto the next line (a refused '=ERR' read as a value)
         # Optional background reader (start_reader): decouples '!'/'#' delivery from polling
         # (issue #4). When running it OWNS port reads — '=' replies go to _reply_q, '#'/'!'
         # are dispatched to the callbacks the moment they arrive — and commands read their
@@ -259,6 +262,7 @@ class LSC:
                 self._ser.reset_input_buffer() # stale bytes on a hard resync (safe: no reader yet,
         except Exception:                      # on_event already dispatched handshake events)
             pass
+        self._rx_partial = b""                 # …and a stashed fragment whose tail was just dropped
         self._drain_reply_q()
         self._desynced = False
         self._resync_needed = False
@@ -316,6 +320,7 @@ class LSC:
                 self._ser.reset_input_buffer() # it so THIS command's reply is the next '=' (§6).
             except Exception:                  # (reader mode resyncs by draining _reply_q instead,
                 pass                           #  so buffered '!' events are never lost.)
+            self._rx_partial = b""             # a stashed fragment's tail was just dropped with it
             self._desynced = False
         try:
             self._ser.write(line.encode("ascii") + TERM)

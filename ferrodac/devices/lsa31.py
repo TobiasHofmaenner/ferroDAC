@@ -3,9 +3,10 @@
 Two layers, following the keithley6221 pattern, so the instrument logic is
 reusable outside ferroDAC (cal stations, flashing scripts):
 
-  * :class:`LSA31` — a dependency-free (pyserial only) controller speaking the
-    LSA3.1's line-oriented SCPI-style ASCII protocol (see the firmware repo's
-    ``docs/programming-manual.md``). Plain synchronous methods; no ferroDAC/Qt.
+  * :class:`LSA31` — a controller needing only pyserial plus the Qt-free
+    ``ferrodac.core.serial_connect`` helpers, speaking the LSA3.1's line-oriented
+    SCPI-style ASCII protocol (see the firmware repo's ``docs/programming-manual.md``).
+    Plain synchronous methods; no Qt.
   * :class:`LSA31Device` — the thin ferroDAC ``BaseDevice`` wrapper: five scalar
     sources sharing one acquisition instant, an HV-output toggle sink, and pump
     sensitivity / averaging-filter options.
@@ -32,7 +33,12 @@ from typing import Optional
 
 from ..core.base import BaseDevice
 from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
-from ..core.serial_connect import open_and_identify, posix_exclusive_kwargs
+from ..core.serial_connect import (
+    TruncatedLine,
+    open_and_identify,
+    posix_exclusive_kwargs,
+    read_line,
+)
 from ..core.device import (
     Interface,
     Modality,
@@ -75,7 +81,8 @@ class LSA31Error(Exception):
 class LSA31:
     """Synchronous control of an LSA3.1 over its serial/USB-CDC line.
 
-    Pure pyserial — safe to import from non-ferroDAC code::
+    pyserial plus the Qt-free ``serial_connect`` helpers — safe to import from
+    non-ferroDAC code::
 
         with LSA31("/dev/ttyACM0") as lsa:
             print(lsa.idn())
@@ -121,14 +128,17 @@ class LSA31:
         self.close()
 
     def _exchange(self, line: str) -> str:
-        """One command line -> one response line (manual §4.1/§4.2)."""
+        """One command line -> one LF-terminated response line (manual §4.1/§4.2); a
+        response cut by the read timeout raises instead of being parsed."""
         if self._ser is None:
             raise LSA31Error("port not open")
         try:
             self._ser.reset_input_buffer()
             self._ser.write(line.encode("ascii") + TERM)
             self._ser.flush()
-            resp = self._ser.read_until(TERM)
+            resp = read_line(self._ser, TERM)
+        except TruncatedLine as exc:
+            raise LSA31Error(f"truncated response to {line!r}: {exc.fragment!r}") from exc
         except Exception as exc:  # pragma: no cover - hardware I/O
             raise LSA31Error(f"exchange {line!r} failed: {exc}") from exc
         text = resp.decode("ascii", "replace").strip("\r\n \t")
