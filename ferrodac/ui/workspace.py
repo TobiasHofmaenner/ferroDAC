@@ -324,6 +324,14 @@ class Dashboard(QObject):
         # analyzer next) that consume a source and publish derived sources.
         self._processors: dict = {}
         self._proc_counters: dict = {}
+        # layout entries the last import_layout could NOT bring to life (an unknown
+        # kind from a newer build / a missing plugin, or one that raised): kept
+        # verbatim and re-exported so the next autosave doesn't drop them, plus one
+        # human-readable line per problem (restore_problems())
+        self._foreign_panels: list = []
+        self._foreign_processors: list = []
+        self._foreign_detectors: list = []
+        self._restore_problems: list = []
         self._remote_names: dict = {}            # uuid -> name (hub-viewer devices)
         self._remote_sinks: dict = {}            # uuid -> [app Sink] (for the control dialog)
         self._remote_options: dict = {}          # uuid -> [app Option] (for the config dialog)
@@ -814,8 +822,10 @@ class Dashboard(QObject):
         # NOTE: markers/tags are NOT in the layout — they're GLOBAL (one catalog,
         # persisted to tags.json, filtered by the active project lens). A layout is
         # just the dashboard view; switching projects must not swap the tags.
-        panels += list(getattr(self, "_foreign_panels", ()))   # round-trip unknown
-        #                                                         kinds untouched
+        # round-trip entries the last import could not restore, untouched
+        panels += list(self._foreign_panels)
+        detectors += list(self._foreign_detectors)
+        processors += list(self._foreign_processors)
         out = {"panels": panels, "detectors": detectors, "processors": processors,
                "routes": routes, "default_sink": self.default_sink_id}
         if self.export_default:
@@ -847,6 +857,12 @@ class Dashboard(QObject):
             self._import_layout_inner(data)
 
     def _import_layout_inner(self, data: dict) -> None:
+        """Rebuild the dashboard from a layout. Each entry is restored on its own: an
+        entry of an unknown kind, or one whose restore raises, is logged, recorded in
+        restore_problems() and (when it was not created) kept verbatim for
+        export_layout, and every later entry still restores. One bad entry used to
+        abort the whole import after clear_layout, and the next autosave then saved
+        the truncated layout."""
         self.clear_layout()
         # markers are GLOBAL now (one catalog in tags.json) — a layout no longer
         # carries them, so importing a layout / switching projects leaves the tag
@@ -854,37 +870,99 @@ class Dashboard(QObject):
         # the app at startup, not here.)
         self.export_default = data.get("export_default") or None
         self._foreign_panels = []
+        self._foreign_processors = []
+        self._foreign_detectors = []
+        self._restore_problems = []
+        problem = self._restore_problems.append
         for p in data.get("panels", []):
-            if p.get("kind") not in PANEL_TYPES:
-                # a layout from a NEWER build (or a missing plugin): skipping used
-                # to hard-abort the whole restore (KeyError) and the entry was
-                # lost on the next autosave — preserve it verbatim instead
-                log.warning("unknown panel kind %r — preserved, not shown",
-                            p.get("kind"))
+            kind, pid = p.get("kind"), p.get("id")
+            if kind not in PANEL_TYPES:
+                # a layout from a NEWER build (or a missing plugin): preserve the
+                # entry verbatim (export_layout re-emits it) instead of dropping it
+                log.warning("unknown panel kind %r — preserved, not shown", kind)
                 self._foreign_panels.append(p)
+                problem(f"panel {pid!r} needs {kind!r} (not installed) — "
+                        "kept in the layout, inactive")
                 continue
-            pid = self.add_panel(p["kind"], pid=p["id"], title=p.get("title"))
-            panel = self._panels.get(pid)
-            if panel is not None and p.get("state") and hasattr(panel, "set_state"):
-                panel.set_state(p["state"])
-            if panel is not None and p.get("export_spec"):
-                panel.export_spec = p["export_spec"]
+            try:
+                pid = self.add_panel(kind, pid=p["id"], title=p.get("title"))
+                panel = self._panels.get(pid)
+                if panel is not None and p.get("state") and hasattr(panel, "set_state"):
+                    panel.set_state(p["state"])
+                if panel is not None and p.get("export_spec"):
+                    panel.export_spec = p["export_spec"]
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                log.warning("panel %r (%s) could not be restored", pid, kind,
+                            exc_info=True)
+                if pid not in self._panels:
+                    self._foreign_panels.append(p)
+                problem(f"panel {pid!r} ({kind}) could not be restored: {exc}")
         if data.get("default_sink"):
             self.default_sink_id = data["default_sink"]
         for d in data.get("detectors", []):
-            cfg = {f: d[f] for f in CONFIG_FIELDS if f in d}
-            self.add_detector(d["sink"], name=d.get("name", "Reading"),
-                              roi=tuple(d["roi"]), did=d["id"], **cfg)
+            try:
+                cfg = {f: d[f] for f in CONFIG_FIELDS if f in d}
+                self.add_detector(d["sink"], name=d.get("name", "Reading"),
+                                  roi=tuple(d["roi"]), did=d["id"], **cfg)
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                did = d.get("id")
+                log.warning("detector %r could not be restored", did, exc_info=True)
+                with self._det_lock:
+                    created = did in self._detectors
+                if not created:
+                    self._foreign_detectors.append(d)
+                problem(f"detector {did!r} could not be restored: {exc}")
         for p in data.get("processors", []):
-            self.add_processor(p["kind"], p["input"], pid=p["id"], **p.get("state", {}))
+            kind, pid = p.get("kind"), p.get("id")
+            if kind not in PROCESSOR_TYPES:
+                log.warning("unknown processor kind %r (%r) — preserved, inactive",
+                            kind, pid)
+                self._foreign_processors.append(p)
+                problem(f"processor {pid!r} needs {kind!r} (not installed) — "
+                        "kept in the layout, inactive")
+                continue
+            try:
+                self.add_processor(kind, p.get("input"), pid=pid,
+                                   **(p.get("state") or {}))
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                log.warning("processor %r (%s) could not be restored", pid, kind,
+                            exc_info=True)
+                if pid not in self._processors:
+                    self._foreign_processors.append(p)
+                problem(f"processor {pid!r} ({kind}) could not be restored: {exc} — "
+                        "kept in the layout, inactive")
         for c in data.get("cursors", []):         # legacy sessions (pre-processors)
-            self.add_cursor(c["source"], c["mz"], name=c.get("name"),
-                            mode=c.get("mode", "peak"), width=c.get("width", 1.0),
-                            cid=c["id"])
+            try:
+                self.add_cursor(c["source"], c["mz"], name=c.get("name"),
+                                mode=c.get("mode", "peak"), width=c.get("width", 1.0),
+                                cid=c["id"])
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                cid = c.get("id")
+                log.warning("legacy cursor %r could not be restored", cid,
+                            exc_info=True)
+                if cid not in self._processors:   # kept in its processor form (the
+                    self._foreign_processors.append({    # legacy key isn't exported)
+                        "kind": "cursor", "id": cid, "input": c.get("source"),
+                        "state": {k: c[k] for k in ("mz", "name", "mode", "width")
+                                  if k in c}})
+                problem(f"cursor {cid!r} could not be restored: {exc} — "
+                        "kept in the layout, inactive")
         for src, sinks in data.get("routes", {}).items():
             for sink in sinks:
-                self.set_route(src, sink, True, push=False)   # restore never actuates
+                try:
+                    # restore never actuates; a route whose _apply_route raises
+                    # stays recorded as intent (set_route records it first)
+                    self.set_route(src, sink, True, push=False)
+                except Exception as exc:                 # noqa: BLE001 — per entry
+                    log.warning("route %s -> %s could not be applied", src, sink,
+                                exc_info=True)
+                    problem(f"route {src} -> {sink} could not be applied: {exc}")
         self._emit_ports()
+
+    def restore_problems(self) -> list:
+        """What the last import_layout could not restore, one human-readable line per
+        entry (empty when everything restored). A copy; the app surfaces it."""
+        return list(self._restore_problems)
 
     # -- device ports --------------------------------------------------------
     def refresh_ports(self, *_):

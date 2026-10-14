@@ -3166,26 +3166,78 @@ class MainWindow(QMainWindow):
             pass                                # sizing is cosmetic; never break startup
 
     def open_session(self, path: str, *, geometry: bool = True) -> None:
+        """Restore a saved session (layout model, devices, dock arrangement). A bad
+        layout entry never aborts it: import_layout contains each entry and reports
+        it in restore_problems(); anything that still escapes import_layout is
+        logged, the file is first copied aside to ``<path>.restore-failed-<stamp>``
+        (an autosave would overwrite ``path`` with only what DID restore), and the
+        saved devices are requested regardless. Problems show in the status bar for 20 s
+        and are logged one WARNING each. It does not raise: an unreadable file is
+        reported in the status bar and nothing is changed."""
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
         except Exception as exc:
             self.statusBar().showMessage(f"Could not open layout: {exc}", 5000)
             return
+        log = logging.getLogger("ferrodac")
+        problems = []
         # rebuild the model first (so docks exist), then restore Qt state
-        self.dashboard.import_layout(data.get("layout", {}))
-        self.manager.request_devices(data.get("devices", []))
-        dock = data.get("dock", {})
-        if dock.get("workspace"):                   # the panel ARRANGEMENT — always restore it
-            self.workspace.restoreState(QByteArray.fromBase64(dock["workspace"].encode()))
-        # the main-window chrome (geometry + outer dock layout) only on a full/startup restore;
-        # a mid-session project switch keeps the window put (geometry=False).
-        if geometry and dock.get("geometry"):
-            self.restoreGeometry(QByteArray.fromBase64(dock["geometry"].encode()))
-        if geometry and dock.get("window"):
-            self.restoreState(QByteArray.fromBase64(dock["window"].encode()))
+        try:
+            self.dashboard.import_layout(data.get("layout", {}))
+            problems += self.dashboard.restore_problems()
+        except Exception as exc:                    # noqa: BLE001 — never lose the file
+            log.error("layout import failed for %s", path, exc_info=True)
+            problems.append(f"layout import failed ({exc}); "
+                            f"{self._quarantine_session(path)}")
+        try:
+            self.manager.request_devices(data.get("devices", []))
+        except Exception as exc:                    # noqa: BLE001
+            log.error("saved devices could not be requested", exc_info=True)
+            problems.append(f"saved devices could not be requested: {exc}")
+        try:
+            dock = data.get("dock", {})
+            if dock.get("workspace"):               # the panel ARRANGEMENT — always restore it
+                self.workspace.restoreState(
+                    QByteArray.fromBase64(dock["workspace"].encode()))
+            # the main-window chrome (geometry + outer dock layout) only on a full/startup
+            # restore; a mid-session project switch keeps the window put (geometry=False).
+            if geometry and dock.get("geometry"):
+                self.restoreGeometry(QByteArray.fromBase64(dock["geometry"].encode()))
+            if geometry and dock.get("window"):
+                self.restoreState(QByteArray.fromBase64(dock["window"].encode()))
+        except Exception as exc:                    # noqa: BLE001
+            log.error("window arrangement could not be restored", exc_info=True)
+            problems.append(f"window arrangement could not be restored: {exc}")
         self._remember(path)
-        self.statusBar().showMessage(f"Loaded {os.path.basename(path)}", 4000)
+        if not problems:
+            self.statusBar().showMessage(f"Loaded {os.path.basename(path)}", 4000)
+            return
+        for problem in problems:
+            log.warning("layout restore problem (%s): %s", os.path.basename(path), problem)
+        shown = "; ".join(problems[:3])
+        if len(problems) > 3:
+            shown += f" (+{len(problems) - 3} more in the log)"
+        self.statusBar().showMessage(f"⚠ Layout restored with problems: {shown}", 20000)
+
+    @staticmethod
+    def _quarantine_session(path: str) -> str:
+        """Copy a session file whose restore failed to ``<path>.restore-failed-<stamp>``
+        BEFORE any autosave can overwrite it (never replacing an earlier copy).
+        Returns a short note naming the copy, for the problem report."""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest, n = f"{path}.restore-failed-{stamp}", 1
+        while os.path.exists(dest):
+            n += 1
+            dest = f"{path}.restore-failed-{stamp}-{n}"
+        try:
+            shutil.copy2(path, dest)
+        except OSError as exc:
+            logging.getLogger("ferrodac").error("could not keep a copy of %s: %s",
+                                                path, exc)
+            return f"no copy of the saved file could be kept ({exc})"
+        logging.getLogger("ferrodac").warning("kept the saved session as %s", dest)
+        return f"the saved file was kept as {os.path.basename(dest)}"
 
     def _open_layout(self, path: str) -> None:
         """Make `path` the active named layout: load it AND autosave edits back to
