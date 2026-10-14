@@ -486,17 +486,31 @@ class ZarrStore:
         self._note_epoch_n(uuid, key, n)
 
     def _chunk_index(self, hk, eg, n0, block) -> list:
-        """A NEW list: the epoch's per-chunk first-timestamp index cut to the
+        """A NEW list: the epoch's per-chunk first-timestamp index for the
         ceil(n0/block) chunks its committed rows occupy, for the caller to extend.
         The committed index is loaded from the 'cidx' attr when the writer-side
         mirror is empty (the epoch's first append in this process, or after a
         failed commit dropped it), then served from the mirror (which only a
         successful commit replaces), so entries an uncommitted append computed
-        never reach the next one. Call with the lock held."""
+        never reach the next one. A longer index is cut to ceil(n0/block). A
+        shorter one (missing on an epoch written before the index existed, or
+        damaged) is REBUILT from the committed rows by one strided read of t,
+        O(epoch) once per process: read as an empty list, it would put the new
+        block starts at positions 0.. and windowed reads would skip rows. A cut
+        or rebuilt list differs from the mirror (the committed attr), so the
+        caller's commit writes it even when no new block starts. Call with the
+        lock held."""
         cidx = self._cidx.get(hk)
         if cidx is None:
             cidx = self._cidx[hk] = list(eg.attrs.get("cidx", []))
-        return cidx[:-(-n0 // block)]
+        want = -(-n0 // block)
+        if len(cidx) < want:                         # none (legacy) is routine;
+            log.log(logging.WARNING if cidx else logging.INFO,   # too few is damage
+                    "store: epoch %s/%s: chunk index has %d of %d entries; "
+                    "rebuilding it from the committed rows", hk[0], hk[1],
+                    len(cidx), want)
+            return np.asarray(eg["t"][0:n0:block], dtype="f8").tolist()
+        return cidx[:want]
 
     def finalize_rollups(self, uuid, epoch: str = None) -> None:
         """(Re)build the min/max pyramid for an epoch (call on flush/close).
@@ -697,7 +711,8 @@ class ZarrStore:
                 continue
             # bisect the per-chunk time index to the 1-2 chunks the window touches —
             # reading the WHOLE t array was O(epoch) per read, and the play tick
-            # reads a small window every 50 ms. Legacy epochs (no cidx) full-read.
+            # reads a small window every 50 ms. Epochs without a valid index (none,
+            # or a length that does not match n) full-read; see _window_slice.
             lo, hi = self._window_slice(a, _CHUNK, t0, t1)
             t = np.asarray(eg["t"][lo:hi])
             i0 = lo + int(np.searchsorted(t, t0, side="left"))
@@ -718,11 +733,15 @@ class ZarrStore:
     def _window_slice(a, chunk, t0, t1):
         """[lo, hi) sample-index bounds of the chunks whose time range can overlap
         [t0, t1], from the epoch's per-chunk first-timestamp index ('cidx' attr).
-        Falls back to the committed rows [0, n) for legacy epochs written before
-        the index; hi never exceeds n."""
+        Falls back to the committed rows [0, n), a correct but slower full read,
+        when the index is missing (an epoch written before it existed) or its
+        length is not ceil(n/chunk) (damaged or misaligned: bisecting it would
+        silently skip rows). Only an append rebuilds the index, so this also
+        protects readers of epochs no append touches again: a read-only opener,
+        or a hub holding legacy epochs. hi never exceeds n."""
         n = int(a.get("n", 0))
         cidx = a.get("cidx")
-        if not cidx:
+        if not cidx or len(cidx) != -(-n // chunk):
             return 0, n
         import bisect
         k0 = max(0, bisect.bisect_right(cidx, t0) - 1)   # last chunk starting ≤ t0
