@@ -46,6 +46,34 @@ def _note_op_error(device, key: str, error: Optional[str]) -> None:
         note(key, error)
 
 
+def _port_scoped(fp: Fingerprint, instance_id: str) -> Fingerprint:
+    """The fingerprint a device is onboarded under when another active device already
+    holds its own (DeviceManager._onboard)."""
+    return Fingerprint(fp.driver, f"{fp.hardware_id}#{instance_id}")
+
+
+def _legacy_fingerprints(fp: Fingerprint, device) -> tuple:
+    """The fingerprints of the hardware ids an older driver built for the device."""
+    return tuple(Fingerprint(fp.driver, h)
+                 for h in getattr(device, "legacy_hardware_ids", ()) or ())
+
+
+def _identity_fingerprints(registry: DeviceRegistry, instance_id: str, device) -> tuple:
+    """The registry fingerprints a discovered (not yet onboarded) device would take
+    its uuid from (DeviceManager._onboard): its port-scoped one when the registry
+    holds it, else its own, plus its legacy ones while its own has no record (one of
+    those would be re-keyed to it)."""
+    fp = getattr(device, "fingerprint", None)
+    if fp is None:
+        return ()
+    scoped = _port_scoped(fp, instance_id)
+    if registry.uuid_for(scoped) is not None:
+        return (scoped,)
+    if registry.uuid_for(fp) is not None:
+        return (fp,)
+    return (fp,) + _legacy_fingerprints(fp, device)
+
+
 @dataclass(eq=False)
 class _ConfigOp(LaneOp):
     """A config op (option change, connection check). It may run on the shared lane of
@@ -405,6 +433,41 @@ class DeviceManager(QObject):
         if hasattr(device, "set_prompt_withdraw_sink"):
             device.set_prompt_withdraw_sink(self.device_prompt_withdrawn.emit)
 
+    def _onboard(self, device) -> str:
+        """The uuid for a device being added (minted on its first onboarding).
+
+        A device's fingerprint is meant to name ONE instrument, but a driver cannot
+        always tell two apart: on Linux every port of a multi-port USB adapter reports
+        the adapter's serial. Two active devices with one uuid would mix their data,
+        and a remote command for it would reach whichever was found first
+        (instance_for_uuid). So when the uuid registered for the fingerprint is
+        already held by another active device, a warning is logged and this one is
+        registered under the port-scoped fingerprint ``<hardware_id>#<instance_id>``
+        instead (a fresh uuid the first time). A device whose port-scoped fingerprint
+        the registry already holds is onboarded under it straight away, whichever
+        device is added first. Either way the device's ``fingerprint`` then returns
+        it (``_fingerprint_override``), so sessions and the restore resolver carry it.
+
+        The device's ``legacy_hardware_ids`` (ids an older driver built for it) are
+        passed as aliases: an old record not held by an active device is re-keyed to
+        the current fingerprint and keeps its uuid (DeviceRegistry.register)."""
+        fp = device.fingerprint
+        iid = device.instance_id
+        scoped = _port_scoped(fp, iid)
+        uid = self._registry.uuid_for(scoped)
+        if uid is None:
+            uid = self._registry.register(
+                fp, friendly=device.name, aliases=_legacy_fingerprints(fp, device),
+                is_active=lambda u: self.instance_for_uuid(u) is not None)
+            holder = self.instance_for_uuid(uid)
+            if holder is None or holder == iid:
+                return uid
+            log.warning("%s: its fingerprint %s is already held by the active device "
+                        "%s; onboarding it under %s", iid, fp.key, holder, scoped.key)
+            uid = self._registry.register(scoped, friendly=device.name)
+        device._fingerprint_override = scoped
+        return uid
+
     def _apply_user_name(self, device, uid: str) -> None:
         """Give a device being added the name a user set for it on this machine
         (the registry's, see rename) — before anything announces it, so its port
@@ -442,7 +505,7 @@ class DeviceManager(QObject):
         # Onboard: assign the device's stable UUID before it starts streaming, so
         # every Reading is keyed by the data-plane identity from the first sample.
         if hasattr(device, "fingerprint") and device.uuid is None:
-            uid = self._registry.register(device.fingerprint, friendly=device.name)
+            uid = self._onboard(device)
             device.set_uuid(uid)
             self._apply_user_name(device, uid)
         self._check_sink_schema(device)
@@ -469,7 +532,7 @@ class DeviceManager(QObject):
         if iid in self._active:
             return
         if hasattr(device, "fingerprint") and device.uuid is None:
-            uid = self._registry.register(device.fingerprint, friendly=device.name)
+            uid = self._onboard(device)
             device.set_uuid(uid)
             self._apply_user_name(device, uid)
         self._check_sink_schema(device)
@@ -766,13 +829,16 @@ class DeviceManager(QObject):
         return None
 
     def available_for_uuid(self, uuid: str) -> str | None:
-        """An *available* (not yet active) device whose fingerprint matches the
-        registry's fingerprint for this UUID — the resolver's local branch."""
+        """An *available* (not yet active) device that would be onboarded under the
+        registry's fingerprint for this UUID — the resolver's local branch. That is
+        the device's own fingerprint, its port-scoped one when the registry holds it
+        (a device sharing its hardware id with another, see _onboard), or one of its
+        legacy hardware ids (_identity_fingerprints)."""
         fp = self._registry.fingerprint_for(uuid)
         if fp is None:
             return None
         for iid, dev in list(self._available.items()):   # snapshot (see instance_for_uuid)
-            if getattr(dev, "fingerprint", None) == fp:
+            if fp in _identity_fingerprints(self._registry, iid, dev):
                 return iid
         return None
 

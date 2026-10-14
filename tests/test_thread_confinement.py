@@ -12,6 +12,7 @@ import types
 
 import pytest
 
+from ferrodac.core.identity import DeviceRegistry, Fingerprint
 from ferrodac.core.manager import DeviceManager
 
 
@@ -63,7 +64,7 @@ class _FingerprintMutator:
 
     @property
     def fingerprint(self):
-        self._target["injected-" + self._fp] = object()
+        self._target[f"injected-{self._fp.hardware_id}"] = object()
         return self._fp
 
 
@@ -102,11 +103,13 @@ def test_instance_for_uuid_iterates_a_snapshot():
 
 
 def test_available_for_uuid_iterates_a_snapshot():
-    reg = types.SimpleNamespace(fingerprint_for=lambda uuid: "fp2")
+    reg = DeviceRegistry()
+    uid = reg.register(Fingerprint("drv", "fp2"))
     m = _mgr(registry=reg)
     for i in range(4):
-        m._available[f"d{i}"] = _FingerprintMutator(f"fp{i}", m._available)
-    assert DeviceManager.available_for_uuid(m, "whatever") == "d2"
+        m._available[f"d{i}"] = _FingerprintMutator(Fingerprint("drv", f"fp{i}"),
+                                                     m._available)
+    assert DeviceManager.available_for_uuid(m, uid) == "d2"
 
 
 def test_descriptor_lists_iterate_a_snapshot():

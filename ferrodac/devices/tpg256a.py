@@ -92,7 +92,10 @@ class ProbeResult:
     unit: str = "mbar"
     firmware: str = ""
     states: list = field(default_factory=list)   # on/off per channel (0/1/2)
-    serial: str = ""       # USB serial number (port-independent identity)
+    serial: str = ""       # USB serial number (port-independent identity; every port
+    #                        of a multi-port adapter reports the adapter's)
+    usb_interface: str = ""  # USB interface of the port ('' when unknown): tells
+    #                          the ports of a multi-port adapter apart (_hardware_ident)
 
 
 # --------------------------------------------------------------------------- #
@@ -218,6 +221,26 @@ def _gauges_from_idents(idents: Sequence[str]) -> list:
     return gauges
 
 
+def _usb_interface(location) -> str:
+    """The USB interface number in a pyserial port location ('1-1.2:1.1' on Linux,
+    '1-1.2:x.1' on Windows: '1'); '' when the location names none."""
+    if not location or ":" not in location:
+        return ""
+    return location.rsplit(":", 1)[1].split(".")[-1]
+
+
+def _hardware_ident(probe: ProbeResult) -> str:
+    """The instrument part of the hardware id: the USB serial, else the port. Every
+    port of a multi-port adapter (FT2232/FT4232 on Linux) reports the adapter's
+    serial, so a port on a non-zero USB interface adds ':if<n>'; interface 0 and a
+    port without one keep the plain serial, the id earlier versions built."""
+    if not probe.serial:
+        return probe.port
+    if probe.usb_interface in ("", "0"):
+        return probe.serial
+    return f"{probe.serial}:if{probe.usb_interface}"
+
+
 def list_ports() -> list[str]:
     if not HAVE_SERIAL:
         return []
@@ -305,7 +328,7 @@ class TPG256ADevice(BaseDevice):
             rate=RateControl(mode=RateMode.SETTABLE, native_hz=2.0,
                              default_hz=1.0, min_hz=0.1, max_hz=5.0),
             primary_source=sources[0].id if sources else None,
-            hardware_id=f"TPG256A:{probe.serial or probe.port}",
+            hardware_id=f"TPG256A:{_hardware_ident(probe)}",
             model="Pfeiffer MaxiGauge TPG 256 A",
         )
         self._unit = probe.unit
@@ -318,8 +341,9 @@ class TPG256ADevice(BaseDevice):
     def discover(cls):
         if not HAVE_SERIAL:
             return []
-        serials = {p.device: (p.serial_number or "")
-                   for p in serial.tools.list_ports.comports()}
+        ports = serial.tools.list_ports.comports()
+        serials = {p.device: (p.serial_number or "") for p in ports}
+        ifaces = {p.device: _usb_interface(getattr(p, "location", None)) for p in ports}
         present = set(serials)
         with cls._cls_lock:
             for p in [p for p in cls._cache if p not in present]:
@@ -330,6 +354,7 @@ class TPG256ADevice(BaseDevice):
             res = probe_port(p)                 # slow work outside the lock
             if res is not None:
                 res.serial = serials.get(p, "")
+                res.usb_interface = ifaces.get(p, "")
             with cls._cls_lock:
                 if p not in cls._active_ports:
                     cls._cache[p] = res

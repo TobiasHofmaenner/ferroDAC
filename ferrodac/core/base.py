@@ -71,6 +71,9 @@ class BaseDevice(Device):
     #                         reopen a physical link with no destructive side effects — never
     #                         sims / cloud / software / camera / drivers that self-heal.
     reconnect_backoff = 2.0   # seconds between throttled auto-reconnect attempts (§21.1)
+    legacy_hardware_ids: tuple = ()   # hardware ids an older version of the driver built
+    #                         for this instrument; the manager hands them to
+    #                         DeviceRegistry.register so an old record keeps its uuid
 
     def __init__(
         self,
@@ -121,6 +124,9 @@ class BaseDevice(Device):
         # 'sink:<id>' / 'option:<key>', oldest first; folded into last_error.
         self._op_errors: dict[str, str] = {}
         self._uuid: Optional[str] = None       # data-plane identity (set at onboarding)
+        # The fingerprint the manager onboarded this device under when its own was
+        # already held by another active device (see fingerprint); None otherwise.
+        self._fingerprint_override: Optional[Fingerprint] = None
 
         self._sink_values = {
             s.id: s.value for s in self._sinks if s.kind != SinkKind.ACTION
@@ -161,6 +167,12 @@ class BaseDevice(Device):
 
     @property
     def fingerprint(self) -> Fingerprint:
+        """``(driver, hardware_id or instance_id)``, unless the manager set
+        ``_fingerprint_override``: an instrument whose hardware id another active
+        device already holds is onboarded under a port-scoped fingerprint
+        (``<hardware_id>#<instance_id>``, DeviceManager), and that is returned."""
+        if self._fingerprint_override is not None:
+            return self._fingerprint_override
         return Fingerprint(self.driver, self._hardware_id or self._instance_id)
 
     @property

@@ -24,6 +24,13 @@ rename is stored on the record with ``friendly_user`` set
 is added again (:meth:`DeviceRegistry.user_friendly`), and it wins over a name a
 session or layout carries. Records written before the flag existed carry no user-set
 name.
+
+One hardware id, one instrument is what the fingerprint assumes; where a driver's id
+cannot tell two instruments apart (every port of a multi-port USB adapter reporting
+the adapter's serial), the DeviceManager onboards the second one under a port-scoped
+fingerprint (``<hardware_id>#<instance_id>``) so it gets its own uuid. A driver that
+changes how it builds a hardware id names its old ids (``legacy_hardware_ids``) and
+:meth:`DeviceRegistry.register` re-keys the old record to the new id, keeping its uuid.
 """
 
 from __future__ import annotations
@@ -33,7 +40,7 @@ import os
 import threading
 import uuid as _uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Iterable, Optional
 
 
 @dataclass(frozen=True)
@@ -98,14 +105,35 @@ class DeviceRegistry:
         return self._aliases.get(uuid)
 
     # -- mutation ------------------------------------------------------------
-    def register(self, fp: Fingerprint, friendly: str = "") -> str:
+    def register(self, fp: Fingerprint, friendly: str = "",
+                 aliases: Iterable[Fingerprint] = (),
+                 is_active: Optional[Callable[[str], bool]] = None) -> str:
         """Get-or-create the UUID for a fingerprint (minted at onboarding).
         ``friendly`` is stored only on a NEW record; a known fingerprint keeps its
-        record's name (a driver default never overwrites a user's rename)."""
+        record's name (a driver default never overwrites a user's rename).
+
+        ``aliases`` are fingerprints the same instrument was onboarded under before
+        (an older driver's hardware id, e.g. the camera's truncated one). When ``fp``
+        is unknown, the first alias with a record whose uuid is not in use
+        (``is_active(uuid)`` false, or no ``is_active``) is re-keyed to ``fp``: the
+        record, its uuid and its name are kept and the alias fingerprint no longer
+        maps to it. Otherwise a new record is minted."""
         with self._lock:
             existing = self._by_fp.get(fp.key)
             if existing is not None:
                 return existing
+            for alias in aliases:
+                old = self._by_fp.get(alias.key)
+                if old is None or alias.key == fp.key:
+                    continue
+                if is_active is not None and is_active(old):
+                    continue
+                rec = self._by_uuid[old]
+                rec["driver"], rec["hardware_id"] = fp.driver, fp.hardware_id
+                del self._by_fp[alias.key]
+                self._by_fp[fp.key] = old
+                self._save()
+                return old
             uid = str(_uuid.uuid4())
             self._by_uuid[uid] = {
                 "driver": fp.driver, "hardware_id": fp.hardware_id, "friendly": friendly,
