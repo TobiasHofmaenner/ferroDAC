@@ -192,15 +192,19 @@ def test_export_csv_and_window(control_surface, tmp_path):
     if getattr(w, "resolver", None) is None:
         pytest.skip("no resolver/durable store in this build")
     w.dashboard._sources["dev/x"] = SourcePort(
-        "dev/x", "X", "float", "V", "Dev", "device")
+        "dev/x", "X", "float", "µV", "Dev", "device")
+    # one in-window sample straight into the RAM tier (deterministic: no worker pump)
+    w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
 
     # export.csv (read) -> data.csv text over a window
     out = assert_json_able(
         s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read"))
     assert out["t0"] == 1000.0 and out["t1"] == 1010.0
     assert isinstance(out["csv"], str)
-    if out["csv"]:
-        assert "time_epoch_s" in out["csv"]                # header written
+    # data.csv is written utf-8-sig; the verb reads it back without the BOM character
+    assert out["csv"] and not out["csv"].startswith("\ufeff")
+    assert out["csv"].startswith("time_iso,time_epoch_s,")  # header written
+    assert "[µV]" in out["csv"]
 
     # export.window (control) -> a self-contained bundle on disk
     dest = str(tmp_path / "bundle")

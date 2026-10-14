@@ -1177,7 +1177,9 @@ def build_control_surface(app) -> ControlSurface:
             path = os.path.join(tmp, "data.csv")
             text = ""
             if os.path.isfile(path):
-                with open(path, encoding="utf-8") as fh:
+                # data.csv is written utf-8-sig (UTF-8 + BOM); read it the same way
+                # so the returned text does not start with a U+FEFF character
+                with open(path, encoding="utf-8-sig") as fh:
                     text = fh.read()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

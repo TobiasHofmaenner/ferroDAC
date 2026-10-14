@@ -14,6 +14,12 @@ bundle:
                       of time_epoch_s + the swept-axis columns (header = the axis).
       manifest.json   source keys / dtypes / units / files → reimportable.
 
+Encoding is explicit, never the platform default (cp1252 on Windows cannot write
+µ, Ω, ⁻¹ or a photo tag's 📷): every CSV is UTF-8 WITH a BOM (``utf-8-sig`` — Excel
+then opens it as UTF-8; read it back with ``encoding="utf-8-sig"``), manifest.json
+is plain UTF-8 with no BOM (RFC 8259 forbids one). ``manifest["encoding"]`` records
+both.
+
 Qt-free; `reader` is anything exposing ``read_raw(key,t0,t1) -> (t, v)`` and
 ``read_raw_trace(key,t0,t1) -> [(times, Y, x), ...]`` (the Resolver, a ZarrStore).
 """
@@ -62,6 +68,10 @@ def _u_column(name: str, unit: str) -> str:
     return f"{base} [{unit}]" if unit else base
 
 
+_CSV_ENCODING = "utf-8-sig"    # UTF-8 + BOM: Excel + pandas detect it; csv needs utf-8-sig
+_JSON_ENCODING = "utf-8"       # no BOM — RFC 8259 forbids one in JSON text
+
+
 def export_window(dest_dir: str, sources: dict, reader, t0, t1, fill: bool = False,
                   tags: list = None, store=None, media_root: str = None) -> dict:
     """Export ``[t0,t1]`` for `sources` ({key: {name, unit, dtype}}) via `reader`.
@@ -89,6 +99,7 @@ def export_window(dest_dir: str, sources: dict, reader, t0, t1, fill: bool = Fal
         "values": "raw as stored, in each column's stated unit — a chart may "
                   "display the same data converted to its axis unit",
         "fill": "forward" if fill else "none",
+        "encoding": {"csv": _CSV_ENCODING, "json": _JSON_ENCODING},
         "sources": [],
     }
     scalars: list = []          # (header, t_array, v_array)
@@ -153,7 +164,7 @@ def export_window(dest_dir: str, sources: dict, reader, t0, t1, fill: bool = Fal
         if media:
             manifest["media_dir"] = "media"
             manifest["media"] = media
-    with open(os.path.join(dest_dir, "manifest.json"), "w") as fh:
+    with open(os.path.join(dest_dir, "manifest.json"), "w", encoding=_JSON_ENCODING) as fh:
         json.dump(manifest, fh, indent=2)
     return manifest
 
@@ -219,7 +230,7 @@ def append_media_to_bundle(dest_dir: str, tags: list, t0: float, t1: float,
     manifest["media"] = kept + added
     if manifest["media"]:
         manifest["media_dir"] = "media"
-    with open(mpath, "w") as fh:
+    with open(mpath, "w", encoding=_JSON_ENCODING) as fh:
         json.dump(manifest, fh, indent=2)
     return len(manifest["media"])
 
@@ -250,7 +261,7 @@ def _write_scalars(path: str, cols: list, fill: bool) -> None:
     k = len(cols)
     idx = [0] * k
     last = [None] * k
-    with open(path, "w", newline="") as fh:
+    with open(path, "w", newline="", encoding=_CSV_ENCODING) as fh:
         w = csv.writer(fh)
         w.writerow(["time_iso", "time_epoch_s"] + headers)
         while True:
@@ -285,7 +296,7 @@ def _write_tags(path: str, tags: list, t0: float, t1: float) -> int:
     if not rows:
         return 0
     rows.sort(key=lambda d: d.get("t", 0.0))
-    with open(path, "w", newline="") as fh:
+    with open(path, "w", newline="", encoding=_CSV_ENCODING) as fh:
         w = csv.writer(fh)
         w.writerow(["time_iso", "time_epoch_s", "t_end_epoch_s", "label", "kind",
                     "severity", "projects", "comment", "origin"])
@@ -304,7 +315,7 @@ def _write_trace(path: str, times, Y, x) -> None:
     """One scan per row: time_epoch_s + intensities; header row = the swept axis."""
     Y = np.asarray(Y)
     x = np.asarray(x)
-    with open(path, "w", newline="") as fh:
+    with open(path, "w", newline="", encoding=_CSV_ENCODING) as fh:
         w = csv.writer(fh)
         w.writerow(["time_epoch_s"] + [f"{mz:g}" for mz in x])
         for i in range(len(times)):

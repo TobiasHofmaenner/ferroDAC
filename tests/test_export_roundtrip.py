@@ -50,7 +50,7 @@ class _R:
 
 
 def _read_csv(path):
-    with open(path, newline="") as fh:
+    with open(path, newline="", encoding="utf-8-sig") as fh:   # export CSVs carry a BOM
         return list(csv.reader(fh))
 
 
