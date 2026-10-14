@@ -249,3 +249,42 @@ def test_set_devices_dedups_unchanged_announces():
     ag.set_devices([_desc(uuid="u1"), _desc(uuid="u2", name="B-renamed")])
     a = announces()
     assert len(a) == 1 and a[0].announce.uuid == "u2"    # only the CHANGED one
+
+
+def test_set_devices_skips_unconvertible_descriptor(monkeypatch, caplog):
+    """One descriptor convert.descriptor_to_proto cannot serialize (a malformed sink
+    schema) must not stop the announce for every other device: it is logged and
+    skipped, and if it had been announced before, the reconcile retires it."""
+    from ferrodac.net import convert
+    real = convert.descriptor_to_proto
+
+    def flaky(d, *a, **kw):
+        if d.uuid == "bad":
+            raise AttributeError("'str' object has no attribute 'unit'")
+        return real(d, *a, **kw)
+
+    ag = HubAgent("127.0.0.1:1", agent_id="t")           # never started: offline
+    sent = []
+    ag._send = lambda msg: sent.append(msg)
+
+    def of(kind):
+        return [m for m in sent if m.WhichOneof("msg") == kind]
+
+    ag.set_devices([_desc(uuid="u1"), _desc(uuid="bad")],
+                   available=[_desc(uuid="u2", name="Avail")])
+    avail = convert.available_uuid("t", "fake-1")
+    assert {m.announce.uuid for m in of("announce")} == {"u1", "bad", avail}
+    sent.clear()
+
+    monkeypatch.setattr(convert, "descriptor_to_proto", flaky)
+    ag.set_devices([_desc(uuid="u1"), _desc(uuid="bad"), _desc(uuid="u3", name="C")],
+                   available=[_desc(uuid="u2", name="Avail")])
+    assert [m.announce.uuid for m in of("announce")] == ["u3"]   # others still go out
+    assert [m.retire.device_uuid for m in of("retire")] == ["bad"]   # now unconvertible
+    with ag._lock:
+        assert set(ag._devices) == {"u1", "u3", avail}
+    errs = [r for r in caplog.records if r.name == "hub.agent" and r.levelname == "ERROR"]
+    assert len(errs) == 1                                 # logged once…
+    ag.set_devices([_desc(uuid="u1"), _desc(uuid="bad"), _desc(uuid="u3", name="C")])
+    errs = [r for r in caplog.records if r.name == "hub.agent" and r.levelname == "ERROR"]
+    assert len(errs) == 1                                 # …per episode, not per call

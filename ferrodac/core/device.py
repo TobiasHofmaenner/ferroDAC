@@ -111,6 +111,14 @@ class Sink:
 
     Schema (id/name/kind/params) is declared by the driver; `value` is the
     current value, filled into the snapshot (None for ACTIONs).
+
+    ``params`` holds :class:`Param` items only: every consumer (the sink-value
+    contract, the workspace port builder, the hub wire format, the config dialogs)
+    reads ``.unit`` / ``.minimum`` / ``.maximum`` / ``.options`` off ``params[0]``.
+    An ENUM's options go in ``params=(Param(id, "str", options=(...)),)``. The
+    dataclass does not enforce this (raising here would stop an out-of-tree driver
+    module from importing at all); :func:`sink_schema_errors` checks it, and the
+    DeviceManager runs that check when it registers a device.
     """
     id: str
     name: str
@@ -118,6 +126,29 @@ class Sink:
     params: tuple = ()
     required_permission: str = "command"   # reserved for RBAC
     value: object = None
+
+
+def sink_schema_errors(sinks) -> list:
+    """One clear line per sink in ``sinks`` whose ``params`` hold anything but
+    :class:`Param` items (a malformed schema), naming the sink, the offending item
+    and the fix; an empty list when every sink is well-formed. Never raises for a
+    sink-shaped object (it reads ``id`` / ``params`` with getattr)."""
+    out = []
+    for s in sinks:
+        params = getattr(s, "params", ())
+        try:
+            items = tuple(params or ())
+        except Exception:                     # noqa: BLE001 — not a plain iterable
+            items = (params,)
+        bad = [p for p in items if not isinstance(p, Param)]
+        if not bad:
+            continue
+        out.append(
+            f"sink {getattr(s, 'id', '?')!r}: params must hold Param items, got "
+            f"{type(bad[0]).__name__} {bad[0]!r} - declare e.g. "
+            f"params=(Param(<id>, 'str', options=(...)),) for an ENUM or "
+            f"params=(Param(<id>, 'float', <unit>, <min>, <max>),) for a SETPOINT")
+    return out
 
 
 @dataclass(frozen=True)

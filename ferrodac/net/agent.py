@@ -61,6 +61,8 @@ class HubAgent(ReconnectingClient):
         # driver's on_response → RESPOND to the device). first-responder-wins in the store.
         self._on_prompt_response = on_prompt_response
         self.demanded_frames: set = set()      # {(uuid, source_id)} currently watched
+        # instance_ids set_devices could not convert last time (logged once per episode)
+        self._unconvertible: set = set()
 
     def _on_loop_created(self, loop) -> None:
         self._outq = asyncio.Queue()           # so _send has a queue before session 1
@@ -98,14 +100,26 @@ class HubAgent(ReconnectingClient):
         """Reconcile the published set. ACTIVE devices announce as-is; AVAILABLE
         devices (advertised for remote addition) are tagged `available` + `agent_id`
         with a synthetic uuid, so another client can see and onboard them. Announce
-        new, retire vanished — one call carries the whole current picture."""
+        new, retire vanished — one call carries the whole current picture. A
+        descriptor that cannot be converted (e.g. a malformed sink schema) is logged
+        once per episode and skipped, so the others still announce; one announced
+        earlier is then retired like a vanished device."""
         wanted = {}
-        for d in descriptors:
-            pd = convert.descriptor_to_proto(d, available=False, agent_id=self._agent_id)
-            wanted[pd.uuid] = pd
-        for d in available:
-            pd = convert.descriptor_to_proto(d, available=True, agent_id=self._agent_id)
-            wanted[pd.uuid] = pd
+        failed = set()
+        for avail, group in ((False, descriptors), (True, available)):
+            for d in group:
+                try:
+                    pd = convert.descriptor_to_proto(d, available=avail,
+                                                     agent_id=self._agent_id)
+                except Exception:              # noqa: BLE001 — isolate the bad device
+                    iid = getattr(d, "instance_id", "?")
+                    failed.add(iid)
+                    if iid not in self._unconvertible:
+                        log.exception("cannot announce device %s to the hub; "
+                                      "skipping it", iid)
+                    continue
+                wanted[pd.uuid] = pd
+        self._unconvertible = failed
         with self._lock:
             current = dict(self._devices)
         for uuid in set(current) - set(wanted):

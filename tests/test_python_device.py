@@ -233,3 +233,119 @@ def test_sinks_advertised_written_and_read_back():
 def test_no_sinks_by_default():
     d = PythonDevice.new()
     assert d.describe().sinks == []            # the starter declares only SOURCES
+
+
+# -- ENUM / SETPOINT sink schemas (real Params, validated at compile) -------------
+ENUM_CODE = '''
+SINKS = [{"id": "mode", "name": "Mode", "kind": "enum", "choices": ["a", "b"]}]
+WRITES = []
+def write(ctx, sink_id, value):
+    WRITES.append((sink_id, value))
+def poll(ctx):
+    return 1.0
+'''
+
+
+def _enum_code(spec: str) -> str:
+    return f"SINKS = [{spec}]\ndef poll(ctx):\n    return 1.0\n"
+
+
+def test_enum_sink_builds_param_options():
+    from ferrodac.core.device import Param, SinkKind
+    d = _dev(ENUM_CODE)
+    assert d.describe().last_error is None
+    (sink,) = d.describe().sinks
+    assert sink.kind == SinkKind.ENUM
+    p = sink.params[0]
+    assert isinstance(p, Param) and p.options == ("a", "b") and p.dtype == "str"
+    assert sink.value == "a"                       # defaults to the first choice
+
+
+def test_enum_sink_write_validates():
+    d = _dev(ENUM_CODE)
+    d.write("mode", "b")
+    assert d._ns["WRITES"] == [("mode", "b")]     # reached the user's write()
+    assert d._sink_values["mode"] == "b"
+    with pytest.raises(ValueError):
+        d.write("mode", "z")                       # not one of the choices
+    assert d._ns["WRITES"] == [("mode", "b")]     # the rejected value never got there
+    assert d._sink_values["mode"] == "b"
+
+
+def test_enum_choices_stringified():
+    d = _dev(_enum_code('{"id": "n", "kind": "enum", "choices": [1, 2], "value": 2}'))
+    (sink,) = d.describe().sinks
+    assert sink.params[0].options == ("1", "2") and sink.value == "2"
+
+
+@pytest.mark.parametrize("key", ["options", "params"])
+def test_enum_accepts_options_and_legacy_params_keys(key):
+    d = _dev(_enum_code(f'{{"id": "m", "kind": "enum", "{key}": ("x", "y")}}'))
+    assert d.describe().last_error is None
+    assert d.describe().sinks[0].params[0].options == ("x", "y")
+
+
+@pytest.mark.parametrize("spec", [
+    '{"id": "mode", "kind": "enum"}',                       # no choices at all
+    '{"id": "mode", "kind": "enum", "choices": []}',        # empty
+    '{"id": "mode", "kind": "enum", "choices": "ab"}',      # a string, not a list
+    '{"id": "mode", "kind": "enum", "choices": 3}',         # not iterable
+])
+def test_enum_without_choices_is_compile_error(spec):
+    d = _dev(SINKS_CODE)                                    # good: target/power/zero
+    d.set_option("code", _enum_code(spec))
+    desc = d.describe()
+    assert desc.last_error is not None and "choices" in desc.last_error
+    assert {s.id for s in desc.sinks} == {"target", "power", "zero"}   # previous kept
+
+
+def test_enum_value_not_in_choices_is_compile_error():
+    d = _dev(SINKS_CODE)
+    d.set_option("code", _enum_code(
+        '{"id": "mode", "kind": "enum", "choices": ["a", "b"], "value": "c"}'))
+    desc = d.describe()
+    assert desc.last_error is not None and "choices" in desc.last_error
+    assert {s.id for s in desc.sinks} == {"target", "power", "zero"}
+
+
+def test_enum_held_value_survives_recompile_only_while_valid():
+    d = _dev(_enum_code('{"id": "m", "kind": "enum", "choices": ["a", "b"]}'))
+    d.write("m", "b")
+    d.set_option("code", _enum_code('{"id": "m", "kind": "enum", "choices": ["a", "b", "c"]}'))
+    assert d.describe().sinks[0].value == "b"               # still a choice: kept
+    d.set_option("code", _enum_code('{"id": "m", "kind": "enum", "choices": ["x", "y"]}'))
+    assert d.describe().sinks[0].value == "x"               # gone: back to the default
+
+
+def test_setpoint_declares_range_and_unit():
+    from ferrodac.core.device import Param
+    d = _dev(_enum_code(
+        '{"id": "v", "kind": "setpoint", "min": 0, "max": 10, "unit": "V", "value": 0}'))
+    (sink,) = d.describe().sinks
+    p = sink.params[0]
+    assert isinstance(p, Param) and p.dtype == "float"
+    assert p.minimum == 0 and p.maximum == 10 and p.unit == "V"
+    d.write("v", 20)
+    assert d._sink_values["v"] == 10.0                      # clamped to the declared max
+
+
+def test_setpoint_without_range_and_toggle_action_have_no_params():
+    d = _dev(SINKS_CODE)
+    assert all(s.params == () for s in d.describe().sinks)
+
+
+def test_setpoint_non_numeric_bound_is_compile_error():
+    d = _dev(SINKS_CODE)
+    d.set_option("code", _enum_code('{"id": "v", "kind": "setpoint", "max": "lots"}'))
+    desc = d.describe()
+    assert desc.last_error is not None and "max" in desc.last_error
+    assert {s.id for s in desc.sinks} == {"target", "power", "zero"}
+
+
+def test_python_enum_sink_converts_to_proto():
+    pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
+    from ferrodac.net import convert
+    d = _dev(ENUM_CODE)
+    pd = convert.descriptor_to_proto(d.describe())
+    (sp,) = pd.sinks
+    assert list(sp.options) == ["a", "b"] and sp.text == "a"

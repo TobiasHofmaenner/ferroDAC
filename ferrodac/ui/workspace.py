@@ -340,6 +340,9 @@ class Dashboard(QObject):
         # whose last routed value the sink contract rejected (warned once per episode)
         self._invalid_sources: set = set()
         self._remote_rejects: set = set()
+        # device instance_ids whose descriptor the last port rebuild could not build
+        # (logged once per episode; see _rebuild_device_ports)
+        self._port_build_failed: set = set()
         # off-GUI processor execution (§21.3): a worker pool runs process(), with
         # at-most-one-in-flight PER processor (conflate — the latest input wins so a
         # slow analysis can't back up), and results marshal to the GUI via _derived.
@@ -972,23 +975,40 @@ class Dashboard(QObject):
 
     def _rebuild_device_ports(self):
         new_src, new_snk = {}, {}
+        failed = set()
         for d in self.manager.active_descriptors():
-            did = d.uuid or d.instance_id     # data-plane identity (portable)
-            for s in d.sources:
-                key = f"{did}/{s.id}"
-                new_src[key] = SourcePort(key, s.name, getattr(s, "dtype", "float"),
+            # Each device's ports are built on their own and merged only when the
+            # whole device succeeds: a malformed descriptor (e.g. a sink whose params
+            # are not Param) is skipped, logged once per episode, instead of aborting
+            # the rebuild and leaving EVERY device's ports stale.
+            try:
+                did = d.uuid or d.instance_id     # data-plane identity (portable)
+                src, snk = {}, {}
+                for s in d.sources:
+                    key = f"{did}/{s.id}"
+                    src[key] = SourcePort(key, s.name, getattr(s, "dtype", "float"),
                                           s.unit, d.name, "device")
-            for sk in d.sinks:
-                key = f"{did}#{sk.id}"
-                dt = _SINK_DTYPE.get(sk.kind, "float")
-                p = sk.params[0] if sk.params else None
-                new_snk[key] = SinkPort(
-                    key, sk.name, dt, p.unit if p else "", d.name, "device",
-                    accepts=frozenset({dt}), single_bind=True,
-                    device_id=d.instance_id, sink_id=sk.id,
-                    smin=(p.minimum if p and p.minimum is not None else 0.0),
-                    smax=(p.maximum if p and p.maximum is not None else 1.0),
-                )
+                for sk in d.sinks:
+                    key = f"{did}#{sk.id}"
+                    dt = _SINK_DTYPE.get(sk.kind, "float")
+                    p = sk.params[0] if sk.params else None
+                    snk[key] = SinkPort(
+                        key, sk.name, dt, p.unit if p else "", d.name, "device",
+                        accepts=frozenset({dt}), single_bind=True,
+                        device_id=d.instance_id, sink_id=sk.id,
+                        smin=(p.minimum if p and p.minimum is not None else 0.0),
+                        smax=(p.maximum if p and p.maximum is not None else 1.0),
+                    )
+            except Exception:                 # noqa: BLE001 — isolate the bad device
+                iid = getattr(d, "instance_id", "?")
+                failed.add(iid)
+                if iid not in self._port_build_failed:
+                    log.exception("could not build the ports of device %s; skipping it",
+                                  iid)
+                continue
+            new_src.update(src)
+            new_snk.update(snk)
+        self._port_build_failed = failed
 
         # SOURCES: a device source that's gone but still routed survives as an
         # offline placeholder (desired routing != binding status); unreferenced

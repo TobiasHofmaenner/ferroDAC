@@ -72,3 +72,26 @@ def test_all_fake_devices_discover_without_raising():
             assert isinstance(items, list)
             found += 1
     assert found >= 3                              # gauge, thermometer, psu, rga, …
+
+
+def test_sink_schema_check_flags_non_param_params():
+    """A Sink whose params hold anything but Param is malformed (every consumer reads
+    .unit/.minimum/.maximum/.options off params[0]). The dataclass does NOT raise (an
+    out-of-tree driver building one at import must still load); the schema check the
+    manager runs when a device is registered names the sink and the fix."""
+    from ferrodac.core.device import Param, Sink, SinkKind, sink_schema_errors
+    bad = Sink("x", "x", SinkKind.ENUM, params=("a",))      # constructs fine
+    good = Sink("y", "y", SinkKind.ENUM, params=(Param("y", "str", options=("a",)),))
+    (msg,) = sink_schema_errors([bad, good])
+    assert "'x'" in msg and "Param" in msg
+    assert sink_schema_errors([good, Sink("z", "z")]) == []
+
+
+def test_builtin_fake_sinks_pass_the_schema_check():
+    from ferrodac.core.device import sink_schema_errors
+    from ferrodac.devices.fake import FakeGaugeController, FakePowerSupply, FakeRGA
+    devs = [d for cls in (FakeGaugeController, FakePowerSupply, FakeRGA)
+            for d in cls.discover()]
+    assert any(d.describe().sinks for d in devs)
+    for dev in devs:
+        assert sink_schema_errors(dev.describe().sinks) == []
