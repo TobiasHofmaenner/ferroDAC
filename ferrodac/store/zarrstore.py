@@ -276,7 +276,7 @@ class ZarrStore:
         """{(source_key, epoch): n} — per-epoch sample counts. The hub reports
         these as the sync truth; the agent uploads any epoch tail the hub lacks.
 
-        Served from an in-memory map maintained by append/append_trace. The old
+        Served from an in-memory map maintained by append/append_traces. The old
         implementation swept every source × epoch group ever created (one zarr
         metadata read each) under the store lock — on a lived-in store that is
         thousands of reads, and the sync thread calls this every 5 s: the writer
@@ -321,9 +321,7 @@ class ZarrStore:
         hub side of store-and-forward. Idempotent-friendly: returns the new n."""
         if chunk["dtype"] == "trace":
             self.add_source(uuid, dtype="trace")
-            t, Y, x = chunk["t"], chunk["y"], chunk["x"]
-            for i in range(len(t)):
-                self.append_trace(uuid, float(t[i]), x, Y[i], epoch=epoch)
+            self.append_traces(uuid, chunk["t"], chunk["x"], chunk["y"], epoch=epoch)
         else:
             self.add_source(uuid)
             self.append(uuid, chunk["t"], chunk["v"], epoch=epoch)
@@ -734,17 +732,32 @@ class ZarrStore:
     # -- traces (2-D: a spectrum/scan per timestamp) -------------------------
     @_locked
     def append_trace(self, uuid, t, x, y, epoch: str) -> None:
-        """Append one scan (axis `x`, intensities `y`) at time `t`. The axis is
-        fixed within an epoch; the writer rolls to a new epoch on an axis change
-        (config-epoch, DESIGN §7.4). Same commit order as append: group and arrays
-        first, then the epoch name, the row written at the COMMITTED n, and one
-        attrs write committing n last."""
+        """Append one scan (axis `x`, intensities `y`) at time `t`: append_traces
+        with k=1 (see there for the axis/epoch rules and the commit order)."""
+        self.append_traces(uuid, [float(t)], x,
+                           np.asarray(y, dtype="f8").reshape(1, -1), epoch=epoch)
+
+    @_locked
+    def append_traces(self, uuid, t, x, Y, epoch: str) -> None:
+        """Append k scans sharing the axis `x`: times ``t[k]``, intensities
+        ``Y[k, m]``, in ONE block write per array and ONE commit (a per-scan loop
+        grew both arrays a row at a time and rewrote the attrs doc per scan, all
+        under the store lock). Raises ValueError unless Y is 2-D with k rows. The
+        axis is fixed within an epoch; the writer rolls to a new epoch on an axis
+        change (config-epoch, DESIGN §7.4), so a width that differs from the
+        epoch's is logged and the whole batch dropped. Same commit order as
+        append: group and arrays first, then the epoch name, the rows written at
+        the COMMITTED n, and one attrs write committing n last."""
         g = self._source(uuid)
+        t = np.asarray(t, dtype="f8").ravel()
         x = np.asarray(x, dtype="f8").ravel()
-        y = np.asarray(y, dtype="f8").ravel()
-        if len(y) == 0:
+        Y = np.asarray(Y, dtype="f8")
+        if Y.ndim != 2 or Y.shape[0] != len(t):
+            raise ValueError(f"append_traces {uuid!r}: {len(t)} timestamps but "
+                             f"scans of shape {Y.shape} (want ({len(t)}, m))")
+        k, m = Y.shape
+        if k == 0 or m == 0:
             return
-        m = len(y)
         hk = (self._gname(uuid), epoch)
         h = self._handles.get(hk)
         if h is None:
@@ -756,6 +769,8 @@ class ZarrStore:
         else:
             eg, ta, ya = h
         if ya.shape[1] != m:                         # shape mismatch — should not happen
+            log.warning("store: epoch %s/%s holds %d-bin scans; dropping %d scan(s) "
+                        "of width %d", uuid, epoch, ya.shape[1], k, m)
             return
         epochs = list(g.attrs.get("epochs", []))
         if epoch not in epochs:                      # listed only once the group exists
@@ -767,19 +782,19 @@ class ZarrStore:
             n0 = self._repair_uncommitted(uuid, epoch, n0, (ta, ya))
         if n0 == 0:                                  # the axis rides the first COMMITTED
             self._put(eg, "x", x)                    # scan (rewritten if one failed)
-        n = n0 + 1
-        ta.resize((n,)); ta[n0] = float(t)
-        ya.resize((n, m)); ya[n0] = y
-        # ONE metadata write per scan (was three, plus a chunk-0 decompress every
-        # scan just to re-read ta[0] for t0 — the scalar path's mech-#2 fix, now
-        # applied here too: t0 is stamped once, at the first committed scan).
-        upd = {"t1": float(t), "n": n}
+        n = n0 + k
+        ta.resize((n,)); ta[n0:n] = t
+        ya.resize((n, m)); ya[n0:n] = Y
+        # ONE metadata write per batch. t0 is stamped once, at the first committed
+        # scan, so ta[0] is never re-read (no chunk-0 decompress — the scalar
+        # path's mech-#2 fix).
+        upd = {"t1": float(t[-1]), "n": n}
         if n0 == 0:
             upd.update({"schema_version": self.SCHEMA_VERSION, "modality": "trace",
-                        "m": int(m), "t0": float(t)})
+                        "m": int(m), "t0": float(t[0])})
         cidx = self._chunk_index(hk, eg, n0, _TCHUNK)
-        if n0 % _TCHUNK == 0:                        # first scan of a new t-chunk →
-            cidx.append(float(t))                    # extend the per-chunk time index
+        for b in range(-(-n0 // _TCHUNK) * _TCHUNK, n, _TCHUNK):
+            cidx.append(float(t[b - n0]))            # first scan of each new t-chunk
         if cidx != self._cidx[hk]:
             upd["cidx"] = cidx
         eg = self._write_epoch_attrs(uuid, epoch, upd, eg_hint=eg)   # the commit

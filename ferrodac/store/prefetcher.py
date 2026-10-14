@@ -303,9 +303,10 @@ class PlaybackPrefetcher:
         if dtype == "trace":
             store.add_source(src, dtype="trace")
             # each hub block is one config-epoch (its own swept axis); write each under
-            # an epoch keyed by that axis, so append_trace never drops a differing-bin
+            # an epoch keyed by that axis, so append_traces never drops a differing-bin
             # block or binds one axis's scans to another's (§7.4). gen/last_x run ACROSS
             # all need-ranges — a per-range reset would collide two axes on the same key.
+            # A block's fresh scans land in ONE append_traces write, not one per scan.
             gen, last_x = 0, None
             for a, b in need:
                 for (bt, by, bx) in self._hub_read_trace(src, a, b):
@@ -317,10 +318,10 @@ class PlaybackPrefetcher:
                         last_x = bx
                     ep = f"{epoch}__t{gen}"
                     keep = _fresh(bt)
-                    for i in range(len(bt)):
-                        if keep[i]:
-                            store.append_trace(src, float(bt[i]), bx, by[i], epoch=ep)
-                            wrote = True
+                    if keep.any():
+                        store.append_traces(src, bt[keep], bx,
+                                            np.asarray(by, dtype="f8")[keep], epoch=ep)
+                        wrote = True
             return wrote
         store.add_source(src)
         for a, b in need:
