@@ -1898,7 +1898,10 @@ class MainWindow(QMainWindow):
 
     def _switch_project(self, pid: str) -> None:
         """Make `pid` active: persist the current project's working layout, then
-        swap the dashboard to the target's (devices stay — they're global)."""
+        swap the dashboard to the target's (devices stay — they're global). A bad
+        saved layout never makes it raise: the restore is contained, the target's
+        layout still becomes the live one, and any restore problems stay visible in
+        the status bar after the 'Project: …' notice."""
         mgr = self._project_mgr
         if mgr.active is None or mgr.active.id == pid or mgr.get(pid) is None:
             return
@@ -1913,12 +1916,14 @@ class MainWindow(QMainWindow):
         p = mgr.active
         names = p.layouts()
         path = p.layout_path(names[0]) if names else p.layout_path("Default")
+        problems = []                              # restore problems, kept visible below
         if os.path.exists(p.working_path):
             # FULL restore — the target's live working session carries the panel ARRANGEMENT
             # and its saved DEVICES, not just the layout model. Switching a project (or
             # reopening a hub one) used to import only ["layout"], dropping both. geometry=False
-            # keeps the window chrome put across a mid-session switch.
-            self.open_session(p.working_path, geometry=False)
+            # keeps the window chrome put across a mid-session switch. open_session never
+            # raises; it logs its problems and returns them.
+            problems = self.open_session(p.working_path, geometry=False)
         elif names:                                # a named layout but no working session yet
             layout = {}
             try:
@@ -1926,7 +1931,10 @@ class MainWindow(QMainWindow):
                     layout = json.load(fh).get("layout", {})
             except Exception:                      # noqa: BLE001
                 layout = {}
-            self.dashboard.import_layout(layout)
+            # contained and reported exactly like open_session: never raises (a failed
+            # import quarantines the file first), so the layout below still goes live
+            problems = self._import_layout_contained(layout, path)
+            self._report_restore_problems(path, problems)
         else:                                      # brand-new project → a default layout
             self.dashboard.import_layout({})
             if not self.dashboard.panels():
@@ -1939,7 +1947,12 @@ class MainWindow(QMainWindow):
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:
             self._open_active_doc()                # follow the switch to its README
-        self.statusBar().showMessage(f"Project: {mgr.active.name}", 5000)
+        if problems:                               # don't let the switch notice hide them
+            self.statusBar().showMessage(
+                f"Project: {mgr.active.name} — {self._restore_problems_text(problems)}",
+                20000)
+        else:
+            self.statusBar().showMessage(f"Project: {mgr.active.name}", 5000)
 
     def _on_export(self):
         """File ▸ Export CSV — materialise the current TIMELINE WINDOW for ALL
@@ -3165,31 +3178,28 @@ class MainWindow(QMainWindow):
         except Exception:
             pass                                # sizing is cosmetic; never break startup
 
-    def open_session(self, path: str, *, geometry: bool = True) -> None:
+    def open_session(self, path: str, *, geometry: bool = True) -> list:
         """Restore a saved session (layout model, devices, dock arrangement). A bad
-        layout entry never aborts it: import_layout contains each entry and reports
-        it in restore_problems(); anything that still escapes import_layout is
-        logged, the file is first copied aside to ``<path>.restore-failed-<stamp>``
-        (an autosave would overwrite ``path`` with only what DID restore), and the
-        saved devices are requested regardless. Problems show in the status bar for 20 s
-        and are logged one WARNING each. It does not raise: an unreadable file is
-        reported in the status bar and nothing is changed."""
+        layout entry never aborts it: _import_layout_contained imports the layout
+        (each entry contained, reported in restore_problems()) and, if anything still
+        escapes import_layout, logs it and first copies the file aside to
+        ``<path>.restore-failed-<stamp>`` (an autosave would overwrite ``path`` with
+        only what DID restore). The saved devices are requested regardless.
+        Problems show in the status bar for 20 s and are logged one WARNING each
+        (_report_restore_problems). Returns the problems, empty when the restore was
+        clean. It does not raise: an unreadable file is reported in the status bar,
+        nothing is changed, and the read error is the one problem returned."""
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
+            if not isinstance(data, dict):          # else data.get() below would raise
+                raise ValueError("not a saved session (expected a JSON object)")
         except Exception as exc:
             self.statusBar().showMessage(f"Could not open layout: {exc}", 5000)
-            return
+            return [f"could not open {os.path.basename(path)}: {exc}"]
         log = logging.getLogger("ferrodac")
-        problems = []
         # rebuild the model first (so docks exist), then restore Qt state
-        try:
-            self.dashboard.import_layout(data.get("layout", {}))
-            problems += self.dashboard.restore_problems()
-        except Exception as exc:                    # noqa: BLE001 — never lose the file
-            log.error("layout import failed for %s", path, exc_info=True)
-            problems.append(f"layout import failed ({exc}); "
-                            f"{self._quarantine_session(path)}")
+        problems = self._import_layout_contained(data.get("layout", {}), path)
         try:
             self.manager.request_devices(data.get("devices", []))
         except Exception as exc:                    # noqa: BLE001
@@ -3210,15 +3220,44 @@ class MainWindow(QMainWindow):
             log.error("window arrangement could not be restored", exc_info=True)
             problems.append(f"window arrangement could not be restored: {exc}")
         self._remember(path)
-        if not problems:
+        if problems:
+            self._report_restore_problems(path, problems)
+        else:
             self.statusBar().showMessage(f"Loaded {os.path.basename(path)}", 4000)
+        return problems
+
+    def _import_layout_contained(self, layout, path: str) -> list:
+        """Import `layout` (read from the file `path`) into the dashboard; never
+        raises. Returns the restore problems: the dashboard's per-entry
+        restore_problems(), or, when import_layout itself raised, one problem naming
+        the copy of `path` that _quarantine_session kept before any autosave can
+        overwrite it."""
+        try:
+            self.dashboard.import_layout(layout)
+            return self.dashboard.restore_problems()
+        except Exception as exc:                    # noqa: BLE001 — never lose the file
+            logging.getLogger("ferrodac").error("layout import failed for %s", path,
+                                                exc_info=True)
+            return [f"layout import failed ({exc}); {self._quarantine_session(path)}"]
+
+    def _report_restore_problems(self, path: str, problems: list) -> None:
+        """Log one WARNING per restore problem of `path` and show them in the status
+        bar for 20 s. Nothing when `problems` is empty."""
+        if not problems:
             return
+        log = logging.getLogger("ferrodac")
         for problem in problems:
             log.warning("layout restore problem (%s): %s", os.path.basename(path), problem)
+        self.statusBar().showMessage(self._restore_problems_text(problems), 20000)
+
+    @staticmethod
+    def _restore_problems_text(problems: list) -> str:
+        """The status-bar text for restore problems (the first three; the rest are
+        counted and left to the log)."""
         shown = "; ".join(problems[:3])
         if len(problems) > 3:
             shown += f" (+{len(problems) - 3} more in the log)"
-        self.statusBar().showMessage(f"⚠ Layout restored with problems: {shown}", 20000)
+        return f"⚠ Layout restored with problems: {shown}"
 
     @staticmethod
     def _quarantine_session(path: str) -> str:

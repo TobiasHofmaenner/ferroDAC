@@ -7,7 +7,10 @@ in restore_problems(), kept verbatim in the exported layout, and every later ent
 (processors, routes) still restores. Anything that still escapes import_layout is
 caught by MainWindow.open_session, which first copies the saved file aside
 (``<path>.restore-failed-<stamp>``) and still requests the saved devices, so the
-following autosave cannot silently replace the only good copy.
+following autosave cannot silently replace the only good copy. Switching projects
+goes through the same containment and reporting (both the working-session and the
+named-layout branch), so _switch_project never raises and its 'Project: …' notice
+does not hide the warning.
 
 Offscreen Qt, a real MainWindow (the same construction as test_ui_smoke).
 """
@@ -179,5 +182,115 @@ def test_open_session_unexpected_failure_quarantines_and_requests_devices(
 
         w.open_session(path)                        # a second failure keeps BOTH copies
         assert len(glob.glob(path + ".restore-failed-*")) == 2
+    finally:
+        w.close()
+
+
+def _write_json(path, payload):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)
+
+
+def test_switch_project_keeps_restore_warning_visible(qapp):
+    """Switching into a project whose working session has a problem keeps the
+    warning in the status bar: the 'Project: …' notice must not replace it."""
+    w = _mainwindow(qapp)
+    try:
+        p = w._project_mgr.track(tempfile.mkdtemp(), "Exp")
+        _write_json(p.working_path, {
+            "version": 1, "devices": [], "dock": {},
+            "layout": {"panels": [dict(_CHART)], "processors": [dict(_FOREIGN)],
+                       "routes": {"dev/a": ["chart-9"]}}})
+        w._switch_project(p.id)
+        assert w._project_mgr.active.id == p.id
+        msg = w.statusBar().currentMessage()
+        assert "Layout restored with problems" in msg and "no_such_kind" in msg, msg
+        assert "Exp" in msg                                     # still names the project
+        assert _FOREIGN in w.dashboard.export_layout()["processors"]
+    finally:
+        w.close()
+
+
+def test_switch_project_named_layout_problems_are_reported(qapp):
+    """The named-layout branch (no working session yet) reports restore problems
+    the same way open_session does."""
+    w = _mainwindow(qapp)
+    try:
+        p = w._project_mgr.track(tempfile.mkdtemp(), "Named")
+        path = p.layout_path("Alpha")
+        _write_json(path, {"layout": {"panels": [dict(_CHART)],
+                                      "processors": [dict(_FOREIGN)],
+                                      "routes": {"dev/a": ["chart-9"]}}})
+        w._switch_project(p.id)
+        assert w._active_layout_path == path
+        assert "chart-9" in w.dashboard._routes["dev/a"]
+        msg = w.statusBar().currentMessage()
+        assert "Layout restored with problems" in msg and "no_such_kind" in msg, msg
+    finally:
+        w.close()
+
+
+def test_switch_project_named_layout_failure_is_contained(qapp):
+    """An import_layout failure on the named-layout branch never escapes
+    _switch_project: the file is quarantined, the layout still becomes the live
+    one, and the warning is shown."""
+    w = _mainwindow(qapp)
+    try:
+        p = w._project_mgr.track(tempfile.mkdtemp(), "Broken")
+        path = p.layout_path("Alpha")
+        _write_json(path, {"layout": {"panels": [dict(_CHART)],
+                                      "processors": "oops"}})   # not a list of dicts
+        with open(path, "rb") as fh:
+            original = fh.read()
+
+        w._switch_project(p.id)                     # must not raise
+
+        assert w._project_mgr.active.id == p.id
+        assert w._active_layout_path == path
+        copies = glob.glob(path + ".restore-failed-*")
+        assert len(copies) == 1, copies
+        with open(copies[0], "rb") as fh:
+            assert fh.read() == original            # byte-identical quarantine copy
+        msg = w.statusBar().currentMessage()
+        assert "Layout restored with problems" in msg, msg
+        assert os.path.basename(copies[0]) in msg
+    finally:
+        w.close()
+
+
+def test_switch_project_named_layout_unexpected_import_error(qapp, monkeypatch):
+    w = _mainwindow(qapp)
+    try:
+        p = w._project_mgr.track(tempfile.mkdtemp(), "Raises")
+        path = p.layout_path("Alpha")
+        _write_json(path, {"layout": {"panels": [dict(_CHART)]}})
+
+        def boom(*_a, **_k):
+            raise RuntimeError("unexpected import failure")
+
+        monkeypatch.setattr(w.dashboard, "import_layout", boom)
+        w._switch_project(p.id)                     # must not raise
+        assert w._active_layout_path == path
+        msg = w.statusBar().currentMessage()
+        assert "Layout restored with problems" in msg, msg
+        assert "unexpected import failure" in msg, msg
+        assert len(glob.glob(path + ".restore-failed-*")) == 1
+    finally:
+        w.close()
+
+
+def test_switch_project_non_object_working_session_does_not_raise(qapp):
+    """A working.json that is valid JSON but not a session object is reported as
+    unreadable instead of raising out of open_session into _switch_project."""
+    w = _mainwindow(qapp)
+    try:
+        p = w._project_mgr.track(tempfile.mkdtemp(), "ListFile")
+        _write_json(p.working_path, [])
+        assert w.open_session(p.working_path) != []           # a problem, not a raise
+        w._switch_project(p.id)                                # must not raise
+        assert w._active_layout_path == p.layout_path("Default")
+        msg = w.statusBar().currentMessage()
+        assert "could not open working.json" in msg, msg
     finally:
         w.close()
