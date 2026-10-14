@@ -863,11 +863,19 @@ class QMS200Device(BaseDevice):
     def _smooth(self, y: np.ndarray, ppa: float) -> np.ndarray:
         """Within-sweep boxcar: average the dense raw points over a window of
         `smooth_amu` (converted to points via the sweep density `ppa`). Reduces
-        per-point noise; kept under 1 u so the peaks aren't blurred."""
+        per-point noise; kept under 1 u so the peaks aren't blurred.
+
+        Edge-normalised: where the window runs past either end of the sweep it
+        averages only the points it covers (rather than zero padding), so the
+        first/last masses are not attenuated. `y` never holds NaN here
+        (_drain_scan keeps only _VALUE_RE matches), so no NaN handling."""
         w = int(round(self._smooth_amu * ppa))
         if w < 2 or w >= len(y):
             return y
-        return np.convolve(y, np.ones(w) / w, mode="same")
+        k = np.ones(w) / w
+        num = np.convolve(y, k, mode="same")
+        den = np.convolve(np.ones_like(y), k, mode="same")
+        return num / den
 
     def _normalize(self, trace: Trace, recompute: bool) -> Trace:
         """Scale the spectrum so its integral equals the reference pressure, so

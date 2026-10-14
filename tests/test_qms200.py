@@ -294,6 +294,26 @@ def test_smooth_spreads_a_spike_over_the_window_conserving_area():
     np.testing.assert_array_equal(dev._smooth(y[:5], 32.0), y[:5])   # w >= length
 
 
+def test_smooth_preserves_a_flat_sweep_at_the_edges():
+    # The boxcar is edge-normalised: a window truncated by the sweep's end averages
+    # only the points it covers, so the first/last masses are not pulled toward 0.
+    dev = _dev()
+    dev.write("smoothing", "0.5 u")                     # 0.5 u * 32/u: 16 points
+    s = dev._smooth(np.ones(500), 32.0)
+    assert s.shape == (500,)
+    np.testing.assert_allclose(s, 1.0, rtol=1e-12)
+
+
+def test_smooth_keeps_interior_identical_to_plain_boxcar():
+    dev = _dev()
+    dev.write("smoothing", "0.5 u")
+    w = 16
+    y = np.random.default_rng(8).normal(1e-9, 3e-10, 700)
+    plain = np.convolve(y, np.ones(w) / w, mode="same")
+    s = dev._smooth(y, 32.0)
+    np.testing.assert_allclose(s[w:-w], plain[w:-w], rtol=1e-12)
+
+
 # -- the sweep ------------------------------------------------------------------------ #
 
 def test_read_complete_sweep_end_to_end(clock):
