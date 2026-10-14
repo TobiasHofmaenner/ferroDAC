@@ -18,13 +18,22 @@ import numpy as np
 
 from .decimate import downsample as _downsample
 from .decimate import interleave as _interleave
-from .intervals import GAP_JOIN_EPS
+from .intervals import GAP_JOIN_EPS, GAP_MIN_S
 from .intervals import merge as _merge
 from .intervals import split_intervals as _split_intervals
+from .intervals import widen as _widen
 
 
 class RamTier:
-    """Adapts the live in-RAM HistoryBuffer to the tier protocol."""
+    """Adapts the live in-RAM HistoryBuffer to the tier protocol.
+
+    Reads cost O(log n + k) in the ring size n and the k samples returned (the
+    buffer slices its sorted per-key arrays by searchsorted), so a play tick's
+    few-sample read costs the same on a 1 kHz × 300 s ring as on a near-empty
+    one. Coverage is O(1) from the first/last ok sample; it takes one vectorized
+    pass over the ring only while a hole wider than GAP_MIN_S is live in it (or
+    the ring also holds failed readings). Failed readings (status != 0) are
+    never served."""
 
     def __init__(self, history):
         self.history = history
@@ -36,32 +45,31 @@ class RamTier:
         # Gap-aware: a plain (oldest, newest) span would advertise ONE continuous interval
         # over a 30 s–300 s outage that the store correctly split, and _merge would union the
         # store's split back into one → the chart draws a line across a real gap again. Split
-        # the RAM slice on the same dt rule so RAM and store agree (still one interval when
-        # the ring truly is continuous — no false breaks).
-        sp = self.history.span(series)
-        if not sp:
-            return []
-        ts = [t for (t, _v, s) in self.history.slice(series, sp[0], sp[1]) if s == 0]
-        return _split_intervals(np.asarray(ts, dtype="f8")) if ts else [sp]
+        # the ring's ok samples on the same dt rule so RAM and store agree (still one interval
+        # when the ring truly is continuous — no false breaks).
+        ext = self.history.ok_extent(series)
+        if ext is None:                                  # no ok sample: the span, if any
+            sp = self.history.span(series)
+            return [sp] if sp else []
+        first, last, max_step = ext
+        if max_step <= GAP_MIN_S:
+            # split_intervals never cuts at a step <= GAP_MIN_S, so the answer is one
+            # interval from the first/last ok sample — O(1), no pass over the ring.
+            return [_widen(first, last)]
+        # a hole wider than the floor is live in the ring (rare: for one RAM window after
+        # an outage) — the exact rule needs the cadence median, so split the ring's ok times
+        t, _v = self.history.ok_window(series, -np.inf, np.inf)
+        return _split_intervals(t)
 
     def query(self, series, t0, t1, max_points=2000):
-        pts = [(t, v) for (t, v, s) in self.history.slice(series, t0, t1) if s == 0]
-        if not pts:
-            return np.array([]), np.array([])
-        t = np.fromiter((p[0] for p in pts), dtype="f8", count=len(pts))
-        v = np.fromiter((p[1] for p in pts), dtype="f8", count=len(pts))
+        t, v = self.history.ok_window(series, t0, t1)
         if len(t) > max_points * 2:                      # denser than asked → bucket
             f = max(2, len(t) // max_points)
             return _interleave(*_downsample(t, v, v, f))
         return t, v
 
     def read_raw(self, series, t0, t1):                  # FULL-RES (replay/analysis)
-        pts = [(t, v) for (t, v, s) in self.history.slice(series, t0, t1) if s == 0]
-        if not pts:
-            return np.array([]), np.array([])
-        t = np.fromiter((p[0] for p in pts), dtype="f8", count=len(pts))
-        v = np.fromiter((p[1] for p in pts), dtype="f8", count=len(pts))
-        return t, v
+        return self.history.ok_window(series, t0, t1)
 
 
 class Resolver:
@@ -118,9 +126,10 @@ class Resolver:
         return _merge(ivs)
 
     def knows(self, series, local_only: bool = False) -> bool:
-        """Does ANY tier hold this series? An O(1) presence test (unlike coverage(), which now
-        materializes the RAM slice) for callers that only need a stored-vs-derived filter — a
-        near tier's cheap has() short-circuits before a remote tier's networked coverage()."""
+        """Does ANY tier hold this series? A cheap presence test (unlike coverage(), which
+        builds every tier's interval list) for callers that only need a stored-vs-derived
+        filter — a near tier's has() short-circuits before a remote tier's networked
+        coverage()."""
         for tier in self._tiers(local_only):
             has = getattr(tier, "has", None)
             if has is not None:

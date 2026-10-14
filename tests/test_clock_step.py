@@ -255,9 +255,8 @@ def test_history_future_stamp_bounded():
     t2 = t[-1] + 0.1 + np.arange(6000) * 0.1
     for i in range(0, 6000, 100):
         h.feed([Reading("d", "p", float(x), 3.0) for x in t2[i:i + 100]])
-    ring = h._data["d/p"]
-    assert len(ring) <= 3001
-    got = [e[0] for e in ring]
+    got = [e[0] for e in h.slice("d/p", -np.inf, np.inf)]
+    assert len(got) <= 3001
     assert got == sorted(got)
     assert h.span("d/p")[1] == float(t2[-1])
 
