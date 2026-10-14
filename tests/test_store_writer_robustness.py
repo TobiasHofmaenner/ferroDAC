@@ -91,6 +91,105 @@ def test_bad_reading_is_isolated_from_its_batch(tmp_path):
     assert st["errors"] == 1 and st["pending"] == 0 and st["failing_keys"] == []
 
 
+# -- failed readings are not data ------------------------------------------------
+def _trace_epochs(store, key):
+    """The epoch names the store lists for ``key`` (its source group's ``epochs``)."""
+    return list(store._source(key).attrs.get("epochs", []))
+
+
+def test_failed_trace_scans_skipped_and_no_epoch_roll(tmp_path):
+    """A failed sweep (status 1 with an all-NaN y on the driver's coarse
+    1-point-per-amu fallback axis, as QMS200's _empty() builds it) is not
+    persisted and does not roll the trace epoch: good, good, failed, good,
+    failed, good lands as ONE epoch of 4 finite scans, not 5 epochs with the
+    NaN scans in their own."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, clock=FakeClock())
+    good_x = np.linspace(1.0, 50.0, 200)
+    fail_x = np.linspace(1.0, 50.0, 50)
+    good = [i for i, ok in enumerate((1, 1, 0, 1, 0, 1)) if ok]
+    for i in range(6):
+        if i in good:
+            r = Reading("d", "spec", T0 + i, Trace(x=good_x, y=np.full(200, float(i))))
+        else:
+            r = Reading("d", "spec", T0 + i, Trace(x=fail_x, y=np.full(50, np.nan)), status=1)
+        w.feed([r])
+    assert w.flush_all() == []
+    assert _trace_epochs(store, "d/spec") == [f"{w._epoch}__t0"]
+    assert int(zarr_epoch(tmp_path / "store.zarr", "d/spec", f"{w._epoch}__t0").attrs["n"]) == 4
+    blocks = store.read_raw_trace("d/spec", T0 - 1, T0 + 10)
+    assert len(blocks) == 1
+    bt, by, bx = blocks[0]
+    assert bt.tolist() == [T0 + i for i in good]
+    assert np.isfinite(by).all() and by[:, 0].tolist() == [float(i) for i in good]
+    np.testing.assert_array_equal(bx, good_x)
+    assert w.stats()["skipped_failed"] == 2
+
+
+def test_all_nan_trace_with_status_0_skipped(tmp_path):
+    """A scan with no finite bin carries no data even when its status is 0:
+    nothing is persisted (not even the source) and it is counted as skipped."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, clock=FakeClock())
+    x = np.linspace(1.0, 50.0, 16)
+    w.feed([Reading("d", "spec", T0, Trace(x=x, y=np.full(16, np.nan)))])
+    assert w.flush_all() == []
+    assert store.sources() == []
+    assert store.read_raw_trace("d/spec", T0 - 1, T0 + 10) == []
+    st = w.stats()
+    assert st["skipped_failed"] == 1 and st["pending_scans"] == 0 and st["errors"] == 0
+
+
+def test_all_nan_status_0_scan_on_other_axis_rolls_no_epoch(tmp_path):
+    """The no-finite-bin check runs BEFORE the axis comparison: an all-NaN
+    status-0 scan on a different (coarse) axis between two good scans on the
+    same axis leaves _trace_x/_trace_gen untouched, so both good scans land in
+    ONE epoch instead of rolling to a new one and back."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, clock=FakeClock())
+    axis_a = np.linspace(1.0, 50.0, 200)
+    axis_b = np.linspace(1.0, 50.0, 50)
+    w.feed([Reading("d", "spec", T0, Trace(x=axis_a, y=np.full(200, 1.0)))])
+    w.feed([Reading("d", "spec", T0 + 1, Trace(x=axis_b, y=np.full(50, np.nan)))])
+    w.feed([Reading("d", "spec", T0 + 2, Trace(x=axis_a, y=np.full(200, 2.0)))])
+    assert w.flush_all() == []
+    assert _trace_epochs(store, "d/spec") == [f"{w._epoch}__t0"]
+    assert int(zarr_epoch(tmp_path / "store.zarr", "d/spec", f"{w._epoch}__t0").attrs["n"]) == 2
+    assert w.stats()["skipped_failed"] == 1
+    assert w._trace_gen["d/spec"] == 0
+
+
+def test_partially_nan_trace_persisted(tmp_path):
+    """A status-0 scan with SOME finite bins is data: it is persisted as it is,
+    NaN bins included."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, clock=FakeClock())
+    x = np.linspace(1.0, 50.0, 16)
+    y = np.arange(16, dtype="f8")
+    y[5] = np.nan
+    w.feed([Reading("d", "spec", T0, Trace(x=x, y=y))])
+    assert w.flush_all() == []
+    blocks = store.read_raw_trace("d/spec", T0 - 1, T0 + 10)
+    assert len(blocks) == 1
+    bt, by, _bx = blocks[0]
+    assert bt.tolist() == [T0]
+    np.testing.assert_array_equal(by[0], y)               # NaN bin kept (NaN == NaN here)
+    assert np.isnan(by[0, 5]) and w.stats()["skipped_failed"] == 0
+
+
+def test_scalar_status_nonzero_skipped_even_if_finite(tmp_path):
+    """status != 0 means a failed read: a finite value with a non-zero status is
+    not persisted (the RAM tier hides it too) and is counted as skipped."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, clock=FakeClock())
+    w.feed([Reading("d", "a", T0, 3.0, status=1)])
+    assert w.flush_all() == []
+    assert store.sources() == []
+    assert _rows(store, "d/a") == ([], [])
+    st = w.stats()
+    assert st["skipped_failed"] == 1 and st["pending"] == 0 and st["errors"] == 0
+
+
 # -- a failing store -------------------------------------------------------------
 class FlakyStore:
     """A real ZarrStore whose ``append`` / ``append_trace`` raise ``OSError`` for

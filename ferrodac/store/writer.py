@@ -8,6 +8,12 @@ arrives so you can scroll back past the RAM ring, survive a restart, and
 on disk. Recording stays a separate concern (it pins a span + materialises CSV
 over the marked area); this just never loses the raw.
 
+A failed reading is not data and is never persisted: a reading with status != 0
+(even with a finite value), a non-finite scalar, or a trace scan with no finite
+bin. Failed scans are dropped before the axis comparison, so a driver's fallback
+axis on a failed sweep rolls no trace epoch. A scan with some NaN bins and
+status 0 is data and is persisted as it is.
+
 A store failure is isolated per source: the failing source's samples stay
 pending (oldest first, tagged with their epoch) and are retried with
 exponential backoff, while every other source keeps flushing. The retry is
@@ -77,9 +83,10 @@ class StoreWriter:
         #                                  from the GUI thread; captured at flush time)
         self._device_written: dict = {}  # device_id -> last snapshot persisted (to diff)
         # Counters for stats(). errors: failed store appends plus readings feed()
-        # could not ingest; dropped: samples/scans discarded by the pending cap.
-        # skipped_failed, clock_steps and ooo_dropped are reserved for a failed-reading
-        # filter and a clock-step policy in _ingest; nothing increments them yet.
+        # could not ingest; dropped: samples/scans discarded by the pending cap;
+        # skipped_failed: failed readings not persisted (status != 0, or a trace
+        # scan with no finite value). clock_steps and ooo_dropped are reserved for
+        # a clock-step policy in _ingest; nothing increments them yet.
         self.errors = 0
         self.dropped = 0
         self.skipped_failed = 0
@@ -203,6 +210,9 @@ class StoreWriter:
     def _ingest(self, r, now) -> None:
         if getattr(r, "partial", False):
             return                               # preview frame — only complete scans
+        if getattr(r, "status", 0) != 0:
+            self.skipped_failed += 1             # status != 0 is a failed read, never
+            return                               # data, even with a finite value
         v = r.value
         if isinstance(v, Trace):
             self._feed_trace(r.key, r.t, v, now)
@@ -211,11 +221,10 @@ class StoreWriter:
         if v is None:
             return                               # complex/text/image/timedelta: no scalar
         if not np.isfinite(v):
-            return                               # a failed read (devices emit NaN with
-        #                                          status≠0) is NOT data: NaN in `v` poisons
-        #                                          min/max rollup buckets, and the RAM tier
-        #                                          already drops these — absence (a coverage
-        #                                          gap) is the one representation of "no data"
+            return                               # a non-finite value is NOT data: NaN in
+        #                                          `v` poisons min/max rollup buckets —
+        #                                          absence (a coverage gap) is the one
+        #                                          representation of "no data"
         key, t, ep = r.key, float(r.t), self._epoch
         dq = self._pend.get(key)
         if dq is None:
@@ -255,6 +264,11 @@ class StoreWriter:
         x = np.asarray(trace.x, dtype="f8")
         if len(x) == 0:
             return
+        y = np.asarray(trace.y, dtype="f8")
+        if y.size == 0 or not np.isfinite(y).any():
+            self.skipped_failed += 1             # a failed sweep (no finite bin) is not
+            return                               # data; checked before the axis compare
+        #                                          so its fallback axis rolls no epoch
         last = self._trace_x.get(key)
         # A new config-epoch ONLY on a MEANINGFUL axis change (shape, or values
         # beyond tolerance). Real instruments (RGA) jitter the swept axis by tiny
@@ -267,8 +281,7 @@ class StoreWriter:
         dq = self._tpend.get(key)
         if dq is None:
             dq = self._tpend[key] = deque()
-        dq.append((f"{self._epoch}__t{self._trace_gen[key]}", float(t), x,
-                   np.asarray(trace.y, dtype="f8")))
+        dq.append((f"{self._epoch}__t{self._trace_gen[key]}", float(t), x, y))
         if len(dq) > self._max_scans:            # only while its appends keep failing
             if key not in self._dropping:
                 self._dropping.add(key)
