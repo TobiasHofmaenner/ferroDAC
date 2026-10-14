@@ -14,8 +14,10 @@ third-party author wouldn't know to do):
     holds around each call). A driver never needs its own I/O lock — one device,
     one thread of hardware access at a time. Set ``serialize_io = False`` only if
     a driver deliberately manages its own concurrency.
-  * These run on acquisition / config worker threads, **never the GUI thread** —
-    so they must be Qt-free (never touch a QObject).
+  * These run on worker threads (the acquisition poll thread; the device's lane,
+    core.devicelane, on which the manager runs that device's writes, connect and
+    disconnect one at a time, in order), **never the GUI thread** — so they must
+    be Qt-free (never touch a QObject).
   * ``_throttle(key, interval)`` is the platform's reconnect/back-off helper: it
     returns True at most once per ``interval`` seconds for a given key, so a
     driver's link-reopen (or any retry) is rate-limited without a hand-rolled
@@ -287,8 +289,10 @@ class BaseDevice(Device):
             value = self._coerce(schema, value)
         with self._guard():                  # serialized with _read/_connect
             self._write(schema, value)
-        if schema.kind != SinkKind.ACTION:
-            self._sink_values[sink_id] = value
+            # cached INSIDE the guard: a writer descheduled after releasing it could
+            # otherwise overwrite a later write's value with its older one
+            if schema.kind != SinkKind.ACTION:
+                self._sink_values[sink_id] = value
 
     def set_rate_hz(self, hz: float) -> None:
         if self._rate is None or self._rate.mode != RateMode.SETTABLE:
@@ -321,6 +325,11 @@ class BaseDevice(Device):
             return CheckResult(False, f"Connection failed: {exc}")
         n = len(self._sources)
         return CheckResult(True, f"Connected · {n} source{'' if n == 1 else 's'}.", n)
+
+    def sink_schema(self, sink_id: str) -> Optional[Sink]:
+        """The declared Sink for ``sink_id``, or None. The DeviceManager reads its
+        kind to decide how a pending write to it may merge (core.devicelane)."""
+        return self._sink_schema(sink_id)
 
     def _sink_schema(self, sink_id: str) -> Optional[Sink]:
         for s in self._sinks:
