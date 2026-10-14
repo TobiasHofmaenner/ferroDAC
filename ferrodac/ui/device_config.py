@@ -160,8 +160,9 @@ class PythonDeviceConfigWidget(DeviceConfigWidget):
     edits the code in a real multi-line editor.
 
     "Save & reload" commits the buffer via ``controller.set_option("code", …)`` — which
-    recompiles/hot-swaps the code on the device (async_config). "Check / run once" runs
-    the device's ``check()`` (poll once on the SAVED code) and shows the ``CheckResult``.
+    recompiles/hot-swaps the code on the device (on its lane, off the GUI thread).
+    "Check / run once" runs the device's ``check()`` (poll once on the SAVED code) and
+    shows the ``CheckResult``.
     ``last_error`` from the descriptor is surfaced so a compile/poll failure is visible
     without opening the log. ``refresh`` never clobbers an in-progress edit: it only
     resets the buffer when the editor isn't focused (so the LLM/config_set path and

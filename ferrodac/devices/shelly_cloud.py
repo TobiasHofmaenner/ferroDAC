@@ -19,8 +19,8 @@ temp/humidity sensor just works. Live values then come from ``/device/all_status
 the WHOLE account in ONE request, cached per poll cycle — which keeps us well under
 the cloud's ~1 req/s global rate limit regardless of sensor count.
 
-Enumeration is a couple of (deliberately spaced) network calls, so ``async_config``
-runs it off the GUI thread — configuring the account never freezes the UI.
+Enumeration is a couple of (deliberately spaced) network calls; the manager never
+applies an option on the GUI thread, so configuring the account never freezes the UI.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ class ShellyCloud(BaseDevice):
 
     driver = "shelly_cloud"
     discoverable = True
-    async_config = True             # set_option enumerates over the network — keep it off the GUI thread
+    async_config = True             # no effect (see Device.async_config)
 
     def __init__(self) -> None:
         self._cache: dict = {}          # {device_id: status} — whole account, one cycle

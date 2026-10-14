@@ -6,8 +6,10 @@ platform now guarantees — Qt-free, so they run in the fast CI gate.
 """
 import threading
 
+import pytest
+
 from ferrodac.core.base import BaseDevice
-from ferrodac.core.device import Interface, Sink, SinkKind, Source
+from ferrodac.core.device import Interface, Option, Sink, SinkKind, Source
 
 
 class _Dev(BaseDevice):
@@ -169,3 +171,23 @@ def test_sink_cache_cannot_go_stale_after_guard_release():
     tb.join(5)
     assert not ta.is_alive() and not tb.is_alive()
     assert dev._sink_values["sp"] == 2.0  # the last write to complete wins
+
+
+def test_set_option_rolls_back_on_failure():
+    """set_option stores the value before _on_option runs (drivers read it there), and
+    puts the previous value back when _on_option raises."""
+    seen: list = []
+    dev = _Dev(options=[Option("mode", "Mode", kind="text", value="a")])
+
+    def _on_option(key, value):
+        seen.append(dev._option_values[key])
+        if value == "bad":
+            raise RuntimeError("refused")
+    dev._on_option = _on_option
+
+    dev.set_option("mode", "b")
+    assert dev._option_values["mode"] == "b"
+    with pytest.raises(RuntimeError, match="refused"):
+        dev.set_option("mode", "bad")
+    assert dev._option_values["mode"] == "b"           # rolled back to the old value
+    assert seen == ["b", "bad"]                         # the new value, during _on_option

@@ -343,16 +343,29 @@ class BaseDevice(Device):
 
     # -- configuration --------------------------------------------------------
     def set_option(self, key: str, value) -> None:
+        """Set option ``key`` (an unknown key, or a value outside its choices, is
+        ignored). The value is stored BEFORE ``_on_option`` runs, since drivers read
+        it there; if ``_on_option`` raises, the previous value is put back and the
+        exception propagates. Only the stored value is rolled back, not any state
+        the driver derived from it before raising."""
         for o in self._options:
             if o.key == key:
                 if o.choices and value not in [c[0] for c in o.choices]:
                     return
+                old = self._option_values.get(key, o.value)
                 self._option_values[key] = value
-                self._on_option(key, value)
+                try:
+                    self._on_option(key, value)
+                except Exception:
+                    self._option_values[key] = old
+                    raise
                 return
 
     def _on_option(self, key: str, value) -> None:
-        """Hook: react to an option change (e.g. reconfigure hardware)."""
+        """Hook: react to an option change (e.g. reconfigure hardware). The manager
+        never calls set_option on the GUI thread (a UI change or a restore runs on the
+        device's lane). Raise to refuse the change: set_option then restores the
+        previous value."""
 
     def check(self) -> CheckResult:
         """Connect (if needed) and report the source count — a generic "is it

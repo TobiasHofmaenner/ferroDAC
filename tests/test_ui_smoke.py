@@ -2694,7 +2694,7 @@ def test_session_file_has_no_secret(qapp, make_window):
         assert _process_until(qapp, lambda: dev.status.value == "connected")
         w.manager.set_option(dev.instance_id, "server", "eu.example")
         w.manager.set_option(dev.instance_id, "key", "S3CRET")
-        assert dev.describe().options[1].value == "S3CRET"
+        assert _process_until(qapp, lambda: dev.describe().options[1].value == "S3CRET")
         path = os.path.join(tempfile.mkdtemp(), "layouts", "Secret.json")
         w._write_session(path)
         with open(path, encoding="utf-8") as fh:

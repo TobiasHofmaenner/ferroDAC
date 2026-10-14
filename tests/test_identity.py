@@ -130,7 +130,8 @@ def test_layout_from_another_machine_keeps_the_local_uuid(qapp, tmp_path):
 
 def test_layout_from_another_machine_configures_an_active_device(qapp, tmp_path):
     """The PSU is already active under B's uuid when A's layout opens: the foreign
-    uuid resolves to it through the alias, so A's saved rate applies at once."""
+    uuid resolves to it through the alias, so the entry resolves at once and A's
+    saved rate is applied (on the device's lane)."""
     reg_a = DeviceRegistry()
     devices = _layout_from_machine_a(reg_a)
     reg_b = DeviceRegistry()
@@ -138,7 +139,10 @@ def test_layout_from_another_machine_configures_an_active_device(qapp, tmp_path)
     dev = FakePowerSupply.discover()[0]
     dev.set_uuid(reg_b.register(dev.fingerprint, friendly=dev.name))
     mgr._active[dev.instance_id] = dev
-    mgr.request_devices(devices)
-    assert mgr._pending == {}
-    assert dev._rate_hz == 2.0
-    assert reg_b.uuid_for(dev.fingerprint) == dev.uuid
+    try:
+        mgr.request_devices(devices)
+        assert mgr._pending == {}
+        assert _spin(qapp, lambda: dev._rate_hz == 2.0)
+        assert reg_b.uuid_for(dev.fingerprint) == dev.uuid
+    finally:
+        mgr.stop()
