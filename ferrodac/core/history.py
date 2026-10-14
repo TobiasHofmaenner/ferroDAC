@@ -2,8 +2,9 @@
 
 The data plane's hot tier (in RAM): it lets a chart redraw on demand and lets
 Record reach *backwards* (pre-roll) when the start marker is dragged before the
-moment Record was pressed. Image/non-numeric values are skipped — this is the
-scalar history, not a frame store.
+moment Record was pressed. Values are stored as plain floats (`scalar_value`:
+bools as 0/1, numpy scalars converted); image/trace/text/complex values are
+skipped — this is the scalar history, not a frame store.
 
 Thread-safe (DESIGN §21.2): `feed` runs on the engine drain while `slice`/`span`
 are read from resolver worker threads — a deque iterated during a cross-thread
@@ -16,6 +17,8 @@ from __future__ import annotations
 import threading
 from collections import deque
 
+from .reading import scalar_value
+
 
 class HistoryBuffer:
     def __init__(self, window_s: float = 300.0):
@@ -26,12 +29,13 @@ class HistoryBuffer:
     def feed(self, batch) -> None:
         with self._lock:
             for r in batch:
-                if not isinstance(r.value, (int, float)):
+                v = scalar_value(r.value)
+                if v is None:
                     continue
                 dq = self._data.get(r.key)
                 if dq is None:
                     dq = self._data[r.key] = deque()
-                dq.append((r.t, r.value, r.status))
+                dq.append((r.t, v, r.status))
                 cutoff = r.t - self._window
                 while dq and dq[0][0] < cutoff:
                     dq.popleft()
