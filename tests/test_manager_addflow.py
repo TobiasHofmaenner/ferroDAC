@@ -6,7 +6,7 @@ All headless: a session QApplication only, no MainWindow. Pins:
     through _available, which the discovery worker owns and would purge);
   * it onboards a data-plane uuid, and with user=True emits device_added (the
     curate trigger); user=False (a startup restore) stays silent;
-  * the worker then connects + starts streaming on the engine;
+  * the device's lane then connects + starts streaming on the engine;
   * remove() calls the device's on_forget() cleanup hook (so a removed source's
     saved def can't come back on restart) and is safe on drivers that lack it;
   * a user's rename is kept per machine in the registry and re-applied when the
@@ -68,8 +68,12 @@ def _spin(app, cond, timeout=5.0):
 
 
 def _settle(app, *mgrs):
-    """Let every manager's connect/stop workers finish (never drop a running QThread)."""
-    assert _spin(app, lambda: all(not m._workers for m in mgrs))
+    """Let every manager's queued device work (connect/disconnect) finish: a no-op
+    op submitted behind it on each device lane completes only after it (FIFO)."""
+    from ferrodac.core.devicelane import LaneOp
+    marks = [lane.submit(LaneOp("check", run=lambda op: None))
+             for m in mgrs for lane in list(m._lanes.values())]
+    assert _spin(app, lambda: all(op.done.is_set() for op in marks))
 
 
 def test_add_user_device_injects_active_and_curates(qapp):

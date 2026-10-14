@@ -1521,10 +1521,10 @@ class Dashboard(QObject):
             self._apply_derived(proc, t, out, live_origin)
 
     def _apply_derived(self, proc, t, out, live_origin: bool = False) -> None:
-        """GUI thread: publish a processor's derived outputs onto the pipeline bus
-        and, if they may drive control, write them to their routed device sinks
-        (manager.write creates QThreads → must be the GUI thread, so this is never
-        called off it).
+        """GUI thread (never called off it): publish a processor's derived outputs
+        onto the pipeline bus and, if they may drive control, write them to their
+        routed device sinks (manager.write only queues each on the device's ordered
+        lane, core.devicelane, and returns at once).
 
         Control is live-only: written only when the input was live (`live_origin`)
         AND the timeline still follows live NOW. Judged here, at apply time, so a

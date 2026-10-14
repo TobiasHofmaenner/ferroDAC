@@ -1,4 +1,5 @@
-"""DeviceManager — background discovery + available/active device state."""
+"""DeviceManager — background discovery + available/active device state. The work
+it runs on a device goes through that device's ordered lane (core.devicelane)."""
 
 from __future__ import annotations
 
@@ -9,12 +10,14 @@ import os
 import sys
 import threading
 import time
-from typing import Callable, Sequence
+from functools import partial
+from typing import Sequence
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QObject, QThread, Signal
 
 from .device import Device, DeviceDescriptor, SinkKind
+from .devicelane import MERGE_NONE, MERGE_SETPOINT, MERGE_TAIL, DeviceLane, LaneOp
 from .identity import DeviceRegistry, Fingerprint
 from .secretstore import SecretStore
 
@@ -73,34 +76,21 @@ class _DiscoveryWorker(QThread):
                         exc_info=True)
 
 
-class _OpWorker(QThread):
-    done = Signal()
-    failed = Signal(str)
-
-    def __init__(self, fn: Callable[[], None], parent=None):
-        super().__init__(parent)
-        self._fn = fn
-
-    def run(self) -> None:
-        try:
-            self._fn()
-            self.done.emit()
-        except Exception as exc:
-            self.failed.emit(str(exc))
-
-
-# QThreads that outlived shutdown's bounded waits (a probe hung on a dead serial
-# port, a cloud call mid-timeout). Destroying a RUNNING QThread is a qFatal abort
-# ("QThread: Destroyed while thread is still running") — the app "crashed on exit"
-# whenever a device call ran long. Parked threads are kept alive here and reaped
-# at interpreter exit. Only DeviceManager.stop() parks, after its own bounded waits
-# on the device work, so the reap (and any forced exit) always comes after stop()
-# has waited that work out. The reap is BOUNDED: _REAP_TIMEOUT_S seconds in total (env
+# Threads that outlived shutdown's bounded waits (a probe hung on a dead serial
+# port, a cloud call mid-timeout): the discovery QThread, or a device lane's Python
+# thread. Destroying a RUNNING QThread is a qFatal abort ("QThread: Destroyed while
+# thread is still running") — the app "crashed on exit" whenever a device call ran
+# long; a lane thread is a daemon, which the interpreter would cut off mid-I/O. Parked
+# threads are kept here and reaped at interpreter exit (a QThread waited, a Python
+# thread joined). Only DeviceManager.stop() parks, after its own bounded waits on the
+# device work, so the reap (and any forced exit) always comes after stop() has waited
+# that work out. The reap is BOUNDED: _REAP_TIMEOUT_S seconds in total (env
 # FERRODAC_REAP_TIMEOUT_S, a finite number >= 0, default 15) across all parked threads,
-# each wait() call clamped to _MAX_WAIT_MS. If any is still running after that, the
-# reaper logs the stuck threads, dumps every thread's traceback (faulthandler, to the
-# crash log ferrodac.diagnostics keeps open, else to stderr; the windowed build has
-# no stderr), flushes logging and force-exits the process with exit code 3
+# each wait() call clamped to _MAX_WAIT_MS (each join() to threading.TIMEOUT_MAX). If
+# any is still running after that, the reaper logs the stuck threads, dumps every
+# thread's traceback (faulthandler, to the crash log ferrodac.diagnostics keeps open,
+# else to stderr; the windowed build has no stderr), flushes logging and force-exits
+# the process with exit code 3
 # (_EXIT_REAP_FORCED: forced exit, a parked thread did not finish) rather than
 # hanging forever or aborting in Qt.
 _parked: list = []
@@ -130,23 +120,32 @@ _EXIT_REAP_FORCED = 3   # process exit code: forced exit, parked thread did not 
 
 
 def _park_thread(t) -> None:
+    """Keep ``t`` for the exit reaper: a QThread (dropped again when it finishes) or
+    a threading.Thread, i.e. a device lane's (the reaper just joins it)."""
     log.warning("thread %s outlived shutdown — parked for exit reaping", t)
     _parked.append(t)
-    t.finished.connect(lambda t=t: _parked.remove(t) if t in _parked else None)
+    if not isinstance(t, threading.Thread):
+        t.finished.connect(lambda t=t: _parked.remove(t) if t in _parked else None)
 
 
 def _reap_parked() -> None:
     """atexit: wait for the parked threads within one shared _REAP_TIMEOUT_S budget
-    (each wait() call at most _MAX_WAIT_MS); if any is still running, log it, dump
-    all tracebacks (crash log, else stderr) and os._exit(3)."""
+    (a QThread's wait() call at most _MAX_WAIT_MS, a threading.Thread joined); if any
+    is still running, log it, dump all tracebacks (crash log, else stderr) and
+    os._exit(3)."""
     if not _parked:
         return
     deadline = time.monotonic() + _REAP_TIMEOUT_S
     stuck = []
     for t in list(_parked):
-        left_ms = min(max(0, int((deadline - time.monotonic()) * 1000)), _MAX_WAIT_MS)
+        left_s = max(0.0, deadline - time.monotonic())
         try:
-            if not t.wait(left_ms):
+            if isinstance(t, threading.Thread):
+                t.join(min(left_s, threading.TIMEOUT_MAX))
+                finished = not t.is_alive()
+            else:
+                finished = t.wait(min(int(left_s * 1000), _MAX_WAIT_MS))
+            if not finished:
                 stuck.append(t)
         except Exception:                # noqa: BLE001 — never block exit on a broken thread
             pass
@@ -198,6 +197,8 @@ class DeviceManager(QObject):
     device_prompt_withdrawn = Signal(str)  # a device RESOLVED one of its own prompts (its
     #                                 front panel / another transport, by prompt id) — the app
     #                                 retires it from the inbox, no answer (core.interaction).
+    _op_result = Signal(object, object)  # internal: (DeviceLane, LaneOp | None) — a lane op
+    #                                 finished (or the lane closed); queued to the GUI thread
     saved_outputs_pending = Signal(str)  # a session restore REMEMBERED a device's saved sink
     #                                 values (instance_id). They are never written on restore;
     #                                 the UI lists the ones that differ (saved_outputs) and
@@ -223,7 +224,13 @@ class DeviceManager(QObject):
         self._discoverable = [d for d in drivers if getattr(d, "discoverable", False)]
         self._available: dict[str, Device] = {}
         self._active: dict[str, Device] = {}
-        self._workers: list[_OpWorker] = []
+        # One ordered lane per device (core.devicelane), keyed by instance_id; a lane
+        # replaced by a new device object under the same id drains in _retiring until
+        # it reports closed. Available-only devices share _misc_lane.
+        self._lanes: dict[str, DeviceLane] = {}
+        self._retiring: dict[str, list[DeviceLane]] = {}
+        self._lanes_lock = threading.Lock()
+        self._misc_lane = DeviceLane(None, self._deliver, name="misc")
         self._engine = engine
         self._registry = registry if registry is not None else DeviceRegistry()
         # secret-kind option values (auth keys) live here, never in a session: the
@@ -244,6 +251,7 @@ class DeviceManager(QObject):
         # thread, the re-emit always runs on the manager's own (GUI) thread.
         from qtpy.QtCore import Qt as _Qt
         self._marshal.connect(lambda sig: sig.emit(), _Qt.QueuedConnection)
+        self._op_result.connect(self._on_op_result, _Qt.QueuedConnection)
 
     def _emit_gui(self, sig) -> None:
         """Emit a public signal FROM ANY THREAD, delivered on the manager's own
@@ -281,9 +289,19 @@ class DeviceManager(QObject):
                 d.disconnect()
             except Exception:
                 pass
-        for w in list(self._workers):
-            if not w.wait(2000):
-                _park_thread(w)          # a wedged device call — park it, don't abort
+        # Close every lane: each runs what it already holds, then its thread exits at
+        # once (no idle wait). One still busy after 2 s is a wedged device call —
+        # park its thread for the exit reaper rather than cut it off mid-I/O.
+        with self._lanes_lock:
+            lanes = list(self._lanes.values())
+            lanes += [lane for old in self._retiring.values() for lane in old]
+        lanes.append(self._misc_lane)
+        for lane in lanes:
+            lane.close()
+        for lane in lanes:
+            t = lane.thread
+            if not lane.join(2.0) and t is not None:
+                _park_thread(t)
 
     # -- discovery merge -----------------------------------------------------
     def _merge_found(self, found: list) -> None:
@@ -352,12 +370,13 @@ class DeviceManager(QObject):
         if user:
             self.device_added.emit(instance_id)
 
-        def _connect_and_stream():
+        def _connect_and_stream(_op):
             device.connect()
             if self._engine is not None:
                 self._engine.start_device(device)
 
-        self._run_async(_connect_and_stream, on_finished=self.active_changed.emit)
+        # on the device's lane; active_changed when done (_on_op_result)
+        self._lane_for(device).submit(LaneOp("connect", run=_connect_and_stream))
 
     def add_user_device(self, device, *, user: bool = True) -> None:
         """Activate a device the APP minted itself (a Python device, or any
@@ -383,12 +402,13 @@ class DeviceManager(QObject):
         if user:
             self.device_added.emit(iid)
 
-        def _connect_and_stream():
+        def _connect_and_stream(_op):
             device.connect()
             if self._engine is not None:
                 self._engine.start_device(device)
 
-        self._run_async(_connect_and_stream, on_finished=self.active_changed.emit)
+        # on the device's lane; active_changed when done (_on_op_result)
+        self._lane_for(device).submit(LaneOp("connect", run=_connect_and_stream))
 
     def remove(self, instance_id: str) -> None:
         device = self._active.pop(instance_id, None)
@@ -410,30 +430,26 @@ class DeviceManager(QObject):
             except Exception:               # noqa: BLE001 — cleanup must not block removal
                 log.exception("on_forget failed for %s", instance_id)
 
-        def _stop_and_disconnect():
+        def _stop_and_disconnect(_op):
             if self._engine is not None:
                 self._engine.stop_device(device)
             device.disconnect()
 
-        self._run_async(_stop_and_disconnect)
+        # on the device's lane: after the work already queued for it
+        self._lane_for(device).submit(LaneOp("disconnect", run=_stop_and_disconnect))
 
     # -- sinks (control) -----------------------------------------------------
     def write(self, instance_id: str, sink_id: str, value=None, silent: bool = False) -> None:
-        """Write to a device sink (off-thread). `silent` skips the active_changed
-        refresh — used for high-rate routed writes (the UI polls values on tick)."""
+        """Write to a device sink: queued on the device's lane, so this returns at once
+        and the writes to one device run in the order issued, on one thread. While
+        the device is busy a newer setpoint replaces a pending one for the same sink,
+        and a toggle/enum write merges only into the queue's tail (core.devicelane).
+        When it has run, active_changed is emitted unless `silent` (high-rate routed
+        writes: the UI polls values on tick); see _on_op_result."""
         device = self._active.get(instance_id)
         if device is None:
             return
-
-        def _finished():
-            if not silent:
-                self.active_changed.emit()
-            # A σ-model re-declaration (e.g. Keithley range) rides even SILENT writes,
-            # so its change-log entry is captured without a full active_changed rebuild.
-            if device.take_provenance_dirty():
-                self.provenance_changed.emit()
-
-        self._run_async(lambda: device.write(sink_id, value), on_finished=_finished)
+        self._lane_for(device).submit(self._write_op(device, sink_id, value, silent=silent))
 
     def write_sync(self, instance_id: str, sink_id: str, value=None) -> "tuple[bool, str]":
         """Synchronous sink write returning (ok, detail) — the control plane's remote
@@ -504,9 +520,12 @@ class DeviceManager(QObject):
             self.available_changed.emit()
 
         if getattr(device, "async_config", False):
-            # set_option may block (cloud enumeration) — apply it off the GUI thread,
-            # then refresh once the worker reports back on the GUI thread.
-            self._run_async(lambda: device.set_option(key, value), on_finished=_changed)
+            # set_option may block (cloud enumeration) — apply it on the device's lane
+            # (the shared one for a device that is not active), then refresh on the
+            # GUI thread once it has run (_on_op_result: active + available changed).
+            self._lane_for_config(instance_id, device).submit(
+                LaneOp("option", key=key, value=value,
+                       run=lambda _op: device.set_option(key, value)))
         else:
             device.set_option(key, value)
             _changed()
@@ -520,12 +539,9 @@ class DeviceManager(QObject):
         if device is None:
             on_result(CheckResult(False, "Device not found."))
             return
-        box = {}
-        self._run_async(
-            lambda: box.__setitem__("r", device.check()),
-            on_finished=lambda: on_result(box.get("r")
-                                          or CheckResult(False, "Check failed.")),
-        )
+        self._lane_for_config(instance_id, device).submit(LaneOp(
+            "check", run=lambda _op: device.check(),
+            on_done=lambda op: on_result(op.result or CheckResult(False, "Check failed."))))
 
     def rename(self, instance_id: str, name: str) -> None:
         """Rename a device. The name is kept per machine in the registry (when the
@@ -683,7 +699,8 @@ class DeviceManager(QObject):
         # already offloads it; this session-restore / discovery resolve path did NOT,
         # so a Shelly with bad creds froze the UI ~2 s on every discovery tick (watchdog).
         if getattr(device, "async_config", False):
-            self._run_async(apply, on_finished=self.active_changed.emit)
+            # on the device's lane, so after its connect; active_changed when done
+            self._lane_for(device).submit(LaneOp("restore", run=lambda _op: apply()))
         else:
             apply()
             self.active_changed.emit()
@@ -753,8 +770,9 @@ class DeviceManager(QObject):
 
     def apply_saved_outputs(self, instance_id: str, sink_ids=None, on_result=None) -> None:
         """Write this device's saved outputs (saved_outputs(), limited to ``sink_ids``
-        when given) on ONE worker thread, sequentially in that order. Every write is
-        attempted; a failure does not stop the later ones. On the GUI thread when done:
+        when given) as ONE op on the device's lane, after the work already queued for
+        it, sequentially in that order. Every write is attempted; a failure does not
+        stop the later ones. On the GUI thread when done:
         emit active_changed (and provenance_changed if the device re-declared a σ
         model), drop the successfully written ids (a failed one stays pending, so it
         can be retried or discarded), then call ``on_result([(sink_id, ok, msg)])``.
@@ -772,7 +790,7 @@ class DeviceManager(QObject):
         key = self._saved_key(device, instance_id)
         results: list[tuple] = []
 
-        def _write_all():
+        def _write_all(_op):
             for sid, value in writes:
                 try:
                     device.write(sid, value)
@@ -781,8 +799,8 @@ class DeviceManager(QObject):
                 else:
                     results.append((sid, True, ""))
 
-        def _finished():
-            self.active_changed.emit()
+        def _finished(_op):
+            # _on_op_result has emitted active_changed (a 'restore' op) just before this
             if device.take_provenance_dirty():
                 self.provenance_changed.emit()
             pending = self._saved_outputs.get(key)
@@ -797,7 +815,7 @@ class DeviceManager(QObject):
             if on_result is not None:
                 on_result(list(results))
 
-        self._run_async(_write_all, on_finished=_finished)
+        self._lane_for(device).submit(LaneOp("restore", run=_write_all, on_done=_finished))
 
     def discard_saved_outputs(self, instance_id: str) -> None:
         """Forget the saved outputs remembered for this device, writing nothing."""
@@ -821,17 +839,93 @@ class DeviceManager(QObject):
         cameras to start/stop, DESIGN §9). Read-only snapshot."""
         return list(self._active.values())
 
-    # -- helpers -------------------------------------------------------------
-    def _run_async(self, fn: Callable[[], None], on_finished=None) -> None:
-        worker = _OpWorker(fn)
+    # -- device lanes (core.devicelane) ---------------------------------------
+    def _lane_for(self, device) -> DeviceLane:
+        """The device's lane, reused only while it belongs to this very device object.
+        A new object under the same instance_id (rediscovered, re-minted) gets a new
+        lane; the old one is closed and drains in _retiring until it reports closed."""
+        iid = device.instance_id
+        with self._lanes_lock:
+            old = self._lanes.get(iid)
+            if old is not None and old.device is device:
+                return old
+            lane = self._lanes[iid] = DeviceLane(device, self._deliver, name=iid)
+            if old is not None:
+                self._retiring.setdefault(iid, []).append(old)
+        if old is not None:
+            old.close()
+        return lane
 
-        def _cleanup(*_):
-            if on_finished is not None:
-                on_finished()
-            if worker in self._workers:
-                self._workers.remove(worker)
+    def _lane_for_config(self, instance_id: str, device) -> DeviceLane:
+        """Config work's lane: the device's own when it is active, else the shared
+        lane of the available-only devices."""
+        if self._active.get(instance_id) is device:
+            return self._lane_for(device)
+        return self._misc_lane
 
-        worker.done.connect(_cleanup)
-        worker.failed.connect(_cleanup)
-        self._workers.append(worker)
-        worker.start()
+    @staticmethod
+    def _merge_class(device, sink_id: str) -> str:
+        """How a pending write to this sink may merge (core.devicelane), from its kind:
+        SETPOINT → setpoint, TOGGLE/ENUM → tail, anything else → none. A device
+        without sink_schema (duck-typed) is never merged."""
+        schema_of = getattr(device, "sink_schema", None)
+        if schema_of is None:
+            return MERGE_NONE
+        try:
+            kind = getattr(schema_of(sink_id), "kind", None)
+        except Exception:                        # noqa: BLE001 — unknown: never merge
+            return MERGE_NONE
+        if kind == SinkKind.SETPOINT:
+            return MERGE_SETPOINT
+        if kind in (SinkKind.TOGGLE, SinkKind.ENUM):
+            return MERGE_TAIL
+        return MERGE_NONE
+
+    def _write_op(self, device, sink_id: str, value, *, silent: bool = False,
+                  sync: bool = False) -> LaneOp:
+        return LaneOp("write", run=partial(self._run_write, device), sink_id=sink_id,
+                      value=value, merge=self._merge_class(device, sink_id),
+                      sync=sync, silent=silent)
+
+    @staticmethod
+    def _run_write(device, op: LaneOp) -> None:
+        device.write(op.sink_id, op.value)
+
+    def _deliver(self, lane: DeviceLane, op) -> None:
+        """A lane's completion callback (on the lane thread, or the submitter's for a
+        rejected write): hand it to the GUI thread. RuntimeError: the manager's C++
+        object is already gone (teardown), so there is no one left to tell."""
+        try:
+            self._op_result.emit(lane, op)
+        except RuntimeError:
+            pass
+
+    def _on_op_result(self, lane: DeviceLane, op) -> None:
+        """GUI thread: a lane op has run (or a write was rejected). Refresh what it
+        changed (a write: active_changed unless silent, then provenance_changed if the
+        device re-declared a σ model; connect/restore: active_changed; option: active
+        and available changed), then call its on_done. op None: the lane has closed
+        and drained, so a retired lane is forgotten."""
+        if op is None:
+            with self._lanes_lock:
+                for iid, old in list(self._retiring.items()):
+                    if lane in old:
+                        old.remove(lane)
+                        if not old:
+                            del self._retiring[iid]
+            return
+        if op.kind == "write":
+            if not op.silent:
+                self.active_changed.emit()
+            # A σ-model re-declaration (e.g. Keithley range) rides even SILENT writes,
+            # so its change-log entry is captured without a full active_changed rebuild.
+            take = getattr(lane.device, "take_provenance_dirty", None)
+            if take is not None and take():
+                self.provenance_changed.emit()
+        elif op.kind in ("connect", "restore"):
+            self.active_changed.emit()
+        elif op.kind == "option":
+            self.active_changed.emit()
+            self.available_changed.emit()
+        if op.on_done is not None:
+            op.on_done(op)

@@ -122,3 +122,50 @@ def test_qms_software_sink_writes_stay_off_the_wire():
     dev.write("ref_pressure", 1e-6)
     assert dev._avg_n == 8 and dev._ref_pressure == 1e-6
     assert len(dev._write_q) == 0        # nothing queued for the serial line
+
+
+def test_sink_cache_cannot_go_stale_after_guard_release():
+    """The sink-value cache is updated INSIDE the io guard. Updated after the guard
+    is released, a writer descheduled right there (A) lets a later writer (B) take
+    the lock, write and cache its value, and then overwrites that cache with its own
+    older value: describe() would report 1.0 while the hardware holds 2.0."""
+    dev = _Dev()
+    a_inside, go, b_done = threading.Event(), threading.Event(), threading.Event()
+    who: dict = {}
+
+    class _Guard:                         # the platform lock, plus a pause on A's exit
+        def __enter__(self):
+            dev._io_lock.acquire()
+
+        def __exit__(self, *exc):
+            dev._io_lock.release()
+            if threading.get_ident() == who.get("a"):
+                b_done.wait(3)            # A stalls here while B writes in full
+            return False
+
+    dev._guard = lambda: _Guard()
+
+    def _write(sink, value):
+        if value == 1.0:
+            a_inside.set()
+            go.wait(3)                    # A holds the lock until B is waiting on it
+    dev._write = _write
+
+    def writer_a():
+        who["a"] = threading.get_ident()
+        dev.write("sp", 1.0)
+
+    def writer_b():
+        dev.write("sp", 2.0)
+        b_done.set()
+
+    ta = threading.Thread(target=writer_a, daemon=True)
+    ta.start()
+    assert a_inside.wait(2)
+    tb = threading.Thread(target=writer_b, daemon=True)
+    tb.start()                            # blocks on the io lock A holds
+    go.set()
+    ta.join(5)
+    tb.join(5)
+    assert not ta.is_alive() and not tb.is_alive()
+    assert dev._sink_values["sp"] == 2.0  # the last write to complete wins
