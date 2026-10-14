@@ -217,7 +217,12 @@ async def _run_hub_export(seed, n_windows):
         client = ZarrStore(os.path.join(d, "client.zarr"))          # EMPTY local store
         resolver = Resolver([RamTier(HistoryBuffer()), client])
         resolver.set_remote(HubReadTier(channel))
-        assert resolver.coverage("gaugeA/p") == [] or True          # local knows nothing
+        # precondition: the LOCAL tiers know nothing (so every exported sample below
+        # came through the hub), and the hub tier does know the series — asked from a
+        # worker thread, where HubReadTier.coverage blocks for the real answer (on the
+        # main thread it serves its empty cache and refreshes in the background)
+        assert resolver.coverage("gaugeA/p", local_only=True) == []
+        assert await asyncio.to_thread(resolver.coverage, "gaugeA/p") != []
 
         for w in range(n_windows):
             w0, w1 = _rand_window(rng, pooled)
