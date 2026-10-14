@@ -2529,6 +2529,20 @@ def test_config_panel_can_own_options(qapp, make_window):
         w.close()
 
 
+@pytest.mark.ui
+def test_device_op_failure_reaches_status_bar(qapp, make_window):
+    """A failed device op (manager.device_op_failed) is shown in the status bar, with
+    the device's name (its id when the manager does not know it)."""
+    w = make_window()
+    try:
+        w.manager.device_op_failed.emit("x", "write sp", "boom")
+        msg = w.statusBar().currentMessage()
+        assert "boom" in msg
+        assert "x: write sp failed" in msg
+    finally:
+        w.close()
+
+
 def _recording_psu(writes):
     """The fake bench PSU with its hardware _write replaced by a recorder of
     (sink_id, value, thread name)."""

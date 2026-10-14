@@ -5,7 +5,12 @@ Headless: a session QApplication only, no MainWindow. The device is a BaseDevice
 one SETPOINT sink, injected straight into the manager's active set; its ``_write`` is
 replaced by a recorder. The first write blocks on a gate (and the test waits until it
 is inside it), so the writes that follow are all pending together.
+
+The failure-surfacing tests (DW-2) make ``_write`` raise: a failed op is logged by the
+'manager' logger, signalled once per throttle window (device_op_failed) and folded into
+the device descriptor's last_error until the same sink's next successful write.
 """
+import logging
 import threading
 import time
 
@@ -206,3 +211,200 @@ def test_reaper_joins_a_parked_lane_thread(monkeypatch):
             raise AssertionError("a stuck lane thread did not force the exit")
     finally:
         release.set()
+
+
+# -- failure surfacing (DW-2) -------------------------------------------------------
+def _failing(dev, msg="current 1 A out of range"):
+    """Make dev._write raise ValueError(msg) while ``fail[0]`` is true. Returns fail."""
+    fail = [True]
+
+    def _write(sink, value):
+        if fail[0]:
+            raise ValueError(msg)
+    dev._write = _write
+    return fail
+
+
+def test_write_failure_is_logged_signalled_and_on_descriptor(qapp, caplog):
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev()
+    iid = dev.instance_id
+    fail = _failing(dev)
+    mgr._active[iid] = dev
+    fired: list = []
+    mgr.device_op_failed.connect(lambda *a: fired.append(a))
+    try:
+        with caplog.at_level(logging.WARNING, logger="manager"):
+            mgr.write(iid, "sp", 1.0)
+            assert _spin(qapp, lambda: fired)
+            _spin(qapp, lambda: False, timeout=0.1)
+        assert fired == [(iid, "write sp", "current 1 A out of range")]
+        warned = [r for r in caplog.records
+                  if r.name == "manager" and r.levelno == logging.WARNING]
+        assert warned and "current 1 A out of range" in warned[0].getMessage()
+        assert "out of range" in (mgr.descriptor(iid).last_error or "")
+        assert _sp(dev) is None                      # the failed value was not cached
+
+        fail[0] = False
+        refreshed: list = []
+        mgr.active_changed.connect(lambda: refreshed.append(1))
+        mgr.write(iid, "sp", 2.0)
+        assert _spin(qapp, lambda: _sp(dev) == 2.0 and refreshed)
+        assert mgr.descriptor(iid).last_error is None
+        assert len(fired) == 1
+    finally:
+        mgr.stop()
+
+
+def test_repeated_failures_are_throttled(qapp, caplog, monkeypatch):
+    """A duck-typed device (no sink_schema: merge 'none', so every write runs) failing
+    30 times in a burst gives ONE signal; the next failure after the window is
+    signalled again and its log line counts the repeats it suppressed."""
+    from ferrodac.core import manager as manager_mod
+    window = 0.2
+    monkeypatch.setattr(manager_mod, "FAIL_REPEAT_S", window)
+    calls: list = []
+
+    class _Duck:
+        instance_id = "duck:fail"
+
+        def write(self, sink_id, value=None):
+            calls.append(value)
+            raise RuntimeError("no link")
+
+    mgr = DeviceManager([], engine=None, registry=None)
+    mgr._active["duck:fail"] = _Duck()
+    fired: list = []
+    mgr.device_op_failed.connect(lambda *a: fired.append(a))
+    try:
+        with caplog.at_level(logging.WARNING, logger="manager"):
+            for i in range(30):
+                mgr.write("duck:fail", "x", i)
+            # all 30 run before the GUI thread handles any result, so the 30
+            # reports land well inside one throttle window
+            deadline = time.monotonic() + 5
+            while len(calls) < 30 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert len(calls) == 30
+            time.sleep(0.02)
+            assert _spin(qapp, lambda: fired)
+            _spin(qapp, lambda: False, timeout=0.05)
+            assert fired == [("duck:fail", "write x", "no link")]
+            assert not any("suppressed" in r.getMessage() for r in caplog.records)
+
+            time.sleep(window + 0.05)                # the window has passed
+            mgr.write("duck:fail", "x", 99)
+            assert _spin(qapp, lambda: len(fired) == 2)
+        msgs = [r.getMessage() for r in caplog.records if r.name == "manager"]
+        assert any("+29 repeats suppressed" in m for m in msgs), msgs
+    finally:
+        mgr.stop()
+
+
+def test_config_dialog_shows_last_error(qapp):
+    from ferrodac.ui.app import ConfigDialog
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev()
+    iid = dev.instance_id
+    _failing(dev)
+    mgr._active[iid] = dev
+    dlg = ConfigDialog(mgr, iid)
+    try:
+        assert "⚠" not in dlg._info.text()
+        mgr.write(iid, "sp", 1.0)
+        assert _spin(qapp, lambda: mgr.descriptor(iid).last_error)
+        dlg._refresh()
+        assert "⚠" in dlg._info.text()
+        assert "out of range" in dlg._info.text()
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        mgr.stop()
+
+
+def test_op_error_summary_names_the_newest_and_counts_the_rest():
+    """BaseDevice.note_op_error: the summary names the newest failure (a sink by its
+    name, an option by its key) plus how many more there are; None clears an entry;
+    a transport error wins; connect() clears every op error."""
+    dev = _Dev()
+    assert dev.describe().last_error is None
+    dev.note_op_error("sink:sp", "too high")
+    assert dev.describe().last_error == "SP write failed: too high"
+    dev.note_op_error("option:mode", "no such mode")
+    assert dev.describe().last_error == "option mode failed: no such mode (+1 more)"
+    dev.note_op_error("sink:sp", "still too high")             # now the newest
+    assert dev.describe().last_error == "SP write failed: still too high (+1 more)"
+    dev.note_op_error("sink:sp", None)
+    assert dev.describe().last_error == "option mode failed: no such mode"
+    dev._last_error = "port gone"                              # transport error wins
+    assert dev.describe().last_error == "port gone"
+    dev.connect()                                              # clears both
+    assert dev.describe().last_error is None
+    dev.note_op_error("sink:sp", "x")
+    dev.mark_connecting()
+    assert dev.describe().last_error is None
+
+
+def test_async_option_failure_is_reported_and_cleared(qapp):
+    """An async_config option change that raises (run on the device lane) is signalled
+    as 'option <key>' and shown in last_error; a later success of the same key clears
+    it."""
+    from ferrodac.core.device import Option
+
+    class _Cfg(_Dev):
+        async_config = True
+
+        def __init__(self):
+            BaseDevice.__init__(self, "cfg:1", "Cfg", Interface(kind="sim"),
+                                options=[Option("host", "Host", kind="text")])
+            self.refuse = True
+
+        def _on_option(self, key, value):
+            if self.refuse:
+                raise RuntimeError("host unreachable")
+
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Cfg()
+    mgr._active[dev.instance_id] = dev
+    fired: list = []
+    mgr.device_op_failed.connect(lambda *a: fired.append(a))
+    try:
+        mgr.set_option(dev.instance_id, "host", "a")
+        assert _spin(qapp, lambda: fired)
+        assert fired == [("cfg:1", "option host", "host unreachable")]
+        assert mgr.descriptor("cfg:1").last_error == "option host failed: host unreachable"
+        dev.refuse = False
+        refreshed: list = []
+        mgr.available_changed.connect(lambda: refreshed.append(1))
+        mgr.set_option(dev.instance_id, "host", "b")
+        assert _spin(qapp, lambda: refreshed)
+        assert mgr.descriptor("cfg:1").last_error is None
+    finally:
+        mgr.stop()
+
+
+def test_remote_write_failure_is_shown_locally(qapp):
+    """write_sync (the hub's remote command / API path) still returns (False, why), and
+    the failure is also on the descriptor and reported on the GUI thread, like a UI
+    write; its next success clears it."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev()
+    iid = dev.instance_id
+    fail = _failing(dev)
+    mgr._active[iid] = dev
+    fired: list = []
+    mgr.device_op_failed.connect(lambda *a: fired.append(a))
+    out: list = []
+    try:
+        t = threading.Thread(target=lambda: out.append(mgr.write_sync(iid, "sp", 1.0)))
+        t.start()
+        t.join(5)
+        assert out == [(False, "current 1 A out of range")]
+        assert "out of range" in (mgr.descriptor(iid).last_error or "")
+        assert _spin(qapp, lambda: fired)
+        assert fired == [(iid, "write sp", "current 1 A out of range")]
+        fail[0] = False
+        assert mgr.write_sync(iid, "sp", 2.0) == (True, "")
+        assert mgr.descriptor(iid).last_error is None
+    finally:
+        mgr.stop()
