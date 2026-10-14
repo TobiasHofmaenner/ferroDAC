@@ -188,6 +188,26 @@ def test_backoff_limits_retry_rate(tmp_path):
     assert st["errors"] == attempts and st["pending"] == 100 and st["failing_keys"] == ["d/a"]
 
 
+def test_backoff_survives_unbounded_consecutive_failures(tmp_path):
+    """The failure count grows without bound under a store that never heals, but
+    the backoff delay stays capped at 30 s: 2.0 ** (k - 1) overflows a float at
+    k = 1025, which must not raise out of flush_all()/stop() nor defeat the
+    backoff (an append attempt on every reading)."""
+    _inner, fs = _flaky(tmp_path, fail={"d/a": -1})
+    w = StoreWriter(fs, chunk=1, clock=FakeClock())
+    w.feed(_scalars("d/a", [0]))                          # first failure, inline
+    for _ in range(1100):
+        assert w.flush_all() == ["d/a"]                   # forced: one retry each
+    attempts = fs.calls.count(("append", "d/a"))
+    assert attempts == 1101
+    st = w.stats()
+    assert st["failing_keys"] == ["d/a"] and st["errors"] == attempts
+    w.feed(_scalars("d/a", [1]))                          # same fake instant
+    assert fs.calls.count(("append", "d/a")) == attempts  # the backoff still holds
+    assert w.stats()["pending"] == 2
+    w.stop()
+
+
 def test_pending_cap_drops_oldest_and_counts(tmp_path, caplog):
     """A source that cannot be written keeps at most max_pending samples: the
     oldest are dropped and counted, with one error logged for the episode; once

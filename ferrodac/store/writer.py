@@ -286,9 +286,11 @@ class StoreWriter:
 
     def _failed(self, key, now, what) -> None:
         """Book a failed append of ``key``: back off min(30, 2**(k-1)) s after the
-        k-th consecutive failure; log the first and every 100th."""
+        k-th consecutive failure; log the first and every 100th. ``k`` grows
+        without bound; the exponent is clamped before the power is taken
+        (2.0 ** 1024 overflows a float), so the delay stays capped at 30 s."""
         k = self._retry.get(key, (0, 0.0))[0] + 1
-        self._retry[key] = (k, now + min(_BACKOFF_MAX, 2.0 ** (k - 1)))
+        self._retry[key] = (k, now + min(_BACKOFF_MAX, 2.0 ** min(k - 1, 16)))
         self.errors += 1
         if k == 1 or k % 100 == 0:
             log.warning("store writer: %s of %r failed (x%d in a row); its data stays "
