@@ -16,6 +16,7 @@ from qtpy.QtCore import QObject, QThread, Signal
 
 from .device import Device, DeviceDescriptor, SinkKind
 from .identity import DeviceRegistry, Fingerprint
+from .secretstore import SecretStore
 
 log = logging.getLogger("manager")
 
@@ -216,6 +217,7 @@ class DeviceManager(QObject):
         engine=None,
         registry: DeviceRegistry | None = None,
         parent=None,
+        secrets: SecretStore | None = None,
     ):
         super().__init__(parent)
         self._discoverable = [d for d in drivers if getattr(d, "discoverable", False)]
@@ -224,6 +226,9 @@ class DeviceManager(QObject):
         self._workers: list[_OpWorker] = []
         self._engine = engine
         self._registry = registry if registry is not None else DeviceRegistry()
+        # secret-kind option values (auth keys) live here, never in a session: the
+        # per-machine 0600 store main() passes, else an in-memory one
+        self._secrets = secrets if secrets is not None else SecretStore()
         self._pending: dict[str, dict] = {}     # local uuid -> desired config (restore)
         # saved sink values a restore remembered but did NOT write, keyed by the device's
         # uuid (or 'iid:'+instance_id without one): {key: {sink_id: saved value}}
@@ -551,15 +556,26 @@ class DeviceManager(QObject):
     # -- session restore -----------------------------------------------------
     def export_active(self) -> list[dict]:
         """Serialize active devices (uuid + fingerprint + config) for a session. The
-        sink values are saved too, but a restore only offers them (saved_outputs)."""
+        sink values are saved too, but a restore only offers them (saved_outputs).
+        Secret-kind options are NOT in the result: each non-empty one is put into the
+        per-machine SecretStore instead (a restore re-injects it from there), since
+        a session lands in layouts, the hub's project record and git history."""
         out = []
-        for dev in self._active.values():
+        for iid, dev in list(self._active.items()):
             d = dev.describe()
             fp = dev.fingerprint
+            skey = self._saved_key(dev, iid)
+            options = {}
+            for o in d.options:
+                if o.kind == "secret":
+                    if o.value is not None and o.value != "":
+                        self._secrets.put(skey, o.key, str(o.value))
+                    continue
+                options[o.key] = o.value
             out.append({
                 "uuid": d.uuid, "driver": fp.driver, "hardware_id": fp.hardware_id,
                 "friendly": d.name,
-                "options": {o.key: o.value for o in d.options},
+                "options": options,
                 "rate_hz": d.rate_hz,
                 "sink_values": {s.id: s.value for s in d.sinks if s.value is not None},
             })
@@ -604,13 +620,20 @@ class DeviceManager(QObject):
         """Restore a device's saved options and rate. Its saved sink values are NOT
         written: restore (app start, project switch, layout open, hub restore) must
         never actuate an instrument without an operator action. They are remembered
-        and announced (saved_outputs_pending); apply_saved_outputs writes them."""
+        and announced (saved_outputs_pending); apply_saved_outputs writes them.
+
+        Secret-kind options come from the SecretStore: a blank or masked ('***')
+        saved secret is ignored (it never clobbers the device's key), and a secret
+        the session doesn't carry is injected from the store, after the other
+        options. A legacy session that still holds the plaintext is applied as is
+        and the value is put into the store; the next export_active leaves it out."""
         device = self._active.get(instance_id)
         if device is None:
             return
+        options = self._restore_options(device, instance_id, entry.get("options") or {})
 
         def apply():
-            for key, value in entry.get("options", {}).items():
+            for key, value in options.items():
                 if hasattr(device, "set_option"):
                     device.set_option(key, value)
             hz = entry.get("rate_hz")
@@ -635,9 +658,34 @@ class DeviceManager(QObject):
         else:
             self._saved_outputs.pop(key, None)
 
+    def _restore_options(self, device, instance_id: str, saved: dict) -> dict:
+        """The option values a restore applies (on the calling thread, so the apply
+        closure only ever sees plain values): ``saved`` minus blank / masked
+        secrets, plus each secret it lacks that the SecretStore holds. A legacy
+        plaintext secret is kept (and put into the store right away, so it survives
+        even if an export runs before an off-thread apply has landed it)."""
+        kinds = {o.key: o.kind for o in device.describe().options}
+        secret = {k for k, kind in kinds.items() if kind == "secret"}
+        skey = self._saved_key(device, instance_id)
+        options = {}
+        for k, v in saved.items():
+            if k in secret:
+                if v is None or v == "" or v == "***":
+                    continue
+                self._secrets.put(skey, k, str(v))      # legacy plaintext: migrate
+            options[k] = v
+        for k in kinds:
+            if k in secret and k not in options:
+                stored = self._secrets.get(skey, k)
+                if stored:
+                    options[k] = stored
+        return options
+
     # -- saved outputs (restore remembers sink values; only an operator writes them) --
     @staticmethod
     def _saved_key(device, instance_id: str) -> str:
+        """The per-device key of _saved_outputs and the SecretStore: the device's
+        uuid, or 'iid:'+instance_id for a device without one."""
         return getattr(device, "uuid", None) or f"iid:{instance_id}"
 
     def saved_outputs(self, instance_id: str) -> list[tuple]:
