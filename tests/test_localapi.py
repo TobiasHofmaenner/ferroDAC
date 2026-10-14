@@ -226,3 +226,27 @@ def test_events_stream_delivers_emitted_events(server):
                 if time.time() > deadline:
                     break
     assert got and "dev/1" in got[0]
+
+
+def test_verb_timeout_is_a_503_with_may_yet_apply_marker(server):
+    """A verb that timed out waiting on the GUI thread is a 503 (not 200 null) and
+    carries the 'may_yet_apply' marker so a client knows whether a retry is safe."""
+    from ferrodac.core.control import ControlTimeout
+
+    srv, reg = server
+
+    def stalled_cancelled(p):
+        raise ControlTimeout("GUI busy — cancelled before it ran", may_yet_apply=False)
+
+    def stalled_running(p):
+        raise ControlTimeout("GUI busy — still running", may_yet_apply=True)
+    srv._surface.register("debug.cancelled", stalled_cancelled, scope="control")
+    srv._surface.register("debug.running", stalled_running, scope="control")
+    tok = _pair(srv, reg, scope="control")
+    h = {"Authorization": f"Bearer {tok}"}
+    with httpx.Client(base_url=_base(srv), timeout=5.0, headers=h) as c:
+        r = c.post("/command/debug.cancelled", json={})
+        assert r.status_code == 503
+        assert r.json()["may_yet_apply"] is False and "cancelled" in r.json()["error"]
+        r = c.post("/command/debug.running", json={})
+        assert r.status_code == 503 and r.json()["may_yet_apply"] is True

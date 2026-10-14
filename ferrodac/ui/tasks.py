@@ -42,6 +42,19 @@ class TaskCancelled(Exception):
     """Raised by ``TaskContext.check()`` when the user cancelled the task."""
 
 
+class GuiTimeout(TimeoutError):
+    """``GuiBridge.post_and_wait(reraise=True)`` gave up waiting for the GUI thread.
+
+    ``may_yet_apply`` says what became of the call: False → it was cancelled before
+    the GUI thread started it and will NEVER run (a retry is safe); True → the GUI
+    thread had already started it, so it may still complete (its effect is unknown —
+    check state before retrying)."""
+
+    def __init__(self, message: str, *, may_yet_apply: bool):
+        super().__init__(message)
+        self.may_yet_apply = bool(may_yet_apply)
+
+
 # The app installs its TaskRunner as the process-wide default so UI code deep in the
 # widget tree (dialogs) can run background work without threading a runner through
 # every constructor. run_task() falls back to running synchronously when none is set
@@ -108,29 +121,59 @@ class GuiBridge(QObject):
 
     def post_and_wait(self, fn, timeout: float = 5.0, reraise: bool = False):
         """Run fn() on the GUI thread and BLOCK the caller until it finishes (or
-        `timeout`). Returns fn()'s result. Used by the replay pump so a worker
-        never renders faster than the GUI can paint — natural backpressure.
-        Never call from the GUI thread (it would deadlock).
+        `timeout`). Returns fn()'s result. Never call from the GUI thread (it can't
+        run the queued call while blocked here, so it only ever times out).
 
-        With reraise=True an exception from fn() is captured and re-raised on the
-        CALLER's thread instead of being logged-and-swallowed (which makes the caller
-        see None). The control surface uses this so a GUI-thread verb handler's
-        ControlError actually reaches the connector rather than becoming a silent null."""
+        Two modes, chosen by `reraise`:
+
+        * reraise=False — PACING (the replay pump: a worker never renders faster than
+          the GUI can paint — natural backpressure). An exception from fn() is logged
+          and swallowed (the caller sees None); on timeout the caller just stops
+          waiting and gets None, and the queued call still runs late (a skipped drain
+          could strand the final chunk in the bus).
+        * reraise=True — STRICT (the control surface: the caller gets fn()'s result or
+          an exception, never a silent None). An exception from fn() is re-raised on
+          the CALLER's thread, so a GUI-thread verb handler's ControlError reaches the
+          connector. A timeout raises :class:`GuiTimeout`; the call carries a cancel
+          token the GUI side checks before executing, so a call that had not started
+          is skipped when the GUI finally gets to it (``may_yet_apply=False``) and a
+          client retry can't double it. One already running can't be interrupted
+          (``may_yet_apply=True``)."""
         done = threading.Event()
         box: dict = {}
+        lock = threading.Lock()
+        state = {"s": "queued"}           # queued → running (GUI) | cancelled (caller)
 
         def wrapped():
+            with lock:
+                if state["s"] == "cancelled":    # the caller timed out first: skip
+                    return
+                state["s"] = "running"
             try:
                 box["v"] = fn()
             except Exception as exc:             # noqa: BLE001
                 box["exc"] = exc
-                if not reraise:                  # legacy: let _run log-and-swallow
+                if not reraise:                  # pacing: let _run log-and-swallow
                     raise
             finally:
                 done.set()
 
         self._call.emit(wrapped)
-        done.wait(timeout)
+        if not done.wait(timeout) and reraise:
+            with lock:
+                started = state["s"] == "running"
+                if not started:
+                    state["s"] = "cancelled"     # the cancel token wrapped() checks
+            if not started:
+                raise GuiTimeout(
+                    f"the GUI thread was busy for over {timeout:g} s — the call was "
+                    "cancelled before it started and will not run",
+                    may_yet_apply=False)
+            if not done.is_set():                # it may have finished just now
+                raise GuiTimeout(
+                    f"the GUI thread started the call but did not finish it within "
+                    f"{timeout:g} s — it may yet complete",
+                    may_yet_apply=True)
         if reraise and "exc" in box:
             raise box["exc"]
         return box.get("v")

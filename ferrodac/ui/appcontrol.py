@@ -3,7 +3,9 @@
 The app-side adapter that turns MainWindow / model methods into the self-describing
 command/query surface an external connector drives. GUI-mutating verbs are wrapped in
 `GuiBridge.post_and_wait` so they run on the GUI thread and return a result to the
-(threadpool) caller; `device.set_sink` deliberately runs OFF the GUI thread (it uses
+(threadpool) caller — or a `ControlTimeout` when the GUI is stalled past the timeout
+(never a silent null; a call that hadn't started is cancelled, not run late);
+`device.set_sink` deliberately runs OFF the GUI thread (it uses
 `manager.write_sync`, which may block on device I/O). This is the cheap-tier spike set —
 devices, layout, projects, replay, tags, hub — reusing methods that already exist.
 """
@@ -16,10 +18,11 @@ import math
 import os
 import time
 
-from ..core.control import ControlError, ControlSurface
+from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import ACKNOWLEDGE, CHOICE, CONFIRM
 from ..core.media import MediaError
 from ..core.tag import SEVERITIES, marker_to_dict
+from .tasks import GuiTimeout
 
 
 def _coerce_answer(prompt, answer):
@@ -166,11 +169,24 @@ def build_control_surface(app) -> ControlSurface:
     s = ControlSurface()
     gb = app._gui_bridge
 
+    def on_gui(fn, *, effect: bool = True):
+        """Run fn() on the GUI thread and return its result to the (threadpool) caller.
+        reraise=True (strict) so a handler's ControlError surfaces to the connector
+        instead of being swallowed by the GUI marshal (which would return a silent null),
+        and a GUI stall past the timeout raises instead of answering null and running
+        late. That timeout becomes a ControlTimeout carrying the bridge's may_yet_apply;
+        effect=False marks fn as a read-only step of its verb (nothing it does can still
+        take effect once the verb has stopped), so the verb reports may_yet_apply=False."""
+        try:
+            return gb.post_and_wait(fn, reraise=True)
+        except GuiTimeout as exc:
+            msg = str(exc) if effect else (
+                f"{exc} (a read-only step: the verb stopped there and did not take effect)")
+            raise ControlTimeout(msg, may_yet_apply=effect and exc.may_yet_apply) from exc
+
     def gui(fn):
-        """Run a GUI-thread handler and return its result to the (threadpool) caller.
-        reraise=True so a handler's ControlError surfaces to the connector instead of
-        being swallowed by the GUI marshal (which would return a silent null)."""
-        return lambda payload: gb.post_and_wait(lambda: fn(payload), reraise=True)
+        """Wrap a verb handler to run on the GUI thread (see on_gui)."""
+        return lambda payload: on_gui(lambda: fn(payload))
 
     # -- queries (read) ------------------------------------------------------
     def _device_list(_):
@@ -280,8 +296,8 @@ def build_control_surface(app) -> ControlSurface:
         (synchronous, real result), REMOTE over the hub (fire-and-forget — the sink's readback
         source is the real success signal). Resolves + issues a remote command on the GUI thread;
         the manager write blocks so it stays off it."""
-        sink = gb.post_and_wait(
-            lambda: _find_sink(key=key, device_id=device_id, sink_id=sink_id), reraise=True)
+        sink = on_gui(lambda: _find_sink(key=key, device_id=device_id, sink_id=sink_id),
+                      effect=False)              # a timed-out lookup has written nothing
         if sink is None:
             if device_id and sink_id:            # a local device the dashboard hasn't caught up to
                 ok, detail = app.manager.write_sync(device_id, sink_id, value)
@@ -295,7 +311,7 @@ def build_control_surface(app) -> ControlSurface:
                 if send is None:
                     raise ControlError("not connected to a hub — can't reach the remote device")
                 send(sink.device_id, sink.sink_id, value)
-            gb.post_and_wait(_send, reraise=True)      # remote command on the GUI thread (non-blocking)
+            on_gui(_send)                  # remote command on the GUI thread (non-blocking)
             return {"ok": True, "key": sink.key, "value": value, "location": "remote",
                     "note": "sent over the hub to the owning client (async — confirm with "
                             "source.read on the sink's readback source)"}
@@ -1158,7 +1174,7 @@ def build_control_surface(app) -> ControlSurface:
                     "t0": float(t0), "t1": float(t1),
                     "resolver": getattr(app, "resolver", None),
                     "store": sw.store if sw is not None else None, "root": root}
-        d = gb.post_and_wait(snap, reraise=True)
+        d = on_gui(snap, effect=False)               # a read-only snapshot
         if d["resolver"] is None:
             raise ControlError("export unavailable — the durable store/resolver isn't ready")
         if not d["sources"]:
