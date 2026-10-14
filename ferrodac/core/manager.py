@@ -14,7 +14,7 @@ from typing import Callable, Sequence
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QObject, QThread, Signal
 
-from .device import Device, DeviceDescriptor
+from .device import Device, DeviceDescriptor, SinkKind
 from .identity import DeviceRegistry, Fingerprint
 
 log = logging.getLogger("manager")
@@ -197,6 +197,10 @@ class DeviceManager(QObject):
     device_prompt_withdrawn = Signal(str)  # a device RESOLVED one of its own prompts (its
     #                                 front panel / another transport, by prompt id) — the app
     #                                 retires it from the inbox, no answer (core.interaction).
+    saved_outputs_pending = Signal(str)  # a session restore REMEMBERED a device's saved sink
+    #                                 values (instance_id). They are never written on restore;
+    #                                 the UI lists the ones that differ (saved_outputs) and
+    #                                 writes them only on an explicit apply_saved_outputs.
     _marshal = Signal(object)       # internal: re-emit a bare Signal on the manager's own
     #                                 (GUI) thread. The *_sync verbs run on RAW worker
     #                                 threads (agent asyncio.to_thread / localapi anyio) —
@@ -221,6 +225,9 @@ class DeviceManager(QObject):
         self._engine = engine
         self._registry = registry if registry is not None else DeviceRegistry()
         self._pending: dict[str, dict] = {}     # uuid -> desired config (session restore)
+        # saved sink values a restore remembered but did NOT write, keyed by the device's
+        # uuid (or 'iid:'+instance_id without one): {key: {sink_id: saved value}}
+        self._saved_outputs: dict[str, dict] = {}
         self._resolving = False
         self._last_scan: set | None = None      # last discovery result (log on CHANGE only)
 
@@ -543,7 +550,8 @@ class DeviceManager(QObject):
 
     # -- session restore -----------------------------------------------------
     def export_active(self) -> list[dict]:
-        """Serialize active devices (uuid + fingerprint + config) for a session."""
+        """Serialize active devices (uuid + fingerprint + config) for a session. The
+        sink values are saved too, but a restore only offers them (saved_outputs)."""
         out = []
         for dev in self._active.values():
             d = dev.describe()
@@ -559,8 +567,9 @@ class DeviceManager(QObject):
 
     def request_devices(self, entries: list[dict]) -> None:
         """Make these devices (by uuid+fingerprint) active as they appear, then
-        apply their saved config. The resolver's local branch; the hub branch
-        (Phase 2) plugs in here too."""
+        apply their saved options and rate. Saved sink values are remembered, never
+        written (see _apply_device_config). The resolver's local branch; the hub
+        branch (Phase 2) plugs in here too."""
         for e in entries:
             uuid = e.get("uuid")
             if not uuid:
@@ -588,6 +597,10 @@ class DeviceManager(QObject):
             self._resolving = False
 
     def _apply_device_config(self, instance_id: str, entry: dict) -> None:
+        """Restore a device's saved options and rate. Its saved sink values are NOT
+        written: restore (app start, project switch, layout open, hub restore) must
+        never actuate an instrument without an operator action. They are remembered
+        and announced (saved_outputs_pending); apply_saved_outputs writes them."""
         device = self._active.get(instance_id)
         if device is None:
             return
@@ -599,11 +612,6 @@ class DeviceManager(QObject):
             hz = entry.get("rate_hz")
             if hz and hasattr(device, "set_rate_hz"):
                 device.set_rate_hz(hz)
-            for sid, value in entry.get("sink_values", {}).items():
-                try:
-                    device.write(sid, value)
-                except Exception:
-                    pass
 
         # An async_config device's set_option can BLOCK (cloud enumeration — Shelly
         # sleeps ~1 s per request): never on the GUI thread. The explicit-config path
@@ -614,6 +622,97 @@ class DeviceManager(QObject):
         else:
             apply()
             self.active_changed.emit()
+
+        key = self._saved_key(device, instance_id)
+        saved = entry.get("sink_values") or {}
+        if saved:
+            self._saved_outputs[key] = dict(saved)
+            self.saved_outputs_pending.emit(instance_id)
+        else:
+            self._saved_outputs.pop(key, None)
+
+    # -- saved outputs (restore remembers sink values; only an operator writes them) --
+    @staticmethod
+    def _saved_key(device, instance_id: str) -> str:
+        return getattr(device, "uuid", None) or f"iid:{instance_id}"
+
+    def saved_outputs(self, instance_id: str) -> list[tuple]:
+        """The saved sink values a restore remembered for this active device that
+        differ from its current values, as ``[(sink_id, name, saved, current)]`` in
+        the order apply_saved_outputs writes them: setpoints and enums first, toggles
+        last, declaration order within each group. ACTION sinks, ids the device no
+        longer declares and values equal to the current one are left out. Computed
+        on each call from ``describe().sinks``; [] when nothing differs."""
+        device = self._active.get(instance_id)
+        if device is None:
+            return []
+        saved = self._saved_outputs.get(self._saved_key(device, instance_id))
+        if not saved:
+            return []
+        first: list[tuple] = []
+        toggles: list[tuple] = []
+        for s in device.describe().sinks:
+            if s.kind == SinkKind.ACTION or s.id not in saved:
+                continue
+            value = saved[s.id]
+            if value == s.value:
+                continue
+            (toggles if s.kind == SinkKind.TOGGLE else first).append(
+                (s.id, s.name, value, s.value))
+        return first + toggles
+
+    def apply_saved_outputs(self, instance_id: str, sink_ids=None, on_result=None) -> None:
+        """Write this device's saved outputs (saved_outputs(), limited to ``sink_ids``
+        when given) on ONE worker thread, sequentially in that order. Every write is
+        attempted; a failure does not stop the later ones. On the GUI thread when done:
+        emit active_changed (and provenance_changed if the device re-declared a σ
+        model), drop the successfully written ids (a failed one stays pending, so it
+        can be retried or discarded), then call ``on_result([(sink_id, ok, msg)])``.
+        With nothing to write, ``on_result([])`` is called at once."""
+        device = self._active.get(instance_id)
+        items = self.saved_outputs(instance_id)
+        if sink_ids is not None:
+            wanted = set(sink_ids)
+            items = [it for it in items if it[0] in wanted]
+        if device is None or not items:
+            if on_result is not None:
+                on_result([])
+            return
+        writes = [(sid, saved) for sid, _name, saved, _current in items]   # snapshot
+        key = self._saved_key(device, instance_id)
+        results: list[tuple] = []
+
+        def _write_all():
+            for sid, value in writes:
+                try:
+                    device.write(sid, value)
+                except Exception as exc:        # noqa: BLE001 — reported per sink
+                    results.append((sid, False, str(exc) or type(exc).__name__))
+                else:
+                    results.append((sid, True, ""))
+
+        def _finished():
+            self.active_changed.emit()
+            if device.take_provenance_dirty():
+                self.provenance_changed.emit()
+            pending = self._saved_outputs.get(key)
+            if pending is not None:
+                written = dict(writes)
+                for sid, ok, _msg in results:
+                    # only if a restore in the meantime didn't remember a NEW value
+                    if ok and sid in pending and pending[sid] == written[sid]:
+                        del pending[sid]
+                if not pending:
+                    self._saved_outputs.pop(key, None)
+            if on_result is not None:
+                on_result(list(results))
+
+        self._run_async(_write_all, on_finished=_finished)
+
+    def discard_saved_outputs(self, instance_id: str) -> None:
+        """Forget the saved outputs remembered for this device, writing nothing."""
+        device = self._active.get(instance_id) or self._available.get(instance_id)
+        self._saved_outputs.pop(self._saved_key(device, instance_id), None)
 
     def descriptor(self, instance_id: str) -> DeviceDescriptor | None:
         device = self._active.get(instance_id) or self._available.get(instance_id)

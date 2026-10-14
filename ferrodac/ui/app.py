@@ -67,6 +67,8 @@ from .docks import (   # noqa: F401,E501
     CursorDialog,
     ProjectActions,
     ProjectNavigator,
+    sink_units,
+    sink_value_text,
 )
 
 
@@ -361,6 +363,10 @@ class MainWindow(QMainWindow):
         self.manager.device_prompt_withdrawn.connect(
             self._on_device_prompt_withdrawn, Qt.QueuedConnection)
         self.manager.device_removed.connect(self._on_device_removed)
+        # a session restore REMEMBERED saved sink values (it never writes them) → tell the
+        # operator once, after the restore's own status message (see _note_saved_outputs)
+        self._saved_notice_ids: list = []
+        self.manager.saved_outputs_pending.connect(self._note_saved_outputs)
         self.interactions.added.connect(self._on_prompt_added)
         self.interactions.resolved.connect(self._on_prompt_resolved)
         self._requests_toast = RequestToast(self.interactions, self._device_name_for, self)
@@ -1333,6 +1339,36 @@ class MainWindow(QMainWindow):
         self.interactions.withdraw(uuid, instance_id)
         for pid in gone:      # AGENT: close them on the hub too, else viewers keep ghost cards
             self.hub.close_prompt(pid, by="device removed")
+
+    def _note_saved_outputs(self, instance_id) -> None:
+        """A restore remembered a device's saved outputs. Collect the ids and show ONE
+        notice on the next event-loop turn (0 ms), so a restore of several devices gives
+        one message and it lands after open_session's own "Loaded …" status."""
+        if instance_id not in self._saved_notice_ids:
+            self._saved_notice_ids.append(instance_id)
+        if len(self._saved_notice_ids) == 1:
+            QTimer.singleShot(0, self._show_saved_outputs_notice)
+
+    def _show_saved_outputs_notice(self) -> None:
+        """Status message (15 s) + log line listing the saved outputs that differ from
+        the instruments' current values; nothing when none differ."""
+        ids, self._saved_notice_ids = self._saved_notice_ids, []
+        parts = []
+        for iid in ids:
+            items = self.manager.saved_outputs(iid)
+            if not items:
+                continue
+            desc = self.manager.descriptor(iid)
+            units = sink_units(desc)
+            vals = ", ".join(f"{sid}={sink_value_text(saved, units.get(sid, ''))}"
+                             for sid, _name, saved, _cur in items)
+            parts.append(f"{desc.name if desc else iid} ({vals})")
+        if not parts:
+            return
+        msg = (f"Saved outputs not applied: {'; '.join(parts)} — open the device's "
+               f"Configure… (⚙) to apply")
+        logging.getLogger("ferrodac").info(msg)
+        self.statusBar().showMessage(msg, 15000)
 
     def _on_prompt_added(self, prompt) -> None:
         """A new request arrived → pop the non-blocking arrival toast and (for a critical

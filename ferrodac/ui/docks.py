@@ -250,6 +250,26 @@ class DeviceCard(QFrame):
 # --------------------------------------------------------------------------- #
 #  Configuration dialog (generated from the descriptor)
 # --------------------------------------------------------------------------- #
+def sink_value_text(value, unit: str = "") -> str:
+    """A sink value for display: on/off for a toggle, a number with its unit, the
+    text of an enum, "—" for None."""
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, (int, float)):
+        return f"{value:g} {unit}".rstrip()
+    return str(value)
+
+
+def sink_units(desc) -> dict:
+    """sink_id -> unit (from the sink's first param), for sink_value_text."""
+    if desc is None:
+        return {}
+    return {s.id: (getattr(s.params[0], "unit", "") or "") if s.params else ""
+            for s in desc.sinks}
+
+
 class ConfigDialog(QDialog):
     def __init__(self, manager: DeviceManager, instance_id: str, parent=None):
         super().__init__(parent)
@@ -259,6 +279,8 @@ class ConfigDialog(QDialog):
         self.setMinimumWidth(440)
         self._setpoint_labels: dict[str, tuple] = {}
         self._sink_widgets: dict[str, QWidget] = {}
+        self._saved_card = None            # "Saved outputs (not applied)", if any pending
+        self._saved_names: dict[str, str] = {}   # sink_id -> name of the last apply
         self._info = QLabel()
         self._info.setStyleSheet("color:#8b95a4; font-size:11px;")
         self._info.setWordWrap(True)
@@ -358,6 +380,9 @@ class ConfigDialog(QDialog):
                 grid.addWidget(self._sink_widget(s), r, 1)
             root.addWidget(card)
 
+        if self.manager.saved_outputs(self.instance_id):
+            root.addWidget(self._build_saved_card())
+
         self._driver_panel = None
         if panel_cls is not None:
             sep = QFrame()
@@ -438,6 +463,108 @@ class ConfigDialog(QDialog):
         cell.addStretch(1)
         return host
 
+    # -- saved outputs: a restore remembers sink values, only the operator writes them --
+    def _build_saved_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("SavedOutputsCard")
+        card.setStyleSheet(
+            "#SavedOutputsCard { background:#221d12; border:1px solid #5a4a1f;"
+            " border-radius:8px; }"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+        hdr = QLabel("Saved outputs (not applied)")
+        hdr.setStyleSheet("font-weight:700; color:#e3b341;")
+        hdr.setToolTip("Values saved with the session. Restoring a session never "
+                       "writes them to the instrument; apply them here.")
+        lay.addWidget(hdr)
+        self._saved_list = QLabel()
+        self._saved_list.setTextFormat(Qt.PlainText)
+        self._saved_list.setWordWrap(True)
+        lay.addWidget(self._saved_list)
+        self._saved_status = QLabel()
+        self._saved_status.setWordWrap(True)
+        self._saved_status.setStyleSheet("color:#f85149; font-size:11px;")
+        self._saved_status.hide()
+        lay.addWidget(self._saved_status)
+        row = QHBoxLayout()
+        self._saved_apply = QPushButton("Apply saved outputs…")
+        self._saved_apply.setToolTip("Write the saved values: setpoints and selections "
+                                     "first, toggles last")
+        self._saved_apply.clicked.connect(self._apply_saved_outputs)
+        row.addWidget(self._saved_apply)
+        discard = QPushButton("Discard")
+        discard.setToolTip("Forget the saved values without writing them")
+        discard.clicked.connect(self._discard_saved_outputs)
+        row.addWidget(discard)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self._saved_card = card
+        self._refresh_saved_card()
+        return card
+
+    def _saved_lines(self, items) -> list[str]:
+        units = sink_units(self.manager.descriptor(self.instance_id))
+        return [f"{name}: {sink_value_text(cur, units.get(sid, ''))} → "
+                f"{sink_value_text(saved, units.get(sid, ''))}"
+                for sid, name, saved, cur in items]
+
+    def _refresh_saved_card(self) -> None:
+        """Re-list the saved outputs that still differ; hide the card when none do."""
+        if self._saved_card is None:
+            return
+        items = self.manager.saved_outputs(self.instance_id)
+        if not items:
+            self._saved_card.hide()
+            return
+        self._saved_list.setText("\n".join(self._saved_lines(items)))
+        self._saved_card.show()
+
+    def _apply_saved_outputs(self) -> None:
+        items = self.manager.saved_outputs(self.instance_id)
+        if not items:
+            self._refresh_saved_card()
+            return
+        lines = "\n".join(f"  {ln}" for ln in self._saved_lines(items))
+        if QMessageBox.question(
+                self, "Apply saved outputs",
+                f"Write these saved values to the instrument, in this order?\n\n"
+                f"{lines}\n\nSetpoints and selections are written first, toggles last.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self._saved_names = {sid: name for sid, name, *_ in items}
+        self._saved_apply.setEnabled(False)
+        self._saved_status.hide()
+        win = self.parent()                 # captured now: the dialog may close meanwhile
+        self.manager.apply_saved_outputs(
+            self.instance_id, sink_ids=[sid for sid, *_ in items],
+            on_result=lambda results, win=win: self._on_saved_applied(results, win))
+
+    def _on_saved_applied(self, results, win=None) -> None:
+        """apply_saved_outputs finished (GUI thread): show the failures in red, in the
+        status bar of ``win`` and, while the dialog is still open, in the card."""
+        failed = [(self._saved_names.get(sid, sid), msg)
+                  for sid, ok, msg in results if not ok]
+        msg = ("Saved outputs: write failed — "
+               + "; ".join(f"{name}: {m}" for name, m in failed)) if failed else ""
+        if failed and win is not None and hasattr(win, "statusBar"):
+            try:
+                win.statusBar().showMessage(f"⚠ {msg}", 10000)
+            except RuntimeError:            # the window is gone (shutdown)
+                pass
+        try:
+            self._saved_apply.setEnabled(True)
+            self._saved_status.setText(msg)
+            self._saved_status.setVisible(bool(failed))
+            self._refresh_saved_card()
+        except RuntimeError:                # the dialog was closed (deleted) meanwhile
+            pass
+
+    def _discard_saved_outputs(self) -> None:
+        self.manager.discard_saved_outputs(self.instance_id)
+        self._refresh_saved_card()
+
     @staticmethod
     def _set_current_label(label: QLabel, value, unit: str) -> None:
         v = "—" if value is None else f"{value:g}"
@@ -464,6 +591,7 @@ class ConfigDialog(QDialog):
         if desc is None:
             return
         self._update_info(desc)
+        self._refresh_saved_card()
         if getattr(self, "_driver_panel", None) is not None:
             self._driver_panel.refresh(desc)
         for s in desc.sinks:

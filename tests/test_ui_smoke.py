@@ -2081,6 +2081,132 @@ def test_config_panel_can_own_options(qapp):
         w.close()
 
 
+def _recording_psu(writes):
+    """The fake bench PSU with its hardware _write replaced by a recorder of
+    (sink_id, value, thread name)."""
+    import threading
+    from ferrodac.devices.fake import FakePowerSupply
+    dev = FakePowerSupply.discover()[0]
+    dev._write = lambda sink, value: writes.append(
+        (sink.id, value, threading.current_thread().name))
+    return dev
+
+
+@pytest.mark.ui
+def test_open_layout_does_not_actuate(qapp):
+    """Opening a layout whose saved session has the PSU enabled writes NOTHING to the
+    instrument: the saved value is only announced in the status bar (SP-2)."""
+    import json
+    w = _mainwindow(qapp)
+    try:
+        writes = []
+        dev = _recording_psu(writes)
+        w.manager.add_user_device(dev, user=False)
+        assert _process_until(qapp, lambda: dev.status.value == "connected")
+        path = w._project_mgr.active.layout_path("Actuate")
+        w._write_session(path)
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        entry = next(e for e in data["devices"] if e["uuid"] == dev.uuid)
+        entry["sink_values"] = {"enable": True}
+        data["devices"] = [entry]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        w._open_layout(path)
+        assert _process_until(
+            qapp, lambda: "Saved outputs not applied" in w.statusBar().currentMessage())
+        assert "enable=on" in w.statusBar().currentMessage()
+        assert writes == []
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_config_dialog_apply_saved_outputs(qapp, monkeypatch):
+    """The device dialog lists the saved outputs that differ; Apply (after the confirm)
+    writes exactly those, setpoints before toggles, off the GUI thread, and the card
+    then hides."""
+    from qtpy.QtWidgets import QMessageBox, QPushButton
+    from ferrodac.ui import docks
+    from ferrodac.ui.app import ConfigDialog
+    asked = []
+
+    def _yes(*a, **k):
+        asked.append(a[2] if len(a) > 2 else "")
+        return QMessageBox.Yes
+
+    monkeypatch.setattr(docks.QMessageBox, "question", staticmethod(_yes))
+    w = _mainwindow(qapp)
+    try:
+        writes = []
+        dev = _recording_psu(writes)
+        dev.set_uuid(w.manager.registry.register(dev.fingerprint, friendly=dev.name))
+        w.manager._active[dev.instance_id] = dev           # so descriptor() finds it
+        w.manager.request_devices([{
+            "uuid": dev.uuid, "driver": dev.driver, "hardware_id": "SIM-PSU-0001",
+            "friendly": dev.name, "options": {}, "rate_hz": None,
+            "sink_values": {"enable": True, "voltage": 24}}])
+        assert writes == []
+        dlg = ConfigDialog(w.manager, dev.instance_id, w)
+        assert dlg._saved_card is not None and not dlg._saved_card.isHidden()
+        btn = next(b for b in dlg.findChildren(QPushButton)
+                   if b.text() == "Apply saved outputs…")
+        btn.click()
+        assert asked and "Set Voltage" in asked[0] and "Enable" in asked[0]
+        assert _process_until(qapp, lambda: len(writes) == 2)
+        assert [(s, v) for s, v, _t in writes] == [("voltage", 24.0), ("enable", True)]
+        assert all(t != "MainThread" for _s, _v, t in writes)
+        assert _process_until(qapp, lambda: dlg._saved_card.isHidden())
+        assert w.manager.saved_outputs(dev.instance_id) == []
+        dlg.close()
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_config_dialog_saved_outputs_failure_and_discard(qapp, monkeypatch):
+    """A failed saved-output write is shown in the card and the status bar and stays
+    listed; Discard forgets it without writing and hides the card."""
+    from qtpy.QtWidgets import QMessageBox, QPushButton
+    from ferrodac.ui import docks
+    from ferrodac.ui.app import ConfigDialog
+    monkeypatch.setattr(docks.QMessageBox, "question",
+                        staticmethod(lambda *a, **k: QMessageBox.Yes))
+    w = _mainwindow(qapp)
+    try:
+        writes = []
+        dev = _recording_psu(writes)
+
+        def _refuse(sink, value):
+            writes.append(sink.id)
+            if sink.id == "voltage":
+                raise RuntimeError("over-voltage lockout")
+
+        dev._write = _refuse
+        dev.set_uuid(w.manager.registry.register(dev.fingerprint, friendly=dev.name))
+        w.manager._active[dev.instance_id] = dev
+        w.manager.request_devices([{
+            "uuid": dev.uuid, "driver": dev.driver, "hardware_id": "SIM-PSU-0001",
+            "friendly": dev.name, "options": {}, "rate_hz": None,
+            "sink_values": {"enable": True, "voltage": 24}}])
+        dlg = ConfigDialog(w.manager, dev.instance_id, w)
+        buttons = {b.text(): b for b in dlg.findChildren(QPushButton)}
+        buttons["Apply saved outputs…"].click()
+        assert _process_until(qapp, lambda: not dlg._saved_status.isHidden())
+        assert writes == ["voltage", "enable"]                  # enable still attempted
+        assert "over-voltage lockout" in dlg._saved_status.text()
+        assert "over-voltage lockout" in w.statusBar().currentMessage()
+        assert not dlg._saved_card.isHidden()                   # voltage still pending
+        assert [s for s, *_ in w.manager.saved_outputs(dev.instance_id)] == ["voltage"]
+        buttons["Discard"].click()
+        assert dlg._saved_card.isHidden()
+        assert w.manager.saved_outputs(dev.instance_id) == []
+        assert writes == ["voltage", "enable"]
+        dlg.close()
+    finally:
+        w.close()
+
+
 def _meta_dev(iid="t:1", sn="SN-9"):
     from ferrodac.core.base import BaseDevice
     from ferrodac.core.device import Interface
