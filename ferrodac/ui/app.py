@@ -3567,22 +3567,46 @@ def apply_dark_theme(app: QApplication) -> None:
     )
 
 
-def _setup_logging() -> str:
+_LOG_MAX_BYTES = 20_000_000      # ferrodac.log rolls over past this size…
+_LOG_BACKUPS = 3                 # …keeping ferrodac.log.1 … .3 (≤ 4 × 20 MB on disk)
+
+
+def _setup_logging(log_dir: str | None = None) -> str:
     """File + console logging so the frozen (windowed) app is diagnosable.
-    Returns the log path. The file is rewritten each run (a fresh diagnostic)."""
+    `log_dir` defaults to <Documents>/ferroDAC. Returns the log path. Each run
+    starts a fresh ferrodac.log; the previous run's file is kept as
+    ferrodac.log.1 (.1 → .2 … up to .3), so a relaunch after a crash keeps the
+    evidence. A run that outgrows 20 MB rolls over the same way. A refused rename
+    (Windows: a second instance holds the file open) falls back to appending to
+    the existing file for the rest of the run."""
     import logging
     import os
+    from logging.handlers import RotatingFileHandler
 
-    from qtpy.QtCore import QStandardPaths
-    docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
-        or os.path.expanduser("~")
+    class _RunLogHandler(RotatingFileHandler):
+        def doRollover(self) -> None:
+            try:
+                super().doRollover()
+            except OSError:                  # rename refused → keep appending,
+                self.maxBytes = 0            # and stop retrying this run
+                if self.stream is None:
+                    self.stream = self._open()
+
+    if log_dir is None:
+        from qtpy.QtCore import QStandardPaths
+        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
+            or os.path.expanduser("~")
+        log_dir = os.path.join(docs, "ferroDAC")
     handlers = [logging.StreamHandler()]
     path = ""
     try:
-        d = os.path.join(docs, "ferroDAC")
-        os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, "ferrodac.log")
-        handlers.insert(0, logging.FileHandler(path, mode="w", encoding="utf-8"))
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, "ferrodac.log")
+        fh = _RunLogHandler(path, mode="a", maxBytes=_LOG_MAX_BYTES,
+                            backupCount=_LOG_BACKUPS, encoding="utf-8")
+        if os.path.getsize(path) > 0:
+            fh.doRollover()                  # the previous run's log → .1
+        handlers.insert(0, fh)
     except Exception:
         pass
     logging.basicConfig(
