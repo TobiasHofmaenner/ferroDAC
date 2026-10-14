@@ -107,8 +107,11 @@ class LocalApiServer:
         asyncio.set_event_loop(loop)
         try:
             loop.run_until_complete(self._server.serve())
-        except Exception:                 # noqa: BLE001 — never crash the app thread
-            log.debug("local API server ended", exc_info=True)
+        # BaseException, not Exception: uvicorn reports a startup (bind) failure as
+        # sys.exit(3) — a SystemExit that would otherwise escape this thread. start() sees
+        # the dead thread and raises RuntimeError for the caller.
+        except BaseException as exc:      # noqa: BLE001 — nothing may escape the server thread
+            log.warning("local API server ended: %r", exc)
 
     def _bound_port(self) -> int:
         try:
