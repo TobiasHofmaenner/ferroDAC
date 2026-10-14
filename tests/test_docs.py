@@ -910,3 +910,58 @@ def test_slash_cam_offers_existing_media(qapp):
         assert "🎬 Bench cam|insert existing" in labels, labels      # existing clip
     finally:
         dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_docview_path_is_the_open_file(qapp, tmp_path):
+    """`DocView.path` (read-only) is the absolute path of the open doc — what the
+    app maps to a per-document collaboration room (HY-9)."""
+    from ferrodac.ui.docs import DocView
+    doc = tmp_path / "notes.md"
+    doc.write_text("# n\n", encoding="utf-8")
+    dv = DocView()
+    try:
+        assert dv.path is None
+        dv.open(str(doc))
+        assert dv.path == os.path.abspath(str(doc))
+        with pytest.raises(AttributeError):
+            dv.path = "elsewhere.md"                        # read-only
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_refresh_doc_collab_targets_the_open_document(qapp, tmp_path):
+    """Collaborate joins the room of the doc that's OPEN, not always the README's
+    (HY-9): the DocView materialises room text into its own file, so a README room
+    on docs/notes.md would overwrite notes.md with the README."""
+    from types import SimpleNamespace
+
+    from ferrodac.core.projects import Project
+    from ferrodac.ui.app import MainWindow
+
+    p = Project.create(str(tmp_path / "exp"), "Exp")
+    other = Project.create(str(tmp_path / "other"), "Other")
+    notes = os.path.join(p.docs_dir, "notes.md")
+    open(notes, "w").write("# notes")
+    calls = []
+    view = SimpleNamespace(path=None,
+                           set_collab_target=lambda c, d: calls.append((c, d)))
+    hub = SimpleNamespace(connected=True)
+    mgr = SimpleNamespace(active=p, is_on_hub=lambda pid: True)
+    win = SimpleNamespace(_docs_view=view, _project_mgr=mgr, hub=hub)
+
+    def target(path):
+        view.path = path
+        MainWindow._refresh_doc_collab(win)
+        return calls[-1]
+
+    assert target(notes) == (hub, f"{p.id}::notes.md")             # its own room
+    assert target(p.ensure_readme()) == (hub, f"{p.id}::README.md")  # unchanged id
+    assert target(str(tmp_path / "outside.md")) == (None, None)     # not a project doc
+    # the active project switched while another project's doc is still open (e.g. a
+    # hub reconnect refresh) → no room, never the new project's README room
+    assert target(os.path.join(other.docs_dir, "x.md")) == (None, None)
+    # no hub link → nothing to collaborate on
+    hub.connected = False
+    assert target(notes) == (None, None)

@@ -358,3 +358,43 @@ def test_project_rename():
     assert p.rename("New") is True and p.name == "New"
     assert Project(p.path).name == "New"             # persisted
     assert p.rename("  ") is False                    # empty rejected
+
+
+def test_doc_room_relpath_maps_project_docs(tmp_path):
+    """Each project doc gets its OWN collaboration room id (HY-9): the root README
+    keeps the historic 'README.md' room; docs/ files map to their docs/-relative
+    path. Anything that would collide with the README room, or isn't a project
+    text doc, gets no room (None)."""
+    p = Project.create(str(tmp_path / "exp"), "Exp")
+    other = Project.create(str(tmp_path / "other"), "Other")
+    readme = p.ensure_readme()
+    notes = os.path.join(p.docs_dir, "notes.md")
+    open(notes, "w").write("# notes")
+    os.makedirs(os.path.join(p.docs_dir, "sub"))
+    nested = os.path.join(p.docs_dir, "sub", "x.md")
+    open(nested, "w").write("x")
+
+    assert p.doc_room_relpath(readme) == "README.md"          # the existing room id
+    assert p.doc_room_relpath(notes) == "notes.md"
+    assert p.doc_room_relpath(nested) == "sub/x.md"           # '/' separators
+    assert p.doc_room_relpath(os.path.join(p.docs_dir, "plan.markdown")) == "plan.markdown"
+    assert p.doc_room_relpath(os.path.join(p.docs_dir, "log.txt")) == "log.txt"
+    # docs/README.md would share the root README's room (the hub maps README.md
+    # under docs/) — it must not get one
+    assert p.doc_room_relpath(os.path.join(p.docs_dir, "README.md")) is None
+    assert p.doc_room_relpath(os.path.join(p.docs_dir, "readme.md")) is None
+    # names the hub refuses (dot segments) get no room either
+    assert p.doc_room_relpath(os.path.join(p.docs_dir, ".hidden.md")) is None
+    assert p.doc_room_relpath(os.path.join(p.docs_dir, ".git", "x.md")) is None
+    # another project's doc, a file outside any project, a sibling folder that only
+    # shares the "docs" prefix, and a non-text doc → no room
+    other_notes = os.path.join(other.docs_dir, "notes.md")
+    open(other_notes, "w").write("theirs")
+    assert p.doc_room_relpath(other_notes) is None
+    assert p.doc_room_relpath(other.ensure_readme()) is None
+    assert p.doc_room_relpath(os.path.join(tempfile.gettempdir(), "x.md")) is None
+    assert p.doc_room_relpath(os.path.join(p.path, "docs2", "x.md")) is None
+    assert p.doc_room_relpath(os.path.join(p.path, "notes.md")) is None   # root, not docs/
+    assert p.doc_room_relpath(os.path.join(p.docs_dir, "data.csv")) is None
+    assert p.doc_room_relpath(p.docs_dir) is None
+    assert p.doc_room_relpath("") is None and p.doc_room_relpath(None) is None

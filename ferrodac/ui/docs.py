@@ -365,6 +365,11 @@ class DocView(QWidget):
         # watch still fires on the rename, so live reload survives any editor.
         self._watcher.directoryChanged.connect(self._on_dir_changed)
 
+    @property
+    def path(self) -> "str | None":
+        """Absolute path of the open doc (None before the first open)."""
+        return self._path
+
     @staticmethod
     def _file_mtime(path):
         try:

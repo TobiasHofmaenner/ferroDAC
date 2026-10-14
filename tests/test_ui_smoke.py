@@ -951,7 +951,10 @@ def test_collab_recognises_cloned_hub_project(qapp, tmp_path):
         w._project_mgr.set_active("HUBX")
         assert not w._project_mgr.active.is_hub               # it's local now…
         w.hub._viewer = types.SimpleNamespace(stop=lambda: None)   # pretend connected
-        w._refresh_doc_collab()
+        # follow the switch to its README, as _switch_project does (the room is the
+        # OPEN doc's — the previous project's README would get none)
+        w._open_active_doc()
+        assert w._docs_view.path == local.readme_path
         assert w._docs_view._doc_id == "HUBX::README.md"      # …yet collab is enabled
     finally:
         w.close()

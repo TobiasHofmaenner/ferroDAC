@@ -818,10 +818,13 @@ class MainWindow(QMainWindow):
             self._reveal_path(path)
 
     def _refresh_doc_collab(self) -> None:
-        """Offer the Docs view's Collaborate toggle when it's showing a HUB
-        project's doc and the hub is connected; otherwise hide it (ending any live
-        session). doc_id = "<project_id>::README.md" — the server maps it under the
-        project's docs/ folder."""
+        """Offer the Docs view's Collaborate toggle when it's showing a doc of the
+        active HUB project and the hub is connected; otherwise hide it (ending any
+        live session). doc_id = "<project_id>::<relpath>" for the OPEN doc
+        (Project.doc_room_relpath: the root README → "README.md", docs/sub/x.md →
+        "sub/x.md"); the server maps it under the project's docs/ folder. A doc
+        with no room (outside the active project's docs/, e.g. another project's
+        file after a project switch) gets no target."""
         if self._docs_view is None:
             return
         p = self._project_mgr.active
@@ -829,7 +832,11 @@ class MainWindow(QMainWindow):
         # (a clone — is_hub is False now, but it's still the same hub doc).
         on_hub = p is not None and (getattr(p, "is_hub", False)
                                     or self._project_mgr.is_on_hub(p.id))
-        doc_id = f"{p.id}::README.md" if (on_hub and self.hub.connected) else None
+        doc_id = None
+        if on_hub and self.hub.connected:
+            rel = p.doc_room_relpath(self._docs_view.path)
+            if rel is not None:
+                doc_id = f"{p.id}::{rel}"
         self._docs_view.set_collab_target(self.hub if doc_id else None, doc_id)
 
     def _lock_chrome(self, editable: bool) -> None:
