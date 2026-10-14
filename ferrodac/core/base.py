@@ -125,6 +125,9 @@ class BaseDevice(Device):
         self._rate_hz = rate.default_hz if rate else None
 
         self._streaming = False
+        # Set by stop(), cleared by start(): the reconnect supervisor stays off while
+        # set (a dedicated flag: the supervisor also runs on never-started devices).
+        self._stop_requested = False
         self._thread: Optional[threading.Thread] = None
         self._emit = None
         self._tag_sink = None            # platform-injected device→tag channel (§7.3)
@@ -350,6 +353,7 @@ class BaseDevice(Device):
     def start(self, emit) -> None:
         if self._streaming:
             return
+        self._stop_requested = False        # supervised again (see _supervise)
         self._emit = emit
         self._streaming = True
         self._thread = threading.Thread(
@@ -358,6 +362,9 @@ class BaseDevice(Device):
         self._thread.start()
 
     def stop(self) -> None:
+        """End streaming and the reconnect supervisor (until the next start()); the
+        poll thread is joined for at most 2 s."""
+        self._stop_requested = True         # first: a late poll cycle never reconnects
         self._streaming = False
         thread, self._thread = self._thread, None
         if thread is not None and thread.is_alive():
@@ -456,8 +463,10 @@ class BaseDevice(Device):
         verdict — a transport FAILURE, never a value — so a channel that legitimately reads
         NaN can't trip it. On a confirmed dead link: status → ERROR, run the low-level
         ``_disconnect`` (frees the port lock + arbiter), then reconnect on a throttled backoff
-        while the port is present, and resume on success. Runs on the poll thread."""
-        if not self.reconnectable:
+        while the port is present, and resume on success. Runs on the poll thread. Never
+        after stop() (until the next start()): a poll thread that outlives stop()'s bounded
+        join must not reopen a link that disconnect() has closed."""
+        if not self.reconnectable or self._stop_requested:
             return
         if self._status == Status.ERROR:                 # -- reconnect phase --
             if self._port_present() and self._throttle("reconnect", self.reconnect_backoff):

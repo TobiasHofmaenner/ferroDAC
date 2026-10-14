@@ -118,6 +118,11 @@ _REAP_TIMEOUT_S = _reap_timeout_from_env()
 
 _EXIT_REAP_FORCED = 3   # process exit code: forced exit, parked thread did not finish
 
+# How long a device's connect waits, in all, for the lanes of earlier objects under
+# its instance_id (a removed or replaced instance) to drain and close, i.e. for
+# their disconnect to release the port. It then connects anyway, with a warning.
+RETIRE_WAIT_S = 10.0
+
 
 def _park_thread(t) -> None:
     """Keep ``t`` for the exit reaper: a QThread (dropped again when it finishes) or
@@ -224,9 +229,11 @@ class DeviceManager(QObject):
         self._discoverable = [d for d in drivers if getattr(d, "discoverable", False)]
         self._available: dict[str, Device] = {}
         self._active: dict[str, Device] = {}
-        # One ordered lane per device (core.devicelane), keyed by instance_id; a lane
-        # replaced by a new device object under the same id drains in _retiring until
-        # it reports closed. Available-only devices share _misc_lane.
+        # One ordered lane per device (core.devicelane), keyed by instance_id. A
+        # removed device's lane (_retire), and one replaced by a new device object
+        # under the same id, leaves _lanes and drains in _retiring until it reports
+        # closed; a connect under that id waits for it first (_connect_and_stream).
+        # Available-only devices share _misc_lane.
         self._lanes: dict[str, DeviceLane] = {}
         self._retiring: dict[str, list[DeviceLane]] = {}
         self._lanes_lock = threading.Lock()
@@ -279,26 +286,27 @@ class DeviceManager(QObject):
             self._scan.start()
 
     def stop(self) -> None:
+        """Shut down: stop discovery, then retire every active device (_retire: on its
+        own lane, the work it already holds, then stop + disconnect; no device call
+        runs on this thread) and close the shared lane. _active is left as it is and nothing
+        is emitted. Each lane then gets at most 2 s to drain; one still busy after
+        that is a wedged device call, whose thread is parked for the exit reaper
+        rather than cut off mid-I/O."""
         self._scan.stop()
         if not self._scan.wait(3000):
             _park_thread(self._scan)     # still probing — never destroy a running QThread
         for d in list(self._active.values()):
             try:
-                if self._engine is not None:
-                    self._engine.stop_device(d)
-                d.disconnect()
-            except Exception:
-                pass
-        # Close every lane: each runs what it already holds, then its thread exits at
-        # once (no idle wait). One still busy after 2 s is a wedged device call —
-        # park its thread for the exit reaper rather than cut it off mid-I/O.
+                self._retire(d)
+            except Exception:            # noqa: BLE001 — one device must not block exit
+                log.exception("stop: retiring %s failed", getattr(d, "instance_id", d))
+        self._misc_lane.close()
         with self._lanes_lock:
-            lanes = list(self._lanes.values())
-            lanes += [lane for old in self._retiring.values() for lane in old]
-        lanes.append(self._misc_lane)
-        for lane in lanes:
+            lanes = [lane for old in self._retiring.values() for lane in old]
+            leftover = list(self._lanes.values())    # lanes of no active device
+        for lane in leftover:
             lane.close()
-        for lane in lanes:
+        for lane in lanes + leftover + [self._misc_lane]:
             t = lane.thread
             if not lane.join(2.0) and t is not None:
                 _park_thread(t)
@@ -369,14 +377,7 @@ class DeviceManager(QObject):
         self.active_changed.emit()
         if user:
             self.device_added.emit(instance_id)
-
-        def _connect_and_stream(_op):
-            device.connect()
-            if self._engine is not None:
-                self._engine.start_device(device)
-
-        # on the device's lane; active_changed when done (_on_op_result)
-        self._lane_for(device).submit(LaneOp("connect", run=_connect_and_stream))
+        self._submit_connect(device)
 
     def add_user_device(self, device, *, user: bool = True) -> None:
         """Activate a device the APP minted itself (a Python device, or any
@@ -401,14 +402,7 @@ class DeviceManager(QObject):
         self.active_changed.emit()          # _available untouched → no available_changed
         if user:
             self.device_added.emit(iid)
-
-        def _connect_and_stream(_op):
-            device.connect()
-            if self._engine is not None:
-                self._engine.start_device(device)
-
-        # on the device's lane; active_changed when done (_on_op_result)
-        self._lane_for(device).submit(LaneOp("connect", run=_connect_and_stream))
+        self._submit_connect(device)
 
     def remove(self, instance_id: str) -> None:
         device = self._active.pop(instance_id, None)
@@ -429,14 +423,84 @@ class DeviceManager(QObject):
                 forget()
             except Exception:               # noqa: BLE001 — cleanup must not block removal
                 log.exception("on_forget failed for %s", instance_id)
+        self._retire(device)
 
-        def _stop_and_disconnect(_op):
-            if self._engine is not None:
-                self._engine.stop_device(device)
-            device.disconnect()
+    # -- per-device lifecycle (on the device's lane) -----------------------------
+    # A device's lane carries its lifecycle: 'new', then 'connecting' and 'active'
+    # (or 'failed') in _connect_and_stream, 'stopping' once _retire has run, and
+    # 'closed' when the retired lane has drained (core.devicelane).
+    def _submit_connect(self, device) -> None:
+        """Queue the device's connect + stream on its lane (active_changed when done,
+        see _on_op_result). The op first waits for the lanes still retiring under the
+        same instance_id (snapshot now)."""
+        lane = self._lane_for(device)
+        with self._lanes_lock:
+            prior = list(self._retiring.get(device.instance_id, ()))
+        lane.submit(LaneOp("connect",
+                           run=partial(self._connect_and_stream, lane, device, prior)))
 
-        # on the device's lane: after the work already queued for it
-        self._lane_for(device).submit(LaneOp("disconnect", run=_stop_and_disconnect))
+    def _connect_and_stream(self, lane: DeviceLane, device, prior, _op) -> None:
+        """A connect op, on the device's lane. Waits until every lane in ``prior``
+        (earlier objects under this instance_id) has closed, i.e. their disconnect has
+        released the port; after RETIRE_WAIT_S in all it logs a warning and goes on.
+        Then, unless the device was removed meanwhile (``lane.stop_requested``), it
+        connects (lifecycle 'connecting'; 'failed' and re-raised on an error) and
+        starts streaming ('active'). A removal during the connect skips the streaming;
+        the disconnect queued behind this op closes the link again."""
+        deadline = time.monotonic() + RETIRE_WAIT_S
+        for old in prior:
+            if not old.closed_event.wait(max(0.0, deadline - time.monotonic())):
+                log.warning("%s: the previous instance still holds the device after "
+                            "%.0f s; connecting anyway", lane.name, RETIRE_WAIT_S)
+        if lane.stop_requested:
+            return
+        lane.lifecycle = "connecting"
+        try:
+            device.connect()
+        except Exception:
+            lane.lifecycle = "failed"
+            raise
+        if lane.stop_requested:
+            return                       # removed during the connect: never stream
+        if self._engine is not None:
+            self._engine.start_device(device)
+        if not lane.stop_requested:
+            lane.lifecycle = "active"
+
+    def _stop_and_disconnect(self, device, _op) -> None:
+        """A disconnect op, on the device's lane: stop streaming, close the link."""
+        if self._engine is not None:
+            self._engine.stop_device(device)
+        device.disconnect()
+
+    def _retire(self, device) -> None:
+        """Stop and disconnect ``device`` on its own lane, then close that lane; it
+        drains in _retiring, and a later connect under the same instance_id waits for
+        it (_connect_and_stream). The device's lane leaves _lanes; a device that
+        never had one gets one for the disconnect. A connect that has not started
+        yet is cancelled together with everything queued (none of it could apply to
+        a device that never connected; a sync waiter gets 'device removed').
+        Otherwise the work already queued, writes included, runs FIFO before the
+        disconnect, so a commanded safe-off is never dropped. Emits nothing. A
+        device with no lane of its own whose earlier retirement is still draining
+        (stop() called twice) is not retired again."""
+        iid = device.instance_id
+        with self._lanes_lock:
+            lane = self._lanes.get(iid)
+            if lane is not None and lane.device is device:
+                del self._lanes[iid]
+            elif any(old.device is device and old.stop_requested
+                     for old in self._retiring.get(iid, ())):
+                return                           # already retiring (a second stop())
+            else:
+                lane = DeviceLane(device, self._deliver, name=iid)
+            lane.stop_requested = True
+            lane.lifecycle = "stopping"
+            self._retiring.setdefault(iid, []).append(lane)
+        if lane.cancel(lambda o: o.kind == "connect"):
+            lane.cancel(lambda o: True)
+        lane.submit(LaneOp("disconnect", run=partial(self._stop_and_disconnect, device)))
+        lane.close()
 
     # -- sinks (control) -----------------------------------------------------
     def write(self, instance_id: str, sink_id: str, value=None, silent: bool = False) -> None:
