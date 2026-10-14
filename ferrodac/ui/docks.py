@@ -609,6 +609,8 @@ class ConfigDialog(QDialog):
         if desc.firmware:
             bits.append(f"fw {desc.firmware}")
         bits.append(f"status: {desc.status.value}")
+        if desc.last_error:
+            bits.append(f"⚠ {desc.last_error}")
         self._info.setText("   ·   ".join(bits))
 
     def _refresh(self) -> None:

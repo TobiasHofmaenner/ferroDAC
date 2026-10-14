@@ -168,6 +168,9 @@ class MainWindow(QMainWindow):
         self._srcinfo_stale = False
         self._srcinfo_warming = False
         manager.provenance_changed.connect(self._mark_srcinfo_stale)
+        # a failed device op (write / option / connect …): already throttled and
+        # logged by the manager, emitted on the GUI thread → the status bar
+        manager.device_op_failed.connect(self._on_device_op_failed)
         try:
             from ..store import (RamTier, ReadService, ReplayController,
                                  Resolver, StoreWriter, TimeContext, ZarrStore)
@@ -1360,6 +1363,15 @@ class MainWindow(QMainWindow):
         self.interactions.withdraw(uuid, instance_id)
         for pid in gone:      # AGENT: close them on the hub too, else viewers keep ghost cards
             self.hub.close_prompt(pid, by="device removed")
+
+    def _on_device_op_failed(self, instance_id, what, message) -> None:
+        """A device op failed (manager.device_op_failed): show it in the status bar
+        for 8 s, under the device's name (its id when the manager has no descriptor).
+        A failed write or option change also stays in the device's last_error until
+        that sink or option next succeeds (or the device reconnects)."""
+        desc = self.manager.descriptor(instance_id)
+        name = desc.name if desc is not None else instance_id
+        self.statusBar().showMessage(f"⚠ {name}: {what} failed — {message}", 8000)
 
     def _note_saved_outputs(self, instance_id) -> None:
         """A restore remembered a device's saved outputs. Collect the ids and show ONE

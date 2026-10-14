@@ -117,6 +117,9 @@ class BaseDevice(Device):
         self._firmware: Optional[str] = None
         self._status = Status.DISCOVERED
         self._last_error: Optional[str] = None
+        # Failed writes/option changes the manager noted (note_op_error), keyed
+        # 'sink:<id>' / 'option:<key>', oldest first; folded into last_error.
+        self._op_errors: dict[str, str] = {}
         self._uuid: Optional[str] = None       # data-plane identity (set at onboarding)
 
         self._sink_values = {
@@ -198,13 +201,46 @@ class BaseDevice(Device):
             rate=self._rate,
             rate_hz=self._rate_hz,
             primary_source=self._primary_source,
-            last_error=self._last_error,
+            # a transport/connect error wins over a failed write or option change
+            last_error=self._last_error or self._op_error_summary(),
         )
+
+    # -- op errors (failed writes / option changes) ---------------------------
+    def note_op_error(self, key: str, error: Optional[str]) -> None:
+        """Record (``error``) or clear (None) the failure of the last write or option
+        change for ``key`` ('sink:<id>' or 'option:<key>'). The DeviceManager calls it
+        after each such op, on the device's lane or on the worker thread of a *_sync
+        verb; a recorded error moves to the end, so the newest is last. describe()
+        folds them into ``last_error`` when there is no transport error; connect() and
+        mark_connecting() clear them all."""
+        self._op_errors.pop(key, None)
+        if error is not None:
+            self._op_errors[key] = error
+
+    def _op_error_summary(self) -> Optional[str]:
+        """The newest op error as text ('<Sink name> write failed: <msg>' or 'option
+        <key> failed: <msg>'), plus ' (+N more)' for the others; None when there are
+        none. Reads a snapshot: note_op_error runs on other threads."""
+        items = list(self._op_errors.items())
+        if not items:
+            return None
+        key, msg = items[-1]
+        kind, _, ident = key.partition(":")
+        if kind == "sink":
+            schema = self._sink_schema(ident)
+            text = f"{schema.name if schema else ident} write failed: {msg}"
+        elif kind == "option":
+            text = f"option {ident} failed: {msg}"
+        else:
+            text = f"{key} failed: {msg}"
+        more = len(items) - 1
+        return f"{text} (+{more} more)" if more else text
 
     # -- lifecycle ------------------------------------------------------------
     def mark_connecting(self) -> None:
         self._status = Status.CONNECTING
         self._last_error = None
+        self._op_errors.clear()
 
     def _guard(self):
         """Context manager serializing hardware access per device (or a no-op when
@@ -225,6 +261,7 @@ class BaseDevice(Device):
     def connect(self) -> None:
         self._status = Status.CONNECTING
         self._last_error = None
+        self._op_errors.clear()
         try:
             with self._guard():
                 self._connect()

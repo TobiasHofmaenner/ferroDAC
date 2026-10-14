@@ -10,18 +10,44 @@ import os
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from functools import partial
-from typing import Sequence
+from typing import Optional, Sequence
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QObject, QThread, Signal
 
 from .device import Device, DeviceDescriptor, SinkKind
-from .devicelane import MERGE_NONE, MERGE_SETPOINT, MERGE_TAIL, DeviceLane, LaneOp
+from .devicelane import (FAILED, MERGE_NONE, MERGE_SETPOINT, MERGE_TAIL, DeviceLane,
+                         LaneOp)
 from .identity import DeviceRegistry, Fingerprint
 from .secretstore import SecretStore
 
 log = logging.getLogger("manager")
+
+# A failed device op (device_op_failed) is logged and signalled at most once per
+# FAIL_REPEAT_S seconds for the same (instance_id, what, error); the repeats in
+# between are counted and the next report says how many were suppressed.
+FAIL_REPEAT_S = 5.0
+_FAIL_SEEN_MAX = 256       # prune the throttle table when it holds more than this…
+_FAIL_SEEN_TTL_S = 60.0    # …dropping the entries last reported longer ago than this
+
+
+def _note_op_error(device, key: str, error: Optional[str]) -> None:
+    """device.note_op_error(key, error) when the device has it (a BaseDevice); a
+    duck-typed device without it is left alone."""
+    note = getattr(device, "note_op_error", None)
+    if note is not None:
+        note(key, error)
+
+
+@dataclass(eq=False)
+class _ConfigOp(LaneOp):
+    """A config op (option change, connection check). It may run on the shared lane of
+    the devices that are not active, which has no device, so it names its own for a
+    failure report (_on_op_result)."""
+
+    instance_id: Optional[str] = None
 
 
 class _DiscoveryWorker(QThread):
@@ -197,6 +223,13 @@ class DeviceManager(QObject):
     device_prompt_withdrawn = Signal(str)  # a device RESOLVED one of its own prompts (its
     #                                 front panel / another transport, by prompt id) — the app
     #                                 retires it from the inbox, no answer (core.interaction).
+    device_op_failed = Signal(str, str, str)  # (instance_id, what, message): a device op
+    #                                 failed — what is 'write <sink>', 'option <key>',
+    #                                 'connect', 'restore', 'check' or 'disconnect'. Emitted
+    #                                 on the GUI thread, already logged, at most once per
+    #                                 FAIL_REPEAT_S for the same failure (_report_failure).
+    _op_failed = Signal(str, str, str)  # internal: a *_sync verb's failure, queued from its
+    #                                 raw worker thread to _report_failure on the GUI thread
     _op_result = Signal(object, object)  # internal: (DeviceLane, LaneOp | None) — a lane op
     #                                 finished (or the lane closed); queued to the GUI thread
     saved_outputs_pending = Signal(str)  # a session restore REMEMBERED a device's saved sink
@@ -221,6 +254,12 @@ class DeviceManager(QObject):
         secrets: SecretStore | None = None,
     ):
         super().__init__(parent)
+        # The manager's own (GUI) thread, the one that built it (it is never moved).
+        # _emit_gui compares thread idents, not self.thread(): PySide ties the QThread
+        # wrapper that call returns to this manager, and managers freed together by
+        # the cyclic GC were seen to delete the GUI thread's QThread object with it
+        # (Qt's next plugin load then segfaults).
+        self._home_ident = threading.get_ident()
         self._discoverable = [d for d in drivers if getattr(d, "discoverable", False)]
         self._available: dict[str, Device] = {}
         self._active: dict[str, Device] = {}
@@ -242,6 +281,9 @@ class DeviceManager(QObject):
         self._saved_outputs: dict[str, dict] = {}
         self._resolving = False
         self._last_scan: set | None = None      # last discovery result (log on CHANGE only)
+        # failure-report throttle (GUI thread only): (iid, what, error) ->
+        # [monotonic time last reported, repeats suppressed since]
+        self._fail_seen: dict[tuple, list] = {}
 
         self._scan = _DiscoveryWorker(self._discoverable, scan_interval)
         self._scan.found.connect(self._merge_found)
@@ -252,13 +294,15 @@ class DeviceManager(QObject):
         from qtpy.QtCore import Qt as _Qt
         self._marshal.connect(lambda sig: sig.emit(), _Qt.QueuedConnection)
         self._op_result.connect(self._on_op_result, _Qt.QueuedConnection)
+        self._op_failed.connect(self._report_failure, _Qt.QueuedConnection)
 
     def _emit_gui(self, sig) -> None:
         """Emit a public signal FROM ANY THREAD, delivered on the manager's own
-        thread. On the manager's thread it's a plain synchronous emit (no timing
-        change for local callers); from a foreign thread it trampolines through
-        the queued ``_marshal`` — the *_sync verbs' road home (see _marshal)."""
-        if QThread.currentThread() is self.thread():
+        thread. On the manager's thread (``_home_ident``) it's a plain synchronous
+        emit (no timing change for local callers); from a foreign thread it
+        trampolines through the queued ``_marshal`` — the *_sync verbs' road home
+        (see _marshal)."""
+        if threading.get_ident() == self._home_ident:
             sig.emit()
         else:
             self._marshal.emit(sig)
@@ -456,14 +500,20 @@ class DeviceManager(QObject):
         command path (§5.3): the agent runs this OFF its loop (so a blocking device
         write can't stall the session) and Acks the result. Emits active_changed /
         provenance so local views and the device's readback source update exactly like
-        a UI write. Not for the GUI thread — device.write blocks on the I/O lock."""
+        a UI write. A failure is also reported like a UI write's: noted on the device
+        (its descriptor's last_error, cleared by the sink's next success) and, on the
+        GUI thread, logged and signalled (device_op_failed). Not for the GUI thread —
+        device.write blocks on the I/O lock."""
         device = self._active.get(instance_id)
         if device is None:
             return False, "device not active"
         try:
             device.write(sink_id, value)
         except Exception as exc:                # noqa: BLE001 — the reason goes in the Ack
+            self._sync_failed(device, instance_id, f"sink:{sink_id}",
+                              f"write {sink_id}", exc)
             return False, str(exc)
+        _note_op_error(device, f"sink:{sink_id}", None)
         self._emit_gui(self.active_changed)     # runs on a raw worker thread — marshal
         if device.take_provenance_dirty():
             self._emit_gui(self.provenance_changed)
@@ -474,16 +524,30 @@ class DeviceManager(QObject):
     # signals as the local config dialog, so the re-announced descriptor carries the
     # new state back to the viewer (the config readback).
     def set_option_sync(self, instance_id: str, key: str, value) -> "tuple[bool, str]":
+        """(ok, detail) of a remote option change; a failure is noted and reported
+        like write_sync's ('option:<key>' / 'option <key>')."""
         device = self._active.get(instance_id) or self._available.get(instance_id)
         if device is None or not hasattr(device, "set_option"):
             return False, "device not found"
         try:
             device.set_option(key, value)        # inline (agent is already off-loop)
         except Exception as exc:                 # noqa: BLE001 — reason → Ack
+            self._sync_failed(device, instance_id, f"option:{key}", f"option {key}", exc)
             return False, str(exc)
+        _note_op_error(device, f"option:{key}", None)
         self._emit_gui(self.active_changed)      # raw worker thread — marshal home
         self._emit_gui(self.available_changed)
         return True, ""
+
+    def _sync_failed(self, device, instance_id: str, key: str, what: str, exc) -> None:
+        """A *_sync verb failed on its worker thread: note it on the device and queue
+        the report (_report_failure) to the GUI thread."""
+        msg = str(exc) or type(exc).__name__
+        _note_op_error(device, key, msg)
+        try:
+            self._op_failed.emit(instance_id, what, msg)
+        except RuntimeError:                     # the manager is already gone (teardown)
+            pass
 
     def set_rate_sync(self, instance_id: str, hz: float) -> "tuple[bool, str]":
         device = self._active.get(instance_id)
@@ -522,10 +586,11 @@ class DeviceManager(QObject):
         if getattr(device, "async_config", False):
             # set_option may block (cloud enumeration) — apply it on the device's lane
             # (the shared one for a device that is not active), then refresh on the
-            # GUI thread once it has run (_on_op_result: active + available changed).
+            # GUI thread once it has run (_on_op_result: active + available changed;
+            # a failure is noted on the device and reported, see _apply_option).
             self._lane_for_config(instance_id, device).submit(
-                LaneOp("option", key=key, value=value,
-                       run=lambda _op: device.set_option(key, value)))
+                _ConfigOp("option", key=key, value=value, instance_id=instance_id,
+                          run=partial(self._apply_option, device)))
         else:
             device.set_option(key, value)
             _changed()
@@ -539,8 +604,8 @@ class DeviceManager(QObject):
         if device is None:
             on_result(CheckResult(False, "Device not found."))
             return
-        self._lane_for_config(instance_id, device).submit(LaneOp(
-            "check", run=lambda _op: device.check(),
+        self._lane_for_config(instance_id, device).submit(_ConfigOp(
+            "check", instance_id=instance_id, run=lambda _op: device.check(),
             on_done=lambda op: on_result(op.result or CheckResult(False, "Check failed."))))
 
     def rename(self, instance_id: str, name: str) -> None:
@@ -772,7 +837,9 @@ class DeviceManager(QObject):
         """Write this device's saved outputs (saved_outputs(), limited to ``sink_ids``
         when given) as ONE op on the device's lane, after the work already queued for
         it, sequentially in that order. Every write is attempted; a failure does not
-        stop the later ones. On the GUI thread when done:
+        stop the later ones. Each sink's outcome is noted on the device like a UI
+        write's (_run_write): a failure goes into its descriptor's last_error, a
+        success clears that sink's earlier failure. On the GUI thread when done:
         emit active_changed (and provenance_changed if the device re-declared a σ
         model), drop the successfully written ids (a failed one stays pending, so it
         can be retried or discarded), then call ``on_result([(sink_id, ok, msg)])``.
@@ -795,8 +862,11 @@ class DeviceManager(QObject):
                 try:
                     device.write(sid, value)
                 except Exception as exc:        # noqa: BLE001 — reported per sink
-                    results.append((sid, False, str(exc) or type(exc).__name__))
+                    msg = str(exc) or type(exc).__name__
+                    _note_op_error(device, f"sink:{sid}", msg)
+                    results.append((sid, False, msg))
                 else:
+                    _note_op_error(device, f"sink:{sid}", None)
                     results.append((sid, True, ""))
 
         def _finished(_op):
@@ -889,7 +959,26 @@ class DeviceManager(QObject):
 
     @staticmethod
     def _run_write(device, op: LaneOp) -> None:
-        device.write(op.sink_id, op.value)
+        """Lane thread: write the sink. A failure is noted on the device ('sink:<id>',
+        its descriptor's last_error) and re-raised, so the op fails; a success clears
+        that sink's note."""
+        try:
+            device.write(op.sink_id, op.value)
+        except Exception as exc:
+            _note_op_error(device, f"sink:{op.sink_id}", str(exc) or type(exc).__name__)
+            raise
+        _note_op_error(device, f"sink:{op.sink_id}", None)
+
+    @staticmethod
+    def _apply_option(device, op: LaneOp) -> None:
+        """Lane thread: set the option ``op.key`` to ``op.value``. A failure is noted on
+        the device ('option:<key>') and re-raised; a success clears that note."""
+        try:
+            device.set_option(op.key, op.value)
+        except Exception as exc:
+            _note_op_error(device, f"option:{op.key}", str(exc) or type(exc).__name__)
+            raise
+        _note_op_error(device, f"option:{op.key}", None)
 
     def _deliver(self, lane: DeviceLane, op) -> None:
         """A lane's completion callback (on the lane thread, or the submitter's for a
@@ -904,8 +993,10 @@ class DeviceManager(QObject):
         """GUI thread: a lane op has run (or a write was rejected). Refresh what it
         changed (a write: active_changed unless silent, then provenance_changed if the
         device re-declared a σ model; connect/restore: active_changed; option: active
-        and available changed), then call its on_done. op None: the lane has closed
-        and drained, so a retired lane is forgotten."""
+        and available changed), report it if it failed (_report_failure), then call
+        its on_done, also after a failure, so a dialog re-syncs to the unchanged
+        value. op None: the lane has closed and drained, so a retired lane is
+        forgotten."""
         if op is None:
             with self._lanes_lock:
                 for iid, old in list(self._retiring.items()):
@@ -927,5 +1018,41 @@ class DeviceManager(QObject):
         elif op.kind == "option":
             self.active_changed.emit()
             self.available_changed.emit()
+        if op.state == FAILED:
+            # a _ConfigOp names its device (it may be on the device-less misc lane)
+            iid = getattr(op, "instance_id", None) \
+                or getattr(lane.device, "instance_id", None) or lane.name
+            self._report_failure(iid, self._op_what(op), op.error or "failed")
         if op.on_done is not None:
             op.on_done(op)
+
+    @staticmethod
+    def _op_what(op: LaneOp) -> str:
+        """What a failed op was, for device_op_failed: 'write <sink>', 'option <key>'
+        or the op kind ('connect', 'restore', 'check', 'disconnect')."""
+        if op.kind == "write":
+            return f"write {op.sink_id}"
+        if op.kind == "option":
+            return f"option {op.key}"
+        return op.kind
+
+    def _report_failure(self, instance_id: str, what: str, error: str) -> None:
+        """GUI thread: log a failed device op as a warning and emit device_op_failed,
+        at most once per FAIL_REPEAT_S for the same (instance_id, what, error). The
+        repeats in between are only counted; the next report after the window says
+        how many were suppressed. The table is pruned of entries last reported over
+        _FAIL_SEEN_TTL_S ago once it holds more than _FAIL_SEEN_MAX."""
+        now = time.monotonic()
+        key = (instance_id, what, error)
+        seen = self._fail_seen.get(key)
+        if seen is not None and now - seen[0] < FAIL_REPEAT_S:
+            seen[1] += 1
+            return
+        suppressed = seen[1] if seen is not None else 0
+        self._fail_seen[key] = [now, 0]
+        if len(self._fail_seen) > _FAIL_SEEN_MAX:
+            self._fail_seen = {k: v for k, v in self._fail_seen.items()
+                               if now - v[0] <= _FAIL_SEEN_TTL_S}
+        extra = f" (+{suppressed} repeats suppressed)" if suppressed else ""
+        log.warning("%s: %s failed: %s%s", instance_id, what, error, extra)
+        self.device_op_failed.emit(instance_id, what, error)
