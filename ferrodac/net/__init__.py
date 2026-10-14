@@ -6,10 +6,18 @@ the Qt-free core dataclasses, so it is headless/Docker-testable. grpcio is an
 **optional** dependency: importing this package never requires it (the app runs
 fine without networking); the agent/viewer submodules import grpc and are loaded
 lazily by the Qt side, guarded by ``GRPC_AVAILABLE``. That flag is True only when
-grpc AND both generated contract stubs import: a stub that rejects the installed
-protobuf/grpcio runtime (VersionError, …) disables networking instead of crashing
-the first module that imports it, with the cause in ``GRPC_UNAVAILABLE_REASON``
-(logged once at WARNING).
+grpc AND both generated contract stubs import; when it is False the cause is in
+``GRPC_UNAVAILABLE_REASON`` (logged once at WARNING).
+
+What the flag protects: the modules guarded by it (``sync``, ``videosync``,
+``backup``, ``readtier``) skip their stub imports, and the UI reports networking
+unavailable (``HubController.available`` in ui/hubclient.py). What it does NOT
+protect: ``convert`` imports ``data_plane_pb2`` with no guard (it needs only
+protobuf), and ui/hubclient.py imports ``convert`` at module level, so a protobuf
+runtime the gencode rejects (VersionError) still stops app startup; the declared
+``protobuf>=7.35.0,<8`` floor (pyproject.toml) is what prevents that. A grpcio
+older than the ``_grpc`` stub's ``GRPC_GENERATED_VERSION`` does degrade cleanly:
+only that stub rejects it, so the flag goes False and networking is disabled.
 """
 
 from __future__ import annotations
