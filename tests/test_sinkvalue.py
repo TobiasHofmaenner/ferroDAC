@@ -66,6 +66,11 @@ def test_setpoint_clamps_finite_and_parses_numeric_strings():
     out = coerce_sink_value(SP_RANGE, np.float64(3))
     assert out == 3.0 and type(out) is float
     assert coerce_sink_value(SP_RANGE, True) == 1.0         # JSON true stays 1.0 (decision)
+    # Int-declared bounds still yield a float: the clamped bound is converted too.
+    sp_int = Sink("s", "S", SinkKind.SETPOINT, params=(Param("s", minimum=0, maximum=30),))
+    for v, want in ((-5, 0.0), (50, 30.0), (7, 7.0)):
+        out = coerce_sink_value(sp_int, v)
+        assert out == want and type(out) is float
     for bad in (10**400, None, "abc", [1.0]):
         with pytest.raises(SinkValueError):
             coerce_sink_value(SP_RANGE, bad)
@@ -84,6 +89,15 @@ def test_enum_membership_and_non_finite():
     assert coerce_sink_value(ENUM_FREE, "x") == "x"
     with pytest.raises(SinkValueError):
         coerce_sink_value(ENUM_FREE, NAN)
+    # The rejection lists EVERY option (the only place a control-surface caller
+    # learns the valid values); only the offending value is abbreviated.
+    many = Sink("m", "M", SinkKind.ENUM,
+                params=(Param("m", "str", options=tuple(str(i) for i in range(10))),))
+    with pytest.raises(SinkValueError) as ei:
+        coerce_sink_value(many, "x" * 200)
+    shown_value, shown_options = str(ei.value).split(" not in ", 1)
+    assert "..." in shown_value                                # long value abbreviated
+    assert "'9'" in shown_options and "..." not in shown_options
 
 
 def test_malformed_params_fail_closed_with_a_message():

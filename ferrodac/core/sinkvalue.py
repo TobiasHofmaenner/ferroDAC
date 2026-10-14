@@ -98,8 +98,9 @@ def coerce_toggle(value) -> bool:
 
 def coerce_setpoint(value, param=None) -> float:
     """The canonical float for a SETPOINT sink, clamped to ``param``'s
-    minimum/maximum (read via getattr), or SinkValueError for a non-number or a
-    non-finite value."""
+    minimum/maximum (read via getattr; a clamped bound is returned as a float even
+    when declared as an int), or SinkValueError for a non-number or a non-finite
+    value."""
     v = _unwrap(value)
     if isinstance(v, str):
         try:
@@ -117,9 +118,9 @@ def coerce_setpoint(value, param=None) -> float:
     lo = getattr(param, "minimum", None)
     hi = getattr(param, "maximum", None)
     if lo is not None:
-        f = max(lo, f)
-    if hi is not None:
-        f = min(hi, f)
+        f = max(float(lo), f)                              # float(): an int bound must not
+    if hi is not None:                                     # come back as an int
+        f = min(float(hi), f)
     return f
 
 
@@ -131,7 +132,8 @@ def coerce_enum(value, options=()):
         raise SinkValueError(f"enum needs one of its options — got {_r(value)}")
     options = tuple(options or ())
     if options and v not in options:
-        raise SinkValueError(f"{_r(value)} not in {_r(options)}")
+        # Options in full: this message is where a caller learns the valid values.
+        raise SinkValueError(f"{_r(value)} not in {options!r}")
     return v
 
 
