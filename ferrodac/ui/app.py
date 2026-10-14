@@ -3706,6 +3706,7 @@ def main(argv=None) -> int:
     from qtpy.QtCore import QStandardPaths
     from .. import __version__
     from ..core.identity import DeviceRegistry
+    from ..core.secretstore import SecretStore
 
     logpath = _setup_logging()
     log = logging.getLogger("app")
@@ -3748,6 +3749,8 @@ def main(argv=None) -> int:
 
     cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
     registry = DeviceRegistry(os.path.join(cfg, "registry.json") if cfg else None)
+    # secret device options (auth keys): per machine, 0600, never in a session/layout
+    secrets = SecretStore(os.path.join(cfg, "device_secrets.json") if cfg else None)
 
     # Load enabled extensions BEFORE the driver scan + the dashboard build, so their
     # processors/widgets/drivers are registered in time (driver_types() then includes
@@ -3765,7 +3768,7 @@ def main(argv=None) -> int:
     log.info("loaded %d driver(s): %s", len(drivers),
              ", ".join(getattr(d, "driver", "?") for d in drivers) or "—")
     engine = Engine()
-    manager = DeviceManager(drivers, engine=engine, registry=registry)
+    manager = DeviceManager(drivers, engine=engine, registry=registry, secrets=secrets)
     win = MainWindow(manager, engine, extensions=ext_mgr)
     win.show()
     win._meta_prompt_on = True              # gently nudge for notes on newly-added devices

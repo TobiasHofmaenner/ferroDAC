@@ -1972,6 +1972,7 @@ def test_resolve_path_also_applies_async_config_off_gui(qapp):
     every discovery tick (the Shelly ~2 s watchdog stall)."""
     import threading
     from qtpy.QtCore import QThread
+    from ferrodac.core.device import Option
     from ferrodac.core.manager import DeviceManager
 
     gui_thread = QThread.currentThread()
@@ -1981,6 +1982,9 @@ def test_resolve_path_also_applies_async_config_off_gui(qapp):
     class _AsyncDev:
         instance_id = "async:2"
         async_config = True
+        def describe(self):                             # restore reads option kinds
+            return types.SimpleNamespace(
+                options=[Option("auth_key", "Auth key", kind="secret")])
         def set_option(self, key, value):
             seen["thread"] = QThread.currentThread()
             release.wait(2.0)                           # block inside set_option
@@ -2203,6 +2207,42 @@ def test_config_dialog_saved_outputs_failure_and_discard(qapp, monkeypatch):
         assert w.manager.saved_outputs(dev.instance_id) == []
         assert writes == ["voltage", "enable"]
         dlg.close()
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_session_file_has_no_secret(qapp):
+    """A secret device option (a cloud auth key) never reaches the session file the
+    working autosave and named layouts are written with (SP-1)."""
+    import os
+    import tempfile
+    from ferrodac.core.base import BaseDevice
+    from ferrodac.core.device import Interface, Option
+
+    class Account(BaseDevice):
+        driver = "fake_secret_account"
+
+        def __init__(self):
+            super().__init__("acct:1", "Account", Interface(kind="sim"),
+                             options=[Option("server", "Server", kind="text"),
+                                      Option("key", "Key", kind="secret")],
+                             hardware_id="ACCT-0001")
+
+    w = _mainwindow(qapp)
+    try:
+        dev = Account()
+        w.manager.add_user_device(dev, user=False)
+        assert _process_until(qapp, lambda: dev.status.value == "connected")
+        w.manager.set_option(dev.instance_id, "server", "eu.example")
+        w.manager.set_option(dev.instance_id, "key", "S3CRET")
+        assert dev.describe().options[1].value == "S3CRET"
+        path = os.path.join(tempfile.mkdtemp(), "layouts", "Secret.json")
+        w._write_session(path)
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        assert "eu.example" in text                        # the device IS in the file
+        assert "S3CRET" not in text
     finally:
         w.close()
 
