@@ -3,7 +3,10 @@ name: Tests
 # Runs the pytest suite on every push / PR so a data-plane or UI-wiring
 # regression can't reach the Windows build (or the lab) silently, and checks
 # that the committed web bundle is exactly what its sources + lockfile build.
-# All Python jobs install the SAME locked environment (uv sync ← pyproject + uv.lock);
+# The Linux test jobs run under coverage (the data-plane job with its own floor)
+# and a coverage job enforces a floor on their combined data.
+# All test jobs install the SAME locked environment (uv sync ← pyproject + uv.lock;
+# the combined-coverage job only its locked dev group);
 # the dep lists used to be hand-copied per job and had already drifted.
 # Every action is pinned to a commit SHA (tag in the trailing comment; Dependabot
 # bumps both, see .github/dependabot.yml) and setup-uv pins the uv version too.
@@ -20,7 +23,8 @@ env:
 jobs:
   dataplane:
     # The fast gate: Qt-free store / resolver / replay / sync / graph + the
-    # in-process gRPC e2e. This is the one that must stay green.
+    # in-process gRPC e2e. This is the one that must stay green. Its coverage floor
+    # is 50% (54% measured when the gate landed).
     name: data plane + gRPC
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -39,8 +43,20 @@ jobs:
           enable-cache: true
       - name: Install locked environment
         run: uv sync --group dev
-      - name: Run data-plane + gRPC suite
-        run: uv run pytest -m "not ui" -ra
+      - name: Run data-plane + gRPC suite (under coverage)
+        run: uv run coverage run -m pytest -m "not ui" -ra
+      - name: Upload data-plane coverage data
+        # before the floor step: combine (and report) consume the per-process files
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage-dataplane
+          path: .coverage.*
+          include-hidden-files: true
+          if-no-files-found: error
+      - name: Data-plane coverage floor
+        run: |
+          uv run coverage combine
+          uv run coverage report --fail-under=50
 
   dataplane-windows:
     # The data-plane suite on Windows — catches platform-specific bugs that
@@ -80,10 +96,42 @@ jobs:
           enable-cache: true
       - name: Install locked environment
         run: uv sync --group dev
-      - name: Run UI smoke tests
+      - name: Run UI smoke tests (under coverage)
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run pytest -m ui -ra
+        run: uv run coverage run -m pytest -m ui -ra
+      - name: Upload UI coverage data
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: coverage-ui
+          path: .coverage.*
+          include-hidden-files: true
+          if-no-files-found: error
+
+  coverage:
+    # Data plane + UI combined. The floor is the combined total measured when this
+    # gate landed (73%) minus one point.
+    name: coverage (combined)
+    needs: [dataplane, ui]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          version: "0.11.24"
+          enable-cache: true
+      - name: Install the locked dev group only (coverage)
+        run: uv sync --only-group dev
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: coverage-*
+          path: coverage-data
+          merge-multiple: true
+      - name: Combined coverage floor
+        run: |
+          uv run --no-sync coverage combine coverage-data
+          uv run --no-sync coverage report --fail-under=72
 
   web-bundle:
     # The in-app doc-view bundle (ferrodac/ui/web/dist) is committed and shipped
