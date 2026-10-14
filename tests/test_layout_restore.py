@@ -12,7 +12,7 @@ goes through the same containment and reporting (both the working-session and th
 named-layout branch), so _switch_project never raises and its 'Project: …' notice
 does not hide the warning.
 
-Offscreen Qt, a real MainWindow (the same construction as test_ui_smoke).
+Offscreen Qt, a real MainWindow from the root conftest's make_window factory.
 """
 
 import glob
@@ -31,20 +31,8 @@ _CHART = {"id": "chart-9", "kind": "chart", "title": "Chart 9"}
 _FOREIGN = {"kind": "no_such_kind", "id": "x1", "input": None, "state": {}}
 
 
-def _mainwindow(qapp):
-    from ferrodac.core.engine import Engine
-    from ferrodac.core.manager import DeviceManager
-    from ferrodac.core.registry import load_builtin_drivers
-    from ferrodac.ui.app import MainWindow
-    d = tempfile.mkdtemp()
-    MainWindow._app_dir = lambda self, _d=d: _d     # isolate store/projects/tags/etc.
-    engine = Engine()
-    manager = DeviceManager(load_builtin_drivers(), engine=engine, registry=None)
-    return MainWindow(manager, engine)
-
-
-def test_unknown_processor_kind_does_not_abort_restore(qapp):
-    w = _mainwindow(qapp)
+def test_unknown_processor_kind_does_not_abort_restore(qapp, make_window):
+    w = make_window()
     try:
         w.dashboard.import_layout({
             "panels": [dict(_CHART)],
@@ -65,7 +53,7 @@ def test_unknown_processor_kind_does_not_abort_restore(qapp):
         w.close()
 
 
-def test_processor_bad_state_is_contained(qapp):
+def test_processor_bad_state_is_contained(qapp, make_window):
     from ferrodac.analysis.processor import PROCESSOR_TYPES, Port, Processor
 
     class _NoKwargs(Processor):
@@ -83,7 +71,7 @@ def test_processor_bad_state_is_contained(qapp):
         def process(self, value):
             return {}
 
-    w = _mainwindow(qapp)
+    w = make_window()
     PROCESSOR_TYPES[_NoKwargs.kind] = _NoKwargs
     try:
         bad = {"kind": _NoKwargs.kind, "id": "nk1", "input": None,
@@ -108,9 +96,9 @@ def test_processor_bad_state_is_contained(qapp):
         w.close()
 
 
-def test_restore_then_autosave_keeps_unknown_processor(qapp):
+def test_restore_then_autosave_keeps_unknown_processor(qapp, make_window):
     from ferrodac.devices.fake import FakePowerSupply
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         # a saved device that is present (available, not yet active): only the
         # restore's request_devices makes it active, so only then is it re-saved
@@ -147,8 +135,8 @@ def test_restore_then_autosave_keeps_unknown_processor(qapp):
 
 
 def test_open_session_unexpected_failure_quarantines_and_requests_devices(
-        qapp, monkeypatch):
-    w = _mainwindow(qapp)
+        qapp, monkeypatch, make_window):
+    w = make_window()
     try:
         path = os.path.join(tempfile.mkdtemp(), "sess.json")
         devices = [{"uuid": "9d6c1a2b-3e4f-4a5b-8c7d-112233445566",
@@ -192,10 +180,10 @@ def _write_json(path, payload):
         json.dump(payload, fh)
 
 
-def test_switch_project_keeps_restore_warning_visible(qapp):
+def test_switch_project_keeps_restore_warning_visible(qapp, make_window):
     """Switching into a project whose working session has a problem keeps the
     warning in the status bar: the 'Project: …' notice must not replace it."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.track(tempfile.mkdtemp(), "Exp")
         _write_json(p.working_path, {
@@ -212,10 +200,10 @@ def test_switch_project_keeps_restore_warning_visible(qapp):
         w.close()
 
 
-def test_switch_project_named_layout_problems_are_reported(qapp):
+def test_switch_project_named_layout_problems_are_reported(qapp, make_window):
     """The named-layout branch (no working session yet) reports restore problems
     the same way open_session does."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.track(tempfile.mkdtemp(), "Named")
         path = p.layout_path("Alpha")
@@ -231,11 +219,11 @@ def test_switch_project_named_layout_problems_are_reported(qapp):
         w.close()
 
 
-def test_switch_project_named_layout_failure_is_contained(qapp):
+def test_switch_project_named_layout_failure_is_contained(qapp, make_window):
     """An import_layout failure on the named-layout branch never escapes
     _switch_project: the file is quarantined, the layout still becomes the live
     one, and the warning is shown."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.track(tempfile.mkdtemp(), "Broken")
         path = p.layout_path("Alpha")
@@ -259,8 +247,8 @@ def test_switch_project_named_layout_failure_is_contained(qapp):
         w.close()
 
 
-def test_switch_project_named_layout_unexpected_import_error(qapp, monkeypatch):
-    w = _mainwindow(qapp)
+def test_switch_project_named_layout_unexpected_import_error(qapp, monkeypatch, make_window):
+    w = make_window()
     try:
         p = w._project_mgr.track(tempfile.mkdtemp(), "Raises")
         path = p.layout_path("Alpha")
@@ -280,10 +268,10 @@ def test_switch_project_named_layout_unexpected_import_error(qapp, monkeypatch):
         w.close()
 
 
-def test_switch_project_non_object_working_session_does_not_raise(qapp):
+def test_switch_project_non_object_working_session_does_not_raise(qapp, make_window):
     """A working.json that is valid JSON but not a session object is reported as
     unreadable instead of raising out of open_session into _switch_project."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.track(tempfile.mkdtemp(), "ListFile")
         _write_json(p.working_path, [])

@@ -12,8 +12,8 @@ Pins:
     platform, and the all-thread dump goes to the diagnostics crash log when there
     is one (the windowed build has no stderr);
   * rapid DeviceManager start()/stop() cycles park nothing and the interpreter exits
-    normally (rc 0). That one runs in a subprocess: the test runner's own os._exit
-    (conftest) is exactly what hid the hang.
+    normally (rc 0). That one runs in a subprocess, because the exit itself is under
+    test (the conftest's former os._exit is exactly what hid the hang).
 """
 
 import logging

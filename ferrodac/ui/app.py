@@ -111,8 +111,11 @@ class MainWindow(QMainWindow):
     _pairing_request = Signal(object)
 
     def __init__(self, manager: DeviceManager, engine: Engine, parent=None,
-                 restore_last: bool = True, extensions=None):
+                 restore_last: bool = True, extensions=None, app_dir=None):
         super().__init__(parent)
+        # the data root (store, projects, tags, session); None = <Documents>/ferroDAC.
+        # Set first: the store below is the first _app_dir() caller.
+        self._app_dir_override = os.fspath(app_dir) if app_dir is not None else None
         self.manager = manager
         self.engine = engine
         self._restore_last = restore_last
@@ -1171,6 +1174,10 @@ class MainWindow(QMainWindow):
 
     # -- record --------------------------------------------------------------
     def _app_dir(self) -> str:
+        """The data root: the ``app_dir`` this window was built with (tests isolate it
+        that way), else <Documents>/ferroDAC."""
+        if getattr(self, "_app_dir_override", None):
+            return self._app_dir_override
         from qtpy.QtCore import QStandardPaths
         docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
             or os.path.expanduser("~")

@@ -40,22 +40,9 @@ def _process_until(qapp, cond, timeout=3.0):
     return cond()
 
 
-def _mainwindow(qapp):
-    import tempfile
-    from ferrodac.core.engine import Engine
-    from ferrodac.core.manager import DeviceManager
-    from ferrodac.core.registry import load_builtin_drivers
-    from ferrodac.ui.app import MainWindow
-    d = tempfile.mkdtemp()
-    MainWindow._app_dir = lambda self, _d=d: _d     # isolate store/projects/tags/etc.
-    engine = Engine()
-    manager = DeviceManager(load_builtin_drivers(), engine=engine, registry=None)
-    return MainWindow(manager, engine)
-
-
 @pytest.mark.ui
-def test_mainwindow_constructs(qapp):
-    w = _mainwindow(qapp)
+def test_mainwindow_constructs(qapp, make_window):
+    w = make_window()
     try:
         assert w.time_context.grow is True          # default: grow from launch
         assert w.replay.playback.store is w.resolver  # replay reads via the resolver
@@ -64,7 +51,7 @@ def test_mainwindow_constructs(qapp):
 
 
 @pytest.mark.ui
-def test_ensure_ext_manager_without_injected_manager(qapp):
+def test_ensure_ext_manager_without_injected_manager(qapp, make_window):
     """With no ExtensionManager injected (main() failed to build one), the Extensions
     menu builds its own under <AppConfigLocation>/extensions. Regression: this path
     raised NameError (QStandardPaths was never imported at module level in app.py).
@@ -72,7 +59,7 @@ def test_ensure_ext_manager_without_injected_manager(qapp):
     import os
     from qtpy.QtCore import QStandardPaths
     from ferrodac.extensions import ExtensionManager
-    w = _mainwindow(qapp)                           # extensions=None (the default)
+    w = make_window()                           # extensions=None (the default)
     try:
         assert w._extensions is None
         mgr = w._ensure_ext_manager()
@@ -86,7 +73,7 @@ def test_ensure_ext_manager_without_injected_manager(qapp):
 
 
 @pytest.mark.ui
-def test_open_extensions_warns_instead_of_raising(qapp, monkeypatch):
+def test_open_extensions_warns_instead_of_raising(qapp, monkeypatch, make_window):
     """A failure building the extension manager / dialog surfaces as a warning box,
     not an exception escaping the menu slot."""
     import ferrodac.ui.app as app_mod
@@ -100,7 +87,7 @@ def test_open_extensions_warns_instead_of_raising(qapp, monkeypatch):
     def _boom():
         raise OSError("config dir unreadable")
 
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         monkeypatch.setattr(app_mod, "QMessageBox", _Box)
         monkeypatch.setattr(w, "_ensure_ext_manager", _boom)
@@ -112,7 +99,7 @@ def test_open_extensions_warns_instead_of_raising(qapp, monkeypatch):
 
 
 @pytest.mark.ui
-def test_control_api_port_helpers(qapp, monkeypatch):
+def test_control_api_port_helpers(qapp, monkeypatch, make_window):
     """The CONFIGURED bind-port (env/setting/default) and the RUNNING-port getter are
     DISTINCT methods (an earlier same-name collision made the getter return the config)."""
     from ferrodac.ui.app import MainWindow
@@ -120,7 +107,7 @@ def test_control_api_port_helpers(qapp, monkeypatch):
     assert MainWindow._configured_control_port() == 9191        # env wins for the bind port
     monkeypatch.setenv("FERRODAC_CONTROL_PORT", "notaport")     # bad env → ignored, no crash
     assert isinstance(MainWindow._configured_control_port(), int)
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         assert w._control_api_port() == 0            # not running → 0 (the getter, NOT the resolver)
     finally:
@@ -128,8 +115,8 @@ def test_control_api_port_helpers(qapp, monkeypatch):
 
 
 @pytest.mark.ui
-def test_open_timeline_and_tick(qapp):
-    w = _mainwindow(qapp)
+def test_open_timeline_and_tick(qapp, make_window):
+    w = make_window()
     try:
         w._open_timeline()
         qapp.processEvents()
@@ -182,9 +169,9 @@ def test_waterfall_hold_vs_discrete(qapp):
 
 
 @pytest.mark.ui
-def test_projects_default_create_switch(qapp):
+def test_projects_default_create_switch(qapp, make_window):
     import tempfile
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         mgr = w._project_mgr
         assert mgr.active.name == "Default"               # built-in home
@@ -224,8 +211,8 @@ def test_tag_project_lens(qapp):
 
 
 @pytest.mark.ui
-def test_project_sets_tag_lens(qapp):
-    w = _mainwindow(qapp)
+def test_project_sets_tag_lens(qapp, make_window):
+    w = make_window()
     try:
         assert w.dashboard.markers.lens == {w._project_mgr.active.id}   # active lens
         w._set_tag_lens_all(True)
@@ -240,9 +227,9 @@ def test_project_sets_tag_lens(qapp):
 
 
 @pytest.mark.ui
-def test_project_sets_source_lens(qapp):
+def test_project_sets_source_lens(qapp, make_window):
     import tempfile
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         # a fresh project with no curation = no lens (Sources shows everything)
         assert w.dashboard.source_lens is None
@@ -264,10 +251,10 @@ def test_project_sets_source_lens(qapp):
 
 
 @pytest.mark.ui
-def test_layout_add_and_autosave(qapp):
+def test_layout_add_and_autosave(qapp, make_window):
     import os
     import tempfile
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.active
         # _on_add_layout writes a named file (no picker) + makes it the live one
@@ -323,11 +310,11 @@ def _layout_project_with_alpha(w, extra=()):
 
 
 @pytest.mark.ui
-def test_switch_back_does_not_clobber_named_layout(qapp):
+def test_switch_back_does_not_clobber_named_layout(qapp, make_window):
     """Switching back to a project restores its working session; it must not bind
     the first named layout as the autosave target (the next autosave used to
     overwrite Alpha's 3 panels with the 1-panel working dashboard)."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         home = w._project_mgr.active
         r = _layout_project_with_alpha(w)
@@ -342,11 +329,11 @@ def test_switch_back_does_not_clobber_named_layout(qapp):
 
 
 @pytest.mark.ui
-def test_switch_back_relinks_layout_that_was_open(qapp):
+def test_switch_back_relinks_layout_that_was_open(qapp, make_window):
     """A named layout that WAS open when the user switched away is re-bound on the
     way back (it keeps autosaving), even when it is not the first by name."""
     import json
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         home = w._project_mgr.active
         r = _layout_project_with_alpha(w, extra=("Zeta",))
@@ -365,12 +352,12 @@ def test_switch_back_relinks_layout_that_was_open(qapp):
 
 
 @pytest.mark.ui
-def test_restart_relinks_open_layout(qapp):
+def test_restart_relinks_open_layout(qapp, make_window):
     """A layout open at quit (working.json's 'active_layout') keeps autosaving after
     a restart: _restore_and_enable_autosave re-links it."""
     import json
     import os
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.active
         alpha = p.layout_path("Alpha")
@@ -389,12 +376,12 @@ def test_restart_relinks_open_layout(qapp):
 
 
 @pytest.mark.ui
-def test_restart_relink_ignores_missing_or_outside_layout(qapp):
+def test_restart_relink_ignores_missing_or_outside_layout(qapp, make_window):
     """'active_layout' naming a layout that is gone, or a path outside layouts/,
     links nothing (autosave then writes only working.json)."""
     import json
     import os
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.active
         outside = os.path.join(p.path, "escape.json")
@@ -412,10 +399,10 @@ def test_restart_relink_ignores_missing_or_outside_layout(qapp):
 
 
 @pytest.mark.ui
-def test_project_explorer_groups(qapp):
+def test_project_explorer_groups(qapp, make_window):
     import json
     import os
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         nav = w.navigator
         p = w._project_mgr.active
@@ -440,14 +427,14 @@ def test_project_explorer_groups(qapp):
 
 
 @pytest.mark.ui
-def test_navigator_expands_on_switch_and_folds_by_arrow_only(qapp):
+def test_navigator_expands_on_switch_and_folds_by_arrow_only(qapp, make_window):
     """Switching to a project shows the tree EXPANDED (active project + sections),
     and a click on a section/project ROW only selects — it never folds the tree
     (only the expand arrow toggles, handled natively). A click on an inactive
     project row still switches to it."""
     import tempfile
     from qtpy.QtCore import Qt
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         nav = w.navigator
         q = w._project_mgr.track(tempfile.mkdtemp(), "Q")
@@ -475,9 +462,9 @@ def test_navigator_expands_on_switch_and_folds_by_arrow_only(qapp):
 
 
 @pytest.mark.ui
-def test_project_docs_and_bookmarks(qapp):
+def test_project_docs_and_bookmarks(qapp, make_window):
     import os
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         nav = w.navigator
         p = w._project_mgr.active
@@ -526,12 +513,12 @@ def test_events_split_recordings_and_tags(qapp):
 
 
 @pytest.mark.ui
-def test_zoom_recording_parks_window(qapp):
+def test_zoom_recording_parks_window(qapp, make_window):
     """Zoom on a recording parks the timeline ON its span (and flags navigation)
     so the controller re-streams that slice — not just pans the charts there."""
     import time as _time
     from ferrodac.core.tag import RECORDING
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         tc = w.time_context
         assert tc is not None                         # data plane up in tests
@@ -550,11 +537,11 @@ def test_zoom_recording_parks_window(qapp):
 
 
 @pytest.mark.ui
-def test_jump_to_tag_parks_centered(qapp):
+def test_jump_to_tag_parks_centered(qapp, make_window):
     """The tag card's ⌖ jump parks a window of the current width centred on the
     point (and flags navigation) so the controller re-streams that slice."""
     import time as _time
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         tc = w.time_context
         tc.set_width(300.0)
@@ -621,12 +608,12 @@ def test_ribbon_min_window_is_zoom_relative(qapp):
 
 
 @pytest.mark.ui
-def test_timeline_respects_channel_lens(qapp):
+def test_timeline_respects_channel_lens(qapp, make_window):
     """The Timeline's source list shows the project's curated channels (like the
     Sources panel), with an "All" toggle to widen to everything."""
     from qtpy.QtCore import Qt
     from ferrodac.ui.workspace import SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         for key in ("mg/ch1", "mg/ch2", "psu/v"):       # three live channels
             w.dashboard._sources[key] = SourcePort(key, key.split("/")[-1],
@@ -648,11 +635,11 @@ def test_timeline_respects_channel_lens(qapp):
 
 
 @pytest.mark.ui
-def test_timeline_opens_on_parked_window(qapp):
+def test_timeline_opens_on_parked_window(qapp, make_window):
     """Opening the Timeline while parked (e.g. after Zoom-to-recording) keeps that
     window and frames the ribbon on it — it must not snap back to the live edge."""
     import time as _time
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         tc = w.time_context
         now = _time.time()
@@ -779,10 +766,10 @@ def test_waterfall_autorange_ignores_markers(qapp):
 
 
 @pytest.mark.ui
-def test_hub_project_incoming_appears_and_clears(qapp):
+def test_hub_project_incoming_appears_and_clears(qapp, make_window):
     """A project record arriving from the hub materialises into the ProjectManager
     (as a hub project) and shows in the Projects dock; disconnect drops it."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         mgr = w._project_mgr
         assert w.hub._project_mgr is mgr            # the app wired hub-project sync
@@ -805,10 +792,10 @@ def test_hub_project_incoming_appears_and_clears(qapp):
 
 
 @pytest.mark.ui
-def test_hub_layout_live_sync(qapp):
+def test_hub_layout_live_sync(qapp, make_window):
     """An OPEN named layout on a hub project syncs live (autosave republishes the
     record); a working-layout-only autosave stays local (not in the shared record)."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         mgr = w._project_mgr
         w.hub._viewer = types.SimpleNamespace(stop=lambda: None)
@@ -833,11 +820,11 @@ def test_hub_layout_live_sync(qapp):
 
 
 @pytest.mark.ui
-def test_hub_project_share_and_republish(qapp):
+def test_hub_project_share_and_republish(qapp, make_window):
     """Sharing a local project MOVES it to the hub (publishes its record, untracks
     the local entry); editing a hub project republishes a version-bumped record."""
     import tempfile
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         mgr = w._project_mgr
         w.hub._viewer = types.SimpleNamespace(stop=lambda: None)   # pretend connected
@@ -871,10 +858,10 @@ def test_editor_args_template():
 
 
 @pytest.mark.ui
-def test_open_doc_external_uses_configured_command(qapp, monkeypatch):
+def test_open_doc_external_uses_configured_command(qapp, monkeypatch, make_window):
     """↗ Open externally runs the CONFIGURED editor command directly (no OS chooser)."""
     from qtpy.QtCore import QSettings
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         QSettings("ferroDAC", "ferroDAC").setValue("editor/command", "konsole -e nvim {file}")
         launched = {}
@@ -914,10 +901,10 @@ def test_gui_thread_gc(qapp):
 
 
 @pytest.mark.ui
-def test_docs_dock_is_lazy(qapp):
+def test_docs_dock_is_lazy(qapp, make_window):
     """The Docs dock exists but its QtWebEngine view is NOT created until shown —
     so launch + the UI suite don't spin up Chromium per window."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         assert hasattr(w, "docs_dock")
         assert not w.docs_dock.isVisible()        # hidden by default
@@ -927,13 +914,13 @@ def test_docs_dock_is_lazy(qapp):
 
 
 @pytest.mark.ui
-def test_docs_dock_renders_active_readme(qapp):
+def test_docs_dock_renders_active_readme(qapp, make_window):
     """Opening the Docs dock lazily builds the view, bootstraps the active project's
     README.md, and renders it (the integration the user sees)."""
     pytest.importorskip("qtpy.QtWebEngineWidgets")
     import os
     import time
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         w._ensure_docs_view()                     # what first-show triggers
         assert w._docs_view is not None
@@ -1014,13 +1001,13 @@ def test_panel_export_items(qapp):
 
 
 @pytest.mark.ui
-def test_project_git_commit_and_history(qapp):
+def test_project_git_commit_and_history(qapp, make_window):
     """Project git history (§8.2): a manual checkpoint commits the active project, the
     debounced doc-edit commit fires, and the History dialog lists commits."""
     import os
     from ferrodac.core.projectgit import ProjectRepo
     from ferrodac.ui.history_view import HistoryDialog
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.active
         w._commit_project("First checkpoint")           # boundary/manual commit
@@ -1048,14 +1035,14 @@ def test_project_git_commit_and_history(qapp):
 
 
 @pytest.mark.ui
-def test_commit_project_runs_off_gui_thread(qapp, monkeypatch):
+def test_commit_project_runs_off_gui_thread(qapp, monkeypatch, make_window):
     """A boundary commit (recording saved, named layout, checkpoint) never blocks the
     GUI thread: committing a big export took over a second there. The commit runs on
     a worker; the status bar reports it when it lands."""
     import threading
     import time
     from ferrodac.core.projectgit import ProjectRepo
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         seen = []
 
@@ -1078,10 +1065,10 @@ def test_commit_project_runs_off_gui_thread(qapp, monkeypatch):
 
 
 @pytest.mark.ui
-def test_commit_project_reports_failure(qapp, monkeypatch):
+def test_commit_project_reports_failure(qapp, monkeypatch, make_window):
     """A refused or failed boundary commit tells the operator why (status bar)."""
     from ferrodac.core.projectgit import ProjectRepo
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         def refused(self, message, author=None):
             self.last_error = "unresolved merge — resolve it with git first"
@@ -1115,10 +1102,10 @@ def _touch(path, data=b"clip"):
 
 
 @pytest.mark.ui
-def test_reslice_deletes_superseded_clip(qapp):
+def test_reslice_deletes_superseded_clip(qapp, make_window):
     """A clip file no tag references any more (re-sliced away) is deleted."""
     import os
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         proj = w._project_mgr.active.path
         c1 = os.path.join(proj, "media", "c1.mp4")
@@ -1133,11 +1120,11 @@ def test_reslice_deletes_superseded_clip(qapp):
 
 
 @pytest.mark.ui
-def test_reslice_keeps_clip_referenced_elsewhere(qapp):
+def test_reslice_keeps_clip_referenced_elsewhere(qapp, make_window):
     """A file another tag still references, a deleted tag included (its tombstone can
     still sync or be restored), is kept."""
     import os
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         proj = w._project_mgr.active.path
         shared = os.path.join(proj, "media", "shared.mp4")
@@ -1155,11 +1142,11 @@ def test_reslice_keeps_clip_referenced_elsewhere(qapp):
 
 
 @pytest.mark.ui
-def test_reslice_ignores_escaping_paths(qapp):
+def test_reslice_ignores_escaping_paths(qapp, make_window):
     """Only files inside the project's media/ are ever deleted: '../x' escapes and
     non-media project files named by a (synced, possibly hostile) payload survive."""
     import os
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         proj = w._project_mgr.active.path
         outside = os.path.join(os.path.dirname(proj), "outside.mp4")
@@ -1202,11 +1189,11 @@ def _settle(w, qapp, secs=1.0):
 
 
 @pytest.mark.ui
-def test_no_reslice_when_span_unchanged(qapp):
+def test_no_reslice_when_span_unchanged(qapp, make_window):
     """An edit that keeps the recording's span (a comment, the export setting run_dir)
     does not re-slice its clips — that used to write a duplicate clip every time."""
     from ferrodac.core.tag import RECORDING
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         assert w._video_store is not None                # tag_changed → re-slice wired
         w._video_store = object()
@@ -1224,12 +1211,12 @@ def test_no_reslice_when_span_unchanged(qapp):
 
 
 @pytest.mark.ui
-def test_reslice_on_span_change_replaces_and_deletes_old_clip(qapp):
+def test_reslice_on_span_change_replaces_and_deletes_old_clip(qapp, make_window):
     """Moving the recording re-slices its clip over the new span, re-points the tag and
     deletes the superseded file."""
     import os
     from ferrodac.core.tag import RECORDING
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         proj = w._project_mgr.active.path
         old = os.path.join(proj, "media", "old.mp4")
@@ -1254,12 +1241,12 @@ def test_reslice_on_span_change_replaces_and_deletes_old_clip(qapp):
 
 
 @pytest.mark.ui
-def test_reslice_keeps_old_clip_when_new_lands_elsewhere(qapp, tmp_path):
+def test_reslice_keeps_old_clip_when_new_lands_elsewhere(qapp, tmp_path, make_window):
     """The superseded file is only deleted when its replacement is inside the
     project's media/ — never on the word of a clip written somewhere else."""
     import os
     from ferrodac.core.tag import RECORDING
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         proj = w._project_mgr.active.path
         old = os.path.join(proj, "media", "old.mp4")
@@ -1292,13 +1279,13 @@ class _BlockingVideoStore:
 
 
 @pytest.mark.ui
-def test_reslice_stays_in_its_project_across_a_switch(qapp, tmp_path):
+def test_reslice_stays_in_its_project_across_a_switch(qapp, tmp_path, make_window):
     """A project switch while a re-slice runs must not split it across projects: the
     new clip lands in the project the tag and the old file belong to (so deleting the
     superseded file leaves the tag pointing at a clip that exists)."""
     import os
     from ferrodac.core.tag import RECORDING
-    w = _mainwindow(qapp)
+    w = make_window()
     seg = tmp_path / "segment.mp4"
     seg.write_bytes(b"ambient segment")
     store = _BlockingVideoStore(str(seg))
@@ -1349,14 +1336,14 @@ class _GatedMaterializer:
 @pytest.mark.ui
 @pytest.mark.parametrize("order", [(12.0, 14.0), (14.0, 12.0)],
                          ids=["older-finishes-first", "newer-finishes-first"])
-def test_overlapping_reslices_leave_one_current_clip(qapp, order):
+def test_overlapping_reslices_leave_one_current_clip(qapp, order, make_window):
     """Two re-slices of one recording in flight at once (the marker moved again while
     ffmpeg ran), finishing in either order: the stale one neither re-points the tag nor
     leaves its clip behind, and the current one deletes the clip the tag really held —
     media/ ends with exactly the tag's clip, over the marker's span."""
     import os
     from ferrodac.core.tag import RECORDING
-    w = _mainwindow(qapp)
+    w = make_window()
     mat = None
     try:
         proj = w._project_mgr.active.path
@@ -1393,13 +1380,13 @@ def test_overlapping_reslices_leave_one_current_clip(qapp, order):
 
 
 @pytest.mark.ui
-def test_collab_recognises_cloned_hub_project(qapp, tmp_path):
+def test_collab_recognises_cloned_hub_project(qapp, tmp_path, make_window):
     """Docs collab must turn on for a LOCAL working copy of a shared project (a clone),
     not only a ☁ HubProject — the dedup made is_hub False, which used to disable it."""
     import types
     pytest.importorskip("qtpy.QtWebEngineWidgets")
     from ferrodac.core.projects import Project
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         w._ensure_docs_view()
         rec = {"id": "HUBX", "name": "Shared", "version": 1, "sources": [], "windows": [],
@@ -1421,13 +1408,13 @@ def test_collab_recognises_cloned_hub_project(qapp, tmp_path):
 
 
 @pytest.mark.ui
-def test_push_on_share(qapp, tmp_path):
+def test_push_on_share(qapp, tmp_path, make_window):
     """Sharing commits + (once the hub provisions a repo) pushes the project's content,
     so a collaborator clones the real thing — not an empty repo."""
     import os
     import subprocess
     import types
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         local = w._project_mgr.track(str(tmp_path / "proj"), "ToShare")
         with open(os.path.join(local.path, "notes.md"), "w") as fh:
@@ -1459,14 +1446,14 @@ def test_push_on_share(qapp, tmp_path):
 
 
 @pytest.mark.ui
-def test_clone_hub_project(qapp, tmp_path, monkeypatch):
+def test_clone_hub_project(qapp, tmp_path, monkeypatch, make_window):
     """Clone-from-hub: a hub project carrying a git URL → clone its repo to a local
     working copy, tracked + active, with the hub cache entry deduped away."""
     import subprocess
     from qtpy.QtWidgets import QFileDialog
     from ferrodac.core.projectgit import ProjectRepo
     from ferrodac.core.projects import Project
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         src = Project.create(str(tmp_path / "src"), "Shared")    # a real project repo
         sid = src.id
@@ -1497,12 +1484,12 @@ def test_clone_hub_project(qapp, tmp_path, monkeypatch):
 
 
 @pytest.mark.ui
-def test_git_identity_attributes_commits(qapp):
+def test_git_identity_attributes_commits(qapp, make_window):
     """A configured git identity attributes project commits to the real user."""
     import os
     import subprocess
     from qtpy.QtCore import QSettings
-    w = _mainwindow(qapp)
+    w = make_window()
     s = QSettings("ferroDAC", "ferroDAC")
     try:
         s.setValue("git/name", "Grace Hopper")
@@ -1551,10 +1538,10 @@ def test_history_dialog_remote_push(qapp, tmp_path):
 
 
 @pytest.mark.ui
-def test_restore_reenables_painting_even_on_error(qapp):
+def test_restore_reenables_painting_even_on_error(qapp, make_window):
     """The startup restore freezes painting (no default-layout-then-reassemble flash, #9)
     and MUST re-enable it — even if open_session throws — or the window stays blank."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         w.setUpdatesEnabled(False)                       # as _init_session_persistence does
         def boom(*_a):
@@ -1567,10 +1554,10 @@ def test_restore_reenables_painting_even_on_error(qapp):
 
 
 @pytest.mark.ui
-def test_sources_rebuild_leaves_painting_enabled(qapp):
+def test_sources_rebuild_leaves_painting_enabled(qapp, make_window):
     """A ports_changed rebuild freezes painting during the clear→refill (#9) but always
     restores it."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         sp = w.sources_panel
         sp._rebuild()
@@ -1580,7 +1567,7 @@ def test_sources_rebuild_leaves_painting_enabled(qapp):
 
 
 @pytest.mark.ui
-def test_route_to_chart_backfills_recorded_history(qapp):
+def test_route_to_chart_backfills_recorded_history(qapp, make_window):
     """Routing a source onto a chart replays its recorded history for the current
     window — the chart shows existing data, not just live from the click moment (#8).
     Fed directly to that panel, so it happens even with nothing streaming live."""
@@ -1588,7 +1575,7 @@ def test_route_to_chart_backfills_recorded_history(qapp):
 
     import numpy as np
     from ferrodac.ui.workspace import SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         # recorded history for a channel with no live device, an hour back
@@ -1618,11 +1605,11 @@ def test_route_to_chart_backfills_recorded_history(qapp):
 
 
 @pytest.mark.ui
-def test_charts_share_a_cross_panel_x_link(qapp):
+def test_charts_share_a_cross_panel_x_link(qapp, make_window):
     """A manual pan/zoom on one time-chart aligns the others on the X (time) axis, so a
     pressure chart and a temperature chart (split by the one-axis-per-chart rule) still
     correlate over the same time — without looping."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         a, b = db.add_panel("chart"), db.add_panel("chart")
@@ -1636,13 +1623,13 @@ def test_charts_share_a_cross_panel_x_link(qapp):
 
 
 @pytest.mark.ui
-def test_chart_dimensional_routing_gate_and_migration(qapp):
+def test_chart_dimensional_routing_gate_and_migration(qapp, make_window):
     """One dimension per chart (Option B): a pressure chart refuses a temperature source,
     the routing menu greys it out, and a refused route is MIGRATED to a new sibling chart so
     nothing is silently dropped. This makes the old 'leftover unitless primary + two
     secondaries' bug structurally impossible."""
     from ferrodac.ui.workspace import SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         db._sources["dev/p"] = SourcePort("dev/p", "P", "float", "mbar", "Dev", "device")
@@ -1669,12 +1656,12 @@ def test_chart_dimensional_routing_gate_and_migration(qapp):
 
 
 @pytest.mark.ui
-def test_processor_node_routing(qapp):
+def test_processor_node_routing(qapp, make_window):
     """A processor is a routable node: added BLANK (no input), bound by routing a
     source into its input port, its outputs are virtual sources, and it's removable.
     (add_processor → ports_changed → the Sources panel rebuild is exercised too.)"""
     from ferrodac.ui.workspace import SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         db._sources["rga/spectrum"] = SourcePort(
@@ -1699,11 +1686,11 @@ def test_processor_node_routing(qapp):
 
 
 @pytest.mark.ui
-def test_routing_dimensional_gate(qapp):
+def test_routing_dimensional_gate(qapp, make_window):
     """A sink that DECLARES a unit only offers itself to dimensionally-compatible
     sources (DESIGN §19.0); a unitless sink accepts any dimension."""
     from ferrodac.ui.workspace import SinkPort, SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         db._sources["g/p"] = SourcePort("g/p", "P", "float", "mbar", "dev", "device")
@@ -1751,7 +1738,7 @@ def _bind_fake_processor(db, requires_gui=False):
     return proc, seen
 
 
-def test_processor_runs_off_gui_when_live(qapp):
+def test_processor_runs_off_gui_when_live(qapp, make_window):
     """A scalar reading dispatches to a bound processor (float/bool processors are
     first-class now — was trace-only), and while live process() runs OFF the GUI
     thread, its derived output landing back on the pipeline bus (DESIGN §21.3)."""
@@ -1759,7 +1746,7 @@ def test_processor_runs_off_gui_when_live(qapp):
     import time
 
     from ferrodac.core.reading import Reading
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         db._is_live = lambda: True
@@ -1779,14 +1766,14 @@ def test_processor_runs_off_gui_when_live(qapp):
         w.close()
 
 
-def test_processor_runs_inline_when_parked_or_requires_gui(qapp):
+def test_processor_runs_inline_when_parked_or_requires_gui(qapp, make_window):
     """Parked (replay) → process() runs INLINE on the GUI thread so the re-streamed
     slice's derived outputs stay complete/ordered; same for requires_gui."""
     import threading
     import time
 
     from ferrodac.core.reading import Reading
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         db._is_live = lambda: False                  # parked
@@ -1814,21 +1801,14 @@ def test_source_card_origin_badge(qapp):
 
 
 @pytest.mark.ui
-def test_mainwindow_with_extensions(qapp, tmp_path):
+def test_mainwindow_with_extensions(qapp, tmp_path, make_window):
     """The startup seam: MainWindow takes an ExtensionManager and the Extensions menu
     opens its dialog (main() now wires this — the suite otherwise builds MainWindow
     directly, so cover it here)."""
-    from ferrodac.core.engine import Engine
-    from ferrodac.core.manager import DeviceManager
-    from ferrodac.core.registry import load_builtin_drivers
     from ferrodac.extensions import ExtensionManager
-    from ferrodac.ui.app import MainWindow
     from ferrodac.ui.extensions_view import ExtensionsDialog
-    MainWindow._app_dir = lambda self, _d=str(tmp_path): _d
-    engine = Engine()
-    manager = DeviceManager(load_builtin_drivers(), engine=engine, registry=None)
     mgr = ExtensionManager(str(tmp_path / "ext"))
-    w = MainWindow(manager, engine, extensions=mgr)
+    w = make_window(extensions=mgr)
     try:
         assert w._extensions is mgr and w._ensure_ext_manager() is mgr
         dlg = ExtensionsDialog(w._ensure_ext_manager(), w)   # the menu's target builds
@@ -1862,11 +1842,11 @@ def test_export_config_dialog(qapp):
 
 
 @pytest.mark.ui
-def test_export_spec_resolution_and_roundtrip(qapp):
+def test_export_spec_resolution_and_roundtrip(qapp, make_window):
     """Effective spec = built-in ← project default ← per-panel override, and the
     layout JSON round-trips both."""
     from ferrodac.ui.workspace import EXPORT_DEFAULT
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         pid = db.add_panel("chart")
@@ -1890,12 +1870,12 @@ def test_export_spec_resolution_and_roundtrip(qapp):
 
 
 @pytest.mark.ui
-def test_dev_journal_table_from_curated_sources(qapp):
+def test_dev_journal_table_from_curated_sources(qapp, make_window):
     """/dev app side: the instruments table lists the DEVICES behind the curated
     sources (deduped per device), merging descriptor provenance with user metadata."""
     from ferrodac.core.device import DeviceDescriptor, Interface
     from ferrodac.ui.workspace import SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         descs = [
             DeviceDescriptor("sim:rga:1", "qms", "RGA", Interface(kind="sim"),
@@ -1928,12 +1908,12 @@ def test_dev_journal_table_from_curated_sources(qapp):
 
 
 @pytest.mark.ui
-def test_meta_front_matter_block(qapp):
+def test_meta_front_matter_block(qapp, make_window):
     """/meta app side: a report header that self-populates experiment, instruments
     (from the curated devices), recordings count and the ferroDAC version."""
     from ferrodac.core.device import DeviceDescriptor, Interface
     from ferrodac.ui.workspace import SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         descs = [DeviceDescriptor("sim:rga:1", "qms", "RGA", Interface(kind="sim"),
                                   hardware_id="SIM-RGA-1", model="Q200")]
@@ -1954,11 +1934,11 @@ def test_meta_front_matter_block(qapp):
 
 
 @pytest.mark.ui
-def test_list_recordings_respects_project_lens(qapp):
+def test_list_recordings_respects_project_lens(qapp, make_window):
     """/rec offers only the active project's recordings (the marker lens) plus
     unfiled ones — never recordings filed under a different project."""
     from ferrodac.core.tag import RECORDING
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         ms = w.dashboard.markers
         a = ms.add(100.0, kind=RECORDING, label="A", projects=["pA"]); ms.update(a, t_end=160.0)
@@ -1973,11 +1953,11 @@ def test_list_recordings_respects_project_lens(qapp):
 
 
 @pytest.mark.ui
-def test_historic_source_device_qualified_label(qapp):
+def test_historic_source_device_qualified_label(qapp, make_window):
     """End to end: a recorded source with a stored device record surfaces in the
     dashboard as a historic port whose label is device-qualified ('ch1 · Sim Gauge
     A'), not the bare 'ch1'. Exercises the store → _historic_sources → SourcePort path."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         if w.store_writer is None:
             pytest.skip("durable store unavailable")
@@ -1997,12 +1977,12 @@ def test_historic_source_device_qualified_label(qapp):
 
 
 @pytest.mark.ui
-def test_timeline_sources_qualified_and_no_derived(qapp):
+def test_timeline_sources_qualified_and_no_derived(qapp, make_window):
     """Timeline source names: historic channels are device-qualified ('ch1 · Sim
     Gauge A'), and derived (processor-output) sources are excluded — they aren't
     persisted, so they must not show as historic channels."""
     from ferrodac.ui.workspace import SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         if w.store_writer is None:
             pytest.skip("durable store unavailable")
@@ -2027,10 +2007,10 @@ def test_timeline_sources_qualified_and_no_derived(qapp):
 
 
 @pytest.mark.ui
-def test_dev_journal_includes_historic_only_device(qapp):
+def test_dev_journal_includes_historic_only_device(qapp, make_window):
     """/dev lists a historic-only device (no longer connected) from the store's frozen
     provenance record, with its point-in-time metadata (calibration, asset tag)."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         if w.store_writer is None:
             pytest.skip("durable store unavailable")
@@ -2055,11 +2035,11 @@ def test_dev_journal_includes_historic_only_device(qapp):
 
 
 @pytest.mark.ui
-def test_dev_journal_reconciles_live_and_historic(qapp):
+def test_dev_journal_reconciles_live_and_historic(qapp, make_window):
     """A device present BOTH live and in the store (same uuid) appears once in /dev."""
     from ferrodac.core.device import DeviceDescriptor, Interface
     from ferrodac.ui.workspace import SourcePort
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         if w.store_writer is None:
             pytest.skip("durable store unavailable")
@@ -2079,11 +2059,11 @@ def test_dev_journal_reconciles_live_and_historic(qapp):
 
 
 @pytest.mark.ui
-def test_timeline_recenter_past_keeps_window_width(qapp):
+def test_timeline_recenter_past_keeps_window_width(qapp, make_window):
     """Double-clicking the finder to jump into the PAST while in grow mode must not
     collapse the window to a line (regression: park() left the grow-anchor at launch,
     so parking before it made window = (head, head))."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         if w.time_context is None:
             pytest.skip("durable store unavailable")
@@ -2103,11 +2083,11 @@ def test_timeline_recenter_past_keeps_window_width(qapp):
 
 
 @pytest.mark.ui
-def test_devices_opens_as_window(qapp):
+def test_devices_opens_as_window(qapp, make_window):
     """The Devices manager opens as a standalone window (not a dock), single-instance,
     and clears its ref on close."""
     from ferrodac.ui.app import DevicesPanel
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         assert getattr(w, "_devices_win", None) is None
         w._open_devices()
@@ -2123,11 +2103,11 @@ def test_devices_opens_as_window(qapp):
 
 
 @pytest.mark.ui
-def test_navigator_preserves_expand_state(qapp):
+def test_navigator_preserves_expand_state(qapp, make_window):
     """The unified navigator keeps a section's expand/collapse state across an
     imperative refresh (and still surfaces a newly-dropped item)."""
     import os
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         nav = w.navigator
         p = w._project_mgr.active
@@ -2215,11 +2195,11 @@ def test_navigator_channel_rows_show_human_labels(qapp):
         nav.deleteLater()
 
 
-def test_navigator_click_switches_project(qapp):
+def test_navigator_click_switches_project(qapp, make_window):
     """Clicking an (inactive) project row routes to _switch_project."""
     import tempfile
     from qtpy.QtCore import Qt
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         nav = w.navigator
         p = w._project_mgr.track(tempfile.mkdtemp(), "Exp 2")
@@ -2235,10 +2215,10 @@ def test_navigator_click_switches_project(qapp):
 
 
 @pytest.mark.ui
-def test_navigator_context_actions(qapp):
+def test_navigator_context_actions(qapp, make_window):
     """Right-click menu: Share for a local project, Clone for a hub project with a
     remote, and a section's add action."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         nav = w.navigator
         local = w._project_mgr.active                    # a LOCAL project
@@ -2260,10 +2240,10 @@ def test_navigator_context_actions(qapp):
 
 
 @pytest.mark.ui
-def test_navigator_action_bar_and_edit_dispatch(qapp):
+def test_navigator_action_bar_and_edit_dispatch(qapp, make_window):
     """Selecting a node populates the context-sensitive bottom bar; the edit
     dispatcher applies duplicate/delete via the Project model (delete confirmed)."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         nav = w.navigator
         p = w._project_mgr.active
@@ -2289,11 +2269,11 @@ def test_navigator_action_bar_and_edit_dispatch(qapp):
 
 
 @pytest.mark.ui
-def test_hub_button_reflects_real_link_state(qapp):
+def test_hub_button_reflects_real_link_state(qapp, make_window):
     """The Cloud button colour follows the ACTUAL gRPC link, not an assumption:
     connecting=amber, connected=green, error=red, offline clears. The mode/intent
     signal (_on_hub_connection) must NOT turn it green on its own."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         btn = w.main_toolbar.widgetForAction(w.hub_action)
         w._on_hub_connection(True)                       # intent only — no assumption
@@ -2311,10 +2291,10 @@ def test_hub_button_reflects_real_link_state(qapp):
 
 
 @pytest.mark.ui
-def test_hub_link_state_aggregation(qapp):
+def test_hub_link_state_aggregation(qapp, make_window):
     """The real link state aggregates per-role gRPC reports: connecting until a role
     reports, connected if any role is up, error if all are down."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         hub = w.hub
         seen = []
@@ -2330,11 +2310,11 @@ def test_hub_link_state_aggregation(qapp):
 
 
 @pytest.mark.ui
-def test_hub_autoconnect_gating(qapp):
+def test_hub_autoconnect_gating(qapp, make_window):
     """maybe_autoconnect reconnects only when the persisted flag is set (and uses the
     saved address/roles). hub.connect is stubbed so no real network happens."""
     from qtpy.QtCore import QSettings
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         if not w.hub.available:
             pytest.skip("grpcio unavailable")
@@ -2355,7 +2335,7 @@ def test_hub_autoconnect_gating(qapp):
 
 
 @pytest.mark.ui
-def test_config_dialog_renders_text_and_secret_options(qapp):
+def test_config_dialog_renders_text_and_secret_options(qapp, make_window):
     """The device config dialog renders Option(kind='text'/'secret') as a line edit
     / masked line edit (so a cloud account's server + key are GUI-editable), and
     editing applies via set_option."""
@@ -2363,7 +2343,7 @@ def test_config_dialog_renders_text_and_secret_options(qapp):
     from qtpy.QtWidgets import QLineEdit
     from ferrodac.ui.app import ConfigDialog
     from ferrodac.devices.shelly_cloud import ShellyCloud
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         acc = ShellyCloud()
         w.manager._active[acc.instance_id] = acc          # so descriptor() finds it
@@ -2473,7 +2453,7 @@ def test_resolve_path_also_applies_async_config_off_gui(qapp):
 
 
 @pytest.mark.ui
-def test_driver_config_panel_embeds_and_checks(qapp, monkeypatch):
+def test_driver_config_panel_embeds_and_checks(qapp, monkeypatch, make_window):
     """A driver-registered config panel is embedded in ConfigDialog (AUGMENTING the
     standard sections — the declarative server/key fields still render), and its
     Check button runs the device's check off the GUI thread and shows the result."""
@@ -2490,7 +2470,7 @@ def test_driver_config_panel_embeds_and_checks(qapp, monkeypatch):
     monkeypatch.setattr(scmod.time, "sleep", lambda *a, **k: None)
     monkeypatch.setattr(scmod, "_get",
                         lambda s, p, q, **_: _ROOMS if "room" in p else _LIST)
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         acc = ShellyCloud()
         acc._option_values["server"] = "x"; acc._option_values["auth_key"] = "k"
@@ -2513,7 +2493,7 @@ def test_driver_config_panel_embeds_and_checks(qapp, monkeypatch):
 
 
 @pytest.mark.ui
-def test_config_panel_can_own_options(qapp):
+def test_config_panel_can_own_options(qapp, make_window):
     """A panel with owns_options=True suppresses the dialog's auto-rendered Options
     (it draws them itself), while still being embedded."""
     from qtpy.QtWidgets import QLineEdit
@@ -2535,7 +2515,7 @@ def test_config_panel_can_own_options(qapp):
         owns_options = True
 
     DEVICE_CONFIG_WIDGETS["fake_owns"] = FakePanel
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         dev = FakeDev()
         w.manager._active[dev.instance_id] = dev
@@ -2561,11 +2541,11 @@ def _recording_psu(writes):
 
 
 @pytest.mark.ui
-def test_open_layout_does_not_actuate(qapp):
+def test_open_layout_does_not_actuate(qapp, make_window):
     """Opening a layout whose saved session has the PSU enabled writes NOTHING to the
     instrument: the saved value is only announced in the status bar (SP-2)."""
     import json
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         writes = []
         dev = _recording_psu(writes)
@@ -2590,7 +2570,7 @@ def test_open_layout_does_not_actuate(qapp):
 
 
 @pytest.mark.ui
-def test_config_dialog_apply_saved_outputs(qapp, monkeypatch):
+def test_config_dialog_apply_saved_outputs(qapp, monkeypatch, make_window):
     """The device dialog lists the saved outputs that differ; Apply (after the confirm)
     writes exactly those, setpoints before toggles, off the GUI thread, and the card
     then hides."""
@@ -2604,7 +2584,7 @@ def test_config_dialog_apply_saved_outputs(qapp, monkeypatch):
         return QMessageBox.Yes
 
     monkeypatch.setattr(docks.QMessageBox, "question", staticmethod(_yes))
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         writes = []
         dev = _recording_psu(writes)
@@ -2632,7 +2612,7 @@ def test_config_dialog_apply_saved_outputs(qapp, monkeypatch):
 
 
 @pytest.mark.ui
-def test_config_dialog_saved_outputs_failure_and_discard(qapp, monkeypatch):
+def test_config_dialog_saved_outputs_failure_and_discard(qapp, monkeypatch, make_window):
     """A failed saved-output write is shown in the card and the status bar and stays
     listed; Discard forgets it without writing and hides the card."""
     from qtpy.QtWidgets import QMessageBox, QPushButton
@@ -2640,7 +2620,7 @@ def test_config_dialog_saved_outputs_failure_and_discard(qapp, monkeypatch):
     from ferrodac.ui.app import ConfigDialog
     monkeypatch.setattr(docks.QMessageBox, "question",
                         staticmethod(lambda *a, **k: QMessageBox.Yes))
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         writes = []
         dev = _recording_psu(writes)
@@ -2676,7 +2656,7 @@ def test_config_dialog_saved_outputs_failure_and_discard(qapp, monkeypatch):
 
 
 @pytest.mark.ui
-def test_session_file_has_no_secret(qapp):
+def test_session_file_has_no_secret(qapp, make_window):
     """A secret device option (a cloud auth key) never reaches the session file the
     working autosave and named layouts are written with (SP-1)."""
     import os
@@ -2693,7 +2673,7 @@ def test_session_file_has_no_secret(qapp):
                                       Option("key", "Key", kind="secret")],
                              hardware_id="ACCT-0001")
 
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         dev = Account()
         w.manager.add_user_device(dev, user=False)
@@ -2725,12 +2705,12 @@ def _meta_dev(iid="t:1", sn="SN-9"):
 
 
 @pytest.mark.ui
-def test_device_meta_editor_saves_notes(qapp, tmp_path):
+def test_device_meta_editor_saves_notes(qapp, tmp_path, make_window):
     """The notes/journal editor persists the operator's free-text setup note + journal
     fields to DeviceMeta (keyed by serial) and fires the records-refresh callback."""
     from ferrodac.ui.app import DeviceMetaDialog
     from ferrodac.core.devicemeta import DeviceMeta, device_key
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         dev = _meta_dev()
         w.manager._active[dev.instance_id] = dev
@@ -2751,11 +2731,11 @@ def test_device_meta_editor_saves_notes(qapp, tmp_path):
 
 
 @pytest.mark.ui
-def test_device_meta_prompt_on_add(qapp, tmp_path, monkeypatch):
+def test_device_meta_prompt_on_add(qapp, tmp_path, monkeypatch, make_window):
     """The on-add nudge: gated off → never; gated on → a NEW undescribed device prompts
     exactly once; an already-described device is marked seen but not nagged."""
     from ferrodac.core.devicemeta import DeviceMeta, device_key
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         w._devmeta = DeviceMeta(str(tmp_path / "dm.json"))
         w._prompted_meta = set()
@@ -2824,13 +2804,13 @@ def test_backup_folder_dialog_browse_and_set(qapp):
 
 
 @pytest.mark.ui
-def test_backup_project_action(qapp, tmp_path, monkeypatch):
+def test_backup_project_action(qapp, tmp_path, monkeypatch, make_window):
     """File ▸ Back up project writes a self-contained zip of the active project's
     metadata to the chosen path."""
     import os
     import zipfile
     from qtpy.QtWidgets import QFileDialog
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         p = w._project_mgr.active
         assert p is not None
@@ -2848,26 +2828,21 @@ def test_backup_project_action(qapp, tmp_path, monkeypatch):
 
 
 @pytest.mark.ui
-def test_mainwindow_constructs_over_an_existing_store(qapp):
+def test_mainwindow_constructs_over_an_existing_store(qapp, tmp_path, make_window):
     """The SECOND-launch scenario: the app dir already holds a store with sources
     and device provenance. Regression (2026-07-09): startup crashed with
     AttributeError because the Dashboard's constructor walks _historic_sources()
     (per-source provenance resolution) before later init blocks ran — an empty
     fresh store never exercised that path, so the plain constructor test missed
     it. Every startup code path must survive pre-existing data."""
-    import tempfile
-
     import os
 
     import numpy as np
 
-    from ferrodac.core.engine import Engine
-    from ferrodac.core.manager import DeviceManager
-    from ferrodac.core.registry import load_builtin_drivers
     from ferrodac.store import ZarrStore
-    from ferrodac.ui.app import MainWindow
 
-    d = tempfile.mkdtemp()
+    d = str(tmp_path / "prior")
+    os.makedirs(d)
     st = ZarrStore(os.path.join(d, "store.zarr"))    # what a prior session left
     for i in range(3):
         st.add_source(f"dev{i}/ch", name=f"ch{i}", unit="mbar")
@@ -2876,10 +2851,7 @@ def test_mainwindow_constructs_over_an_existing_store(qapp):
     st.finalize_rollups("dev0/ch")
     del st                                           # release before the app reopens it
 
-    MainWindow._app_dir = lambda self, _d=d: _d
-    engine = Engine()
-    manager = DeviceManager(load_builtin_drivers(), engine=engine, registry=None)
-    w = MainWindow(manager, engine)
+    w = make_window(app_dir=d)
     try:
         # the historic catalog resolves OFF the GUI thread now (the cold sweep
         # stalled startup for seconds on a lived-in store) → pump until it lands
@@ -2894,12 +2866,12 @@ def test_mainwindow_constructs_over_an_existing_store(qapp):
 
 
 @pytest.mark.ui
-def test_sources_sinks_hide_offline_toggle(qapp):
+def test_sources_sinks_hide_offline_toggle(qapp, make_window):
     """The Sources + Sinks panels have a 'Hide offline' toggle (ON by default) that hides
     offline / historic ports; unticking it shows them again."""
     from ferrodac.ui.workspace import SinkPort, SourcePort
     from ferrodac.ui.docks import SourcesPanel, SinksPanel
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         db._sources["dev/live"] = SourcePort(
@@ -2933,7 +2905,7 @@ def test_sources_sinks_hide_offline_toggle(qapp):
 
 
 @pytest.mark.ui
-def test_session_load_shows_no_transient_toplevel_windows(qapp):
+def test_session_load_shows_no_transient_toplevel_windows(qapp, make_window):
     """A project load must never flash a top-level window per object. Regression:
     the Sources/Sinks/Events card rebuilds tore every visible card down with
     setParent(None)+deleteLater — Qt then re-shows a still-visible reparented-to-None
@@ -2946,7 +2918,7 @@ def test_session_load_shows_no_transient_toplevel_windows(qapp):
     from qtpy.QtCore import QEvent, QObject
     from qtpy.QtWidgets import QWidget
 
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         w.show()
         qapp.processEvents()
@@ -2985,11 +2957,11 @@ def test_session_load_shows_no_transient_toplevel_windows(qapp):
 
 
 @pytest.mark.ui
-def test_ports_changed_is_coalesced(qapp):
+def test_ports_changed_is_coalesced(qapp, make_window):
     """ports_changed fires ONCE per event-loop turn no matter how many mutations
     land in it (a load used to emit ~25×, each tearing down + rebuilding the
     Sources/Sinks docks), and a bulk import_layout flushes exactly one."""
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         qapp.processEvents()
         hits = []
@@ -3015,14 +2987,14 @@ def test_ports_changed_is_coalesced(qapp):
 
 
 @pytest.mark.ui
-def test_sources_panel_skips_rebuild_when_structure_unchanged(qapp):
+def test_sources_panel_skips_rebuild_when_structure_unchanged(qapp, make_window):
     """A ports_changed with no STRUCTURAL change (e.g. a device flapping a sink-value
     readback fires active_changed → _rebuild_device_ports → ports_changed ~every 2 s)
     must NOT tear down and recreate the source cards — that was the Sources-list
     'flashing / empties then repopulates' bug."""
     from ferrodac.ui.workspace import SourcePort, SinkPort
     from ferrodac.ui.docks import SourcesPanel
-    w = _mainwindow(qapp)
+    w = make_window()
     try:
         db = w.dashboard
         db._sources["dev/a"] = SourcePort("dev/a", "A", "float", "K", "Dev", "device")

@@ -56,6 +56,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "coverage[toml]>=7.10",
     "httpx>=0.28.1",
     "pytest>=8",
     "pytest-benchmark>=4",
@@ -89,3 +90,16 @@ markers = [
 filterwarnings = [
     "ignore::RuntimeWarning:asyncio",
 ]
+
+[tool.coverage.run]
+# CI runs the data-plane (-m "not ui") and UI suites as separate `coverage run`
+# jobs and combines their data (parallel + relative paths make that portable).
+source = ["ferrodac", "server/hub"]
+omit = [
+    "*selftest.py",              # ad-hoc self-test scripts (store/*selftest.py)
+    "*/ferrodac/bench.py",       # the benchmark harness CLI
+    "*/node_modules/*",
+]
+parallel = true
+relative_files = true
+concurrency = ["thread"]
