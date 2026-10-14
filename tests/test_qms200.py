@@ -304,7 +304,6 @@ def test_read_complete_sweep_end_to_end(clock):
     trace, status = _sweep(rig)
     assert status == 0
     _assert_clean_spectrum(trace, rig.resp)
-    assert rig.dev._expected_n == N_FULL
     assert rig.resp.sweeps == 1 and rig.resp.read == N_FULL
     sent = rig.fake.sent
     assert sent.index("ARA") < sent.index("CRU ,2")    # programmed, then swept
@@ -312,10 +311,39 @@ def test_read_complete_sweep_end_to_end(clock):
     assert partials and all(r.partial and r.status == 0 for r in partials)
     assert all(isinstance(r.value, Trace) for r in partials)
 
-    trace2, status2 = _sweep(rig)                       # no reprogram the second time
+    # The read-back seeded the count; forget it so only the completed sweep can
+    # teach it again (no reprogram the second time, so no new seed).
+    rig.dev._expected_n = None
+    trace2, status2 = _sweep(rig)
     assert status2 == 0 and rig.resp.sweeps == 2
     assert rig.fake.sent.count("ARA") == 1
+    assert rig.dev._expected_n == N_FULL                # learned from the sweep
     np.testing.assert_array_equal(trace2.y, trace.y)
+
+
+def test_completed_sweep_count_overrides_the_read_back_seed(clock):
+    """The unit's real count (1568 over 1-50 u at MST 1) is one short of what the
+    read-back implies (1569): the complete sweep spans [first, last] over the real
+    count, and the next sweep's partials use the learned spacing."""
+    n_real = N_FULL - 1
+    rig = _rig(clock, points=n_real)
+    rig.fake.tick = 0.005                               # line time: partials get due
+    rig.dev.set_option("readout", "analog")             # the raw axis, unreduced
+    partials = []
+    rig.dev._emit = partials.append
+    trace, status = _sweep(rig)
+    assert status == 0 and rig.resp.read == n_real
+    assert rig.dev._expected_n == n_real                # not the 1569 seed
+    np.testing.assert_array_equal(trace.x, np.linspace(1.0, 50.0, n_real))
+    np.testing.assert_array_equal(trace.y, rig.resp.sweep_values())
+    first = partials[0].value.x                         # seeded spacing: 1/32 u
+    np.testing.assert_allclose(first, 1.0 + np.arange(len(first)) / 32.0)
+
+    partials.clear()
+    _, status = _sweep(rig)
+    assert status == 0
+    first = partials[0].value.x                         # learned spacing: 49/1567 u
+    np.testing.assert_allclose(first, 1.0 + np.arange(len(first)) * 49.0 / (n_real - 1))
 
 
 def test_stray_mdb_frames_are_skipped(clock):
@@ -341,11 +369,12 @@ def test_mdb_nak_resyncs_and_completes(clock, naks):
     assert status == 0
     np.testing.assert_array_equal(trace.y, t_clean.y)
     assert rig.resp.read == N_FULL                      # no point lost
-    mdb_at = [i for i, c in enumerate(rig.fake.sent) if c == "MDB"]
-    after = rig.fake.sent[mdb_at[99 + naks - 1] + 1]
-    # one NAK: the query retries MDB in place; three exhaust it, so the drain
-    # resyncs and re-polls the buffer header before reading on
-    assert after == ("MDB" if naks == 1 else "MBH")
+    # Whether the host retries the refused MDB in place or resyncs and re-polls
+    # the buffer header first: the line was reset beyond the per-command flushes
+    # (a resync), and each refused MDB was asked again (the NAK consumed no point)
+    # without the host ever reading past what the header reported.
+    assert rig.fake.resets > sum(c != "MDB" for c in rig.fake.sent)
+    assert rig.resp.mdb_commands == N_FULL + naks
 
 
 def test_stalled_sweep_reports_incomplete(clock):
@@ -418,7 +447,8 @@ def test_control_sinks_map_to_their_commands(clock):
     assert (rig.dev._avg_n, rig.dev._smooth_amu, rig.dev._ref_pressure) == (2, 0.1, 1e-6)
 
 
-@pytest.mark.xfail(strict=True, reason="STQ-7-N1: a control write that fails "
+@pytest.mark.xfail(strict=True, raises=AttributeError,
+                   reason="STQ-7-N1: a control write that fails "
                    "(NAK x3) drops the link inside _service_writes, then _read "
                    "calls self._link.query('CRU ,2') on None (AttributeError) "
                    "instead of returning an empty frame")

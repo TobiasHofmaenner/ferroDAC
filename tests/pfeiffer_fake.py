@@ -351,7 +351,9 @@ class QMSResponder(PfeifferResponder):
     signed (``'+49'``), ``SEM`` as ``'on,hv'``. ``MST`` is clamped to
     ``[min_mst, 3]`` the way the unit refuses its finest code.
 
-    ``CRU ,2`` starts a sweep of ``MWI * ppa(MST) + 1`` points from ``MFM``. Every
+    ``CRU ,2`` starts a sweep of ``MWI * ppa(MST) + 1`` points from ``MFM`` (or of
+    ``points`` points when set: the real unit's count can differ from that formula,
+    e.g. 1568 rather than 1569 over 1-50 u at MST 1). Every
     ``MBH`` lets ``per_poll`` more points be measured and answers
     ``'done,0,0,avail'``: done flips to 1 once all are measured, avail counts the
     measured points not yet read. Every ``MDB`` returns the next point as
@@ -366,13 +368,15 @@ class QMSResponder(PfeifferResponder):
     STRAY = "3,4,10"
 
     def __init__(self, analyzer: int = 4, *, spectrum=qms_default_spectrum,
-                 per_poll: int = 400, stray_every: int = 0,
+                 per_poll: int = 400, points: Optional[int] = None,
+                 stray_every: int = 0,
                  nak_mdb_at: Iterable[int] | int = (),
                  stall_after: Optional[int] = None, min_mst: int = 1):
         super().__init__()
         self.analyzer = analyzer
         self.spectrum = spectrum
         self.per_poll = int(per_poll)
+        self.points = points
         self.stray_every = int(stray_every)
         self.nak_mdb_at = ({nak_mdb_at} if isinstance(nak_mdb_at, int)
                            else set(nak_mdb_at))
@@ -394,6 +398,13 @@ class QMSResponder(PfeifferResponder):
     def ppa(self) -> int:
         return QMS_PPA[self.settings["MST"]]
 
+    @property
+    def sweep_len(self) -> int:
+        """Points in one sweep of the current scan setup."""
+        if self.points is not None:
+            return int(self.points)
+        return self.settings["MWI"] * self.ppa + 1
+
     def mass(self, i: int) -> float:
         return self.settings["MFM"] + i / self.ppa
 
@@ -403,8 +414,7 @@ class QMSResponder(PfeifferResponder):
 
     def sweep_values(self) -> list:
         """Every point of one full sweep as the host parses it off the wire."""
-        n = self.settings["MWI"] * self.ppa + 1
-        return [float(self.frame(i)) for i in range(n)]
+        return [float(self.frame(i)) for i in range(self.sweep_len)]
 
     def _header(self) -> str:
         cap = self.total if self.stall_after is None else min(self.total,
@@ -442,7 +452,7 @@ class QMSResponder(PfeifferResponder):
             return str(self.analyzer)
         if mnemonic == "CRU ,2":
             self.sweeps += 1
-            self.total = self.settings["MWI"] * self.ppa + 1
+            self.total = self.sweep_len
             self.measured = self.read = 0
             return "2"
         if mnemonic == "MBH":
