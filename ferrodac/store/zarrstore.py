@@ -7,9 +7,16 @@ On-disk layout (a Zarr group tree)::
         .attrs: name, unit, dtype, epochs:[keys...], config:[[t,key,val]...]
         <epoch-key>/                 group = one config-epoch (homogeneous shape)
           .attrs: t0, t1, n, levels, config:{...}
-          t   [n]  f8                raw timestamps (epoch seconds, monotonic)
-          v   [n]  f8                raw values  (scalar; trace adds a trailing dim)
+          t   [>=n] f8               raw timestamps (epoch seconds, monotonic)
+          v   [>=n] f8               raw values  (scalar; trace adds a trailing dim)
           r{L}_t / r{L}_min / r{L}_max   the min/max rollup pyramid, L = 1..levels
+
+The epoch attr ``n`` is the single COMMIT POINT. An append creates the group and
+arrays before listing the epoch name, grows and writes the arrays from the
+committed ``n`` (never from the array shape), and commits ``n`` together with t1,
+cidx, ... in ONE attrs write, last. A crash or a failed write in between leaves
+rows past ``n`` that no reader sees (every read is bounded by ``n``) and the next
+append overwrites, so retrying the same samples is idempotent.
 
 Reads go through ``query`` (resolution-aware min/max envelope) and ``coverage``.
 The config/state stream is sparse, so it lives in the source's attrs as
@@ -19,6 +26,7 @@ The config/state stream is sparse, so it lives in the source's attrs as
 from __future__ import annotations
 
 import functools
+import logging
 import math
 import threading
 from urllib.parse import quote
@@ -43,6 +51,8 @@ from .decimate import downsample as _downsample
 from .decimate import interleave as _interleave
 from .intervals import GAP_K as _GAP_K
 from .intervals import split_intervals as _split_intervals
+
+log = logging.getLogger(__name__)
 
 
 def _locked(fn):
@@ -85,13 +95,18 @@ class ZarrStore:
         self._handles: dict = {}         # (gname, epoch) -> (eg, t_array, data_array)
         #   append reopened the source group, epoch group and both arrays every flush
         #   (~6 metadata reads, each a sync→async round-trip); the writer is the only
-        #   mutator, so cached handles stay coherent (readers open their own).
+        #   mutator, so cached handles stay coherent (readers open their own). A handle
+        #   is cached only after a successful commit and dropped when a commit fails
+        #   (see _write_epoch_attrs), so its attrs always hold the committed n.
         self._dtype_cache: dict = {}     # source key -> dtype (immutable; lock-free
         #                                  serve — see source_dtype)
         self._cidx: dict = {}            # (gname, epoch) -> [first t of each chunk] —
-        #   the writer-side mirror of the epoch's "cidx" attr (see append): lets a
-        #   windowed read bisect to the 1-2 chunks it needs instead of decompressing
-        #   the WHOLE t array (O(epoch) per read; the play tick reads per 50 ms).
+        #   the writer-side mirror of the epoch's COMMITTED "cidx" attr (see append;
+        #   replaced only after a commit, and dropped with the handle when a commit
+        #   fails, so the next append reloads it from the on-disk attrs together
+        #   with n — see _write_epoch_attrs): lets a windowed read bisect to the 1-2
+        #   chunks it needs instead of decompressing the WHOLE t array (O(epoch) per
+        #   read; the play tick reads per 50 ms).
         # Stamp the version on a NEW (empty) store. An existing store with no stamp is
         # pre-versioning → reads back as 0 (legacy); we don't mislabel it as v1.
         if mode != "r" and "schema_version" not in self.root.attrs \
@@ -275,7 +290,9 @@ class ZarrStore:
                 g = self.root[n]
                 key = g.attrs.get("key", n)
                 for ep in g.attrs.get("epochs", []):
-                    out[(key, ep)] = int(g[ep].attrs.get("n", 0))
+                    eg = self._open_epoch(g, ep)
+                    if eg is not None:                   # a dangling name has no data
+                        out[(key, ep)] = self._committed_n(eg.attrs)
             self._epoch_n = out
         return dict(self._epoch_n)
 
@@ -287,9 +304,11 @@ class ZarrStore:
     @_locked
     def read_epoch(self, uuid, epoch, start, end) -> dict:
         """Raw samples [start:end] of one epoch BY INDEX — the unsynced tail to
-        upload. Self-describing so the hub can apply it verbatim."""
+        upload. Self-describing so the hub can apply it verbatim. ``end`` is
+        clamped to the committed n: rows past it are uncommitted."""
         eg = self._source(uuid)[epoch]
         a = eg.attrs
+        end = min(int(end), self._committed_n(a))
         if a.get("modality") == "trace":
             return {"dtype": "trace", "t": np.asarray(eg["t"][start:end]),
                     "y": np.asarray(eg["y"][start:end]), "x": np.asarray(eg["x"][:])}
@@ -345,19 +364,92 @@ class ZarrStore:
         if c is not None:
             c["stale"].add(epoch)
 
+    # -- the commit discipline (helpers; call with the lock held) -------------
+    @staticmethod
+    def _committed_n(attrs) -> int:
+        """An epoch's committed sample count: its ``n`` attr, the single commit
+        point. Array shapes can run past it after a torn or failed append."""
+        return int(attrs.get("n", 0) or 0)
+
+    @staticmethod
+    def _open_epoch(g, key):
+        """The epoch group ``key`` of source group ``g``, or None when the source
+        lists a name with no group (a crash between the name write and the group
+        creation, in the order stores used before the commit discipline)."""
+        try:
+            return g[key]
+        except KeyError:
+            return None
+
+    def _write_epoch_attrs(self, uuid, key, upd, eg_hint=None):
+        """Write epoch attrs ``upd`` in ONE metadata write and return the refreshed
+        handle. EVERY epoch attr write goes through here: zarr's update_attributes
+        merges into the handle's IN-MEMORY attrs and rewrites the whole doc, so it
+        must use the writer's cached handle when one exists (a stale handle would
+        silently drop keys the cached one wrote); otherwise ``eg_hint`` (a handle
+        the caller opened under this lock) or a fresh open. On success the cached
+        handle is refreshed. On failure both the handle and the chunk-index mirror
+        (self._cidx) are DROPPED: zarr merged ``upd`` into the handle's in-memory
+        attrs before the failed save, so it would claim an uncommitted n; and the
+        save may have reached disk before raising, so the mirror may lag the
+        committed n. The next append reopens the epoch from disk and reloads n and
+        cidx together from its attrs."""
+        hk = (self._gname(uuid), key)
+        h = self._handles.get(hk)
+        eg = h[0] if h is not None else (
+            eg_hint if eg_hint is not None else self._source(uuid)[key])
+        try:
+            eg = eg.update_attributes(upd)
+        except BaseException:
+            self._handles.pop(hk, None)
+            self._cidx.pop(hk, None)
+            raise
+        if h is not None:
+            self._handles[hk] = (eg, h[1], h[2])
+        return eg
+
+    def _repair_uncommitted(self, uuid, key, n0, arrays) -> int:
+        """First open of an epoch in this process: cut its arrays back to the
+        committed n0 when their shapes disagree with it, and return the base the
+        next write starts at. Rows past n0 are what a torn or failed append left;
+        no reader sees them and the next write would overwrite them anyway. An
+        array SHORTER than n0 should be impossible (n is committed last); the base
+        then drops to the rows really on disk."""
+        shapes = [a.shape[0] for a in arrays]
+        if all(s == n0 for s in shapes):
+            return n0
+        if min(shapes) < n0:
+            log.error("store: epoch %s/%s commits n=%d but holds only %s rows; "
+                      "continuing from %d", uuid, key, n0, shapes, min(shapes))
+            n0 = min(shapes)
+        else:
+            log.warning("store: epoch %s/%s: discarding %d uncommitted row(s) past "
+                        "n=%d (a torn or failed append)", uuid, key,
+                        max(shapes) - n0, n0)
+        for a in arrays:
+            a.resize((n0,) + tuple(a.shape[1:]))
+        return n0
+
     @_locked
     def append(self, uuid, t, v, epoch: str = None) -> None:
-        g = self._source(uuid)
+        """Append scalar samples ``t``/``v`` to ``epoch`` (default: the source's
+        last epoch, or "e0"). Raises ValueError when their lengths differ.
+
+        Commit order (see the module docstring): group and arrays first, then the
+        epoch name, then the rows written at [n0, n0+len) with n0 the COMMITTED n,
+        then ONE attrs write committing n. Only after that commit succeeds are the
+        cached handle, the chunk-index mirror and the epoch_lengths map updated, so
+        a failure anywhere leaves the epoch exactly as committed and a retry of the
+        same samples rewrites the same cells."""
         t = np.asarray(t, dtype="f8").ravel()
         v = np.asarray(v, dtype="f8").ravel()
+        if len(t) != len(v):
+            raise ValueError(f"append {uuid!r}: {len(t)} timestamps but {len(v)} values")
         if len(t) == 0:
             return
+        g = self._source(uuid)
         epochs = list(g.attrs.get("epochs", []))
         key = epoch or (epochs[-1] if epochs else "e0")
-        if key not in epochs:
-            epochs.append(key)
-            g.attrs["epochs"] = epochs
-        self._mark_epoch_stale(uuid, key)            # coverage: this epoch only
         hk = (self._gname(uuid), key)
         h = self._handles.get(hk)
         if h is None:
@@ -368,10 +460,16 @@ class ZarrStore:
                 "v", shape=(0,), chunks=(_CHUNK,), dtype="f8")
         else:
             eg, ta, va = h
-        n0 = ta.shape[0]
-        ta.resize((n0 + len(t),)); ta[n0:] = t
-        va.resize((n0 + len(v),)); va[n0:] = v
-        n = int(n0 + len(t))
+        if key not in epochs:                        # listed only once the group exists
+            epochs.append(key)
+            g.attrs["epochs"] = epochs
+        self._mark_epoch_stale(uuid, key)            # coverage: this epoch only
+        n0 = self._committed_n(eg.attrs)
+        if h is None:
+            n0 = self._repair_uncommitted(uuid, key, n0, (ta, va))
+        n = n0 + len(t)
+        ta.resize((n,)); ta[n0:n] = t
+        va.resize((n,)); va[n0:n] = v
         # ONE metadata write for all epoch attrs (each attrs assignment rewrites the
         # whole epoch zarr.json — three separate rewrites per flush measured; t0 is
         # stamped from the new data so chunk 0 is never re-read, mech #2).
@@ -379,24 +477,28 @@ class ZarrStore:
         if n0 == 0:
             upd["schema_version"] = self.SCHEMA_VERSION
             upd["t0"] = float(t[0])
-        cidx = self._chunk_index(hk, eg)
-        grew = False
+        cidx = self._chunk_index(hk, eg, n0, _CHUNK)
         for b in range(-(-n0 // _CHUNK) * _CHUNK, n, _CHUNK):
             cidx.append(float(t[b - n0]))            # first timestamp of a new chunk
-            grew = True
-        if grew:
-            upd["cidx"] = list(cidx)                 # rides the SAME single doc write
-        eg = eg.update_attributes(upd)               # returns the refreshed handle
+        if cidx != self._cidx[hk]:
+            upd["cidx"] = cidx                       # rides the SAME single doc write
+        eg = self._write_epoch_attrs(uuid, key, upd, eg_hint=eg)   # the commit
         self._handles[hk] = (eg, ta, va)
+        self._cidx[hk] = cidx
         self._note_epoch_n(uuid, key, n)
 
-    def _chunk_index(self, hk, eg) -> list:
-        """The writer-side per-chunk first-timestamp index for an epoch (loaded from
-        the 'cidx' attr once, then kept in memory; call with the lock held)."""
+    def _chunk_index(self, hk, eg, n0, block) -> list:
+        """A NEW list: the epoch's per-chunk first-timestamp index cut to the
+        ceil(n0/block) chunks its committed rows occupy, for the caller to extend.
+        The committed index is loaded from the 'cidx' attr when the writer-side
+        mirror is empty (the epoch's first append in this process, or after a
+        failed commit dropped it), then served from the mirror (which only a
+        successful commit replaces), so entries an uncommitted append computed
+        never reach the next one. Call with the lock held."""
         cidx = self._cidx.get(hk)
         if cidx is None:
             cidx = self._cidx[hk] = list(eg.attrs.get("cidx", []))
-        return cidx
+        return cidx[:-(-n0 // block)]
 
     def finalize_rollups(self, uuid, epoch: str = None) -> None:
         """(Re)build the min/max pyramid for an epoch (call on flush/close).
@@ -408,18 +510,22 @@ class ZarrStore:
         for hundreds of ms→seconds as the session epoch grew was a main source of
         both the store-writer backlog and multi-second GUI stalls). Data appended
         between snapshot and write-back simply leaves the epoch dirty (honest flag),
-        exactly as an append right after a finalize would."""
+        exactly as an append right after a finalize would. The snapshot is the
+        COMMITTED rows [:n] only; a listed epoch with no group is skipped."""
         with self._lock:
             g = self._source(uuid)
             gap_k = float(g.attrs.get("gap_k", _GAP_K))
             keys = [epoch] if epoch else list(g.attrs.get("epochs", []))
         for key in keys:
+            hk = (self._gname(uuid), key)
             with self._lock:                     # snapshot this epoch's raw
-                eg = g[key]
-                if eg.attrs.get("modality") == "trace" or "v" not in eg:
+                eg = self._open_epoch(g, key)
+                if eg is None or eg.attrs.get("modality") == "trace" or "v" not in eg:
                     continue                     # trace epoch (stores 'y', not 'v') → scalar
                 #                                  rollups/gap-split don't apply; never KeyError
-                t = np.asarray(eg["t"][:]); v = np.asarray(eg["v"][:])
+                h = self._handles.get(hk)        # the writer's handle holds the committed n
+                n = self._committed_n((h[0] if h is not None else eg).attrs)
+                t = np.asarray(eg["t"][:n]); v = np.asarray(eg["v"][:n])
             if len(t) == 0:
                 continue
             lvl, ct, cmn, cmx = 0, t, v.copy(), v.copy()
@@ -434,16 +540,13 @@ class ZarrStore:
             with self._lock:                     # write-back
                 for name, arr in tiers:
                     self._put(eg, name, arr)
-                # Attribute writes MUST go through the writer's cached handle when one
-                # exists: update_attributes merges into the handle's IN-MEMORY attrs
-                # and rewrites the whole doc, so writing through a stale handle
-                # silently drops keys another handle wrote (appends during the
-                # unlocked compute updated t1/n via the cached one).
-                hk = (self._gname(uuid), key)
+                # Attribute writes go through _write_epoch_attrs (the writer's cached
+                # handle when one exists: appends during the unlocked compute updated
+                # t1/n via it). n_now is the COMMITTED n, never the array shape.
                 h = self._handles.get(hk)
-                eg_w = h[0] if h is not None else g[key]     # fresh open = current attrs
-                n_now = int(h[1].shape[0] if h is not None else eg_w["t"].shape[0])
-                eg_w = eg_w.update_attributes({
+                cur = h[0] if h is not None else g[key]      # fresh open = current attrs
+                n_now = self._committed_n(cur.attrs)
+                self._write_epoch_attrs(uuid, key, {
                     "levels": lvl,
                     "intervals": ivs,
                     "rolled_n": int(len(t)),     # pyramid watermark: raw samples rolled —
@@ -451,10 +554,35 @@ class ZarrStore:
                     #                              it from raw (coverage() is dirty-aware;
                     #                              query() must be too)
                     "dirty": n_now != len(t),    # appends during the unlocked compute
-                })                               # keep the epoch honestly dirty
-                if h is not None:
-                    self._handles[hk] = (eg_w, h[1], h[2])
+                }, eg_hint=cur)                  # keep the epoch honestly dirty
                 self._mark_epoch_stale(uuid, key)    # intervals/dirty changed
+
+    @_locked
+    def dirty_epochs(self, exclude=()) -> list:
+        """[(source_key, epoch)] of every scalar epoch that holds committed rows but
+        whose rollups are stale (``dirty``): an epoch a crashed session never
+        finalized, or a hub epoch synced since its last finalize. The one sweep for
+        anything that heals rollups with finalize_rollups. ``exclude`` is an epoch
+        name or a collection of names to leave out (e.g. a writer's live session
+        epoch). Opens every source × epoch group under the store lock, so call it
+        off the GUI thread. Listed names with no group are skipped."""
+        skip = {exclude} if isinstance(exclude, str) else set(exclude or ())
+        out = []
+        for name in self.root.group_keys():
+            if name == self._DEVICES:                    # not a source group
+                continue
+            g = self.root[name]
+            key = g.attrs.get("key", name)
+            for ep in g.attrs.get("epochs", []):
+                if ep in skip:
+                    continue
+                eg = self._open_epoch(g, ep)
+                if eg is None:
+                    continue
+                a = eg.attrs
+                if self._committed_n(a) and a.get("dirty") and a.get("modality") != "trace":
+                    out.append((key, ep))
+        return out
 
     def _put(self, g, name, arr):
         if name in g:
@@ -477,7 +605,11 @@ class ZarrStore:
             g = self._source(uuid)
         except KeyError:
             return False
-        return any(g[k].attrs.get("n", 0) for k in g.attrs.get("epochs", []))
+        for k in g.attrs.get("epochs", []):
+            eg = self._open_epoch(g, k)
+            if eg is not None and self._committed_n(eg.attrs):
+                return True
+        return False
 
     @_locked
     def coverage(self, uuid) -> list:
@@ -506,17 +638,22 @@ class ZarrStore:
         for key in g.attrs.get("epochs", []):
             ivs = per.get(key)
             if ivs is None or (stale is not None and key in stale):
-                ivs = self._epoch_intervals(g, key, gap_k)
+                ivs = self._epoch_intervals(uuid, g, key, gap_k)
                 per[key] = ivs
             out.extend(ivs)
         self._cov_cache[uuid] = {"out": out, "per": per, "stale": set()}
         return out
 
-    def _epoch_intervals(self, g, key, gap_k) -> list:
-        """One epoch's contiguous-recording intervals (lock held via coverage())."""
-        eg = g[key]
+    def _epoch_intervals(self, uuid, g, key, gap_k) -> list:
+        """One epoch's contiguous-recording intervals (lock held via coverage()),
+        split from the committed rows [:n] only. A listed epoch with no group has
+        none."""
+        eg = self._open_epoch(g, key)
+        if eg is None:
+            return []
         a = eg.attrs
-        if not a.get("n", 0):
+        n = self._committed_n(a)
+        if not n:
             return []
         # `intervals` is cached at finalize_rollups, but further append()s (dirty=True)
         # since the last rollup are NOT in it — trusting a stale `intervals` would under-
@@ -527,13 +664,14 @@ class ZarrStore:
         # (_merge) would otherwise swallow a real gap in the recording tail — the live view
         # would ramp across it until the next rollup (C2).
         if a.get("dirty", True):
-            ivs = _split_intervals(np.asarray(eg["t"][:]), gap_k)
+            ivs = _split_intervals(np.asarray(eg["t"][:n]), gap_k)
         else:
             ivs = a.get("intervals")
             if ivs is None:                          # legacy finalized → migrate once
-                ivs = _split_intervals(np.asarray(eg["t"][:]), gap_k)
+                ivs = _split_intervals(np.asarray(eg["t"][:n]), gap_k)
                 try:
-                    eg.attrs["intervals"] = [[s, e] for s, e in ivs]
+                    self._write_epoch_attrs(uuid, key, {"intervals": [[s, e] for s, e in ivs]},
+                                            eg_hint=eg)
                 except Exception:                    # read-only store → recompute next time
                     pass
         return [(float(s), float(e)) for s, e in ivs]
@@ -551,7 +689,9 @@ class ZarrStore:
             return np.array([]), np.array([])
         ts, vs = [], []
         for key in g.attrs.get("epochs", []):
-            eg = g[key]
+            eg = self._open_epoch(g, key)
+            if eg is None:                           # listed name, no group
+                continue
             a = eg.attrs
             if not a.get("n", 0) or a.get("modality") == "trace":   # scalar reader
                 continue
@@ -580,7 +720,8 @@ class ZarrStore:
     def _window_slice(a, chunk, t0, t1):
         """[lo, hi) sample-index bounds of the chunks whose time range can overlap
         [t0, t1], from the epoch's per-chunk first-timestamp index ('cidx' attr).
-        Falls back to the full array for legacy epochs written before the index."""
+        Falls back to the committed rows [0, n) for legacy epochs written before
+        the index; hi never exceeds n."""
         n = int(a.get("n", 0))
         cidx = a.get("cidx")
         if not cidx:
@@ -595,52 +736,56 @@ class ZarrStore:
     def append_trace(self, uuid, t, x, y, epoch: str) -> None:
         """Append one scan (axis `x`, intensities `y`) at time `t`. The axis is
         fixed within an epoch; the writer rolls to a new epoch on an axis change
-        (config-epoch, DESIGN §7.4)."""
+        (config-epoch, DESIGN §7.4). Same commit order as append: group and arrays
+        first, then the epoch name, the row written at the COMMITTED n, and one
+        attrs write committing n last."""
         g = self._source(uuid)
         x = np.asarray(x, dtype="f8").ravel()
         y = np.asarray(y, dtype="f8").ravel()
         if len(y) == 0:
             return
         m = len(y)
-        epochs = list(g.attrs.get("epochs", []))
-        if epoch not in epochs:
-            epochs.append(epoch)
-            g.attrs["epochs"] = epochs
-        self._mark_epoch_stale(uuid, epoch)          # coverage: this epoch only
         hk = (self._gname(uuid), epoch)
         h = self._handles.get(hk)
-        first = False
         if h is None:
             eg = g.require_group(epoch)
-            if "y" not in eg:                        # first scan: arrays + axis
-                first = True
-                eg.create_array("t", shape=(0,), chunks=(_TCHUNK,), dtype="f8")
-                eg.create_array("y", shape=(0, m), chunks=(256, m), dtype="f8")
-                self._put(eg, "x", x)
-            ta, ya = eg["t"], eg["y"]
+            ta = eg["t"] if "t" in eg else eg.create_array(
+                "t", shape=(0,), chunks=(_TCHUNK,), dtype="f8")
+            ya = eg["y"] if "y" in eg else eg.create_array(
+                "y", shape=(0, m), chunks=(256, m), dtype="f8")
         else:
             eg, ta, ya = h
         if ya.shape[1] != m:                         # shape mismatch — should not happen
             return
-        n0 = ta.shape[0]
-        ta.resize((n0 + 1,)); ta[n0] = float(t)
-        ya.resize((n0 + 1, m)); ya[n0] = y
+        epochs = list(g.attrs.get("epochs", []))
+        if epoch not in epochs:                      # listed only once the group exists
+            epochs.append(epoch)
+            g.attrs["epochs"] = epochs
+        self._mark_epoch_stale(uuid, epoch)          # coverage: this epoch only
+        n0 = self._committed_n(eg.attrs)
+        if h is None:
+            n0 = self._repair_uncommitted(uuid, epoch, n0, (ta, ya))
+        if n0 == 0:                                  # the axis rides the first COMMITTED
+            self._put(eg, "x", x)                    # scan (rewritten if one failed)
+        n = n0 + 1
+        ta.resize((n,)); ta[n0] = float(t)
+        ya.resize((n, m)); ya[n0] = y
         # ONE metadata write per scan (was three, plus a chunk-0 decompress every
         # scan just to re-read ta[0] for t0 — the scalar path's mech-#2 fix, now
-        # applied here too: t0 is stamped once, at the first scan).
-        upd = {"t1": float(t), "n": n0 + 1}
-        if first:
+        # applied here too: t0 is stamped once, at the first committed scan).
+        upd = {"t1": float(t), "n": n}
+        if n0 == 0:
             upd.update({"schema_version": self.SCHEMA_VERSION, "modality": "trace",
                         "m": int(m), "t0": float(t)})
-        elif n0 == 0:                                # arrays existed but were empty
-            upd["t0"] = float(t)
+        cidx = self._chunk_index(hk, eg, n0, _TCHUNK)
         if n0 % _TCHUNK == 0:                        # first scan of a new t-chunk →
-            cidx = self._chunk_index(hk, eg)         # extend the per-chunk time index
-            cidx.append(float(t))
-            upd["cidx"] = list(cidx)
-        eg = eg.update_attributes(upd)
+            cidx.append(float(t))                    # extend the per-chunk time index
+        if cidx != self._cidx[hk]:
+            upd["cidx"] = cidx
+        eg = self._write_epoch_attrs(uuid, epoch, upd, eg_hint=eg)   # the commit
         self._handles[hk] = (eg, ta, ya)
-        self._note_epoch_n(uuid, epoch, n0 + 1)
+        self._cidx[hk] = cidx
+        self._note_epoch_n(uuid, epoch, n)
 
     @_locked
     def read_raw_trace(self, uuid, t0, t1, local_only: bool = False) -> list:
@@ -654,7 +799,10 @@ class ZarrStore:
             return []
         out = []
         for key in g.attrs.get("epochs", []):
-            eg = g[key]; a = eg.attrs
+            eg = self._open_epoch(g, key)
+            if eg is None:                           # listed name, no group
+                continue
+            a = eg.attrs
             if not a.get("n", 0) or a.get("modality") != "trace":
                 continue
             if a["t1"] < t0 or a["t0"] > t1:
@@ -691,23 +839,26 @@ class ZarrStore:
             g = self._source(uuid)
         except KeyError:                             # source not in this store yet
             return np.array([]), np.array([])
-        epochs = [k for k in g.attrs.get("epochs", [])
-                  if g[k].attrs.get("n", 0)
-                  and g[k].attrs.get("modality") != "trace"   # scalar reader only
-                  and g[k].attrs["t1"] >= t0 and g[k].attrs["t0"] <= t1]
-        if not epochs:
+        groups = {}                                  # key -> epoch group, in listed order
+        for k in g.attrs.get("epochs", []):
+            eg = self._open_epoch(g, k)              # None: listed name, no group
+            if eg is not None and eg.attrs.get("n", 0) \
+                    and eg.attrs.get("modality") != "trace" \
+                    and eg.attrs["t1"] >= t0 and eg.attrs["t0"] <= t1:   # scalar reader only
+                groups[k] = eg
+        if not groups:
             return np.array([]), np.array([])
         # budget ∝ each epoch's overlap with the window (same rule as the resolver's
         # tier split) — an even per-epoch split let a handful of restart-stub epochs
         # steal a long epoch's resolution the moment they entered the window
-        overlap = {k: max(0.0, min(t1, g[k].attrs["t1"]) - max(t0, g[k].attrs["t0"]))
-                   for k in epochs}
+        overlap = {k: max(0.0, min(t1, eg.attrs["t1"]) - max(t0, eg.attrs["t0"]))
+                   for k, eg in groups.items()}
         total = sum(overlap.values()) or 1.0
         xs, ys = [], []
-        for key in epochs:
+        for key, eg in groups.items():
             budget = max(50, int(max_points * overlap[key] / total))
-            ex, ey = self._query_epoch(g[key], max(t0, g[key].attrs["t0"]),
-                                       min(t1, g[key].attrs["t1"]), budget)
+            ex, ey = self._query_epoch(eg, max(t0, eg.attrs["t0"]),
+                                       min(t1, eg.attrs["t1"]), budget)
             if len(ex):
                 if xs:                       # break the polyline across epochs
                     xs.append([np.nan]); ys.append([np.nan])
@@ -776,13 +927,14 @@ class ZarrStore:
             if touch_b:
                 ct[-1] = b
         px, py = _interleave(ct, cmn, cmx)
-        rolled = int(rolled)
+        rolled = min(int(rolled), n)
         if dirty and rolled < n:
             # the pyramid ends at the last finalize; top up the appended-since tail
-            # from raw (a chunk-bounded partial read) — otherwise a parked window
-            # ending "now" shows a right-edge hole that vanishes on zoom-in, while
-            # coverage() (dirty-aware) still reports the span as present
-            tt = np.asarray(eg["t"][rolled:])
+            # from raw (a chunk-bounded partial read, never past the committed n) —
+            # otherwise a parked window ending "now" shows a right-edge hole that
+            # vanishes on zoom-in, while coverage() (dirty-aware) still reports the
+            # span as present
+            tt = np.asarray(eg["t"][rolled:n])
             j0 = int(np.searchsorted(tt, a, side="left"))
             j1 = int(np.searchsorted(tt, b, side="right"))
             tx, vy = tt[j0:j1], np.asarray(eg["v"][rolled + j0:rolled + j1])

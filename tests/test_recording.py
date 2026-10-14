@@ -6,8 +6,13 @@ with an end time computed from the store's coverage.
 """
 from types import SimpleNamespace
 
+import numpy as np
+import pytest
+from faults import tear_epoch
+
 from ferrodac.core.recording import RecordingController
 from ferrodac.core.tag import RECORDING
+from ferrodac.store import Resolver, ZarrStore
 
 
 class FakeMarkers:
@@ -116,3 +121,27 @@ def test_recover_open_recordings():
     assert rc.recover_open() == 1
     assert markers.get("old").t_end == 880.0           # end = last stored sample
     assert len(exports) == 1 and exports[0].t0 == 600.0 and exports[0].t1 == 880.0
+
+
+def test_recover_open_after_torn_append_uses_last_real_sample(tmp_path):
+    """A crash mid-append leaves the live epoch's arrays longer than its committed
+    n (zero-filled rows past it). Coverage must stop at the last COMMITTED sample:
+    the zero rows once turned the epoch's interval into (t0, 0.0), so
+    last_data_time found nothing and the crashed recording was finalised with
+    t_end = its start (a zero-length recording)."""
+    path = tmp_path / "store"
+    st = ZarrStore(path)
+    st.add_source("dev/ch")
+    t = 600.0 + np.arange(200, dtype="f8")            # 600 .. 799
+    st.append("dev/ch", t, np.ones(200), epoch="s600")
+    tear_epoch(path, "dev/ch", "s600", 30)            # torn: +30 rows, n still 200
+    resolver = Resolver([ZarrStore(path)])            # the restart after the crash
+
+    open_rec = SimpleNamespace(id="old", t=600.0, kind=RECORDING, t_end=None)
+    markers = FakeMarkers([open_rec])
+    exports = []
+    rc = _controller(markers, resolver, exports, [], [], now=1000.0)
+
+    assert rc.recover_open() == 1
+    assert markers.get("old").t_end == pytest.approx(t[-1])
+    assert len(exports) == 1 and exports[0].t1 == pytest.approx(t[-1])
