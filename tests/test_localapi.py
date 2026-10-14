@@ -85,17 +85,28 @@ def test_root_is_unauthenticated_bootstrap(server):
     assert "device.set_voltage" not in _json.dumps(d)     # no full verb list leaked at the root
 
 
-def test_start_raises_on_a_busy_port(server):
-    """start() RAISES if the port can't bind (a busy port), so _enable_control_api can fall
-    back to an ephemeral one instead of hanging / reporting a phantom port."""
+def test_bind_failure_does_not_leak_thread_exception(server, monkeypatch, caplog):
+    """start() RAISES RuntimeError if the port can't bind (a busy port), so
+    _enable_control_api can fall back to an ephemeral one instead of hanging / reporting a
+    phantom port — and the server thread itself raises NOTHING. uvicorn reports the bind
+    failure as sys.exit(3), a BaseException: _serve must contain it (and log it at WARNING),
+    not let it escape the fd-localapi thread (tests-F20)."""
+    import logging
+    import threading
     srv, _ = server
+    leaked = []                                    # strict: record ANY thread exception directly
+    monkeypatch.setattr(threading, "excepthook", leaked.append)
     tmp = tempfile.mkdtemp()
     dup = LocalApiServer(ControlSurface(),
                          ConnectorRegistry(path=os.path.join(tmp, "c.json")),
                          port=srv.port, version="t", config_dir=tmp)   # same, already-bound port
-    with pytest.raises(Exception):
-        dup.start()
-    dup.stop()
+    with caplog.at_level(logging.WARNING, logger="ferrodac.localapi"):
+        with pytest.raises(RuntimeError, match="could not bind"):
+            dup.start()
+        dup.stop()                                 # joins the (already-ended) server thread
+    assert leaked == [], [f"{a.exc_type.__name__}: {a.exc_value!r}" for a in leaked]
+    assert any(r.levelno == logging.WARNING and "SystemExit" in r.getMessage()
+               for r in caplog.records if r.name == "ferrodac.localapi")
 
 
 def test_pair_then_describe_and_command(server):

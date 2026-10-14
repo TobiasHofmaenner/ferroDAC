@@ -125,3 +125,30 @@ def test_unknown_category_falls_back_to_generic(companion):
                                     "data_b64": base64.b64encode(b"y").decode()})
         assert r.status_code == 200 and r.json()["ok"] is True
         assert calls[-1]["category"] == "generic"
+
+
+def test_serve_contains_server_exit_without_leaking(monkeypatch, caplog):
+    """uvicorn reports a startup (bind) failure as sys.exit(3) — a BaseException. The
+    companion's server thread must contain it and log it at WARNING, never let it escape the
+    fd-companion thread as an unhandled thread exception (tests-F20)."""
+    import logging
+    import threading
+
+    class _ExitingServer:                         # what uvicorn.Server.serve() does on a busy port
+        async def serve(self):
+            raise SystemExit(3)
+
+    leaked = []
+    monkeypatch.setattr(threading, "excepthook", leaked.append)
+    srv = CompanionServer(ControlSurface(),
+                          ConnectorRegistry(path=os.path.join(tempfile.mkdtemp(), "c.json")),
+                          host="127.0.0.1", port=0, version="t")
+    srv._server = _ExitingServer()
+    with caplog.at_level(logging.WARNING, logger="ferrodac.companion"):
+        t = threading.Thread(target=srv._serve, name="fd-companion", daemon=True)
+        t.start()
+        t.join(timeout=5.0)
+    assert not t.is_alive()
+    assert leaked == [], [f"{a.exc_type.__name__}: {a.exc_value!r}" for a in leaked]
+    assert any(r.levelno == logging.WARNING and "SystemExit" in r.getMessage()
+               for r in caplog.records if r.name == "ferrodac.companion")
