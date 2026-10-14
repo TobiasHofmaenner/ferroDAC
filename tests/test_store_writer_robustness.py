@@ -73,6 +73,24 @@ def test_unconvertible_reals_skipped_without_dropping_the_batch(tmp_path):
         assert len(t) == 0, key
 
 
+def test_bad_reading_is_isolated_from_its_batch(tmp_path):
+    """feed()'s per-reading backstop: a reading that fails to ingest for a reason
+    other than the store (here a timestamp float() refuses) is counted and
+    skipped; it neither raises out of feed() (the bus pump would drop the rest
+    of the batch for every source) nor holds back the readings after it."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, clock=FakeClock())
+    w.feed([Reading("d", "a", T0, 1.0),
+            Reading("d", "bad", "not-a-time", 1.0),      # float(r.t) raises ValueError
+            Reading("d", "b", T0 + 1, 2.0)])
+    assert w.flush_all() == []
+    assert _rows(store, "d/a") == ([T0], [1.0])
+    assert _rows(store, "d/b") == ([T0 + 1], [2.0])
+    assert "d/bad" not in store.sources()
+    st = w.stats()
+    assert st["errors"] == 1 and st["pending"] == 0 and st["failing_keys"] == []
+
+
 # -- a failing store -------------------------------------------------------------
 class FlakyStore:
     """A real ZarrStore whose ``append`` / ``append_trace`` raise ``OSError`` for
@@ -186,6 +204,28 @@ def test_backoff_limits_retry_rate(tmp_path):
     assert 3 <= attempts <= 7, attempts
     st = w.stats()
     assert st["errors"] == attempts and st["pending"] == 100 and st["failing_keys"] == ["d/a"]
+
+
+def test_flush_due_respects_backoff(tmp_path):
+    """The fd-store-flush thread's flush_due() honours a failing key's backoff:
+    once a quiet key is due it is retried at the backoff rate (1, 2, 4 s ...),
+    not on every periodic call. 100 calls over 10 s of fake time make a handful
+    of attempts per key; a forced flush would make one per call."""
+    x = np.linspace(1.0, 50.0, 16)
+    _inner, fs = _flaky(tmp_path, fail={"d/a": -1}, trace_fail={"d/spec": -1})
+    clock = FakeClock()
+    w = StoreWriter(fs, flush_interval=2.0, clock=clock)
+    w.feed(_scalars("d/a", [0]) + [Reading("d", "spec", T0, Trace(x=x, y=np.ones(16)))])
+    for _ in range(100):
+        clock.advance(0.1)
+        w.flush_due()
+    scalar = fs.calls.count(("append", "d/a"))
+    scans = fs.calls.count(("append_trace", "d/spec"))
+    assert 3 <= scalar <= 6, scalar              # due at 2 s, then 3, 5, 9 s
+    assert 3 <= scans <= 6, scans                # inline at 0 s, then 1, 3, 7 s
+    st = w.stats()
+    assert st["pending"] == 1 and st["pending_scans"] == 1
+    assert st["failing_keys"] == ["d/a", "d/spec"] and st["errors"] == scalar + scans
 
 
 def test_backoff_survives_unbounded_consecutive_failures(tmp_path):
