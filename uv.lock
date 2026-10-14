@@ -105,12 +105,12 @@ package = [
 
 [package.metadata]
 requires-dist = [
-    { name = "grpcio", specifier = ">=1.82.1" },
+    { name = "grpcio", specifier = ">=1.82.1,<2" },
     { name = "numcodecs", specifier = ">=0.13" },
     { name = "numpy", specifier = ">=1.24" },
     { name = "opencv-python-headless", specifier = ">=4.8" },
     { name = "pint", specifier = ">=0.24" },
-    { name = "protobuf", specifier = ">=6.33.5" },
+    { name = "protobuf", specifier = ">=7.35.0,<8" },
     { name = "psutil", specifier = ">=5.9" },
     { name = "pyqtgraph", specifier = ">=0.13" },
     { name = "pyserial", specifier = ">=3.5" },

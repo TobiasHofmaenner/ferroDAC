@@ -5,11 +5,25 @@ Qt-free, like ``analysis/`` — it depends only on grpc + the generated contract
 the Qt-free core dataclasses, so it is headless/Docker-testable. grpcio is an
 **optional** dependency: importing this package never requires it (the app runs
 fine without networking); the agent/viewer submodules import grpc and are loaded
-lazily by the Qt side, guarded by ``GRPC_AVAILABLE``.
+lazily by the Qt side, guarded by ``GRPC_AVAILABLE``. That flag is True only when
+grpc AND both generated contract stubs import; when it is False the cause is in
+``GRPC_UNAVAILABLE_REASON`` (logged once at WARNING).
+
+What the flag protects: the modules guarded by it (``sync``, ``videosync``,
+``backup``, ``readtier``) skip their stub imports, and the UI reports networking
+unavailable (``HubController.available`` in ui/hubclient.py). What it does NOT
+protect: ``convert`` imports ``data_plane_pb2`` with no guard (it needs only
+protobuf), and ui/hubclient.py imports ``convert`` at module level, so a protobuf
+runtime the gencode rejects (VersionError) still stops app startup; the declared
+``protobuf>=7.35.0,<8`` floor (pyproject.toml) is what prevents that. A grpcio
+older than the ``_grpc`` stub's ``GRPC_GENERATED_VERSION`` does degrade cleanly:
+only that stub rejects it, so the flag goes False and networking is disabled.
 """
 
 from __future__ import annotations
 
+import importlib
+import logging
 import os
 import sys
 
@@ -20,7 +34,7 @@ _GEN = os.path.abspath(
 if os.path.isdir(_GEN) and _GEN not in sys.path:
     sys.path.insert(0, _GEN)
 
-CONTRACT_VERSION = 1   # wire contract version; MIRRORED in server/hub/core.py + the .proto — keep equal
+CONTRACT_VERSION = 1   # wire contract version; MIRRORED in server/hub/core.py + the .proto — keep equal (tests/test_contract_stubs.py)
 
 # gRPC's default 4 MiB message cap is too small for the data plane: a backlogged
 # store-sync chunk or a full-res ReadRawTrace response can exceed it. Lift it on
@@ -43,11 +57,28 @@ GRPC_CHANNEL_OPTIONS = [
     ("grpc.http2.max_pings_without_data", 0),
 ]
 
-try:
-    import grpc  # noqa: F401
-    GRPC_AVAILABLE = True
-except Exception:
-    GRPC_AVAILABLE = False
+_CONTRACT_STUBS = ("ferrodac_contract.v1.data_plane_pb2",
+                   "ferrodac_contract.v1.data_plane_pb2_grpc")
+
+
+def _probe_grpc(import_module=importlib.import_module) -> tuple[bool, str]:
+    """Can hub networking load? Imports grpc and both generated contract stubs —
+    the stubs validate their runtime on import (protobuf raises VersionError below
+    the gencode version or on another major; the _grpc stub raises on a grpcio
+    older than the generating tools), so importing grpc alone is not enough.
+    Returns ``(True, "")``, or ``(False, "Type: message")`` for ANY exception."""
+    try:
+        for name in ("grpc", *_CONTRACT_STUBS):
+            import_module(name)
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    return True, ""
+
+
+GRPC_AVAILABLE, GRPC_UNAVAILABLE_REASON = _probe_grpc()
+if not GRPC_AVAILABLE:
+    logging.getLogger("ferrodac.net").warning(
+        "hub networking disabled: %s", GRPC_UNAVAILABLE_REASON)
 
 
 def call_soon_safe(loop, fn, *args) -> None:
