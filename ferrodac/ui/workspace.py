@@ -852,7 +852,7 @@ class Dashboard(QObject):
                             cid=c["id"])
         for src, sinks in data.get("routes", {}).items():
             for sink in sinks:
-                self.set_route(src, sink, True)
+                self.set_route(src, sink, True, push=False)   # restore never actuates
         self._emit_ports()
 
     # -- device ports --------------------------------------------------------
@@ -939,7 +939,9 @@ class Dashboard(QObject):
             self._sinks[key] = port
 
         # auto-rebind: re-apply the side-effects of existing routes that touch a
-        # port which just came (back) online. A chart may now REFUSE a source whose real
+        # port which just came (back) online — without writing an input's value to a
+        # returning device sink (no push: a device appearing never actuates it).
+        # A chart may now REFUSE a source whose real
         # unit (arrived on reconnect) is a different dimension than the chart already holds
         # → drop that route + migrate (one axis per chart, Option B).
         refused = []
@@ -1040,8 +1042,8 @@ class Dashboard(QObject):
         for key in [k for k, p in self._sinks.items()      # + its remote control ports
                     if p.remote and p.device_id == uuid]:
             del self._sinks[key]
-            for src in list(self._routes):                 # unbind any routes to them
-                self._routes[src] = [s for s in self._routes[src] if s != key]
+            for targets in self._routes.values():          # unbind any routes to them
+                targets.discard(key)
         self._remote_names.pop(uuid, None)
         self._remote_sinks.pop(uuid, None)
         self._remote_options.pop(uuid, None)
@@ -1158,10 +1160,15 @@ class Dashboard(QObject):
         return names[0] if names else None
 
     # -- routing -------------------------------------------------------------
-    def set_route(self, source_key: str, sink_key: str, on: bool) -> None:
+    def set_route(self, source_key: str, sink_key: str, on: bool, *,
+                  push: bool = True) -> None:
         """Record the *desired* route. Side-effects are applied only while both
         endpoints exist; an absent endpoint keeps the route as intent (it binds
-        when the device appears) — never drops it."""
+        when the device appears) — never drops it.
+
+        `push`: binding an input panel (slider/toggle) to a present device sink
+        writes the input's current value — an operator routing it. A restore
+        (import_layout) passes False: it restores the widget, never actuates."""
         targets = self._routes.setdefault(source_key, set())
         sink = self._sinks.get(sink_key)
         if on:
@@ -1172,7 +1179,7 @@ class Dashboard(QObject):
                         if sink.kind == "display" and sink.panel is not None:
                             sink.panel.remove_source(skey)
             targets.add(sink_key)
-            if self._apply_route(source_key, sink_key) is False:
+            if self._apply_route(source_key, sink_key, push=push) is False:
                 # a chart REFUSED the source (a different physical dimension than the one it
                 # already shows — one axis per chart, Option B). Drop the route and let the
                 # app migrate it (spawn a sibling chart for that dimension / surface a notice).
@@ -1192,10 +1199,14 @@ class Dashboard(QObject):
                     proc.bind_input(None)               # unroute → unbind the processor
         self._emit_ports()
 
-    def _apply_route(self, source_key: str, sink_key: str):
+    def _apply_route(self, source_key: str, sink_key: str, *, push: bool = False):
         """Live side-effects of a route. Returns False iff a display panel REFUSED the source
         (dimensional gate); True/None otherwise (a no-op when a port is absent is not a refusal —
-        the route stays intent and binds when the port appears)."""
+        the route stays intent and binds when the port appears).
+
+        Into a device sink, an input panel adopts the sink's range; its current value is
+        written only when `push` (an operator's set_route). A restore or a device (re)appearing
+        re-binds without writing — restore never actuates (SP-2); the next change writes."""
         sink = self._sinks.get(sink_key)
         src = self._sources.get(source_key)
         if sink is None or src is None:
@@ -1207,10 +1218,16 @@ class Dashboard(QObject):
             if proc is not None:
                 proc.bind_input(source_key)             # route a source in → feed the processor
         elif sink.kind == "device":
-            if src.kind == "virtual" and sink.dtype == "float":
-                src.panel.set_range(sink.smin, sink.smax, sink.unit)   # no-op if not a setpoint
-            if src.kind == "virtual" and src.dtype in ("float", "bool"):
-                self._write_to_device(sink, src.panel.current_value())
+            # Only an input panel has a value at bind time. Processor outputs and CV
+            # detectors are virtual with no panel, and device sources have none either:
+            # they write on their next reading (_write_routed / _apply_derived).
+            panel = src.panel if src.kind == "virtual" else None
+            if panel is None:
+                return None
+            if sink.dtype == "float":
+                panel.set_range(sink.smin, sink.smax, sink.unit)   # no-op if not a setpoint
+            if push and src.dtype in ("float", "bool"):
+                self._write_to_device(sink, panel.current_value())
 
     def _on_chart_dim(self, pid: str, unit: str) -> None:
         """A chart adopted (or cleared) its dimension → mirror the unit onto its SinkPort so

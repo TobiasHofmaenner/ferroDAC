@@ -2252,7 +2252,9 @@ class SliderPanel(InputPanel):
 
     def set_state(self, state):
         # Restore silently: emitting here would push a value computed with the
-        # not-yet-set range into the data plane. The route re-sync propagates it.
+        # not-yet-set range into the data plane. The route re-sync does not
+        # propagate it either: a restore never writes a routed device sink; the
+        # next user change does.
         self._min = float(state.get("min", self._min))
         self._max = float(state.get("max", self._max))
         self._step = float(state.get("step", self._step)) or self._step
