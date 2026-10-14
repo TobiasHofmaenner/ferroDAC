@@ -252,6 +252,128 @@ def test_answer_controls_auto_generate_from_kind(qapp):
     assert got == [True]
 
 
+
+# -- the arrival toast (offscreen) -------------------------------------------
+def _toast_rig():
+    """A shown 800x600 host with a RequestToast parented to it, over a fresh store."""
+    from qtpy.QtWidgets import QWidget
+    from ferrodac.ui.interactions import PendingInteractions, RequestToast
+
+    host = QWidget()
+    host.resize(800, 600)
+    host.show()
+    store = PendingInteractions()
+    toast = RequestToast(store, parent=host)
+    return host, store, toast
+
+
+def _visible_push_buttons(toast):
+    from qtpy.QtWidgets import QPushButton
+    return [b for b in toast.findChildren(QPushButton) if b.isVisible()]
+
+
+@pytest.mark.ui
+def test_toast_second_arrival_has_no_ghost_buttons(qapp):
+    """A second arrival REPLACES the banner's answer row: the first prompt's buttons
+    must not linger (visible, and wired to the first prompt's id) beside the new ones."""
+    host, store, toast = _toast_rig()
+    try:
+        got_a, got_b = [], []
+        a = Prompt("dev-1", "A?", kind=CONFIRM)
+        b = Prompt("dev-1", "B?", kind=CONFIRM)
+        store.add(a, got_a.append)
+        toast.present(a)
+        store.add(b, got_b.append)
+        toast.present(b)
+        qapp.processEvents()                             # let any queued child shows land
+
+        btns = _visible_push_buttons(toast)
+        assert [w.text() for w in btns] == ["Yes", "No"]
+        next(w for w in btns if w.text() == "No").click()
+        assert got_b == [False]                          # the shown prompt (B) answered…
+        assert got_a == [] and store.get(a.id) is not None   # …and A stays open
+    finally:
+        host.close()
+        host.deleteLater()
+
+
+@pytest.mark.ui
+def test_toast_sizes_to_content_when_presented_while_visible(qapp):
+    """Presenting while the banner is already up sizes it to the NEW content (not a
+    collapsed margins-only box)."""
+    host, store, toast = _toast_rig()
+    try:
+        a = Prompt("dev-1", "A?", kind=CONFIRM)
+        b = Prompt("dev-1", "B?", kind=CONFIRM)
+        store.add(a)
+        toast.present(a)
+        assert toast.isVisible()
+        store.add(b)
+        toast.present(b)
+        assert toast.height() > 40 and toast.width() > 100, \
+            f"toast collapsed to {toast.width()}x{toast.height()}"
+    finally:
+        host.close()
+        host.deleteLater()
+
+
+@pytest.mark.ui
+def test_toast_stale_button_cannot_answer(qapp):
+    """A replaced banner's button that is still alive (its deleteLater not yet run)
+    must not answer the prompt it was built for."""
+    from qtpy.QtWidgets import QPushButton
+
+    host, store, toast = _toast_rig()
+    try:
+        got_a = []
+        a = Prompt("dev-1", "A?", kind=CONFIRM)
+        b = Prompt("dev-1", "B?", kind=CONFIRM)
+        store.add(a, got_a.append)
+        toast.present(a)
+        old_yes = next(w for w in toast.findChildren(QPushButton) if w.text() == "Yes")
+        store.add(b)
+        toast.present(b)
+
+        old_yes.click()                                  # no event loop → not yet deleted
+        assert got_a == [] and store.get(a.id) is not None
+    finally:
+        host.close()
+        host.deleteLater()
+
+
+@pytest.mark.ui
+def test_routine_arrival_does_not_preempt_critical(qapp):
+    """offer(): a routine arrival never displaces a visible CRITICAL banner (it stays in
+    the inbox); when the shown prompt resolves, the oldest still-open critical prompt
+    comes back, and with none left the banner hides (an open routine one is NOT
+    re-popped)."""
+    host, store, toast = _toast_rig()
+    try:
+        c = Prompt("dev-1", "C?", kind=CONFIRM, severity="critical")
+        a = Prompt("dev-2", "A?", kind=CONFIRM, severity="critical")
+        b = Prompt("dev-3", "B?", kind=CONFIRM)
+        store.add(c)
+        assert toast.offer(c) is True
+        store.add(a)
+        assert toast.offer(a) is True                    # critical over critical: replaces
+        assert toast._pid == a.id
+        store.add(b)
+        assert toast.offer(b) is False                   # routine never preempts critical
+        assert toast._pid == a.id and toast.isVisible()
+        assert store.get(b.id) is not None               # …B waits in the inbox
+
+        store.resolve(a.id, True)
+        assert toast._pid == c.id and toast.isVisible()  # the displaced critical comes back
+        assert [w.text() for w in _visible_push_buttons(toast)] == ["Yes", "No"]
+
+        store.resolve(c.id, True)
+        assert toast.isHidden() and toast._pid is None   # routine B is not re-popped
+        assert _visible_push_buttons(toast) == []
+    finally:
+        host.close()
+        host.deleteLater()
+
+
 # -- the control-surface verbs (dispatched against a real MainWindow) --------
 @pytest.mark.ui
 def test_device_prompt_verbs_dispatch_against_the_app(control_surface):
@@ -314,6 +436,19 @@ def test_device_removal_withdraws_open_prompts(control_surface):
     w.manager.device_removed.emit(("gauge-uuid", "gauge-1"))   # what manager.remove() emits
     assert w.interactions.get(p.id) is None             # withdrawn from the inbox…
     assert called == []                                 # …without answering the dead driver
+
+
+@pytest.mark.ui
+def test_app_arrival_does_not_preempt_critical_toast(control_surface):
+    """The app routes each arrival through RequestToast.offer: a routine request raised
+    while a critical banner is up goes to the inbox, the banner keeps the critical one."""
+    w, _s = control_surface
+    crit = Prompt("gauge-uuid", "Vent the chamber?", kind=CONFIRM, severity="critical")
+    routine = Prompt("gauge-uuid", "Log this run?", kind=CONFIRM)
+    w.interactions.add(crit, lambda a: None)
+    w.interactions.add(routine, lambda a: None)
+    assert w._requests_toast._pid == crit.id
+    assert w.interactions.get(routine.id) is not None
 
 
 # -- a REAL localapi HTTP round-trip -----------------------------------------

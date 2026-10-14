@@ -1335,9 +1335,11 @@ class MainWindow(QMainWindow):
             self.hub.close_prompt(pid, by="device removed")
 
     def _on_prompt_added(self, prompt) -> None:
-        """A new request arrived → pop the non-blocking arrival toast and (for a critical
-        one) surface the Requests inbox. Never a hard modal — the operator can keep working."""
-        self._requests_toast.present(prompt)
+        """A new request arrived → offer it to the non-blocking arrival toast (which keeps a
+        visible critical banner up rather than let a routine arrival replace it; that one
+        still lands in the inbox and the status bar below) and (for a critical one) surface
+        the Requests inbox. Never a hard modal — the operator can keep working."""
+        self._requests_toast.offer(prompt)
         if prompt.is_critical:
             self.requests_dock.show()
             self.requests_dock.raise_()

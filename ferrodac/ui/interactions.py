@@ -14,7 +14,8 @@ The Qt half of the interaction channel (the tag-store analogue of ``markers.py``
   * :class:`RequestsPanel` — the persistent inbox dock (a badge count + one card per
     open request, critical ones pinned + highlighted).
   * :class:`RequestToast` — a non-blocking arrival banner, answerable inline, that
-    auto-tucks into the inbox after a few seconds (a CRITICAL one is sticky).
+    auto-tucks into the inbox after a few seconds (a CRITICAL one is sticky, and a
+    routine arrival never displaces it).
 
 Threading: a prompt arrives on the manager's ``device_prompt`` signal (QueuedConnection),
 so everything here runs on the GUI thread; the driver's ``on_response`` runs here too and
@@ -397,8 +398,11 @@ class RequestToast(QFrame):
     auto-tucks (hides) after a few seconds so it never blocks — EXCEPT a critical one,
     which is sticky (stays until answered). It resolves through the same store as the
     inbox, so answering it here or there is the same first-responder-wins act. Parent it
-    to the main window; call :meth:`present` on each arrival and :meth:`reposition` on
-    resize. Never a hard modal."""
+    to the main window; call :meth:`offer` on each arrival (a routine prompt never
+    displaces a visible critical banner — it waits in the inbox) and :meth:`reposition`
+    on resize. When the shown prompt leaves the store (answered on any surface, or
+    withdrawn), the oldest still-open critical prompt takes its place, else the banner
+    hides. Never a hard modal."""
 
     _DISMISS_MS = 7000
 
@@ -407,6 +411,7 @@ class RequestToast(QFrame):
         self.store = store
         self._device_name = device_name or (lambda did: did)
         self._pid = None
+        self._content = None           # the current presentation's widget (one per present)
         self.setObjectName("RequestToast")
         self.setFrameShape(QFrame.StyledPanel)
         self._lay = QVBoxLayout(self)
@@ -416,33 +421,60 @@ class RequestToast(QFrame):
         self._dismiss.setSingleShot(True)
         self._dismiss.timeout.connect(self.hide)
         self.hide()
-        # if the shown prompt gets answered elsewhere, retire the toast
+        # if the shown prompt gets answered elsewhere, retire (or replace) the banner
         store.changed.connect(self._on_changed)
 
+    def offer(self, prompt) -> bool:
+        """An arrival → present it, unless a visible CRITICAL banner is still open and
+        ``prompt`` is routine: then decline (return False) — the prompt stays in the
+        inbox and the status bar, and the critical banner stays up."""
+        shown = (self.store.get(self._pid)
+                 if self._pid is not None and not self.isHidden() else None)
+        if shown is not None and shown.is_critical and not prompt.is_critical:
+            return False
+        self.present(prompt)
+        return True
+
+    def _clear_content(self) -> None:
+        """Tear down the current presentation's widget (title, question, answer row,
+        Later). hide() BEFORE the reparent, as _common.clear_layout does: a visible widget
+        reparented to None is a pending top-level until its deleteLater lands (a popup
+        flash on Windows)."""
+        c, self._content = self._content, None
+        if c is not None:
+            self._lay.removeWidget(c)
+            c.hide()
+            c.setParent(None)
+            c.deleteLater()
+
     def present(self, prompt) -> None:
-        """Show the banner for ``prompt`` (replacing any current one), answerable inline."""
+        """Show the banner for ``prompt`` (replacing any current one), answerable inline.
+        Unconditional — arrivals go through :meth:`offer`, which keeps a critical banner up."""
         self._pid = prompt.id
-        while self._lay.count():
-            item = self._lay.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.deleteLater()
+        self._clear_content()
         accent = _SEVERITY_COLOR.get(prompt.severity, "#4dabf7")
         self.setStyleSheet(
             f"#RequestToast {{ background:#1b2130; border:2px solid {accent};"
             " border-radius:10px; }")
+        content = QWidget(self)
+        lay = QVBoxLayout(content)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
         title = QLabel((("🚨 " if prompt.is_critical else "⏳ ")
                         + self._device_name(prompt.device_id)))
         title.setStyleSheet("font-weight:700;")
-        self._lay.addWidget(title)
+        lay.addWidget(title)
         q = QLabel(prompt.title or prompt.question or "(no question)")
         q.setWordWrap(True)
-        self._lay.addWidget(q)
+        lay.addWidget(q)
         row = QHBoxLayout()
         row.setSpacing(4)
+        # a replaced presentation's buttons outlive it until their deleteLater lands:
+        # they answer only while their content is still the shown one
         for w in build_answer_controls(
-                prompt, lambda answer, pid=prompt.id: self.store.resolve(
-                    pid, answer, by="operator")):
+                prompt, lambda answer, pid=prompt.id, c=content: (
+                    c is self._content
+                    and self.store.resolve(pid, answer, by="operator"))):
             row.addWidget(w)
         row.addStretch(1)
         later = QToolButton()          # tuck it away NOW without answering (it stays in the inbox)
@@ -450,7 +482,11 @@ class RequestToast(QFrame):
         later.setToolTip("Dismiss this banner — the request stays in the Requests inbox")
         later.clicked.connect(self.hide)
         row.addWidget(later)
-        self._lay.addLayout(row)
+        lay.addLayout(row)
+        self._content = content
+        self._lay.addWidget(content)
+        content.show()                 # explicit: a child added to a visible parent shows late
+        self._lay.activate()
         self.adjustSize()
         self.reposition()
         self.show()
@@ -469,7 +505,15 @@ class RequestToast(QFrame):
         self.move(max(0, parent.width() - self.width() - 24), 16)
 
     def _on_changed(self) -> None:
-        # the currently-shown prompt was answered (by any surface) → drop the banner
-        if self._pid is not None and self.store.get(self._pid) is None:
-            self._pid = None
-            self.hide()
+        # the currently-shown prompt was answered/withdrawn (by any surface) → bring back
+        # the oldest still-open critical prompt, else drop the banner
+        if self._pid is None or self.store.get(self._pid) is not None:
+            return
+        critical = next((p for p in self.store.pending() if p.is_critical), None)
+        if critical is not None:
+            self.present(critical)
+            return
+        self._pid = None
+        self._dismiss.stop()
+        self._clear_content()
+        self.hide()
