@@ -11,7 +11,10 @@ passthrough (transforms come with the scripting layer).
 
 Data flow is uniform: every source emits Readings into the engine; display sinks
 subscribe and render their routed sources; the router (an engine sink) writes
-routed source values to device sinks.
+routed source values to device sinks. Only a reading fit to drive a control (good
+status, not None, finite) is written; an invalid one leaves the routed sinks holding
+their last value (_write_routed). A remote (hub) sink gets the canonical value for its
+kind before anything goes on the wire (send_remote).
 """
 
 from __future__ import annotations
@@ -29,9 +32,10 @@ from qtpy.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import QDockWidget, QMainWindow, QToolButton, QWidget
 
 from ..core import units
-from ..core.device import SinkKind
+from ..core.device import Sink, SinkKind
 from ..core.markers import MarkerModel, SessionClock
 from ..core.reading import Reading
+from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
 from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
 from ..vision.detector import CONFIG_FIELDS
@@ -43,6 +47,8 @@ _SINK_DTYPE = {
     SinkKind.ENUM: "enum",
     SinkKind.ACTION: "action",
 }
+# the inverse, for a remote sink whose app Sink schema is unknown (send_remote)
+_KIND_FOR_DTYPE = {dt: kind for kind, dt in _SINK_DTYPE.items()}
 
 log = logging.getLogger("ferrodac.workspace")
 
@@ -303,6 +309,11 @@ class Dashboard(QObject):
         self._remote_names: dict = {}            # uuid -> name (hub-viewer devices)
         self._remote_sinks: dict = {}            # uuid -> [app Sink] (for the control dialog)
         self._remote_options: dict = {}          # uuid -> [app Option] (for the config dialog)
+        # the reading guard (_write_routed): routed source keys whose latest reading
+        # could not drive a control (warned once per episode), and remote sink keys
+        # whose last routed value the sink contract rejected (warned once per episode)
+        self._invalid_sources: set = set()
+        self._remote_rejects: set = set()
         # off-GUI processor execution (§21.3): a worker pool runs process(), with
         # at-most-one-in-flight PER processor (conflate — the latest input wins so a
         # slow analysis can't back up), and results marshal to the GUI via _derived.
@@ -1205,7 +1216,8 @@ class Dashboard(QObject):
         the route stays intent and binds when the port appears).
 
         Into a device sink, an input panel adopts the sink's range; its current value is
-        written only when `push` (an operator's set_route). A restore or a device (re)appearing
+        written only when `push` (an operator's set_route) and only when it can drive a
+        control (is_control_value: not None, finite). A restore or a device (re)appearing
         re-binds without writing — restore never actuates (SP-2); the next change writes."""
         sink = self._sinks.get(sink_key)
         src = self._sources.get(source_key)
@@ -1227,7 +1239,9 @@ class Dashboard(QObject):
             if sink.dtype == "float":
                 panel.set_range(sink.smin, sink.smax, sink.unit)   # no-op if not a setpoint
             if push and src.dtype in ("float", "bool"):
-                self._write_to_device(sink, panel.current_value())
+                value = panel.current_value()
+                if is_control_value(value):
+                    self._write_to_device(sink, value)
 
     def _on_chart_dim(self, pid: str, unit: str) -> None:
         """A chart adopted (or cleared) its dimension → mirror the unit onto its SinkPort so
@@ -1291,19 +1305,53 @@ class Dashboard(QObject):
             if not getattr(r, "partial", False):     # skip trace preview frames
                 self._run_processors(r)
 
-    def _write_routed(self, key, value):
-        """Write a source value to every device control sink it's routed to."""
-        for sink_key in self._routes.get(key, ()):
+    def _write_routed(self, key, value, status=0):
+        """Write a source value to every device control sink it's routed to: the one
+        routed-control choke point (raw, manual and derived readings all come here).
+
+        A reading that cannot drive a control (a bad status, None, NaN/±inf; see
+        is_control_value) writes NOTHING: the routed sinks HOLD their last applied
+        value. A failed device read, an offline gap and a CV detector's
+        on_fail='nan' failure all arrive that way. One WARNING marks the source
+        turning invalid and one INFO its recovery (_note_route_validity). A CV
+        detector's on_fail='zero' / 'hold' substitute arrives with status 0 by the
+        user's choice, so it still actuates."""
+        targets = self._routes.get(key)
+        if not targets:
+            return
+        ok = None
+        for sink_key in targets:
             sp = self._sinks.get(sink_key)
-            if sp is not None and sp.kind == "device":
-                self._write_to_device(sp, value)
+            if sp is None or sp.kind != "device":
+                continue
+            if ok is None:                    # judged once, at the first device target
+                ok = is_control_value(value, status)
+                self._note_route_validity(key, ok, value, status)
+                if not ok:
+                    return
+            self._write_to_device(sp, value)
+
+    def _note_route_validity(self, key, ok, value=None, status=0) -> None:
+        """Log a routed source's control validity once per episode: a WARNING when
+        it turns invalid (its sinks now hold), an INFO when it is valid again."""
+        if ok:
+            if key in self._invalid_sources:
+                self._invalid_sources.discard(key)
+                log.info("control route %s: valid readings again; its device sinks "
+                         "follow it", key)
+        elif key not in self._invalid_sources:
+            self._invalid_sources.add(key)
+            log.warning("control route %s: reading cannot drive a control (value=%r, "
+                        "status=%r); its device sinks hold their last value", key,
+                        value, status)
 
     def _on_control_batch(self, batch):
         """Engine sink: route RAW + manual source values to device control sinks.
         On the live engine so manual/raw control is always live (even during a
-        replay). Derived (processor) control is routed in _run_processors."""
+        replay). Derived (processor) control is routed in _run_processors. The
+        reading's status goes along, so a failed read never actuates."""
         for r in batch:
-            self._write_routed(r.key, r.value)
+            self._write_routed(r.key, r.value, r.status)
 
     def _run_processors(self, r):
         """Feed a reading to every processor bound to its source. process() runs
@@ -1392,10 +1440,10 @@ class Dashboard(QObject):
         src = self._sources.get(source_key)
         if src is None:
             return
-        if src.dtype == "action":         # button: trigger routed device action sinks
+        if src.dtype == "action":         # button: trigger routed device ACTION sinks only
             for sink_key in self._routes.get(source_key, ()):
                 sp = self._sinks.get(sink_key)
-                if sp is not None and sp.kind == "device":
+                if sp is not None and sp.kind == "device" and sp.dtype == "action":
                     self._write_to_device(sp, None)   # local or remote (via SendCommand)
             return
         # slider/toggle: publish as a reading so displays show it; the control
@@ -1404,10 +1452,44 @@ class Dashboard(QObject):
             Reading("ui", source_key.split("/", 1)[1], time.time(), float(value))
         )
 
+    def remote_sink_schema(self, device_id: str, sink_id: str):
+        """The app `Sink` a hub device announced for `sink_id`, or None if unknown."""
+        for sk in self._remote_sinks.get(device_id, ()):
+            if sk.id == sink_id:
+                return sk
+        return None
+
+    def send_remote(self, sink: SinkPort, value):
+        """Send `value` to a REMOTE (hub) device sink as the canonical value for its
+        kind, and return what was sent. GUI thread. The schema is the Sink the device
+        announced; failing that, a param-less Sink of the port's kind (so no made-up
+        0..1 clamp). An ACTION sends None. Raises SinkValueError for a value the sink
+        does not accept (nothing is sent) and RuntimeError when not connected."""
+        schema = self.remote_sink_schema(sink.device_id, sink.sink_id)
+        if schema is None:
+            schema = Sink(sink.sink_id, sink.name,
+                          kind=_KIND_FOR_DTYPE.get(sink.dtype, SinkKind.SETPOINT))
+        if schema.kind == SinkKind.ACTION:
+            canonical = None
+        else:
+            canonical = coerce_sink_value(schema, value)
+        if self.send_command is None:
+            raise RuntimeError("not connected to a hub — can't reach the remote device")
+        self.send_command(sink.device_id, sink.sink_id, canonical)
+        return canonical
+
     def _write_to_device(self, sink: SinkPort, value) -> None:
         if sink.remote:                       # a hub device → command over the wire (§5.3)
-            if self.send_command is not None:
-                self.send_command(sink.device_id, sink.sink_id, value)
+            if self.send_command is None:
+                return
+            try:
+                self.send_remote(sink, value)
+            except SinkValueError as exc:     # never on the wire; warn once per episode
+                if sink.key not in self._remote_rejects:
+                    self._remote_rejects.add(sink.key)
+                    log.warning("remote sink %s rejected %r: %s", sink.key, value, exc)
+                return
+            self._remote_rejects.discard(sink.key)
             return
         self.manager.write(sink.device_id, sink.sink_id, value, silent=True)
 

@@ -376,6 +376,54 @@ def test_unified_sink_control_local_and_remote(control_surface):
 
 
 @pytest.mark.ui
+def test_sink_set_validates_values_local_and_remote(control_surface):
+    """The sink-value contract holds on BOTH sides of sink.set / device.set_sink: a local
+    write is coerced by the device (a rejected value never lands), and a remote one is
+    canonicalized HERE before the wire (so 'off' goes as a real false, not the string an
+    older agent would read as truthy) and echoed back canonical."""
+    from ferrodac.core.device import Param, Sink, SinkKind
+    from ferrodac.devices.fake import FakePowerSupply
+
+    w, s = control_surface
+    dev = FakePowerSupply.discover()[0]
+    w.manager._active[dev.instance_id] = dev
+    iid = dev.instance_id
+
+    def set_local(sink_id, value):
+        return s.dispatch("device.set_sink",
+                          {"instance_id": iid, "sink_id": sink_id, "value": value},
+                          scope="control")
+
+    set_local("enable", "on")
+    assert dev._sink_values["enable"] is True
+    set_local("enable", "false")
+    assert dev._sink_values["enable"] is False            # bool('false') would be True
+    with pytest.raises(ControlError):
+        set_local("enable", "maybe")
+    assert dev._sink_values["enable"] is False            # unchanged
+    with pytest.raises(ControlError):
+        set_local("voltage", "nan")
+    assert dev._sink_values["voltage"] == 5.0             # never clamped to full scale
+    set_local("voltage", "12")
+    assert dev._sink_values["voltage"] == 12.0
+
+    w.dashboard.add_remote_device(
+        "r-uuid", "Remote PSU", [("v", "V", "float", "V")],
+        [Sink(id="en", name="Enable", kind=SinkKind.TOGGLE),
+         Sink(id="sp", name="Set V", kind=SinkKind.SETPOINT,
+              params=(Param("v", unit="V", minimum=0.0, maximum=30.0),))])
+    sent = []
+    w.dashboard.send_command = lambda did, sid, val: sent.append((did, sid, val))
+    out = assert_json_able(
+        s.dispatch("sink.set", {"key": "r-uuid#en", "value": "off"}, scope="control"))
+    assert sent == [("r-uuid", "en", False)] and sent[0][2] is False
+    assert out["value"] is False and out["location"] == "remote"   # the canonical echo
+    with pytest.raises(ControlError):
+        s.dispatch("sink.set", {"key": "r-uuid#sp", "value": "nan"}, scope="control")
+    assert sent == [("r-uuid", "en", False)]               # nothing more went out
+
+
+@pytest.mark.ui
 def test_device_list_folds_in_remote_devices(control_surface):
     """device.list is unified: local devices are location:'local'; a connected hub's remote
     devices appear alongside them tagged location:'remote'."""
