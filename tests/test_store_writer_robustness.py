@@ -140,6 +140,25 @@ def test_all_nan_trace_with_status_0_skipped(tmp_path):
     assert st["skipped_failed"] == 1 and st["pending_scans"] == 0 and st["errors"] == 0
 
 
+def test_all_nan_status_0_scan_on_other_axis_rolls_no_epoch(tmp_path):
+    """The no-finite-bin check runs BEFORE the axis comparison: an all-NaN
+    status-0 scan on a different (coarse) axis between two good scans on the
+    same axis leaves _trace_x/_trace_gen untouched, so both good scans land in
+    ONE epoch instead of rolling to a new one and back."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, clock=FakeClock())
+    axis_a = np.linspace(1.0, 50.0, 200)
+    axis_b = np.linspace(1.0, 50.0, 50)
+    w.feed([Reading("d", "spec", T0, Trace(x=axis_a, y=np.full(200, 1.0)))])
+    w.feed([Reading("d", "spec", T0 + 1, Trace(x=axis_b, y=np.full(50, np.nan)))])
+    w.feed([Reading("d", "spec", T0 + 2, Trace(x=axis_a, y=np.full(200, 2.0)))])
+    assert w.flush_all() == []
+    assert _trace_epochs(store, "d/spec") == [f"{w._epoch}__t0"]
+    assert int(zarr_epoch(tmp_path / "store.zarr", "d/spec", f"{w._epoch}__t0").attrs["n"]) == 2
+    assert w.stats()["skipped_failed"] == 1
+    assert w._trace_gen["d/spec"] == 0
+
+
 def test_partially_nan_trace_persisted(tmp_path):
     """A status-0 scan with SOME finite bins is data: it is persisted as it is,
     NaN bins included."""
