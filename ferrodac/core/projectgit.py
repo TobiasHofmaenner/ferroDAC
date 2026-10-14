@@ -207,8 +207,9 @@ class ProjectRepo:
         """Make the project's .gitignore carry the current ferroDAC-managed block
         (user lines kept; written atomically, and only when it changes), then drop
         already-tracked per-machine files (_UNTRACK: the root working.json, *.tmp)
-        from the index — the files stay on disk. Returns True if it changed the
-        .gitignore or the index. Git failures raise (callers handle them)."""
+        from the index, forced so a stale staged version can't block it — the files
+        stay on disk, content untouched. Returns True if it changed the .gitignore or
+        the index. Git failures raise (callers handle them)."""
         changed = False
         path = os.path.join(self.path, ".gitignore")
         try:
@@ -239,7 +240,11 @@ class ProjectRepo:
                 out = self._git("ls-files", "-c", "-i", "-z", "-x", pat).stdout
                 files.update(f for f in out.split("\0") if f)
             if files:
-                self._git("--literal-pathspecs", "rm", "-q", "--cached", "--",
+                # forced: a commit stopped after `add -A` (timeout, hook failure, a
+                # killed app) plus a later autosave leaves a staged version matching
+                # neither HEAD nor the file, which an unforced `rm --cached` refuses
+                # forever. --cached only drops the index entry; the file stays.
+                self._git("--literal-pathspecs", "rm", "-q", "--cached", "-f", "--",
                           *sorted(files))
                 changed = True
         return changed

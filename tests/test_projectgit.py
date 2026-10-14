@@ -468,6 +468,25 @@ def test_working_json_untracked_but_kept_on_disk(tmp_path, git_isolated):
     assert repo.ensure_ignore() is False and repo.commit("again") is None   # settled
 
 
+def test_untrack_forced_when_staged_content_differs(tmp_path, git_isolated):
+    """A commit stopped after `add -A` (timeout, hook failure, killed app) followed by
+    an autosave leaves working.json staged with content that matches neither HEAD nor
+    the working tree. The untrack must still drop the index entry (forced; --cached
+    keeps the file), or every later commit()/pull() fails on it."""
+    from ferrodac.core.projectgit import ProjectRepo
+    p = tmp_path / "p"
+    p.mkdir()
+    (p / "working.json").write_text("v1")
+    _plain_commit(p)
+    (p / "working.json").write_text("v2")
+    subprocess.run(["git", "-C", str(p), "add", "-A"], check=True)
+    (p / "working.json").write_text("v3")
+    repo = ProjectRepo(str(p))
+    assert repo.commit("checkpoint"), repo.last_error
+    assert "working.json" not in _tracked(p)
+    assert (p / "working.json").read_text() == "v3"
+
+
 def test_pull_after_remote_untrack_keeps_local_working_json(tmp_path, git_isolated):
     """B (this version) commits + pushes the working.json untrack. A pulls: pull()
     un-versions A's own copy first, so merging B's removal cannot delete A's file."""
