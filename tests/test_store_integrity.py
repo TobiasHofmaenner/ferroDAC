@@ -10,9 +10,15 @@ every reader (coverage, read_raw, query, read_epoch, finalize_rollups).
 The chunk-index tests (SI-2) pin that an append rebuilds a missing or short
 per-chunk time index ('cidx') from the committed rows, and that readers fall back
 to a full read when the index length does not match ``n``.
+
+The last section pins that finalize_rollups reads the full raw chunks below the
+committed ``n`` (which no append or repair ever rewrites) with the store lock
+released, and that this changes neither its result nor its snapshot (SI-11).
 """
 
 import math
+import threading
+import time
 from types import SimpleNamespace
 
 import numpy as np
@@ -520,3 +526,205 @@ def test_legacy_trace_epoch_cidx_rebuilt(tmp_path, added):
             np.testing.assert_array_equal(bt, ts[j0:j1], err_msg=f"{(i, j)}")
             np.testing.assert_array_equal(by, ys[j0:j1], err_msg=f"{(i, j)}")
             np.testing.assert_array_equal(bx, x)
+
+# -- finalize reads the immutable full chunks outside the lock (SI-11) ----------
+C = zarrstore._CHUNK
+
+
+def _gapped(rows):
+    """``rows`` timestamps at 0.5 s with two 600 s recording gaps (so the interval
+    split has three pieces), and values 1..rows."""
+    t = BASE + np.arange(rows, dtype="f8") * 0.5
+    for cut in (rows // 3, 2 * rows // 3):
+        t[cut:] += 600.0
+    return t, 1.0 + np.arange(rows, dtype="f8")
+
+
+def _reference_rollups(t, v, gap_k=zarrstore._GAP_K):
+    """finalize_rollups' result computed directly on the committed rows:
+    (levels, intervals, {tier name: array})."""
+    lvl, ct, cmn, cmx = 0, t, v.copy(), v.copy()
+    tiers = {}
+    while len(cmn) > zarrstore._TOP:
+        lvl += 1
+        ct, cmn, cmx = zarrstore._downsample(ct, cmn, cmx, zarrstore._F)
+        tiers.update({f"r{lvl}_t": ct, f"r{lvl}_min": cmn, f"r{lvl}_max": cmx})
+    return lvl, [[s, e] for s, e in zarrstore._split_intervals(t, gap_k)], tiers
+
+
+def _assert_rollups(path, t, v, n):
+    """The epoch's pyramid, intervals and watermark are exactly the reference
+    over t[:n], v[:n]."""
+    eg = zarr_epoch(path, KEY, "s1")
+    lvl, ivs, tiers = _reference_rollups(t[:n], v[:n])
+    assert lvl >= 1 and eg.attrs["levels"] == lvl
+    assert eg.attrs["rolled_n"] == n
+    assert [list(iv) for iv in eg.attrs["intervals"]] == ivs
+    assert sorted(k for k in eg.array_keys() if k.startswith("r")) == sorted(tiers)
+    for name, ref in tiers.items():
+        np.testing.assert_array_equal(eg[name][:], ref, err_msg=name)
+
+
+def _record_raw_reads(monkeypatch, st):
+    """Patch ``zarr.Array.__getitem__`` to log every read of a raw '/t' or '/v'
+    array as (path, rows selected, whether this thread owns the store lock)."""
+    reads = []
+    real = zarr.Array.__getitem__
+
+    def __getitem__(self, selection):
+        path = str(self.path)
+        if path.endswith(("/t", "/v")):
+            sel = selection[0] if isinstance(selection, tuple) else selection
+            reads.append((path, len(range(*sel.indices(self.shape[0]))),
+                          st._lock._is_owned()))
+        return real(self, selection)
+
+    monkeypatch.setattr(zarr.Array, "__getitem__", __getitem__)
+    return reads
+
+
+def test_finalize_reads_full_chunks_without_lock(monkeypatch, tmp_path):
+    """A 3.5-chunk epoch: the 3 full chunks of t and v are read with the store
+    lock released; only the half-chunk tail is read under it."""
+    path = tmp_path / "s"
+    rows = 3 * C + C // 2
+    st, t, v = _filled(path, rows=rows)
+    reads = _record_raw_reads(monkeypatch, st)
+    st.finalize_rollups(KEY, "s1")
+    monkeypatch.undo()
+
+    assert {p.rsplit("/", 1)[1] for p, _, _ in reads} == {"t", "v"}
+    assert all(not locked for _, n, locked in reads if n > C), reads
+    assert all(n <= C for _, n, locked in reads if locked), reads
+    assert sum(n for _, n, locked in reads if not locked) == 2 * 3 * C, reads
+    assert sum(n for _, n, _ in reads) == 2 * rows, reads   # each row read once
+    _assert_rollups(path, t, v, rows)
+
+
+@pytest.mark.parametrize("unlocked", [True, False], ids=["unlocked", "revert-flag"])
+@pytest.mark.parametrize("rows", [3 * C + C // 2, 2 * C, C + 1, C // 2])
+def test_finalize_result_unchanged(monkeypatch, tmp_path, rows, unlocked):
+    """Splitting the snapshot into an unlocked head and a locked tail changes
+    nothing: levels, intervals, rolled_n and every tier equal the reference over
+    the committed rows, for chunk-aligned, just-past-aligned and sub-chunk epochs,
+    with garbage rows past n left on disk by a torn append (never read). The
+    revert flag (fully locked read) gives the same result."""
+    monkeypatch.setattr(zarrstore, "_FINALIZE_UNLOCKED_READ", unlocked)
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    t, v = _gapped(rows)
+    st.append(KEY, t, v, epoch="s1")
+    tear_epoch(path, KEY, "s1", 100, fill=9e9)    # uncommitted rows past n
+    st.finalize_rollups(KEY, "s1")
+    _assert_rollups(path, t, v, rows)
+    assert len(zarr_epoch(path, KEY, "s1").attrs["intervals"]) == 3
+    assert zarr_epoch(path, KEY, "s1").attrs["dirty"] is False
+
+
+@pytest.mark.parametrize("layout", ["mismatched-chunks", "sharded"])
+def test_finalize_locked_read_fallback(monkeypatch, tmp_path, layout):
+    """Raw arrays whose t and v chunking differ, or that carry a sharding codec
+    (a chunk write rewrites its whole shard, below n too), are snapshot whole
+    under the lock, with the same result."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    eg = zarr.open_group(store=str(path), mode="a")[ZarrStore._gname(KEY)] \
+        .require_group("s1")
+    if layout == "mismatched-chunks":
+        eg.create_array("t", shape=(0,), chunks=(C,), dtype="f8")
+        eg.create_array("v", shape=(0,), chunks=(C // 2,), dtype="f8")
+    else:
+        for name in ("t", "v"):
+            eg.create_array(name, shape=(0,), chunks=(C // 4,), shards=(C,), dtype="f8")
+    rows = 2 * C + C // 2
+    t, v = _gapped(rows)
+    st.append(KEY, t, v, epoch="s1")
+    reads = _record_raw_reads(monkeypatch, st)
+    st.finalize_rollups(KEY, "s1")
+    monkeypatch.undo()
+
+    assert reads and all(locked for _, _, locked in reads), reads
+    assert sum(n for _, n, _ in reads) == 2 * rows, reads
+    _assert_rollups(path, t, v, rows)
+
+
+def test_finalize_snapshot_ignores_append_during_unlocked_read(monkeypatch, tmp_path):
+    """An append that lands while finalize reads the head chunks unlocked (it
+    rewrites the partial tail chunk, grows both arrays and commits a new n) does
+    not reach the snapshot: the pyramid covers the rows committed at the
+    snapshot, rolled_n says so, and the epoch stays dirty until the next finalize."""
+    path = tmp_path / "s"
+    rows = 2 * C + C // 2
+    st, t, v = _filled(path, rows=rows)
+    t2 = t[-1] + 0.5 + np.arange(C, dtype="f8") * 0.5
+    v2 = 1.0 + rows + np.arange(C, dtype="f8")
+    fired = []
+    real = zarr.Array.__getitem__
+
+    def __getitem__(self, selection):
+        if not fired and not st._lock._is_owned() and str(self.path).endswith("/t"):
+            fired.append(True)
+            st.append(KEY, t2, v2, epoch="s1")    # lands between snapshot and head read
+        return real(self, selection)
+
+    monkeypatch.setattr(zarr.Array, "__getitem__", __getitem__)
+    st.finalize_rollups(KEY, "s1")
+    monkeypatch.undo()
+
+    assert fired, "finalize never read raw data with the lock released"
+    _assert_rollups(path, t, v, rows)
+    eg = zarr_epoch(path, KEY, "s1")
+    assert int(eg.attrs["n"]) == rows + C and eg.attrs["dirty"] is True
+    st.finalize_rollups(KEY, "s1")                 # the next finalize catches up
+    t_all, v_all = np.concatenate([t, t2]), np.concatenate([v, v2])
+    _assert_rollups(path, t_all, v_all, rows + C)
+    assert zarr_epoch(path, KEY, "s1").attrs["dirty"] is False
+
+
+def test_finalize_thread_concurrent_with_appends(tmp_path):
+    """The unlocked head read is zarr I/O running alongside the writer's locked
+    zarr I/O on the same arrays: a finalize thread looping against an appending
+    writer never fails, and a final finalize matches the reference exactly."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    stop = threading.Event()
+    errors, done = [], {"rows": 0, "passes": 0}
+    block = 3000
+
+    def write():
+        try:
+            while not stop.is_set():
+                i = done["rows"]
+                st.append(KEY, BASE + (i + np.arange(block, dtype="f8")) * 0.5,
+                          1.0 + i + np.arange(block, dtype="f8"), epoch="s1")
+                done["rows"] = i + block
+        except Exception as e:                      # noqa: BLE001
+            errors.append(e)
+
+    def finalize():
+        try:
+            while not stop.is_set():
+                st.finalize_rollups(KEY, "s1")
+                done["passes"] += 1
+        except Exception as e:                      # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=write), threading.Thread(target=finalize)]
+    for th in threads:
+        th.start()
+    time.sleep(1.0)
+    stop.set()
+    for th in threads:
+        th.join(10)
+    assert not any(th.is_alive() for th in threads)
+    assert not errors, errors
+    assert done["passes"] >= 2 and done["rows"] > C, done
+
+    st.finalize_rollups(KEY, "s1")
+    n = done["rows"]
+    t_all = BASE + np.arange(n, dtype="f8") * 0.5
+    _assert_rollups(path, t_all, 1.0 + np.arange(n, dtype="f8"), n)
+    assert zarr_epoch(path, KEY, "s1").attrs["dirty"] is False
