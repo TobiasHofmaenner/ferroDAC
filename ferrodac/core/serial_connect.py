@@ -1,4 +1,5 @@
-"""Shared serial open + identify handshake (DESIGN §21.1 — device robustness, issue #9).
+"""Shared serial open + identify handshake (DESIGN §21.1 — device robustness, issue #9),
+and the terminator-checked line read (``read_line``).
 
 A serial driver's FIRST bytes on the wire after opening the port are its identify query
 (``*IDN?``), sent single-shot with no warm-up and no retry — so the first connect is
@@ -12,7 +13,12 @@ handles neither because it clears only the HOST rx queue, not the instrument's l
 
 ``open_and_identify`` folds a warm-up (a lone terminator that flushes the device parser) plus
 a bounded retry into ONE helper both serial drivers use from ``probe_port`` AND ``_connect``,
-so discovery and activation are equally hardened. Qt-free.
+so discovery and activation are equally hardened.
+
+``read_line`` is the line read every line-oriented driver (TPG 256 A, QMS 200, Keithley 6221,
+LSA3.1) uses for a reply: pyserial's ``read_until`` returns whatever arrived when its timeout
+fires, terminator or not, so a line cut mid-transfer would otherwise parse as a value
+('0,1.2345E-0' → 1.2345 mbar). It raises ``TruncatedLine`` for such a fragment instead. Qt-free.
 """
 
 from __future__ import annotations
@@ -22,6 +28,36 @@ import time
 
 TERM = b"\n"
 IDENTIFY_ATTEMPTS = 3        # up to N identify tries; the first may be sacrificial
+
+
+class TruncatedLine(Exception):
+    """A serial read timed out MID-LINE: bytes arrived but no terminator. ``fragment`` holds
+    them; they are never a complete reply, so a driver maps this to its protocol error."""
+
+    def __init__(self, fragment: bytes):
+        super().__init__(f"truncated line (no terminator): {fragment!r}")
+        self.fragment = fragment
+
+
+def read_line(ser, term: bytes, *, also=(), settle: float = 0.05) -> bytes:
+    """Read one reply line from the open ``serial.Serial`` ``ser``: ``ser.read_until(term)``.
+
+    Returns the data when nothing arrived (``b""``: a clean timeout, which the caller reports
+    as "no response") or when it ends with ``term`` or with one of the alternative
+    terminators in ``also`` (e.g. LF for an instrument configured LF-only). Anything else is a
+    line cut by the read timeout: wait ``settle`` s for its tail to land, drop it with a
+    host-side ``reset_input_buffer`` (best-effort) so it can't be read as the next reply, and
+    raise ``TruncatedLine``."""
+    data = ser.read_until(term)
+    if not data or data.endswith((term, *also)):
+        return data
+    if settle > 0:
+        time.sleep(settle)                 # let the cut line's tail arrive, then drop it
+    try:
+        ser.reset_input_buffer()
+    except Exception:
+        pass
+    raise TruncatedLine(data)
 
 
 def posix_exclusive_kwargs() -> dict:

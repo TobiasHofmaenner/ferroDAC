@@ -27,6 +27,7 @@ from typing import Optional, Sequence
 
 from ..core.base import BaseDevice
 from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_connect import TruncatedLine, read_line
 from .uncertainty_specs import gauge_uncertainty
 from ..core.device import (
     Interface,
@@ -112,8 +113,12 @@ class _Link:
             pass
         self.ser.write(mnemonic.encode("ascii") + CR + LF)
         self.ser.flush()
+        try:
+            resp = read_line(self.ser, LF)
+        except TruncatedLine as exc:       # cut by the read timeout: no complete ACK/NAK
+            raise ProtocolError(f"truncated reply to {mnemonic!r}: {exc.fragment!r}") from exc
         # strip stray CR/LF/NUL the line may carry from a prior partial exchange
-        resp = self.ser.read_until(expected=LF).lstrip(b"\r\n\x00")
+        resp = resp.lstrip(b"\r\n\x00")
         if not resp:
             raise ProtocolError(f"no response to {mnemonic!r}")
         if resp[:1] == ACK:
@@ -125,7 +130,10 @@ class _Link:
     def _enquire(self) -> str:
         self.ser.write(ENQ)
         self.ser.flush()
-        line = self.ser.read_until(expected=LF)
+        try:
+            line = read_line(self.ser, LF)
+        except TruncatedLine as exc:       # '0,1.2345E-0' must never parse as a reading
+            raise ProtocolError(f"truncated data line after ENQ: {exc.fragment!r}") from exc
         if not line:
             raise ProtocolError("no data after ENQ")
         return line.decode("ascii", "replace").strip("\r\n \t")
@@ -135,7 +143,8 @@ class _Link:
         return self._enquire()
 
     def read_pressure(self, channel: int, attempts: int = 3) -> tuple[int, float]:
-        """Read one channel, retrying transient serial-framing glitches."""
+        """Read one channel, retrying transient serial-framing glitches (a NAK, silence, a
+        truncated line, an unparseable reply); ``ProtocolError`` once all attempts fail."""
         last = None
         for _ in range(attempts):
             try:
