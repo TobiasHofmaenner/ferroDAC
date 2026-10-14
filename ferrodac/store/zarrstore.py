@@ -44,6 +44,10 @@ _CHUNK = 1 << 14     # raw array chunk (~16k samples)
 # Trace epoch time-array chunk (scans per t chunk): sizes the trace 't' array, the
 # per-chunk time index ('cidx') and the windowed trace read — all three must agree.
 _TCHUNK = 4096
+# finalize_rollups reads the raw chunks wholly below the committed n with the store
+# lock RELEASED (only the partial tail chunk under it). Revert switch: False reads
+# the whole snapshot under the lock again.
+_FINALIZE_UNLOCKED_READ = True
 
 # Gap/coverage algebra + display decimation live in the shared policy modules
 # (DESIGN §22 I-10) — one implementation for the store, RAM tier, and resolver.
@@ -504,14 +508,26 @@ class ZarrStore:
         """(Re)build the min/max pyramid for an epoch (call on flush/close).
 
         An O(epoch) rebuild from raw, run on the rollup worker (never the GUI, never
-        the store-writer pump). The store lock is held only around the SNAPSHOT and
-        the WRITE-BACK — the downsample itself runs unlocked, so the writer pump and
-        readers no longer queue for the whole rebuild (the old whole-method lock held
-        for hundreds of ms→seconds as the session epoch grew was a main source of
-        both the store-writer backlog and multi-second GUI stalls). Data appended
-        between snapshot and write-back simply leaves the epoch dirty (honest flag),
-        exactly as an append right after a finalize would. The snapshot is the
-        COMMITTED rows [:n] only; a listed epoch with no group is skipped."""
+        the store-writer pump). The store lock is held only around the SNAPSHOT
+        bookkeeping and the WRITE-BACK — the bulk raw read and the downsample run
+        unlocked, so the writer pump and readers no longer queue for the whole
+        rebuild (the old whole-method lock held for hundreds of ms→seconds as the
+        session epoch grew was a main source of both the store-writer backlog and
+        multi-second GUI stalls). Data appended between snapshot and write-back
+        simply leaves the epoch dirty (honest flag), exactly as an append right after
+        a finalize would. The snapshot is the COMMITTED rows [:n] only; a listed
+        epoch with no group is skipped.
+
+        The snapshot: under the lock, fresh read handles (never the writer's
+        cached ones, which append resizes in place), the committed n and the
+        partial tail chunk [nfull:n] (at most one chunk); then, unlocked, the full
+        chunks [:nfull]. That is safe because those chunks are immutable: append
+        writes only from the committed n upward, the repair only cuts rows above
+        n, and the raw arrays have no sharding codec (a write would rewrite a whole
+        shard), so no chunk wholly below n is ever rewritten or deleted. Arrays
+        whose t/v chunking differs, sharded arrays, or _FINALIZE_UNLOCKED_READ =
+        False take the whole snapshot under the lock. The write-back stays locked:
+        unlocked tier writes would let a query see tiers of mismatched lengths."""
         with self._lock:
             g = self._source(uuid)
             gap_k = float(g.attrs.get("gap_k", _GAP_K))
@@ -525,7 +541,19 @@ class ZarrStore:
                 #                                  rollups/gap-split don't apply; never KeyError
                 h = self._handles.get(hk)        # the writer's handle holds the committed n
                 n = self._committed_n((h[0] if h is not None else eg).attrs)
-                t = np.asarray(eg["t"][:n]); v = np.asarray(eg["v"][:n])
+                ta_r, va_r = eg["t"], eg["v"]    # fresh read handles, not the writer's
+                c = ta_r.chunks[0]
+                if (_FINALIZE_UNLOCKED_READ and va_r.chunks[0] == c
+                        and ta_r.shards is None and va_r.shards is None):
+                    # full chunks below n (and below both shapes: a repair of an
+                    # array shorter than n restarts the writes at its shape)
+                    nfull = min(n, ta_r.shape[0], va_r.shape[0]) // c * c
+                else:
+                    nfull = 0                    # the whole snapshot under the lock
+                t = np.asarray(ta_r[nfull:n]); v = np.asarray(va_r[nfull:n])
+            if nfull:                            # immutable full chunks: read UNLOCKED
+                t = np.concatenate([np.asarray(ta_r[:nfull]), t])
+                v = np.concatenate([np.asarray(va_r[:nfull]), v])
             if len(t) == 0:
                 continue
             lvl, ct, cmn, cmx = 0, t, v.copy(), v.copy()
