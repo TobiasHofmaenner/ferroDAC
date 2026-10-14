@@ -675,6 +675,23 @@ def test_video_backfill_pulls_a_missing_segment_on_demand(tmp_path):
     assert eng.backfill_at("camA", base + 30)["t0"] == base           # already-local: cheap
 
 
+def test_videostore_dot_camera_stays_inside_root(tmp_path):
+    """A camera id is a wire value (PushSegment): one made only of dots must not
+    resolve to the store root's parent (HY-1) — `_safe('..')` used to be '..'."""
+    from ferrodac.core.videostore import VideoStore
+    root = str(tmp_path / "store" / "video")
+    st = VideoStore(root)
+    base = 1_700_000_000.0
+    for cam in ("..", ".", "...", "../.."):
+        d = st.cam_dir(cam)
+        assert os.path.commonpath([root, os.path.abspath(d)]) == root and \
+            os.path.abspath(d) != root, (cam, d)
+        assert st.import_segment(cam, base, base + 120, b"X" * 10) == 10
+    assert sorted(os.listdir(tmp_path)) == ["store"]
+    assert sorted(os.listdir(tmp_path / "store")) == ["video"]  # nothing beside the root
+    assert st.segments("..") and st.read_segment_bytes("..", base) == b"X" * 10
+
+
 def test_import_segment_is_idempotent(tmp_path):
     from ferrodac.core.videostore import VideoStore
     st = VideoStore(str(tmp_path / "v"))

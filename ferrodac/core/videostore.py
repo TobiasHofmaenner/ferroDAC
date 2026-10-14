@@ -26,7 +26,11 @@ DISK_RESUME_GB = 7.0       # hysteresis: resume only above this
 
 
 def _safe(name: str) -> str:
-    return re.sub(r"[^\w.-]+", "-", str(name)).strip("-") or "camera"
+    """A camera id -> one directory name under the store root. Camera ids use this
+    sanitiser, not wirecheck.is_safe_id (real ones contain ':'). A result made only
+    of dots would name the root or its parent, so its dots become '_' ('..' -> '__')."""
+    s = re.sub(r"[^\w.-]+", "-", str(name)).strip("-") or "camera"
+    return "_" * len(s) if not s.strip(".") else s
 
 
 def seg_key(t0: float) -> int:

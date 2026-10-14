@@ -12,11 +12,13 @@ import asyncio
 import json
 import logging
 import os
+import posixpath
 import threading
 import uuid as _uuid
 
 from google.protobuf import json_format
 
+from ferrodac.core.wirecheck import contained, is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 
 log = logging.getLogger("hub")
@@ -543,8 +545,10 @@ class Hub:
                 continue
             try:
                 rec = json_format.ParseDict(Project(d).to_record(), pb.Project())
-                if rec.id:
+                if is_safe_id(rec.id):               # an id is later joined into paths
                     self._projects[rec.id] = rec
+                elif rec.id:
+                    log.warning("skipping project %s: unsafe id %r", d, rec.id)
             except Exception as exc:                 # noqa: BLE001
                 log.warning("could not load project %s: %s", d, exc)
         log.info("loaded %d hub project(s) from %s",
@@ -553,10 +557,15 @@ class Hub:
     def _write_project_folder(self, project: pb.Project) -> None:
         if not self._projects_dir:
             return
+        folder = contained(self._projects_dir, project.id)
+        if folder is None:                           # would land outside projects_dir
+            log.warning("refusing project folder outside %s: %r",
+                        self._projects_dir, project.id)
+            return                                   # … and queue no backup for it
         try:
             from ferrodac.core.projects import Project
             rec = json_format.MessageToDict(project, preserving_proto_field_name=True)
-            Project(os.path.join(self._projects_dir, project.id)).apply_record(rec)
+            Project(folder).apply_record(rec)
         except Exception as exc:                     # noqa: BLE001
             log.warning("could not write project folder %s: %s", project.id, exc)
         if self._backup is not None:                 # queue an incremental backup
@@ -577,9 +586,14 @@ class Hub:
     def _remove_project_folder(self, project_id: str) -> None:
         if not self._projects_dir:
             return
+        folder = contained(self._projects_dir, project_id)
+        if folder is None:                           # would rmtree outside projects_dir
+            log.warning("refusing to remove a folder outside %s: %r",
+                        self._projects_dir, project_id)
+            return
         import shutil
         try:
-            shutil.rmtree(os.path.join(self._projects_dir, project_id))
+            shutil.rmtree(folder)
         except FileNotFoundError:
             pass
         except Exception as exc:                     # noqa: BLE001
@@ -600,7 +614,12 @@ class Hub:
 
     def publish_project(self, project: pb.Project) -> bool:
         """Merge a project, last-write-wins on version, persisting it as a real
-        project FOLDER. Returns True if it changed our state (and was fanned out)."""
+        project FOLDER. Returns True if it changed our state (and was fanned out);
+        False if stale/duplicate or if the id is not a safe path segment (refused
+        before anything is stored, provisioned or fanned out)."""
+        if not is_safe_id(project.id):
+            log.warning("refusing project with unsafe id %r", project.id)
+            return False
         cur = self._projects.get(project.id)
         if cur is not None and project.version < cur.version:
             return False                         # stale
@@ -641,7 +660,8 @@ class Hub:
 
     def delete_project(self, project_id: str, version: int, origin_id: str = "") -> bool:
         """Tombstone a project (removes its folder). The tombstone's version must
-        beat the live one to win LWW; bump it if the caller's is too low."""
+        beat the live one to win LWW; bump it if the caller's is too low. Goes
+        through publish_project, so an unsafe id is refused (False) there."""
         cur = self._projects.get(project_id)
         if cur is not None and version <= cur.version:
             version = cur.version + 1
@@ -658,20 +678,26 @@ class Hub:
     # -- docs (live collaborative editing; opaque Yjs relay + materialised .md) --
     def _doc_paths(self, doc_id: str) -> "tuple[str | None, str | None]":
         """(md_path, blob_path) for ``doc_id = "<project_id>::<relpath>"`` — the
-        file under the hub project's docs/ folder. Returns (None, None) if there's
-        no projects dir or the path escapes it (traversal / absolute)."""
+        file under THAT project's docs/ folder (symlinks resolved). Returns
+        (None, None) if there's no projects dir, the project id is unsafe, or the
+        relpath is refused: absolute, a ``..`` escape, a backslash or NUL, any
+        segment starting with '.', or a name ending in .ycrdt/.tmp (the hub's own
+        baseline blob / atomic-write temp files), or it resolves outside docs/."""
         if not self._projects_dir or "::" not in doc_id:
             return None, None
         pid, relpath = doc_id.split("::", 1)
-        if not pid or not relpath:
+        if not is_safe_id(pid) or not relpath:
             return None, None
+        if "\\" in relpath or "\0" in relpath:
+            return None, None
+        rel = posixpath.normpath(relpath)
+        if rel.startswith("/") or any(seg.startswith(".") for seg in rel.split("/")) \
+                or rel.lower().endswith((".ycrdt", ".tmp")):
+            return None, None                    # absolute / '..' / hidden / reserved
         base = os.path.abspath(self._projects_dir)
-        md = os.path.normpath(os.path.join(base, pid, "docs", relpath))
-        try:
-            if os.path.commonpath([base, md]) != base:
-                return None, None                # escaped the projects dir — refuse
-        except ValueError:                       # different drives (Windows)
-            return None, None
+        md = contained(os.path.join(base, pid, "docs"), *rel.split("/"))
+        if md is None:
+            return None, None                    # resolved outside docs/ — refuse
         return md, md + ".ycrdt"
 
     def _read_doc_text(self, room: DocRoom) -> str:
