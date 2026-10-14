@@ -111,6 +111,14 @@ class Sink:
 
     Schema (id/name/kind/params) is declared by the driver; `value` is the
     current value, filled into the snapshot (None for ACTIONs).
+
+    ``params`` holds :class:`Param` items only: every consumer (the sink-value
+    contract, the workspace port builder, the hub wire format, the config dialogs)
+    reads ``.unit`` / ``.minimum`` / ``.maximum`` / ``.options`` off ``params[0]``.
+    An ENUM's options go in ``params=(Param(id, "str", options=(...)),)``. The
+    dataclass does not enforce this (raising here would stop an out-of-tree driver
+    module from importing at all); :func:`sink_schema_errors` checks it, and the
+    DeviceManager runs that check when it registers a device.
     """
     id: str
     name: str
@@ -118,6 +126,36 @@ class Sink:
     params: tuple = ()
     required_permission: str = "command"   # reserved for RBAC
     value: object = None
+
+
+def sink_schema_errors(sinks) -> list:
+    """One clear line per sink in ``sinks`` whose ``params`` is malformed, naming
+    the sink, the offending value and the fix; an empty list when every sink is
+    well-formed. ``params`` must be a tuple or list (``None`` counts as no params,
+    which every consumer already treats so) whose items are all :class:`Param`;
+    any other container (a bare Param, a string, a generator, ...) is flagged by
+    its type without being iterated, because every consumer indexes
+    ``params[0]``. It reads ``id`` / ``params`` with getattr, so any sink-shaped
+    object can be checked."""
+    hint = ("declare e.g. params=(Param(<id>, 'str', options=(...)),) for an ENUM "
+            "or params=(Param(<id>, 'float', <unit>, <min>, <max>),) for a SETPOINT")
+    out = []
+    for s in sinks:
+        sid = getattr(s, "id", "?")
+        params = getattr(s, "params", ())
+        if params is None:
+            continue
+        if not isinstance(params, (tuple, list)):
+            out.append(
+                f"sink {sid!r}: params must be a tuple or list of Param items, got "
+                f"{type(params).__name__} {params!r} - {hint}")
+            continue
+        bad = [p for p in params if not isinstance(p, Param)]
+        if bad:
+            out.append(
+                f"sink {sid!r}: params must hold Param items, got "
+                f"{type(bad[0]).__name__} {bad[0]!r} - {hint}")
+    return out
 
 
 @dataclass(frozen=True)

@@ -3030,3 +3030,42 @@ def test_sources_panel_skips_rebuild_when_structure_unchanged(qapp, make_window)
     finally:
         w.close()
         qapp.processEvents()
+
+
+@pytest.mark.ui
+def test_rebuild_ports_isolates_bad_descriptor(qapp, make_window, monkeypatch, caplog):
+    """One malformed descriptor (an ENUM sink whose params are bare strings, not
+    Param) must not take every device's ports down with it: the port rebuild skips
+    that device whole (no half-built ports), logs it once, and still builds the good
+    one."""
+    import logging
+    from ferrodac.core.device import (DeviceDescriptor, Interface, Param, Sink,
+                                      SinkKind, Source)
+    good = DeviceDescriptor(
+        instance_id="good:1", driver="t", name="Good", interface=Interface("sim"),
+        sources=[Source("v", "Value", "V")],
+        sinks=[Sink("sp", "SP", SinkKind.SETPOINT,
+                    params=(Param("sp", "float", "V", 0.0, 5.0),))])
+    bad = types.SimpleNamespace(
+        uuid=None, instance_id="bad:1", name="Bad",
+        sources=[Source("w", "W")],
+        sinks=[types.SimpleNamespace(id="mode", name="Mode", kind=SinkKind.ENUM,
+                                     params=("a",))])
+    w = make_window()
+    try:
+        db = w.dashboard
+        monkeypatch.setattr(w.manager, "active_descriptors", lambda: [bad, good])
+        caplog.set_level(logging.ERROR, logger="ferrodac.workspace")
+        db._rebuild_device_ports()                   # must not raise
+        assert "good:1/v" in db._sources
+        sp = db._sinks["good:1#sp"]
+        assert sp.unit == "V" and (sp.smin, sp.smax) == (0.0, 5.0)
+        assert "bad:1/w" not in db._sources          # the bad device is skipped whole
+        assert not [k for k in db._sinks if k.startswith("bad:1")]
+        db._rebuild_device_ports()                   # a repeat: same result, no new log
+        assert "good:1/v" in db._sources
+        logged = [r for r in caplog.records if r.name == "ferrodac.workspace"]
+        assert len(logged) == 1 and "bad:1" in logged[0].getMessage()
+    finally:
+        w.close()
+        qapp.processEvents()

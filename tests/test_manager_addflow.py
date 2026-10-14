@@ -356,3 +356,41 @@ def test_registry_persists_friendly_user(tmp_path):
     old.write_text(json.dumps({"version": 1, "devices": {
         "u1": {"driver": fp.driver, "hardware_id": fp.hardware_id, "friendly": "PSU"}}}))
     assert DeviceRegistry(str(old)).user_friendly("u1") is None
+
+
+class _BadSinkDevice(_MintedDevice):
+    """An out-of-tree-style driver declaring an ENUM sink with bare-string params
+    (not Param) — a malformed schema every sink consumer chokes on."""
+
+    driver = "test_bad_sink"
+
+    def __init__(self, iid="bad-1"):
+        super().__init__(iid, name="Bad")
+        from ferrodac.core.device import Sink, SinkKind
+        self._sinks = [Sink("mode", "Mode", SinkKind.ENUM, params=("a", "b"))]
+
+
+def test_registration_reports_malformed_sink_schema(qapp, caplog):
+    """The schema is checked when the manager registers (onboards) a device: a
+    malformed sink is logged as a clear ERROR naming the device, the sink and the fix,
+    on both add paths. The device is still activated — the port builder and the hub
+    agent isolate its descriptor (no raise out of the dataclass or the add)."""
+    import logging
+    mgr = DeviceManager([], engine=None, registry=None)
+    with caplog.at_level(logging.ERROR, logger="manager"):
+        dev = _BadSinkDevice("bad-1")
+        mgr.add_user_device(dev, user=False)
+        found = _BadSinkDevice("bad-2")
+        mgr._merge_found([found])
+        mgr.add(found.instance_id)
+    errs = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(errs) == 2
+    for iid, msg in zip(("bad-1", "bad-2"), errs, strict=True):
+        assert iid in msg and "'mode'" in msg and "Param" in msg
+    iids = {d.instance_id for d in mgr.active_descriptors()}
+    assert {"bad-1", "bad-2"} <= iids
+    caplog.clear()
+    with caplog.at_level(logging.ERROR, logger="manager"):
+        mgr.add_user_device(_MintedDevice("good-1"), user=False)
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+    _settle(qapp, mgr)

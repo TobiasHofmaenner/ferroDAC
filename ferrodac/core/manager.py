@@ -17,7 +17,7 @@ from typing import Optional, Sequence
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QObject, QThread, Signal
 
-from .device import Device, DeviceDescriptor, SinkKind
+from .device import Device, DeviceDescriptor, SinkKind, sink_schema_errors
 from .devicelane import (FAILED, MERGE_NONE, MERGE_SETPOINT, MERGE_TAIL, DeviceLane,
                          LaneOp)
 from .identity import DeviceRegistry, Fingerprint
@@ -414,11 +414,28 @@ class DeviceManager(QObject):
         if name and name != device.name and hasattr(device, "set_name"):
             device.set_name(name)
 
+    def _check_sink_schema(self, device) -> None:
+        """The sink-schema check run when a device is registered (both add paths):
+        one clear ERROR per declared sink whose params are not a tuple/list of
+        Param items (core.device.sink_schema_errors), naming the device and the fix. It does not
+        refuse the device or raise; the workspace port rebuild and the hub agent each
+        skip a descriptor they cannot build or convert, so one malformed driver
+        cannot take the other devices' ports or hub announce down with it."""
+        try:
+            problems = sink_schema_errors(device.describe().sinks)
+        except Exception:                   # noqa: BLE001 — a check must not block an add
+            log.exception("%s: could not check its sink schema", device.instance_id)
+            return
+        for msg in problems:
+            log.error("%s (driver %r): malformed sink schema: %s",
+                      device.instance_id, getattr(device, "driver", "?"), msg)
+
     def add(self, instance_id: str, *, user: bool = False) -> None:
         """Activate a device. ``user=True`` marks an explicit user add (the Devices
         panel) vs. an automatic discovery/session re-add (``_try_resolve``) — only the
         former emits ``device_added`` so the UI auto-curates channels without doing it
-        on every restart/reconnect."""
+        on every restart/reconnect. A malformed sink schema is logged
+        (_check_sink_schema), not refused."""
         device = self._available.pop(instance_id, None)
         if device is None:
             return
@@ -428,6 +445,7 @@ class DeviceManager(QObject):
             uid = self._registry.register(device.fingerprint, friendly=device.name)
             device.set_uuid(uid)
             self._apply_user_name(device, uid)
+        self._check_sink_schema(device)
         self._active[instance_id] = device
         self._wire_tags(device)
         if hasattr(device, "mark_connecting"):
@@ -454,6 +472,7 @@ class DeviceManager(QObject):
             uid = self._registry.register(device.fingerprint, friendly=device.name)
             device.set_uuid(uid)
             self._apply_user_name(device, uid)
+        self._check_sink_schema(device)
         self._active[iid] = device
         self._wire_tags(device)
         if hasattr(device, "mark_connecting"):

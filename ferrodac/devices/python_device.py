@@ -36,6 +36,7 @@ import builtins
 import collections
 import json
 import logging
+import math
 import os
 import time
 import traceback
@@ -47,6 +48,7 @@ from ..core.device import (
     CheckResult,
     Interface,
     Option,
+    Param,
     RateControl,
     RateMode,
     Sink,
@@ -72,8 +74,12 @@ by poll(ctx) becomes a Reading and routes like any other source.
   setup(ctx)  (optional)  runs once when the code is (re)compiled.
   poll(ctx)   (required)  runs once per sample; return {source_id: value}
                           (or a single number for a one-channel source).
-  SINKS       (optional)  control inputs to advertise: [{"id","name","kind"}],
+  SINKS       (optional)  control inputs to advertise: [{"id","name","kind","value"}],
                           kind = setpoint | toggle | enum | action.
+                          enum: "choices" (required) a non-empty list, offered as
+                          strings; "value" defaults to the first and must be one.
+                          setpoint: optional "min" / "max" (writes are clamped to
+                          them) and "unit".
   write(ctx, sink_id, value)  (optional)  runs when a sink is set (device.set_sink
                           or the UI) — do something with value (POST, drive hardware).
 
@@ -122,8 +128,10 @@ def poll(ctx):
 #     return {"temp": data["temperature"]}
 #
 # --- Example: a device with a controllable setpoint (a SINK) ----------------
-# SINKS   = [{"id": "target", "name": "Target", "kind": "setpoint", "value": 0.0}]
-# SOURCES = [{"id": "target_rb", "name": "Target readback", "unit": ""}]
+# SINKS   = [{"id": "target", "name": "Target", "kind": "setpoint", "value": 0.0,
+#             "min": 0.0, "max": 10.0, "unit": "V"},
+#            {"id": "mode", "name": "Mode", "kind": "enum", "choices": ["slow", "fast"]}]
+# SOURCES = [{"id": "target_rb", "name": "Target readback", "unit": "V"}]
 #
 # def write(ctx, sink_id, value):
 #     ctx.log(f"set {sink_id} = {value}")        # e.g. POST it to an instrument
@@ -200,6 +208,39 @@ def _last_line(tb: str) -> str:
 def _slug(text: str) -> str:
     out = "".join(c if (c.isalnum() or c == "_") else "_" for c in str(text)).strip("_")
     return out.lower() or "value"
+
+
+def _enum_choices(sid: str, item: dict) -> tuple:
+    """An ENUM sink's options from its 'choices' (else 'options', else the legacy
+    'params') key: a non-empty, non-string iterable, stringified. ValueError
+    (mentioning 'choices') otherwise."""
+    raw = next((item[k] for k in ("choices", "options", "params")
+                if item.get(k) is not None), None)
+    need = f"enum sink {sid!r} needs a non-empty 'choices' list"
+    if raw is None or isinstance(raw, (str, bytes)):
+        raise ValueError(f"{need}, got {raw!r}")
+    try:
+        opts = tuple(str(o) for o in raw)
+    except TypeError:
+        raise ValueError(f"{need}, got {raw!r}") from None
+    if not opts:
+        raise ValueError(f"{need}, got {raw!r}")
+    return opts
+
+
+def _bound(sid: str, key: str, value):
+    """A SETPOINT sink's declared 'min'/'max' as a finite float (None when absent);
+    ValueError naming the key otherwise."""
+    if value is None:
+        return None
+    try:
+        f = float(value)
+    except (TypeError, ValueError, OverflowError):
+        f = math.nan
+    if not math.isfinite(f):
+        raise ValueError(f"setpoint sink {sid!r}: {key} must be a finite number, "
+                         f"got {value!r}")
+    return f
 
 
 class _Ctx:
@@ -360,20 +401,45 @@ class PythonDevice(BaseDevice):
 
     def _derive_sinks(self, ns: dict) -> list:
         """Control sinks from an optional module-level SINKS list. Each item is a dict
-        {id, name?, kind?, value?, choices?}; kind ∈ action/setpoint/toggle/enum
-        (default setpoint; a bare string id = a setpoint). Absent SINKS -> no sinks."""
+        {id, name?, kind?, value?, ...}; kind ∈ action/setpoint/toggle/enum (default
+        setpoint; a bare string id = a setpoint). An enum needs ``choices`` (a
+        non-empty list, stringified; ``options`` or the legacy ``params`` are read if
+        it is absent) and its ``value`` defaults to the first choice and must be one
+        of them. A setpoint may declare ``min`` / ``max`` (finite numbers; writes are
+        clamped to them) and ``unit``. Absent SINKS -> no sinks. A malformed entry
+        raises ValueError, which _recompile turns into last_error (previous sinks
+        kept)."""
         spec = ns.get("SINKS")
         return [self._make_sink(item) for item in spec] if spec else []
 
     @staticmethod
     def _make_sink(item) -> Sink:
+        """One SINKS entry -> a Sink whose params are real Params (the schema every
+        sink consumer reads): an ENUM's Param carries its options, a SETPOINT's its
+        range/unit when any is declared; TOGGLE/ACTION take none."""
         if not isinstance(item, dict):
             item = {"id": str(item)}
         sid = str(item.get("id") or _slug(item.get("name", ""))) or "sink"
         kind = _SINK_KINDS.get(str(item.get("kind", "setpoint")).lower(), SinkKind.SETPOINT)
-        params = tuple(item.get("choices") or item.get("params") or ())   # ENUM options
+        value = item.get("value")
+        params: tuple = ()
+        if kind == SinkKind.ENUM:
+            opts = _enum_choices(sid, item)
+            value = opts[0] if value is None else str(value)
+            if value not in opts:
+                raise ValueError(f"enum sink {sid!r}: value {value!r} is not one of "
+                                 f"its choices {list(opts)}")
+            params = (Param(sid, "str", options=opts),)
+        elif kind == SinkKind.SETPOINT:
+            lo, hi, unit = item.get("min"), item.get("max"), item.get("unit")
+            if lo is not None or hi is not None or unit is not None:
+                lo, hi = _bound(sid, "min", lo), _bound(sid, "max", hi)
+                if lo is not None and hi is not None and lo > hi:
+                    raise ValueError(f"setpoint sink {sid!r}: min {lo:g} > max {hi:g}")
+                params = (Param(sid, "float", "" if unit is None else str(unit),
+                                lo, hi),)
         return Sink(id=sid, name=str(item.get("name") or sid),
-                    kind=kind, params=params, value=item.get("value"))
+                    kind=kind, params=params, value=value)
 
     def _recompile(self, text: str) -> None:
         """Apply new code. On success: swap in the namespace, ctx and sources, clear
@@ -391,13 +457,23 @@ class PythonDevice(BaseDevice):
         if not sources:                            # never leave a zombie with 0 channels
             sources = [Source(id="value", name="value")]
         self._ns, self._ctx, self._sources, self._sinks = ns, ctx, sources, sinks
-        prev = getattr(self, "_sink_values", {})   # keep values for ids that persist
-        self._sink_values = {s.id: prev.get(s.id, s.value)
+        prev = getattr(self, "_sink_values", {})   # keep values for ids that persist,
+        self._sink_values = {s.id: self._kept_value(s, prev)    # unless no longer valid
                              for s in sinks if s.kind != SinkKind.ACTION}
         self._cache_valid = False
         self._runtime_err = False
         self._last_error = None
         self._mark_sink_dirty()
+
+    @staticmethod
+    def _kept_value(sink: Sink, prev: dict):
+        """The held value a recompiled sink keeps: the previous one for an id that
+        persists, except an ENUM's that is no longer among its choices (then the
+        declared default, like a new sink)."""
+        value = prev.get(sink.id, sink.value)
+        if sink.kind == SinkKind.ENUM and value not in sink.params[0].options:
+            return sink.value
+        return value
 
     # -- data plane ----------------------------------------------------------
     def _poll_cycle(self):

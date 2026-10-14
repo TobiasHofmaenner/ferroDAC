@@ -72,3 +72,38 @@ def test_all_fake_devices_discover_without_raising():
             assert isinstance(items, list)
             found += 1
     assert found >= 3                              # gauge, thermometer, psu, rga, …
+
+
+def test_sink_schema_check_flags_non_param_params():
+    """A Sink whose params hold anything but Param is malformed (every consumer reads
+    .unit/.minimum/.maximum/.options off params[0]). The dataclass does NOT raise (an
+    out-of-tree driver building one at import must still load); the schema check the
+    manager runs when a device is registered names the sink and the fix."""
+    from ferrodac.core.device import Param, Sink, SinkKind, sink_schema_errors
+    bad = Sink("x", "x", SinkKind.ENUM, params=("a",))      # constructs fine
+    good = Sink("y", "y", SinkKind.ENUM, params=(Param("y", "str", options=("a",)),))
+    (msg,) = sink_schema_errors([bad, good])
+    assert "'x'" in msg and "Param" in msg
+    assert sink_schema_errors([good, Sink("z", "z")]) == []
+    # params that is not a tuple/list is malformed too: every consumer indexes
+    # params[0], which a bare Param, a string or a generator does not support
+    # (a string would index to its first character).
+    for params in (Param("x", "str", options=("a",)),       # a bare Param, no tuple
+                   "ab",                                     # a bare string
+                   (Param("x", "str", options=("a",)) for _ in range(1))):  # generator
+        (msg,) = sink_schema_errors([Sink("x", "x", SinkKind.ENUM, params=params), good])
+        assert "'x'" in msg and "tuple or list" in msg and "Param(<id>" in msg
+    # a list of Param items is well-formed, as is None (no params)
+    assert sink_schema_errors(
+        [Sink("w", "w", SinkKind.ENUM, params=[Param("w", "str", options=("a",))]),
+         Sink("n", "n", params=None)]) == []
+
+
+def test_builtin_fake_sinks_pass_the_schema_check():
+    from ferrodac.core.device import sink_schema_errors
+    from ferrodac.devices.fake import FakeGaugeController, FakePowerSupply, FakeRGA
+    devs = [d for cls in (FakeGaugeController, FakePowerSupply, FakeRGA)
+            for d in cls.discover()]
+    assert any(d.describe().sinks for d in devs)
+    for dev in devs:
+        assert sink_schema_errors(dev.describe().sinks) == []
