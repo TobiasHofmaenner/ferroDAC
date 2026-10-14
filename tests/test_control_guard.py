@@ -13,9 +13,19 @@ read, None, NaN/inf) used to be written straight to the device sink, so a gauge
 dropout drove its setpoint to an extreme. Now it writes nothing (the sink HOLDS its
 last value, with one warning per episode); a button triggers only ACTION sinks; and a
 REMOTE sink gets the canonical value for its kind before anything goes on the wire.
+
+Derived control is live-only (CG-4): a processor output used to be written to its
+routed device sink whatever fed the processor, so a parked or playing replay, a scrub
+and the go-live re-stream replayed recorded values onto the hardware, and a worker
+result landing after the operator parked still wrote. Now only a result computed from
+live input, applied while the timeline still follows live, writes; the derived reading
+is published either way. In degraded mode (no playback bus) it is written once, not
+twice.
 """
 
 import logging
+import threading
+import time
 import types
 
 import pytest
@@ -373,3 +383,208 @@ def test_config_dialog_rejects_non_finite_setpoint(qapp):
         assert edit.property("invalid") is False
     finally:
         dlg.close()
+
+
+# -- derived control is live-only (CG-4) ---------------------------------------------
+
+class _Gate(Processor):
+    """An OFFLOADED float doubler: process() blocks until its gate is set."""
+    kind = "cg4_gate"
+    label = "Gate"
+    accepts = "float"
+    id_prefix = "gate"
+    requires_gui = False
+
+    def __init__(self, pid, input_key=None, gate=None):
+        super().__init__(pid, input_key)
+        self.gate = gate
+
+    def outputs(self):
+        return [Port(f"gate/{self.id}", "out", "float", "V")]
+
+    def process(self, value):
+        self.gate.wait(5.0)
+        return {f"gate/{self.id}": 2.0 * float(value)}
+
+
+@pytest.fixture
+def derived_rig(qapp, monkeypatch):
+    """make(playback=True) -> (dash, writes, flag): a Dashboard with a playback bus
+    (`dash.data_bus`, a Bus nobody drains but the test) unless playback=False
+    (degraded mode: the data bus IS the engine), whose is_live() reads flag[0]
+    (initially True), and which records every manager.write instead of performing it.
+    A _Double processor `dbl1` is fed by gauge/p and its output routed to psu#voltage."""
+    from ferrodac.core.bus import Bus
+    from ferrodac.core.engine import Engine
+    from ferrodac.core.manager import DeviceManager
+    from ferrodac.ui.workspace import Dashboard, WorkspaceArea
+
+    monkeypatch.setitem(PROCESSOR_TYPES, _Double.kind, _Double)
+    monkeypatch.setitem(PROCESSOR_TYPES, _Gate.kind, _Gate)
+    made = []
+
+    def make(playback=True):
+        engine = Engine()
+        engine._timer.stop()                  # the test drains the engine bus itself
+        mgr = DeviceManager([], engine=engine, registry=None)
+        mgr.active_descriptors = lambda: []
+        writes = []
+        mgr.write = lambda iid, sid, value=None, silent=False: writes.append(
+            (iid, sid, value))
+        flag = [True]
+        dash = Dashboard(WorkspaceArea(), engine, mgr,
+                         data_bus=Bus() if playback else None,
+                         is_live=lambda: flag[0])
+        made.append(dash)
+        dash._sinks["psu#voltage"] = _voltage_sink()
+        dash.add_processor(_Double.kind, "gauge/p", pid="dbl1")
+        dash.set_route("dbl/dbl1", "psu#voltage", True)
+        return dash, writes, flag
+
+    yield make
+    for dash in made:
+        dash.shutdown()
+
+
+def _collect(bus, key):
+    got = []
+    bus.subscribe(lambda batch: got.extend(r.value for r in batch if r.key == key))
+    return got
+
+
+def _drain(bus):
+    while bus.drain():
+        pass
+
+
+def _historic(dash, values):
+    """The replay controller re-streaming recorded gauge/p readings onto the playback
+    bus (a parked / playing window, a scrub, or the go-live re-render)."""
+    from ferrodac.core.reading import Reading
+    for i, v in enumerate(values):
+        dash.data_bus.publish(Reading("gauge", "p", 100.0 + i, float(v)))
+    _drain(dash.data_bus)
+
+
+def test_parked_replay_never_drives_derived_control(derived_rig):
+    dash, writes, flag = derived_rig()
+    flag[0] = False                                      # parked / playing
+    got = _collect(dash.data_bus, "dbl/dbl1")
+    _historic(dash, range(5))
+    assert writes == []                                  # history never reaches hardware
+    assert got == [0.0, 2.0, 4.0, 6.0, 8.0]              # ...but the analysis still runs
+
+
+@pytest.mark.parametrize("offloaded", [False, True], ids=["inline", "offloaded"])
+def test_go_live_restream_never_drives_derived_control(qapp, derived_rig, offloaded):
+    """Going live (or a tail-drag while live) re-renders the window through the
+    playback bus while is_live() is already True: still history, still no write.
+    Because is_live() is True, an offloaded processor runs on the worker, so the
+    not-live origin must survive _offload_processor -> _proc_worker -> _derived."""
+    dash, writes, flag = derived_rig()
+    key = "dbl/dbl1"                                     # inline (requires_gui)
+    if offloaded:
+        gate = threading.Event()
+        gate.set()                                       # never blocks
+        dash.add_processor(_Gate.kind, "gauge/p", pid="gate1", gate=gate)
+        dash.set_route("dbl/dbl1", "psu#voltage", False)
+        dash.set_route("gate/gate1", "psu#voltage", True)
+        key = "gate/gate1"
+    got = _collect(dash.data_bus, key)
+    _historic(dash, range(3))
+    if offloaded:
+        _pump_until_idle(qapp, dash)
+        _drain(dash.data_bus)
+        assert got and got[-1] == 4.0                    # conflated; the latest lands
+    else:
+        assert got == [0.0, 2.0, 4.0]
+    assert writes == []
+
+
+def test_live_input_drives_derived_control(derived_rig):
+    """Pins kept behaviour: a live reading still drives its derived control."""
+    from ferrodac.core.reading import Reading
+    dash, writes, flag = derived_rig()
+    dash.engine.publish(Reading("gauge", "p", 1.0, 3.0))
+    dash.engine.bus.drain()
+    assert writes == [("psu", "voltage", 6.0)]
+
+
+def _pump_until_idle(qapp, dash, timeout=3.0):
+    deadline = time.monotonic() + timeout
+    while dash._proc_busy and time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.005)
+    assert not dash._proc_busy, "processor worker did not finish"
+    qapp.processEvents()                                 # deliver the queued result
+
+
+@pytest.mark.parametrize("park", [True, False], ids=["parked", "still-live"])
+def test_worker_result_after_park_does_not_write(qapp, derived_rig, park):
+    from ferrodac.core.reading import Reading
+    dash, writes, flag = derived_rig()
+    gate = threading.Event()
+    dash.add_processor(_Gate.kind, "gauge/q", pid="gate1", gate=gate)
+    dash.set_route("gate/gate1", "psu#voltage", True)
+    got = _collect(dash.data_bus, "gate/gate1")
+    dash._on_live_data_batch([Reading("gauge", "q", 1.0, 3.0)])   # offloaded, live
+    assert dash._proc_busy == {"gate1"}
+    if park:
+        flag[0] = False                                  # the operator parks meanwhile
+    gate.set()
+    _pump_until_idle(qapp, dash)
+    _drain(dash.data_bus)
+    assert got == [6.0]                                  # published either way
+    assert writes == ([] if park else [("psu", "voltage", 6.0)])
+
+
+def test_chained_processor_keeps_live_origin(derived_rig):
+    """A -> B with B routed to the sink: B's input is A's derived reading on the
+    playback bus, which carries the live origin of A's input."""
+    from ferrodac.core.reading import Reading
+    dash, writes, flag = derived_rig()
+    dash.set_route("dbl/dbl1", "psu#voltage", False)
+    dash.add_processor(_Double.kind, "dbl/dbl1", pid="dbl2")
+    dash.set_route("dbl/dbl2", "psu#voltage", True)
+
+    dash.engine.publish(Reading("gauge", "p", 1.0, 1.5))
+    dash.engine.bus.drain()
+    _drain(dash.data_bus)
+    assert writes == [("psu", "voltage", 6.0)]           # 4 * 1.5, from live input
+
+    writes.clear()
+    _historic(dash, [2.5])
+    assert writes == []                                  # history, two hops down
+
+
+def test_degraded_mode_writes_derived_control_once(derived_rig):
+    """No playback bus: derived readings ride the engine, which _on_control_batch also
+    hears. Derived control is _apply_derived's alone, so it is written once."""
+    from ferrodac.core.reading import Reading
+    dash, writes, flag = derived_rig(playback=False)
+    assert dash.data_bus is dash.engine
+    dash.engine.publish(Reading("gauge", "p", 1.0, 3.0))
+    dash.engine.bus.drain()
+    dash.engine.bus.drain()                              # the derived reading's turn
+    assert writes == [("psu", "voltage", 6.0)]
+
+
+def test_parked_derived_control_logs_once_per_pause(derived_rig, caplog):
+    from ferrodac.core.reading import Reading
+    dash, writes, flag = derived_rig()
+    caplog.set_level(logging.INFO, logger="ferrodac.workspace")
+    caplog.clear()
+    flag[0] = False
+    _historic(dash, range(3))
+    recs = [r for r in caplog.records if r.name == "ferrodac.workspace"]
+    assert [r.levelno for r in recs] == [logging.INFO]   # once, not per reading
+
+    flag[0] = True                                       # live again: the pause ends
+    dash.engine.publish(Reading("gauge", "p", 1.0, 3.0))
+    dash.engine.bus.drain()
+    assert writes == [("psu", "voltage", 6.0)]
+    caplog.clear()
+    flag[0] = False                                      # a second pause logs again
+    _historic(dash, range(2))
+    recs = [r for r in caplog.records if r.name == "ferrodac.workspace"]
+    assert [r.levelno for r in recs] == [logging.INFO]

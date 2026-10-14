@@ -15,6 +15,15 @@ routed source values to device sinks. Only a reading fit to drive a control (goo
 status, not None, finite) is written; an invalid one leaves the routed sinks holding
 their last value (_write_routed). A remote (hub) sink gets the canonical value for its
 kind before anything goes on the wire (send_remote).
+
+Derived (processor) control is LIVE-ONLY. A processor output drives its routed device
+sinks only when the processor's input came from the live engine (or from a derived
+reading that did, down a chain) and the timeline still follows live when the result
+is applied on the GUI thread. A parked or playing replay, a scrub and the go-live
+re-stream all feed processors recorded history through the playback bus: their
+outputs are published for display and analysis but never written to hardware, so the
+routed sinks hold their last value (_apply_derived, logged once per pause). Raw and
+manual routes are not affected.
 """
 
 from __future__ import annotations
@@ -51,6 +60,14 @@ _SINK_DTYPE = {
 _KIND_FOR_DTYPE = {dt: kind for kind, dt in _SINK_DTYPE.items()}
 
 log = logging.getLogger("ferrodac.workspace")
+
+
+@dataclass(frozen=True)
+class _LiveDerivedReading(Reading):
+    """A processor output computed from LIVE input. It rides the playback bus like
+    any derived reading; the marker type carries the live origin to a chained
+    processor fed from that bus (_feed_processors), so the chain's output may drive
+    control too. No new fields."""
 
 
 # --------------------------------------------------------------------------- #
@@ -229,7 +246,8 @@ EXPORT_DEFAULT = {"width": 1600, "height": 0, "dpi": 96}
 class Dashboard(QObject):
     ports_changed = Signal()     # ports or routes changed (docks refresh)
     remote_added = Signal(str)   # a NEW hub device was injected (uuid) → auto-curate it
-    _derived = Signal(str, float, object)   # proc_id, t, out-dict — worker → GUI
+    # proc_id, t, out-dict, live_origin — worker → GUI
+    _derived = Signal(str, float, object, bool)
 
     def __init__(self, area: WorkspaceArea, engine, manager, parent=None,
                  data_bus=None, historic_sources=None, is_live=None, on_display=None):
@@ -320,8 +338,9 @@ class Dashboard(QObject):
         self._proc_pool = ThreadPoolExecutor(max_workers=2,
                                              thread_name_prefix="fd-proc")
         self._proc_lock = threading.Lock()
-        self._proc_latest: dict = {}             # proc_id -> (t, value)
+        self._proc_latest: dict = {}             # proc_id -> (t, value, proc, live_origin)
         self._proc_busy: set = set()             # proc_ids with a worker running
+        self._control_paused: set = set()        # derived keys whose pause was logged
         self._derived.connect(self._on_derived, Qt.QueuedConnection)
 
         self.area.on_configure = self._configure_panel
@@ -332,7 +351,7 @@ class Dashboard(QObject):
         engine.subscribe(self._on_live_data_batch)
         if self.data_bus is not self.engine:
             self.data_bus.subscribe(self._on_data_batch)
-        engine.subscribe(self._on_control_batch)       # control: always live
+        engine.subscribe(self._on_control_batch)       # raw/manual control: always live
         manager.active_changed.connect(self._schedule_device_ports_rebuild)
         self._rebuild_device_ports()
 
@@ -385,8 +404,9 @@ class Dashboard(QObject):
 
     def is_derived_key(self, key: str) -> bool:
         """True for a processor OUTPUT source — transient readings that ride the
-        playback bus (never the engine, never the store). ChartFeed's playback
-        forward delivers only these (+ traces) to panels."""
+        playback bus (the engine only in degraded mode, where the data bus IS the
+        engine; never the store). ChartFeed's playback forward delivers only these
+        (+ traces) to panels."""
         p = self._sources.get(key)
         return bool(p is not None and getattr(p, "proc_id", ""))
 
@@ -1232,7 +1252,8 @@ class Dashboard(QObject):
         elif sink.kind == "device":
             # Only an input panel has a value at bind time. Processor outputs and CV
             # detectors are virtual with no panel, and device sources have none either:
-            # they write on their next reading (_write_routed / _apply_derived).
+            # they write on their next reading (_write_routed; a processor output only
+            # on its next live one, _apply_derived).
             panel = src.panel if src.kind == "virtual" else None
             if panel is None:
                 return None
@@ -1292,18 +1313,26 @@ class Dashboard(QObject):
     def _on_live_data_batch(self, batch):
         """Engine sink: live raw drives processors only while FOLLOWING — while
         parked/playing, the analysis pipeline re-experiences the historic slice
-        (playback bus) and live data must not pollute it (§22 step 4)."""
+        (playback bus) and live data must not pollute it (§22 step 4). These are
+        the only inputs whose derived outputs may drive control."""
         if self._is_live():
-            self._on_data_batch(batch)
+            self._feed_processors(batch, True)
 
     def _on_data_batch(self, batch):
-        """Playback-bus sink (replayable): feed each complete reading to any
-        processor bound to it — the re-streamed historic slice, and derived
-        readings for processor CHAINS. Scalars/bools dispatch too (a float/bool
-        processor is a first-class plugin) — routing already gates datatypes."""
+        """Playback-bus sink (replayable): the re-streamed historic slice, and
+        derived readings for processor CHAINS. History never drives control; a
+        derived reading keeps the live origin of the input it was computed from."""
+        self._feed_processors(batch, False)
+
+    def _feed_processors(self, batch, live: bool) -> None:
+        """Feed each complete reading to any processor bound to it. `live`: the
+        batch came from the live engine. A _LiveDerivedReading (a processor output
+        computed from live input) is live-origin on either bus. Scalars/bools
+        dispatch too (a float/bool processor is a first-class plugin) — routing
+        already gates datatypes."""
         for r in batch:
             if not getattr(r, "partial", False):     # skip trace preview frames
-                self._run_processors(r)
+                self._run_processors(r, live or isinstance(r, _LiveDerivedReading))
 
     def _write_routed(self, key, value, status=0):
         """Write a source value to every device control sink it's routed to: the one
@@ -1348,25 +1377,33 @@ class Dashboard(QObject):
     def _on_control_batch(self, batch):
         """Engine sink: route RAW + manual source values to device control sinks.
         On the live engine so manual/raw control is always live (even during a
-        replay). Derived (processor) control is routed in _run_processors. The
-        reading's status goes along, so a failed read never actuates."""
+        replay). Derived (processor) readings are skipped: their control is
+        _apply_derived's alone (live-only). In degraded mode (no playback bus) they
+        ride the engine too; skipping them here keeps them from being written twice.
+        The reading's status goes along, so a failed read never actuates."""
         for r in batch:
+            if not self._routes.get(r.key):
+                continue                             # unrouted: nothing to write
+            if self.is_derived_key(r.key):
+                continue                             # derived: _apply_derived owns it
             self._write_routed(r.key, r.value, r.status)
 
-    def _run_processors(self, r):
+    def _run_processors(self, r, live_origin: bool):
         """Feed a reading to every processor bound to its source. process() runs
         on a worker thread while LIVE (so a slow analysis never freezes the GUI);
         inline during a parked re-stream (complete/ordered replay) or when the
         processor declares requires_gui. Derived outputs go onto the PIPELINE bus
-        (transient — never persisted) and their control routing is re-applied."""
+        (transient — never persisted); `live_origin` (the input came from live
+        acquisition) travels with the result and gates their control routing."""
         live = self._is_live()
         for proc in list(self._processors.values()):
             if proc.input_key != r.key:
                 continue
             if live and not getattr(proc, "requires_gui", False):
-                self._offload_processor(proc, r.t, r.value)
+                self._offload_processor(proc, r.t, r.value, live_origin)
             else:
-                self._apply_derived(proc, r.t, self._compute(proc, r.value))
+                self._apply_derived(proc, r.t, self._compute(proc, r.value),
+                                    live_origin)
 
     def _compute(self, proc, value) -> dict:
         try:
@@ -1375,13 +1412,14 @@ class Dashboard(QObject):
             log.exception("processor %s failed", getattr(proc, "id", "?"))
             return {}
 
-    def _offload_processor(self, proc, t, value) -> None:
+    def _offload_processor(self, proc, t, value, live_origin: bool) -> None:
         """Submit process() to the pool, conflating: if a run is already in flight
-        for this processor, just record the latest input — the running worker picks
-        it up when it finishes, so a slow processor never queues up work."""
+        for this processor, just record the latest input (with its live origin) —
+        the running worker picks it up when it finishes, so a slow processor never
+        queues up work."""
         pid = proc.id
         with self._proc_lock:
-            self._proc_latest[pid] = (t, value, proc)
+            self._proc_latest[pid] = (t, value, proc, live_origin)
             if pid in self._proc_busy:
                 return
             self._proc_busy.add(pid)
@@ -1394,20 +1432,32 @@ class Dashboard(QObject):
                 if item is None:
                     self._proc_busy.discard(pid)
                     return
-            t, value, proc = item
+            t, value, proc, live_origin = item
             out = self._compute(proc, value)
-            self._derived.emit(pid, float(t), out)   # → GUI (QueuedConnection)
+            self._derived.emit(pid, float(t), out,   # → GUI (QueuedConnection)
+                               bool(live_origin))
 
-    def _on_derived(self, pid, t, out) -> None:
+    def _on_derived(self, pid, t, out, live_origin) -> None:
         proc = self._processors.get(pid)
         if proc is not None:
-            self._apply_derived(proc, t, out)
+            self._apply_derived(proc, t, out, live_origin)
 
-    def _apply_derived(self, proc, t, out) -> None:
+    def _apply_derived(self, proc, t, out, live_origin: bool = False) -> None:
         """GUI thread: publish a processor's derived outputs onto the pipeline bus
-        and re-apply their control routing (manager.write creates QThreads → must
-        be the GUI thread, so this is never called off it)."""
+        and, if they may drive control, write them to their routed device sinks
+        (manager.write creates QThreads → must be the GUI thread, so this is never
+        called off it).
+
+        Control is live-only: written only when the input was live (`live_origin`)
+        AND the timeline still follows live NOW. Judged here, at apply time, so a
+        worker result landing after the operator parked does not write either.
+        Otherwise the routed sinks hold their last value; the outputs are still
+        published (as a _LiveDerivedReading when live-origin, so a chained
+        processor keeps the origin)."""
         published = False
+        live_now = self._is_live()
+        control = live_origin and live_now
+        cls = _LiveDerivedReading if live_origin else Reading
         sigmas = out.get("_sigma") or {}             # optional inline σ per output key
         for port in proc.outputs():
             sp = self._sources.get(port.key)
@@ -1416,11 +1466,28 @@ class Dashboard(QObject):
             if port.key in out:
                 dev, _, src = port.key.partition("/")
                 self.data_bus.publish(
-                    Reading(dev, src, t, out[port.key], sigma=sigmas.get(port.key)))
-                self._write_routed(port.key, out[port.key])   # derived → control
+                    cls(dev, src, t, out[port.key], sigma=sigmas.get(port.key)))
+                if control:
+                    self._write_routed(port.key, out[port.key])   # derived → control
+                self._note_control_paused(port.key, paused=not live_now)
                 published = True
         if published:
             self._schedule_bus_flush()               # deliver to panels (see below)
+
+    def _note_control_paused(self, key, paused: bool) -> None:
+        """Log once per pause that a derived source routed to a device sink is not
+        driving it while the timeline is parked/playing; going live re-arms it."""
+        if not paused:
+            self._control_paused.discard(key)
+            return
+        if key in self._control_paused:
+            return
+        if not any(sp is not None and sp.kind == "device"
+                   for sp in map(self._sinks.get, self._routes.get(key, ()))):
+            return
+        self._control_paused.add(key)
+        log.info("derived control %s paused while the timeline is not live: its "
+                 "values are not written; its device sinks hold their last value", key)
 
     def _schedule_bus_flush(self) -> None:
         """A derived reading needs draining so panels (via ChartFeed's forward) render
