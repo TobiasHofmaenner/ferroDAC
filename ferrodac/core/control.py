@@ -35,6 +35,18 @@ class ControlError(Exception):
     """A verb was unknown, its params were invalid, or its handler failed."""
 
 
+class ControlTimeout(ControlError):
+    """A verb could not complete in time (e.g. its GUI-thread work was stuck behind a
+    stalled GUI). ``may_yet_apply`` says whether its effect may still happen: False →
+    it was cancelled before taking effect (a retry is safe); True → it was already
+    running and may yet complete (check state before retrying). Transports report it
+    as 'temporarily unavailable' (HTTP 503) carrying that marker."""
+
+    def __init__(self, message: str, *, may_yet_apply: bool):
+        super().__init__(message)
+        self.may_yet_apply = bool(may_yet_apply)
+
+
 class ScopeError(Exception):
     """The caller's scope is insufficient (or a destructive verb lacked confirm)."""
 

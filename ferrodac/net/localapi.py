@@ -38,7 +38,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
-from ..core.control import ControlError, ScopeError
+from ..core.control import ControlError, ControlTimeout, ScopeError
 from ..core.connectors import default_config_dir
 
 log = logging.getLogger("ferrodac.localapi")
@@ -218,7 +218,7 @@ class LocalApiServer:
                 "Discover first: after pairing, GET /describe and drive off it — don't assume a verb or its params exist.",
                 "Least privilege: reads need 'read', mutations need 'control', a few verbs need 'admin'. Ask for the smallest scope that does the job.",
                 "Destructive verbs (flagged in /describe) require {\"confirm\": true} in the command body — pass it deliberately.",
-                "Errors: 401 = missing/invalid token, 403 = scope too low or confirm missing, 400 = bad params or a verb error.",
+                "Errors: 401 = missing/invalid token, 403 = scope too low or confirm missing, 400 = bad params or a verb error, 503 = the app was too busy to finish the verb in time — its 'may_yet_apply' says whether it may still take effect (false: it was cancelled, safe to retry; true: check state before retrying).",
                 "Command params go in the POST body — flat ({\"source_key\": ...}) or wrapped ({\"params\": {...}}), both accepted; confirm is always top-level. Query verbs take params in the URL (?key=value).",
                 "Every /command, /query and /describe response carries an ambient 'context' {project:{id,name}, time_mode} — the scope it is implicitly against. Watch it: if the project changes under you, unexpected data means 'different project', not 'state reset'. Pin it with {\"expect_project\": \"<id-or-name>\"} on a command to get a 409 instead of acting in the wrong project.",
                 "Consult a guidance playbook before a multi-step task for the recommended sequence.",
@@ -313,6 +313,12 @@ class LocalApiServer:
             self._audit(conn, verb, False, str(exc))
             return JSONResponse({"error": str(exc), "context": self._surface.context()},
                                 status_code=403)
+        except ControlTimeout as exc:
+            # never a silent 200 null: the verb didn't finish in time. may_yet_apply
+            # tells the client whether a retry could double the action.
+            self._audit(conn, verb, False, str(exc))
+            return JSONResponse({"error": str(exc), "may_yet_apply": exc.may_yet_apply,
+                                 "context": self._surface.context()}, status_code=503)
         except ControlError as exc:
             self._audit(conn, verb, False, str(exc))
             return JSONResponse({"error": str(exc), "context": self._surface.context()},
