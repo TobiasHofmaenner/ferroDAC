@@ -214,7 +214,8 @@ class Resolver:
         return out
 
     def source_dtype(self, series) -> str:
-        """First tier that actually knows the source's dtype ('trace'|'scalar');
+        """First tier that actually knows the source's dtype ('trace', 'bool', …;
+        'scalar' when none knows better);
         lets the replay pick read_raw vs read_raw_trace for hub-only sources too."""
         for tier in list(self.tiers):
             f = getattr(tier, "source_dtype", None)

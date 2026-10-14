@@ -34,6 +34,14 @@ dropped and counted (``ooo_dropped``). Rolls are counted in ``clock_steps`` and
 logged, nothing else. A non-finite timestamp is not a sample: it is counted in
 ``errors`` (``feed``'s backstop) and never becomes a key's last accepted time.
 
+A source is declared in the store at its first flush with the name, unit and
+dtype its device declares (``set_source_meta``; a key with no declaration keeps
+name = key, no unit and "scalar"/"trace"), and the stored name and unit follow
+any later declaration. The unit over time is change-logged with the device's
+provenance record (the field ``unit:<source id>``, pushed in
+``set_device_records``), which the export reads to label every sample with the
+unit it was taken in.
+
 Grows indefinitely for now (retention config arrives with the search UI). Rollups
 are rebuilt on a coarse cadence so query stays fast without paying O(N) per flush.
 Qt-free.
@@ -104,6 +112,9 @@ class StoreWriter:
         self._device_records: dict = {}  # device_id -> merged provenance snapshot (pushed
         #                                  from the GUI thread; captured at flush time)
         self._device_written: dict = {}  # device_id -> last snapshot persisted (to diff)
+        self._source_meta: dict = {}     # source key -> declared {name, unit, dtype}
+        #                                  (pushed from the GUI thread; see _declare)
+        self._meta_written: dict = {}    # source key -> declaration last persisted
         # Counters for stats(). errors: failed store appends plus readings feed()
         # could not ingest; dropped: samples/scans discarded by the pending cap;
         # skipped_failed: failed readings not persisted (status != 0, or a trace
@@ -415,9 +426,7 @@ class StoreWriter:
         while dq:
             ep, tb, vb = dq[0]
             try:
-                if key not in self._known:
-                    self.store.add_source(key, name=key)
-                    self._known.add(key)
+                self._declare(key, trace=False)
                 self._capture_device(key, tb[0])     # provenance alongside the data
                 self.store.append(key, np.fromiter(tb, dtype="f8", count=len(tb)),
                                   np.fromiter(vb, dtype="f8", count=len(vb)), epoch=ep)
@@ -441,9 +450,7 @@ class StoreWriter:
         while dq:
             ep, t, x, y = dq[0]
             try:
-                if key not in self._known:
-                    self.store.add_source(key, name=key, dtype="trace")
-                    self._known.add(key)
+                self._declare(key, trace=True)
                 self._capture_device(key, t)         # provenance alongside the data
                 self.store.append_trace(key, t, x, y, epoch=ep)
             except Exception:                        # noqa: BLE001 — isolate this key
@@ -452,6 +459,45 @@ class StoreWriter:
             dq.popleft()
         self._recovered(key)
         return True
+
+    # -- source declaration (name, unit, dtype) -------------------------------
+    def set_source_meta(self, meta: dict) -> None:
+        """Latest declaration per source key (key -> {name, unit, dtype}), built
+        on the GUI thread from the device descriptors. Persisted at the source's
+        next flush (see _declare). A single reference swap, like
+        set_device_records — safe to call concurrently with feed()."""
+        self._source_meta = {str(k): dict(v or {}) for k, v in (meta or {}).items()}
+
+    def _declare(self, key, trace: bool) -> None:
+        """Declare ``key`` in the store at its first flush in this process, with
+        its declared name, unit and dtype, and persist a later declaration that
+        differs from the last one persisted (a unit switched, or the declaration
+        arrived after the first flush) at the key's next flush. With no
+        declaration a key keeps name = key, no unit and "scalar"/"trace".
+
+        The dtype tag is set only when the store creates the source (it never
+        changes there): "trace" for scans whatever the source declares (readers
+        branch on it), else the declared token, with "float" (or none) stored as
+        "scalar". A failed add_source raises (the flush keeps the data pending);
+        a failed name/unit refresh is best-effort and retried at the next flush.
+        Call with _buflock held."""
+        m = self._source_meta.get(key)
+        if key in self._known and self._meta_written.get(key) == m:
+            return                                   # the hot path: nothing new
+        d = m or {}
+        name = str(d.get("name") or key)
+        unit = str(d.get("unit") or "")
+        if key not in self._known:
+            dt = str(d.get("dtype") or "")
+            dtype = "trace" if trace else ("scalar" if dt in ("", "float", "trace") else dt)
+            self.store.add_source(key, name=name, unit=unit, dtype=dtype)
+            self._known.add(key)
+        if m is not None:
+            try:                                     # an existing source's stale
+                self.store.set_source_meta(key, name=name, unit=unit)   # name/unit
+            except Exception:                        # noqa: BLE001 — never blocks data
+                return
+        self._meta_written[key] = m
 
     def _wrote(self, key, ep, n) -> None:
         """Rollup bookkeeping after ``n`` samples landed in scalar epoch ``ep``."""
