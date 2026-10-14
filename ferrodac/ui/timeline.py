@@ -16,7 +16,7 @@ import numpy as np
 import pyqtgraph as pg
 from qtpy import QtCore, QtGui, QtWidgets
 
-from ._common import color_for
+from ._common import app_settings, color_for
 
 _BG = "#161620"
 _PANEL = "#1e1e2a"
@@ -1047,7 +1047,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         the playback speed. (The data window, slide/grow and head live on the
         shared TimeContext, so they already persist across open/close.)"""
         import json
-        raw = QtCore.QSettings("ferroDAC", "ferroDAC").value("timeline/state", "")
+        raw = app_settings().value("timeline/state", "")
         st = {}
         if raw:
             try:
@@ -1073,7 +1073,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         checked = [self._src_list.item(i).data(QtCore.Qt.UserRole)
                    for i in range(self._src_list.count())
                    if self._src_list.item(i).checkState() == QtCore.Qt.Checked]
-        QtCore.QSettings("ferroDAC", "ferroDAC").setValue(
+        app_settings().setValue(
             "timeline/state", json.dumps({"checked": checked, "speed": self.tc.speed}))
 
     def set_pin_handler(self, fn) -> None:

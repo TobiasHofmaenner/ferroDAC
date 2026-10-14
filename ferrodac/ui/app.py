@@ -17,7 +17,7 @@ import time
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
-from qtpy.QtCore import QByteArray, QSettings, QStandardPaths, Qt, QTimer, Signal
+from qtpy.QtCore import QByteArray, QStandardPaths, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QIcon, QPalette
 from qtpy.QtWidgets import (
     QApplication,
@@ -36,7 +36,7 @@ from ..core.manager import DeviceManager
 from ..core.markers import ORIGIN_DEVICE, RECORDING
 from ..core.projects import ProjectManager
 from ..core.registry import load_builtin_drivers
-from ._common import color_for, fmt
+from ._common import app_settings, color_for, fmt
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
@@ -585,14 +585,13 @@ class MainWindow(QMainWindow):
         # downsample cache. Persisted across sessions.
         self.xlink_action = view.addAction("Link time axes")
         self.xlink_action.setCheckable(True)
-        _xlink = QSettings("ferroDAC", "ferroDAC").value("view/xlink", "true") == "true"
+        _xlink = app_settings().value("view/xlink", "true") == "true"
         self.xlink_action.setChecked(_xlink)
         self.dashboard.x_link_enabled = _xlink
 
         def _set_xlink(on):
             self.dashboard.x_link_enabled = on
-            QSettings("ferroDAC", "ferroDAC").setValue("view/xlink",
-                                                       "true" if on else "false")
+            app_settings().setValue("view/xlink", "true" if on else "false")
         self.xlink_action.toggled.connect(_set_xlink)
         view.addSeparator()
         self.edit_action = view.addAction("Edit layout")
@@ -741,8 +740,7 @@ class MainWindow(QMainWindow):
         """Open `path` in the user's CONFIGURED editor command (e.g.
         ``konsole -e nvim {file}``) — run directly, no OS app-chooser. Falls back to
         the OS default when no command is set."""
-        from qtpy.QtCore import QSettings
-        cmd = QSettings("ferroDAC", "ferroDAC").value("editor/command", "", type=str) or ""
+        cmd = app_settings().value("editor/command", "", type=str) or ""
         if cmd.strip():
             import subprocess
             try:
@@ -753,8 +751,7 @@ class MainWindow(QMainWindow):
         self._reveal_path(path)                        # OS default (the .md handler)
 
     def _configure_editor(self) -> None:
-        from qtpy.QtCore import QSettings
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         cur = s.value("editor/command", "", type=str) or ""
         text, ok = QInputDialog.getText(
             self, "External editor command",
@@ -980,7 +977,7 @@ class MainWindow(QMainWindow):
         if detail:
             self.hub_action.setToolTip(detail)
         if state == "connected":                # we genuinely linked → reconnect next launch
-            QSettings("ferroDAC", "ferroDAC").setValue("hub/autoconnect", True)
+            app_settings().setValue("hub/autoconnect", True)
 
     def _ensure_ext_manager(self):
         """The injected ExtensionManager, or — when main() could not build one — a
@@ -1009,7 +1006,7 @@ class MainWindow(QMainWindow):
                 "ferroDAC Cloud needs grpcio — install it in this Python "
                 "environment (pip install grpcio).", 8000)
             return
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         agent, viewer = self.hub.roles
         dlg = ConnectHubDialog(
             addr=self.hub.addr or s.value("hub/addr", "localhost:50051"),
@@ -1037,7 +1034,7 @@ class MainWindow(QMainWindow):
         app entry point AFTER show — never in headless tests."""
         if not (self.hub.available and self._restore_last):
             return
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         if not s.value("hub/autoconnect", False, type=bool):
             return
         addr = s.value("hub/addr", "", type=str)
@@ -2365,14 +2362,12 @@ class MainWindow(QMainWindow):
 
     def _ensure_prompted_loaded(self) -> None:
         if not hasattr(self, "_prompted_meta"):
-            from qtpy.QtCore import QSettings
-            v = QSettings("ferroDAC", "ferroDAC").value(
+            v = app_settings().value(
                 "devicemeta/prompted", [], type=list)
             self._prompted_meta = set(v or [])
 
     def _persist_prompted(self) -> None:
-        from qtpy.QtCore import QSettings
-        QSettings("ferroDAC", "ferroDAC").setValue(
+        app_settings().setValue(
             "devicemeta/prompted", list(self._prompted_meta))
 
     def _device_meta(self):
@@ -3079,7 +3074,7 @@ class MainWindow(QMainWindow):
         return self._localapi.port if self._localapi is not None else 0
 
     def _enable_control_api(self, on: bool):
-        QSettings("ferroDAC", "ferroDAC").setValue("control/enabled", bool(on))
+        app_settings().setValue("control/enabled", bool(on))
         if on and self._localapi is None and self._control_surface is not None:
             from .. import __version__
             from ..net.localapi import LocalApiServer
@@ -3113,7 +3108,7 @@ class MainWindow(QMainWindow):
         it off (persisted 'control/enabled'). Called from the entry point AFTER show() — never
         from __init__, so constructing a MainWindow (tests) never opens a port."""
         try:
-            enabled = QSettings("ferroDAC", "ferroDAC").value(
+            enabled = app_settings().value(
                 "control/enabled", True, type=bool)
         except Exception:                    # noqa: BLE001
             enabled = True
@@ -3133,7 +3128,7 @@ class MainWindow(QMainWindow):
             except ValueError:
                 pass
         try:
-            v = QSettings("ferroDAC", "ferroDAC").value("control/port", None)
+            v = app_settings().value("control/port", None)
             if v is not None and str(v).strip() != "":
                 return int(v)
         except Exception:                    # noqa: BLE001 — a bad setting → the default
@@ -3559,14 +3554,14 @@ class MainWindow(QMainWindow):
     def _git_identity(self):
         """(name, email) for project commits — the user's, if set, else None (the
         repo's default identity is used)."""
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         name = (s.value("git/name", "", type=str) or "").strip()
         email = (s.value("git/email", "", type=str) or "").strip()
         return (name, email) if name and email else None
 
     def _set_git_identity(self) -> None:
         """Project ▸ Git identity… — who project-history commits are attributed to."""
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         name, ok = QInputDialog.getText(self, "Git identity",
                                         "Your name (for project history):",
                                         text=s.value("git/name", "", type=str) or "")
@@ -3680,7 +3675,7 @@ class MainWindow(QMainWindow):
         if p is None:
             self.statusBar().showMessage("No active project to back up.", 5000)
             return
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         last = s.value("backup/dir", "", type=str) or self._app_dir()
         safe = (p.name or "project").replace("/", "_").replace("\\", "_")
         path, _ = QFileDialog.getSaveFileName(
@@ -3746,7 +3741,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _remember(path: str) -> None:
-        QSettings("ferroDAC", "ferroDAC").setValue("lastSession", path)
+        app_settings().setValue("lastSession", path)
 
     def _replay_progress(self, frac) -> None:
         """ReplayController load progress: frac 0..1 → show the status-bar bar;
