@@ -2262,12 +2262,14 @@ class MainWindow(QMainWindow):
         """Push current merged device provenance (descriptor + user metadata) to the
         store writer, keyed by the data-plane id (uuid|instance_id) — the source-key
         prefix — so it's frozen alongside the data. Carries all three ids for later
-        reconciliation (uuid / instance_id / serial)."""
+        reconciliation (uuid / instance_id / serial), and each source's unit, so a
+        unit change is change-logged. Also pushes each source's declaration
+        (name, unit, dtype), which the writer persists with the source."""
         if getattr(self, "store_writer", None) is None:
             return
         from ..core.devicemeta import device_key, merge_device_info
         meta = self._device_meta()
-        recs = {}
+        recs, decl = {}, {}
         for d in self.manager.active_descriptors():
             did = d.uuid or d.instance_id
             if not did:
@@ -2276,14 +2278,20 @@ class MainWindow(QMainWindow):
             rec["device_id"] = did
             rec["uuid"] = d.uuid or ""
             rec["instance_id"] = d.instance_id or ""
-            # Per-source σ MODEL (DESIGN §19.0), serialised so the change-log
-            # time-resolves it (Keithley range → device_record_at at query time).
             for s in d.sources:
+                # Per-source σ MODEL (DESIGN §19.0), serialised so the change-log
+                # time-resolves it (Keithley range → device_record_at at query time).
                 u = getattr(s, "uncertainty", None)
                 if u is not None:
                     rec[f"uncertainty:{s.id}"] = u.to_dict()
+                # The unit, change-logged the same way: the export labels each
+                # sample with the unit it was taken in (store/export.py).
+                unit = s.unit or ""
+                rec[f"unit:{s.id}"] = unit
+                decl[f"{did}/{s.id}"] = {"name": s.name, "unit": unit, "dtype": s.dtype}
             recs[did] = rec
         self.store_writer.set_device_records(recs)
+        self.store_writer.set_source_meta(decl)
 
     def _retry_empty_sigma_timelines(self) -> None:
         """Evict only the σ-timeline entries that resolved EMPTY, so a model first

@@ -194,6 +194,9 @@ class ZarrStore:
 
     @_locked
     def add_source(self, uuid, name="", unit="", dtype="scalar"):
+        """Declare a source; only the first call for a key writes its attrs (a
+        later call is a no-op: see set_source_meta to refresh name and unit). The
+        dtype tag is set here once and never changes."""
         g = self.root.require_group(self._gname(uuid))
         if "key" not in g.attrs:                     # init once, original key kept
             g.attrs["schema_version"] = self.SCHEMA_VERSION
@@ -203,6 +206,21 @@ class ZarrStore:
             g.attrs["config"] = []
             self._dtype_cache[str(uuid)] = dtype     # immutable → lock-free serves
         return g
+
+    @_locked
+    def set_source_meta(self, uuid, name=None, unit=None) -> bool:
+        """Refresh a stored source's display name and its CURRENT unit (None
+        leaves a field as it is); returns True when it wrote. One attrs write,
+        only when a value differs. The unit over time is not kept here: the
+        StoreWriter change-logs it per device (field ``unit:<source id>``, see
+        device_meta_history). The dtype is not changed. Raises KeyError for a
+        source the store does not hold."""
+        g = self._source(uuid)
+        upd = {k: str(v) for k, v in (("name", name), ("unit", unit))
+               if v is not None and g.attrs.get(k) != str(v)}
+        if upd:
+            g.update_attributes(upd)                 # a fresh handle: current attrs
+        return bool(upd)
 
     def sources(self) -> list:
         """All source keys — deliberately LOCK-FREE. The Timeline's 500 ms tick
@@ -233,8 +251,9 @@ class ZarrStore:
         return out
 
     def source_dtype(self, uuid) -> str:
-        """The stored datatype tag of a source ("scalar" | "trace" | …) — lets
-        the replay path pick read_raw vs read_raw_trace. "scalar" if unknown.
+        """The stored datatype tag of a source ("scalar" | "trace" | "bool" | …,
+        see StoreWriter._declare) — lets the replay path pick read_raw vs
+        read_raw_trace. "scalar" if unknown.
 
         MEMOISED and served WITHOUT the store lock once known (a source's dtype is
         immutable): the display path calls this on the GUI thread per redraw, and
@@ -255,7 +274,9 @@ class ZarrStore:
     @_locked
     def source_meta(self, uuid):
         """(name, unit, dtype) for a recorded source — so the dashboard can show
-        historic channels as routable ports even with no live device."""
+        historic channels as routable ports even with no live device. The unit is
+        the latest one persisted; the unit a given sample was taken in comes from
+        the device change-log (see set_source_meta)."""
         try:
             a = self._source(uuid).attrs
             return a.get("name", ""), a.get("unit", ""), a.get("dtype", "scalar")
