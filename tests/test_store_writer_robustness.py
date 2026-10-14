@@ -11,8 +11,10 @@ zarr write fault); time is a `faults.FakeClock` passed in as the writer's clock.
 import errno
 import logging
 import time
+from types import SimpleNamespace
 
 import numpy as np
+import pytest
 from faults import FakeClock, flaky_array_setitem, zarr_epoch
 
 from ferrodac.core.bus import Bus
@@ -470,3 +472,39 @@ def test_stop_finalizes_every_written_epoch(tmp_path, caplog):
     assert not [r for r in caplog.records if r.name == "ferrodac.store.writer"]
     assert w.stats()["rollup_errors"] == 0
     assert len(inner.read_raw_trace("d/spec", T0 - 1, T0 + 10)[0][0]) == 3
+
+
+# -- one epoch per app launch (SI-12 decision) -----------------------------------
+def _launch(monkeypatch, path, wall):
+    """A fresh ZarrStore + StoreWriter on ``path``, as an app launched at wall-clock
+    ``wall`` builds them (the writer names its epoch from time.time() at init)."""
+    with monkeypatch.context() as m:
+        m.setattr("ferrodac.store.writer.time",
+                  SimpleNamespace(time=lambda: wall, monotonic=time.monotonic))
+        store = ZarrStore(path)
+        return store, StoreWriter(store, clock=FakeClock())
+
+
+@pytest.mark.parametrize("pause", [120.0, 5.0])
+def test_each_launch_writes_its_own_epoch(monkeypatch, tmp_path, pause):
+    """Decided (SI-12): one epoch per app launch; continuing the previous launch's
+    epoch waits for incremental rollups. A second writer lifecycle on the same
+    store opens a new epoch, the first launch's epoch keeps its n (the hub's
+    (source, epoch) sync identity is untouched), and the restart stays a
+    coverage gap. A 120 s pause would also be cut inside one epoch; a 5 s pause
+    at a 1 s cadence is under the in-epoch gap threshold (30 s), so only the
+    epoch boundary breaks it."""
+    path = str(tmp_path / "store.zarr")
+    _s1, first = _launch(monkeypatch, path, T0)
+    first.feed(_scalars("d/a", range(10)))
+    first.stop()
+    t2 = 9.0 + pause                              # first sample of the second launch
+    store, second = _launch(monkeypatch, path, T0 + t2)
+    second.feed(_scalars("d/a", [t2 + i for i in range(10)]))
+    second.stop()
+    assert first._epoch != second._epoch
+    lengths = {ep: n for (key, ep), n in store.epoch_lengths().items() if key == "d/a"}
+    assert lengths == {first._epoch: 10, second._epoch: 10}
+    assert store.coverage("d/a") == [(T0, T0 + 9.0), (T0 + t2, T0 + t2 + 9.0)]
+    want = [T0 + i for i in range(10)] + [T0 + t2 + i for i in range(10)]
+    assert _rows(store, "d/a")[0] == want

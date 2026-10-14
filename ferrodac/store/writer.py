@@ -133,8 +133,14 @@ class StoreWriter:
         self._rollup_cv = threading.Condition()
         self._rollup_stop = False
         self._rollup_thread = None
-        # one epoch per app session, so a restart leaves a real coverage gap (the
-        # resolver breaks the line there) instead of bridging stop→resume. A key
+        # One epoch per app launch, by decision (SI-12). Inside an epoch, coverage
+        # is split at gaps longer than max(30 s, gap_k x the median cadence)
+        # (intervals.split_intervals), so that rule alone breaks the line at a
+        # long restart; a shorter restart is broken only by this epoch boundary.
+        # The price: every per-epoch cost (listing, index load, sync bookkeeping)
+        # grows with the number of launches. Continuing the previous launch's
+        # clean scalar epoch is deferred: until rollups are incremental, each
+        # rollup rebuild of a continued epoch would be O(source lifetime). A key
         # that rolls on a clock step continues in "<this>-c<k>" (_key_epoch).
         self._epoch = "s%d" % int(time.time())
 
