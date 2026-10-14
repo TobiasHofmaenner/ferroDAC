@@ -289,7 +289,9 @@ def test_switch_project_non_object_working_session_does_not_raise(qapp):
         _write_json(p.working_path, [])
         assert w.open_session(p.working_path) != []           # a problem, not a raise
         w._switch_project(p.id)                                # must not raise
-        assert w._active_layout_path == p.layout_path("Default")
+        # nothing was restored (the dashboard still holds the previous project's
+        # panels), so no named layout is bound as the autosave target (SP-3)
+        assert w._active_layout_path is None
         msg = w.statusBar().currentMessage()
         assert "could not open working.json" in msg, msg
     finally:

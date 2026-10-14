@@ -298,6 +298,118 @@ def test_layout_add_and_autosave(qapp):
         w.close()
 
 
+def _layout_project_with_alpha(w, extra=()):
+    """Track project R holding a 3-panel layout "Alpha" (plus 1-panel `extra`
+    layouts), switch to it, then reset the live dashboard to ONE panel with no
+    named layout open, autosaved to R's working.json. Returns R."""
+    import tempfile
+    r = w._project_mgr.track(tempfile.mkdtemp(), "R")
+    w.dashboard.import_layout({})
+    for _ in range(3):
+        w.dashboard.add_panel("chart")
+    w._write_session(r.layout_path("Alpha"))            # Alpha: 3 panels
+    w.dashboard.import_layout({})
+    w.dashboard.add_panel("chart")
+    for name in extra:
+        w._write_session(r.layout_path(name))           # the others: 1 panel
+    w._switch_project(r.id)                             # no working.json yet → loads Alpha
+    w._active_layout_path = None                        # …then the user leaves it
+    w.dashboard.import_layout({})
+    w.dashboard.add_panel("chart")                      # a 1-panel working dashboard
+    w._do_autosave()
+    assert r.layout_panels("Alpha") == 3
+    return r
+
+
+@pytest.mark.ui
+def test_switch_back_does_not_clobber_named_layout(qapp):
+    """Switching back to a project restores its working session; it must not bind
+    the first named layout as the autosave target (the next autosave used to
+    overwrite Alpha's 3 panels with the 1-panel working dashboard)."""
+    w = _mainwindow(qapp)
+    try:
+        home = w._project_mgr.active
+        r = _layout_project_with_alpha(w)
+        w._switch_project(home.id)
+        w._switch_project(r.id)                         # back: working.json restores
+        assert len(w.dashboard.panels()) == 1
+        assert w._active_layout_path is None            # no layout was open in R
+        w._do_autosave()
+        assert r.layout_panels("Alpha") == 3            # untouched
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_switch_back_relinks_layout_that_was_open(qapp):
+    """A named layout that WAS open when the user switched away is re-bound on the
+    way back (it keeps autosaving), even when it is not the first by name."""
+    import json
+    w = _mainwindow(qapp)
+    try:
+        home = w._project_mgr.active
+        r = _layout_project_with_alpha(w, extra=("Zeta",))
+        w._open_layout(r.layout_path("Zeta"))
+        w._do_autosave()
+        with open(r.working_path, encoding="utf-8") as fh:
+            assert json.load(fh)["active_layout"] == "Zeta"
+        w._switch_project(home.id)
+        assert w._active_layout_path is None            # home had none open
+        w._switch_project(r.id)
+        assert w._active_layout_path == r.layout_path("Zeta")
+        w._do_autosave()
+        assert r.layout_panels("Alpha") == 3            # the first layout untouched
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_restart_relinks_open_layout(qapp):
+    """A layout open at quit (working.json's 'active_layout') keeps autosaving after
+    a restart: _restore_and_enable_autosave re-links it."""
+    import json
+    import os
+    w = _mainwindow(qapp)
+    try:
+        p = w._project_mgr.active
+        alpha = p.layout_path("Alpha")
+        layout = {"version": 1, "devices": [], "dock": {},
+                  "layout": {"panels": [{"kind": "chart", "id": "chart-1"}]}}
+        os.makedirs(os.path.dirname(alpha), exist_ok=True)
+        with open(alpha, "w", encoding="utf-8") as fh:
+            json.dump(layout, fh)
+        with open(p.working_path, "w", encoding="utf-8") as fh:
+            json.dump(dict(layout, active_layout="Alpha"), fh)
+        w.setUpdatesEnabled(False)                      # as _init_session_persistence does
+        w._restore_and_enable_autosave()
+        assert w._active_layout_path == alpha
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_restart_relink_ignores_missing_or_outside_layout(qapp):
+    """'active_layout' naming a layout that is gone, or a path outside layouts/,
+    links nothing (autosave then writes only working.json)."""
+    import json
+    import os
+    w = _mainwindow(qapp)
+    try:
+        p = w._project_mgr.active
+        outside = os.path.join(p.path, "escape.json")
+        with open(outside, "w", encoding="utf-8") as fh:
+            json.dump({"layout": {}}, fh)
+        for stem in ("Gone", "../escape", None, 7):
+            with open(p.working_path, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "devices": [], "dock": {}, "layout": {},
+                           "active_layout": stem}, fh)
+            w._active_layout_path = p.layout_path("stale")
+            w._restore_and_enable_autosave()
+            assert w._active_layout_path is None, stem
+    finally:
+        w.close()
+
+
 @pytest.mark.ui
 def test_project_explorer_groups(qapp):
     import json
