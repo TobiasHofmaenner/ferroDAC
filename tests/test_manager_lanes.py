@@ -22,6 +22,11 @@ Option changes, restore and check (DW-4): set_option, a session-restore apply an
 check() run on the device's lane for every driver (async_config is a no-op), a
 restore attempts every step and reports its failures once, and a check that raises
 reports why.
+
+The sync verbs (DW-6): write_sync and set_option_sync run on the device's lane, in
+order with the UI/routed writes (a barrier, never merged); inline when called from
+the lane thread itself; a driver error comes back as (False, why); a wait past
+SYNC_TIMEOUT_S, or past a remote command's ttl, withdraws the op ('not applied').
 """
 import logging
 import threading
@@ -907,4 +912,219 @@ def test_check_reports_exception_text(qapp):
         assert _spin(qapp, lambda: got)
         assert got == [CheckResult(False, "Check failed: no route")]
     finally:
+
+# -- sync verbs on the device lane (DW-6) --------------------------------------------
+
+def _lane_holds_sync(mgr, iid) -> bool:
+    """True once a sync op (write_sync / set_option_sync) sits in the device's queue."""
+    lane = mgr._lanes.get(iid)
+    return lane is not None and any(o.sync for o in list(lane._queue))
+
+
+class _Two(BaseDevice):
+    driver = "lanetest"
+
+    def __init__(self, iid="two:1"):
+        super().__init__(iid, "Two", Interface(kind="sim"),
+                         sources=[Source(id="ch", name="ch")],
+                         sinks=[Sink(id="a", name="A", kind=SinkKind.SETPOINT),
+                                Sink(id="b", name="B", kind=SinkKind.SETPOINT)])
+
+    def _read(self, src):
+        return 1.0, 0
+
+
+def test_write_sync_is_ordered_with_async_writes(qapp):
+    """A write_sync (hub agent / control surface) queues on the device's lane behind the
+    local writes issued before it, and the ones issued after it queue behind it. It is
+    never merged and no write merges across it, so every value reaches the hardware,
+    in order."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev()
+    iid = dev.instance_id
+    log, entered, gate = _gated(dev)
+    mgr._active[iid] = dev
+    out: list = []
+    t = threading.Thread(target=lambda: out.append(mgr.write_sync(iid, "sp", 2.0)))
+    try:
+        mgr.write(iid, "sp", 0.0)                        # the gated one
+        assert entered.wait(2)
+        mgr.write(iid, "sp", 1.0)
+        t.start()
+        _spin(qapp, lambda: _lane_holds_sync(mgr, iid), timeout=1.0)
+        mgr.write(iid, "sp", 3.0)
+        gate.set()
+        t.join(5)
+        assert out == [(True, "")]
+        _spin(qapp, lambda: len(log) >= 4 and _sp(dev) == 3.0, timeout=2.0)
+        assert log == [0.0, 1.0, 2.0, 3.0]
+        assert _sp(dev) == 3.0
+    finally:
+        gate.set()
+        t.join(5)
+        mgr.stop()
+
+
+def test_write_sync_reentrant_from_lane_thread(qapp, monkeypatch):
+    """A driver that issues write_sync from inside its own write (on the device's lane
+    thread) runs it inline instead of queueing behind itself: no deadlock."""
+    from ferrodac.core import manager as manager_mod
+    # bounds a regression (a self-deadlock would otherwise wait the full 60 s)
+    monkeypatch.setattr(manager_mod, "SYNC_TIMEOUT_S", 2.0, raising=False)
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Two()
+    iid = dev.instance_id
+    written: list = []
+    inner: list = []
+
+    def _write(sink, value):
+        written.append((sink.id, value))
+        if sink.id == "a":
+            inner.append(mgr.write_sync(iid, "b", 1.0))
+    dev._write = _write
+    mgr._active[iid] = dev
+    out: list = []
+    t = threading.Thread(target=lambda: out.append(mgr.write_sync(iid, "a", 5.0)))
+    try:
+        t0 = time.monotonic()
+        t.start()
+        t.join(5)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 1.0, f"write_sync took {elapsed:.1f} s"
+        assert out == [(True, "")]
+        assert inner == [(True, "")]
+        assert written == [("a", 5.0), ("b", 1.0)]
+        values = {s.id: s.value for s in dev.describe().sinks}
+        assert values == {"a": 5.0, "b": 1.0}
+    finally:
+        t.join(5)
+        mgr.stop()
+
+
+def test_write_sync_reports_driver_error(qapp):
+    """A driver error comes back as (False, its message), is noted on the descriptor
+    and is reported once on the GUI thread (device_op_failed). Called here from the
+    GUI thread itself: run_sync waits on a threading.Event, not on the Qt loop."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev()
+    iid = dev.instance_id
+    _failing(dev, "out of range")
+    mgr._active[iid] = dev
+    fired: list = []
+    mgr.device_op_failed.connect(lambda *a: fired.append(a))
+    try:
+        assert mgr.write_sync(iid, "sp", 1.0) == (False, "out of range")
+        assert "out of range" in (mgr.descriptor(iid).last_error or "")
+        assert _spin(qapp, lambda: fired)
+        _spin(qapp, lambda: False, timeout=0.1)
+        assert fired == [(iid, "write sp", "out of range")]
+    finally:
+        mgr.stop()
+
+
+def test_write_sync_timeout_cancels_queued_op(qapp, monkeypatch):
+    """A write_sync still queued after SYNC_TIMEOUT_S is withdrawn: it returns
+    (False, '... not applied') and its value never reaches the device, even once the
+    device is free again."""
+    from ferrodac.core import manager as manager_mod
+    monkeypatch.setattr(manager_mod, "SYNC_TIMEOUT_S", 0.2)
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev()
+    iid = dev.instance_id
+    log, entered, gate = _gated(dev)
+    mgr._active[iid] = dev
+    try:
+        mgr.write(iid, "sp", 0.0)                        # holds the lane
+        assert entered.wait(2)
+        t0 = time.monotonic()
+        ok, why = mgr.write_sync(iid, "sp", 7.0)
+        elapsed = time.monotonic() - t0
+        assert not ok
+        assert why == "timed out after 0.2s waiting for the device — not applied"
+        assert elapsed < 2.0
+        gate.set()
+        _spin(qapp, lambda: False, timeout=0.3)
+        assert log == [0.0]
+        assert _sp(dev) == 0.0
+    finally:
+        gate.set()
+        mgr.stop()
+
+
+class _Opt(_Dev):
+    """A _Dev with one text option, 'mode'."""
+
+    def __init__(self):
+        BaseDevice.__init__(self, "opt:1", "Opt", Interface(kind="sim"),
+                            sources=[Source(id="ch", name="ch")],
+                            sinks=[Sink(id="sp", name="SP", kind=SinkKind.SETPOINT)],
+                            options=[Option("mode", "Mode", kind="text")])
+
+
+def test_set_option_sync_runs_on_lane_after_pending_write(qapp):
+    """set_option_sync on an active device runs on its lane, after the writes already
+    queued there, and the new value is in place when it returns."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Opt()
+    iid = dev.instance_id
+    order: list = []
+    entered, gate = threading.Event(), threading.Event()
+
+    def _write(sink, value):
+        order.append(("write", value))
+        if len(order) == 1:
+            entered.set()
+            gate.wait(5)
+    dev._write = _write
+    dev._on_option = lambda key, value: order.append(("option", key, value))
+    mgr._active[iid] = dev
+    out: list = []
+
+    def _call():
+        out.append(mgr.set_option_sync(iid, "mode", "fast"))
+        opt = next(o for o in mgr.descriptor(iid).options if o.key == "mode")
+        out.append(opt.value)
+
+    t = threading.Thread(target=_call)
+    try:
+        mgr.write(iid, "sp", 0.0)                        # the gated one
+        assert entered.wait(2)
+        mgr.write(iid, "sp", 1.0)                        # pending behind it
+        t.start()
+        _spin(qapp, lambda: _lane_holds_sync(mgr, iid), timeout=1.0)
+        gate.set()
+        t.join(5)
+        assert out == [(True, ""), "fast"]
+        assert order == [("write", 0.0), ("write", 1.0), ("option", "mode", "fast")]
+    finally:
+        gate.set()
+        t.join(5)
+        mgr.stop()
+
+
+def test_write_sync_ttl_bounds_the_wait_and_never_applies_late(qapp):
+    """A remote command's TTL travels into the lane: a write_sync still queued when its
+    ttl runs out returns (False, 'expired, not applied') at once, well inside
+    SYNC_TIMEOUT_S, and is never applied once the device is free."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev()
+    iid = dev.instance_id
+    log, entered, gate = _gated(dev)
+    mgr._active[iid] = dev
+    try:
+        mgr.write(iid, "sp", 0.0)                        # holds the lane
+        assert entered.wait(2)
+        t0 = time.monotonic()
+        result = mgr.write_sync(iid, "sp", 7.0, ttl=0.2)
+        elapsed = time.monotonic() - t0
+        assert result == (False, "expired, not applied")
+        assert elapsed < 2.0
+        gate.set()
+        _spin(qapp, lambda: False, timeout=0.3)
+        assert log == [0.0]
+        # a ttl that has not run out changes nothing
+        assert mgr.write_sync(iid, "sp", 8.0, ttl=5.0) == (True, "")
+        assert log == [0.0, 8.0]
+    finally:
+        gate.set()
         mgr.stop()

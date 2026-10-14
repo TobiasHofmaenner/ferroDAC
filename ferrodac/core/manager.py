@@ -32,6 +32,11 @@ FAIL_REPEAT_S = 5.0
 _FAIL_SEEN_MAX = 256       # prune the throttle table when it holds more than this…
 _FAIL_SEEN_TTL_S = 60.0    # …dropping the entries last reported longer ago than this
 
+# How long write_sync / set_option_sync wait for their op on the device's lane before
+# they give up (DeviceLane.run_sync: withdrawn if not started — 'not applied' — else
+# 'still executing, may yet apply'). A caller's ttl can only shorten it.
+SYNC_TIMEOUT_S = 60.0
+
 
 def _note_op_error(device, key: str, error: Optional[str]) -> None:
     """device.note_op_error(key, error) when the device has it (a BaseDevice); a
@@ -233,8 +238,9 @@ class DeviceManager(QObject):
     #                                 'connect', 'restore', 'check' or 'disconnect'. Emitted
     #                                 on the GUI thread, already logged, at most once per
     #                                 FAIL_REPEAT_S for the same failure (_report_failure).
-    _op_failed = Signal(str, str, str)  # internal: a *_sync verb's failure, queued from its
-    #                                 raw worker thread to _report_failure on the GUI thread
+    _op_failed = Signal(str, str, str)  # internal: an inline *_sync verb's failure (an
+    #                                 available-only device's set_option_sync), queued from
+    #                                 its raw worker thread to _report_failure on the GUI thread
     _op_result = Signal(object, object)  # internal: (DeviceLane, LaneOp | None) — a lane op
     #                                 finished (or the lane closed); queued to the GUI thread
     saved_outputs_pending = Signal(str)  # a session restore REMEMBERED a device's saved sink
@@ -310,8 +316,9 @@ class DeviceManager(QObject):
         """Emit a public signal FROM ANY THREAD, delivered on the manager's own
         thread. On the manager's thread (``_home_ident``) it's a plain synchronous
         emit (no timing change for local callers); from a foreign thread it
-        trampolines through the queued ``_marshal`` — the *_sync verbs' road home
-        (see _marshal)."""
+        trampolines through the queued ``_marshal`` — the inline *_sync verbs' road
+        home (see _marshal; write_sync and an active device's set_option_sync run on
+        its lane, whose results come home through _op_result instead)."""
         if threading.get_ident() == self._home_ident:
             sig.emit()
         else:
@@ -570,40 +577,55 @@ class DeviceManager(QObject):
             return
         self._lane_for(device).submit(self._write_op(device, sink_id, value, silent=silent))
 
-    def write_sync(self, instance_id: str, sink_id: str, value=None) -> "tuple[bool, str]":
-        """Synchronous sink write returning (ok, detail) — the control plane's remote
-        command path (§5.3): the agent runs this OFF its loop (so a blocking device
-        write can't stall the session) and Acks the result. Emits active_changed /
-        provenance so local views and the device's readback source update exactly like
-        a UI write. A failure is also reported like a UI write's: noted on the device
-        (its descriptor's last_error, cleared by the sink's next success) and, on the
-        GUI thread, logged and signalled (device_op_failed). Not for the GUI thread —
-        device.write blocks on the I/O lock."""
+    def write_sync(self, instance_id: str, sink_id: str, value=None, *,
+                   ttl: Optional[float] = None) -> "tuple[bool, str]":
+        """Synchronous sink write returning (ok, detail): the hub agent's remote command
+        path (§5.3; it runs this OFF its loop and Acks the result) and the control
+        surface's.
+
+        It runs on the device's lane (DeviceLane.run_sync), in order with the UI and
+        routed writes: behind those already queued, ahead of later ones, never merged.
+        It waits at most SYNC_TIMEOUT_S, or ``ttl`` seconds (a remote command's time
+        to live) when that is shorter: a write that has not started by then is
+        withdrawn and never applied ('… not applied' / 'expired, not applied'); one
+        already running may yet apply. From the device's own lane thread (a driver or
+        script writing inside a write) it runs inline.
+
+        Once it has run, _on_op_result refreshes the views on the GUI thread as for a
+        UI write (active_changed, provenance_changed) and reports a failure like one:
+        noted on the device (last_error, cleared by the sink's next success), logged
+        and signalled (device_op_failed). It blocks: keep it off the GUI thread."""
         device = self._active.get(instance_id)
         if device is None:
             return False, "device not active"
-        try:
-            device.write(sink_id, value)
-        except Exception as exc:                # noqa: BLE001 — the reason goes in the Ack
-            self._sync_failed(device, instance_id, f"sink:{sink_id}",
-                              f"write {sink_id}", exc)
-            return False, str(exc)
-        _note_op_error(device, f"sink:{sink_id}", None)
-        self._emit_gui(self.active_changed)     # runs on a raw worker thread — marshal
-        if device.take_provenance_dirty():
-            self._emit_gui(self.provenance_changed)
-        return True, ""
+        return self._run_sync(device, self._write_op(device, sink_id, value, sync=True), ttl)
+
+    def _run_sync(self, device, op: LaneOp, ttl: Optional[float]) -> "tuple[bool, str]":
+        """Run ``op`` on the device's lane and wait for it (DeviceLane.run_sync), for at
+        most SYNC_TIMEOUT_S; a ``ttl`` (seconds from now) becomes the op's deadline."""
+        if ttl is not None:
+            op.deadline = time.monotonic() + max(0.0, float(ttl))
+        return self._lane_for(device).run_sync(op, SYNC_TIMEOUT_S)
 
     # -- synchronous configure (control plane §5.3, remote SetConfig) ---------
     # The agent runs these OFF its loop and Acks (ok, detail). They emit the same
     # signals as the local config dialog, so the re-announced descriptor carries the
     # new state back to the viewer (the config readback).
-    def set_option_sync(self, instance_id: str, key: str, value) -> "tuple[bool, str]":
-        """(ok, detail) of a remote option change; a failure is noted and reported
-        like write_sync's ('option:<key>' / 'option <key>')."""
+    def set_option_sync(self, instance_id: str, key: str, value, *,
+                        ttl: Optional[float] = None) -> "tuple[bool, str]":
+        """(ok, detail) of a remote option change. On an active device it runs on the
+        device's lane like write_sync (in order with the pending writes, waited for at
+        most SYNC_TIMEOUT_S / ``ttl``; the new value is in place when this returns) and
+        _on_op_result refreshes the views. An available-only device has no lane of its
+        own: the option is set inline here. A failure is noted and reported like
+        write_sync's ('option:<key>' / 'option <key>')."""
         device = self._active.get(instance_id) or self._available.get(instance_id)
         if device is None or not hasattr(device, "set_option"):
             return False, "device not found"
+        if self._active.get(instance_id) is device:
+            return self._run_sync(device, LaneOp(
+                "option", key=key, value=value, run=partial(self._apply_option, device)),
+                ttl)
         try:
             device.set_option(key, value)        # inline (agent is already off-loop)
         except Exception as exc:                 # noqa: BLE001 — reason → Ack
@@ -615,8 +637,9 @@ class DeviceManager(QObject):
         return True, ""
 
     def _sync_failed(self, device, instance_id: str, key: str, what: str, exc) -> None:
-        """A *_sync verb failed on its worker thread: note it on the device and queue
-        the report (_report_failure) to the GUI thread."""
+        """An inline *_sync verb failed on its worker thread: note it on the device and
+        queue the report (_report_failure) to the GUI thread. (A lane op's failure is
+        noted by its run and reported by _on_op_result.)"""
         msg = str(exc) or type(exc).__name__
         _note_op_error(device, key, msg)
         try:

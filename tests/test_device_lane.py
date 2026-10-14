@@ -228,3 +228,39 @@ def test_run_sync_timeout_withdraws_an_op_that_has_not_started():
     h.lane.close()
     assert h.lane.join(2)
     assert h.ran == ["gate"]                             # the withdrawn op never ran
+
+
+def test_op_past_its_deadline_is_not_run():
+    """An op whose deadline (a remote command's TTL) has passed by the time the lane
+    reaches it is not run: it fails with 'expired, not applied' and is delivered. One
+    whose deadline is still ahead runs as usual."""
+    h = _Harness()
+    h.open_gate_op()
+    late = h.write("A", 1, MERGE_NONE, deadline=time.monotonic() + 0.05)
+    fine = h.write("B", 2, MERGE_NONE, deadline=time.monotonic() + 30)
+    time.sleep(0.1)                                      # A's deadline passes in the queue
+    h.gate.set()
+    assert fine.done.wait(2)
+    assert late.state == FAILED and late.error == "expired, not applied"
+    assert fine.state == DONE
+    assert h.ran == ["gate", ("B", 2)]                   # A never reached the device
+    h.lane.close()
+    assert h.lane.join(2)
+    assert h.delivered[1:] == [late, fine, None]
+
+
+def test_run_sync_wait_ends_at_the_deadline():
+    """run_sync waits no longer than the op's deadline: a sync op still queued then is
+    withdrawn and reported 'expired, not applied', even with a longer timeout."""
+    h = _Harness()
+    h.open_gate_op()
+    op = LaneOp("write", run=h._record, sink_id="A", value=1,
+                deadline=time.monotonic() + 0.1)
+    t0 = time.monotonic()
+    assert h.lane.run_sync(op, 30.0) == (False, "expired, not applied")
+    assert time.monotonic() - t0 < 2.0
+    assert op.state == CANCELLED
+    h.gate.set()
+    h.lane.close()
+    assert h.lane.join(2)
+    assert h.ran == ["gate"]
