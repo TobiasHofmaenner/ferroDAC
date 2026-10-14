@@ -1,60 +1,105 @@
 """StoreWriter — always-on durable persistence of the live stream (DESIGN §7.4).
 
 Subscribes to the engine (like the RAM HistoryBuffer does) and **continuously**
-flushes every scalar reading into the durable Zarr store, chunk-wise. This is the
-*ambient durable* tier: it grows as data arrives so you can scroll back past the
-RAM ring, survive a restart, and **retroactively record** a span you didn't hit
-Record on — the data is already on disk. Recording stays a separate concern (it
-pins a span + materialises CSV over the marked area); this just never loses the
-raw.
+flushes every scalar reading and every complete trace scan into the durable
+Zarr store, chunk-wise. This is the *ambient durable* tier: it grows as data
+arrives so you can scroll back past the RAM ring, survive a restart, and
+**retroactively record** a span you didn't hit Record on — the data is already
+on disk. Recording stays a separate concern (it pins a span + materialises CSV
+over the marked area); this just never loses the raw.
+
+A store failure is isolated per source: the failing source's samples stay
+pending (oldest first, tagged with their epoch) and are retried with
+exponential backoff, while every other source keeps flushing. The retry is
+exact because the store commits an epoch's ``n`` last (an append retried after
+a failure rewrites the same cells). Pending data is bounded per source
+(``max_pending`` samples, ``max_pending_scans`` scans; the oldest are dropped
+and counted). Nothing a store failure raises reaches the bus pump: failures are
+logged at a limited rate and counted in ``stats()``.
 
 Grows indefinitely for now (retention config arrives with the search UI). Rollups
 are rebuilt on a coarse cadence so query stays fast without paying O(N) per flush.
-Qt-free. Scalar only this slice (traces ride in with the trace-epoch work).
+Qt-free.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
+from collections import deque
 
 import numpy as np
 
 from ..core.reading import scalar_value
 from ..core.trace import Trace
 
+log = logging.getLogger(__name__)
+
 _CHUNK = 4096            # samples buffered per source before a flush
-_INTERVAL = 2.0         # …or this many seconds, whichever first (bounds crash loss:
-#                         the durable store is now the sole crash-safe write path)
-_ROLLUP_EVERY = 50_000  # rebuild a source's rollup pyramid every N new samples
+_INTERVAL = 2.0         # …or once its oldest unflushed sample is this many seconds
+#                         old, whichever first. The fd-store-flush thread enforces
+#                         the age rule for quiet sources too, so while the store
+#                         accepts writes a crash loses at most about this window
+#                         (the durable store is the sole crash-safe write path)
+_ROLLUP_EVERY = 50_000  # rebuild an epoch's rollup pyramid every N new samples
+_MAX_PENDING = 500_000  # unflushed scalar samples kept per source (store failing)
+_MAX_PENDING_SCANS = 256  # unflushed trace scans kept per source (store failing)
+_BACKOFF_MAX = 30.0     # seconds: cap of the per-source retry backoff (1, 2, 4 … s)
 
 
 class StoreWriter:
     def __init__(self, store, chunk=_CHUNK, flush_interval=_INTERVAL,
-                 rollup_every=_ROLLUP_EVERY):
+                 rollup_every=_ROLLUP_EVERY, *, clock=time.monotonic,
+                 max_pending=_MAX_PENDING, max_pending_scans=_MAX_PENDING_SCANS):
         self.store = store
         self._chunk = chunk
         self._interval = flush_interval
         self._rollup_every = rollup_every
-        self._buf: dict = {}            # key -> ([t...], [v...])
+        self._clock = clock             # monotonic seconds: flush age + retry backoff
+        self._max_pending = max(1, int(max_pending))
+        self._max_scans = max(1, int(max_pending_scans))
+        # Pending (unflushed) data, per source key, oldest first. A scalar segment is
+        # [epoch, deque(t), deque(v)]: a key's samples go to its last segment while
+        # the epoch is unchanged, so a flush writes each segment to ITS epoch. A
+        # segment leaves the deque only once its append succeeded.
+        self._pend: dict = {}           # key -> deque of [epoch, deque(t), deque(v)]
+        self._tpend: dict = {}          # key -> deque of (epoch, t, x, y) scans
+        self._oldest: dict = {}         # key -> clock time of its oldest unflushed sample
+        self._retry: dict = {}          # key -> (consecutive failures, next attempt time)
+        self._dropping: set = set()     # keys in a cap-drop episode (logged once each)
         self._known: set = set()        # sources declared in the store
-        self._last_flush: dict = {}     # key -> monotonic seconds
-        self._since_rollup: dict = {}   # key -> samples appended since last rollup
+        self._written: set = set()      # (key, epoch) scalar epochs appended to
+        self._since_rollup: dict = {}   # (key, epoch) -> samples appended since rollup
         self._trace_x: dict = {}        # key -> last axis seen (for epoch rolling)
         self._trace_gen: dict = {}      # key -> axis generation (epoch suffix)
         self._device_records: dict = {}  # device_id -> merged provenance snapshot (pushed
         #                                  from the GUI thread; captured at flush time)
         self._device_written: dict = {}  # device_id -> last snapshot persisted (to diff)
+        # Counters for stats(). errors: failed store appends plus readings feed()
+        # could not ingest; dropped: samples/scans discarded by the pending cap.
+        # skipped_failed, clock_steps and ooo_dropped are reserved for a failed-reading
+        # filter and a clock-step policy in _ingest; nothing increments them yet.
+        self.errors = 0
+        self.dropped = 0
+        self.skipped_failed = 0
+        self.clock_steps = 0
+        self.ooo_dropped = 0
+        self.rollup_errors = 0          # failed finalize_rollups (rollup worker / stop)
+        self._bad_readings = 0          # feed() ingest failures (rate-limits their log)
         # `feed` runs on the writer's own bus pump thread (DESIGN §21.2), but
-        # `flush_all` is also a cross-thread entry point — Stop-Recording calls it
-        # from the GUI thread while the pump is live. This lock guards the pending
-        # buffer so those never race (held only around buffer + append, never on
-        # the per-reading hot path beyond a cheap append).
+        # `flush_all` is also a cross-thread entry point (Stop-Recording's export
+        # task calls it while the pump is live), and so is the fd-store-flush
+        # thread's `flush_due`. This lock guards the pending buffers and is held
+        # across the store appends, so one key's segments are written in order by
+        # exactly one thread at a time.
         self._buflock = threading.RLock()
         self._unsub = None
+        self._flush_stop = threading.Event()
+        self._flusher = None            # fd-store-flush: flush_due() on a timer
         # Rollup rebuilds are O(epoch) and grow all session — they must never run on
         # the pump thread (feed() can't drain during one → the store-writer backlog).
-        # A dedicated worker drains this queue; the pump only enqueues.
+        # A dedicated worker drains this queue of (key, epoch); the pump only enqueues.
         self._rollup_due: list = []
         self._rollup_cv = threading.Condition()
         self._rollup_stop = False
@@ -66,9 +111,9 @@ class StoreWriter:
     # -- device provenance (snapshot pushed from the GUI thread) -------------
     def set_device_records(self, records: dict) -> None:
         """Latest merged provenance per device (id -> {fields}). Built on the GUI
-        thread from descriptors + user metadata; persisted alongside the data on the
-        engine thread at the next flush (so writes stay single-threaded). A single
-        reference swap — safe to call concurrently with feed()."""
+        thread from descriptors + user metadata; persisted alongside the data at the
+        source's next flush (under the writer's buffer lock, so store writes stay
+        serialized). A single reference swap — safe to call concurrently with feed()."""
         self._device_records = {str(k): dict(v or {}) for k, v in (records or {}).items()}
 
     def _capture_device(self, key, t: float) -> None:
@@ -99,6 +144,11 @@ class StoreWriter:
         if self._unsub is None:
             self._unsub = engine.subscribe(self.feed, thread="worker",
                                            mode="lossless", name="store-writer")
+        if self._flusher is None:       # flushes quiet sources (no reading → no
+            self._flush_stop.clear()    # flush from feed) once they are due
+            self._flusher = threading.Thread(target=self._flush_loop,
+                                             name="fd-store-flush", daemon=True)
+            self._flusher.start()
 
     def stop(self) -> None:
         if self._unsub is not None:
@@ -108,44 +158,100 @@ class StoreWriter:
             else:                       # self-sufficient regardless of shutdown order
                 self._unsub()
             self._unsub = None
+        self._flush_stop.set()          # retire the periodic flusher
+        if self._flusher is not None:
+            self._flusher.join(timeout=10.0)
+            self._flusher = None
         with self._rollup_cv:           # drain + retire the rollup worker
             self._rollup_stop = True
             self._rollup_cv.notify()
         if self._rollup_thread is not None:
             self._rollup_thread.join(timeout=10.0)
             self._rollup_thread = None
-        self.flush_all()                # caller thread; race-free (pump is joined,
-        for key in list(self._known):   # ZarrStore serializes behind its RLock)
-            self._rollup(key)           # final rollups for fast historic query
+        failed = self.flush_all()       # caller thread; race-free (pump is joined,
+        if failed:                      # ZarrStore serializes behind its RLock)
+            log.error("store writer: %d source(s) could not be written at stop; "
+                      "their unflushed data is lost: %s", len(failed), ", ".join(failed))
+        for key, ep in sorted(self._written):
+            self._rollup(key, ep)       # final rollups for fast historic query
 
-    # -- ingest (the writer's own bus pump thread; flush_all may cross in) ----
+    def _flush_loop(self) -> None:
+        period = min(max(0.05, self._interval / 4), threading.TIMEOUT_MAX)
+        while not self._flush_stop.wait(period):
+            try:
+                self.flush_due()
+            except Exception:                    # noqa: BLE001 — keep flushing
+                log.exception("store writer: periodic flush failed")
+
+    # -- ingest (the writer's own bus pump thread; flush_all/flush_due cross in)
     def feed(self, batch) -> None:
-        now = time.monotonic()
+        """Buffer (and flush when due) a batch of readings. Never raises: a reading
+        that cannot be ingested is counted in ``errors`` and logged at a limited
+        rate, and a store failure only holds back its own source."""
         with self._buflock:
+            now = self._clock()
             for r in batch:
-                if getattr(r, "partial", False):
-                    continue                     # preview frame — only complete scans
-                v = r.value
-                if isinstance(v, Trace):
-                    self._feed_trace(r.key, r.t, v)
-                    continue
-                v = scalar_value(v)              # bool → 0/1; numpy scalars → float
-                if v is None:
-                    continue                     # complex/text/image/timedelta: no scalar
-                if not np.isfinite(v):
-                    continue                     # a failed read (devices emit NaN with
-                #                                  status≠0) is NOT data: NaN in `v` poisons
-                #                                  min/max rollup buckets, and the RAM tier
-                #                                  already drops these — absence (a coverage
-                #                                  gap) is the one representation of "no data"
-                tb, vb = self._buf.setdefault(r.key, ([], []))
-                tb.append(float(r.t))
-                vb.append(float(v))
-                if len(tb) >= self._chunk or \
-                        now - self._last_flush.get(r.key, 0.0) > self._interval:
-                    self._flush(r.key)
+                try:
+                    self._ingest(r, now)
+                except Exception:                # noqa: BLE001 — backstop for bad readings
+                    self.errors += 1
+                    self._bad_readings += 1
+                    if self._bad_readings == 1 or self._bad_readings % 100 == 0:
+                        log.exception("store writer: could not ingest a reading of %r "
+                                      "(x%d)", getattr(r, "key", "?"), self._bad_readings)
 
-    def _feed_trace(self, key, t, trace) -> None:
+    def _ingest(self, r, now) -> None:
+        if getattr(r, "partial", False):
+            return                               # preview frame — only complete scans
+        v = r.value
+        if isinstance(v, Trace):
+            self._feed_trace(r.key, r.t, v, now)
+            return
+        v = scalar_value(v)                      # bool → 0/1; numpy scalars → float
+        if v is None:
+            return                               # complex/text/image/timedelta: no scalar
+        if not np.isfinite(v):
+            return                               # a failed read (devices emit NaN with
+        #                                          status≠0) is NOT data: NaN in `v` poisons
+        #                                          min/max rollup buckets, and the RAM tier
+        #                                          already drops these — absence (a coverage
+        #                                          gap) is the one representation of "no data"
+        key, t, ep = r.key, float(r.t), self._epoch
+        dq = self._pend.get(key)
+        if dq is None:
+            dq = self._pend[key] = deque()
+        if not dq or dq[-1][0] != ep:
+            dq.append([ep, deque(), deque()])    # a new epoch starts a new segment
+        seg = dq[-1]
+        seg[1].append(t)
+        seg[2].append(v)
+        self._oldest.setdefault(key, now)
+        pending = len(seg[1]) if len(dq) == 1 else sum(len(s[1]) for s in dq)
+        if pending > self._max_pending:
+            pending = self._drop_oldest(key, dq, pending - self._max_pending)
+        if pending >= self._chunk or now - self._oldest[key] >= self._interval:
+            self._flush_key(key, now)
+
+    def _drop_oldest(self, key, dq, over) -> int:
+        """Drop ``key``'s ``over`` oldest pending samples to hold it at max_pending
+        (only reachable while its appends keep failing); returns the pending count."""
+        if key not in self._dropping:
+            self._dropping.add(key)
+            log.error("store writer: %r cannot be written and holds %d unflushed "
+                      "samples; dropping the oldest until it recovers", key, self._max_pending)
+        self.dropped += over
+        while over > 0:
+            _ep, tb, vb = dq[0]
+            k = min(over, len(tb))
+            for _ in range(k):
+                tb.popleft()
+                vb.popleft()
+            over -= k
+            if not tb:
+                dq.popleft()
+        return self._max_pending
+
+    def _feed_trace(self, key, t, trace, now) -> None:
         x = np.asarray(trace.x, dtype="f8")
         if len(x) == 0:
             return
@@ -158,42 +264,117 @@ class StoreWriter:
                 or not np.allclose(last, x, rtol=1e-4, atol=1e-6):
             self._trace_gen[key] = self._trace_gen.get(key, -1) + 1   # axis change
             self._trace_x[key] = x
-        if key not in self._known:
-            self.store.add_source(key, name=key, dtype="trace")
-            self._known.add(key)
-        self._capture_device(key, t)                 # provenance alongside the data
-        self.store.append_trace(key, t, x, trace.y,
-                                epoch=f"{self._epoch}__t{self._trace_gen[key]}")
+        dq = self._tpend.get(key)
+        if dq is None:
+            dq = self._tpend[key] = deque()
+        dq.append((f"{self._epoch}__t{self._trace_gen[key]}", float(t), x,
+                   np.asarray(trace.y, dtype="f8")))
+        if len(dq) > self._max_scans:            # only while its appends keep failing
+            if key not in self._dropping:
+                self._dropping.add(key)
+                log.error("store writer: %r cannot be written and holds %d unflushed "
+                          "scans; dropping the oldest until it recovers", key, self._max_scans)
+            while len(dq) > self._max_scans:
+                dq.popleft()
+                self.dropped += 1
+        self._flush_trace_key(key, now)
 
     # -- internals (call with _buflock held) ---------------------------------
-    def _flush(self, key) -> None:
-        tb, vb = self._buf.get(key, ([], []))
-        if not tb:
-            return
-        if key not in self._known:
-            self.store.add_source(key, name=key)
-            self._known.add(key)
-        self._capture_device(key, tb[0])             # provenance alongside the data
-        self.store.append(key, np.asarray(tb, dtype="f8"),
-                          np.asarray(vb, dtype="f8"), epoch=self._epoch)
-        n = len(tb)
-        tb.clear()
-        vb.clear()
-        self._last_flush[key] = time.monotonic()
-        self._since_rollup[key] = self._since_rollup.get(key, 0) + n
-        if self._since_rollup[key] >= self._rollup_every:
-            self._since_rollup[key] = 0
-            self._queue_rollup(key)              # O(epoch) work → the rollup worker,
-            #                                      NEVER inline on the pump thread
+    def _backing_off(self, key, now) -> bool:
+        st = self._retry.get(key)
+        return st is not None and now < st[1]
 
-    def _queue_rollup(self, key) -> None:
-        if self._rollup_thread is None:
-            self._rollup_thread = threading.Thread(
-                target=self._rollup_loop, name="fd-rollup", daemon=True)
-            self._rollup_thread.start()
+    def _failed(self, key, now, what) -> None:
+        """Book a failed append of ``key``: back off min(30, 2**(k-1)) s after the
+        k-th consecutive failure; log the first and every 100th. ``k`` grows
+        without bound; the exponent is clamped before the power is taken
+        (2.0 ** 1024 overflows a float), so the delay stays capped at 30 s."""
+        k = self._retry.get(key, (0, 0.0))[0] + 1
+        self._retry[key] = (k, now + min(_BACKOFF_MAX, 2.0 ** min(k - 1, 16)))
+        self.errors += 1
+        if k == 1 or k % 100 == 0:
+            log.warning("store writer: %s of %r failed (x%d in a row); its data stays "
+                        "pending and is retried with backoff", what, key, k,
+                        exc_info=True)
+
+    def _recovered(self, key) -> None:
+        self._dropping.discard(key)
+        st = self._retry.pop(key, None)
+        if st is not None:
+            log.info("store writer: %r recovered after %d failed append(s)", key, st[0])
+
+    def _flush_key(self, key, now, force=False) -> bool:
+        """Append ``key``'s pending segments, oldest first, each to its own epoch.
+        Returns True when nothing is left pending. While the key backs off after
+        a failure this is a no-op returning False, unless ``force``. A failed
+        append keeps its segment (and everything after it) for the next attempt;
+        the store's commit-n-last append makes that retry exact."""
+        dq = self._pend.get(key)
+        if not dq:
+            return True
+        if not force and self._backing_off(key, now):
+            return False
+        while dq:
+            ep, tb, vb = dq[0]
+            try:
+                if key not in self._known:
+                    self.store.add_source(key, name=key)
+                    self._known.add(key)
+                self._capture_device(key, tb[0])     # provenance alongside the data
+                self.store.append(key, np.fromiter(tb, dtype="f8", count=len(tb)),
+                                  np.fromiter(vb, dtype="f8", count=len(vb)), epoch=ep)
+            except Exception:                        # noqa: BLE001 — isolate this key
+                self._failed(key, now, "append")
+                return False
+            dq.popleft()
+            self._wrote(key, ep, len(tb))
+        self._oldest.pop(key, None)
+        self._recovered(key)
+        return True
+
+    def _flush_trace_key(self, key, now, force=False) -> bool:
+        """Append ``key``'s pending scans in order; the same contract as _flush_key."""
+        dq = self._tpend.get(key)
+        if not dq:
+            return True
+        if not force and self._backing_off(key, now):
+            return False
+        while dq:
+            ep, t, x, y = dq[0]
+            try:
+                if key not in self._known:
+                    self.store.add_source(key, name=key, dtype="trace")
+                    self._known.add(key)
+                self._capture_device(key, t)         # provenance alongside the data
+                self.store.append_trace(key, t, x, y, epoch=ep)
+            except Exception:                        # noqa: BLE001 — isolate this key
+                self._failed(key, now, "scan append")
+                return False
+            dq.popleft()
+        self._recovered(key)
+        return True
+
+    def _wrote(self, key, ep, n) -> None:
+        """Rollup bookkeeping after ``n`` samples landed in scalar epoch ``ep``."""
+        bk = (key, ep)
+        self._written.add(bk)
+        c = self._since_rollup.get(bk, 0) + n
+        if c >= self._rollup_every:
+            c = 0
+            self._queue_rollup(bk)               # O(epoch) work → the rollup worker,
+            #                                      NEVER inline on the pump thread
+        self._since_rollup[bk] = c
+
+    def _queue_rollup(self, bk) -> None:
         with self._rollup_cv:
-            if key not in self._rollup_due:
-                self._rollup_due.append(key)
+            if self._rollup_stop:
+                return                           # stop() finalizes every written epoch
+            if self._rollup_thread is None:
+                self._rollup_thread = threading.Thread(
+                    target=self._rollup_loop, name="fd-rollup", daemon=True)
+                self._rollup_thread.start()
+            if bk not in self._rollup_due:
+                self._rollup_due.append(bk)
             self._rollup_cv.notify()
 
     def _rollup_loop(self) -> None:
@@ -202,19 +383,63 @@ class StoreWriter:
                 while not self._rollup_due and not self._rollup_stop:
                     self._rollup_cv.wait()
                 if self._rollup_due:
-                    key = self._rollup_due.pop(0)
+                    key, ep = self._rollup_due.pop(0)
                 else:                            # stopping and fully drained
                     return
-            self._rollup(key)
+            self._rollup(key, ep)
 
-    def _rollup(self, key) -> None:
+    def _rollup(self, key, epoch) -> None:
+        """Rebuild one scalar epoch's rollups. A failure only costs query speed
+        (query falls back to raw-bucketing); it is counted and logged."""
         try:
-            self.store.finalize_rollups(key, self._epoch)
-            self._since_rollup[key] = 0
-        except Exception:
-            pass                                 # query falls back to raw-bucketing
+            self.store.finalize_rollups(key, epoch)
+        except Exception:                        # noqa: BLE001 — never kill the worker
+            self.rollup_errors += 1
+            log.warning("store writer: rollup of %r epoch %r failed (x%d)", key, epoch,
+                        self.rollup_errors, exc_info=self.rollup_errors == 1)
 
-    def flush_all(self) -> None:
+    # -- cross-thread entry points -------------------------------------------
+    def flush_due(self, now=None) -> None:
+        """Flush every key whose oldest pending sample is at least flush_interval
+        old, and retry every key with pending scans (both respect the backoff).
+        Run by the fd-store-flush thread, so a quiet source's tail is persisted
+        without waiting for its next reading."""
         with self._buflock:
-            for key in list(self._buf):
-                self._flush(key)
+            now = self._clock() if now is None else now
+            for key, t0 in list(self._oldest.items()):
+                if now - t0 >= self._interval:
+                    self._flush_key(key, now)
+            for key, dq in list(self._tpend.items()):
+                if dq:
+                    self._flush_trace_key(key, now)
+
+    def flush_all(self) -> list:
+        """Write everything pending now, ignoring the backoff. Tries EVERY key and
+        never raises; returns the keys that still could not be written (their
+        data stays pending)."""
+        failed = []
+        with self._buflock:
+            now = self._clock()
+            for key in list(self._pend):
+                if not self._flush_key(key, now, force=True):
+                    failed.append(key)
+            for key in list(self._tpend):
+                if not self._flush_trace_key(key, now, force=True) and key not in failed:
+                    failed.append(key)
+        return failed
+
+    def stats(self) -> dict:
+        """Diagnostics: pending samples/scans, the keys currently failing, and the
+        counters. Store errors are counted here, not in the bus pump's stats."""
+        with self._buflock:
+            return {
+                "pending": sum(len(seg[1]) for dq in self._pend.values() for seg in dq),
+                "pending_scans": sum(len(dq) for dq in self._tpend.values()),
+                "failing_keys": sorted(self._retry),
+                "errors": self.errors,
+                "dropped": self.dropped,
+                "skipped_failed": self.skipped_failed,
+                "clock_steps": self.clock_steps,
+                "ooo_dropped": self.ooo_dropped,
+                "rollup_errors": self.rollup_errors,
+            }

@@ -1,12 +1,23 @@
-"""StoreWriter robustness: what the durable write path accepts and refuses.
+"""StoreWriter robustness: what the durable write path accepts and refuses, and
+how it survives a failing store.
 
 Qt-free (numpy + zarr). Readings are fed straight into `StoreWriter.feed` (the
 bus pump's entry point), then `flush_all` and read back from the ZarrStore.
+Store failures are injected with `FlakyStore` (a proxy whose append /
+append_trace raise for chosen keys) or `faults.flaky_array_setitem` (a real
+zarr write fault); time is a `faults.FakeClock` passed in as the writer's clock.
 """
 
-import numpy as np
+import errno
+import logging
+import time
 
+import numpy as np
+from faults import FakeClock, flaky_array_setitem, zarr_epoch
+
+from ferrodac.core.bus import Bus
 from ferrodac.core.reading import Reading
+from ferrodac.core.trace import Trace
 from ferrodac.store import StoreWriter, ZarrStore
 
 T0 = 1_700_000_000.0
@@ -60,3 +71,303 @@ def test_unconvertible_reals_skipped_without_dropping_the_batch(tmp_path):
     for key in ("d/td", "d/big"):
         t, _v = store.read_raw(key, T0 - 1, T0 + 10)
         assert len(t) == 0, key
+
+
+def test_bad_reading_is_isolated_from_its_batch(tmp_path):
+    """feed()'s per-reading backstop: a reading that fails to ingest for a reason
+    other than the store (here a timestamp float() refuses) is counted and
+    skipped; it neither raises out of feed() (the bus pump would drop the rest
+    of the batch for every source) nor holds back the readings after it."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, clock=FakeClock())
+    w.feed([Reading("d", "a", T0, 1.0),
+            Reading("d", "bad", "not-a-time", 1.0),      # float(r.t) raises ValueError
+            Reading("d", "b", T0 + 1, 2.0)])
+    assert w.flush_all() == []
+    assert _rows(store, "d/a") == ([T0], [1.0])
+    assert _rows(store, "d/b") == ([T0 + 1], [2.0])
+    assert "d/bad" not in store.sources()
+    st = w.stats()
+    assert st["errors"] == 1 and st["pending"] == 0 and st["failing_keys"] == []
+
+
+# -- a failing store -------------------------------------------------------------
+class FlakyStore:
+    """A real ZarrStore whose ``append`` / ``append_trace`` raise ``OSError`` for
+    chosen keys: ``fail[key] = n`` fails that key's next n appends (``-1``: every
+    one until healed with ``fail[key] = 0``); ``trace_fail`` does the same for
+    scans. A failing call writes nothing. ``calls`` logs every (method, key) and
+    ``finalized`` every finalize_rollups (key, epoch). Anything else is the real
+    store's."""
+
+    def __init__(self, inner, fail=None, trace_fail=None):
+        self.inner = inner
+        self.fail = dict(fail or {})
+        self.trace_fail = dict(trace_fail or {})
+        self.calls: list = []
+        self.finalized: list = []
+
+    @staticmethod
+    def _take(table, key) -> None:
+        left = table.get(key, 0)
+        if left:
+            if left > 0:
+                table[key] = left - 1
+            raise OSError(errno.EIO, "I/O error")
+
+    def append(self, key, t, v, epoch=None):
+        self.calls.append(("append", key))
+        self._take(self.fail, key)
+        return self.inner.append(key, t, v, epoch=epoch)
+
+    def append_trace(self, key, t, x, y, epoch):
+        self.calls.append(("append_trace", key))
+        self._take(self.trace_fail, key)
+        return self.inner.append_trace(key, t, x, y, epoch=epoch)
+
+    def finalize_rollups(self, key, epoch=None):
+        self.finalized.append((key, epoch))
+        return self.inner.finalize_rollups(key, epoch)
+
+    def __getattr__(self, name):
+        if name == "inner":                      # not set yet: no recursion
+            raise AttributeError(name)
+        return getattr(self.inner, name)
+
+
+def _flaky(tmp_path, **kw):
+    inner = ZarrStore(str(tmp_path / "store.zarr"))
+    return inner, FlakyStore(inner, **kw)
+
+
+def _rows(store, key):
+    t, v = store.read_raw(key, T0 - 1e6, T0 + 1e6)
+    return t.tolist(), v.tolist()
+
+
+def _scalars(key, ts, vs=None):
+    dev, src = key.split("/", 1)
+    vs = ts if vs is None else vs
+    return [Reading(dev, src, T0 + float(a), float(b)) for a, b in zip(ts, vs, strict=True)]
+
+
+def test_failing_key_does_not_drop_other_sources(tmp_path):
+    """One source's failed append neither escapes feed() (the bus pump would drop
+    the rest of the batch for every source) nor holds back the others; the
+    failed samples stay buffered and land exactly once, in order."""
+    inner, fs = _flaky(tmp_path, fail={"d/a": 1})
+    w = StoreWriter(fs, chunk=1, clock=FakeClock())
+    batch = _scalars("d/a", range(5)) + _scalars("d/b", range(5)) + _scalars("d/c", range(5))
+    w.feed(batch)
+    want = [T0 + i for i in range(5)]
+    assert _rows(inner, "d/b")[0] == want
+    assert _rows(inner, "d/c")[0] == want
+    assert _rows(inner, "d/a")[0] == []
+    st = w.stats()
+    assert st["errors"] == 1 and st["failing_keys"] == ["d/a"] and st["pending"] == 5
+    assert w.flush_all() == []
+    t, v = _rows(inner, "d/a")
+    assert t == want and v == [0.0, 1.0, 2.0, 3.0, 4.0]
+    assert w.stats()["failing_keys"] == [] and w.stats()["pending"] == 0
+
+
+def test_failed_flush_retry_has_no_zeros_or_duplicates(monkeypatch, tmp_path):
+    """A real zarr write fault (the epoch's v array) through the writer: the
+    retry rewrites the same cells from the committed n, so the store holds the
+    inputs exactly: no fill-value zeros, no duplicated rows."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, chunk=5, flush_interval=1e9, clock=FakeClock())
+    ts = np.arange(15, dtype="f8")
+    vs = 1.0 + ts
+    fault = flaky_array_setitem(monkeypatch, "/v", times=1)
+    for i in range(3):
+        w.feed(_scalars("d/a", ts[5 * i:5 * i + 5], vs[5 * i:5 * i + 5]))
+    assert fault.raised == 1 and w.stats()["errors"] == 1
+    assert w.flush_all() == []
+    t, v = _rows(store, "d/a")
+    assert t == (T0 + ts).tolist() and v == vs.tolist()
+    eg = zarr_epoch(tmp_path / "store.zarr", "d/a", w._epoch)
+    assert int(eg.attrs["n"]) == 15 and eg["v"].shape[0] == 15
+
+
+def test_backoff_limits_retry_rate(tmp_path):
+    """Under a persistent failure the key is retried with exponential backoff
+    (1, 2, 4, 8 s ...), not on every reading: 100 batches over 10 s of fake time
+    make a handful of append attempts, not 100."""
+    _inner, fs = _flaky(tmp_path, fail={"d/a": -1})
+    clock = FakeClock()
+    w = StoreWriter(fs, chunk=1, clock=clock)
+    for i in range(100):
+        w.feed(_scalars("d/a", [i]))
+        clock.advance(0.1)
+    attempts = fs.calls.count(("append", "d/a"))
+    assert 3 <= attempts <= 7, attempts
+    st = w.stats()
+    assert st["errors"] == attempts and st["pending"] == 100 and st["failing_keys"] == ["d/a"]
+
+
+def test_flush_due_respects_backoff(tmp_path):
+    """The fd-store-flush thread's flush_due() honours a failing key's backoff:
+    once a quiet key is due it is retried at the backoff rate (1, 2, 4 s ...),
+    not on every periodic call. 100 calls over 10 s of fake time make a handful
+    of attempts per key; a forced flush would make one per call."""
+    x = np.linspace(1.0, 50.0, 16)
+    _inner, fs = _flaky(tmp_path, fail={"d/a": -1}, trace_fail={"d/spec": -1})
+    clock = FakeClock()
+    w = StoreWriter(fs, flush_interval=2.0, clock=clock)
+    w.feed(_scalars("d/a", [0]) + [Reading("d", "spec", T0, Trace(x=x, y=np.ones(16)))])
+    for _ in range(100):
+        clock.advance(0.1)
+        w.flush_due()
+    scalar = fs.calls.count(("append", "d/a"))
+    scans = fs.calls.count(("append_trace", "d/spec"))
+    assert 3 <= scalar <= 6, scalar              # due at 2 s, then 3, 5, 9 s
+    assert 3 <= scans <= 6, scans                # inline at 0 s, then 1, 3, 7 s
+    st = w.stats()
+    assert st["pending"] == 1 and st["pending_scans"] == 1
+    assert st["failing_keys"] == ["d/a", "d/spec"] and st["errors"] == scalar + scans
+
+
+def test_backoff_survives_unbounded_consecutive_failures(tmp_path):
+    """The failure count grows without bound under a store that never heals, but
+    the backoff delay stays capped at 30 s: 2.0 ** (k - 1) overflows a float at
+    k = 1025, which must not raise out of flush_all()/stop() nor defeat the
+    backoff (an append attempt on every reading)."""
+    _inner, fs = _flaky(tmp_path, fail={"d/a": -1})
+    w = StoreWriter(fs, chunk=1, clock=FakeClock())
+    w.feed(_scalars("d/a", [0]))                          # first failure, inline
+    for _ in range(1100):
+        assert w.flush_all() == ["d/a"]                   # forced: one retry each
+    attempts = fs.calls.count(("append", "d/a"))
+    assert attempts == 1101
+    st = w.stats()
+    assert st["failing_keys"] == ["d/a"] and st["errors"] == attempts
+    w.feed(_scalars("d/a", [1]))                          # same fake instant
+    assert fs.calls.count(("append", "d/a")) == attempts  # the backoff still holds
+    assert w.stats()["pending"] == 2
+    w.stop()
+
+
+def test_pending_cap_drops_oldest_and_counts(tmp_path, caplog):
+    """A source that cannot be written keeps at most max_pending samples: the
+    oldest are dropped and counted, with one error logged for the episode; once
+    the store heals, the newest max_pending land."""
+    inner, fs = _flaky(tmp_path, fail={"d/a": -1})
+    w = StoreWriter(fs, chunk=1, clock=FakeClock(), max_pending=100)
+    with caplog.at_level(logging.WARNING, logger="ferrodac.store.writer"):
+        for i in range(250):
+            w.feed(_scalars("d/a", [i]))
+    st = w.stats()
+    assert st["dropped"] == 150 and st["pending"] == 100
+    drops = [r for r in caplog.records if r.levelno >= logging.ERROR and "dropping" in r.getMessage()]
+    assert len(drops) == 1
+    fs.fail["d/a"] = 0                                    # the store heals
+    assert w.flush_all() == []
+    t, v = _rows(inner, "d/a")
+    assert t == [T0 + i for i in range(150, 250)]
+    assert v == [float(i) for i in range(150, 250)]
+
+
+def test_quiet_source_flushed_by_flush_due(tmp_path):
+    """A source that goes quiet below the chunk size is still persisted once its
+    oldest unflushed sample is flush_interval old: flush_due() needs no new reading."""
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    clock = FakeClock()
+    w = StoreWriter(store, flush_interval=2.0, clock=clock)
+    w.feed(_scalars("d/a", [0, 1, 2]))
+    w.flush_due()
+    assert _rows(store, "d/a")[0] == []                   # younger than the interval
+    clock.advance(2.1)
+    w.flush_due()
+    assert _rows(store, "d/a")[0] == [T0, T0 + 1, T0 + 2]
+
+
+def test_flusher_thread_flushes_quiet_source(tmp_path):
+    """attach() starts the fd-store-flush thread: a quiet source's tail reaches
+    the store on the interval without flush_all() or stop()."""
+
+    class _Eng:                                  # duck-typed engine: subscribe only
+        def __init__(self):
+            self.bus = Bus()
+
+        def subscribe(self, sink, **kw):
+            return self.bus.subscribe(sink, **kw)
+
+    eng = _Eng()
+    store = ZarrStore(str(tmp_path / "store.zarr"))
+    w = StoreWriter(store, flush_interval=0.05)
+    w.attach(eng)
+    try:
+        for r in _scalars("d/a", [0, 1, 2]):
+            eng.bus.publish(r)
+        eng.bus.drain()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and len(_rows(store, "d/a")[0]) < 3:
+            time.sleep(0.02)
+        assert _rows(store, "d/a")[0] == [T0, T0 + 1, T0 + 2]
+    finally:
+        w.stop()
+    assert w._flusher is None
+
+
+def test_flush_all_tries_every_key_and_returns_failures(tmp_path):
+    """flush_all() never stops at (or raises for) a failing key: it attempts every
+    key and returns the ones that could not be written."""
+    inner, fs = _flaky(tmp_path, fail={"d/a": -1})
+    w = StoreWriter(fs, clock=FakeClock())
+    w.feed(_scalars("d/a", [0, 1]) + _scalars("d/b", [0, 1]))
+    assert w.flush_all() == ["d/a"]
+    assert _rows(inner, "d/b")[0] == [T0, T0 + 1]
+    assert w.stats()["pending"] == 2                      # a's samples are kept
+    fs.fail["d/a"] = 0
+    assert w.flush_all() == []
+    assert _rows(inner, "d/a")[0] == [T0, T0 + 1]
+
+
+def test_trace_append_failure_keeps_scan_for_retry(tmp_path):
+    """A failed scan append no longer raises out of feed() and loses the scan: it
+    stays pending and is written, in order, by the next flush."""
+    inner, fs = _flaky(tmp_path, trace_fail={"d/spec": 1})
+    w = StoreWriter(fs, clock=FakeClock())
+    x = np.linspace(1.0, 50.0, 16)
+    w.feed([Reading("d", "spec", T0, Trace(x=x, y=np.full(16, 1.0)))])
+    st = w.stats()
+    assert st["pending_scans"] == 1 and st["failing_keys"] == ["d/spec"]
+    w.feed([Reading("d", "spec", T0 + 1, Trace(x=x, y=np.full(16, 2.0)))])  # backing off
+    assert inner.read_raw_trace("d/spec", T0 - 1, T0 + 10) == []
+    assert w.flush_all() == []
+    blocks = inner.read_raw_trace("d/spec", T0 - 1, T0 + 10)
+    assert len(blocks) == 1
+    bt, by, bx = blocks[0]
+    assert bt.tolist() == [T0, T0 + 1]
+    assert by[:, 0].tolist() == [1.0, 2.0]
+    np.testing.assert_array_equal(bx, x)
+    eg = zarr_epoch(tmp_path / "store.zarr", "d/spec", f"{w._epoch}__t0")
+    assert int(eg.attrs["n"]) == 2
+    assert w.stats()["pending_scans"] == 0 and w.stats()["failing_keys"] == []
+
+
+def test_stop_finalizes_every_written_epoch(tmp_path, caplog):
+    """stop() finalizes the rollups of every (key, epoch) this writer appended to,
+    not just the current session epoch of each key, and never runs the scalar
+    finalize on a trace key (its epochs are named <epoch>__t<gen>)."""
+    inner, fs = _flaky(tmp_path)
+    w = StoreWriter(fs, chunk=256, clock=FakeClock())
+    first = w._epoch
+    w.feed(_scalars("d/a", range(1000)) + _scalars("d/b", range(10)))
+    w.flush_all()
+    w._epoch = first + "-next"                   # a later epoch for the same keys
+    w.feed(_scalars("d/a", range(1000, 1100)))
+    x = np.linspace(1.0, 50.0, 16)
+    w.feed([Reading("d", "spec", T0 + i, Trace(x=x, y=np.full(16, float(i)))) for i in range(3)])
+    with caplog.at_level(logging.WARNING, logger="ferrodac.store.writer"):
+        w.stop()
+    assert w._written == {("d/a", first), ("d/b", first), ("d/a", first + "-next")}
+    assert sorted(fs.finalized) == sorted(w._written)     # nothing for the trace key
+    for key, ep in w._written:
+        a = zarr_epoch(tmp_path / "store.zarr", key, ep).attrs
+        assert a["dirty"] is False, (key, ep)
+    assert zarr_epoch(tmp_path / "store.zarr", "d/a", first).attrs["levels"] >= 1
+    assert not [r for r in caplog.records if r.name == "ferrodac.store.writer"]
+    assert w.stats()["rollup_errors"] == 0
+    assert len(inner.read_raw_trace("d/spec", T0 - 1, T0 + 10)[0][0]) == 3
