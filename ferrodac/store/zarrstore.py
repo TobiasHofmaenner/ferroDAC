@@ -26,6 +26,12 @@ and scan_nonmonotonic FLAG it with ``nonmono``, and every reader of a flagged
 epoch ignores the chunk index and the pyramid and reads a full-epoch time mask,
 sorted (correct, O(epoch) per read). Unflagged epochs are read by bisection.
 
+Readers filter epochs on an in-memory per-source INDEX of the epoch attrs (n,
+t0/t1, modality, levels, rolled_n, dirty, cidx, intervals, nonmono), loaded once
+per source per process and kept current by every epoch attrs write (see
+_epoch_index): a windowed read opens only the epochs that overlap its window, and
+reads them in time order (t0), never in listing order.
+
 Reads go through ``query`` (resolution-aware min/max envelope) and ``coverage``.
 The config/state stream is sparse, so it lives in the source's attrs as
 ``[[t, key, value], ...]`` — folded to "state at T" by ``config_at``.
@@ -65,6 +71,31 @@ from .intervals import GAP_K as _GAP_K
 from .intervals import split_intervals as _split_intervals
 
 log = logging.getLogger(__name__)
+
+# The epoch attrs a reader decides on, mirrored in memory per source (see
+# ZarrStore._epoch_index). A key absent from the attrs is absent from the mirror,
+# so meta.get(k, default) answers exactly as attrs.get(k, default) would.
+_EPOCH_META = ("n", "t0", "t1", "modality", "levels", "rolled_n", "dirty", "cidx",
+               "intervals", "nonmono")
+
+
+class _EpochReads:
+    """Array handles on ONE epoch for ONE read call (see ZarrStore._read_handles):
+    ``eg[name]`` serves the writer's cached handle when given one, else opens the
+    array straight by its store path on first use (one metadata read, no group
+    opened) and keeps it for the rest of this call only. Never cached on the
+    store: a reader-side handle cache would grow with every epoch ever read."""
+
+    __slots__ = ("_root", "_path", "_arrays")
+
+    def __init__(self, root, path: str, arrays: dict):
+        self._root, self._path, self._arrays = root, path, arrays
+
+    def __getitem__(self, name):
+        a = self._arrays.get(name)
+        if a is None:
+            a = self._arrays[name] = self._root[f"{self._path}/{name}"]
+        return a
 
 
 def _locked(fn):
@@ -107,9 +138,10 @@ class ZarrStore:
         self._handles: dict = {}         # (gname, epoch) -> (eg, t_array, data_array)
         #   append reopened the source group, epoch group and both arrays every flush
         #   (~6 metadata reads, each a sync→async round-trip); the writer is the only
-        #   mutator, so cached handles stay coherent (readers open their own). A handle
-        #   is cached only after a successful commit and dropped when a commit fails
-        #   (see _write_epoch_attrs), so its attrs always hold the committed n.
+        #   mutator, so cached handles stay coherent. Readers reuse them under the
+        #   lock (see _read_handles) and open any other epoch fresh, uncached. A
+        #   handle is cached only after a successful commit and dropped when a commit
+        #   fails (see _write_epoch_attrs), so its attrs always hold the committed n.
         self._dtype_cache: dict = {}     # source key -> dtype (immutable; lock-free
         #                                  serve — see source_dtype)
         self._cidx: dict = {}            # (gname, epoch) -> [first t of each chunk] —
@@ -119,6 +151,12 @@ class ZarrStore:
         #   with n — see _write_epoch_attrs): lets a windowed read bisect to the 1-2
         #   chunks it needs instead of decompressing the WHOLE t array (O(epoch) per
         #   read; the play tick reads per 50 ms).
+        self._emeta: dict = {}           # gname -> {epoch: meta} — the epoch attrs
+        #   readers filter on (_EPOCH_META), per source in listed order: loaded once
+        #   per source (_epoch_index), then maintained by _write_epoch_attrs, so a
+        #   windowed read opens only the epochs it overlaps (it used to open every
+        #   epoch group ever listed to test its t0/t1: O(epochs) metadata reads
+        #   per read, ~0.5 s per narrow query on a 300-epoch source).
         self._nonmono_warned: set = set()   # (gname, epoch) already warned about
         #   (one warning per epoch per process, also on a read-only store, where
         #   the flag cannot be written and detection repeats)
@@ -404,12 +442,17 @@ class ZarrStore:
         must use the writer's cached handle when one exists (a stale handle would
         silently drop keys the cached one wrote); otherwise ``eg_hint`` (a handle
         the caller opened under this lock) or a fresh open. On success the cached
-        handle is refreshed. On failure both the handle and the chunk-index mirror
-        (self._cidx) are DROPPED: zarr merged ``upd`` into the handle's in-memory
-        attrs before the failed save, so it would claim an uncommitted n; and the
-        save may have reached disk before raising, so the mirror may lag the
-        committed n. The next append reopens the epoch from disk and reloads n and
-        cidx together from its attrs."""
+        handle is refreshed and the written keys are merged into the source's epoch
+        index (self._emeta) when it is loaded; an epoch the index does not list (a
+        name listed by an earlier failed call, or before the index was loaded)
+        drops the source's index instead, so the next read reloads it from disk in
+        listed order. On failure the handle, the chunk-index mirror (self._cidx)
+        and the source's index are DROPPED: zarr merged ``upd`` into the handle's
+        in-memory attrs before the failed save, so it would claim an uncommitted
+        n; and the save may have reached disk before raising, so the mirrors may
+        lag the committed n. The next append reopens the epoch from disk and
+        reloads n and cidx together from its attrs; the next read reloads the
+        index."""
         hk = (self._gname(uuid), key)
         h = self._handles.get(hk)
         eg = h[0] if h is not None else (
@@ -419,10 +462,79 @@ class ZarrStore:
         except BaseException:
             self._handles.pop(hk, None)
             self._cidx.pop(hk, None)
+            self._emeta.pop(hk[0], None)
             raise
         if h is not None:
             self._handles[hk] = (eg, h[1], h[2])
+        idx = self._emeta.get(hk[0])
+        if idx is not None:
+            meta = idx.get(key)
+            if meta is None:
+                del self._emeta[hk[0]]
+            else:
+                meta.update((k, v) for k, v in upd.items() if k in _EPOCH_META)
         return eg
+
+    def _index_listed(self, uuid, key) -> None:
+        """An append just listed epoch ``key`` in its source's 'epochs' attr: give
+        it an (empty, uncommitted) entry in the source's index when that is loaded,
+        so the index keeps the listed order and its first commit fills it."""
+        idx = self._emeta.get(self._gname(uuid))
+        if idx is not None:
+            idx.setdefault(key, {})
+
+    def _epoch_index(self, uuid) -> dict:
+        """{epoch: meta} of one source, in listed order: the _EPOCH_META attrs of
+        every listed epoch that has a group (a dangling name is skipped). Loaded
+        on first use by one pass over the listed epochs (the writer's cached
+        handle, else one group open each), then served from memory and kept
+        current by _write_epoch_attrs, the funnel of every epoch attrs write. The
+        same staleness assumption as _epoch_n, _handles and _cidx: this object is
+        the only mutator of the store in the process. Raises KeyError for a source
+        the store does not hold (not cached: it may be added later). Call with
+        the lock held."""
+        gname = self._gname(uuid)
+        idx = self._emeta.get(gname)
+        if idx is None:
+            g = self._source(uuid)
+            idx = {}
+            for key in g.attrs.get("epochs", []):
+                h = self._handles.get((gname, key))
+                eg = h[0] if h is not None else self._open_epoch(g, key)
+                if eg is not None and key not in idx:
+                    a = eg.attrs.asdict()
+                    idx[key] = {k: a[k] for k in _EPOCH_META if k in a}
+            self._emeta[gname] = idx
+        return idx
+
+    def _overlapping(self, uuid, t0, t1, scalar: bool = True) -> list:
+        """[(epoch, meta)] of the source's epochs with committed rows of the
+        wanted modality (scalar, or trace when ``scalar`` is False) whose
+        [meta t0, meta t1] overlaps [t0, t1], sorted by meta t0 (stable: ties
+        keep the listed order). No group is opened once the index is loaded. []
+        for a source the store does not hold."""
+        try:
+            idx = self._epoch_index(uuid)
+        except KeyError:                             # source not in this store yet
+            return []
+        hits = [(k, m) for k, m in idx.items()
+                if self._committed_n(m) and (m.get("modality") != "trace") == scalar
+                and m["t1"] >= t0 and m["t0"] <= t1]
+        hits.sort(key=lambda km: km[1]["t0"])
+        return hits
+
+    def _read_handles(self, uuid, key) -> _EpochReads:
+        """Read access to one epoch's arrays for one read call: the writer's
+        cached t and data handles when it holds the epoch (the live epoch, which
+        the play tick reads every 50 ms; safe under the lock, which every append
+        holds while it resizes them), every other array opened fresh by path on
+        first use. Nothing is cached past the call. Callers bound every read by
+        the committed n of the epoch's index entry, never by an array's shape.
+        Call with the lock held."""
+        gname = self._gname(uuid)
+        h = self._handles.get((gname, key))
+        arrays = {} if h is None else {"t": h[1], str(h[2].path).rsplit("/", 1)[-1]: h[2]}
+        return _EpochReads(self.root, f"{gname}/{key}", arrays)
 
     def _repair_uncommitted(self, uuid, key, n0, arrays) -> int:
         """First open of an epoch in this process: cut its arrays back to the
@@ -544,6 +656,7 @@ class ZarrStore:
         if key not in epochs:                        # listed only once the group exists
             epochs.append(key)
             g.attrs["epochs"] = epochs
+            self._index_listed(uuid, key)
         self._mark_epoch_stale(uuid, key)            # coverage: this epoch only
         n0 = self._committed_n(eg.attrs)
         if h is None:
@@ -776,17 +889,14 @@ class ZarrStore:
     # -- read (the resolver tier protocol) -----------------------------------
     @_locked
     def has(self, uuid) -> bool:
-        """Does this store hold any data for the source? Cheap presence test (epoch attrs
-        only, no sample read) for Resolver.knows — a stored-vs-derived filter."""
+        """Does this store hold any data for the source? Cheap presence test (the
+        committed n in the epoch index: no group opened once it is loaded, no sample
+        read) for Resolver.knows — a stored-vs-derived filter."""
         try:
-            g = self._source(uuid)
+            idx = self._epoch_index(uuid)
         except KeyError:
             return False
-        for k in g.attrs.get("epochs", []):
-            eg = self._open_epoch(g, k)
-            if eg is not None and self._committed_n(eg.attrs):
-                return True
-        return False
+        return any(self._committed_n(m) for m in idx.values())
 
     @_locked
     def coverage(self, uuid) -> list:
@@ -800,11 +910,14 @@ class ZarrStore:
         of the source (the old whole-source invalidation forced exactly that on every
         2 s flush; this is called per play tick on the GUI thread and repeatedly by
         the prefetch worker — recomputing it every time hammered the store lock +
-        zarr sync and froze play, §21.2)."""
+        zarr sync and froze play, §21.2). Epochs come from the epoch index, in
+        listed order (a listed name with no group has none); a clean epoch's
+        cached intervals are served from the index without opening it."""
         c = self._cov_cache.get(uuid)
         if c is not None and not c["stale"]:
             return c["out"]
         try:
+            idx = self._epoch_index(uuid)
             g = self._source(uuid)
         except KeyError:                             # source not in this store yet
             return []
@@ -812,32 +925,30 @@ class ZarrStore:
         per = c["per"] if c is not None else {}
         stale = c["stale"] if c is not None else None
         out: list = []
-        for key in g.attrs.get("epochs", []):
+        for key, meta in idx.items():
             ivs = per.get(key)
             if ivs is None or (stale is not None and key in stale):
-                ivs = self._epoch_intervals(uuid, g, key, gap_k)
+                ivs = self._epoch_intervals(uuid, key, meta, gap_k)
                 per[key] = ivs
             out.extend(ivs)
         self._cov_cache[uuid] = {"out": out, "per": per, "stale": set()}
         return out
 
-    def _epoch_intervals(self, uuid, g, key, gap_k) -> list:
+    def _epoch_intervals(self, uuid, key, a, gap_k) -> list:
         """One epoch's contiguous-recording intervals (lock held via coverage()),
-        split from the committed rows [:n] only. A listed epoch with no group has
-        none. A flagged (nonmono) epoch is always split from its SORTED raw times
+        decided on its index entry ``a`` and split from the committed rows [:n]
+        only. A clean epoch's cached intervals are served without opening it. A
+        flagged (nonmono) epoch is always split from its SORTED raw times
         (O(epoch), no cached intervals). A full re-split of an unflagged epoch
         that finds times going backwards splits them sorted and flags the epoch,
         best-effort: on a read-only store the write fails and the detection
         repeats on the next re-split."""
-        eg = self._open_epoch(g, key)
-        if eg is None:
-            return []
-        a = eg.attrs
         n = self._committed_n(a)
         if not n:
             return []
         if a.get("nonmono"):
-            ivs = _split_intervals(np.sort(np.asarray(eg["t"][:n])), gap_k)
+            t = np.asarray(self._read_handles(uuid, key)["t"][:n])
+            ivs = _split_intervals(np.sort(t), gap_k)
             return [(float(s), float(e)) for s, e in ivs]
         # `intervals` is cached at finalize_rollups, but further append()s (dirty=True)
         # since the last rollup are NOT in it — trusting a stale `intervals` would under-
@@ -850,7 +961,7 @@ class ZarrStore:
         dirty = a.get("dirty", True)
         ivs = None if dirty else a.get("intervals")
         if ivs is None:                              # dirty, or legacy finalized → migrate
-            t = np.asarray(eg["t"][:n])
+            t = np.asarray(self._read_handles(uuid, key)["t"][:n])
             upd = self._detect_nonmono(uuid, key, a, t, "coverage")
             if upd:
                 t = np.sort(t)
@@ -859,7 +970,7 @@ class ZarrStore:
                 upd["intervals"] = [[s, e] for s, e in ivs]
             if upd:
                 try:
-                    self._write_epoch_attrs(uuid, key, upd, eg_hint=eg)
+                    self._write_epoch_attrs(uuid, key, upd)
                 except Exception:                    # read-only store → recompute next time
                     pass
         return [(float(s), float(e)) for s, e in ivs]
@@ -870,22 +981,12 @@ class ZarrStore:
         no downsampling** (the analysis path: downsampling would low-pass-filter
         the physics). Returns (t, v) in time order. The window bounds memory,
         except on a flagged (nonmono) epoch, whose whole t is read and masked.
-        `local_only` is accepted for a uniform store interface (a raw store has no
-        remote tier — it is always local); it is ignored here."""
-        try:
-            g = self._source(uuid)
-        except KeyError:                             # source not in this store yet
-            return np.array([]), np.array([])
+        Only the scalar epochs whose t0..t1 overlaps the window are opened (see
+        _overlapping). `local_only` is accepted for a uniform store interface (a
+        raw store has no remote tier — it is always local); it is ignored here."""
         ts, vs = [], []
-        for key in g.attrs.get("epochs", []):
-            eg = self._open_epoch(g, key)
-            if eg is None:                           # listed name, no group
-                continue
-            a = eg.attrs
-            if not a.get("n", 0) or a.get("modality") == "trace":   # scalar reader
-                continue
-            if a["t1"] < t0 or a["t0"] > t1:
-                continue
+        for key, a in self._overlapping(uuid, t0, t1, scalar=True):
+            eg = self._read_handles(uuid, key)
             if a.get("nonmono"):                     # times go backwards: sorted mask
                 tt, vv = self._masked_rows(eg, self._committed_n(a), "v", t0, t1)
                 if len(tt):
@@ -907,7 +1008,7 @@ class ZarrStore:
             return np.array([]), np.array([])
         t = np.concatenate(ts)
         v = np.concatenate(vs)
-        if len(ts) > 1:                              # epochs are ordered, but be safe
+        if len(ts) > 1:                              # epochs come by t0, but may overlap
             order = np.argsort(t, kind="stable")
             t, v = t[order], v[order]
         return t, v
@@ -915,7 +1016,8 @@ class ZarrStore:
     @staticmethod
     def _window_slice(a, chunk, t0, t1):
         """[lo, hi) sample-index bounds of the chunks whose time range can overlap
-        [t0, t1], from the epoch's per-chunk first-timestamp index ('cidx' attr).
+        [t0, t1], from the epoch's per-chunk first-timestamp index ('cidx' in its
+        index entry ``a``, the mirror of the epoch attrs).
         Falls back to the committed rows [0, n), a correct but slower full read,
         when the index is missing (an epoch written before it existed) or its
         length is not ceil(n/chunk) (damaged or misaligned: bisecting it would
@@ -982,6 +1084,7 @@ class ZarrStore:
         if epoch not in epochs:                      # listed only once the group exists
             epochs.append(epoch)
             g.attrs["epochs"] = epochs
+            self._index_listed(uuid, epoch)
         self._mark_epoch_stale(uuid, epoch)          # coverage: this epoch only
         n0 = self._committed_n(eg.attrs)
         if h is None:
@@ -1012,24 +1115,14 @@ class ZarrStore:
     @_locked
     def read_raw_trace(self, uuid, t0, t1, local_only: bool = False) -> list:
         """FULL-RES trace scans in [t0,t1] as per-epoch blocks (the axis differs
-        per epoch): list of (times[k], Y[k, m], x[m]), each block in time order
-        (a flagged nonmono epoch is masked whole and sorted). For analysis/replay.
+        per epoch): list of (times[k], Y[k, m], x[m]), one block per overlapping
+        trace epoch in order of the epoch's t0, each block in time order (a
+        flagged nonmono epoch is masked whole and sorted). For analysis/replay.
         `local_only` is accepted for a uniform store interface (ignored — a raw
         store is always local)."""
-        try:
-            g = self._source(uuid)
-        except KeyError:                             # source not in this store yet
-            return []
         out = []
-        for key in g.attrs.get("epochs", []):
-            eg = self._open_epoch(g, key)
-            if eg is None:                           # listed name, no group
-                continue
-            a = eg.attrs
-            if not a.get("n", 0) or a.get("modality") != "trace":
-                continue
-            if a["t1"] < t0 or a["t0"] > t1:
-                continue
+        for key, a in self._overlapping(uuid, t0, t1, scalar=False):
+            eg = self._read_handles(uuid, key)
             if a.get("nonmono"):                     # times go backwards: sorted mask
                 tt, yy = self._masked_rows(eg, self._committed_n(a), "y", t0, t1)
                 if len(tt):
@@ -1062,31 +1155,23 @@ class ZarrStore:
 
         Picks the coarsest pyramid level that still yields >= the requested
         points in the window, so a wide query reads a tiny tier rather than raw.
-        Returns (x, y) with NaN gaps between epochs."""
-        try:
-            g = self._source(uuid)
-        except KeyError:                             # source not in this store yet
-            return np.array([]), np.array([])
-        groups = {}                                  # key -> epoch group, in listed order
-        for k in g.attrs.get("epochs", []):
-            eg = self._open_epoch(g, k)              # None: listed name, no group
-            if eg is not None and eg.attrs.get("n", 0) \
-                    and eg.attrs.get("modality") != "trace" \
-                    and eg.attrs["t1"] >= t0 and eg.attrs["t0"] <= t1:   # scalar reader only
-                groups[k] = eg
-        if not groups:
+        Returns (x, y) with NaN gaps between epochs. Only the scalar epochs whose
+        t0..t1 overlaps the window are opened, and they are stitched in order of
+        their t0, not their listing order: an epoch created later can hold older
+        data (a pin), and listing order sent x backwards across it."""
+        hits = self._overlapping(uuid, t0, t1, scalar=True)
+        if not hits:
             return np.array([]), np.array([])
         # budget ∝ each epoch's overlap with the window (same rule as the resolver's
         # tier split) — an even per-epoch split let a handful of restart-stub epochs
         # steal a long epoch's resolution the moment they entered the window
-        overlap = {k: max(0.0, min(t1, eg.attrs["t1"]) - max(t0, eg.attrs["t0"]))
-                   for k, eg in groups.items()}
+        overlap = {k: max(0.0, min(t1, m["t1"]) - max(t0, m["t0"])) for k, m in hits}
         total = sum(overlap.values()) or 1.0
         xs, ys = [], []
-        for key, eg in groups.items():
+        for key, m in hits:
             budget = max(50, int(max_points * overlap[key] / total))
-            ex, ey = self._query_epoch(eg, max(t0, eg.attrs["t0"]),
-                                       min(t1, eg.attrs["t1"]), budget)
+            ex, ey = self._query_epoch(self._read_handles(uuid, key), m,
+                                       max(t0, m["t0"]), min(t1, m["t1"]), budget)
             if len(ex):
                 if xs:                       # break the polyline across epochs
                     xs.append([np.nan]); ys.append([np.nan])
@@ -1095,17 +1180,19 @@ class ZarrStore:
             return np.array([]), np.array([])
         return np.concatenate(xs), np.concatenate(ys)
 
-    def _query_epoch(self, eg, a, b, budget):
-        """One epoch's [a, b] envelope within ~budget points. A flagged (nonmono)
-        epoch ignores levels and rolled_n: its sorted masked raw rows (see
+    def _query_epoch(self, eg, meta, a, b, budget):
+        """One epoch's [a, b] envelope within ~budget points. ``eg`` gives its
+        arrays (see _read_handles); n, t0/t1, levels, dirty, rolled_n, cidx and
+        nonmono come from its index entry ``meta``. A flagged (nonmono) epoch
+        ignores levels and rolled_n: its sorted masked raw rows (see
         _masked_rows) go through the raw path's downsample/interleave."""
-        n = int(eg.attrs["n"])
-        span = max(1e-12, eg.attrs["t1"] - eg.attrs["t0"])
+        n = int(meta["n"])
+        span = max(1e-12, meta["t1"] - meta["t0"])
         wc = max(1.0, n * (b - a) / span)            # ~raw samples in the window
-        nonmono = bool(eg.attrs.get("nonmono"))
-        levels = int(eg.attrs.get("levels", 0))
-        dirty = bool(eg.attrs.get("dirty", False))
-        rolled = eg.attrs.get("rolled_n") if dirty else n
+        nonmono = bool(meta.get("nonmono"))
+        levels = int(meta.get("levels", 0))
+        dirty = bool(meta.get("dirty", False))
+        rolled = meta.get("rolled_n") if dirty else n
         factor = wc / budget
         # finest level that still fits the budget: buckets = wc / F^L <= budget
         # ⟺ L >= log_F(factor) ⟹ ceil; clamp to what the pyramid actually has.
@@ -1122,7 +1209,7 @@ class ZarrStore:
                 t, v = self._masked_rows(eg, n, "v", a, b)
                 return t, v, v
             if L <= 0:
-                lo, hi = self._window_slice(eg.attrs, _CHUNK, a, b)   # cidx bisect —
+                lo, hi = self._window_slice(meta, _CHUNK, a, b)   # cidx bisect —
                 t = np.asarray(eg["t"][lo:hi])       # never the whole O(epoch) array
                 j0 = lo + int(np.searchsorted(t, a, side="left"))
                 j1 = lo + int(np.searchsorted(t, b, side="right"))
