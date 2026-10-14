@@ -16,10 +16,20 @@ import logging
 import os
 import re
 import subprocess
+import time
 
 log = logging.getLogger(__name__)
 
 _FMT = "%H%x1f%an%x1f%at%x1f%s"          # sha, author, unix-time, subject (US-separated)
+
+# .git entries that mean a merge / cherry-pick / revert / rebase is unfinished
+_IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                "rebase-apply")
+
+# an index.lock this old is a crashed/killed git's leftover, not a live one's
+_LOCK_STALE_S = 900
+
+_UNRESOLVED = "unresolved merge — resolve it with git first"
 
 # userinfo (user[:pass]@) in an http(s) URL — a credential baked into a remote URL
 _USERINFO = re.compile(r"^(https?://)[^/@]*@", re.IGNORECASE)
@@ -53,12 +63,17 @@ class ProjectRepo:
 
     def __init__(self, path: str):
         self.path = path
+        # why the last commit() returned None because it FAILED or REFUSED (None after
+        # a commit or a clean no-op); reset at the start of every commit()
+        self.last_error = None
 
     # -- low-level -----------------------------------------------------------
     def _git(self, *args, check=True, timeout=30, extra_env=None):
         # GIT_TERMINAL_PROMPT=0 → never block on a credential prompt (fail fast instead);
         # a default 30 s ceiling so a local op (add/status/commit) can't hang the caller
-        # forever (a locked/huge repo). Network ops (push) pass a larger explicit timeout.
+        # forever (a huge repo, a slow disk). Network ops (push/pull) pass a larger
+        # explicit timeout. A timed-out git is killed and leaves .git/index.lock behind;
+        # commit() removes that lock (see _drop_own_lock).
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
         return subprocess.run(["git", "-C", self.path, *args], check=check,
                               capture_output=True, text=True, env=env, timeout=timeout)
@@ -77,7 +92,62 @@ class ProjectRepo:
             self._git("config", "user.name", user)
             self._git("config", "user.email", f"{user}@ferrodac.local")
 
+    def _index_lock(self) -> str:
+        return os.path.join(self.path, ".git", "index.lock")
+
+    def _clear_stale_lock(self) -> None:
+        """Remove .git/index.lock if it is older than _LOCK_STALE_S (a git that crashed
+        or was killed), so one dead process can't fail every later commit. A fresh
+        lock may belong to a live git (a terminal, another tool) and is never touched."""
+        lock = self._index_lock()
+        try:
+            age = time.time() - os.path.getmtime(lock)
+        except OSError:
+            return                                  # no lock — the normal case
+        if age <= _LOCK_STALE_S:
+            return
+        try:
+            os.remove(lock)
+            log.warning("removed a stale git index.lock (%.0f s old) in %s", age, self.path)
+        except OSError as exc:
+            log.warning("could not remove stale git index.lock in %s: %s", self.path, exc)
+
+    def _drop_own_lock(self, t0) -> None:
+        """After a git we started at `t0` timed out (and was killed): remove the
+        index.lock it left, recognised by an mtime at/after t0 (1 s slack for coarse
+        filesystem timestamps). An older lock is not ours and stays."""
+        lock = self._index_lock()
+        try:
+            if t0 is not None and os.path.getmtime(lock) >= t0 - 1:
+                os.remove(lock)
+                log.warning("removed the index.lock left by a timed-out git in %s",
+                            self.path)
+        except OSError:
+            pass                                    # no lock / already gone
+
     # -- high-level ----------------------------------------------------------
+    def in_conflict(self) -> bool:
+        """True while a merge, cherry-pick, revert or rebase is unfinished, or the
+        index holds unmerged entries — the state in which `add -A` would commit
+        conflict markers. False when there is no repo (or git can't tell)."""
+        if not self.is_repo():
+            return False
+        gitdir = os.path.join(self.path, ".git")
+        if any(os.path.exists(os.path.join(gitdir, n)) for n in _IN_PROGRESS):
+            return True
+        try:
+            return bool(self._git("ls-files", "-u", check=False).stdout.strip())
+        except Exception:                       # noqa: BLE001 — git missing / timed out
+            return False
+
+    def conflicted_files(self) -> list:
+        """Paths with unresolved merge conflicts (empty when none, or on failure)."""
+        try:
+            out = self._git("diff", "--name-only", "--diff-filter=U", check=False).stdout
+        except Exception:                       # noqa: BLE001
+            return []
+        return [ln for ln in out.splitlines() if ln.strip()]
+
     def is_dirty(self) -> bool:
         """True if there are uncommitted changes (or nothing committed yet)."""
         if not self.is_repo():
@@ -90,14 +160,27 @@ class ProjectRepo:
     def commit(self, message: str, author=None):
         """Stage everything and commit if there's anything to commit. `author` is an
         optional (name, email) attributing the commit to the real user (else the repo's
-        configured identity). Returns the new sha, or None (nothing to commit / failure)."""
+        configured identity). Returns the new sha, or None (nothing to commit / failure).
+
+        Refuses (None, `last_error` set, nothing staged) while a merge/rebase is
+        unresolved — `add -A` would commit the conflict markers. Removes a stale
+        index.lock first, and the lock its own git left if that git timed out."""
         from .projects import unsafe_project_dir
+        self.last_error = None
         reason = unsafe_project_dir(self.path)      # never git a system/home ROOT —
         if reason:                                  # `git add -A` would scan the whole tree
             log.warning("refusing git in unsafe project dir %s: %s", self.path, reason)
+            self.last_error = f"unsafe project folder: {reason}"
             return None
+        t0 = None
         try:
             self.init()
+            self._clear_stale_lock()
+            if self.in_conflict():
+                self.last_error = _UNRESOLVED
+                log.warning("not committing %s: %s", self.path, _UNRESOLVED)
+                return None
+            t0 = time.time()                    # a lock newer than this is our git's
             self._git("add", "-A")
             if not self._git("status", "--porcelain").stdout.strip():
                 return None                     # clean → nothing to record
@@ -108,9 +191,19 @@ class ProjectRepo:
             return self._git("rev-parse", "HEAD").stdout.strip()
         except FileNotFoundError:
             log.warning("git not installed — project history disabled")
+            self.last_error = "git is not installed"
+            return None
+        except subprocess.TimeoutExpired as exc:
+            self._drop_own_lock(t0)
+            self.last_error = f"git timed out after {exc.timeout:g} s"
+            log.warning("project commit timed out in %s", self.path)
             return None
         except Exception as exc:                # noqa: BLE001 — never break the app
             log.warning("project commit failed in %s: %s", self.path, exc)
+            lines = [ln.strip() for ln in str(getattr(exc, "stderr", None) or "")
+                     .splitlines() if ln.strip()]   # git's own reason, minus its hints
+            failed = [ln for ln in lines if ln.startswith(("fatal:", "error:"))]
+            self.last_error = (failed or lines or [str(exc)])[0]
             return None
 
     def bundle(self, dest: str) -> bool:
@@ -168,15 +261,43 @@ class ProjectRepo:
     def push(self, cred=None):
         """Push the current branch to origin (sets upstream). `cred` is an optional,
         ephemeral `(username, password)` injected for this one command (never stored).
+        Refused, without contacting the remote, while a merge is unresolved.
         Returns (ok, message)."""
+        if self.in_conflict():
+            return False, "Unresolved merge — resolve it with git first; nothing pushed."
         return self._remote_op("push", "-u", "origin", self.current_branch(),
                                ok_msg="Pushed.", cred=cred)
 
     def pull(self, cred=None):
-        """Pull origin/<branch> (merge, no editor). `cred` as in `push`. Returns
-        (ok, message)."""
-        return self._remote_op("pull", "--no-edit", "origin", self.current_branch(),
-                               ok_msg="Up to date.", cred=cred)
+        """Pull origin/<branch> with an explicit policy that overrides the user's
+        pull.rebase / pull.ff config: fast-forward when possible, else a merge commit
+        (no rebase, no editor). If the merge conflicts it is undone (`merge --abort`)
+        and the conflicting files are reported — the working copy is left as it was,
+        never with conflict markers. Refused while a merge is already unresolved.
+        `cred` as in `push`. Returns (ok, message)."""
+        if self.in_conflict():
+            return False, "Unresolved merge — resolve it with git first; nothing pulled."
+        ok, msg = self._remote_op("pull", "--no-rebase", "--ff", "--no-edit", "origin",
+                                  self.current_branch(), ok_msg="Up to date.", cred=cred)
+        if ok or not self.in_conflict():
+            return ok, msg
+        files = self.conflicted_files()
+        try:
+            self._git("merge", "--abort", check=False)
+        except Exception as exc:                # noqa: BLE001 — reported just below
+            log.warning("merge --abort failed in %s: %s", self.path, exc)
+        named = ", ".join(files)
+        if self.in_conflict():
+            return False, ("The pull stopped on a conflict" +
+                           (f" in {named}" if named else "") +
+                           " and it could not be undone automatically — resolve it "
+                           "with git.")
+        if named:
+            return False, (f"Not pulled: your changes and the remote's both edit "
+                           f"{named}. Nothing was changed.")
+        last = msg.splitlines()[-1] if msg else ""
+        return False, (f"Not pulled: the merge did not complete ({last}). "
+                       "Nothing was changed.")
 
     def _remote_op(self, *args, ok_msg="", cred=None):
         if not self.remote_url():

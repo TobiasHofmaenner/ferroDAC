@@ -5,6 +5,9 @@ from qtpy.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout,
                             QInputDialog, QLabel, QListWidget, QPushButton,
                             QVBoxLayout)
 
+# shown when the exclusive "project-git-sync" lane rejects an op (one already running)
+_BUSY = "Busy — another git operation is running."
+
 
 def _ago(ts: int) -> str:
     if not ts:
@@ -110,7 +113,15 @@ class HistoryDialog(QDialog):
         self._sync(lambda: self.repo.push(self._git_cred()), "Pushing…")
 
     def _pull(self):
-        self._sync(lambda: self.repo.pull(self._git_cred()), "Pulling…")
+        def op():
+            # record pending local work first, so the merge starts from a clean tree
+            # and `merge --abort` (on a conflict) can't lose uncommitted edits
+            if self.repo.remote_url():               # (no remote → pull just says so)
+                self.repo.commit("Before pull", author=self._author)
+                if self.repo.last_error:
+                    return False, f"Not pulled: {self.repo.last_error}"
+            return self.repo.pull(self._git_cred())
+        self._sync(op, "Pulling…")
 
     def _git_cred(self):
         """The ephemeral hub credential for this project (a provisioned repo has no
@@ -123,7 +134,10 @@ class HistoryDialog(QDialog):
         from .tasks import run_task
         self._result.setText(busy)
 
+        finished = []                               # a callback ran (sync fallback)
+
         def show(res):
+            finished.append(True)
             ok, msg = res
             try:
                 self._result.setText(("✔ " if ok else "✕ ") + (msg or ""))
@@ -131,10 +145,17 @@ class HistoryDialog(QDialog):
             except RuntimeError:                     # dialog closed
                 pass
 
-        run_task(lambda ctx: op(), title="Syncing project",
-                 why=busy.rstrip("… "), exclusive="project-git-sync", on_busy="reject",
-                 on_done=show,
-                 on_error=lambda m: self._safe_result(f"✕ {m}"))
+        def failed(m):
+            finished.append(True)
+            self._safe_result(f"✕ {m}")
+
+        task = run_task(lambda ctx: op(), title="Syncing project",
+                        why=busy.rstrip("… "), exclusive="project-git-sync",
+                        on_busy="reject", on_done=show, on_error=failed)
+        # run_task returns None both when the lane rejected us (busy) and after its
+        # synchronous fallback already finished — only the former is "busy"
+        if task is None and not finished:
+            self._result.setText(_BUSY)
 
     def _safe_result(self, text):
         try:
@@ -147,12 +168,29 @@ class HistoryDialog(QDialog):
                                        text="Checkpoint")
         if ok:
             from .tasks import run_task
-            run_task(
-                lambda ctx: self.repo.commit(msg.strip() or "Checkpoint",
-                                             author=self._author),
-                title="Saving checkpoint", why="Committing the project's history",
-                exclusive="project-git-sync", on_busy="reject",
-                on_done=lambda _r: self._safe_refresh())
+            finished = []
+
+            def work(ctx):
+                sha = self.repo.commit(msg.strip() or "Checkpoint", author=self._author)
+                return sha, self.repo.last_error
+
+            def done(res):
+                finished.append(True)
+                _sha, err = res
+                if err:                              # refused or failed (e.g. mid-merge)
+                    self._safe_result(f"✕ Checkpoint not saved: {err}")
+                self._safe_refresh()
+
+            def failed(m):
+                finished.append(True)
+                self._safe_result(f"✕ {m}")
+
+            task = run_task(work, title="Saving checkpoint",
+                            why="Committing the project's history",
+                            exclusive="project-git-sync", on_busy="reject",
+                            on_done=done, on_error=failed)
+            if task is None and not finished:        # rejected: the lane is busy
+                self._result.setText(_BUSY)
 
     def _safe_refresh(self):
         try:
