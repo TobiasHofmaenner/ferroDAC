@@ -91,3 +91,34 @@ def test_link_healthy_default_is_no_opinion():
     d = _NonRecon()                             # a plain device gives no verdict → never reconnected
     assert BaseDevice._link_healthy(d) is None
     assert BaseDevice._port_present(d) is True
+
+
+def test_supervisor_never_reconnects_after_stop():
+    """stop() ends supervision: a poll thread that outlives stop()'s bounded join must
+    not reopen the link after the device was disconnected (DW-3)."""
+    d = _Recon()
+    d._status = Status.ERROR
+    d.stop()
+    d._supervise()
+    assert d.connects == 0
+
+
+def test_start_rearms_the_supervisor_after_stop():
+    """start() clears the stop request: a restarted device is supervised again."""
+    import threading
+    import time
+
+    d = _Recon()
+    d._status = Status.ERROR
+    d.stop()
+    d._supervise()
+    assert d.connects == 0
+    d.start(lambda reading: None)                 # the poll loop runs _supervise
+    try:
+        deadline = time.monotonic() + 2.0
+        while d.connects == 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert d.connects == 1 and d._status == Status.CONNECTED
+    finally:
+        d.stop()
+    assert not [t for t in threading.enumerate() if t.name == "poll-recon-1"]

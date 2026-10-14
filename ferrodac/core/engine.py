@@ -69,7 +69,12 @@ class Engine(QObject):
         device.start(self._ingest)
 
     def stop_device(self, device) -> None:
-        self._devices.pop(device.instance_id, None)
+        """Stop ``device`` streaming. The engine drops it only while it is the object
+        held under its instance_id: stopping an older (removed) object never evicts a
+        newer one started under the same id."""
+        iid = device.instance_id
+        if self._devices.get(iid) is device:
+            self._devices.pop(iid, None)
         try:
             device.stop()
         except Exception:
