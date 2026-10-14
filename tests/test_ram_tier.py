@@ -7,7 +7,8 @@ under the history lock: ~50 ms per call at 1 kHz × 300 s), paid per key per
 coverage comes from the first/last ok sample. The cost tests compare a big ring
 against a small one (a ratio, so machine speed cancels); the oracle tests replay
 random feeds through a copy of the old deque code and demand exactly the same
-slice/span/keys/coverage/read_raw/query answers. Qt-free.
+slice/span/keys/coverage/read_raw/query answers, plus the ok_extent (first, last,
+max step) that coverage's fast path rests on, computed by brute force. Qt-free.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from ferrodac.core.history import HistoryBuffer
 from ferrodac.core.reading import Reading, scalar_value
 from ferrodac.store import RamTier, Resolver
 from ferrodac.store.decimate import downsample, interleave
-from ferrodac.store.intervals import split_intervals
+from ferrodac.store.intervals import GAP_MIN_S, split_intervals
 
 T0 = 1_700_000_000.0
 
@@ -88,6 +89,15 @@ def _ref_query(h, key, t0, t1, max_points):
         f = max(2, len(t) // max_points)
         return interleave(*downsample(t, v, v, f))
     return t, v
+
+
+def _ref_ok_extent(h, key):
+    """(first, last, max_step) over the ok samples, brute force: pins the ring's
+    sliding-max step bookkeeping, which the exact slow coverage path would hide."""
+    ok = [t for (t, _v, s) in h.slice(key, -math.inf, math.inf) if s == 0]
+    if not ok:
+        return None
+    return ok[0], ok[-1], float(max(np.diff(ok))) if len(ok) > 1 else 0.0
 
 
 def _same(a, b):
@@ -197,6 +207,7 @@ def test_ram_tier_matches_deque_oracle(seed):
             assert new.span(key) == old.span(key)
             assert tier.has(key)
             assert tier.coverage(key) == _ref_coverage(old, key), key
+            assert new.ok_extent(key) == _ref_ok_extent(old, key), key
             sp = old.span(key)
             edges = [sp[0], sp[1], sp[0] - 1.0, sp[1] + 1.0,
                      rng.uniform(sp[0] - 5, sp[1] + 5), rng.uniform(sp[0] - 5, sp[1] + 5)]
@@ -209,14 +220,17 @@ def test_ram_tier_matches_deque_oracle(seed):
 
 def test_ram_coverage_splits_a_live_gap_and_heals_when_it_ages_out():
     """A > 30 s hole inside the ring splits coverage exactly like the store's
-    split; once its left side is evicted the ring is one interval again."""
+    split; once its left side is evicted the ring is one interval again, and its
+    step has left the max-step bookkeeping, so coverage is back on the fast path."""
     h = HistoryBuffer(window_s=100.0)
     tier = RamTier(h)
     h.feed([Reading("d", "p", T0 + i, 1.0) for i in range(10)])           # T0..T0+9
     h.feed([Reading("d", "p", T0 + 60 + i, 1.0) for i in range(10)])      # 51 s hole
     assert tier.coverage("d/p") == [(T0, T0 + 9), (T0 + 60, T0 + 69)]
+    assert h.ok_extent("d/p")[2] > GAP_MIN_S                 # the slow, exact path
     h.feed([Reading("d", "p", T0 + 70 + i, 1.0) for i in range(41)])      # newest T0+110
     assert tier.coverage("d/p") == [(T0 + 60, T0 + 110)]
+    assert h.ok_extent("d/p")[2] == 1.0                      # hole expired: fast path
 
 
 def test_ram_coverage_only_failed_readings_keeps_the_span():
