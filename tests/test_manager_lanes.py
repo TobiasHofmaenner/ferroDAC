@@ -912,6 +912,8 @@ def test_check_reports_exception_text(qapp):
         assert _spin(qapp, lambda: got)
         assert got == [CheckResult(False, "Check failed: no route")]
     finally:
+        mgr.stop()
+
 
 # -- sync verbs on the device lane (DW-6) --------------------------------------------
 
