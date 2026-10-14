@@ -311,6 +311,28 @@ class ProbeResult:
     baud: int
     analyzer: int
     serial: str = ""
+    usb_interface: str = ""   # USB interface of the port ('' when unknown): tells
+    #                           the ports of a multi-port adapter apart (_hardware_ident)
+
+
+def _usb_interface(location) -> str:
+    """The USB interface number in a pyserial port location ('1-1.2:1.1' on Linux,
+    '1-1.2:x.1' on Windows: '1'); '' when the location names none."""
+    if not location or ":" not in location:
+        return ""
+    return location.rsplit(":", 1)[1].split(".")[-1]
+
+
+def _hardware_ident(probe: ProbeResult) -> str:
+    """The instrument part of the hardware id: the USB serial, else the port. Every
+    port of a multi-port adapter (FT2232/FT4232 on Linux) reports the adapter's
+    serial, so a port on a non-zero USB interface adds ':if<n>'; interface 0 and a
+    port without one keep the plain serial, the id earlier versions built."""
+    if not probe.serial:
+        return probe.port
+    if probe.usb_interface in ("", "0"):
+        return probe.serial
+    return f"{probe.serial}:if{probe.usb_interface}"
 
 
 def list_ports() -> list:
@@ -410,7 +432,7 @@ class QMS200Device(BaseDevice):
             rate=RateControl(mode=RateMode.SETTABLE, native_hz=1.0,
                              default_hz=0.5, min_hz=0.02, max_hz=2.0),
             primary_source="spectrum",
-            hardware_id=f"QMS200:{probe.serial or probe.port}",
+            hardware_id=f"QMS200:{_hardware_ident(probe)}",
             model=f"Pfeiffer {model}",
             options=options,
         )
@@ -457,8 +479,9 @@ class QMS200Device(BaseDevice):
     def discover(cls):
         if not HAVE_SERIAL:
             return []
-        serials = {p.device: (p.serial_number or "")
-                   for p in serial.tools.list_ports.comports()}
+        ports = serial.tools.list_ports.comports()
+        serials = {p.device: (p.serial_number or "") for p in ports}
+        ifaces = {p.device: _usb_interface(getattr(p, "location", None)) for p in ports}
         present = set(serials)
         with cls._cls_lock:
             for p in [p for p in cls._cache if p not in present]:
@@ -469,6 +492,7 @@ class QMS200Device(BaseDevice):
             res = probe_port(p)
             if res is not None:
                 res.serial = serials.get(p, "")
+                res.usb_interface = ifaces.get(p, "")
             with cls._cls_lock:
                 if p not in cls._active_ports:
                     cls._cache[p] = res

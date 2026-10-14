@@ -301,6 +301,7 @@ class CameraDevice(BaseDevice):
                    choices=((0, "Off"), (1, "Documentation (JPEG)"),
                             (2, "Raw (lossless)")), value=1),
         ]
+        hw_id = instance_id.split("cam:", 1)[-1]      # the full camera id
         super().__init__(
             instance_id=instance_id,
             name=name,
@@ -310,10 +311,14 @@ class CameraDevice(BaseDevice):
             sinks=(),
             rate=RateControl(mode=RateMode.FIXED, native_hz=fps),
             primary_source="frame",
-            hardware_id=instance_id.split("cam:", 1)[-1][:24],
+            hardware_id=hw_id,
             model="UVC Camera",
             options=options,
         )
+        # Earlier versions cut the id to 24 characters, which two identical cameras
+        # share on Windows ('\\?\usb#vid_XXXX&pid_YYYY...'): the registry re-keys
+        # such a record to the full id (DeviceRegistry.register aliases).
+        self.legacy_hardware_ids = (hw_id[:24],) if len(hw_id) > 24 else ()
         self._rate_hz = fps
         self._controller = None
 

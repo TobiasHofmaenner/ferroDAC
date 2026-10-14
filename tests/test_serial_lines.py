@@ -10,9 +10,13 @@ line driver maps that to its own protocol error: the TPG 256 A and QMS 200
 
 The serial port is ``_ScriptedSerial``: each ``read_until`` pops the next scripted
 chunk, which is exactly what one read returned on the wire.
+
+The TPG and QMS hardware ids of the ports of one multi-port USB adapter (AVD-12) are
+pinned at the end.
 """
 
 import math
+from types import SimpleNamespace
 
 import pytest
 
@@ -178,3 +182,50 @@ def test_lsa31_truncated_meas_raises(no_sleep):
     lsa._ser = _ScriptedSerial([b"8.90000e-08,nan,5.00200e+03,2.28000e+01,7.91000e+00,0x0"])
     with pytest.raises(lsa31.LSA31Error, match="truncated"):
         lsa.meas()
+
+
+# -- one multi-port USB adapter, one instrument per port (AVD-12) ------------------------ #
+# On Linux every port of an FT2232/FT4232 reports the ADAPTER's USB serial; only the
+# interface number in the port's location tells them apart. Interface 0 (and a port
+# whose location has none) keeps the id the drivers built before.
+
+_ADAPTER_PORTS = [
+    SimpleNamespace(device="/dev/ttyUSB0", serial_number="FT4XYZ", location="1-1.2:1.0"),
+    SimpleNamespace(device="/dev/ttyUSB1", serial_number="FT4XYZ", location="1-1.2:1.1"),
+    SimpleNamespace(device="COM7", serial_number="FT4XYZ", location="1-1.3:x.3"),   # Windows
+    SimpleNamespace(device="/dev/ttyUSB5", serial_number="", location="1-1.4:1.1"),
+    SimpleNamespace(device="/dev/ttyS0", serial_number=None, location=None),
+]
+
+
+def _discover_on_adapter(monkeypatch, mod, cls, probe):
+    monkeypatch.setattr(mod, "HAVE_SERIAL", True)
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports",
+                        lambda: list(_ADAPTER_PORTS))
+    monkeypatch.setattr(mod, "probe_port", probe)
+    monkeypatch.setattr(cls, "_cache", {})            # every port probed afresh
+    return {d.instance_id: d.describe().hardware_id for d in cls.discover()}
+
+
+def test_tpg_hardware_id_includes_nonzero_interface(monkeypatch):
+    ids = _discover_on_adapter(monkeypatch, tpg, tpg.TPG256ADevice,
+                               lambda port: tpg.ProbeResult(port, 9600, []))
+    assert ids == {
+        "tpg:/dev/ttyUSB0": "TPG256A:FT4XYZ",          # interface 0: unchanged
+        "tpg:/dev/ttyUSB1": "TPG256A:FT4XYZ:if1",
+        "tpg:COM7": "TPG256A:FT4XYZ:if3",
+        "tpg:/dev/ttyUSB5": "TPG256A:/dev/ttyUSB5",    # no serial: the port, as before
+        "tpg:/dev/ttyS0": "TPG256A:/dev/ttyS0",
+    }
+
+
+def test_qms_hardware_id_includes_nonzero_interface(monkeypatch):
+    ids = _discover_on_adapter(monkeypatch, qms, qms.QMS200Device,
+                               lambda port: qms.ProbeResult(port, 19200, 0))
+    assert ids == {
+        "qms:/dev/ttyUSB0": "QMS200:FT4XYZ",
+        "qms:/dev/ttyUSB1": "QMS200:FT4XYZ:if1",
+        "qms:COM7": "QMS200:FT4XYZ:if3",
+        "qms:/dev/ttyUSB5": "QMS200:/dev/ttyUSB5",
+        "qms:/dev/ttyS0": "QMS200:/dev/ttyS0",
+    }
