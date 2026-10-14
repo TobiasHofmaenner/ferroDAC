@@ -138,9 +138,10 @@ def test_contract_version_is_identical_everywhere():
 
 
 def test_probe_grpc_reports_unimportable_contract():
-    """A stub that fails to import (e.g. protobuf's VersionError on a too-old
-    runtime) disables networking with a readable reason instead of crashing the
-    first module that imports it."""
+    """When a contract stub fails to import (e.g. protobuf's VersionError on a
+    too-old runtime), _probe_grpc reports (False, "Type: message") instead of
+    raising, so GRPC_AVAILABLE goes False with a readable reason. (convert.py still
+    imports data_plane_pb2 unguarded; see the ferrodac.net docstring.)"""
     from ferrodac.net import _probe_grpc
 
     seen = []
