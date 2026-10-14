@@ -9,6 +9,12 @@ UUID ↔ hardware bridge: a local JSON file now, the networked hub later.
 the **UUID is the data-plane identity** — Readings, routes and saved layouts all
 key on it, so a layout is portable across machines and resolvable to a local or
 (later) remote device.
+
+One instrument has ONE uuid per registry. A layout from another machine may name an
+instrument this machine onboarded under its own uuid; adopting it then keeps the
+local uuid and records the foreign one as an **alias** that only resolves the layout's
+device entry to the local device (:meth:`DeviceRegistry.resolve`). It is never minted
+onto the device, and the layout's own ``<uuid>/<source>`` keys are not rewritten.
 """
 
 from __future__ import annotations
@@ -32,12 +38,14 @@ class Fingerprint:
 
 
 class DeviceRegistry:
-    """Persistent ``uuid ↔ fingerprint`` map. ``path=None`` keeps it in-memory."""
+    """Persistent ``uuid ↔ fingerprint`` map, plus foreign-uuid aliases (see
+    :meth:`adopt`). ``path=None`` keeps it in-memory."""
 
     def __init__(self, path: Optional[str] = None):
         self.path = path
         self._by_uuid: dict[str, dict] = {}      # uuid -> record
         self._by_fp: dict[str, str] = {}         # fingerprint.key -> uuid
+        self._aliases: dict[str, str] = {}       # foreign uuid -> local uuid
         self._load()
 
     # -- lookups -------------------------------------------------------------
@@ -55,7 +63,17 @@ class DeviceRegistry:
         return rec.get("friendly") if rec else None
 
     def known(self, uuid: str) -> bool:
+        """True for a uuid this registry holds a record for (an alias is not one)."""
         return uuid in self._by_uuid
+
+    def resolve(self, uuid: str) -> Optional[str]:
+        """The local uuid a session's uuid resolves to: itself when it has a record
+        here, the local uuid it aliases when it is a foreign uuid :meth:`adopt` kept
+        as an alias, else None. For resolving a layout's device reference only — the
+        device itself always carries the local uuid."""
+        if uuid in self._by_uuid:
+            return uuid
+        return self._aliases.get(uuid)
 
     # -- mutation ------------------------------------------------------------
     def register(self, fp: Fingerprint, friendly: str = "") -> str:
@@ -75,14 +93,29 @@ class DeviceRegistry:
         return uid
 
     def adopt(self, uuid: str, fp: Fingerprint, friendly: str = "") -> None:
-        """Insert a known (uuid, fingerprint) — used when loading a session whose
-        devices this machine has never onboarded."""
+        """Make a session's (uuid, fingerprint) resolvable here — used when loading a
+        session or layout, possibly saved on another machine.
+
+        * ``uuid`` already has a record here: nothing to do.
+        * ``fp`` was never onboarded here: insert the record, so the instrument keeps
+          the session's uuid (one identity across machines).
+        * ``fp`` is already onboarded under a different local uuid: the local uuid
+          stays the instrument's identity (re-mapping the fingerprint would split its
+          history across two uuids for good); ``uuid`` is kept only as an alias that
+          :meth:`resolve` maps to the local uuid. ``friendly`` is not applied."""
         if uuid in self._by_uuid:
+            return
+        local = self._by_fp.get(fp.key)
+        if local is not None:
+            if self._aliases.get(uuid) != local:
+                self._aliases[uuid] = local
+                self._save()
             return
         self._by_uuid[uuid] = {
             "driver": fp.driver, "hardware_id": fp.hardware_id, "friendly": friendly,
         }
         self._by_fp[fp.key] = uuid
+        self._aliases.pop(uuid, None)            # a record now; resolve() finds it first
         self._save()
 
     # -- persistence ---------------------------------------------------------
@@ -97,8 +130,12 @@ class DeviceRegistry:
                 Fingerprint(r["driver"], r["hardware_id"]).key: uid
                 for uid, r in self._by_uuid.items()
             }
+            self._aliases = {
+                alias: local for alias, local in dict(data.get("aliases", {})).items()
+                if local in self._by_uuid
+            }
         except Exception:
-            self._by_uuid, self._by_fp = {}, {}
+            self._by_uuid, self._by_fp, self._aliases = {}, {}, {}
 
     def _save(self) -> None:
         if not self.path:
@@ -107,7 +144,8 @@ class DeviceRegistry:
             os.makedirs(os.path.dirname(self.path), exist_ok=True)
             tmp = self.path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"version": 1, "devices": self._by_uuid}, fh, indent=2)
+                json.dump({"version": 1, "devices": self._by_uuid,
+                           "aliases": self._aliases}, fh, indent=2)
             os.replace(tmp, self.path)
         except Exception:
             pass

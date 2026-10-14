@@ -224,7 +224,7 @@ class DeviceManager(QObject):
         self._workers: list[_OpWorker] = []
         self._engine = engine
         self._registry = registry if registry is not None else DeviceRegistry()
-        self._pending: dict[str, dict] = {}     # uuid -> desired config (session restore)
+        self._pending: dict[str, dict] = {}     # local uuid -> desired config (restore)
         # saved sink values a restore remembered but did NOT write, keyed by the device's
         # uuid (or 'iid:'+instance_id without one): {key: {sink_id: saved value}}
         self._saved_outputs: dict[str, dict] = {}
@@ -569,14 +569,18 @@ class DeviceManager(QObject):
         """Make these devices (by uuid+fingerprint) active as they appear, then
         apply their saved options and rate. Saved sink values are remembered, never
         written (see _apply_device_config). The resolver's local branch; the hub
-        branch (Phase 2) plugs in here too."""
+        branch (Phase 2) plugs in here too.
+
+        An entry's uuid is resolved to the LOCAL uuid first: a layout from another
+        machine may name a device this machine onboarded under its own uuid, which
+        the registry keeps (the foreign uuid only becomes an alias of it)."""
         for e in entries:
             uuid = e.get("uuid")
             if not uuid:
                 continue
             self._registry.adopt(uuid, Fingerprint(e["driver"], e["hardware_id"]),
                                  e.get("friendly", ""))
-            self._pending[uuid] = e
+            self._pending[self._registry.resolve(uuid) or uuid] = e
         self._try_resolve()
 
     def _try_resolve(self) -> None:
