@@ -8,6 +8,7 @@ callbacks), so they stay independently testable."""
 
 from __future__ import annotations
 
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -270,6 +271,30 @@ def sink_units(desc) -> dict:
             for s in desc.sinks}
 
 
+_SETPOINT_HINT = "Enter a finite number (e.g. 12.5)"
+
+
+def _parse_setpoint_text(text: str) -> float | None:
+    """The number typed into a setpoint edit, or None when it is not one: garbage,
+    an empty field, and also 'nan', 'inf' and overflowing input such as '1e999',
+    which float() accepts but no instrument should be sent. Plain float() rather
+    than a QDoubleValidator, which follows the locale (a comma decimal separator
+    under de/CH). No range check: the core clamps to the sink's limits."""
+    try:
+        val = float(text.strip())
+    except (ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _flag_input(edit: QLineEdit, msg: str) -> None:
+    """Mark ``edit`` invalid with ``msg`` as its tooltip and a red border, or clear
+    the mark when ``msg`` is empty. The ``invalid`` property mirrors the state."""
+    edit.setProperty("invalid", bool(msg))
+    edit.setToolTip(msg)
+    edit.setStyleSheet("border:1px solid #f85149;" if msg else "")
+
+
 class ConfigDialog(QDialog):
     def __init__(self, manager: DeviceManager, instance_id: str, parent=None):
         super().__init__(parent)
@@ -278,7 +303,8 @@ class ConfigDialog(QDialog):
         self.setWindowTitle("Configure device")
         self.setMinimumWidth(440)
         self._setpoint_labels: dict[str, tuple] = {}
-        self._sink_widgets: dict[str, QWidget] = {}
+        self._setpoint_edits: dict[str, QLineEdit] = {}   # sink_id -> SETPOINT entry
+        self._sink_widgets: dict[str, QWidget] = {}       # TOGGLE/ENUM widgets only
         self._saved_card = None            # "Saved outputs (not applied)", if any pending
         self._saved_names: dict[str, str] = {}   # sink_id -> name of the last apply
         self._info = QLabel()
@@ -442,13 +468,15 @@ class ConfigDialog(QDialog):
         cur = QLabel()
         cur.setStyleSheet("color:#8b95a4; font-size:11px;")
         self._setpoint_labels[s.id] = (cur, unit)
+        self._setpoint_edits[s.id] = edit
         self._set_current_label(cur, s.value, unit)
 
         def _apply(_=False, sid=s.id, e=edit):
-            try:
-                val = float(e.text())
-            except ValueError:
+            val = _parse_setpoint_text(e.text())
+            if val is None:                    # not written: flag the entry instead
+                _flag_input(e, _SETPOINT_HINT)
                 return
+            _flag_input(e, "")
             self.manager.write(iid, sid, val)
 
         apply.clicked.connect(_apply)
@@ -631,7 +659,8 @@ class RemoteControlDialog(QDialog):
         self._send = send_command
         self._config = send_config
         self._dashboard = dashboard        # for LIVE refresh on a re-announce
-        self._sink_widgets: dict = {}      # sink_id -> widget (to reflect new state)
+        self._sink_widgets: dict = {}      # sink_id -> TOGGLE/ENUM widget (live state)
+        self._setpoint_edits: dict = {}    # sink_id -> SETPOINT entry (never refreshed)
         self._option_widgets: dict = {}    # option key -> widget
         self.setWindowTitle(f"Config · {name}")
         lay = QVBoxLayout(self)
@@ -799,12 +828,14 @@ class RemoteControlDialog(QDialog):
         edit = QLineEdit("" if s.value is None else f"{s.value:g}")
         edit.setFixedWidth(110)
         apply = QPushButton("Apply")
+        self._setpoint_edits[s.id] = edit
 
         def _apply(_=False, sid=s.id, e=edit):
-            try:
-                val = float(e.text())
-            except ValueError:
+            val = _parse_setpoint_text(e.text())
+            if val is None:                    # not sent: flag the entry instead
+                _flag_input(e, _SETPOINT_HINT)
                 return
+            _flag_input(e, "")
             self._write(sid, val)
 
         apply.clicked.connect(_apply)

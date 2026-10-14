@@ -201,3 +201,34 @@ def test_remove_remote_device_keeps_route_sets(rig):
     assert dash.routed("gauge/p") == {chart, "psu#voltage"}
     dash.remove_panel(chart)                                # 'list' has no .discard
     assert dash.routed("gauge/p") == {"psu#voltage"}
+
+
+# -- the config dialog's setpoint entry (CG-3) --------------------------------------
+
+def test_config_dialog_rejects_non_finite_setpoint(qapp):
+    """The local ConfigDialog only writes a finite setpoint: 'nan' parses as a float and
+    used to reach manager.write. It now writes nothing and flags the edit."""
+    from ferrodac.core.engine import Engine
+    from ferrodac.core.manager import DeviceManager
+    from ferrodac.devices.fake import FakePowerSupply
+    from ferrodac.ui.docks import ConfigDialog
+
+    mgr = DeviceManager([], engine=Engine(), registry=None)
+    dev = FakePowerSupply.discover()[0]
+    mgr._active[dev.instance_id] = dev
+    writes = []
+    mgr.write = lambda iid, sid, value=None, silent=False: writes.append((iid, sid, value))
+    dlg = ConfigDialog(mgr, dev.instance_id)
+    try:
+        edit = dlg._setpoint_edits["voltage"]
+        edit.setText("nan")
+        edit.returnPressed.emit()
+        assert writes == []
+        assert edit.property("invalid") is True
+
+        edit.setText("12")
+        edit.returnPressed.emit()
+        assert writes == [("sim:psu:1", "voltage", 12.0)]
+        assert edit.property("invalid") is False
+    finally:
+        dlg.close()
