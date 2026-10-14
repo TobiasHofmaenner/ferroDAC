@@ -343,3 +343,33 @@ def test_remote_route_value_is_canonicalized_before_the_wire(rig, caplog):
     dash._on_control_batch([_reading("gauge/p", float("nan"), 1)])
     assert sent == []
     assert writes == []                                  # never the local manager
+
+# -- the config dialog's setpoint entry (CG-3) --------------------------------------
+
+def test_config_dialog_rejects_non_finite_setpoint(qapp):
+    """The local ConfigDialog only writes a finite setpoint: 'nan' parses as a float and
+    used to reach manager.write. It now writes nothing and flags the edit."""
+    from ferrodac.core.engine import Engine
+    from ferrodac.core.manager import DeviceManager
+    from ferrodac.devices.fake import FakePowerSupply
+    from ferrodac.ui.docks import ConfigDialog
+
+    mgr = DeviceManager([], engine=Engine(), registry=None)
+    dev = FakePowerSupply.discover()[0]
+    mgr._active[dev.instance_id] = dev
+    writes = []
+    mgr.write = lambda iid, sid, value=None, silent=False: writes.append((iid, sid, value))
+    dlg = ConfigDialog(mgr, dev.instance_id)
+    try:
+        edit = dlg._setpoint_edits["voltage"]
+        edit.setText("nan")
+        edit.returnPressed.emit()
+        assert writes == []
+        assert edit.property("invalid") is True
+
+        edit.setText("12")
+        edit.returnPressed.emit()
+        assert writes == [("sim:psu:1", "voltage", 12.0)]
+        assert edit.property("invalid") is False
+    finally:
+        dlg.close()
