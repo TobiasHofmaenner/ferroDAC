@@ -2013,15 +2013,19 @@ class MainWindow(QMainWindow):
 
     def _switch_project(self, pid: str) -> None:
         """Make `pid` active: persist the current project's working layout, then
-        swap the dashboard to the target's (devices stay — they're global). A bad
-        saved layout never makes it raise: the restore is contained, the target's
-        layout still becomes the live one, and any restore problems stay visible in
-        the status bar after the 'Project: …' notice."""
+        swap the dashboard to the target's (devices stay — they're global). The
+        target's working session wins when it has one, and the autosave target is
+        re-bound only to the named layout that was open when it was saved (its
+        "active_layout"), never to whichever layout sorts first. Without a working
+        session the first named layout (or a new "Default") is loaded and becomes
+        the live, autosaving one. A bad saved layout never makes it raise: the
+        restore is contained and any restore problems stay visible in the status
+        bar after the 'Project: …' notice."""
         mgr = self._project_mgr
         if mgr.active is None or mgr.active.id == pid or mgr.get(pid) is None:
             return
-        try:
-            self._write_session(mgr.active.working_path)   # save current
+        try:   # save current, recording which named layout (if any) is open in it
+            self._write_session(mgr.active.working_path, working=True)
         except Exception:                          # noqa: BLE001
             pass
         mgr.set_active(pid)                               # persists to the registry
@@ -2037,8 +2041,12 @@ class MainWindow(QMainWindow):
             # and its saved DEVICES, not just the layout model. Switching a project (or
             # reopening a hub one) used to import only ["layout"], dropping both. geometry=False
             # keeps the window chrome put across a mid-session switch. open_session never
-            # raises; it logs its problems and returns them.
+            # raises; it logs its problems, returns them and remembers the file itself.
             problems = self.open_session(p.working_path, geometry=False)
+            # the dashboard now holds the WORKING session, not names[0]: binding that
+            # layout would let the next autosave overwrite it. Re-bind only the layout
+            # that was open when this working session was saved.
+            self._relink_active_layout(p, self._read_session_data(p.working_path))
         elif names:                                # a named layout but no working session yet
             layout = {}
             try:
@@ -2050,13 +2058,15 @@ class MainWindow(QMainWindow):
             # import quarantines the file first), so the layout below still goes live
             problems = self._import_layout_contained(layout, path)
             self._report_restore_problems(path, problems)
+            self._active_layout_path = path        # the open layout is live (autosaves to it)
+            self._remember(path)
         else:                                      # brand-new project → a default layout
             self.dashboard.import_layout({})
             if not self.dashboard.panels():
                 self.dashboard.add_panel("chart")  # a default chart to start from
             self._write_session(path)              # persist it as the project's first layout
-        self._active_layout_path = path            # the open layout is live (autosaves to it)
-        self._remember(path)
+            self._active_layout_path = path        # the open layout is live (autosaves to it)
+            self._remember(path)
         self._wire_doc_panels()                    # macro services for any doc panels
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
@@ -3210,7 +3220,12 @@ class MainWindow(QMainWindow):
     def _b64(qba) -> str:
         return bytes(qba.toBase64().data()).decode("ascii")
 
-    def _write_session(self, path: str) -> None:
+    def _write_session(self, path: str, *, working: bool = False) -> None:
+        """Write the current session (devices, layout, dock arrangement) to `path`.
+        `working=True` marks the active project's working.json: it also records
+        "active_layout", the stem of the named layout open now (one in the active
+        project's layouts/ folder) or None, so a project switch or a restart re-binds
+        only a layout that was really open (_relink_active_layout)."""
         data = {
             "version": 1,
             "devices": self.manager.export_active(),
@@ -3221,11 +3236,55 @@ class MainWindow(QMainWindow):
                 "workspace": self._b64(self.workspace.saveState()),
             },
         }
+        if working:
+            data["active_layout"] = self._active_layout_stem()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"                        # atomic — this is the every-few-seconds
         with open(tmp, "w", encoding="utf-8") as fh:   # working autosave; a crash mid-write
             json.dump(data, fh, indent=2)              # must not truncate & lose the layout
         os.replace(tmp, path)
+
+    @staticmethod
+    def _norm_dir(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    def _active_layout_stem(self):
+        """The file stem of the open named layout when it lies in the active
+        project's layouts/ folder, else None (no layout open, or one opened from
+        elsewhere via File ▸ Open)."""
+        p = self._project_mgr.active
+        path = self._active_layout_path
+        if p is None or not path:
+            return None
+        if self._norm_dir(os.path.dirname(path)) != self._norm_dir(p.layouts_dir):
+            return None
+        return os.path.splitext(os.path.basename(path))[0]
+
+    def _relink_active_layout(self, project, data) -> None:
+        """Re-bind the autosave target from a parsed working session `data` of
+        `project`: its "active_layout" layout when that file still exists in the
+        project's layouts/ folder, else None. A missing key (an older working.json),
+        unreadable data (None) or a stem that resolves outside layouts/ links
+        nothing, so autosave writes only working.json."""
+        stem = data.get("active_layout") if isinstance(data, dict) else None
+        path = None
+        if project is not None and isinstance(stem, str) and stem:
+            cand = os.path.join(project.layouts_dir, stem + ".json")
+            if (self._norm_dir(os.path.dirname(cand)) == self._norm_dir(project.layouts_dir)
+                    and os.path.isfile(cand)):
+                path = cand
+        self._active_layout_path = path
+
+    @staticmethod
+    def _read_session_data(path: str):
+        """The parsed session object at `path`, or None when it cannot be read or
+        is not a JSON object. Never raises."""
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:                           # noqa: BLE001
+            return None
+        return data if isinstance(data, dict) else None
 
     def save_session(self, path: str) -> None:
         self._write_session(path)
@@ -3244,7 +3303,7 @@ class MainWindow(QMainWindow):
 
     def _do_autosave(self):
         try:
-            self._write_session(self._working_path())
+            self._write_session(self._working_path(), working=True)
             # a named layout open → it tracks live edits too (layouts autosave)
             if self._active_layout_path:
                 self._write_session(self._active_layout_path)
@@ -3271,6 +3330,10 @@ class MainWindow(QMainWindow):
     def _restore_and_enable_autosave(self):
         try:
             self.open_session(self._working_path())
+            # a named layout open at quit keeps autosaving after the restart
+            self._relink_active_layout(self._project_mgr.active,
+                                       self._read_session_data(self._working_path()))
+            self._refresh_explorer()            # mark it (● … · autosaving)
         except Exception as exc:                # a bad layout must never freeze the window
             logging.getLogger("ferrodac").warning("session restore failed: %s", exc)
         finally:
