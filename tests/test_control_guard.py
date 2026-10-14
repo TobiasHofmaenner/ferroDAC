@@ -7,8 +7,15 @@ restore (layout import, or the device appearing afterwards) re-binds routes WITH
 pushing the restored slider/toggle values to the instrument: only an operator's route
 writes the input's current value. remove_remote_device used to turn the route sets
 into lists, breaking every later set_route / remove_panel.
+
+The reading guard (CG-2): a routed reading that may not drive a control (a failed
+read, None, NaN/inf) used to be written straight to the device sink, so a gauge
+dropout drove its setpoint to an extreme. Now it writes nothing (the sink HOLDS its
+last value, with one warning per episode); a button triggers only ACTION sinks; and a
+REMOTE sink gets the canonical value for its kind before anything goes on the wire.
 """
 
+import logging
 import types
 
 import pytest
@@ -201,3 +208,138 @@ def test_remove_remote_device_keeps_route_sets(rig):
     assert dash.routed("gauge/p") == {chart, "psu#voltage"}
     dash.remove_panel(chart)                                # 'list' has no .discard
     assert dash.routed("gauge/p") == {"psu#voltage"}
+
+
+# -- the reading guard: invalid readings never actuate (CG-2) ---------------------
+
+def _enable_sink():
+    from ferrodac.ui.workspace import SinkPort
+    return SinkPort("psu#enable", "Enable", "bool", "", "PSU", "device",
+                    accepts=frozenset({"bool"}), single_bind=True,
+                    device_id="psu", sink_id="enable")
+
+
+def _zero_sink():
+    from ferrodac.ui.workspace import SinkPort
+    return SinkPort("psu#zero", "Zero", "action", "", "PSU", "device",
+                    accepts=frozenset({"action"}), single_bind=True,
+                    device_id="psu", sink_id="zero")
+
+
+def _reading(key, value, status=0):
+    from ferrodac.core.reading import Reading
+    dev, _, src = key.partition("/")
+    return Reading(dev, src, 1.0, value, status)
+
+
+def test_failed_or_non_finite_readings_never_actuate_routed_sinks(rig):
+    dash, writes, _ = rig
+    dash._sinks["psu#voltage"] = _voltage_sink()
+    dash._sinks["psu#enable"] = _enable_sink()
+    dash._routes["gauge/p"] = {"psu#voltage"}
+    dash._routes["cv/det1"] = {"psu#enable"}            # a bool CV detector
+
+    dash._on_control_batch([
+        _reading("gauge/p", float("nan"), 1),            # a failed device read
+        _reading("gauge/p", float("nan"), 0),            # NaN with a good status
+        _reading("gauge/p", float("inf"), 0),
+        _reading("cv/det1", False, 1),                   # CV on_fail='nan' for a bool
+        _reading("gauge/p", None, 0),
+    ])
+    assert writes == []                                  # the sinks HOLD
+
+    dash._on_control_batch([_reading("gauge/p", 5.0, 0)])
+    assert writes == [("psu", "voltage", 5.0)]
+
+
+def test_offline_gap_never_actuates(rig):
+    dash, writes, _ = rig
+    dash._sinks["psu#voltage"] = _voltage_sink()
+    dash._routes["gauge/p"] = {"psu#voltage"}
+    dash._emit_offline_gap("gauge/p")                    # Reading(nan, status 1)
+    dash.engine.bus.drain()
+    assert writes == []
+
+
+def test_invalid_reading_warns_once_and_logs_recovery(rig, caplog):
+    dash, writes, _ = rig
+    dash._sinks["psu#voltage"] = _voltage_sink()
+    dash._routes["gauge/p"] = {"psu#voltage"}
+    caplog.set_level(logging.INFO, logger="ferrodac.workspace")
+    caplog.clear()
+
+    for _ in range(3):
+        dash._on_control_batch([_reading("gauge/p", float("nan"), 1)])
+    recs = [r for r in caplog.records if r.name == "ferrodac.workspace"]
+    assert [r.levelno for r in recs] == [logging.WARNING]   # once per episode
+    assert writes == []
+
+    caplog.clear()
+    dash._on_control_batch([_reading("gauge/p", 4.0, 0)])
+    recs = [r for r in caplog.records if r.name == "ferrodac.workspace"]
+    assert [r.levelno for r in recs] == [logging.INFO]      # recovery, once
+    assert writes == [("psu", "voltage", 4.0)]
+
+
+def test_bind_time_push_skips_invalid_input_value(rig):
+    from ferrodac.ui.workspace import SourcePort
+    dash, writes, _ = rig
+    dash._sinks["psu#voltage"] = _voltage_sink()
+
+    def _input(key, value):
+        panel = types.SimpleNamespace(current_value=lambda: value,
+                                      set_range=lambda *a, **k: None)
+        dash._sources[key] = SourcePort(key, key, "float", "V", "input", "virtual",
+                                        panel=panel)
+
+    _input("ui/none", None)
+    _input("ui/nan", float("nan"))
+    _input("ui/ok", 3.0)
+    dash.set_route("ui/none", "psu#voltage", True)
+    dash.set_route("ui/nan", "psu#voltage", True)
+    assert writes == []
+    dash.set_route("ui/ok", "psu#voltage", True)
+    assert writes == [("psu", "voltage", 3.0)]
+
+
+def test_button_triggers_only_action_sinks(rig):
+    from ferrodac.ui.workspace import SourcePort
+    dash, writes, _ = rig
+    dash._sinks["psu#enable"] = _enable_sink()
+    dash._sinks["psu#zero"] = _zero_sink()
+    dash._sources["ui/btn"] = SourcePort("ui/btn", "Go", "action", "", "input",
+                                         "virtual")
+    dash._routes["ui/btn"] = {"psu#enable", "psu#zero"}
+    dash._on_virtual_emit("ui/btn", None)
+    assert writes == [("psu", "zero", None)]             # never None into a TOGGLE
+
+
+def test_remote_route_value_is_canonicalized_before_the_wire(rig, caplog):
+    dash, writes, _ = rig
+    dash.add_remote_device(
+        "r", "Remote PSU", [("v", "V", "float", "V")],
+        [Sink(id="en", name="Enable", kind=SinkKind.TOGGLE),
+         Sink(id="sp", name="Set V", kind=SinkKind.SETPOINT,
+              params=(Param("v", unit="V", minimum=0.0, maximum=30.0),))])
+    sent = []
+    dash.send_command = lambda uuid, sid, val: sent.append((uuid, sid, val))
+    dash._routes["ui/tgl"] = {"r#en"}
+    dash._routes["gauge/p"] = {"r#sp"}
+    caplog.set_level(logging.INFO, logger="ferrodac.workspace")
+
+    dash._on_control_batch([_reading("ui/tgl", 1.0)])   # a toggle panel publishes 1.0
+    assert sent == [("r", "en", True)] and sent[0][2] is True
+
+    sent.clear()
+    caplog.clear()
+    dash._on_control_batch([_reading("ui/tgl", 0.5)])
+    assert sent == []
+    recs = [r for r in caplog.records if r.name == "ferrodac.workspace"]
+    assert [r.levelno for r in recs] == [logging.WARNING]
+
+    dash._on_control_batch([_reading("gauge/p", 50.0)])
+    assert sent == [("r", "sp", 30.0)]                  # clamped to the remote range
+    sent.clear()
+    dash._on_control_batch([_reading("gauge/p", float("nan"), 1)])
+    assert sent == []
+    assert writes == []                                  # never the local manager

@@ -21,6 +21,7 @@ import time
 from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import ACKNOWLEDGE, CHOICE, CONFIRM
 from ..core.media import MediaError
+from ..core.sinkvalue import SinkValueError
 from ..core.tag import SEVERITIES, marker_to_dict
 from .tasks import GuiTimeout
 
@@ -293,9 +294,11 @@ def build_control_surface(app) -> ControlSurface:
 
     def _set_sink_unified(*, key=None, device_id=None, sink_id=None, value=None):
         """Write a sink through the dashboard's UNIFIED path: LOCAL via the manager
-        (synchronous, real result), REMOTE over the hub (fire-and-forget — the sink's readback
-        source is the real success signal). Resolves + issues a remote command on the GUI thread;
-        the manager write blocks so it stays off it."""
+        (synchronous, real result; the device rejects a value its sink does not accept),
+        REMOTE over the hub (fire-and-forget — the sink's readback source is the real success
+        signal). A remote value is validated and canonicalized HERE (dashboard.send_remote)
+        before the wire, and the reply echoes the canonical value that was sent. Resolves +
+        issues a remote command on the GUI thread; the manager write blocks so it stays off it."""
         sink = on_gui(lambda: _find_sink(key=key, device_id=device_id, sink_id=sink_id),
                       effect=False)              # a timed-out lookup has written nothing
         if sink is None:
@@ -307,12 +310,14 @@ def build_control_surface(app) -> ControlSurface:
             raise ControlError(f"no controllable sink {key!r} — see sink.list")
         if sink.remote:
             def _send():
-                send = app.dashboard.send_command
-                if send is None:
-                    raise ControlError("not connected to a hub — can't reach the remote device")
-                send(sink.device_id, sink.sink_id, value)
-            on_gui(_send)                  # remote command on the GUI thread (non-blocking)
-            return {"ok": True, "key": sink.key, "value": value, "location": "remote",
+                try:
+                    return app.dashboard.send_remote(sink, value)
+                except SinkValueError as exc:    # rejected before the wire: nothing sent
+                    raise ControlError(str(exc)) from exc
+                except RuntimeError as exc:      # not connected to a hub
+                    raise ControlError(str(exc)) from exc
+            sent = on_gui(_send)           # remote command on the GUI thread (non-blocking)
+            return {"ok": True, "key": sink.key, "value": sent, "location": "remote",
                     "note": "sent over the hub to the owning client (async — confirm with "
                             "source.read on the sink's readback source)"}
         ok, detail = app.manager.write_sync(sink.device_id, sink.sink_id, value)
@@ -334,8 +339,9 @@ def build_control_surface(app) -> ControlSurface:
                            "= 1/0), clamped to the sink's min/max; enum: exactly one of its "
                            "options; action: omit value. Anything else (null, NaN/inf, 2, "
                            "'maybe', an unlisted option) is REJECTED and never reaches the device "
-                           "— a local write errors; a remote one is refused by the owning client. "
-                           "(sink.set {key,value} is the port-keyed equivalent — same effect.)",
+                           "— an error either way: a remote value is checked here before it goes "
+                           "over the hub. (sink.set {key,value} is the port-keyed equivalent — "
+                           "same effect.)",
                params={"instance_id": {"type": "string", "required": True},
                        "sink_id": {"type": "string", "required": True},
                        "value": {"type": "any"}})
@@ -363,9 +369,10 @@ def build_control_surface(app) -> ControlSurface:
                            "clamped to the sink's min/max; enum: exactly one of its options; "
                            "ACTION: omit value (or pass true). Anything else (null, NaN/inf, 2, "
                            "'maybe', an unlisted option) is REJECTED and never reaches the device "
-                           "— a local write errors; a remote one is refused by the owning client. "
-                           "Remote writes are async — confirm via the sink's readback source "
-                           "(source.read).",
+                           "— an error either way: a remote value is checked here before it goes "
+                           "over the hub, and the reply echoes the canonical value sent (a remote "
+                           "'off' echoes as false). Remote writes are async — confirm via the "
+                           "sink's readback source (source.read).",
                params={"key": {"type": "string", "required": True},
                        "value": {"type": "any"}},
                returns="{ok, key, value, location, note?}")
