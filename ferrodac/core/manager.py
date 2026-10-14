@@ -238,6 +238,9 @@ class DeviceManager(QObject):
         self._retiring: dict[str, list[DeviceLane]] = {}
         self._lanes_lock = threading.Lock()
         self._misc_lane = DeviceLane(None, self._deliver, name="misc")
+        # Set by stop() (under _lanes_lock): from then on _lane_for hands out the
+        # closed shared lane, so any op submitted later comes back cancelled.
+        self._stopped = False
         self._engine = engine
         self._registry = registry if registry is not None else DeviceRegistry()
         # secret-kind option values (auth keys) live here, never in a session: the
@@ -286,21 +289,26 @@ class DeviceManager(QObject):
             self._scan.start()
 
     def stop(self) -> None:
-        """Shut down: stop discovery, then retire every active device (_retire: on its
-        own lane, the work it already holds, then stop + disconnect; no device call
-        runs on this thread) and close the shared lane. _active is left as it is and nothing
-        is emitted. Each lane then gets at most 2 s to drain; one still busy after
-        that is a wedged device call, whose thread is parked for the exit reaper
-        rather than cut off mid-I/O."""
+        """Shut down: stop discovery, close the shared lane, then retire every active
+        device (_retire: on its own lane, the work it already holds, then stop +
+        disconnect; no device call runs on this thread). _active is left as it is and
+        nothing is emitted. From here on no lane runs device work: a later write,
+        async option change, check, restore or connect comes back cancelled ('device
+        removed'), and remove() no longer disconnects (_lane_for, remove). Each lane
+        then gets at most 2 s to drain; one still busy after that is a wedged device
+        call, whose thread is parked for the exit reaper rather than cut off mid-I/O.
+        A second call only joins again."""
         self._scan.stop()
         if not self._scan.wait(3000):
             _park_thread(self._scan)     # still probing — never destroy a running QThread
-        for d in list(self._active.values()):
+        self._misc_lane.close()          # closed before _lane_for starts handing it out
+        with self._lanes_lock:
+            first, self._stopped = not self._stopped, True
+        for d in list(self._active.values()) if first else ():
             try:
                 self._retire(d)
             except Exception:            # noqa: BLE001 — one device must not block exit
                 log.exception("stop: retiring %s failed", getattr(d, "instance_id", d))
-        self._misc_lane.close()
         with self._lanes_lock:
             lanes = [lane for old in self._retiring.values() for lane in old]
             leftover = list(self._lanes.values())    # lanes of no active device
@@ -423,7 +431,8 @@ class DeviceManager(QObject):
                 forget()
             except Exception:               # noqa: BLE001 — cleanup must not block removal
                 log.exception("on_forget failed for %s", instance_id)
-        self._retire(device)
+        if not self._stopped:               # after stop() it was retired there already
+            self._retire(device)
 
     # -- per-device lifecycle (on the device's lane) -----------------------------
     # A device's lane carries its lifecycle: 'new', then 'connecting' and 'active'
@@ -443,16 +452,19 @@ class DeviceManager(QObject):
         """A connect op, on the device's lane. Waits until every lane in ``prior``
         (earlier objects under this instance_id) has closed, i.e. their disconnect has
         released the port; after RETIRE_WAIT_S in all it logs a warning and goes on.
-        Then, unless the device was removed meanwhile (``lane.stop_requested``), it
-        connects (lifecycle 'connecting'; 'failed' and re-raised on an error) and
-        starts streaming ('active'). A removal during the connect skips the streaming;
-        the disconnect queued behind this op closes the link again."""
+        If the device was removed meanwhile (``lane.stop_requested``) it never
+        connects: the work queued behind it is cancelled (none of it could apply to a
+        device that never connected; the disconnect alone still runs) and it returns.
+        Otherwise it connects (lifecycle 'connecting'; 'failed' and re-raised on an
+        error) and starts streaming ('active'). A removal during the connect skips the
+        streaming; the work queued behind this op, then the disconnect, run as usual."""
         deadline = time.monotonic() + RETIRE_WAIT_S
         for old in prior:
             if not old.closed_event.wait(max(0.0, deadline - time.monotonic())):
                 log.warning("%s: the previous instance still holds the device after "
                             "%.0f s; connecting anyway", lane.name, RETIRE_WAIT_S)
-        if lane.stop_requested:
+        if lane.stop_requested:          # removed before the connect began (_retire)
+            lane.cancel(lambda o: o.kind != "disconnect")
             return
         lane.lifecycle = "connecting"
         try:
@@ -479,19 +491,18 @@ class DeviceManager(QObject):
         it (_connect_and_stream). The device's lane leaves _lanes; a device that
         never had one gets one for the disconnect. A connect that has not started
         yet is cancelled together with everything queued (none of it could apply to
-        a device that never connected; a sync waiter gets 'device removed').
-        Otherwise the work already queued, writes included, runs FIFO before the
-        disconnect, so a commanded safe-off is never dropped. Emits nothing. A
-        device with no lane of its own whose earlier retirement is still draining
-        (stop() called twice) is not retired again."""
+        a device that never connected; a sync waiter gets 'device removed'). The
+        same holds for a connect that is still waiting for an earlier instance under
+        this instance_id (or that started just now): it sees ``stop_requested``,
+        cancels everything queued but the disconnect and returns without connecting
+        (_connect_and_stream). Otherwise the work already queued, writes included,
+        runs FIFO before the disconnect, so a commanded safe-off is never dropped.
+        Emits nothing."""
         iid = device.instance_id
         with self._lanes_lock:
             lane = self._lanes.get(iid)
             if lane is not None and lane.device is device:
                 del self._lanes[iid]
-            elif any(old.device is device and old.stop_requested
-                     for old in self._retiring.get(iid, ())):
-                return                           # already retiring (a second stop())
             else:
                 lane = DeviceLane(device, self._deliver, name=iid)
             lane.stop_requested = True
@@ -907,9 +918,13 @@ class DeviceManager(QObject):
     def _lane_for(self, device) -> DeviceLane:
         """The device's lane, reused only while it belongs to this very device object.
         A new object under the same instance_id (rediscovered, re-minted) gets a new
-        lane; the old one is closed and drains in _retiring until it reports closed."""
+        lane; the old one is closed and drains in _retiring until it reports closed.
+        After stop(): the closed shared lane, so whatever is submitted comes back
+        cancelled ('device removed') and no lane thread starts."""
         iid = device.instance_id
         with self._lanes_lock:
+            if self._stopped:
+                return self._misc_lane
             old = self._lanes.get(iid)
             if old is not None and old.device is device:
                 return old

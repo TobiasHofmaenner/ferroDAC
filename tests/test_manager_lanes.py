@@ -7,9 +7,10 @@ replaced by a recorder. The first write blocks on a gate (and the test waits unt
 is inside it), so the writes that follow are all pending together.
 
 The per-device lifecycle (DW-3): remove() during a connect, before a connect has
-started, a re-add under the same instance_id, and a bounded stop() with a wedged
-device call, use ``_Life``, whose _connect / _disconnect / _on_option can each be held
-on a gate.
+started and while a connect waits for the previous instance; a re-add under the same
+instance_id (a new object or the same one); a bounded stop() with a wedged device
+call; and no device work after stop(). These use ``_Life``, whose _connect /
+_disconnect / _on_option can each be held on a gate.
 """
 import threading
 import time
@@ -257,13 +258,30 @@ def _poll_threads(iid):
     return [t for t in threading.enumerate() if t.name == f"poll-{iid}" and t.is_alive()]
 
 
+def _lane_threads(iid):
+    return [t for t in threading.enumerate() if t.name == f"devlane-{iid}" and t.is_alive()]
+
+
+def _record_starts(d) -> list:
+    """Record every d.start() call (engine.start_device starts streaming through it)."""
+    starts: list = []
+    real_start = d.start
+
+    def _start(emit):
+        starts.append(emit)
+        real_start(emit)
+    d.start = _start
+    return starts
+
+
 def test_remove_during_connect_leaves_no_zombie(qapp):
     """remove() while the connect is running: the connect finishes, streaming never
-    starts (or is stopped again), then the link is closed. No poll thread survives
-    and the engine no longer holds the device."""
+    starts, then the link is closed. No poll thread survives and the engine no
+    longer holds the device."""
     engine = Engine()
     mgr = DeviceManager([], engine=engine, registry=None)
     d = _Life()
+    starts = _record_starts(d)
     d.connect_gate.clear()
     try:
         mgr.add_user_device(d, user=False)
@@ -271,6 +289,7 @@ def test_remove_during_connect_leaves_no_zombie(qapp):
         mgr.remove(d.instance_id)
         d.connect_gate.set()
         assert _spin(qapp, lambda: "disconnect" in d.events and not mgr._retiring)
+        assert starts == []                              # streaming never started
         assert d.events == ["connect-done", "disconnect"]
         assert not d._streaming
         assert d._thread is None
@@ -307,6 +326,85 @@ def test_remove_before_connect_starts_cancels_queued_work(qapp):
     finally:
         d.option_gate.set()
         mgr.stop()
+
+
+def test_remove_while_waiting_for_previous_instance_cancels_queued_work(qapp):
+    """A connect still waiting for the previous instance under its instance_id when its
+    device is removed never connects, and the work queued behind it is dropped (it
+    could not apply to a device that never connected); only the disconnect runs."""
+    engine = Engine()
+    mgr = DeviceManager([], engine=engine, registry=None)
+    d1, d2 = _Life(), _Life()
+    iid = d1.instance_id
+    d1.disconnect_gate.clear()
+    try:
+        mgr.add_user_device(d1, user=False)
+        assert _spin(qapp, lambda: d1.status == Status.CONNECTED)
+        mgr.remove(iid)
+        assert d1.disconnect_entered.wait(2)
+        mgr.add_user_device(d2, user=False)              # its connect waits for d1's lane
+        lane = mgr._lanes[iid]
+        assert _spin(qapp, lambda: lane.thread is not None
+                     and not [o for o in list(lane._queue) if o.kind == "connect"])
+        mgr.write(iid, "sp", 3.0)                        # queued behind that connect
+        mgr.remove(iid)
+        d1.disconnect_gate.set()
+        assert _spin(qapp, lambda: "disconnect" in d2.events and not mgr._retiring)
+        _spin(qapp, lambda: False, timeout=0.1)          # nothing else follows
+        assert not d2.connect_entered.is_set()           # _connect never called
+        assert not [e for e in d2.events if isinstance(e, tuple)]   # _write never called
+        assert d2.events.count("disconnect") == 1
+        assert iid not in engine._devices
+    finally:
+        d1.disconnect_gate.set()
+        mgr.stop()
+        engine.shutdown()
+
+
+def test_readd_same_object_after_remove_connects_again(qapp):
+    """The same device object, removed and added again, gets a fresh lane: it connects
+    and streams again once its previous disconnect is done."""
+    engine = Engine()
+    mgr = DeviceManager([], engine=engine, registry=None)
+    d = _Life()
+    iid = d.instance_id
+    try:
+        mgr.add_user_device(d, user=False)
+        assert _spin(qapp, lambda: engine._devices.get(iid) is d and d._streaming)
+        mgr.remove(iid)
+        mgr.add_user_device(d, user=False)
+        assert _spin(qapp, lambda: d.events.count("connect-done") == 2
+                     and engine._devices.get(iid) is d and d._streaming)
+        assert d.events == ["connect-done", "disconnect", "connect-done"]
+        mgr.write(iid, "sp", 2.0)
+        assert _spin(qapp, lambda: ("write", 2.0) in d.events)
+    finally:
+        mgr.stop()
+        engine.shutdown()
+
+
+def test_no_device_work_after_stop(qapp):
+    """After stop() nothing runs on a device any more: a write or an async option
+    change on a device still listed active comes back cancelled ('device removed'),
+    as does a later remove()'s disconnect. No new lane thread starts. (closeEvent:
+    the engine's final drain routes sink writes after manager.stop().)"""
+    mgr = DeviceManager([], engine=None, registry=None)
+    d = _Life()
+    iid = d.instance_id
+    mgr.add_user_device(d, user=False)
+    assert _spin(qapp, lambda: d.status == Status.CONNECTED)
+    mgr.stop()
+    assert d.events == ["connect-done", "disconnect"]
+    assert not _lane_threads(iid)
+    _spin(qapp, lambda: not mgr._retiring)               # the retired lane is forgotten
+    mgr.write(iid, "sp", 5.0)
+    mgr.set_option(iid, "slow", "y")
+    assert not _lane_threads(iid)
+    mgr.remove(iid)
+    _spin(qapp, lambda: False, timeout=0.2)
+    assert d.events == ["connect-done", "disconnect"]   # no _write, no 2nd _disconnect
+    assert not d.option_entered.is_set()
+    assert not _lane_threads(iid)
 
 
 def test_readd_same_iid_waits_for_previous_disconnect(qapp):
