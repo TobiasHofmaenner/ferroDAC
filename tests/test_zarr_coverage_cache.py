@@ -11,8 +11,9 @@ import os
 import tempfile
 
 import numpy as np
+import zarr
 
-from ferrodac.store import ZarrStore, zarrstore
+from ferrodac.store import ZarrStore, intervals, zarrstore
 
 BASE = 1_000_000.0
 
@@ -160,3 +161,164 @@ def test_windowed_read_uses_chunk_index_and_matches_full_read(monkeypatch):
     bt, by, bx = blocks[0]
     assert list(bt) == [BASE + i for i in range(60, 71)]
     assert by[0][0] == 60.0 and by[-1][0] == 70.0
+
+
+# -- incremental coverage of a dirty epoch: re-split only the new tail (SI-9) ----
+def _record_t_reads(monkeypatch) -> list:
+    """Record the length of every selection read from an epoch's 't' array (the
+    writer's cached handle and fresh read handles alike) into the returned list."""
+    seen: list = []
+    orig = zarr.Array.__getitem__
+
+    def rec(self, sel):
+        out = orig(self, sel)
+        if str(self.path).rsplit("/", 1)[-1] == "t":
+            seen.append(int(np.shape(out)[0]) if np.ndim(out) else 1)
+        return out
+
+    monkeypatch.setattr(zarr.Array, "__getitem__", rec)
+    return seen
+
+
+def _cold(st, key="dev/a"):
+    """coverage() from a fresh store object: no memo, no tail state, the full split."""
+    return ZarrStore(st.root.store.root).coverage(key)
+
+
+def test_incremental_coverage_equals_full_split_fast_source(monkeypatch):
+    """A 10 Hz source with random 40-120 s outages (at an append seam and inside a
+    batch), 200 appends of 1-50 samples: after EVERY append the warm, incremental
+    coverage equals the full split of everything appended, and every 10th append
+    (and the last) a cold ZarrStore's coverage too (a cold open costs ~30 ms, the
+    in-memory split is the same answer). A finalize midway (clean, then dirty
+    again) must not break the tail state either."""
+    rng = np.random.default_rng(9)
+    st = _store()
+    seen = _record_t_reads(monkeypatch)
+    t_last = None
+    n = tail_steps = 0
+    ts: list = []
+    for i in range(200):
+        k = 20 if i == 0 else int(rng.integers(1, 51))
+        dt = np.full(k, 0.1)
+        if i and rng.random() < 0.1:                     # an outage at the seam
+            dt[0] = rng.uniform(40.0, 120.0)
+        if k > 2 and rng.random() < 0.05:                # an outage inside the batch
+            dt[int(rng.integers(1, k))] = rng.uniform(40.0, 120.0)
+        start = BASE if t_last is None else t_last
+        t = start + np.cumsum(dt) - (dt[0] if t_last is None else 0.0)
+        t_last = float(t[-1])
+        st.append("dev/a", t, np.sin(t), epoch="e")
+        n += k
+        ts.append(t)
+        if i == 120:
+            st.finalize_rollups("dev/a", "e")
+        seen.clear()
+        warm = st.coverage("dev/a")
+        tail_steps += max(seen, default=0) < n           # read less than the epoch
+        assert warm == intervals.split_intervals(np.concatenate(ts)), i
+        if i % 10 == 9:
+            assert warm == _cold(st), i
+    assert tail_steps > 150                              # the tail path really ran
+    assert len(st.coverage("dev/a")) > 5                 # and real gaps were split
+
+
+def test_incremental_coverage_reads_only_the_tail(monkeypatch):
+    """After a warm coverage(), a 20-sample append re-reads only the new tail plus
+    the last covered sample (21 timestamps) — not the whole epoch (188 ms per call
+    on a 4M-sample epoch, under the store lock)."""
+    st = _store()
+    t = BASE + np.arange(1000) * 0.1
+    st.append("dev/a", t, np.sin(t), epoch="e")
+    st.coverage("dev/a")                                 # warm: baselines the epoch
+    t2 = t[-1] + 0.1 + np.arange(20) * 0.1
+    st.append("dev/a", t2, np.zeros(20), epoch="e")
+    seen = _record_t_reads(monkeypatch)
+    cov = st.coverage("dev/a")
+    monkeypatch.undo()
+    assert seen and max(seen) <= 21, seen
+    assert cov == _cold(st) == [(float(t[0]), float(t2[-1]))]
+
+
+def test_incremental_coverage_rebaselines_on_doubling(monkeypatch):
+    """A slow source's gap threshold is frozen between re-baselines: a 20 s
+    cadence baselines at 8 x 20 = 160 s. The source then speeds up to 10 s with a
+    100 s outage. Until n reaches 2 x n_base only the tail is read; once it crosses,
+    the whole epoch is re-split with a fresh threshold (80 s), which cuts the
+    outage exactly as the full split does."""
+    st = _store()
+    t = BASE + np.arange(20) * 20.0                      # n_base = 20
+    st.append("dev/a", t, np.sin(t), epoch="e")
+    assert st.coverage("dev/a") == _cold(st)
+    t2 = t[-1] + 100.0 + np.arange(15) * 10.0            # n = 35 < 40: tail only
+    st.append("dev/a", t2, np.zeros(15), epoch="e")
+    seen = _record_t_reads(monkeypatch)
+    cov = st.coverage("dev/a")
+    assert seen and max(seen) <= 16, seen                # the tail + the last covered
+    assert cov == _cold(st) == [(float(t[0]), float(t2[-1]))]   # 160 s threshold
+    t3 = t2[-1] + 10.0 + np.arange(10) * 10.0            # n = 45 >= 40: re-baseline
+    st.append("dev/a", t3, np.zeros(10), epoch="e")
+    seen.clear()
+    cov = st.coverage("dev/a")
+    monkeypatch.undo()
+    assert max(seen) == 45, seen                         # the whole epoch, re-split
+    assert cov == _cold(st)
+    assert cov == [(float(t[0]), float(t[-1])), (float(t2[0]), float(t3[-1]))]
+
+
+def test_coverage_new_gap_at_tail_seam():
+    """The first appended sample lands > 30 s after the last covered one: the gap
+    sits exactly on the seam between the covered rows and the new tail, so a new
+    interval must start at the first new sample (no phantom bridge, no lost row)."""
+    st = _store()
+    t = BASE + np.arange(500) * 0.1
+    st.append("dev/a", t, np.sin(t), epoch="e")
+    assert st.coverage("dev/a") == [(float(t[0]), float(t[-1]))]
+    t2 = t[-1] + 45.0 + np.arange(30) * 0.1
+    st.append("dev/a", t2, np.zeros(30), epoch="e")
+    cov = st.coverage("dev/a")
+    assert cov == [(float(t[0]), float(t[-1])), (float(t2[0]), float(t2[-1]))]
+    assert cov == _cold(st)
+    t3 = t2[-1] + 0.1 + np.arange(30) * 0.1              # continues the new interval
+    st.append("dev/a", t3, np.zeros(30), epoch="e")
+    cov = st.coverage("dev/a")
+    assert cov == [(float(t[0]), float(t[-1])), (float(t2[0]), float(t3[-1]))]
+    assert cov == _cold(st)
+
+
+def _old_split_intervals(t, gap_k=intervals.GAP_K):
+    """split_intervals as it was before gap_threshold/split_raw were factored out."""
+    t = np.asarray(t, dtype="f8")
+    if t.size == 0:
+        return []
+    if t.size < 3:
+        return [intervals.widen(float(t[0]), float(t[-1]))]
+    d = np.diff(t)
+    pos = d[d > 0]
+    med = float(np.median(pos)) if pos.size else 0.0
+    thresh = max(intervals.GAP_MIN_S, gap_k * med) if med > 0 else intervals.GAP_MIN_S
+    cut = np.nonzero(d > thresh)[0]
+    if cut.size == 0:
+        return [intervals.widen(float(t[0]), float(t[-1]))]
+    starts = [float(t[0])] + [float(t[i + 1]) for i in cut]
+    ends = [float(t[i]) for i in cut] + [float(t[-1])]
+    return [intervals.widen(s, e) for s, e in zip(starts, ends, strict=True)]
+
+
+def test_split_intervals_parity_after_refactor():
+    """split_intervals, now composed of gap_threshold + split_raw, returns exactly
+    what the old inline algorithm did: empty, 1-2 samples, all-equal stamps,
+    duplicates, mixed cadences with gaps, and a non-default gap_k."""
+    rng = np.random.default_rng(3)
+    cases = [np.array([]), np.array([BASE]), np.array([BASE, BASE + 500.0]),
+             np.full(5, BASE), np.full(2, BASE),
+             np.array([BASE, BASE, BASE + 100.0, BASE + 100.0])]
+    for _ in range(300):
+        n = int(rng.integers(0, 60))
+        cad = float(rng.choice([0.01, 0.1, 1.0, 5.0, 20.0]))
+        dt = np.where(rng.random(n) < 0.1, rng.uniform(10.0, 500.0, n), cad)
+        dt[rng.random(n) < 0.1] = 0.0                    # duplicate stamps
+        cases.append(BASE + np.cumsum(dt))
+    for t in cases:
+        for gap_k in (intervals.GAP_K, 3.0):
+            assert intervals.split_intervals(t, gap_k) == _old_split_intervals(t, gap_k)

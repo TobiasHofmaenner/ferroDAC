@@ -15,7 +15,9 @@ dt in an otherwise dense series. `split_intervals` cuts at any dt FAR larger
 than the local cadence, so the chart AND the Timeline preview break the line
 across a real gap instead of drawing across it. Scale-free (K·median) with a
 floor so a fast source's sub-minute jitter never false-splits; per-source
-override via the source group's `gap_k` attr.
+override via the source group's `gap_k` attr. Its two halves, `gap_threshold`
+and `split_raw`, are public so the store can split only a growing epoch's new
+tail against a threshold it keeps.
 """
 
 from __future__ import annotations
@@ -38,29 +40,46 @@ def widen(s, e, eps=GAP_EPS):
     return (s - 0.5 * eps, e + 0.5 * eps) if e - s < eps else (s, e)
 
 
+def gap_threshold(t, gap_k=GAP_K):
+    """The gap cut of a monotonic timestamp array: ``gap_k`` × the median of its
+    POSITIVE dts, floored at GAP_MIN_S (GAP_MIN_S alone when no dt is positive:
+    fewer than 2 samples, or all stamps equal). Any median dt <= GAP_MIN_S / gap_k
+    (3.75 s at the defaults) gets exactly GAP_MIN_S."""
+    d = np.diff(np.asarray(t, dtype="f8"))
+    pos = d[d > 0]
+    med = float(np.median(pos)) if pos.size else 0.0
+    return max(GAP_MIN_S, gap_k * med) if med > 0 else GAP_MIN_S
+
+
+def split_raw(t, thresh):
+    """Cut a non-empty monotonic timestamp array at every dt > ``thresh`` into
+    UNWIDENED ``[start, end]`` pairs (lists of floats; a lone sample between two
+    gaps is a zero-width pair). Pure thresholding: no small-array rule, so the
+    store can split an epoch's new tail with the threshold of its baseline and
+    join it to the covered prefix (see ZarrStore._tail_intervals)."""
+    t = np.asarray(t, dtype="f8")
+    cut = np.nonzero(np.diff(t) > thresh)[0]     # gap sits between t[i] and t[i+1]
+    starts = [float(t[0])] + [float(t[i + 1]) for i in cut]
+    ends = [float(t[i]) for i in cut] + [float(t[-1])]
+    return [[s, e] for s, e in zip(starts, ends, strict=True)]
+
+
 def split_intervals(t, gap_k=GAP_K):
     """Split a monotonic timestamp array into contiguous-recording (start, end)
-    intervals at real gaps — a dt >> the local median cadence. Endpoints are the
-    true first/last samples; a gapless series returns a single interval. A degenerate
-    (isolated-sample) interval is widened so the resolver never drops its sample."""
+    intervals at real gaps — a dt >> the local median cadence (gap_threshold, then
+    split_raw). Endpoints are the true first/last samples; a gapless series returns
+    a single interval, and so does any array of fewer than 3 samples (too few dts
+    to tell a gap from the cadence). A degenerate (isolated-sample or all-equal)
+    interval is widened so the resolver never drops its sample."""
     t = np.asarray(t, dtype="f8")
     if t.size == 0:
         return []
     if t.size < 3:
         return [widen(float(t[0]), float(t[-1]))]
-    d = np.diff(t)
-    pos = d[d > 0]
-    med = float(np.median(pos)) if pos.size else 0.0
-    thresh = max(GAP_MIN_S, gap_k * med) if med > 0 else GAP_MIN_S
-    cut = np.nonzero(d > thresh)[0]              # gap sits between t[i] and t[i+1]
-    if cut.size == 0:
-        return [widen(float(t[0]), float(t[-1]))]   # 3+ all-equal ts → widen (no drop)
-    starts = [float(t[0])] + [float(t[i + 1]) for i in cut]
-    ends = [float(t[i]) for i in cut] + [float(t[-1])]
     # GAP_EPS (not a median-scaled pad): the partition only needs ANY positive width to
     # own the sample, and a fixed 1 ms keeps a widened point from over-reporting coverage
     # for very sparse sources (still << any real gap, so intervals stay disjoint).
-    return [widen(s, e) for s, e in zip(starts, ends)]
+    return [widen(s, e) for s, e in split_raw(t, gap_threshold(t, gap_k))]
 
 
 def merge(intervals):
