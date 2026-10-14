@@ -80,6 +80,8 @@ TERM = b"\n"
 LINK_DEAD_AFTER = 3   # consecutive MEAS? transport failures before the link is declared dead (#10)
 PROBE_RETRY_S = 30.0  # re-probe a port whose probe FAILED after this cooldown, so a transient
 #                       glitch can't stick a live device as undiscoverable forever (issue #6)
+PROMPT_SWEEP_GRACE_S = 2.0  # after a reconnect's PROMPTS? '=OK', how long its ?ASK re-announcements
+#                             may take to arrive before a NOT re-announced prompt is withdrawn
 
 # !EVT kind -> tag severity (manual §7). Unlisted kinds default to "info".
 _EVENT_SEVERITY = {
@@ -746,13 +748,21 @@ class LSCDevice(BaseDevice):
         # is driven by the LSC controller's background reader thread — the moment an event
         # arrives, NOT gated on a MEAS?/poll cycle (issue #4).
         # ?ASK lines become device→app→device prompts via BaseDevice.ask(). fw_id -> (Prompt,
-        # options): the firmware knows only the small int id (not the Prompt's uuid), so we keep
-        # the map to translate a ?DONE and to send RESPOND <fw_id> <index> back. It OUTLIVES a
-        # reconnect (same LSCDevice) so PROMPTS? re-announces the SAME Prompt uuid → the store
-        # de-dups instead of duplicating an open request. Touched by the reader thread (?ASK/
-        # ?DONE) and the GUI thread (on_response) → guarded by _prompt_lock.
+        # options, sig, gen): the firmware knows only the small int id (not the Prompt's uuid),
+        # so we keep the map to translate a ?DONE and to send RESPOND <fw_id> <index> back. The
+        # firmware RECYCLES ids, so `sig` (kind, options, question) tells a re-announce of the
+        # same request (→ the SAME Prompt uuid, the store de-dups) from a new question on a
+        # recycled id (→ a new Prompt, the old one withdrawn). The map OUTLIVES a reconnect
+        # (same LSCDevice); `gen` is the connection generation that last (re-)announced the
+        # entry, so a prompt the device dropped while the link was down (not re-announced by
+        # PROMPTS?) is withdrawn by _sweep_unconfirmed_prompts. Touched by the reader thread
+        # (?ASK/?DONE), the GUI thread (on_response) and the poll thread (the sweep) → guarded
+        # by _prompt_lock, as are _prompt_gen and _prompt_sweep_at.
         self._open_prompts: dict = {}
         self._prompt_lock = threading.Lock()
+        self._prompt_gen = 0                     # bumped at every _connect
+        self._prompt_sweep_at: Optional[float] = None   # monotonic due time of the reconnect
+        #                                                 sweep; None = none pending
         # In-flight RESPOND workers (rare — one per operator answer). on_response runs on
         # the GUI thread and must NEVER block on device I/O (DESIGN §21: callbacks are
         # cheap), so _respond hands the serial transaction to one of these; _disconnect
@@ -801,6 +811,10 @@ class LSCDevice(BaseDevice):
                 self._lsc.close()
             finally:
                 self._lsc = None
+        with self._prompt_lock:                   # a new connection generation: an open prompt
+            self._prompt_gen += 1                 # must be re-announced under it to survive the
+            self._prompt_sweep_at = None          # sweep; a prior connect's sweep is superseded
+        sweep = False
         lsc = LSC(self._port)
         lsc.on_event = self._on_event             # capture events even DURING the handshake
         #                                           (the tag sink is already wired by the manager;
@@ -829,16 +843,22 @@ class LSCDevice(BaseDevice):
             # (issue #4). Inside the try so a failure here still closes the port.
             lsc.start_reader()
             # Re-announce any modal already open on the front panel so a mid-modal RECONNECT
-            # re-surfaces it (the reader delivers the ?ASK; the store de-dups by uuid). Tolerate
-            # firmware without PROMPTS? — an =ERR here must not fail an otherwise-good connect.
+            # re-surfaces it (the reader delivers the ?ASK; _on_ask re-uses the same Prompt
+            # uuid). Only after a SUCCESSFUL PROMPTS? does a missing re-announce mean the device
+            # dropped the prompt, so only then is the sweep scheduled. Tolerate firmware without
+            # PROMPTS? — an =ERR here must not fail an otherwise-good connect (and sweeps nothing).
             try:
                 lsc.prompts_query()
+                sweep = True
             except LSCError:
                 pass
         except Exception:
             lsc.close()
             raise
         self._lsc = lsc
+        if sweep:                                  # the re-announcements follow the '=OK'
+            with self._prompt_lock:
+                self._prompt_sweep_at = time.monotonic() + PROMPT_SWEEP_GRACE_S
         self._xport_fails = 0                      # fresh link (also resets after auto-reconnect)
         with type(self)._cls_lock:
             type(self)._active_ports.add(self._port)
@@ -958,20 +978,34 @@ class LSCDevice(BaseDevice):
     def _on_ask(self, ask: Ask) -> None:
         """A ?ASK surfaced by the reader thread → a device→app→device Prompt via
         BaseDevice.ask(), in real time (mirrors _on_event / issue #4). Keeps fw_id →
-        (Prompt, options) so ?DONE can be translated and the answer mapped back to the
-        firmware option index. A re-announced fw_id (PROMPTS?/reconnect) re-uses the SAME
-        Prompt so the store de-dups. Runs on the reader thread; ask's injected sink
-        marshals to the GUI thread."""
+        (Prompt, options, sig, gen) so ?DONE can be translated and the answer mapped back to
+        the firmware option index. A re-announced fw_id (PROMPTS?/reconnect) with the same
+        sig — (kind, options, question); a changed timeout/severity does not count — re-uses
+        the SAME Prompt so the store de-dups. A DIFFERENT sig on an open fw_id is the firmware
+        recycling the id for a new question: the stale Prompt is withdrawn and a new one
+        raised. Either way the entry is stamped with the current connection generation (see
+        _sweep_unconfirmed_prompts). Runs on the reader thread; ask's injected sink marshals
+        to the GUI thread."""
+        sig = (self._prompt_kind(ask.kind), tuple(ask.options), ask.question)
+        superseded = None
         with self._prompt_lock:
             existing = self._open_prompts.get(ask.id)
-            if existing is not None:
+            if existing is not None and existing[2] == sig:
                 prompt = existing[0]              # re-announce → SAME uuid, store de-dups
             else:
+                if existing is not None:
+                    superseded = existing[0]      # recycled id, new question → retire the old
                 prompt = self._ask_to_prompt(ask)
-                self._open_prompts[ask.id] = (prompt, tuple(ask.options))
+            self._open_prompts[ask.id] = (prompt, tuple(ask.options), sig, self._prompt_gen)
+        if superseded is not None:
+            log.info("LSC %s: prompt id %d re-used for a new question — superseding",
+                     self._port, ask.id)
+            self.withdraw_prompt(superseded.id)   # out of the inbox BEFORE the new one shows
         # on_response runs on the GUI thread when the operator answers (first-responder-wins);
-        # bind the firmware id so the callback maps the answer to the option index + RESPONDs.
-        self.ask(prompt, on_response=lambda answer, fw_id=ask.id: self._respond(fw_id, answer))
+        # bind the firmware id AND the Prompt uuid, so an answer to a superseded prompt (same
+        # fw_id, older uuid) is dropped instead of answering the new question.
+        self.ask(prompt, on_response=lambda answer, fw_id=ask.id, pid=prompt.id:
+                 self._respond(fw_id, answer, pid))
 
     def _on_done(self, done: Done) -> None:
         """A ?DONE — the front panel or another host already answered (first-responder-wins).
@@ -982,7 +1016,7 @@ class LSCDevice(BaseDevice):
         with self._prompt_lock:
             entry = self._open_prompts.pop(done.id, None)
         if entry is not None:
-            self.withdraw_prompt(entry[0].id)      # entry = (Prompt, options) → retire by uuid
+            self.withdraw_prompt(entry[0].id)      # entry[0] is the Prompt → retire by uuid
 
     def _ask_to_prompt(self, ask: Ask) -> Prompt:
         """Map a firmware ?ASK onto a Qt-free core.interaction.Prompt. The device owns the
@@ -1026,22 +1060,32 @@ class LSCDevice(BaseDevice):
             return 0
         return 0                                   # acknowledge / text / unknown
 
-    def _respond(self, fw_id: int, answer) -> None:
+    def _respond(self, fw_id: int, answer, pid: Optional[str] = None) -> None:
         """The Prompt's on_response, invoked once on the GUI thread by the store (first-
         responder-wins). GUI-SAFE (the §21 contract: callbacks are cheap): only the
         bookkeeping runs inline — pop the fw_id under _prompt_lock (the pop IS the claim,
         exactly as before, so a racing ?DONE / second responder can't double-answer) and
-        map the answer to its option index. The blocking serial transaction (the io lock —
-        which the poll thread may hold mid-MEAS for ~2 s — plus RESPOND's own reply wait)
-        is handed to a short-lived worker thread, so this returns immediately and the
-        GUI never freezes on an answer. A RESPOND that then fails (link down / timeout /
+        map the answer to its option index. ``pid`` is the uuid of the Prompt that was
+        answered: when the fw_id now holds a DIFFERENT Prompt (the firmware recycled the id
+        for a new question) the answer is to a superseded prompt — logged and dropped, the
+        entry left in place for the new prompt's own answer. The blocking serial transaction
+        (the io lock — which the poll thread may hold mid-MEAS for ~2 s — plus RESPOND's own
+        reply wait) is handed to a short-lived worker thread, so this returns immediately and
+        the GUI never freezes on an answer. A RESPOND that then fails (link down / timeout /
         =ERR) is LOGGED, never raised: the operator's intent was recorded; if the firmware
         still cares it re-asks (?ASK re-announce / PROMPTS? on reconnect)."""
         with self._prompt_lock:
-            entry = self._open_prompts.pop(fw_id, None)
+            entry = self._open_prompts.get(fw_id)
+            stale = entry is not None and pid is not None and entry[0].id != pid
+            if entry is not None and not stale:
+                del self._open_prompts[fw_id]
         if entry is None:
             return                                 # already resolved (?DONE / another surface)
-        prompt, options = entry
+        if stale:
+            log.warning("LSC %s: answer to superseded prompt %d dropped — the id now holds "
+                        "a different question", self._port, fw_id)
+            return
+        prompt, options = entry[0], entry[1]
         index = self._answer_to_index(answer, options, prompt.kind)
         t = threading.Thread(target=self._send_respond, args=(fw_id, index),
                              name=f"fd-lsc-respond-{self._port}", daemon=True)
@@ -1069,7 +1113,34 @@ class LSCDevice(BaseDevice):
                         self._port, fw_id, index, exc)        # and the firmware re-asks if the
             #                                                   prompt is genuinely still open
 
+    def _sweep_unconfirmed_prompts(self, now: float) -> None:
+        """Withdraw the open prompts the device did NOT re-announce after a reconnect. A
+        prompt resolved on the panel while the link was down sends no ?DONE we can see, so
+        its entry (and inbox request) would otherwise linger as answerable, and an answer to
+        it would RESPOND to an id the device no longer has open. Only scheduled after a
+        SUCCESSFUL PROMPTS? (``_prompt_sweep_at``); once due, every entry stamped with an
+        older connection generation than the current one was not re-announced → withdrawn.
+        One-shot. Called from the poll thread (top of _read, outside the driver's own
+        io-lock block)."""
+        if self._prompt_sweep_at is None:          # fast path: nothing pending (no lock)
+            return
+        with self._prompt_lock:
+            due = self._prompt_sweep_at
+            if due is None or now < due:
+                return
+            self._prompt_sweep_at = None
+            gen = self._prompt_gen
+            gone = [(fw_id, entry[0]) for fw_id, entry in self._open_prompts.items()
+                    if entry[3] < gen]
+            for fw_id, _p in gone:
+                del self._open_prompts[fw_id]
+        for fw_id, prompt in gone:
+            log.info("LSC %s: prompt %d not re-announced after reconnect — withdrawn",
+                     self._port, fw_id)
+            self.withdraw_prompt(prompt.id)
+
     def _read(self, source: Source):
+        self._sweep_unconfirmed_prompts(time.monotonic())   # due reconnect sweep, if any
         with self._io_lock:
             if self._lsc is None:
                 return math.nan, 1
