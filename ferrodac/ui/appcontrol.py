@@ -234,7 +234,7 @@ def build_control_surface(app) -> ControlSurface:
 
     # gui()-wrapped: MarkerModel is GUI-confined — the (threadpool) localapi caller
     # must not read it directly (same discipline as tag.add / tag.update / tag.remove).
-    s.query("tag.list", gui(lambda _: app.dashboard.markers.to_list()),
+    s.query("tag.list", gui(lambda _: app.dashboard.markers.to_list(include_unparsed=False)),
             description="All tags/markers.")
 
     def _hub_status(_):
