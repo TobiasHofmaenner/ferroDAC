@@ -30,6 +30,15 @@ comes back ``failed`` ('device busy: N commands pending — write dropped') and 
 delivered. Other ops (lifecycle, option, restore, check) are never rejected. An op
 submitted after close() comes back ``cancelled`` ('device removed'), undelivered.
 
+Deadline: an op may carry ``deadline``, a time.monotonic() value (a remote
+command's TTL). The lane checks it immediately before running the op: past it, the
+op is not run and comes back ``failed`` ('expired, not applied'), delivered.
+run_sync() also waits no longer than the deadline (see there).
+
+Sync ops: run_sync() submits an op as ``sync`` and waits for it (the manager's
+*_sync verbs). A sync op is never merged and no write merges across it, so the
+caller's command is applied exactly, in order with the writes queued around it.
+
 Completion: after an op has run, ``deliver(lane, op)`` is called on the lane
 thread (for a rejected write, on the submitting thread). Once a closed lane has
 drained, its lifecycle becomes 'closed', ``closed_event`` is set and
@@ -68,12 +77,18 @@ DONE = "done"
 FAILED = "failed"
 CANCELLED = "cancelled"
 
+# the error of an op whose deadline had passed when the lane reached it (and what
+# run_sync reports when the deadline ended its wait)
+EXPIRED_DETAIL = "expired, not applied"
+
 
 @dataclass(eq=False)
 class LaneOp:
     """One unit of device work. ``run(op)`` does it on the lane thread; its return
     value lands in ``result``, an exception's message in ``error`` (state 'failed').
     ``done`` is set once the op has finished, failed, or been rejected/cancelled.
+    An op with a ``deadline`` (time.monotonic()) that has passed when the lane
+    reaches it is not run (state 'failed', error EXPIRED_DETAIL).
     Compared by identity (eq=False), so ``cancel(lambda o: o is op)`` works."""
 
     kind: str                                    # write | connect | disconnect | option | restore | check
@@ -86,6 +101,7 @@ class LaneOp:
     silent: bool = False                         # write: skip the active_changed refresh
     on_done: Optional[Callable[["LaneOp"], None]] = None   # GUI-thread completion callback
     seq: int = 0                                 # submit order (re-stamped on a merge)
+    deadline: Optional[float] = None             # time.monotonic(): not run after it
     state: str = QUEUED                          # queued | running | done | failed | cancelled
     result: Any = None
     error: Optional[str] = None
@@ -203,22 +219,35 @@ class DeviceLane:
 
     def run_sync(self, op: LaneOp, timeout: float) -> "tuple[bool, str]":
         """Run ``op`` as a sync op (never merged; a barrier) and wait for it, at most
-        ``timeout`` seconds: (True, '') when it succeeded, else (False, why). Called
-        on the lane's own thread (a re-entrant call from a driver or script) it runs
-        inline instead of queueing behind itself. On a timeout the op is withdrawn
-        if it has not started; one already running may still apply."""
+        ``timeout`` seconds, and never past ``op.deadline``: (True, '') when it
+        succeeded, else (False, why). Waits on ``op.done`` (a threading.Event), so no
+        Qt event loop is needed. Called on the lane's own thread (a re-entrant call
+        from a driver or script) it runs inline instead of queueing behind itself.
+        When the wait ends first, the op is withdrawn if it has not started:
+        (False, EXPIRED_DETAIL) when its deadline ended the wait, else (False,
+        'timed out after Ns waiting for the device — not applied'). One already
+        running may still apply: (False, 'timed out after Ns — still executing,
+        may yet apply'). A failed op gives (False, its error); a cancelled one
+        (device removed) (False, its error or 'device removed')."""
         op.sync = True
         if self.on_lane_thread():
             op.state = RUNNING
             self._execute(op)
         else:
+            wait, expiring = timeout, False
+            if op.deadline is not None:
+                left = max(0.0, op.deadline - time.monotonic())
+                if left < timeout:
+                    wait, expiring = left, True
             self.submit(op)
-            if not op.done.wait(timeout):
+            if not op.done.wait(wait):
                 if self.cancel(lambda o: o is op):
-                    return False, (f"timed out after {timeout:g}s waiting for the device "
+                    if expiring:
+                        return False, EXPIRED_DETAIL
+                    return False, (f"timed out after {wait:.3g}s waiting for the device "
                                    "— not applied")
                 if not op.done.is_set():         # (it may have finished just now)
-                    return False, (f"timed out after {timeout:g}s — still executing, "
+                    return False, (f"timed out after {wait:.3g}s — still executing, "
                                    "may yet apply")
         if op.state == DONE:
             return True, ""
@@ -288,6 +317,12 @@ class DeviceLane:
         return None
 
     def _execute(self, op: LaneOp) -> None:
+        if op.deadline is not None and time.monotonic() > op.deadline:
+            op.error = EXPIRED_DETAIL            # checked right before the device call
+            op.state = FAILED
+            op.done.set()
+            self._safe_deliver(op)
+            return
         try:
             op.result = op.run(op)
         except Exception as exc:                 # noqa: BLE001 — reported via the op
