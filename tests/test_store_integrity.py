@@ -218,6 +218,47 @@ def test_cidx_not_duplicated_after_failed_attr_write(monkeypatch, tmp_path, fail
     np.testing.assert_array_equal(rt, t[16_000:17_001])
 
 
+def test_cidx_consistent_after_commit_persisted_then_raised(monkeypatch, tmp_path):
+    """The commit of n=20000 reaches disk and THEN raises (e.g. a failing fsync
+    after the write). The next append takes n0 from the on-disk attrs, so the
+    chunk index must come from there too, not from the writer's pre-commit mirror:
+    a stale mirror (cidx == [t[0]] at n0 == 20000) would skip the t[16384] entry
+    and windowed reads between rows 16384 and 32767 would silently miss rows."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    t = BASE + np.arange(40_000, dtype="f8") * 0.01
+    v = 1.0 + np.arange(40_000, dtype="f8")
+    st.append(KEY, t[:10_000], v[:10_000], epoch="s1")
+
+    real = zarr.Group.update_attributes
+    raised = []
+
+    def update_attributes(g, new_attributes):
+        out = real(g, new_attributes)                       # persisted ...
+        if new_attributes.get("n") == 20_000 and not raised:
+            raised.append(1)
+            raise OSError(5, "I/O error")                   # ... then raised
+        return out
+
+    monkeypatch.setattr(zarr.Group, "update_attributes", update_attributes)
+    with pytest.raises(OSError):
+        st.append(KEY, t[10_000:20_000], v[10_000:20_000], epoch="s1")
+    assert raised == [1]
+    st.append(KEY, t[20_000:], v[20_000:], epoch="s1")
+
+    eg = zarr_epoch(path, KEY, "s1")
+    n = int(eg.attrs["n"])
+    assert n == 40_000
+    np.testing.assert_array_equal(eg["t"][:n], t)
+    cidx = eg.attrs["cidx"]
+    assert cidx == list(eg["t"][:n][::16384])
+    assert len(cidx) == math.ceil(n / 16384)
+    rt, _ = ZarrStore(path).read_raw(KEY, t[20_000], t[21_000])   # bisects the index
+    assert len(rt) == 1001
+    np.testing.assert_array_equal(rt, t[20_000:21_001])
+
+
 # -- readers are bounded by n ---------------------------------------------------
 def test_finalize_and_query_tail_bounded_by_n(tmp_path):
     """Finalize, append a dirty tail, then tear: 50 rows past n whose v is 9e9 —

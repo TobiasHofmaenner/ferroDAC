@@ -102,7 +102,9 @@ class ZarrStore:
         #                                  serve — see source_dtype)
         self._cidx: dict = {}            # (gname, epoch) -> [first t of each chunk] —
         #   the writer-side mirror of the epoch's COMMITTED "cidx" attr (see append;
-        #   replaced only after a commit): lets a windowed read bisect to the 1-2
+        #   replaced only after a commit, and dropped with the handle when a commit
+        #   fails, so the next append reloads it from the on-disk attrs together
+        #   with n — see _write_epoch_attrs): lets a windowed read bisect to the 1-2
         #   chunks it needs instead of decompressing the WHOLE t array (O(epoch) per
         #   read; the play tick reads per 50 ms).
         # Stamp the version on a NEW (empty) store. An existing store with no stamp is
@@ -386,9 +388,12 @@ class ZarrStore:
         must use the writer's cached handle when one exists (a stale handle would
         silently drop keys the cached one wrote); otherwise ``eg_hint`` (a handle
         the caller opened under this lock) or a fresh open. On success the cached
-        handle is refreshed. On failure it is DROPPED: zarr merged ``upd`` into its
-        in-memory attrs before the failed save, so it would claim an uncommitted n;
-        the next append reopens the epoch from disk instead."""
+        handle is refreshed. On failure both the handle and the chunk-index mirror
+        (self._cidx) are DROPPED: zarr merged ``upd`` into the handle's in-memory
+        attrs before the failed save, so it would claim an uncommitted n; and the
+        save may have reached disk before raising, so the mirror may lag the
+        committed n. The next append reopens the epoch from disk and reloads n and
+        cidx together from its attrs."""
         hk = (self._gname(uuid), key)
         h = self._handles.get(hk)
         eg = h[0] if h is not None else (
@@ -397,6 +402,7 @@ class ZarrStore:
             eg = eg.update_attributes(upd)
         except BaseException:
             self._handles.pop(hk, None)
+            self._cidx.pop(hk, None)
             raise
         if h is not None:
             self._handles[hk] = (eg, h[1], h[2])
@@ -484,10 +490,11 @@ class ZarrStore:
     def _chunk_index(self, hk, eg, n0, block) -> list:
         """A NEW list: the epoch's per-chunk first-timestamp index cut to the
         ceil(n0/block) chunks its committed rows occupy, for the caller to extend.
-        The committed index is loaded from the 'cidx' attr once, then served from
-        the writer-side mirror (which only a successful commit replaces), so
-        entries an uncommitted append computed never reach the next one. Call with
-        the lock held."""
+        The committed index is loaded from the 'cidx' attr when the writer-side
+        mirror is empty (the epoch's first append in this process, or after a
+        failed commit dropped it), then served from the mirror (which only a
+        successful commit replaces), so entries an uncommitted append computed
+        never reach the next one. Call with the lock held."""
         cidx = self._cidx.get(hk)
         if cidx is None:
             cidx = self._cidx[hk] = list(eg.attrs.get("cidx", []))
