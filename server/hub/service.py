@@ -14,6 +14,7 @@ import asyncio
 import logging
 import uuid as _uuid
 
+from ferrodac.core.wirecheck import is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
@@ -250,6 +251,8 @@ class ProjectsServicer(rpc.ProjectsServicer):
 
     async def PublishProject(self, request, context):  # noqa: N802
         project = request.project
+        if not is_safe_id(project.id):           # refuse BEFORE provisioning a repo for it
+            return pb.ProjectAck(ok=False, detail="invalid project id")
         # Provision the git repo (blocking Gitea HTTP, up to ~45 s) OFF the event loop
         # — otherwise one first-time share stalls every live stream on the hub. Only
         # the FIRST publish of a project with no remote provisions; then git_remote is
@@ -268,6 +271,8 @@ class ProjectsServicer(rpc.ProjectsServicer):
         return pb.ProjectAck(ok=True, detail="" if changed else "stale/duplicate")
 
     async def DeleteProject(self, request, context):  # noqa: N802
+        if not is_safe_id(request.id):
+            return pb.ProjectAck(ok=False, detail="invalid project id")
         self.hub.delete_project(request.id, request.version, request.origin_id)
         return pb.ProjectAck(ok=True)
 
@@ -519,8 +524,10 @@ class BackupServicer(rpc.BackupServicer):
         if b is None:
             return pb.BackupInfo(ok=False, detail="Backup is not configured on this hub.")
         pid = request.project_id
-        rec = self.hub._projects.get(pid)
-        name = rec.name if rec is not None else ""
+        rec = self.hub._projects.get(pid) if is_safe_id(pid) else None
+        if rec is None or rec.deleted:          # only a LIVE project gets a backup folder
+            return pb.BackupInfo(ok=False, detail="Unknown project.")
+        name = rec.name
         loop = asyncio.get_running_loop()
         res = await loop.run_in_executor(None, b.set_folder, pid, name, request.folder)
         if res["ok"]:
@@ -533,6 +540,8 @@ class BackupServicer(rpc.BackupServicer):
         if b is None:
             return pb.BackupInfo(ok=False, detail="Backup is not configured on this hub.")
         pid = request.project_id
+        if not is_safe_id(pid):
+            return pb.BackupInfo(ok=False, detail="Unknown project.")
         return pb.BackupInfo(ok=True, folder=b.folder_of(pid), last_backup=b.last_backup(pid))
 
     async def DownloadProject(self, request, context):  # noqa: N802
@@ -544,6 +553,8 @@ class BackupServicer(rpc.BackupServicer):
         b = self._backup()
         if b is None:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "Backup not configured")
+        if not is_safe_id(request.project_id):   # before any temp dir is made
+            await context.abort(grpc.StatusCode.NOT_FOUND, "Unknown project")
         work = tempfile.mkdtemp(prefix="ferrodac-dl-")
         loop = asyncio.get_running_loop()
         try:

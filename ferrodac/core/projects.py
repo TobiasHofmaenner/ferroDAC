@@ -20,6 +20,8 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from .wirecheck import contained, is_safe_id
+
 PROJECT_VERSION = 1
 _META = "project.json"
 _SUBDIRS = ("layouts", "docs", "reports")
@@ -596,9 +598,15 @@ class ProjectManager:
     def apply_hub_record(self, rec: dict):
         """Materialise/update a hub project from a wire record (LWW by version),
         rendered into the local cache folder. Returns the HubProject, or None if it
-        was a tombstone (dropped). The caller refreshes the UI."""
+        was a tombstone (dropped) or its id is unsafe (ignored with a warning: the
+        id names the cache folder, so it must not leave the hub cache). The caller
+        refreshes the UI."""
         pid = rec.get("id")
         if not pid:
+            return None
+        if not is_safe_id(pid):
+            logging.getLogger("ferrodac").warning(
+                "ignoring hub project with unsafe id %r", pid)
             return None
         if rec.get("deleted"):
             self.drop_hub(pid)
@@ -606,7 +614,14 @@ class ProjectManager:
         cur = self._hub_by_id.get(pid)
         if cur is not None and int(rec.get("version") or 1) < cur.version:
             return cur                               # stale — keep what we have
-        p = cur or HubProject(os.path.join(self._hub_cache, pid))
+        p = cur
+        if p is None:
+            folder = contained(self._hub_cache, pid)
+            if folder is None:                       # e.g. a symlink out of the cache
+                logging.getLogger("ferrodac").warning(
+                    "ignoring hub project %r: cache folder outside %s", pid, self._hub_cache)
+                return None
+            p = HubProject(folder)
         p.apply_record(rec)
         self._hub_by_id[pid] = p
         return p

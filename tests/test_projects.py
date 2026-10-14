@@ -170,6 +170,25 @@ def test_apply_hub_record_lww():
     assert mgr.get("h1").name == "v3"
 
 
+def test_apply_hub_record_ignores_unsafe_id(tmp_path):
+    """A hub record's id is a wire value: one that would leave the hub cache (or name
+    a path at all) is ignored — never rendered to disk, never tracked (HY-1)."""
+    cache = tmp_path / "base" / "hub_cache"
+    cache.mkdir(parents=True)
+    mgr = ProjectManager(str(tmp_path / "base" / "projects.json"), hub_cache_dir=str(cache))
+    for bad in ("../evil", "../../evil2", str(tmp_path / "abs"), "a/b", "..", "-x"):
+        assert mgr.apply_hub_record(_rec(bad, "x")) is None, bad
+        assert mgr.get(bad) is None
+    assert os.listdir(tmp_path) == ["base"]                     # nothing escaped the cache
+    assert os.listdir(tmp_path / "base") == ["hub_cache"]
+    assert os.listdir(cache) == []                              # nor landed inside it
+    assert mgr.projects() == []
+    good = mgr.apply_hub_record(_rec("h1", "ok"))               # a valid id still materialises
+    assert isinstance(good, HubProject) and is_project(good.path)
+    assert os.path.commonpath([os.path.realpath(str(cache)), good.path]) == \
+        os.path.realpath(str(cache))
+
+
 def test_hub_active_id_survives_cold_start_and_is_restorable():
     """A hub project active at quit isn't in the local registry at a cold start (it syncs only
     after the hub connects). Its id is REMEMBERED (pending_active) and kept in the registry —
