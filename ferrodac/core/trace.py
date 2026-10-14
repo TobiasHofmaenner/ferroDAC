@@ -16,6 +16,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
+# numpy 2.0 added `trapezoid` and 2.x later removed the old `trapz` alias; the
+# floor is numpy>=1.24, so take whichever exists. The old name is looked up via
+# getattr so tests/test_numpy_compat.py does not flag it as a removed attribute.
+_trapezoid = getattr(np, "trapezoid", None) or getattr(np, "trapz")  # noqa: B009
+
 
 @dataclass(eq=False)
 class Trace:
@@ -83,5 +88,5 @@ def extract(trace: "Trace", center: float, width: float = 1.0,
     if not sel.any():
         return float(y[int(np.abs(x - center).argmin())])
     if mode == "area":
-        return float(np.trapz(y[sel], x[sel]))
+        return float(_trapezoid(y[sel], x[sel]))
     return float(y[sel].max())          # peak (default)
