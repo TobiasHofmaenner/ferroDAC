@@ -51,9 +51,12 @@ import zarr
 _F = 16              # rollup downsample factor between pyramid levels
 _TOP = 512           # build levels until the top tier has <= this many buckets
 # Raw array chunk (DESIGN §21 Tier-1). 16k samples ≈ 128 KB: a 2-s tail append
-# rewrites ONE small chunk, not an 8 MB one (the old 1<<20 forced a growing
-# read-modify-write every flush — audit mechanism #2). Chunk size is fixed at
-# array creation, so this applies to new epochs; existing stores keep theirs.
+# rewrites ONE small chunk per array, not an 8 MB one (the old 1<<20 forced a
+# growing read-modify-write every flush — audit mechanism #2). It still rewrites
+# the tail chunk of t and of v whole, plus the t, v and epoch zarr.json, however
+# few samples it adds: bench.flush_cost measures what that costs per flush (M7).
+# Chunk size is fixed at array creation, so this applies to new epochs; existing
+# stores keep theirs.
 _CHUNK = 1 << 14     # raw array chunk (~16k samples)
 # Trace epoch time-array chunk (scans per t chunk): sizes the trace 't' array, the
 # per-chunk time index ('cidx') and the windowed trace read — all three must agree.

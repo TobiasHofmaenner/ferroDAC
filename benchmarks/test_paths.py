@@ -15,7 +15,7 @@ import tempfile
 
 import pytest
 
-from ferrodac.bench import SOURCES, seed_scalar, seed_trace
+from ferrodac.bench import SOURCES, flush_cost, seed_scalar, seed_trace
 from ferrodac.core.bus import Bus
 from ferrodac.core.history import HistoryBuffer
 from ferrodac.store import PlaybackSource, RamTier, Resolver
@@ -60,3 +60,14 @@ def test_read_raw_trace(benchmark, scratch, n):
     st, a, b = seed_trace(os.path.join(scratch, f"t{n}.zarr"), n)
     res = Resolver([RamTier(HistoryBuffer()), st])
     benchmark(lambda: res.read_raw_trace("rga/spec", a, b))
+
+
+@pytest.mark.parametrize("hz", [10, 100, 1000])
+def test_store_flush_cost(benchmark, scratch, hz):
+    """One source's StoreWriter flush (hz samples/s, 2-s batches) over one raw
+    chunk cycle. The timed number is the whole run; the per-flush time, bytes
+    written and write amplification land in extra_info (M7)."""
+    out = {}
+    benchmark.pedantic(lambda: out.update(
+        flush_cost(os.path.join(scratch, f"f{hz}.zarr"), hz, 2.0)), rounds=1, iterations=1)
+    benchmark.extra_info.update(out)
