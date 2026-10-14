@@ -6,6 +6,10 @@ in ONE attrs write last. A crash or a failed write in between leaves rows past
 from the committed ``n`` (so retrying the same samples is idempotent). These pin
 that discipline for the scalar and trace write paths, the hub's sync apply, and
 every reader (coverage, read_raw, query, read_epoch, finalize_rollups).
+
+The chunk-index tests (SI-2) pin that an append rebuilds a missing or short
+per-chunk time index ('cidx') from the committed rows, and that readers fall back
+to a full read when the index length does not match ``n``.
 """
 
 import math
@@ -397,3 +401,122 @@ def test_dirty_epochs_lists_unfinalized_scalar_epochs(tmp_path):
     assert st.dirty_epochs(exclude=("s1", "x")) == []
     st.finalize_rollups(KEY, "s1")
     assert st.dirty_epochs() == []
+
+
+# -- the chunk index (cidx) is rebuilt or bypassed when invalid (SI-2) -----------
+def _brute(t, a, b):
+    """The [a, b] window of the sorted times ``t`` by a full-array searchsorted."""
+    return (int(np.searchsorted(t, a, side="left")),
+            int(np.searchsorted(t, b, side="right")))
+
+
+@pytest.mark.parametrize("added", [40_000, 100])
+def test_legacy_epoch_without_cidx_then_append_reads_all(tmp_path, added):
+    """An epoch written before the chunk index existed (no 'cidx' attr) gets an
+    append in a new process. The index must be rebuilt for the 40000 legacy rows
+    and extended for the new ones; a missing attr used to read as an empty index,
+    so the new block starts landed at positions 0.. and every windowed read in
+    the legacy region (and most of the appended one) came back empty. ``added=100``
+    starts no new block: the rebuilt index must be committed all the same."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    t_all = BASE + np.arange(40_000 + added, dtype="f8")         # 1 Hz
+    v_all = 1.0 + np.arange(40_000 + added, dtype="f8")
+    st.append(KEY, t_all[:40_000], v_all[:40_000], epoch="s1")
+    del zarr_epoch(path, KEY, "s1").attrs["cidx"]                # a legacy epoch
+
+    st = ZarrStore(path)                                          # new process
+    st.append(KEY, t_all[40_000:], v_all[40_000:], epoch="s1")
+
+    eg = zarr_epoch(path, KEY, "s1")
+    n = int(eg.attrs["n"])
+    assert n == len(t_all)
+    assert eg.attrs["cidx"] == list(t_all[::16384])
+    windows = [(1_000, 2_000), (16_000, 17_000), (32_000, 33_000),   # legacy
+               (39_950, min(n - 1, 40_050)),                        # the seam
+               (n - 90, n - 1),                                     # appended
+               (0, n - 1)]
+    if added > 16_384:
+        windows += [(49_000, 50_000), (65_000, 66_000)]
+    for reader in (st, ZarrStore(path, mode="r")):
+        for i, j in windows:
+            a, b = t_all[i] - 0.25, t_all[j] + 0.25
+            j0, j1 = _brute(t_all, a, b)
+            rt, rv = reader.read_raw(KEY, a, b)
+            np.testing.assert_array_equal(rt, t_all[j0:j1], err_msg=f"{(i, j)}")
+            np.testing.assert_array_equal(rv, v_all[j0:j1], err_msg=f"{(i, j)}")
+
+
+@pytest.mark.parametrize("bad", ["short", "long"])
+def test_misaligned_cidx_falls_back_to_full_read(tmp_path, bad):
+    """An index whose length does not match ceil(n/16384) cannot be trusted: a
+    read-only opener (a hub holding legacy epochs) must fall back to the full
+    read. ``short`` is exactly what the old append wrote for a legacy epoch (its
+    entries at positions 0..); ``long`` carries a duplicated entry."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    t = BASE + np.arange(80_000, dtype="f8")
+    v = 1.0 + np.arange(80_000, dtype="f8")
+    st.append(KEY, t, v, epoch="s1")
+    good = list(t[::16384])
+    zarr_epoch(path, KEY, "s1").attrs["cidx"] = (
+        [t[49_152], t[65_536]] if bad == "short" else good[:2] + good[1:])
+
+    ro = ZarrStore(path, mode="r")
+    for i, j in [(1_000, 2_000), (16_000, 17_000), (39_950, 40_050),
+                 (50_000, 51_000), (79_000, 79_999), (0, 79_999)]:
+        a, b = t[i] - 0.25, t[j] + 0.25
+        j0, j1 = _brute(t, a, b)
+        rt, rv = ro.read_raw(KEY, a, b)
+        np.testing.assert_array_equal(rt, t[j0:j1], err_msg=f"{(i, j)}")
+        np.testing.assert_array_equal(rv, v[j0:j1], err_msg=f"{(i, j)}")
+    qx, qy = ro.query(KEY, t[1_000], t[1_100], max_points=1_000)   # raw slice
+    np.testing.assert_array_equal(qx, t[1_000:1_101])
+    np.testing.assert_array_equal(qy, v[1_000:1_101])
+
+
+@pytest.mark.parametrize("added", [10, 1])
+def test_legacy_trace_epoch_cidx_rebuilt(tmp_path, added):
+    """The trace path, with its production 4096-scan blocks: a trace epoch of 8190
+    scans with no 'cidx' attr gets ``added`` more scans in a new process (10
+    crosses the 8192 block start, 1 starts no new block). The legacy rows are
+    laid down through a raw handle: filling two production t-chunks through
+    append_trace takes ~8000 single-scan appends (30-45 s)."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source("rga/scan", dtype="trace")
+    x = np.arange(4.0)
+    legacy = 8_190
+    ts = BASE + np.arange(legacy + added, dtype="f8")              # 1 Hz
+    ys = np.repeat(1.0 + np.arange(legacy + added, dtype="f8")[:, None], 4, axis=1)
+    for i in range(2):
+        st.append_trace("rga/scan", ts[i], x, ys[i], epoch="e__t0")
+    eg = zarr_epoch(path, "rga/scan", "e__t0")
+    eg["t"].resize((legacy,))
+    eg["t"][:] = ts[:legacy]
+    eg["y"].resize((legacy, 4))
+    eg["y"][:] = ys[:legacy]
+    eg.update_attributes({"n": legacy, "t1": float(ts[legacy - 1])})
+    del eg.attrs["cidx"]                                         # a legacy epoch
+
+    st = ZarrStore(path)                                          # new process
+    for i in range(legacy, legacy + added):
+        st.append_trace("rga/scan", ts[i], x, ys[i], epoch="e__t0")
+
+    eg = zarr_epoch(path, "rga/scan", "e__t0")
+    n = int(eg.attrs["n"])
+    assert n == legacy + added
+    assert eg.attrs["cidx"] == list(ts[::4096])
+    for reader in (st, ZarrStore(path, mode="r")):
+        for i, j in [(100, 200), (4_000, 4_200), (8_100, n - 1), (n - 1, n - 1),
+                     (0, n - 1)]:
+            a, b = ts[i] - 0.25, ts[j] + 0.25
+            j0, j1 = _brute(ts, a, b)
+            blocks = reader.read_raw_trace("rga/scan", a, b)
+            assert len(blocks) == 1, (i, j)
+            bt, by, bx = blocks[0]
+            np.testing.assert_array_equal(bt, ts[j0:j1], err_msg=f"{(i, j)}")
+            np.testing.assert_array_equal(by, ys[j0:j1], err_msg=f"{(i, j)}")
+            np.testing.assert_array_equal(bx, x)
