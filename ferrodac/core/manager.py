@@ -337,7 +337,7 @@ class DeviceManager(QObject):
         device (_retire: on its own lane, the work it already holds, then stop +
         disconnect; no device call runs on this thread). _active is left as it is and
         nothing is emitted. From here on no lane runs device work: a later write,
-        async option change, check, restore or connect comes back cancelled ('device
+        option change, check, restore or connect comes back cancelled ('device
         removed'), and remove() no longer disconnects (_lane_for, remove). Each lane
         then gets at most 2 s to drain; one still busy after that is a wedged device
         call, whose thread is parked for the exit reaper rather than cut off mid-I/O.
@@ -650,38 +650,40 @@ class DeviceManager(QObject):
         self.active_changed.emit()
 
     def set_option(self, instance_id: str, key: str, value) -> None:
+        """Change a device option: queued on the device's lane (the shared one for a
+        device that is not active), so this returns at once for every driver (a
+        set_option may block on I/O: a serial exchange, a cloud enumeration). Once it
+        has run, active_changed and available_changed are emitted on the GUI thread
+        (_on_op_result); a failure is noted on the device (_apply_option) and
+        reported as 'option <key>'. Device.async_config has no effect here."""
         device = self._active.get(instance_id) or self._available.get(instance_id)
         if device is None or not hasattr(device, "set_option"):
             return
-
-        def _changed():
-            self.active_changed.emit()
-            self.available_changed.emit()
-
-        if getattr(device, "async_config", False):
-            # set_option may block (cloud enumeration) — apply it on the device's lane
-            # (the shared one for a device that is not active), then refresh on the
-            # GUI thread once it has run (_on_op_result: active + available changed;
-            # a failure is noted on the device and reported, see _apply_option).
-            self._lane_for_config(instance_id, device).submit(
-                _ConfigOp("option", key=key, value=value, instance_id=instance_id,
-                          run=partial(self._apply_option, device)))
-        else:
-            device.set_option(key, value)
-            _changed()
+        self._lane_for_config(instance_id, device).submit(
+            _ConfigOp("option", key=key, value=value, instance_id=instance_id,
+                      run=partial(self._apply_option, device)))
 
     def check(self, instance_id: str, on_result) -> None:
-        """Run a device's connection check OFF the GUI thread; call ``on_result``
-        with the CheckResult on the GUI thread when done (drives the config GUI's
-        "Check connection" button)."""
+        """Run a device's connection check OFF the GUI thread, on its lane (the shared
+        one for a device that is not active); call ``on_result`` with the CheckResult
+        on the GUI thread when done (drives the config GUI's "Check connection"
+        button). A check() that raises gives CheckResult(False, 'Check failed:
+        <why>')."""
         from .device import CheckResult
+
+        def _done(op):
+            if op.state == FAILED:
+                on_result(CheckResult(False, f"Check failed: {op.error}"))
+            else:
+                on_result(op.result or CheckResult(False, "Check failed."))
+
         device = self._active.get(instance_id) or self._available.get(instance_id)
         if device is None:
             on_result(CheckResult(False, "Device not found."))
             return
         self._lane_for_config(instance_id, device).submit(_ConfigOp(
             "check", instance_id=instance_id, run=lambda _op: device.check(),
-            on_done=lambda op: on_result(op.result or CheckResult(False, "Check failed."))))
+            on_done=_done))
 
     def rename(self, instance_id: str, name: str) -> None:
         """Rename a device. The name is kept per machine in the registry (when the
@@ -799,10 +801,12 @@ class DeviceManager(QObject):
             self._resolving = False
 
     def _apply_device_config(self, instance_id: str, entry: dict) -> None:
-        """Restore a device's saved options and rate. Its saved sink values are NOT
-        written: restore (app start, project switch, layout open, hub restore) must
-        never actuate an instrument without an operator action. They are remembered
-        and announced (saved_outputs_pending); apply_saved_outputs writes them.
+        """Restore a device's saved options and rate, as one 'restore' op on its lane
+        (see apply below: every step is attempted, the failures are reported once).
+        Its saved sink values are NOT written: restore (app start, project switch,
+        layout open, hub restore) must never actuate an instrument without an
+        operator action. They are remembered and announced (saved_outputs_pending);
+        apply_saved_outputs writes them.
 
         Names are per machine: the session's user-set name (``friendly_user``) is
         applied, and stored as this machine's, only when the registry holds no
@@ -825,25 +829,35 @@ class DeviceManager(QObject):
             device.set_name(fr)
             self._registry.set_friendly(uid, fr)
         options = self._restore_options(device, instance_id, entry.get("options") or {})
+        hz = entry.get("rate_hz")
 
-        def apply():
-            for key, value in options.items():
-                if hasattr(device, "set_option"):
-                    device.set_option(key, value)
-            hz = entry.get("rate_hz")
+        def apply(_op):
+            # Every step is attempted: a failing option does not stop the rest. Each
+            # option's outcome is noted on the device like a UI change's
+            # (_set_option_noted); the failures are raised together, so the op is
+            # reported once, as 'restore' (_on_op_result).
+            errors: list[str] = []
+            if hasattr(device, "set_option"):
+                for key, value in options.items():
+                    try:
+                        self._set_option_noted(device, key, value)
+                    except Exception as exc:        # noqa: BLE001 — collected, raised below
+                        errors.append(f"option {key}: {str(exc) or type(exc).__name__}")
             if hz and hasattr(device, "set_rate_hz"):
-                device.set_rate_hz(hz)
+                try:
+                    device.set_rate_hz(hz)
+                except Exception as exc:            # noqa: BLE001 — collected, raised below
+                    errors.append(f"rate: {str(exc) or type(exc).__name__}")
+            if errors:
+                raise RuntimeError("; ".join(errors))
 
-        # An async_config device's set_option can BLOCK (cloud enumeration — Shelly
-        # sleeps ~1 s per request): never on the GUI thread. The explicit-config path
-        # already offloads it; this session-restore / discovery resolve path did NOT,
-        # so a Shelly with bad creds froze the UI ~2 s on every discovery tick (watchdog).
-        if getattr(device, "async_config", False):
-            # on the device's lane, so after its connect; active_changed when done
-            self._lane_for(device).submit(LaneOp("restore", run=lambda _op: apply()))
-        else:
-            apply()
-            self.active_changed.emit()
+        # Always ONE op on the device's lane, FIFO behind its connect, never on the
+        # calling (GUI) thread: a set_option can block on I/O (a serial exchange, a
+        # cloud enumeration: a Shelly with bad credentials used to freeze the UI ~2 s
+        # on every discovery tick). This only submits, so it never raises out of
+        # _try_resolve, which drops the entry from _pending right after (no retry on
+        # each active_changed). active_changed once it has run (_on_op_result).
+        self._lane_for(device).submit(LaneOp("restore", run=apply))
 
         key = self._saved_key(device, instance_id)
         saved = entry.get("sink_values") or {}
@@ -1050,14 +1064,19 @@ class DeviceManager(QObject):
 
     @staticmethod
     def _apply_option(device, op: LaneOp) -> None:
-        """Lane thread: set the option ``op.key`` to ``op.value``. A failure is noted on
-        the device ('option:<key>') and re-raised; a success clears that note."""
+        """Lane thread: set the option ``op.key`` to ``op.value`` (_set_option_noted)."""
+        DeviceManager._set_option_noted(device, op.key, op.value)
+
+    @staticmethod
+    def _set_option_noted(device, key: str, value) -> None:
+        """Lane thread: device.set_option(key, value). A failure is noted on the device
+        ('option:<key>') and re-raised; a success clears that note."""
         try:
-            device.set_option(op.key, op.value)
+            device.set_option(key, value)
         except Exception as exc:
-            _note_op_error(device, f"option:{op.key}", str(exc) or type(exc).__name__)
+            _note_op_error(device, f"option:{key}", str(exc) or type(exc).__name__)
             raise
-        _note_op_error(device, f"option:{op.key}", None)
+        _note_op_error(device, f"option:{key}", None)
 
     def _deliver(self, lane: DeviceLane, op) -> None:
         """A lane's completion callback (on the lane thread, or the submitter's for a

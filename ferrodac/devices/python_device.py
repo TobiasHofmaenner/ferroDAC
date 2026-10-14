@@ -242,13 +242,13 @@ class _Ctx:
 class PythonDevice(BaseDevice):
     """A virtual device whose channels are produced by user-supplied Python.
 
-    discoverable=False (it is minted from the Devices menu, never scanned) and
-    async_config=True (compiling + a probe poll may block, so the manager applies the
-    ``code`` option off the GUI thread)."""
+    discoverable=False (it is minted from the Devices menu, never scanned).
+    Compiling + a probe poll may block; the manager never applies an option (the
+    ``code`` one included) on the GUI thread."""
 
     driver = "python_device"
     discoverable = False
-    async_config = True                    # (re)compiling + a probe poll can block
+    async_config = True                    # no effect (see Device.async_config)
 
     def __init__(self, instance_id: str, code: str, name: str = "Python Device"):
         # State the exec model needs, set BEFORE super().__init__ (which builds the

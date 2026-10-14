@@ -17,6 +17,11 @@ started and while a connect waits for the previous instance; a re-add under the 
 instance_id (a new object or the same one); a bounded stop() with a wedged device
 call; and no device work after stop(). These use ``_Life``, whose _connect /
 _disconnect / _on_option can each be held on a gate.
+
+Option changes, restore and check (DW-4): set_option, a session-restore apply and
+check() run on the device's lane for every driver (async_config is a no-op), a
+restore attempts every step and reports its failures once, and a check that raises
+reports why.
 """
 import logging
 import threading
@@ -370,8 +375,8 @@ class _Cfg(_Dev):
 
 
 def test_async_option_failure_is_reported_and_cleared(qapp):
-    """An async_config option change that raises (run on the device lane) is signalled
-    as 'option <key>' and shown in last_error; a later success of the same key clears
+    """An option change that raises (run on the device lane) is signalled as
+    'option <key>' and shown in last_error; a later success of the same key clears
     it."""
     mgr = DeviceManager([], engine=None, registry=None)
     dev = _Cfg()
@@ -492,7 +497,8 @@ class _Life(_Dev):
     'disconnect' when _disconnect returns, ('write', value) per _write. _connect,
     _disconnect and the 'slow' option's _on_option each wait on a gate (open by
     default; a test clears it to hold the call) and set an *_entered event first.
-    async_config: set_option runs on the device's lane."""
+    set_option runs on the device's lane (as for every device; async_config is a
+    no-op kept for compatibility)."""
     async_config = True
 
     def __init__(self, iid="life:1"):
@@ -659,8 +665,8 @@ def test_readd_same_object_after_remove_connects_again(qapp):
 
 
 def test_no_device_work_after_stop(qapp):
-    """After stop() nothing runs on a device any more: a write or an async option
-    change on a device still listed active comes back cancelled ('device removed'),
+    """After stop() nothing runs on a device any more: a write or an option change on
+    a device still listed active comes back cancelled ('device removed'),
     as does a later remove()'s disconnect. No new lane thread starts. (closeEvent:
     the engine's final drain routes sink writes after manager.stop().)"""
     mgr = DeviceManager([], engine=None, registry=None)
@@ -755,3 +761,150 @@ def test_engine_stop_device_keeps_newer_instance(qapp):
         assert not d1._streaming
     finally:
         engine.shutdown()
+
+
+# -- option changes, restore and check off the GUI thread (DW-4) --------------------
+
+class _Slow(_Dev):
+    """A plain BaseDevice (no async_config) with one text option, 'slow', whose
+    _on_option records its thread, sets ``entered`` and waits on ``gate``."""
+
+    def __init__(self):
+        BaseDevice.__init__(self, "slow:1", "Slow", Interface(kind="sim"),
+                            options=[Option("slow", "Slow", kind="text")])
+        self.threads: list = []
+        self.entered, self.gate = threading.Event(), threading.Event()
+
+    def _on_option(self, key, value):
+        self.threads.append(threading.current_thread())
+        self.entered.set()
+        self.gate.wait(2)
+
+
+def test_plain_device_option_runs_off_gui_thread(qapp):
+    """Every option change runs on the device's lane, async_config or not: set_option
+    returns at once, _on_option runs off the GUI thread, and active_changed plus
+    available_changed follow once it has run."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Slow()
+    assert not getattr(dev, "async_config", False)
+    iid = dev.instance_id
+    mgr._active[iid] = dev
+    fired: list = []
+    mgr.active_changed.connect(lambda: fired.append("active"))
+    mgr.available_changed.connect(lambda: fired.append("available"))
+    try:
+        t0 = time.monotonic()
+        mgr.set_option(iid, "slow", "x")
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.05, f"set_option blocked the caller for {elapsed:.2f} s"
+        assert dev.entered.wait(2)
+        assert dev.threads[0] is not threading.main_thread()
+        _spin(qapp, lambda: False, timeout=0.1)
+        assert fired == []                               # still being applied
+        dev.gate.set()
+        assert _spin(qapp, lambda: {"active", "available"} <= set(fired))
+        assert {o.key: o.value for o in mgr.descriptor(iid).options} == {"slow": "x"}
+    finally:
+        dev.gate.set()
+        mgr.stop()
+
+
+class _Restore(_Dev):
+    """A plain BaseDevice with options 'bad' (its change raises
+    RuntimeError('refused')) and 'good' (held on ``gate``), a settable rate and the
+    SETPOINT sink 'sp'. Records (key, value, thread) per _on_option and
+    (sink, value) per _write."""
+
+    def __init__(self):
+        from ferrodac.core.device import RateControl, RateMode
+        BaseDevice.__init__(
+            self, "rst:1", "Rst", Interface(kind="sim"),
+            sources=[Source(id="ch", name="ch")],
+            sinks=[Sink(id="sp", name="SP", kind=SinkKind.SETPOINT)],
+            options=[Option("bad", "Bad", kind="text"), Option("good", "Good", kind="text")],
+            rate=RateControl(RateMode.SETTABLE, default_hz=1.0, min_hz=0.1, max_hz=10.0))
+        self.applied: list = []
+        self.writes: list = []
+        self.gate = threading.Event()
+
+    def _on_option(self, key, value):
+        self.applied.append((key, value, threading.current_thread()))
+        if key == "bad":
+            raise RuntimeError("refused")
+        self.gate.wait(2)
+
+    def _write(self, sink, value):
+        self.writes.append((sink.id, value))
+
+
+def test_restore_runs_off_gui_and_isolates_failures(qapp):
+    """A session restore resolving onto an active device submits ONE 'restore' op to
+    its lane and returns: the entry leaves _pending at once. On the lane a failing
+    option does not stop the rest ('good' and the rate still land), and the op is
+    reported once as a 'restore' failure naming the option. The saved sink value is
+    remembered, never written (resolution A2: restore applies options and rate only).
+    Later active_changed emissions do not apply the entry again."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Restore()
+    uid = "u-restore"
+    dev.set_uuid(uid)
+    iid = dev.instance_id
+    mgr._active[iid] = dev
+    mgr._pending[uid] = {"uuid": uid, "options": {"bad": "b", "good": "g"},
+                         "rate_hz": 5.0, "sink_values": {"sp": 3.0}}
+    fired: list = []
+    mgr.device_op_failed.connect(lambda *a: fired.append(a))
+
+    def _good():
+        return [a for a in dev.applied if a[0] == "good"]
+
+    try:
+        t0 = time.monotonic()
+        mgr._try_resolve()
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.05, f"_try_resolve blocked the caller for {elapsed:.2f} s"
+        assert uid not in mgr._pending
+        dev.gate.set()
+        assert _spin(qapp, lambda: fired)
+        assert len(_good()) == 1
+        _key, value, thread = _good()[0]
+        assert value == "g" and thread is not threading.main_thread()
+        options = {o.key: o.value for o in mgr.descriptor(iid).options}
+        assert options == {"bad": None, "good": "g"}     # 'bad' rolled back
+        assert mgr.descriptor(iid).rate_hz == 5.0
+        assert dev.writes == []                          # sp remembered, not written
+        assert mgr.saved_outputs(iid) == [("sp", "SP", 3.0, None)]
+        assert len(fired) == 1
+        f_iid, what, msg = fired[0]
+        assert (f_iid, what) == (iid, "restore")
+        assert "option bad" in msg and "refused" in msg
+
+        for _ in range(3):
+            mgr.active_changed.emit()
+        _spin(qapp, lambda: False, timeout=0.2)
+        assert len(_good()) == 1                         # applied once, no retry loop
+        assert len(fired) == 1
+    finally:
+        dev.gate.set()
+        mgr.stop()
+
+
+def test_check_reports_exception_text(qapp):
+    """A check() that raises reaches on_result as CheckResult(False, 'Check failed:
+    <why>'), not a bare 'Check failed.'."""
+    from ferrodac.core.device import CheckResult
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev("chk:1")
+
+    def _check():
+        raise RuntimeError("no route")
+    dev.check = _check
+    mgr._active[dev.instance_id] = dev
+    got: list = []
+    try:
+        mgr.check(dev.instance_id, got.append)
+        assert _spin(qapp, lambda: got)
+        assert got == [CheckResult(False, "Check failed: no route")]
+    finally:
+        mgr.stop()

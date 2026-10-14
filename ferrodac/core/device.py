@@ -195,9 +195,10 @@ class Device(ABC):
     driver: str = "device"
     discoverable: bool = False
     async_config: bool = False
-    """Set ``True`` when :meth:`set_option` may block (e.g. a cloud account that
-    enumerates over the network). The manager then applies the option on a worker
-    thread so the GUI never freezes, refreshing once it completes."""
+    """No effect; kept so drivers that set it keep working. For every driver, whatever
+    this says, the manager never calls :meth:`set_option` on the GUI thread (a UI
+    option change or a session-restore apply runs on the device's lane), since it may
+    block on I/O."""
 
     @classmethod
     def discover(cls) -> list["Device"]:

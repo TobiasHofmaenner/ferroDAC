@@ -78,7 +78,7 @@ def test_export_omits_secret_values(qapp):
         mgr.add(dev.instance_id)
         mgr.set_option(dev.instance_id, "server", "eu.example")
         mgr.set_option(dev.instance_id, "key", "S3CRET")
-        assert _key(dev) == "S3CRET"                       # the device has it
+        assert _spin(qapp, lambda: _key(dev) == "S3CRET")  # the device has it (lane)
         export = mgr.export_active()
         assert export[0]["options"] == {"server": "eu.example"}
         assert "key" not in export[0]["options"]
@@ -141,6 +141,7 @@ def test_restore_reinjects_secret_from_store(qapp):
         src_mgr.add(src.instance_id)
         src_mgr.set_option(src.instance_id, "server", "eu.example")
         src_mgr.set_option(src.instance_id, "key", "S3CRET")
+        assert _spin(qapp, lambda: _key(src) == "S3CRET")   # applied on src's lane
         saved = src_mgr.export_active()
         assert "key" not in saved[0]["options"]
 
@@ -162,10 +163,13 @@ def test_blank_secret_in_layout_does_not_clobber_store(qapp, blank):
     mgr = DeviceManager([], registry=DeviceRegistry(), secrets=store)
     dev = _active(mgr, _Account())
     store.put(dev.uuid, "key", "S3CRET")
-    mgr.request_devices([_entry(dev, {"server": "eu.example", "key": blank})])
-    assert dev.describe().options[0].value == "eu.example"
-    assert _key(dev) == "S3CRET"
-    assert store.get(dev.uuid, "key") == "S3CRET"
+    try:
+        mgr.request_devices([_entry(dev, {"server": "eu.example", "key": blank})])
+        assert _spin(qapp, lambda: dev.describe().options[0].value == "eu.example")
+        assert _key(dev) == "S3CRET"
+        assert store.get(dev.uuid, "key") == "S3CRET"
+    finally:
+        mgr.stop()
 
 
 def test_legacy_plaintext_secret_migrates(qapp):
@@ -173,12 +177,15 @@ def test_legacy_plaintext_secret_migrates(qapp):
     store = SecretStore(None)
     mgr = DeviceManager([], registry=DeviceRegistry(), secrets=store)
     dev = _active(mgr, _Account())
-    mgr.request_devices([_entry(dev, {"server": "eu.example", "key": "OLD"})])
-    assert _key(dev) == "OLD"                               # the legacy value is applied
-    export = mgr.export_active()
-    assert "key" not in export[0]["options"]                # ...dropped by the next export
-    assert "OLD" not in json.dumps(export)
-    assert store.get(dev.uuid, "key") == "OLD"              # ...and kept in the store
+    try:
+        mgr.request_devices([_entry(dev, {"server": "eu.example", "key": "OLD"})])
+        assert _spin(qapp, lambda: _key(dev) == "OLD")      # the legacy value is applied
+        export = mgr.export_active()
+        assert "key" not in export[0]["options"]            # ...dropped by the next export
+        assert "OLD" not in json.dumps(export)
+        assert store.get(dev.uuid, "key") == "OLD"          # ...and kept in the store
+    finally:
+        mgr.stop()
 
 
 def test_restore_injects_secret_for_async_config_device(qapp):
