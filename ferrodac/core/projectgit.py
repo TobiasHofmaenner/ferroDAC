@@ -9,8 +9,11 @@ checkpoint, settled doc edits), never per keystroke.
 Not everything in the folder is versioned: a managed block in the project's .gitignore
 (see ensure_ignore) keeps out new video clips (bulk media, also copied into run
 bundles), *.tmp leftovers and the per-machine working session (working.json). Clips an
-older version already committed stay tracked, so no pull deletes anyone's file; backups
-walk the folder and still include every clip.
+older version already committed stay tracked: the ignore block never untracks them, so
+it never makes a pull delete one. A tracked clip superseded by a re-slice is another
+matter: the app deletes it from disk, the next commit records that deletion, and
+pulling that commit removes the clip on other machines too. Backups walk the folder
+and include every clip on disk.
 
 Everything is defensive: git missing or a failure never raises into the app — a commit
 just doesn't happen.
@@ -56,18 +59,24 @@ _UNTRACK = ("/working.json", "*.tmp")
 
 
 def _with_managed_block(text: str) -> str:
-    """`text` (a .gitignore) with the managed block current: an existing block (the
-    last begin marker before the first end marker) is replaced in place, else the
-    block is appended. Every other line is kept, in the file's own (LF or CRLF)
-    line-ending style."""
+    """`text` (a .gitignore) with the managed block current: an existing block is
+    replaced in place, else the block is appended. The block is found by pairing
+    the markers in file order: the first end marker that has a begin line before
+    it, with the last begin line above that end marker. An end marker with no begin
+    before it (a hand-deleted begin line, a stray copy) is not a block, and a begin
+    line with no end after it is left alone with the user lines below it — either
+    way the appended block pairs up on the next call, so the result is stable.
+    Every other line is kept, in the file's own (LF or CRLF) line-ending style."""
     nl = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines()
     block = [_IGNORE_BEGIN, *_IGNORE_PATTERNS, _IGNORE_END]
-    end = next((i for i, ln in enumerate(lines) if ln.strip() == _IGNORE_END), None)
-    begin = None
-    if end is not None:
-        begin = next((i for i in range(end - 1, -1, -1)
-                      if lines[i].startswith(_IGNORE_BEGIN_PREFIX)), None)
+    begin = end = last_begin = None
+    for i, ln in enumerate(lines):
+        if ln.startswith(_IGNORE_BEGIN_PREFIX):
+            last_begin = i
+        elif ln.strip() == _IGNORE_END and last_begin is not None:
+            begin, end = last_begin, i
+            break
     if begin is not None:
         lines[begin:end + 1] = block
     else:

@@ -2798,8 +2798,17 @@ class MainWindow(QMainWindow):
 
         Bound to the project active when it is called: the new clips go to that
         project's media/ and superseded files are deleted from there, even if the
-        user switches project while ffmpeg runs; a superseded file is only deleted
-        once its replacement has landed in that media/."""
+        user switches project while ffmpeg runs; a file is only deleted when this
+        re-slice's clip landed in that media/.
+
+        Re-slices can overlap (the marker moves again while ffmpeg runs; the
+        superseded task never checks its cancel flag, so it still completes). So on
+        completion the recording is re-read: if it is gone or no longer spans what
+        this batch cut, the batch is stale — no tag is re-pointed and its new clips
+        are deleted (unless something references them). Otherwise each tag's
+        superseded files are read from the tag's CURRENT payload (an overlapping
+        re-slice may already have re-pointed it), and a tag deleted meanwhile is
+        skipped, its new clip deleted the same way."""
         m = self.dashboard.markers.get(mid)
         if m is None or m.t_end is None or self._video_store is None:
             return
@@ -2829,22 +2838,32 @@ class MainWindow(QMainWindow):
                 except Exception:                      # noqa: BLE001
                     res = None
                 if res is not None:
-                    out.append((tag_id, payload, res))
+                    out.append((tag_id, res))
             return out
 
         def done(out):
-            for tag_id, payload, res in out:
+            markers = self.dashboard.markers
+            rec = markers.get(mid)
+            stale = (rec is None or rec.t_end is None or abs(rec.t - a) >= 1e-6
+                     or abs(rec.t_end - b) >= 1e-6)   # a newer edit owns the span
+            for tag_id, res in out:
+                path = res.get("path")
+                landed = (isinstance(path, str) and path
+                          and os.path.abspath(path).startswith(media_root))
+                tag = None if stale else markers.get(tag_id)
+                if tag is None:                        # stale batch / tag deleted
+                    if landed:
+                        self._delete_unreferenced_media(proj, res["files"])
+                    continue
+                payload = dict(tag.payload or {})
                 prev = payload.get("files")
                 prev = [*(prev if isinstance(prev, (list, tuple)) else []),
                         payload.get("file")]
                 old = {f for f in prev if isinstance(f, str) and f}
-                self.dashboard.markers.update(
-                    tag_id, t=a, t_end=b,
-                    payload={**payload, "file": res["file"],
-                             "files": res["files"]})
-                path = res.get("path")
-                if (isinstance(path, str) and path
-                        and os.path.abspath(path).startswith(media_root)):
+                markers.update(tag_id, t=a, t_end=b,
+                               payload={**payload, "file": res["file"],
+                                        "files": res["files"]})
+                if landed:
                     self._delete_unreferenced_media(proj, old - set(res["files"]))
 
         run_task(work, title="Re-slicing clips", exclusive=f"reclip:{mid}",

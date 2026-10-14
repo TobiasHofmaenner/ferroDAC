@@ -422,10 +422,40 @@ def test_ensure_ignore_writes_managed_block_preserving_user_lines(tmp_path, git_
     assert not [f for f in os.listdir(p) if f.endswith(".tmp")]   # atomic, no leftovers
 
 
+_STRAY_END = "# <<< ferroDAC managed <<<\n"
+
+
+@pytest.mark.parametrize("text", [
+    "build/\n*.tmp\nmedia/*.mp4\n" + _STRAY_END,         # the block's begin line deleted
+    _STRAY_END + "build/\n",                               # a stray end before any block
+    _STRAY_END + "build/\n\n# >>> ferroDAC managed (v0) >>>\nold-pattern\n"
+    + _STRAY_END,                                          # ... and before a real block
+    "# >>> ferroDAC managed (v0) >>>\nbuild/\n",          # an orphan begin, no end
+], ids=["begin-deleted", "stray-end-first", "stray-end-then-block", "orphan-begin"])
+def test_ensure_ignore_stable_with_unpaired_markers(tmp_path, git_isolated, text):
+    """A hand-damaged block must not make every call append another one: an end marker
+    with no begin line before it is ignored (the block is paired begin→end), and a
+    begin line with no end after it keeps the user lines below it. Whatever the first
+    call writes, the second leaves the .gitignore byte-identical."""
+    from ferrodac.core.projectgit import ProjectRepo
+    p = tmp_path / "p"
+    p.mkdir()
+    (p / ".gitignore").write_text(text)
+    repo = ProjectRepo(str(p))
+    repo.init()
+    repo.ensure_ignore()                                 # may append / replace
+    before = (p / ".gitignore").read_bytes()
+    lines = before.decode().splitlines()
+    assert "build/" in lines and set(_MANAGED) <= set(lines)
+    assert "old-pattern" not in lines
+    assert repo.ensure_ignore() is False
+    assert (p / ".gitignore").read_bytes() == before
+
+
 def test_new_clips_not_committed_old_clips_stay_tracked(tmp_path, git_isolated):
     """New video in media/ (and run-bundle copies) is never committed; a clip an older
-    version already committed stays tracked, so no pull deletes a collaborator's file.
-    Photos are still versioned."""
+    version already committed stays tracked, so the ignore block never makes a pull
+    delete a collaborator's file. Photos are still versioned."""
     from ferrodac.core.projectgit import ProjectRepo
     p = tmp_path / "p"
     (p / "media").mkdir(parents=True)

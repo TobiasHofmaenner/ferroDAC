@@ -1328,6 +1328,70 @@ def test_reslice_stays_in_its_project_across_a_switch(qapp, tmp_path):
         w.close()
 
 
+class _GatedMaterializer:
+    """A ClipMaterializer stand-in whose materialize() (run off the GUI thread) waits
+    on a per-t0 Event, then writes a clip named after its t0."""
+
+    def __init__(self, proj, t0s):
+        import threading
+        self._proj = proj
+        self.gates = {t0: threading.Event() for t0 in t0s}
+
+    def materialize(self, cam, t0, t1, label):
+        import os
+        self.gates[t0].wait(10)
+        rel = f"media/clip_{t0:g}.mp4"
+        path = os.path.join(self._proj, rel)
+        _touch(path, b"re-sliced")
+        return {"file": rel, "files": [rel], "path": path}
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("order", [(12.0, 14.0), (14.0, 12.0)],
+                         ids=["older-finishes-first", "newer-finishes-first"])
+def test_overlapping_reslices_leave_one_current_clip(qapp, order):
+    """Two re-slices of one recording in flight at once (the marker moved again while
+    ffmpeg ran), finishing in either order: the stale one neither re-points the tag nor
+    leaves its clip behind, and the current one deletes the clip the tag really held —
+    media/ ends with exactly the tag's clip, over the marker's span."""
+    import os
+    from ferrodac.core.tag import RECORDING
+    w = _mainwindow(qapp)
+    mat = None
+    try:
+        proj = w._project_mgr.active.path
+        _touch(os.path.join(proj, "media", "old.mp4"))
+        w._video_store = object()
+        mat = _GatedMaterializer(proj, (12.0, 14.0))
+        w._clip_materializer = lambda *_a: mat
+        mk = w.dashboard.markers
+        rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
+        tag = _media_tag(w, "media/old.mp4", rec_mid=rec)
+        for t in (12.0, 14.0):
+            mk.update(rec, t=t)
+            w._clip_rematerialize_pending[rec].stop()   # drive the re-slice directly
+            w._do_rematerialize(rec)                    # blocked in the worker
+
+        def reslicing():
+            return [k for k in w._tasks.active() if k.title == "Re-slicing clips"]
+
+        assert len(reslicing()) == 2
+        mat.gates[order[0]].set()
+        assert _process_until(qapp, lambda: len(reslicing()) == 1, timeout=10)
+        mat.gates[order[1]].set()
+        _wait_tasks(w, qapp)
+        m, r = mk.get(tag), mk.get(rec)
+        assert (m.t, m.t_end) == (r.t, r.t_end) == (14.0, 20.0)
+        assert sorted(os.listdir(os.path.join(proj, "media"))) == ["clip_14.mp4"]
+        assert m.payload["file"] == "media/clip_14.mp4"
+        assert m.payload["files"] == ["media/clip_14.mp4"]
+    finally:
+        if mat is not None:
+            for g in mat.gates.values():
+                g.set()
+        w.close()
+
+
 @pytest.mark.ui
 def test_collab_recognises_cloned_hub_project(qapp, tmp_path):
     """Docs collab must turn on for a LOCAL working copy of a shared project (a clone),
