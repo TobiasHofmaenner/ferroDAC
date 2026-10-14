@@ -31,3 +31,16 @@ def test_history_accepts_numpy_scalars():
     assert h.slice("d/c", T0 - 1, T0 + 10) == []
     assert h.slice("d/s", T0 - 1, T0 + 10) == []
     assert sorted(h.keys()) == ["d/b", "d/f32", "d/i64"]
+
+
+def test_history_skips_unconvertible_reals_without_dropping_the_batch():
+    """np.timedelta64 (a numbers.Integral) and a huge int (float() overflows) are
+    skipped without raising; the good reading in the same batch is kept."""
+    h = HistoryBuffer()
+    h.feed([Reading("d", "td", T0, np.timedelta64(5, "s")),
+            Reading("d", "big", T0 + 1, 10**400),
+            Reading("e", "ok", T0 + 2, 2.5)])
+    assert h.slice("e/ok", T0 - 1, T0 + 10) == [(T0 + 2, 2.5, 0)]
+    assert h.slice("d/td", T0 - 1, T0 + 10) == []
+    assert h.slice("d/big", T0 - 1, T0 + 10) == []
+    assert sorted(h.keys()) == ["e/ok"]

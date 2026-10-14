@@ -3,8 +3,9 @@
 The data plane's hot tier (in RAM): it lets a chart redraw on demand and lets
 Record reach *backwards* (pre-roll) when the start marker is dragged before the
 moment Record was pressed. Values are stored as plain floats (`scalar_value`:
-bools as 0/1, numpy scalars converted); image/trace/text/complex values are
-skipped — this is the scalar history, not a frame store.
+bools as 0/1, numpy scalars converted); image/trace/text/complex values and
+unconvertible ones (np.timedelta64, ints beyond float range) are skipped —
+this is the scalar history, not a frame store.
 
 Thread-safe (DESIGN §21.2): `feed` runs on the engine drain while `slice`/`span`
 are read from resolver worker threads — a deque iterated during a cross-thread

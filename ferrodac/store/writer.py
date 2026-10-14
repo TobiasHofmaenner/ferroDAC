@@ -131,7 +131,7 @@ class StoreWriter:
                     continue
                 v = scalar_value(v)              # bool → 0/1; numpy scalars → float
                 if v is None:
-                    continue                     # complex / text / image: not a scalar
+                    continue                     # complex/text/image/timedelta: no scalar
                 if not np.isfinite(v):
                     continue                     # a failed read (devices emit NaN with
                 #                                  status≠0) is NOT data: NaN in `v` poisons

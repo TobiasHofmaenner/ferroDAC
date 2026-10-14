@@ -42,3 +42,21 @@ def test_complex_and_text_skipped(tmp_path):
     for src in ("c", "s"):
         t, _v = store.read_raw(f"d/{src}", T0 - 1, T0 + 10)
         assert len(t) == 0, src
+
+
+def test_unconvertible_reals_skipped_without_dropping_the_batch(tmp_path):
+    """np.timedelta64 registers as numbers.Integral and a huge int overflows float():
+    neither may raise out of `feed` (the bus pump would drop the rest of the batch
+    for every device). They are skipped; the good reading in the same batch lands."""
+    store, w = _writer(tmp_path)
+    w.feed([Reading("d", "td", T0, np.timedelta64(5, "s")),
+            Reading("d", "big", T0 + 1, 10**400),
+            Reading("e", "ok", T0 + 2, 2.5)])
+    w.flush_all()
+    t, v = store.read_raw("e/ok", T0 - 1, T0 + 10)
+    assert t.tolist() == [T0 + 2]
+    assert v.tolist() == [2.5]
+    assert store.sources() == ["e/ok"]
+    for key in ("d/td", "d/big"):
+        t, _v = store.read_raw(key, T0 - 1, T0 + 10)
+        assert len(t) == 0, key
