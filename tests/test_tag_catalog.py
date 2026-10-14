@@ -7,6 +7,7 @@ verbatim so the next save writes them back. MainWindow quarantines an unreadable
 tags.json (restoring tags.json.bak when it parses), skips the legacy migration in
 that case, keeps a .partial-* copy of a partly readable file, and saves durably
 (flush + fsync + atomic replace, with a once-per-session .bak after a clean load).
+Exports (the app's and the control API's) take only the well-formed tags.
 """
 
 import glob
@@ -211,3 +212,28 @@ def test_first_save_after_clean_load_keeps_a_bak(qapp, monkeypatch, tmp_path):
             assert len(json.load(fh)) == 3
     finally:
         w.close()
+
+
+# -- control-API export ------------------------------------------------------
+def test_export_verbs_tolerate_unreadable_tags(control_surface, tmp_path):
+    """export.csv / export.window take well-formed tags only: an unreadable entry
+    kept from tags.json (it persists across sessions) must not break the export."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui.workspace import SourcePort
+
+    w, s = control_surface
+    if getattr(w, "resolver", None) is None:
+        pytest.skip("no resolver/durable store in this build")
+    w.dashboard._sources["dev/x"] = SourcePort(
+        "dev/x", "X", "float", "µV", "Dev", "device")
+    w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
+    w.dashboard.markers.from_list(
+        [{"id": "a", "t": 1005.0, "label": "ok"}, {"id": "x", "t": None}, "junk"])
+
+    out = s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read")
+    assert out["csv"].startswith("time_iso,time_epoch_s,")
+    dest = str(tmp_path / "bundle")
+    out2 = s.dispatch("export.window", {"t0": 1000.0, "t1": 1010.0, "dest": dest},
+                      scope="control")
+    assert out2["dest"] == dest
+    assert len(w.dashboard.markers.to_list()) == 3      # the bad entries are still kept
