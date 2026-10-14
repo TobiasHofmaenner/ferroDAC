@@ -41,6 +41,7 @@ Qt-free.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -64,6 +65,14 @@ _MAX_PENDING = 500_000  # unflushed scalar samples kept per source (store failin
 _MAX_PENDING_SCANS = 256  # unflushed trace scans kept per source (store failing)
 _BACKOFF_MAX = 30.0     # seconds: cap of the per-source retry backoff (1, 2, 4 … s)
 _MAX_ROLLS = 32         # clock-step epoch rolls per key per process, then drop + count
+
+
+def _norm(d) -> dict:
+    """A device record in the form the store persists it: attrs are JSON, so a
+    tuple is stored (and reads back after a restart) as a list. Records are
+    compared in this form so a restart's stored snapshot matches the live one;
+    default=str keeps a non-JSON value from raising here."""
+    return json.loads(json.dumps(d, default=str))
 
 
 class StoreWriter:
@@ -103,7 +112,9 @@ class StoreWriter:
         self._ooo_keys: set = set()     # keys whose out-of-order drops were logged
         self._device_records: dict = {}  # device_id -> merged provenance snapshot (pushed
         #                                  from the GUI thread; captured at flush time)
-        self._device_written: dict = {}  # device_id -> last snapshot persisted (to diff)
+        self._device_written: dict = {}  # device_id -> last snapshot persisted (_norm
+        #                                  form, to diff); seeded from the store's
+        #                                  current snapshot at the device's first flush
         # Counters for stats(). errors: failed store appends plus readings feed()
         # could not ingest; dropped: samples/scans discarded by the pending cap;
         # skipped_failed: failed readings not persisted (status != 0, or a trace
@@ -154,7 +165,10 @@ class StoreWriter:
 
     def _capture_device(self, key, t: float) -> None:
         """At a source's flush, persist/refresh its device's provenance record and
-        append a change-log event for any field that changed. Best-effort: a
+        append a change-log event for any field that changed. The first flush of a
+        device in this process diffs against the snapshot the store already holds
+        (an earlier launch's), so a restart logs only the fields that changed since;
+        a device the store has never seen logs every field. Best-effort: a
         persistence hiccup must never break acquisition. Skips non-device keys
         (virtual/derived/ui) — their prefix isn't a known device."""
         try:
@@ -162,14 +176,20 @@ class StoreWriter:
             rec = self._device_records.get(did)
             if not rec:
                 return
+            rec_n = _norm(rec)
             prev = self._device_written.get(did)
-            if prev == rec:
+            if prev is None:
+                current = getattr(self.store, "device_current", None)
+                prev = _norm(current(did)) if current is not None else {}
+                self._device_written[did] = prev
+            if prev == rec_n:
                 return
             self.store.put_device(did, rec)
-            for f, v in rec.items():
-                if prev is None or prev.get(f) != v:
+            first = not prev
+            for f, v in rec_n.items():
+                if first or prev.get(f) != v:
                     self.store.emit_device_meta(did, float(t), f, v)
-            self._device_written[did] = dict(rec)
+            self._device_written[did] = rec_n
         except Exception:                            # noqa: BLE001 — never block writes
             pass
 

@@ -282,6 +282,16 @@ class ZarrStore:
         g.attrs["current"] = dict(fields or {})
 
     @_locked
+    def device_current(self, device_id) -> dict:
+        """A device's current snapshot as last written by put_device. Attrs are
+        persisted as JSON, so once reopened a tuple value reads back as a list.
+        {} for an unknown device."""
+        try:
+            return dict(self._device(device_id).attrs.get("current", {}))
+        except KeyError:
+            return {}
+
+    @_locked
     def emit_device_meta(self, device_id, t: float, field: str, value) -> None:
         """Append a metadata change [t, field, value] to a device's change-log."""
         g = self._device(device_id)
