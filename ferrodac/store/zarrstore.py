@@ -68,7 +68,10 @@ _FINALIZE_UNLOCKED_READ = True
 from .decimate import downsample as _downsample
 from .decimate import interleave as _interleave
 from .intervals import GAP_K as _GAP_K
+from .intervals import gap_threshold as _gap_threshold
 from .intervals import split_intervals as _split_intervals
+from .intervals import split_raw as _split_raw
+from .intervals import widen as _widen
 
 log = logging.getLogger(__name__)
 
@@ -129,7 +132,14 @@ class ZarrStore:
         #   "stale": set(ep)} — per-EPOCH coverage memo. An append marks only ITS epoch
         #   stale (it used to nuke the whole memo, so every 2 s flush forced a full
         #   re-read of every epoch on the next play tick / prefetch pass — store-lock
-        #   hammering, GUI freezes §21.2); coverage() re-splits just the stale epochs.
+        #   hammering, GUI freezes §21.2); coverage() re-splits just the stale epochs,
+        #   and a stale DIRTY epoch only its new tail (see _ivtail).
+        self._ivtail: dict = {}          # (gname, epoch) -> [n_done, raw, thresh,
+        #   n_base]: the incremental split of a dirty epoch's committed rows [:n_done]
+        #   (raw = UNWIDENED [s, e] pairs) against the gap threshold estimated from
+        #   its first n_base rows (see _tail_intervals). Re-splitting the whole live
+        #   epoch after every append cost 188 ms per call on a 4M-sample epoch, under
+        #   the store lock, with callers every 2 s per charted key.
         self._epoch_n: dict | None = None   # {(key, epoch): n} — maintained on append;
         #   epoch_lengths() used to sweep EVERY source × epoch group ever created under
         #   the lock (thousands of metadata reads on a lived-in store), and the sync
@@ -910,9 +920,11 @@ class ZarrStore:
         of the source (the old whole-source invalidation forced exactly that on every
         2 s flush; this is called per play tick on the GUI thread and repeatedly by
         the prefetch worker — recomputing it every time hammered the store lock +
-        zarr sync and froze play, §21.2). Epochs come from the epoch index, in
-        listed order (a listed name with no group has none); a clean epoch's
-        cached intervals are served from the index without opening it."""
+        zarr sync and froze play, §21.2), and of a dirty live epoch it reads only
+        the rows appended since the last call (see _tail_intervals). Epochs come
+        from the epoch index, in listed order (a listed name with no group has
+        none); a clean epoch's cached intervals are served from the index without
+        opening it."""
         c = self._cov_cache.get(uuid)
         if c is not None and not c["stale"]:
             return c["out"]
@@ -938,6 +950,8 @@ class ZarrStore:
         """One epoch's contiguous-recording intervals (lock held via coverage()),
         decided on its index entry ``a`` and split from the committed rows [:n]
         only. A clean epoch's cached intervals are served without opening it. A
+        dirty epoch (a trace epoch is always dirty: it never sets the attr) is
+        split incrementally, reading only its new rows (_tail_intervals). A
         flagged (nonmono) epoch is always split from its SORTED raw times
         (O(epoch), no cached intervals). A full re-split of an unflagged epoch
         that finds times going backwards splits them sorted and flags the epoch,
@@ -947,33 +961,90 @@ class ZarrStore:
         if not n:
             return []
         if a.get("nonmono"):
+            self._ivtail.pop((self._gname(uuid), key), None)
             t = np.asarray(self._read_handles(uuid, key)["t"][:n])
             ivs = _split_intervals(np.sort(t), gap_k)
             return [(float(s), float(e)) for s, e in ivs]
         # `intervals` is cached at finalize_rollups, but further append()s (dirty=True)
         # since the last rollup are NOT in it — trusting a stale `intervals` would under-
         # report the epoch and make resolver.read_raw DROP those on-disk samples from
-        # exports / the processor re-stream. So gate on `dirty` FIRST and re-split the live
-        # tail from its raw timestamps (bounded by the ~50k rollup interval). Splitting even
-        # while dirty (not just returning t0..t1) matters because a farther tier's union
-        # (_merge) would otherwise swallow a real gap in the recording tail — the live view
-        # would ramp across it until the next rollup (C2).
-        dirty = a.get("dirty", True)
-        ivs = None if dirty else a.get("intervals")
-        if ivs is None:                              # dirty, or legacy finalized → migrate
+        # exports / the processor re-stream. So gate on `dirty` FIRST and split the live
+        # epoch from its raw timestamps, incrementally: only the rows appended since the
+        # last call are read (_tail_intervals). Splitting even while dirty (not just
+        # returning t0..t1) matters because a farther tier's union (_merge) would
+        # otherwise swallow a real gap in the recording tail — the live view would ramp
+        # across it until the next rollup (C2).
+        if a.get("dirty", True):
+            return self._tail_intervals(uuid, key, a, n, gap_k)
+        ivs = a.get("intervals")
+        if ivs is None:                              # legacy finalized → migrate once
             t = np.asarray(self._read_handles(uuid, key)["t"][:n])
             upd = self._detect_nonmono(uuid, key, a, t, "coverage")
             if upd:
                 t = np.sort(t)
             ivs = _split_intervals(t, gap_k)
-            if not dirty:                            # migrate once
-                upd["intervals"] = [[s, e] for s, e in ivs]
-            if upd:
-                try:
-                    self._write_epoch_attrs(uuid, key, upd)
-                except Exception:                    # read-only store → recompute next time
-                    pass
+            upd["intervals"] = [[s, e] for s, e in ivs]
+            try:
+                self._write_epoch_attrs(uuid, key, upd)
+            except Exception:                        # read-only store → recompute next time
+                pass
         return [(float(s), float(e)) for s, e in ivs]
+
+    def _tail_intervals(self, uuid, key, a, n, gap_k) -> list:
+        """The intervals of a DIRTY, unflagged epoch's committed rows [:n], split
+        incrementally (lock held via coverage()). The state self._ivtail[(gname,
+        key)] = [n_done, raw, thresh, n_base] holds the unwidened split of rows
+        [:n_done] against ``thresh``, the gap threshold of rows [:n_base]. When n
+        grew, only t[n_done-1:n] (the last covered sample plus the new rows) is
+        read and split against the SAME thresh; its first pair is joined onto the
+        last covered one, so a gap on the seam starts a new interval at the first
+        new row. Committed rows never change (append writes from the committed n
+        up), so the covered prefix stays valid.
+
+        Re-baselines (the whole t[:n] read, the threshold re-estimated) when there
+        is no state, when n shrank below n_done, when n reached 2 * n_base (an
+        amortised O(1) read per row), when the baseline had under 3 rows (the
+        small-array rule of split_intervals: no cut at all), or when the new rows
+        go backwards (append flags that itself; this catches an unflagged legacy
+        epoch, which the full read then flags). Cost per call: O(new rows).
+
+        Exactness: while the median positive dt of the baseline rows and of all
+        rows stays <= GAP_MIN_S / gap_k (3.75 s at the defaults) the threshold is
+        GAP_MIN_S both frozen and re-estimated, so the result equals the full
+        split_intervals of t[:n]. Otherwise the threshold is the estimate of the
+        first n_base rows until the next re-baseline (a gap the full split would
+        cut may be bridged, or the other way round); finalize_rollups' intervals,
+        split over the whole epoch, take over once the epoch is clean."""
+        hk = (self._gname(uuid), key)
+        eg = self._read_handles(uuid, key)
+        st = self._ivtail.get(hk)
+        if st is not None and st[3] >= 3 and st[0] <= n < 2 * st[3]:
+            n_done, raw, thresh, _n_base = st
+            if n > n_done:
+                tt = np.asarray(eg["t"][n_done - 1:n])   # the last covered row + the tail
+                if not np.any(np.diff(tt) < 0):
+                    tail = _split_raw(tt, thresh)
+                    raw[-1][1] = tail[0][1]          # tail[0] starts at t[n_done-1]
+                    raw.extend(tail[1:])
+                    st[0] = n
+                else:
+                    st = None                        # goes backwards: re-baseline
+            if st is not None:
+                return [_widen(s, e) for s, e in raw]
+        t = np.asarray(eg["t"][:n])                  # re-baseline
+        upd = self._detect_nonmono(uuid, key, a, t, "coverage")
+        if upd:                                      # flagged: coverage re-splits it
+            self._ivtail.pop(hk, None)               # sorted from now on
+            try:
+                self._write_epoch_attrs(uuid, key, upd)
+            except Exception:                        # read-only store → detect next time
+                pass
+            ivs = _split_intervals(np.sort(t), gap_k)
+            return [(float(s), float(e)) for s, e in ivs]
+        thresh = _gap_threshold(t, gap_k)
+        raw = [[float(t[0]), float(t[-1])]] if n < 3 else _split_raw(t, thresh)
+        self._ivtail[hk] = [n, raw, thresh, n]
+        return [_widen(s, e) for s, e in raw]
 
     @_locked
     def read_raw(self, uuid, t0, t1, local_only: bool = False):
