@@ -17,10 +17,11 @@ pytest.importorskip("pyqtgraph")
 
 def _wait_tasks(w, qapp, timeout=10.0):
     """Pump the event loop until the window's background TaskRunner is idle (git
-    push/clone, exports, backups now run as tasks — §21.3)."""
+    push/clone, exports, backups now run as tasks — §21.3) and its project-git queue
+    has nothing running or waiting (commits run through it, off the GUI thread)."""
     import time
     deadline = time.time() + timeout
-    while time.time() < deadline and w._tasks.active():
+    while time.time() < deadline and (w._tasks.active() or w._git_ops.busy()):
         qapp.processEvents()
         time.sleep(0.01)
     qapp.processEvents()
@@ -1023,6 +1024,7 @@ def test_project_git_commit_and_history(qapp):
     try:
         p = w._project_mgr.active
         w._commit_project("First checkpoint")           # boundary/manual commit
+        _wait_tasks(w, qapp)                             # commit runs off the GUI thread
         repo = ProjectRepo(p.path)
         assert repo.is_repo()
         msgs = [h["message"] for h in repo.log()]
@@ -1032,6 +1034,7 @@ def test_project_git_commit_and_history(qapp):
             fh.write("# notes\n")
         w._schedule_project_commit("Edited documents")
         w._do_scheduled_commit()                         # fire the debounce immediately
+        _wait_tasks(w, qapp)
         assert "Edited documents" in [h["message"] for h in repo.log()]
         # the history dialog lists them (newest first)
         dlg = HistoryDialog(repo, p.name, None)
@@ -1040,6 +1043,56 @@ def test_project_git_commit_and_history(qapp):
             assert "Edited documents" in dlg._list.item(0).text()
         finally:
             dlg.deleteLater()
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_commit_project_runs_off_gui_thread(qapp, monkeypatch):
+    """A boundary commit (recording saved, named layout, checkpoint) never blocks the
+    GUI thread: committing a big export took over a second there. The commit runs on
+    a worker; the status bar reports it when it lands."""
+    import threading
+    import time
+    from ferrodac.core.projectgit import ProjectRepo
+    w = _mainwindow(qapp)
+    try:
+        seen = []
+
+        def slow_commit(self, message, author=None):
+            seen.append((threading.current_thread(), message))
+            time.sleep(0.3)                              # a slow `git add -A`
+            return "c0ffee" * 6 + "abcd"
+        monkeypatch.setattr(ProjectRepo, "commit", slow_commit)
+        shown = []
+        w.statusBar().messageChanged.connect(shown.append)
+        t0 = time.monotonic()
+        w._commit_project("Recorded run_x")
+        assert time.monotonic() - t0 < 0.1               # returned at once
+        _wait_tasks(w, qapp)
+        assert len(seen) == 1 and seen[0][1] == "Recorded run_x"
+        assert seen[0][0] is not threading.main_thread()
+        assert "✔ Recorded run_x  (c0ffeec0)" in shown   # reported when it landed
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_commit_project_reports_failure(qapp, monkeypatch):
+    """A refused or failed boundary commit tells the operator why (status bar)."""
+    from ferrodac.core.projectgit import ProjectRepo
+    w = _mainwindow(qapp)
+    try:
+        def refused(self, message, author=None):
+            self.last_error = "unresolved merge — resolve it with git first"
+            return None
+        monkeypatch.setattr(ProjectRepo, "commit", refused)
+        shown = []
+        w.statusBar().messageChanged.connect(shown.append)
+        w._commit_project("Layout: L")
+        _wait_tasks(w, qapp)
+        assert ("Project history not saved: unresolved merge — resolve it with git "
+                "first") in shown
     finally:
         w.close()
 
@@ -1164,6 +1217,7 @@ def test_git_identity_attributes_commits(qapp):
         with open(os.path.join(p.path, "note.md"), "w") as fh:
             fh.write("hi\n")
         w._commit_project("identity test")
+        _wait_tasks(w, qapp)                             # commit runs off the GUI thread
         out = subprocess.run(["git", "-C", p.path, "log", "-1", "--format=%an|%ae"],
                              capture_output=True, text=True).stdout.strip()
         assert out == "Grace Hopper|grace@navy.mil"

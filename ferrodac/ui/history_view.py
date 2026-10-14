@@ -5,7 +5,8 @@ from qtpy.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout,
                             QInputDialog, QLabel, QListWidget, QPushButton,
                             QVBoxLayout)
 
-# shown when the exclusive "project-git-sync" lane rejects an op (one already running)
+# shown when the exclusive "project-git-sync" lane rejects an op (one already running);
+# only without the app's git queue, which waits its turn instead of rejecting
 _BUSY = "Busy — another git operation is running."
 
 
@@ -21,13 +22,15 @@ def _ago(ts: int) -> str:
 
 class HistoryDialog(QDialog):
     def __init__(self, repo, project_name, parent=None, on_remote_changed=None,
-                 author=None, cred=None):
+                 author=None, cred=None, git_ops=None):
         super().__init__(parent)
         self.repo = repo
         self._on_remote_changed = on_remote_changed   # app: persist URL + share if on hub
         self._author = author                         # (name, email) for commits, or None
         self._cred = cred                             # () -> (user, pass)|None: ephemeral
         #                                               hub git credential for push/pull
+        self._git_ops = git_ops                       # app's GitOpQueue: push/pull/
+        #                                               checkpoint queue behind its commits
         self.setWindowTitle(f"History · {project_name}")
         self.resize(620, 480)
         root = QVBoxLayout(self)
@@ -110,17 +113,17 @@ class HistoryDialog(QDialog):
             self.refresh()
 
     def _push(self):
-        self._sync(lambda: self.repo.push(self._git_cred()), "Pushing…")
+        self._sync(lambda repo: repo.push(self._git_cred()), "Pushing…")
 
     def _pull(self):
-        def op():
+        def op(repo):
             # record pending local work first, so the merge starts from a clean tree
             # and `merge --abort` (on a conflict) can't lose uncommitted edits
-            if self.repo.remote_url():               # (no remote → pull just says so)
-                self.repo.commit("Before pull", author=self._author)
-                if self.repo.last_error:
-                    return False, f"Not pulled: {self.repo.last_error}"
-            return self.repo.pull(self._git_cred())
+            if repo.remote_url():                    # (no remote → pull just says so)
+                repo.commit("Before pull", author=self._author)
+                if repo.last_error:
+                    return False, f"Not pulled: {repo.last_error}"
+            return repo.pull(self._git_cred())
         self._sync(op, "Pulling…")
 
     def _git_cred(self):
@@ -131,6 +134,8 @@ class HistoryDialog(QDialog):
 
     def _sync(self, op, busy):
         # push/pull hit the network → off the GUI thread (no processEvents freeze).
+        # op(repo) runs on a worker: queued on the app's git queue when given (one
+        # git at a time per repo), else on the exclusive "project-git-sync" lane.
         from .tasks import run_task
         self._result.setText(busy)
 
@@ -149,7 +154,11 @@ class HistoryDialog(QDialog):
             finished.append(True)
             self._safe_result(f"✕ {m}")
 
-        task = run_task(lambda ctx: op(), title="Syncing project",
+        if self._git_ops is not None:
+            self._git_ops.run(self.repo.path, op, title="Syncing project",
+                              why=busy.rstrip("… "), on_done=show, on_error=failed)
+            return
+        task = run_task(lambda ctx: op(self.repo), title="Syncing project",
                         why=busy.rstrip("… "), exclusive="project-git-sync",
                         on_busy="reject", on_done=show, on_error=failed)
         # run_task returns None both when the lane rejected us (busy) and after its
@@ -170,9 +179,9 @@ class HistoryDialog(QDialog):
             from .tasks import run_task
             finished = []
 
-            def work(ctx):
-                sha = self.repo.commit(msg.strip() or "Checkpoint", author=self._author)
-                return sha, self.repo.last_error
+            def work(repo):
+                sha = repo.commit(msg.strip() or "Checkpoint", author=self._author)
+                return sha, repo.last_error
 
             def done(res):
                 finished.append(True)
@@ -185,7 +194,12 @@ class HistoryDialog(QDialog):
                 finished.append(True)
                 self._safe_result(f"✕ {m}")
 
-            task = run_task(work, title="Saving checkpoint",
+            if self._git_ops is not None:            # queued behind the app's git ops
+                self._git_ops.run(self.repo.path, work, title="Saving checkpoint",
+                                  why="Committing the project's history",
+                                  on_done=done, on_error=failed)
+                return
+            task = run_task(lambda ctx: work(self.repo), title="Saving checkpoint",
                             why="Committing the project's history",
                             exclusive="project-git-sync", on_busy="reject",
                             on_done=done, on_error=failed)

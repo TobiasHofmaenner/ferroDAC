@@ -122,3 +122,40 @@ def test_busy_git_lane_is_reported(qapp, tmp_path, monkeypatch):
         assert all(kw.get("exclusive") == "project-git-sync" for kw in calls)
     finally:
         dlg.deleteLater()
+
+
+def test_dialog_routes_git_through_the_app_queue(qapp, tmp_path, monkeypatch):
+    """Given the app's GitOpQueue, Push / Pull / Checkpoint queue on the project's repo
+    (serialized with the app's own commits) instead of the 'project-git-sync' lane."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui import history_view, tasks
+
+    def no_lane(*_a, **_k):
+        raise AssertionError("the run_task lane must not be used with a git queue")
+    monkeypatch.setattr(tasks, "run_task", no_lane)
+    monkeypatch.setattr(history_view.QInputDialog, "getText",
+                        staticmethod(lambda *a, **k: ("Mine", True)))
+    did = []
+    worker_repo = types.SimpleNamespace(
+        last_error=None, remote_url=lambda: "",
+        push=lambda cred: (did.append("push") or (True, "Pushed.")),
+        pull=lambda cred: (did.append("pull") or (True, "Up to date.")),
+        commit=lambda msg, author=None: did.append(f"commit:{msg}") or "f" * 40)
+    calls = []
+
+    def run(path, fn, *, title, why="", on_done=None, on_error=None):
+        calls.append(path)
+        on_done(fn(worker_repo))                     # the queue hands fn a repo
+    git_ops = types.SimpleNamespace(run=run)
+    repo = ProjectRepo(str(tmp_path / "p"))
+    dlg = history_view.HistoryDialog(repo, "P", None, git_ops=git_ops)
+    try:
+        dlg._push()
+        assert dlg._result.text() == "✔ Pushed."
+        dlg._pull()
+        assert dlg._result.text() == "✔ Up to date."
+        dlg._checkpoint()
+        assert did == ["push", "pull", "commit:Mine"]
+        assert calls == [repo.path] * 3
+    finally:
+        dlg.deleteLater()

@@ -138,6 +138,9 @@ class MainWindow(QMainWindow):
         from .tasks import GuiBridge, TaskRunner, set_default_runner
         self._tasks = TaskRunner(self)
         set_default_runner(self._tasks)    # reachable by dialogs deep in the tree
+        from .gitqueue import GitOpQueue
+        self._git_ops = GitOpQueue(self._tasks)   # project git: off the GUI thread,
+        #                                           one op at a time per repo
         self._gui_bridge = GuiBridge(self)
 
         # durable store: persist EVERYTHING continuously (§7.4) so data survives a
@@ -1742,21 +1745,16 @@ class MainWindow(QMainWindow):
                 f"Shared “{rec.get('name')}” — provisioning its repo…", 5000)
 
         if path:
-            # Commit current content OFF the GUI thread: a chain of git subprocesses
-            # (init/config/add/status/commit) can block for an unbounded time (a slow
-            # or networked filesystem, an index lock, slow process spawn), and the
-            # watchdog caught it freezing the paint thread. Share the record whether
-            # the commit succeeds, fails, or has nothing to commit — never freeze.
-            from ..core.projectgit import ProjectRepo
-            author = self._git_identity()
+            # Commit current content OFF the GUI thread, through the per-repo git queue
+            # (after any git op already queued on this folder): a chain of git
+            # subprocesses (init/config/add/status/commit) can block for an unbounded
+            # time (a slow or networked filesystem, an index lock, slow process
+            # spawn), and the watchdog caught it freezing the paint thread. Share the
+            # record whether the commit succeeds, fails, or has nothing to commit —
+            # never freeze. (A repeated share finds the project already untracked.)
             self.statusBar().showMessage("Preparing project to share…", 4000)
-            self._tasks.run(
-                lambda ctx: ProjectRepo(path).commit("Shared to hub", author=author),
-                title="Sharing project",
-                why="Committing the project's history before sharing it to the hub",
-                exclusive=f"share:{pid}", on_busy="reject",
-                on_done=lambda _r: do_share(),
-                on_error=lambda _m: do_share())
+            self._git_ops.commit(path, "Shared to hub", author=self._git_identity(),
+                                 on_done=lambda _sha, _err: do_share())
         else:
             do_share()
 
@@ -1766,24 +1764,21 @@ class MainWindow(QMainWindow):
         real thing (not an empty repo). No-op in the native dial (no auto-provision)."""
         if not self._pending_share:
             return
-        from ..core.projectgit import ProjectRepo
         for pid, path in list(self._pending_share.items()):
             url = self._project_mgr.hub_git_remote(pid)
             if not url:
                 continue                                  # not provisioned (yet / native dial)
             self._pending_share.pop(pid, None)
 
-            def work(ctx, path=path, url=url, pid=pid):
-                repo = ProjectRepo(path)
+            def work(repo, url=url, pid=pid):             # worker thread, queued per repo
                 repo.set_remote(url)                      # credential-free origin
                 cred = self.hub.git_credential(pid)       # ephemeral (url, user, pass)
                 creds = (cred[1], cred[2]) if cred else None
                 return repo.push(creds)                   # token injected for this push only
 
-            self._tasks.run(
-                work, title="Publishing shared project",
+            self._git_ops.run(
+                path, work, title="Publishing shared project",
                 why="Uploading the project's history so collaborators can clone it",
-                exclusive=f"push:{path}", on_busy="reject",
                 on_done=lambda res: self.statusBar().showMessage(
                     "Pushed the shared project to its repo — collaborators can clone it now."
                     if res[0] else
@@ -3496,15 +3491,22 @@ class MainWindow(QMainWindow):
 
     def _commit_project(self, message: str) -> None:
         """Commit the active project's folder at a boundary (recording, layout,
-        checkpoint). Best-effort — never blocks or raises into the UI."""
-        repo = self._project_repo()
-        if repo is None:
+        checkpoint). Best-effort — never blocks or raises into the UI: the commit
+        is queued on the project's git queue and runs on a worker (merged with
+        other commits still waiting there); the status bar reports the outcome."""
+        p = self._project_mgr.active             # the project active NOW, not when
+        if p is None:                            # the queued commit gets to run
             return
-        sha = repo.commit(message, author=self._git_identity())
-        if sha:
-            self.statusBar().showMessage(f"✔ {message}  ({sha[:8]})", 4000)
-            if getattr(self, "_history_dialog", None) is not None:
-                self._history_dialog.refresh()
+
+        def done(sha, err):
+            if sha:
+                self.statusBar().showMessage(f"✔ {message}  ({sha[:8]})", 4000)
+                if getattr(self, "_history_dialog", None) is not None:
+                    self._history_dialog.refresh()
+            elif err:
+                self.statusBar().showMessage(f"Project history not saved: {err}", 8000)
+
+        self._git_ops.commit(p.path, message, author=self._git_identity(), on_done=done)
 
     def _schedule_project_commit(self, message: str) -> None:
         """Debounced commit for churny sources (doc edits) — coalesces a burst."""
@@ -3542,7 +3544,8 @@ class MainWindow(QMainWindow):
             return (c[1], c[2]) if c else None
         self._history_dialog = HistoryDialog(repo, self._project_mgr.active.name, self,
                                              on_remote_changed=on_remote_changed,
-                                             author=self._git_identity(), cred=hub_cred)
+                                             author=self._git_identity(), cred=hub_cred,
+                                             git_ops=self._git_ops)
         self._history_dialog.finished.connect(
             lambda _=0: setattr(self, "_history_dialog", None))
         self._history_dialog.show()
@@ -3827,6 +3830,9 @@ class MainWindow(QMainWindow):
         if self.replay is not None:
             self.replay.stop()              # unsubscribe the playback bus (+ cancel
             #                                 any in-flight re-stream via generation)
+        if getattr(self, "_git_ops", None) is not None:
+            self._git_ops.shutdown()        # drop unstarted git ops (the next commit's
+            #                                 add -A records their changes)
         if getattr(self, "_tasks", None) is not None:
             from .tasks import set_default_runner
             self._tasks.shutdown()          # cancel background exports/loads
