@@ -84,14 +84,19 @@ def test_serial_drivers_share_one_port_registry():
 def test_qms_control_write_is_lock_free_enqueue():
     """A filament/SEM toggle must enqueue WITHOUT blocking on the io lock the poll
     thread holds for a whole multi-second sweep — the 'toggle takes forever' fix.
-    The write lands on _write_q so the poll thread can cut the sweep short and send
-    it next cycle (see QMS200Device._drain_scan)."""
+    The command lands on _write_q so the poll thread can cut the sweep short and send
+    it next cycle (see QMS200Device._drain_scan). The writer (the device's lane) then
+    waits for the instrument's ACK: the sink shows the new state only once the poll
+    thread has sent it and the instrument acknowledged it."""
     import threading
     import time
 
-    from ferrodac.devices.qms200 import QMS200Device, ProbeResult
+    from pfeiffer_fake import FakePfeifferSerial, QMSResponder
+
+    from ferrodac.devices.qms200 import QMS200Device, ProbeResult, _Link
 
     dev = QMS200Device(ProbeResult(port="COM_TEST", baud=19200, analyzer=0))
+    dev._streaming = True
     holding, release = threading.Event(), threading.Event()
 
     def fake_sweep():                    # the poll thread holds the serial lock
@@ -102,15 +107,39 @@ def test_qms_control_write_is_lock_free_enqueue():
     t = threading.Thread(target=fake_sweep)
     t.start()
     assert holding.wait(1.0)
+    errors: list = []
+    returned = threading.Event()
+
+    def writer():                        # the device's lane
+        try:
+            dev.write_confirmed("filament", True)
+        except Exception as exc:         # noqa: BLE001 — checked below
+            errors.append(exc)
+        finally:
+            returned.set()
+
+    w = threading.Thread(target=writer, daemon=True)
     try:
         t0 = time.monotonic()
-        dev.write("filament", True)      # must NOT wait out the "sweep"
+        w.start()
+        while not dev._write_q and time.monotonic() - t0 < 1.0:
+            time.sleep(0.002)
         dt = time.monotonic() - t0
+        assert dt < 0.1, f"control write blocked on the sweep lock ({dt:.2f}s)"
+        assert [(c.sink_id, c.value) for c in dev._write_q] == [("filament", True)]
+        assert dev._sink_values["filament"] is False     # queued, not acknowledged
     finally:
         release.set()
         t.join()
-    assert dt < 0.1, f"control write blocked on the sweep lock ({dt:.2f}s)"
-    assert list(dev._write_q) == [("filament", True)]
+    assert not returned.is_set()                         # still waiting for the ACK
+    fake = FakePfeifferSerial(QMSResponder())
+    with dev._io_lock:                                   # the poll thread's turn
+        dev._link = _Link(fake, "COM_TEST", 19200)
+        dev._service_writes()
+    assert returned.wait(2.0)
+    w.join(2.0)
+    assert errors == []
+    assert fake.sent[0] == "FIE ,1"
     assert dev._sink_values["filament"] is True
 
 
@@ -191,3 +220,38 @@ def test_set_option_rolls_back_on_failure():
         dev.set_option("mode", "bad")
     assert dev._option_values["mode"] == "b"           # rolled back to the old value
     assert seen == ["b", "bad"]                         # the new value, during _on_option
+
+
+def test_poll_sleep_wakes_for_pending_work():
+    """The poll loop's inter-cycle sleep ends early once the driver reports pending
+    work (_poll_wake): at a slow rate (0.02 Hz, a 50 s cycle) a queued control must
+    not wait out the whole interval."""
+    import time
+
+    dev = _Dev()
+    reads: list = []
+    second = threading.Event()
+    wake = threading.Event()
+
+    def _read(src):
+        reads.append(time.monotonic())
+        if len(reads) >= 2:
+            second.set()
+        return 1.0, 0
+    dev._read = _read
+    dev._poll_wake = wake.is_set
+    dev._rate_hz = 0.02
+    dev.start(lambda r: None)
+    try:
+        deadline = time.monotonic() + 2.0
+        while not reads and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert reads, "the first read never ran"
+        assert not second.wait(0.2)              # asleep: the cycle is 50 s
+        t0 = time.monotonic()
+        wake.set()                               # work arrives
+        assert second.wait(0.5), "the sleep did not end for pending work"
+        assert time.monotonic() - t0 < 0.5
+    finally:
+        wake.clear()
+        dev.stop()

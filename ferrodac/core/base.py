@@ -99,7 +99,7 @@ class BaseDevice(Device):
         self._uncertainty = {s.id: s.uncertainty for s in self._sources
                              if getattr(s, "uncertainty", None) is not None}
         self._provenance_dirty = False   # set when a model changes → app re-pushes
-        self._sink_dirty = False         # set when a poll reads back a changed control state
+        self._sink_dirty = False         # set when the poll thread changes a sink value
         self._sinks = list(sinks)
         self._options = list(options)
         self._option_values = {o.key: o.value for o in self._options}
@@ -309,9 +309,11 @@ class BaseDevice(Device):
         return dirty
 
     def _mark_sink_dirty(self) -> None:
-        """A driver calls this when a POLL reads back a control state that changed
-        outside our writes (e.g. HV toggled on the front panel), so the app re-announces
-        the descriptor and the config UIs (local + remote) reflect the real state."""
+        """A driver calls this when its poll thread changes a sink value: a control
+        state read back that changed outside our writes (e.g. HV toggled on the front
+        panel), or a queued write the instrument has now acknowledged (QMS 200). The app
+        then re-announces the descriptor and the config UIs (local + remote) reflect
+        the real state."""
         self._sink_dirty = True
 
     def take_sink_dirty(self) -> bool:
@@ -333,6 +335,16 @@ class BaseDevice(Device):
             # otherwise overwrite a later write's value with its older one
             if schema.kind != SinkKind.ACTION:
                 self._sink_values[sink_id] = value
+
+    def write_confirmed(self, sink_id: str, value=None) -> None:
+        """Write ``sink_id`` and return only once the value has been applied; raise
+        when it was not. The DeviceManager runs its sink writes (UI, routed, remote,
+        saved outputs) through this on the device's lane, so the lane op completes, and
+        a failure is reported, on the device's answer. Default: ``write()``, which
+        hands the value to ``_write`` before returning. A driver whose ``write()`` only
+        queues the change for its poll thread (QMS 200) overrides this to wait for the
+        instrument's acknowledgement."""
+        self.write(sink_id, value)
 
     def set_rate_hz(self, hz: float) -> None:
         if self._rate is None or self._rate.mode != RateMode.SETTABLE:
@@ -500,10 +512,20 @@ class BaseDevice(Device):
             self._supervise()                   # auto-reconnect a dropped link (opt-in, §21.1)
             interval = 1.0 / (self._rate_hz or 1.0)
             remaining = interval - (time.monotonic() - cycle)
-            while self._streaming and remaining > 0:
+            # the sleep ends early when the driver has work pending (_poll_wake)
+            while self._streaming and remaining > 0 and not self._poll_wake():
                 chunk = min(remaining, 0.05)
                 time.sleep(chunk)
                 remaining -= chunk
+
+    def _poll_wake(self) -> bool:
+        """Hook: True when the driver has work pending that its poll cycle does (a
+        queued control write, a reprogram), so the poll loop ends its inter-cycle
+        sleep at once instead of waiting out the interval (50 s at 0.02 Hz). Checked
+        on the poll thread every 50 ms of that sleep: keep it cheap and lock-free, and
+        return True only while the next cycle can actually do the work, or the loop
+        spins. Default False."""
+        return False
 
     # -- reconnect supervisor (DESIGN §21.1) ---------------------------------- #
     def _supervise(self) -> None:
