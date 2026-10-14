@@ -1,9 +1,12 @@
 name: Tests
 
 # Runs the pytest suite on every push / PR so a data-plane or UI-wiring
-# regression can't reach the Windows build (or the lab) silently.
-# All jobs install the SAME locked environment (uv sync ← pyproject + uv.lock);
+# regression can't reach the Windows build (or the lab) silently, and checks
+# that the committed web bundle is exactly what its sources + lockfile build.
+# All Python jobs install the SAME locked environment (uv sync ← pyproject + uv.lock);
 # the dep lists used to be hand-copied per job and had already drifted.
+# Every action is pinned to a commit SHA (tag in the trailing comment; Dependabot
+# bumps both, see .github/dependabot.yml) and setup-uv pins the uv version too.
 
 on:
   push:
@@ -22,7 +25,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Qt runtime libs
         # the locked env includes PySide6 (uniform everywhere), so test modules
         # that import Qt need its native libs even in the not-ui selection —
@@ -30,8 +33,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libpulse0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
         with:
+          version: "0.11.24"
           enable-cache: true
       - name: Install locked environment
         run: uv sync --group dev
@@ -48,9 +52,10 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
         with:
+          version: "0.11.24"
           enable-cache: true
       - name: Install locked environment
         run: uv sync --group dev
@@ -64,13 +69,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
       - name: Qt runtime libs
         run: |
           sudo apt-get update
           sudo apt-get install -y libegl1 libgl1 libxkbcommon0 libdbus-1-3 libpulse0
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
         with:
+          version: "0.11.24"
           enable-cache: true
       - name: Install locked environment
         run: uv sync --group dev
@@ -78,3 +84,33 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: uv run pytest -m ui -ra
+
+  web-bundle:
+    # The in-app doc-view bundle (ferrodac/ui/web/dist) is committed and shipped
+    # offline. Rebuild it from the TRACKED lockfile and fail if the result differs
+    # from what is committed: a src/ (or dependency) change must land together
+    # with its rebuilt dist/.
+    name: web bundle (rebuild == committed)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: ferrodac/ui/web
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020  # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ferrodac/ui/web/package-lock.json
+      - name: Install locked JS dependencies
+        run: npm ci
+      - name: Rebuild the bundle
+        run: npm run build
+      - name: Committed dist/ must equal the rebuild
+        # diff catches changed files, status catches files the build newly emits
+        run: |
+          git diff --exit-code --stat -- dist/
+          test -z "$(git status --porcelain --untracked-files=all -- dist/)"
+      - name: npm audit (high or critical fails; moderate/low are informational)
+        run: npm audit --audit-level=high
