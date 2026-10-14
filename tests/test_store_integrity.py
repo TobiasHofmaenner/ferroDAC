@@ -768,11 +768,13 @@ def _assert_reads_exact(reader, t, v, seed=6, windows=50):
     assert reader.coverage(KEY) == _sorted_split(t)
 
 
-def _legacy_nonmono(path, rows=3000, step=1500.0, key=KEY):
+def _legacy_nonmono(path, rows=3000, step=1500.0, key=KEY, finalized=False):
     """A scalar epoch 's1' whose clock stepped back ``step`` s two thirds in,
     written through raw zarr the way a store before SI-6 left it: rows committed
     with n, t0/t1 the FIRST/LAST rows (not min/max), a valid chunk index, no
-    flag. Returns (t, v)."""
+    flag. ``finalized`` adds what a finalize before SI-6 left: dirty False,
+    rolled_n = rows, and a pyramid and cached intervals computed from the
+    UNSORTED times. Returns (t, v)."""
     st = ZarrStore(path)
     st.add_source(key)
     t = BASE + np.arange(rows, dtype="f8")
@@ -783,8 +785,16 @@ def _legacy_nonmono(path, rows=3000, step=1500.0, key=KEY):
     for name, data in (("t", t), ("v", v)):
         eg.create_array(name, shape=(rows,), chunks=(C,), dtype="f8")
         eg[name][:] = data
-    eg.update_attributes({"n": rows, "t0": float(t[0]), "t1": float(t[-1]),
-                          "dirty": True, "cidx": [float(x) for x in t[::C]]})
+    attrs = {"n": rows, "t0": float(t[0]), "t1": float(t[-1]),
+             "dirty": True, "cidx": [float(x) for x in t[::C]]}
+    if finalized:
+        lvl, ivs, tiers = _reference_rollups(t, v)   # over the unsorted rows
+        for name, arr in tiers.items():
+            eg.create_array(name, shape=arr.shape, chunks=(C,), dtype=arr.dtype)
+            eg[name][:] = arr
+        attrs.update({"dirty": False, "levels": lvl, "rolled_n": rows,
+                      "intervals": ivs})
+    eg.update_attributes(attrs)
     g.attrs["epochs"] = ["s1"]
     return t, v
 
@@ -899,6 +909,65 @@ def test_scan_nonmonotonic_flags_legacy_epochs(tmp_path):
     assert "nonmono" not in zarr_epoch(path, "ok", "s1").attrs
     assert st.scan_nonmonotonic() == 0
     _assert_reads_exact(st, t, v)
+
+
+def test_scan_nonmonotonic_flags_finalized_legacy_epoch(tmp_path):
+    """A legacy epoch FINALIZED before SI-6 cached the split of its unsorted
+    times (which ends at the last row, under-reporting the span) and a pyramid
+    over them. Clean (dirty False), so coverage trusts that cache and never
+    re-reads t until the epoch is flagged: no automatic scan finds it. Once
+    scan_nonmonotonic flags it, coverage splits the sorted times instead of the
+    cache, for the writer (its memo of the old answer marked stale) and a
+    read-only reopen, and every read is exact."""
+    path = tmp_path / "s"
+    t, v = _legacy_nonmono(path, finalized=True)
+    unsorted = [(float(s), float(e))
+                for s, e in zarrstore._split_intervals(t, zarrstore._GAP_K)]
+    assert unsorted != _sorted_split(t)
+    st = ZarrStore(path)
+    assert st.coverage(KEY) == unsorted              # the legacy cache, trusted
+    assert st.scan_nonmonotonic() == 1
+    a = zarr_epoch(path, KEY, "s1").attrs
+    assert a["nonmono"] is True and a["dirty"] is False and a["levels"] >= 1
+    for reader in (st, ZarrStore(path, mode="r")):
+        assert reader.coverage(KEY) == _sorted_split(t)
+        _assert_reads_exact(reader, t, v)
+
+
+def test_flagged_epoch_with_pyramid_query_ignores_levels(tmp_path):
+    """An epoch finalized in order (a pyramid) then appended a block that goes
+    back in time is flagged and dirty, but its levels and rolled_n are still
+    those of the ordered prefix. query must ignore both and envelope the sorted
+    masked rows: a pyramid slice topped up with the raw tail past rolled_n would
+    put the backward block after the end of the envelope (x going back). The
+    block's values sit above every other value, so the envelope's max is the
+    block's. The same holds after the next finalize (levels 0)."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    t_ok = BASE + np.arange(20000, dtype="f8")
+    v_ok = np.sin(np.arange(20000) / 50.0)           # in [-1, 1]
+    st.append(KEY, t_ok, v_ok, epoch="s1")
+    st.finalize_rollups(KEY, "s1")
+    assert zarr_epoch(path, KEY, "s1").attrs["levels"] >= 1
+    spike = 10.0
+    t_back = BASE + 5000.5 + np.arange(300, dtype="f8")
+    st.append(KEY, t_back, np.full(300, spike), epoch="s1")
+    t = np.concatenate([t_ok, t_back])
+    v = np.concatenate([v_ok, np.full(300, spike)])
+    a = zarr_epoch(path, KEY, "s1").attrs
+    assert a["nonmono"] is True and a["dirty"] is True
+    assert a["levels"] >= 1 and a["rolled_n"] == len(t_ok)
+    for phase in ("appended", "refinalized"):
+        if phase == "refinalized":
+            st.finalize_rollups(KEY, "s1")
+            assert zarr_epoch(path, KEY, "s1").attrs["levels"] == 0
+        for reader in (st, ZarrStore(path, mode="r")):
+            qx, qy = reader.query(KEY, t.min() - 1.0, t.max() + 1.0, max_points=200)
+            fx = qx[np.isfinite(qx)]
+            assert len(fx) and np.all(np.diff(fx) >= 0), phase
+            assert np.nanmax(qy) == spike, phase
+            _assert_reads_exact(reader, t, v)
 
 
 @pytest.mark.parametrize("chunk", [60, 1000], ids=["across-pushes", "within-push"])
