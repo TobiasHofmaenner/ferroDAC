@@ -6,8 +6,9 @@ On-disk layout (a Zarr group tree)::
       <source-uuid>/                 group = one source (logical identity)
         .attrs: name, unit, dtype, epochs:[keys...], config:[[t,key,val]...]
         <epoch-key>/                 group = one config-epoch (homogeneous shape)
-          .attrs: t0, t1, n, levels, config:{...}
-          t   [>=n] f8               raw timestamps (epoch seconds, monotonic)
+          .attrs: t0, t1, n, levels, config:{...}, nonmono (only when set)
+          t   [>=n] f8               raw timestamps (epoch seconds, monotonic
+                                     unless the epoch is flagged nonmono)
           v   [>=n] f8               raw values  (scalar; trace adds a trailing dim)
           r{L}_t / r{L}_min / r{L}_max   the min/max rollup pyramid, L = 1..levels
 
@@ -17,6 +18,13 @@ committed ``n`` (never from the array shape), and commits ``n`` together with t1
 cidx, ... in ONE attrs write, last. A crash or a failed write in between leaves
 rows past ``n`` that no reader sees (every read is bounded by ``n``) and the next
 append overwrites, so retrying the same samples is idempotent.
+
+t0/t1 are the MIN/MAX of the committed times. Timestamps are expected to be
+non-decreasing, but an epoch whose times go backwards (a clock step, a late
+backfill, a legacy epoch) is never refused: append, finalize_rollups, coverage
+and scan_nonmonotonic FLAG it with ``nonmono``, and every reader of a flagged
+epoch ignores the chunk index and the pyramid and reads a full-epoch time mask,
+sorted (correct, O(epoch) per read). Unflagged epochs are read by bisection.
 
 Reads go through ``query`` (resolution-aware min/max envelope) and ``coverage``.
 The config/state stream is sparse, so it lives in the source's attrs as
@@ -111,6 +119,9 @@ class ZarrStore:
         #   with n — see _write_epoch_attrs): lets a windowed read bisect to the 1-2
         #   chunks it needs instead of decompressing the WHOLE t array (O(epoch) per
         #   read; the play tick reads per 50 ms).
+        self._nonmono_warned: set = set()   # (gname, epoch) already warned about
+        #   (one warning per epoch per process, also on a read-only store, where
+        #   the flag cannot be written and detection repeats)
         # Stamp the version on a NEW (empty) store. An existing store with no stamp is
         # pre-versioning → reads back as 0 (legacy); we don't mislabel it as v1.
         if mode != "r" and "schema_version" not in self.root.attrs \
@@ -322,7 +333,10 @@ class ZarrStore:
     @_locked
     def apply_chunk(self, uuid, epoch, chunk) -> int:
         """Append a synced chunk (from read_epoch) at the same source/epoch — the
-        hub side of store-and-forward. Idempotent-friendly: returns the new n."""
+        hub side of store-and-forward. Idempotent-friendly: returns the new n.
+        A chunk whose times go backwards is appended and its epoch flagged
+        ``nonmono`` (see append), never refused: a raise here would stall the
+        sync of every later epoch."""
         if chunk["dtype"] == "trace":
             self.add_source(uuid, dtype="trace")
             self.append_traces(uuid, chunk["t"], chunk["x"], chunk["y"], epoch=epoch)
@@ -432,6 +446,67 @@ class ZarrStore:
             a.resize((n0,) + tuple(a.shape[1:]))
         return n0
 
+    def _warn_nonmono(self, uuid, key, where: str) -> None:
+        """Log ONE warning per epoch per process that its times go backwards."""
+        wk = (self._gname(uuid), key)
+        if wk not in self._nonmono_warned:
+            self._nonmono_warned.add(wk)
+            log.warning("store: epoch %s/%s has timestamps that go backwards (found by "
+                        "%s); flagged nonmono, its reads sort a full-epoch mask",
+                        uuid, key, where)
+
+    @staticmethod
+    def _span(a, tmin, tmax) -> dict:
+        """t0/t1 widened to cover [tmin, tmax]: the epoch attrs ``a`` (where
+        set) combined with the new bounds as min/max."""
+        t0c, t1c = a.get("t0"), a.get("t1")
+        return {"t0": tmin if t0c is None else min(float(t0c), tmin),
+                "t1": tmax if t1c is None else max(float(t1c), tmax)}
+
+    def _span_attrs(self, uuid, key, a, n0, t) -> dict:
+        """The t0/t1 (as MIN/MAX) to commit with the batch ``t`` appended at the
+        committed n0 of an epoch whose committed attrs are ``a``, plus
+        ``nonmono: True`` when the batch goes backwards (inside itself, or below
+        the committed t1) on an epoch not flagged yet. Never raises on order."""
+        tmin, tmax = float(t.min()), float(t.max())
+        bad = len(t) > 1 and bool(np.any(np.diff(t) < 0))
+        if n0 > 0:
+            t1c = a.get("t1")
+            bad = bad or (t1c is not None and tmin < float(t1c))
+            upd = self._span(a, tmin, tmax)
+        else:                                        # the committed t0/t1 (if any) are
+            upd = {"t0": tmin, "t1": tmax}           # of rows no longer committed
+        if bad and not a.get("nonmono"):
+            upd["nonmono"] = True
+            self._warn_nonmono(uuid, key, "append")
+        return upd
+
+    def _detect_nonmono(self, uuid, key, a, t, where: str) -> dict:
+        """For an UNFLAGGED epoch whose committed times ``t`` were read in full:
+        {} when they never go backwards, else the attrs that flag it (nonmono and
+        t0/t1 as min/max, which a legacy epoch stamped from its first/last rows)."""
+        if len(t) < 2 or not np.any(np.diff(t) < 0):
+            return {}
+        self._warn_nonmono(uuid, key, where)
+        return {"nonmono": True, **self._span(a, float(t.min()), float(t.max()))}
+
+    @staticmethod
+    def _masked_rows(eg, n, data, t0, t1):
+        """The rows of a FLAGGED (nonmono) epoch with t0 <= t <= t1, sorted by
+        time (stable: equal stamps keep their row order), as (t, data rows). The
+        whole committed t[:n] is read and masked (no bisection: the times are not
+        sorted); ``data`` ('v' or 'y') is read ONCE over the span of the selected
+        rows, then indexed."""
+        t = np.asarray(eg["t"][:n])
+        sel = np.flatnonzero((t >= t0) & (t <= t1))
+        if sel.size == 0:
+            arr = eg[data]
+            return t[:0], np.empty((0,) + tuple(arr.shape[1:]), dtype=arr.dtype)
+        order = np.argsort(t[sel], kind="stable")
+        lo, hi = int(sel[0]), int(sel[-1]) + 1       # flatnonzero is ascending
+        vals = np.asarray(eg[data][lo:hi])[sel - lo]
+        return t[sel][order], vals[order]
+
     @_locked
     def append(self, uuid, t, v, epoch: str = None) -> None:
         """Append scalar samples ``t``/``v`` to ``epoch`` (default: the source's
@@ -442,7 +517,11 @@ class ZarrStore:
         then ONE attrs write committing n. Only after that commit succeeds are the
         cached handle, the chunk-index mirror and the epoch_lengths map updated, so
         a failure anywhere leaves the epoch exactly as committed and a retry of the
-        same samples rewrites the same cells."""
+        same samples rewrites the same cells.
+
+        Times that go backwards (inside the batch, or below the committed t1)
+        are appended all the same and flag the epoch ``nonmono`` in that commit,
+        with one warning; t0/t1 commit as the min/max. Never raises on order."""
         t = np.asarray(t, dtype="f8").ravel()
         v = np.asarray(v, dtype="f8").ravel()
         if len(t) != len(v):
@@ -473,12 +552,13 @@ class ZarrStore:
         ta.resize((n,)); ta[n0:n] = t
         va.resize((n,)); va[n0:n] = v
         # ONE metadata write for all epoch attrs (each attrs assignment rewrites the
-        # whole epoch zarr.json — three separate rewrites per flush measured; t0 is
-        # stamped from the new data so chunk 0 is never re-read, mech #2).
-        upd = {"t1": float(t[-1]), "n": n, "dirty": True}
+        # whole epoch zarr.json — three separate rewrites per flush measured; t0/t1
+        # come from the new data and the committed attrs, so chunk 0 is never
+        # re-read, mech #2).
+        upd = {"n": n, "dirty": True}
+        upd.update(self._span_attrs(uuid, key, eg.attrs, n0, t))
         if n0 == 0:
             upd["schema_version"] = self.SCHEMA_VERSION
-            upd["t0"] = float(t[0])
         cidx = self._chunk_index(hk, eg, n0, _CHUNK)
         for b in range(-(-n0 // _CHUNK) * _CHUNK, n, _CHUNK):
             cidx.append(float(t[b - n0]))            # first timestamp of a new chunk
@@ -539,7 +619,13 @@ class ZarrStore:
         shard), so no chunk wholly below n is ever rewritten or deleted. Arrays
         whose t/v chunking differs, sharded arrays, or _FINALIZE_UNLOCKED_READ =
         False take the whole snapshot under the lock. The write-back stays locked:
-        unlocked tier writes would let a query see tiers of mismatched lengths."""
+        unlocked tier writes would let a query see tiers of mismatched lengths.
+
+        A snapshot whose times go backwards (or an epoch already flagged) gets no
+        pyramid: the epoch is flagged ``nonmono`` with levels 0, intervals split
+        from the SORTED times, rolled_n = the snapshot length and t0/t1 widened
+        to the min/max (a legacy epoch stamped its first/last rows). Readers of
+        a flagged epoch ignore levels, rolled_n and intervals and mask raw."""
         with self._lock:
             g = self._source(uuid)
             gap_k = float(g.attrs.get("gap_k", _GAP_K))
@@ -552,7 +638,9 @@ class ZarrStore:
                     continue                     # trace epoch (stores 'y', not 'v') → scalar
                 #                                  rollups/gap-split don't apply; never KeyError
                 h = self._handles.get(hk)        # the writer's handle holds the committed n
-                n = self._committed_n((h[0] if h is not None else eg).attrs)
+                ca = (h[0] if h is not None else eg).attrs
+                n = self._committed_n(ca)
+                flagged = bool(ca.get("nonmono"))
                 ta_r, va_r = eg["t"], eg["v"]    # fresh read handles, not the writer's
                 c = ta_r.chunks[0]
                 if (_FINALIZE_UNLOCKED_READ and va_r.chunks[0] == c
@@ -568,12 +656,16 @@ class ZarrStore:
                 v = np.concatenate([np.asarray(va_r[:nfull]), v])
             if len(t) == 0:
                 continue
-            lvl, ct, cmn, cmx = 0, t, v.copy(), v.copy()
-            tiers = []                           # computed UNLOCKED — the O(epoch) part
-            while len(cmn) > _TOP:
-                lvl += 1
-                ct, cmn, cmx = _downsample(ct, cmn, cmx, _F)
-                tiers += [(f"r{lvl}_t", ct), (f"r{lvl}_min", cmn), (f"r{lvl}_max", cmx)]
+            nonmono = flagged or (len(t) > 1 and bool(np.any(np.diff(t) < 0)))
+            lvl, tiers = 0, []                   # computed UNLOCKED — the O(epoch) part
+            if nonmono:                          # times go backwards: no pyramid (its
+                t = np.sort(t)                   # buckets assume sorted t); split sorted
+            else:
+                ct, cmn, cmx = t, v.copy(), v.copy()
+                while len(cmn) > _TOP:
+                    lvl += 1
+                    ct, cmn, cmx = _downsample(ct, cmn, cmx, _F)
+                    tiers += [(f"r{lvl}_t", ct), (f"r{lvl}_min", cmn), (f"r{lvl}_max", cmx)]
             # contiguous-recording intervals, computed here (already an O(epoch) pass)
             # and cached on the epoch so coverage() stays a cheap attr read
             ivs = [[s, e] for s, e in _split_intervals(t, gap_k)]
@@ -586,7 +678,7 @@ class ZarrStore:
                 h = self._handles.get(hk)
                 cur = h[0] if h is not None else g[key]      # fresh open = current attrs
                 n_now = self._committed_n(cur.attrs)
-                self._write_epoch_attrs(uuid, key, {
+                upd = {
                     "levels": lvl,
                     "intervals": ivs,
                     "rolled_n": int(len(t)),     # pyramid watermark: raw samples rolled —
@@ -594,7 +686,13 @@ class ZarrStore:
                     #                              it from raw (coverage() is dirty-aware;
                     #                              query() must be too)
                     "dirty": n_now != len(t),    # appends during the unlocked compute
-                }, eg_hint=cur)                  # keep the epoch honestly dirty
+                }                                # keep the epoch honestly dirty
+                if nonmono:                      # t is sorted here: t[0]/t[-1] = min/max
+                    upd.update({"nonmono": True,
+                                **self._span(cur.attrs, float(t[0]), float(t[-1]))})
+                    if not cur.attrs.get("nonmono"):
+                        self._warn_nonmono(uuid, key, "finalize_rollups")
+                self._write_epoch_attrs(uuid, key, upd, eg_hint=cur)
                 self._mark_epoch_stale(uuid, key)    # intervals/dirty changed
 
     @_locked
@@ -623,6 +721,45 @@ class ZarrStore:
                 if self._committed_n(a) and a.get("dirty") and a.get("modality") != "trace":
                     out.append((key, ep))
         return out
+
+    def scan_nonmonotonic(self, progress=None) -> int:
+        """Explicit maintenance scan (never run automatically): read the committed
+        times of every unflagged epoch, scalar and trace, and flag each one whose
+        times go backwards (``nonmono``, with t0/t1 widened to the min/max: an
+        epoch written before the check existed stamped its first/last rows).
+        Epochs written since are flagged on write; this finds legacy ones that no
+        finalize or coverage re-split has reached. Returns the number of epochs
+        it flagged. ``progress(done, total)`` is called after each epoch.
+
+        O(store): every epoch's t is read once. The store lock is held per epoch
+        (not across the scan), so call it off the GUI thread. The flag write
+        raises what the attrs write raises (e.g. on a read-only store)."""
+        with self._lock:
+            todo = []
+            for name in self.root.group_keys():
+                if name == self._DEVICES:                # not a source group
+                    continue
+                g = self.root[name]
+                key = g.attrs.get("key", name)
+                todo += [(g, key, ep) for ep in g.attrs.get("epochs", [])]
+        flagged = 0
+        for i, (g, key, ep) in enumerate(todo):
+            with self._lock:
+                eg = self._open_epoch(g, ep)         # None: listed name, no group
+                h = self._handles.get((self._gname(key), ep))
+                a = (h[0] if h is not None else eg).attrs if eg is not None else {}
+                n = self._committed_n(a)             # the writer's handle: committed n
+                upd = {}
+                if n > 1 and not a.get("nonmono"):
+                    upd = self._detect_nonmono(key, ep, a, np.asarray(eg["t"][:n]),
+                                               "scan_nonmonotonic")
+                if upd:
+                    self._write_epoch_attrs(key, ep, upd, eg_hint=eg)
+                    self._mark_epoch_stale(key, ep)  # coverage re-splits it sorted
+                    flagged += 1
+            if progress is not None:
+                progress(i + 1, len(todo))
+        return flagged
 
     def _put(self, g, name, arr):
         if name in g:
@@ -687,7 +824,11 @@ class ZarrStore:
     def _epoch_intervals(self, uuid, g, key, gap_k) -> list:
         """One epoch's contiguous-recording intervals (lock held via coverage()),
         split from the committed rows [:n] only. A listed epoch with no group has
-        none."""
+        none. A flagged (nonmono) epoch is always split from its SORTED raw times
+        (O(epoch), no cached intervals). A full re-split of an unflagged epoch
+        that finds times going backwards splits them sorted and flags the epoch,
+        best-effort: on a read-only store the write fails and the detection
+        repeats on the next re-split."""
         eg = self._open_epoch(g, key)
         if eg is None:
             return []
@@ -695,6 +836,9 @@ class ZarrStore:
         n = self._committed_n(a)
         if not n:
             return []
+        if a.get("nonmono"):
+            ivs = _split_intervals(np.sort(np.asarray(eg["t"][:n])), gap_k)
+            return [(float(s), float(e)) for s, e in ivs]
         # `intervals` is cached at finalize_rollups, but further append()s (dirty=True)
         # since the last rollup are NOT in it — trusting a stale `intervals` would under-
         # report the epoch and make resolver.read_raw DROP those on-disk samples from
@@ -703,15 +847,19 @@ class ZarrStore:
         # while dirty (not just returning t0..t1) matters because a farther tier's union
         # (_merge) would otherwise swallow a real gap in the recording tail — the live view
         # would ramp across it until the next rollup (C2).
-        if a.get("dirty", True):
-            ivs = _split_intervals(np.asarray(eg["t"][:n]), gap_k)
-        else:
-            ivs = a.get("intervals")
-            if ivs is None:                          # legacy finalized → migrate once
-                ivs = _split_intervals(np.asarray(eg["t"][:n]), gap_k)
+        dirty = a.get("dirty", True)
+        ivs = None if dirty else a.get("intervals")
+        if ivs is None:                              # dirty, or legacy finalized → migrate
+            t = np.asarray(eg["t"][:n])
+            upd = self._detect_nonmono(uuid, key, a, t, "coverage")
+            if upd:
+                t = np.sort(t)
+            ivs = _split_intervals(t, gap_k)
+            if not dirty:                            # migrate once
+                upd["intervals"] = [[s, e] for s, e in ivs]
+            if upd:
                 try:
-                    self._write_epoch_attrs(uuid, key, {"intervals": [[s, e] for s, e in ivs]},
-                                            eg_hint=eg)
+                    self._write_epoch_attrs(uuid, key, upd, eg_hint=eg)
                 except Exception:                    # read-only store → recompute next time
                     pass
         return [(float(s), float(e)) for s, e in ivs]
@@ -720,7 +868,8 @@ class ZarrStore:
     def read_raw(self, uuid, t0, t1, local_only: bool = False):
         """FULL-RESOLUTION raw samples in [t0,t1] across epochs — **no rollup,
         no downsampling** (the analysis path: downsampling would low-pass-filter
-        the physics). Returns (t, v) in time order. The window bounds memory.
+        the physics). Returns (t, v) in time order. The window bounds memory,
+        except on a flagged (nonmono) epoch, whose whole t is read and masked.
         `local_only` is accepted for a uniform store interface (a raw store has no
         remote tier — it is always local); it is ignored here."""
         try:
@@ -736,6 +885,12 @@ class ZarrStore:
             if not a.get("n", 0) or a.get("modality") == "trace":   # scalar reader
                 continue
             if a["t1"] < t0 or a["t0"] > t1:
+                continue
+            if a.get("nonmono"):                     # times go backwards: sorted mask
+                tt, vv = self._masked_rows(eg, self._committed_n(a), "v", t0, t1)
+                if len(tt):
+                    ts.append(tt)
+                    vs.append(vv)
                 continue
             # bisect the per-chunk time index to the 1-2 chunks the window touches —
             # reading the WHOLE t array was O(epoch) per read, and the play tick
@@ -766,10 +921,12 @@ class ZarrStore:
         length is not ceil(n/chunk) (damaged or misaligned: bisecting it would
         silently skip rows). Only an append rebuilds the index, so this also
         protects readers of epochs no append touches again: a read-only opener,
-        or a hub holding legacy epochs. hi never exceeds n."""
+        or a hub holding legacy epochs. A flagged (nonmono) epoch also gets
+        [0, n): its chunk starts are not ordered, so no bisection is valid (its
+        readers mask the whole epoch; see _masked_rows). hi never exceeds n."""
         n = int(a.get("n", 0))
         cidx = a.get("cidx")
-        if not cidx or len(cidx) != -(-n // chunk):
+        if not cidx or len(cidx) != -(-n // chunk) or a.get("nonmono"):
             return 0, n
         import bisect
         k0 = max(0, bisect.bisect_right(cidx, t0) - 1)   # last chunk starting ≤ t0
@@ -794,7 +951,9 @@ class ZarrStore:
         change (config-epoch, DESIGN §7.4), so a width that differs from the
         epoch's is logged and the whole batch dropped. Same commit order as
         append: group and arrays first, then the epoch name, the rows written at
-        the COMMITTED n, and one attrs write committing n last."""
+        the COMMITTED n, and one attrs write committing n last. Same order check
+        as append too: scan times that go backwards (inside the batch, or below
+        the committed t1) flag the epoch ``nonmono``; t0/t1 are the min/max."""
         g = self._source(uuid)
         t = np.asarray(t, dtype="f8").ravel()
         x = np.asarray(x, dtype="f8").ravel()
@@ -832,13 +991,14 @@ class ZarrStore:
         n = n0 + k
         ta.resize((n,)); ta[n0:n] = t
         ya.resize((n, m)); ya[n0:n] = Y
-        # ONE metadata write per batch. t0 is stamped once, at the first committed
-        # scan, so ta[0] is never re-read (no chunk-0 decompress — the scalar
+        # ONE metadata write per batch. t0/t1 come from the batch and the committed
+        # attrs, so ta[0] is never re-read (no chunk-0 decompress — the scalar
         # path's mech-#2 fix).
-        upd = {"t1": float(t[-1]), "n": n}
+        upd = {"n": n}
+        upd.update(self._span_attrs(uuid, epoch, eg.attrs, n0, t))
         if n0 == 0:
             upd.update({"schema_version": self.SCHEMA_VERSION, "modality": "trace",
-                        "m": int(m), "t0": float(t[0])})
+                        "m": int(m)})
         cidx = self._chunk_index(hk, eg, n0, _TCHUNK)
         for b in range(-(-n0 // _TCHUNK) * _TCHUNK, n, _TCHUNK):
             cidx.append(float(t[b - n0]))            # first scan of each new t-chunk
@@ -852,7 +1012,8 @@ class ZarrStore:
     @_locked
     def read_raw_trace(self, uuid, t0, t1, local_only: bool = False) -> list:
         """FULL-RES trace scans in [t0,t1] as per-epoch blocks (the axis differs
-        per epoch): list of (times[k], Y[k, m], x[m]). For analysis/replay.
+        per epoch): list of (times[k], Y[k, m], x[m]), each block in time order
+        (a flagged nonmono epoch is masked whole and sorted). For analysis/replay.
         `local_only` is accepted for a uniform store interface (ignored — a raw
         store is always local)."""
         try:
@@ -868,6 +1029,11 @@ class ZarrStore:
             if not a.get("n", 0) or a.get("modality") != "trace":
                 continue
             if a["t1"] < t0 or a["t0"] > t1:
+                continue
+            if a.get("nonmono"):                     # times go backwards: sorted mask
+                tt, yy = self._masked_rows(eg, self._committed_n(a), "y", t0, t1)
+                if len(tt):
+                    out.append((tt, yy, np.asarray(eg["x"][:])))
                 continue
             lo, hi = self._window_slice(a, _TCHUNK, t0, t1)  # see read_raw: bisect the
             t = np.asarray(eg["t"][lo:hi])                 # per-chunk time index
@@ -930,16 +1096,21 @@ class ZarrStore:
         return np.concatenate(xs), np.concatenate(ys)
 
     def _query_epoch(self, eg, a, b, budget):
+        """One epoch's [a, b] envelope within ~budget points. A flagged (nonmono)
+        epoch ignores levels and rolled_n: its sorted masked raw rows (see
+        _masked_rows) go through the raw path's downsample/interleave."""
         n = int(eg.attrs["n"])
         span = max(1e-12, eg.attrs["t1"] - eg.attrs["t0"])
         wc = max(1.0, n * (b - a) / span)            # ~raw samples in the window
+        nonmono = bool(eg.attrs.get("nonmono"))
         levels = int(eg.attrs.get("levels", 0))
         dirty = bool(eg.attrs.get("dirty", False))
         rolled = eg.attrs.get("rolled_n") if dirty else n
         factor = wc / budget
         # finest level that still fits the budget: buckets = wc / F^L <= budget
         # ⟺ L >= log_F(factor) ⟹ ceil; clamp to what the pyramid actually has.
-        lvl = 0 if factor <= 1 else min(levels, math.ceil(math.log(factor) / math.log(_F)))
+        lvl = 0 if factor <= 1 or nonmono else \
+            min(levels, math.ceil(math.log(factor) / math.log(_F)))
 
         def _slice(L):
             """The level-L min/max lanes over [a,b]. Raw (L=0) slices exactly; a
@@ -947,6 +1118,9 @@ class ZarrStore:
             window — bucket times are member MEANS, so a plain searchsorted clip
             shaved up to half a coarse bucket off each edge (the visible span
             shifted with every level switch)."""
+            if L <= 0 and nonmono:
+                t, v = self._masked_rows(eg, n, "v", a, b)
+                return t, v, v
             if L <= 0:
                 lo, hi = self._window_slice(eg.attrs, _CHUNK, a, b)   # cidx bisect —
                 t = np.asarray(eg["t"][lo:hi])       # never the whole O(epoch) array
@@ -963,8 +1137,9 @@ class ZarrStore:
                     np.asarray(eg[f"r{L}_max"][j0:j1]))
 
         if lvl <= 0 or (dirty and rolled is None):
-            # raw: window small enough — or a legacy dirty epoch with no pyramid
-            # watermark, where raw is the only correct answer (heals at next finalize)
+            # raw: window small enough, a flagged epoch, or a legacy dirty epoch with
+            # no pyramid watermark, where raw is the only correct answer (heals at
+            # next finalize)
             tx, mn, mx = _slice(0)
             if len(tx) > budget * 2:                  # raw denser than asked → bucket
                 txd, mn, mx = _downsample(tx, mn, mx, max(2, len(tx) // budget))
