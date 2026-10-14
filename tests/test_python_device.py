@@ -342,6 +342,16 @@ def test_setpoint_non_numeric_bound_is_compile_error():
     assert {s.id for s in desc.sinks} == {"target", "power", "zero"}
 
 
+def test_setpoint_min_above_max_is_compile_error():
+    d = _dev(SINKS_CODE)
+    d.set_option("code", _enum_code(
+        '{"id": "v", "kind": "setpoint", "min": 10, "max": 0}'))
+    desc = d.describe()
+    assert desc.last_error is not None
+    assert "min" in desc.last_error and "max" in desc.last_error
+    assert {s.id for s in desc.sinks} == {"target", "power", "zero"}   # previous kept
+
+
 def test_python_enum_sink_converts_to_proto():
     pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
     from ferrodac.net import convert

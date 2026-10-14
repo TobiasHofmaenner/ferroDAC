@@ -129,25 +129,32 @@ class Sink:
 
 
 def sink_schema_errors(sinks) -> list:
-    """One clear line per sink in ``sinks`` whose ``params`` hold anything but
-    :class:`Param` items (a malformed schema), naming the sink, the offending item
-    and the fix; an empty list when every sink is well-formed. Never raises for a
-    sink-shaped object (it reads ``id`` / ``params`` with getattr)."""
+    """One clear line per sink in ``sinks`` whose ``params`` is malformed, naming
+    the sink, the offending value and the fix; an empty list when every sink is
+    well-formed. ``params`` must be a tuple or list (``None`` counts as no params,
+    which every consumer already treats so) whose items are all :class:`Param`;
+    any other container (a bare Param, a string, a generator, ...) is flagged by
+    its type without being iterated, because every consumer indexes
+    ``params[0]``. It reads ``id`` / ``params`` with getattr, so any sink-shaped
+    object can be checked."""
+    hint = ("declare e.g. params=(Param(<id>, 'str', options=(...)),) for an ENUM "
+            "or params=(Param(<id>, 'float', <unit>, <min>, <max>),) for a SETPOINT")
     out = []
     for s in sinks:
+        sid = getattr(s, "id", "?")
         params = getattr(s, "params", ())
-        try:
-            items = tuple(params or ())
-        except Exception:                     # noqa: BLE001 — not a plain iterable
-            items = (params,)
-        bad = [p for p in items if not isinstance(p, Param)]
-        if not bad:
+        if params is None:
             continue
-        out.append(
-            f"sink {getattr(s, 'id', '?')!r}: params must hold Param items, got "
-            f"{type(bad[0]).__name__} {bad[0]!r} - declare e.g. "
-            f"params=(Param(<id>, 'str', options=(...)),) for an ENUM or "
-            f"params=(Param(<id>, 'float', <unit>, <min>, <max>),) for a SETPOINT")
+        if not isinstance(params, (tuple, list)):
+            out.append(
+                f"sink {sid!r}: params must be a tuple or list of Param items, got "
+                f"{type(params).__name__} {params!r} - {hint}")
+            continue
+        bad = [p for p in params if not isinstance(p, Param)]
+        if bad:
+            out.append(
+                f"sink {sid!r}: params must hold Param items, got "
+                f"{type(bad[0]).__name__} {bad[0]!r} - {hint}")
     return out
 
 

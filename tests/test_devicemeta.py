@@ -85,6 +85,18 @@ def test_sink_schema_check_flags_non_param_params():
     (msg,) = sink_schema_errors([bad, good])
     assert "'x'" in msg and "Param" in msg
     assert sink_schema_errors([good, Sink("z", "z")]) == []
+    # params that is not a tuple/list is malformed too: every consumer indexes
+    # params[0], which a bare Param, a string or a generator does not support
+    # (a string would index to its first character).
+    for params in (Param("x", "str", options=("a",)),       # a bare Param, no tuple
+                   "ab",                                     # a bare string
+                   (Param("x", "str", options=("a",)) for _ in range(1))):  # generator
+        (msg,) = sink_schema_errors([Sink("x", "x", SinkKind.ENUM, params=params), good])
+        assert "'x'" in msg and "tuple or list" in msg and "Param(<id>" in msg
+    # a list of Param items is well-formed, as is None (no params)
+    assert sink_schema_errors(
+        [Sink("w", "w", SinkKind.ENUM, params=[Param("w", "str", options=("a",))]),
+         Sink("n", "n", params=None)]) == []
 
 
 def test_builtin_fake_sinks_pass_the_schema_check():

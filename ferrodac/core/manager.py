@@ -409,8 +409,8 @@ class DeviceManager(QObject):
 
     def _check_sink_schema(self, device) -> None:
         """The sink-schema check run when a device is registered (both add paths):
-        one clear ERROR per declared sink whose params are not Param items
-        (core.device.sink_schema_errors), naming the device and the fix. It does not
+        one clear ERROR per declared sink whose params are not a tuple/list of
+        Param items (core.device.sink_schema_errors), naming the device and the fix. It does not
         refuse the device or raise; the workspace port rebuild and the hub agent each
         skip a descriptor they cannot build or convert, so one malformed driver
         cannot take the other devices' ports or hub announce down with it."""
