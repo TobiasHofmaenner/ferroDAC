@@ -89,8 +89,9 @@ def _feed_with_one_failure(monkeypatch, tmp_path, suffix, when):
     """StoreWriter(chunk=5) fed three batches of 5; one array write to ``suffix``
     fails, either on the very first append (no cached handle yet: the retry is a
     first open) or on the second flush (the retry goes through the cached
-    handle). The failed flush propagates out of feed(); the writer keeps its
-    buffer and retries on the next flush."""
+    handle). The failed flush does not escape feed() (the writer counts it in
+    ``stats()["errors"]``); the writer keeps the samples pending and retries
+    them, here at flush_all()."""
     path = tmp_path / "s"
     st = ZarrStore(path)
     w = StoreWriter(st, chunk=5, flush_interval=1e9)   # flush on count only
@@ -101,16 +102,12 @@ def _feed_with_one_failure(monkeypatch, tmp_path, suffix, when):
     fault = None
     if when == "first":
         fault = flaky_array_setitem(monkeypatch, suffix, times=1)
-    failures = 0
     for i in range(3):
         if when == "later" and i == 1:
             fault = flaky_array_setitem(monkeypatch, suffix, times=1)
-        try:
-            w.feed(readings[5 * i:5 * i + 5])
-        except OSError:
-            failures += 1
-    w.flush_all()
-    assert fault.raised == 1 and failures == 1
+        w.feed(readings[5 * i:5 * i + 5])
+    assert w.flush_all() == []
+    assert fault.raised == 1 and w.stats()["errors"] == 1
     eg = zarr_epoch(path, KEY, w._epoch)
     n = int(eg.attrs["n"])
     assert n == 15
