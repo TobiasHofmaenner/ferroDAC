@@ -31,7 +31,8 @@ there exactly as stamped; a closed scalar epoch gets its final rollup once its
 last samples are flushed. Equal timestamps are legal and roll nothing. A key rolls at
 most ``max_rolls`` times per process; after that, out-of-order readings are
 dropped and counted (``ooo_dropped``). Rolls are counted in ``clock_steps`` and
-logged, nothing else.
+logged, nothing else. A non-finite timestamp is not a sample: it is counted in
+``errors`` (``feed``'s backstop) and never becomes a key's last accepted time.
 
 Grows indefinitely for now (retention config arrives with the search UI). Rollups
 are rebuilt on a coarse cadence so query stays fast without paying O(N) per flush.
@@ -248,8 +249,10 @@ class StoreWriter:
         #                                          absence (a coverage gap) is the one
         #                                          representation of "no data"
         key, t = r.key, float(r.t)
-        ep = self._admit(key, t)
-        if ep is None:
+        if not np.isfinite(t):                   # not a sample: feed() counts it in
+            raise ValueError(f"non-finite timestamp {t!r}")   # errors; checked before
+        ep = self._admit(key, t)                 # _admit so it never becomes a key's
+        if ep is None:                           # last accepted time (t < nan is False)
             return                               # out of order, rolls exhausted
         dq = self._pend.get(key)
         if dq is None:
@@ -346,6 +349,8 @@ class StoreWriter:
             return                               # data; checked before the axis compare
         #                                          so its fallback axis rolls no epoch
         t = float(t)
+        if not np.isfinite(t):                   # as in _ingest: counted, never admitted
+            raise ValueError(f"non-finite timestamp {t!r}")
         ep = self._admit(key, t)                 # before the axis compare: a dropped
         if ep is None:                           # scan leaves the axis state alone
             return

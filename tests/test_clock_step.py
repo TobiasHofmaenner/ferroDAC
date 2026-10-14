@@ -267,3 +267,35 @@ def test_history_skips_partial_readings():
     h = HistoryBuffer()
     h.feed([Reading("d", "p", T0, 1.0, partial=True), Reading("d", "p", T0 + 1, 2.0)])
     assert h.slice("d/p", T0 - 1, T0 + 10) == [(T0 + 1, 2.0, 0)]
+
+
+def test_non_finite_timestamp_never_poisons_the_clock_check(tmp_path):
+    """A NaN (or inf) timestamp is not a sample: it is counted in errors and
+    never persisted, and it does not become the key's last accepted time (t <
+    nan is always False, which would silently disable the roll for good): the
+    reading after it still rolls the epoch on its backward step. Scalar and
+    trace paths alike."""
+    path = tmp_path / "store.zarr"
+    store = ZarrStore(str(path))
+    w = StoreWriter(store, clock=FakeClock())
+    w.feed([Reading("d", "p", T0 + 5.0, 1.0),
+            Reading("d", "p", float("nan"), 2.0),
+            Reading("d", "p", float("inf"), 3.0),
+            Reading("d", "p", T0, 4.0)])
+    x = np.linspace(1.0, 50.0, 8)
+    w.feed([Reading("d", "spec", T0 + 5.0, Trace(x=x, y=np.ones(8))),
+            Reading("d", "spec", float("nan"), Trace(x=x, y=np.ones(8))),
+            Reading("d", "spec", T0, Trace(x=x, y=2 * np.ones(8)))])
+    assert w.flush_all() == []
+    st = w.stats()
+    assert st["errors"] == 3 and st["clock_steps"] == 2 and st["ooo_dropped"] == 0
+    eps = _raw_epochs(path, "d/p")
+    assert list(eps) == [w._epoch, f"{w._epoch}-c1"]
+    assert eps[w._epoch][1].tolist() == [T0 + 5.0]
+    assert eps[f"{w._epoch}-c1"][1].tolist() == [T0]
+    t, v = store.read_raw("d/p", T0 - 1, T0 + 10)
+    assert t.tolist() == [T0, T0 + 5.0] and v.tolist() == [4.0, 1.0]
+    teps = _raw_epochs(path, "d/spec")
+    assert list(teps) == [f"{w._epoch}__t0", f"{w._epoch}-c1__t0"]
+    assert sum(len(b[0]) for b in store.read_raw_trace("d/spec", T0 - 1, T0 + 10)) == 2
+    w.stop()
