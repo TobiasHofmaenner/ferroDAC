@@ -17,7 +17,7 @@ import time
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
-from qtpy.QtCore import QByteArray, QSettings, Qt, QTimer, Signal
+from qtpy.QtCore import QByteArray, QSettings, QStandardPaths, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QIcon, QPalette
 from qtpy.QtWidgets import (
     QApplication,
@@ -82,6 +82,16 @@ def _editor_args(command: str, path: str) -> list:
     if "{file}" in command or "{path}" in command:
         return [a.replace("{file}", path).replace("{path}", path) for a in parts]
     return parts + [path]
+
+
+def _extensions_root() -> str:
+    """Where installed extensions live: ``<AppConfigLocation>/extensions``, or
+    ``~/.ferrodac/extensions`` when Qt reports no config location. Shared by main()
+    (the launch-time ExtensionManager) and MainWindow._ensure_ext_manager (the
+    fallback when main() could not build one), so both use the same directory."""
+    cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
+    return (os.path.join(cfg, "extensions") if cfg else
+            os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions"))
 
 
 # The control API binds this port by default (stable address for a connector); overridable
@@ -947,17 +957,25 @@ class MainWindow(QMainWindow):
             QSettings("ferroDAC", "ferroDAC").setValue("hub/autoconnect", True)
 
     def _ensure_ext_manager(self):
+        """The injected ExtensionManager, or — when main() could not build one — a
+        fresh one over _extensions_root(), built once and kept."""
         if self._extensions is None:
             from ..extensions import ExtensionManager
-            cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
-            root = (os.path.join(cfg, "extensions") if cfg else
-                    os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions"))
-            self._extensions = ExtensionManager(root)
+            self._extensions = ExtensionManager(_extensions_root())
         return self._extensions
 
     def _open_extensions(self):
-        from .extensions_view import ExtensionsDialog
-        ExtensionsDialog(self._ensure_ext_manager(), self).exec()
+        # a menu slot: a failure building the manager/dialog becomes a warning box,
+        # never an exception escaping into the Qt event loop.
+        try:
+            from .extensions_view import ExtensionsDialog
+            dlg = ExtensionsDialog(self._ensure_ext_manager(), self)
+        except Exception as exc:                    # noqa: BLE001
+            logging.getLogger("ferrodac").warning("extensions dialog failed", exc_info=True)
+            QMessageBox.warning(self, "Extensions unavailable",
+                                f"Could not open the extensions manager:\n{exc}")
+            return
+        dlg.exec()
 
     def _open_hub(self):
         if not self.hub.available:
@@ -3676,9 +3694,7 @@ def main(argv=None) -> int:
     ext_mgr = None
     try:
         from ..extensions import ExtensionManager
-        ext_root = os.path.join(cfg, "extensions") if cfg else \
-            os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions")
-        ext_mgr = ExtensionManager(ext_root)
+        ext_mgr = ExtensionManager(_extensions_root())
         ext_mgr.load_enabled()
     except Exception as exc:                        # noqa: BLE001
         log.warning("extension loading failed: %s", exc)

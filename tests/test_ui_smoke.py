@@ -63,6 +63,54 @@ def test_mainwindow_constructs(qapp):
 
 
 @pytest.mark.ui
+def test_ensure_ext_manager_without_injected_manager(qapp):
+    """With no ExtensionManager injected (main() failed to build one), the Extensions
+    menu builds its own under <AppConfigLocation>/extensions. Regression: this path
+    raised NameError (QStandardPaths was never imported at module level in app.py).
+    The repo conftest points XDG_CONFIG_HOME at a tempdir, so nothing real is touched."""
+    import os
+    from qtpy.QtCore import QStandardPaths
+    from ferrodac.extensions import ExtensionManager
+    w = _mainwindow(qapp)                           # extensions=None (the default)
+    try:
+        assert w._extensions is None
+        mgr = w._ensure_ext_manager()
+        assert isinstance(mgr, ExtensionManager)
+        cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
+        assert cfg
+        assert mgr.root == os.path.join(cfg, "extensions")
+        assert w._ensure_ext_manager() is mgr       # built once, then reused
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_open_extensions_warns_instead_of_raising(qapp, monkeypatch):
+    """A failure building the extension manager / dialog surfaces as a warning box,
+    not an exception escaping the menu slot."""
+    import ferrodac.ui.app as app_mod
+    warned = []
+
+    class _Box:
+        @staticmethod
+        def warning(parent, title, text):
+            warned.append((title, text))
+
+    def _boom():
+        raise OSError("config dir unreadable")
+
+    w = _mainwindow(qapp)
+    try:
+        monkeypatch.setattr(app_mod, "QMessageBox", _Box)
+        monkeypatch.setattr(w, "_ensure_ext_manager", _boom)
+        w._open_extensions()                        # must not raise
+        assert len(warned) == 1
+        assert "config dir unreadable" in warned[0][1]
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
 def test_control_api_port_helpers(qapp, monkeypatch):
     """The CONFIGURED bind-port (env/setting/default) and the RUNNING-port getter are
     DISTINCT methods (an earlier same-name collision made the getter return the config)."""
