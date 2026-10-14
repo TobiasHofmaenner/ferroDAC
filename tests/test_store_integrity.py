@@ -14,6 +14,12 @@ to a full read when the index length does not match ``n``.
 The last section pins that finalize_rollups reads the full raw chunks below the
 committed ``n`` (which no append or repair ever rewrites) with the store lock
 released, and that this changes neither its result nor its snapshot (SI-11).
+
+The non-monotonic section (SI-6) pins that an epoch whose timestamps go backwards
+(a clock step, a late backfill, a legacy epoch written before the check existed)
+is FLAGGED ('nonmono'), never refused: append, apply_chunk, finalize_rollups,
+coverage and scan_nonmonotonic detect it, t0/t1 hold its min/max, and every reader
+returns exactly the sorted rows of its window.
 """
 
 import math
@@ -725,3 +731,249 @@ def test_finalize_thread_concurrent_with_appends(tmp_path):
     t_all = BASE + np.arange(n, dtype="f8") * 0.5
     _assert_rollups(path, t_all, 1.0 + np.arange(n, dtype="f8"), n)
     assert zarr_epoch(path, KEY, "s1").attrs["dirty"] is False
+
+
+# -- non-monotonic epochs: flagged, never refused, read sorted (SI-6) -----------
+def _sorted_window(t, v, a, b):
+    """The brute-force answer for an epoch whose times go backwards: every row
+    with a <= t <= b, in time order (stable, so equal stamps keep row order)."""
+    sel = np.flatnonzero((t >= a) & (t <= b))
+    order = np.argsort(t[sel], kind="stable")
+    return t[sel][order], v[sel][order]
+
+
+def _sorted_split(t):
+    """coverage() of one epoch holding ``t``: the gap split of its SORTED times."""
+    return [(float(s), float(e))
+            for s, e in zarrstore._split_intervals(np.sort(t), zarrstore._GAP_K)]
+
+
+def _assert_reads_exact(reader, t, v, seed=6, windows=50):
+    """read_raw over ``windows`` random windows equals the sorted brute-force
+    mask; query's finite x never goes backwards (raw and downsampled); coverage
+    is the split of the sorted times."""
+    rng = np.random.default_rng(seed)
+    for _ in range(windows):
+        a, b = np.sort(rng.uniform(t.min() - 5.0, t.max() + 5.0, 2))
+        et, ev = _sorted_window(t, v, a, b)
+        rt, rv = reader.read_raw(KEY, a, b)
+        np.testing.assert_array_equal(rt, et, err_msg=f"{(a, b)}")
+        np.testing.assert_array_equal(rv, ev, err_msg=f"{(a, b)}")
+    rt, rv = reader.read_raw(KEY, t.min() - 1.0, t.max() + 1.0)
+    np.testing.assert_array_equal(rt, np.sort(t, kind="stable"))
+    for max_points in (10 * len(t), 20):              # raw slice, then bucketed
+        qx, _ = reader.query(KEY, t.min() - 1.0, t.max() + 1.0, max_points=max_points)
+        fx = qx[np.isfinite(qx)]
+        assert len(fx) and np.all(np.diff(fx) >= 0), max_points
+    assert reader.coverage(KEY) == _sorted_split(t)
+
+
+def _legacy_nonmono(path, rows=3000, step=1500.0, key=KEY):
+    """A scalar epoch 's1' whose clock stepped back ``step`` s two thirds in,
+    written through raw zarr the way a store before SI-6 left it: rows committed
+    with n, t0/t1 the FIRST/LAST rows (not min/max), a valid chunk index, no
+    flag. Returns (t, v)."""
+    st = ZarrStore(path)
+    st.add_source(key)
+    t = BASE + np.arange(rows, dtype="f8")
+    t[2 * rows // 3:] -= step
+    v = 1.0 + np.arange(rows, dtype="f8")
+    g = zarr.open_group(store=str(path), mode="a")[ZarrStore._gname(key)]
+    eg = g.require_group("s1")
+    for name, data in (("t", t), ("v", v)):
+        eg.create_array(name, shape=(rows,), chunks=(C,), dtype="f8")
+        eg[name][:] = data
+    eg.update_attributes({"n": rows, "t0": float(t[0]), "t1": float(t[-1]),
+                          "dirty": True, "cidx": [float(x) for x in t[::C]]})
+    g.attrs["epochs"] = ["s1"]
+    return t, v
+
+
+@pytest.mark.parametrize("blocks", [[(0, 100), (50, 150), (200, 250)],
+                                    [(0, 100), (200, 250), (50, 150)]],
+                         ids=["overlap", "late-backfill"])
+def test_out_of_order_append_flags_and_reads_exact(tmp_path, blocks):
+    """Three appends whose times overlap or go back (``late-backfill`` ends on
+    the backward block, so its LAST sample is not its maximum). The epoch is
+    flagged, t0/t1 are its min/max, and every reader (the writer, a read-only
+    reopen) returns exactly the sorted rows, before and after finalize."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    parts = [BASE + np.arange(lo, hi, dtype="f8") for lo, hi in blocks]
+    t = np.concatenate(parts)
+    v = 1.0 + np.arange(len(t), dtype="f8")          # unique per row
+    i = 0
+    for p in parts:
+        st.append(KEY, p, v[i:i + len(p)], epoch="s1")   # never raises
+        i += len(p)
+    for phase in ("appended", "finalized"):
+        if phase == "finalized":
+            st.finalize_rollups(KEY, "s1")
+            assert zarr_epoch(path, KEY, "s1").attrs["levels"] == 0
+        a = zarr_epoch(path, KEY, "s1").attrs
+        assert a["nonmono"] is True, phase
+        assert (a["t0"], a["t1"]) == (t.min(), t.max()), phase
+        assert int(a["n"]) == len(t)
+        for reader in (st, ZarrStore(path, mode="r")):
+            _assert_reads_exact(reader, t, v)
+
+
+def test_in_order_epoch_is_not_flagged(tmp_path):
+    """Equal stamps (within a batch and across appends) are not a step back:
+    the epoch stays unflagged and t0/t1 are its first/last rows as before."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    st.append(KEY, BASE + np.array([0.0, 1.0, 1.0, 2.0]), np.arange(4.0), epoch="s1")
+    st.append(KEY, BASE + np.array([2.0, 3.0]), np.arange(2.0), epoch="s1")
+    st.finalize_rollups(KEY, "s1")
+    assert ZarrStore(path).coverage(KEY) == [(BASE, BASE + 3.0)]
+    a = zarr_epoch(path, KEY, "s1").attrs
+    assert "nonmono" not in a
+    assert (a["t0"], a["t1"]) == (BASE, BASE + 3.0)
+
+
+def test_legacy_nonmonotonic_epoch_flagged_by_finalize(tmp_path):
+    """An epoch written before SI-6 with a backward clock step (no flag, t1 =
+    its last row) is flagged by the next finalize, which builds no pyramid
+    (levels 0), caches the split of the sorted times and repairs t0/t1 to the
+    min/max. Every read is then exact, including the window past the old t1."""
+    path = tmp_path / "s"
+    t, v = _legacy_nonmono(path)
+    assert t[-1] < t.max()                          # the old t1 hid the top 500 s
+    st = ZarrStore(path)                            # a new process
+    st.finalize_rollups(KEY, "s1")
+    a = zarr_epoch(path, KEY, "s1").attrs
+    assert a["nonmono"] is True
+    assert a["levels"] == 0
+    assert a["rolled_n"] == len(t) and a["dirty"] is False
+    assert [tuple(iv) for iv in a["intervals"]] == _sorted_split(t)
+    assert (a["t0"], a["t1"]) == (t.min(), t.max())
+    for reader in (st, ZarrStore(path, mode="r")):
+        _assert_reads_exact(reader, t, v)
+    rt, rv = st.read_raw(KEY, t[-1] + 0.5, t.max())  # past the legacy t1
+    np.testing.assert_array_equal(rt, np.sort(t[t > t[-1]]))
+
+
+def test_coverage_flags_legacy_nonmonotonic_epoch_best_effort(tmp_path):
+    """coverage()'s full re-split of a legacy epoch detects the step back: a
+    read-only opener cannot write the flag but still answers from the sorted
+    times (and reads exactly); a writable opener writes the flag and min/max."""
+    path = tmp_path / "s"
+    t, v = _legacy_nonmono(path)
+    ro = ZarrStore(path, mode="r")
+    assert ro.coverage(KEY) == _sorted_split(t)     # no raise on the failed write
+    assert "nonmono" not in zarr_epoch(path, KEY, "s1").attrs
+    st = ZarrStore(path)
+    assert st.coverage(KEY) == _sorted_split(t)
+    a = zarr_epoch(path, KEY, "s1").attrs
+    assert a["nonmono"] is True and (a["t0"], a["t1"]) == (t.min(), t.max())
+    _assert_reads_exact(ZarrStore(path, mode="r"), t, v)
+
+
+def test_scan_nonmonotonic_flags_legacy_epochs(tmp_path):
+    """The explicit maintenance scan flags every epoch (scalar or trace) whose
+    committed times go backwards, repairs its t0/t1, leaves ordered epochs
+    alone, reports progress per epoch, and finds nothing on a second pass."""
+    path = tmp_path / "s"
+    t, v = _legacy_nonmono(path)
+    st = ZarrStore(path)
+    st.add_source("ok")
+    st.append("ok", BASE + np.arange(10.0), np.arange(10.0), epoch="s1")
+    st.add_source("rga/scan", dtype="trace")
+    ts = BASE + np.arange(6, dtype="f8")
+    st.append_traces("rga/scan", ts, np.arange(3.0), np.ones((6, 3)), epoch="e__t0")
+    tr = zarr_epoch(path, "rga/scan", "e__t0")
+    tr["t"][:] = ts[[0, 1, 2, 5, 3, 4]]             # a legacy scan written late
+    tr.update_attributes({"t1": float(ts[4])})
+
+    st = ZarrStore(path)
+    seen = []
+    assert st.scan_nonmonotonic(progress=lambda i, n: seen.append((i, n))) == 2
+    assert seen == [(1, 3), (2, 3), (3, 3)]
+    a = zarr_epoch(path, KEY, "s1").attrs
+    assert a["nonmono"] is True and (a["t0"], a["t1"]) == (t.min(), t.max())
+    a = zarr_epoch(path, "rga/scan", "e__t0").attrs
+    assert a["nonmono"] is True and a["t1"] == ts[5]
+    assert "nonmono" not in zarr_epoch(path, "ok", "s1").attrs
+    assert st.scan_nonmonotonic() == 0
+    _assert_reads_exact(st, t, v)
+
+
+@pytest.mark.parametrize("chunk", [60, 1000], ids=["across-pushes", "within-push"])
+def test_apply_chunk_nonmonotonic_does_not_raise_and_sync_continues(tmp_path, chunk):
+    """A local epoch whose clock stepped back (rewritten through raw zarr: no
+    flag) syncs without the hub raising, so the next epoch syncs too, and the
+    hub flags its copy. ``chunk=60`` puts the step at a push boundary (caught
+    by t.min() < the committed t1), ``1000`` inside one push (caught by the
+    batch's own diff)."""
+    lp = tmp_path / "local"
+    local = ZarrStore(lp)
+    local.add_source(KEY)
+    t1 = BASE + np.arange(100, dtype="f8")
+    v1 = 1.0 + np.arange(100, dtype="f8")
+    t2 = BASE + 1000.0 + np.arange(50, dtype="f8")
+    v2 = 500.0 + np.arange(50, dtype="f8")
+    local.append(KEY, t1, v1, epoch="s1")
+    local.append(KEY, t2, v2, epoch="s2")
+    bad = t1.copy()
+    bad[60:] -= 30.0                                 # clock stepped back 30 s at row 60
+    zarr_epoch(lp, KEY, "s1")["t"][:] = bad          # n, t0/t1 untouched, no flag
+
+    local = ZarrStore(lp)
+    hub = ZarrStore(tmp_path / "hub")
+    assert SyncEngine(local, LocalTransport(hub), chunk=chunk).sync_once() == 150
+    assert hub.epoch_lengths() == local.epoch_lengths() == {(KEY, "s1"): 100,
+                                                            (KEY, "s2"): 50}
+    assert zarr_epoch(tmp_path / "hub", KEY, "s1").attrs["nonmono"] is True
+    assert "nonmono" not in zarr_epoch(tmp_path / "hub", KEY, "s2").attrs
+    et, ev = _sorted_window(np.concatenate([bad, t2]), np.concatenate([v1, v2]),
+                            0.0, 1e12)
+    ht, hv = hub.read_raw(KEY, 0.0, 1e12)
+    np.testing.assert_array_equal(ht, et)
+    np.testing.assert_array_equal(hv, ev)
+
+
+def test_flagged_trace_epoch_read_raw_trace_exact(tmp_path):
+    """Trace epochs: a late single scan (append_trace, caught against the
+    committed t1) and a batch with a step back inside it (append_traces) flag
+    their epochs with t0/t1 as min/max; read_raw_trace returns every scan in a
+    window, sorted, with its own row of Y."""
+    path = tmp_path / "s"
+    src = "rga/scan"
+    st = ZarrStore(path)
+    st.add_source(src, dtype="trace")
+    x = np.arange(4.0)
+    t_a = BASE + np.array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 4.5, 10, 11, 12, 13, 14, 7.25])
+    t_b = BASE + 100.0 + np.array([0, 1, 2, 3, 1.5, 4, 5, 2.5])
+    y_a = (1.0 + np.arange(len(t_a)))[:, None] * np.ones(4)   # unique per scan
+    y_b = (100.0 + np.arange(len(t_b)))[:, None] * np.ones(4)
+    st.append_traces(src, t_a[:10], x, y_a[:10], epoch="e__t0")
+    for i in range(10, len(t_a)):
+        st.append_trace(src, t_a[i], x, y_a[i], epoch="e__t0")
+    st.append_traces(src, t_b, x, y_b, epoch="e__t1")
+    ref = {"e__t0": (t_a, y_a), "e__t1": (t_b, y_b)}
+    for ep, (te, _) in ref.items():
+        a = zarr_epoch(path, src, ep).attrs
+        assert a["nonmono"] is True, ep
+        assert (a["t0"], a["t1"]) == (te.min(), te.max()), ep
+    rng = np.random.default_rng(7)
+    windows = [(BASE - 1.0, BASE + 200.0), (BASE + 9.5, BASE + 14.0),
+               (BASE + 101.0, BASE + 103.0)]
+    windows += [tuple(np.sort(rng.uniform(BASE - 2.0, BASE + 106.0, 2))) for _ in range(40)]
+    for reader in (st, ZarrStore(path, mode="r")):
+        for a, b in windows:
+            got = {}
+            for bt, by, bx in reader.read_raw_trace(src, a, b):
+                np.testing.assert_array_equal(bx, x)
+                ep = "e__t0" if bt[0] < BASE + 50.0 else "e__t1"
+                got[ep] = (bt, by)
+            for ep, (te, ye) in ref.items():
+                et, ey = _sorted_window(te, ye, a, b)
+                if not len(et):
+                    assert ep not in got, (ep, a, b)
+                    continue
+                bt, by = got[ep]
+                np.testing.assert_array_equal(bt, et, err_msg=f"{ep} {(a, b)}")
+                np.testing.assert_array_equal(by, ey, err_msg=f"{ep} {(a, b)}")
