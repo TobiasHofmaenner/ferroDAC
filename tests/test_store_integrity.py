@@ -20,6 +20,11 @@ The non-monotonic section (SI-6) pins that an epoch whose timestamps go backward
 is FLAGGED ('nonmono'), never refused: append, apply_chunk, finalize_rollups,
 coverage and scan_nonmonotonic detect it, t0/t1 hold its min/max, and every reader
 returns exactly the sorted rows of its window.
+
+The epoch-index section (SI-10) pins the per-source in-memory index of the epoch
+attrs: a windowed read opens only the epochs it overlaps (and none just to filter
+them), epochs are read in time order, and the index a store maintains on its own
+writes equals what a cold reopen loads from disk.
 """
 
 import math
@@ -1046,3 +1051,258 @@ def test_flagged_trace_epoch_read_raw_trace_exact(tmp_path):
                 bt, by = got[ep]
                 np.testing.assert_array_equal(bt, et, err_msg=f"{ep} {(a, b)}")
                 np.testing.assert_array_equal(by, ey, err_msg=f"{ep} {(a, b)}")
+
+
+# -- the per-source epoch metadata index (SI-10) --------------------------------
+TR = "rga/scan"
+
+
+def _epochs(path, count=50, rows=600):
+    """A store with ``count`` scalar epochs 's0', 's1', ... of ``rows`` samples
+    at 1 s, 300 s apart. Returns (st, ts, vs), the times and values per epoch."""
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    ts, vs = [], []
+    for i in range(count):
+        t = BASE + i * (rows + 300.0) + np.arange(rows, dtype="f8")
+        v = 1.0 + i * rows + np.arange(rows, dtype="f8")
+        st.append(KEY, t, v, epoch=f"s{i}")
+        ts.append(t)
+        vs.append(v)
+    return st, ts, vs
+
+
+def _log_opens(monkeypatch):
+    """Patch ``zarr.Group.__getitem__`` to log the store path of every group or
+    array it opens."""
+    opened = []
+    real = zarr.Group.__getitem__
+
+    def __getitem__(self, key):
+        opened.append(f"{self.path}/{key}".lstrip("/"))
+        return real(self, key)
+
+    monkeypatch.setattr(zarr.Group, "__getitem__", __getitem__)
+    return opened
+
+
+def test_narrow_query_opens_only_overlapping_epochs(monkeypatch, tmp_path):
+    """50 epochs, a narrow window inside the last one. Once the source's index
+    is loaded (the warm-up), query and read_raw each open at most 3 groups or
+    arrays, all of that one epoch, where they used to open every listed epoch
+    group to filter on its attrs. The writer holds the epoch's array handles; a
+    reopened store (a new process) opens its arrays fresh."""
+    path = tmp_path / "s"
+    writer, ts, vs = _epochs(path)
+    t, v = ts[-1], vs[-1]
+    last = f"{ZarrStore._gname(KEY)}/s49"
+    for name, st in (("writer", writer), ("reopened", ZarrStore(path))):
+        st.query(KEY, t[10], t[20])                # warm-up: loads the index
+        st.read_raw(KEY, t[10], t[20])
+        opened = _log_opens(monkeypatch)
+        qx, qy = st.query(KEY, t[100], t[130])
+        q_opens = list(opened)
+        opened.clear()
+        rt, rv = st.read_raw(KEY, t[100], t[130])
+        r_opens = list(opened)
+        monkeypatch.undo()
+
+        assert len(q_opens) <= 3 and len(r_opens) <= 3, (name, q_opens, r_opens)
+        assert all(p == last or p.startswith(last + "/") for p in q_opens + r_opens), name
+        np.testing.assert_array_equal(rt, t[100:131])
+        np.testing.assert_array_equal(rv, v[100:131])
+        np.testing.assert_array_equal(qx, t[100:131])   # raw: the window is narrow
+        np.testing.assert_array_equal(qy, v[100:131])
+
+
+def _raw_epoch(path, key, epoch, t, v, **attrs):
+    """Write one scalar epoch through raw zarr, the way an older version of the
+    store left it: committed n, t0/t1 the first/last rows, a valid chunk index,
+    plus ``attrs``; the epoch name is appended to the source's list."""
+    g = zarr.open_group(store=str(path), mode="a")[ZarrStore._gname(key)]
+    eg = g.require_group(epoch)
+    for name, data in (("t", t), ("v", v)):
+        eg.create_array(name, shape=(len(data),), chunks=(C,), dtype="f8")
+        eg[name][:] = data
+    eg.update_attributes({"n": len(t), "t0": float(t[0]), "t1": float(t[-1]),
+                          "cidx": [float(x) for x in t[::C]], **attrs})
+    g.attrs["epochs"] = list(g.attrs["epochs"]) + [epoch]
+
+
+def test_epoch_index_tracks_append_and_finalize(tmp_path):
+    """The warm store loads its index early and then writes: appends, new
+    epochs (a pin-like one holding older data), trace scans, finalize, a
+    backward append (the nonmono flag), the coverage migration of a legacy
+    epoch with no cached intervals and the scan_nonmonotonic flag of a legacy
+    finalized one. After each phase its query, read_raw, read_raw_trace, has
+    and coverage (100 random windows over the run) and the index itself equal a
+    cold ZarrStore(root)'s, which loads everything from disk."""
+    path = tmp_path / "s"
+    rng = np.random.default_rng(10)
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    st.add_source(TR, dtype="trace")
+    t_l1 = BASE - 30_000.0 + np.arange(2000, dtype="f8")          # legacy, clean,
+    _raw_epoch(path, KEY, "L1", t_l1, np.cos(t_l1), dirty=False, levels=0)  # no intervals
+    t_l2 = BASE - 20_000.0 + np.arange(2000, dtype="f8")
+    t_l2[1500:] -= 800.0                                          # legacy, finalized,
+    _raw_epoch(path, KEY, "L2", t_l2, np.sin(t_l2), dirty=False, levels=0,   # unflagged
+               rolled_n=2000, intervals=[[float(t_l2[0]), float(t_l2[-1])]])
+    st = ZarrStore(path)                           # a new process over the legacy store
+    clock = [BASE]
+
+    def scalar(epoch, rows, back=0.0, at=None):
+        t0 = (clock[0] if at is None else at) - back
+        t = t0 + np.arange(rows, dtype="f8")
+        if at is None:
+            clock[0] = max(clock[0], float(t[-1]) + 1.0)
+        st.append(KEY, t, rng.normal(size=rows), epoch=epoch)
+
+    def scans(epoch, k, width):
+        t = clock[0] + np.arange(k, dtype="f8")
+        clock[0] = float(t[-1]) + 1.0
+        st.append_traces(TR, t, np.arange(float(width)), rng.normal(size=(k, width)),
+                         epoch=epoch)
+
+    def check(windows):
+        cold = ZarrStore(path)
+        for key in (KEY, TR, "nope"):
+            assert st.has(key) == cold.has(key), key
+            assert st.coverage(key) == cold.coverage(key), key
+        lo, hi = BASE - 31_000.0, clock[0] + 10.0
+        for i in range(windows):                   # widths log-uniform, 1 s .. all
+            width = 10.0 ** rng.uniform(0.0, np.log10(hi - lo))
+            a = rng.uniform(lo - 0.5 * width, hi - 0.5 * width)
+            b = a + width
+            mp = (2000, 40)[i % 2]                 # raw-ish, then through the pyramid
+            wx, wy = st.query(KEY, a, b, max_points=mp)
+            cx, cy = cold.query(KEY, a, b, max_points=mp)
+            np.testing.assert_array_equal(wx, cx, err_msg=f"{(a, b, mp)}")
+            np.testing.assert_array_equal(wy, cy, err_msg=f"{(a, b, mp)}")
+            for w, c in zip(st.read_raw(KEY, a, b), cold.read_raw(KEY, a, b), strict=True):
+                np.testing.assert_array_equal(w, c, err_msg=f"{(a, b)}")
+            wb, cb = st.read_raw_trace(TR, a, b), cold.read_raw_trace(TR, a, b)
+            assert len(wb) == len(cb)
+            for w, c in zip(wb, cb, strict=True):
+                for wa, ca in zip(w, c, strict=True):
+                    np.testing.assert_array_equal(wa, ca)
+        for key in (KEY, TR):                      # the maintained index == a cold load
+            assert st._epoch_index(key) == cold._epoch_index(key), key
+
+    check(10)                                      # loads the warm index; migrates L1
+    assert "intervals" in st._epoch_index(KEY)["L1"]
+    scalar("s1", 3000)
+    scans("e__t0", 5, 4)
+    check(15)
+    st.finalize_rollups(KEY, "s1")
+    scalar("s1", 200)                              # dirty again, past rolled_n
+    clock[0] += 5000.0                             # a recording gap
+    scalar("s2", 1500)                             # a new epoch, index already loaded
+    scans("e__t1", 3, 6)                           # a new trace epoch (axis change)
+    scalar("pin-1", 400, at=BASE - 10_000.0)       # older data in a newer epoch
+    check(25)
+    scalar("s2", 100, back=50.0)                   # goes back: flags s2 nonmono
+    assert st._epoch_index(KEY)["s2"].get("nonmono") is True
+    assert st.scan_nonmonotonic() == 1             # flags legacy L2
+    check(25)
+    st.finalize_rollups(KEY)                       # every epoch
+    scans("e__t1", 2, 6)
+    scalar("s2", 300)
+    check(25)
+
+
+@pytest.mark.parametrize("finalized", [False, True])
+def test_query_x_time_ordered_across_epochs(tmp_path, finalized):
+    """An epoch holding OLDER data created after a newer one (the way a pin
+    does): query stitches epochs in time order, so its finite x never goes
+    backwards (raw and through the pyramid), and read_raw_trace returns its
+    per-epoch blocks in time order too; for the writer and a reopen alike."""
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    new = BASE + 10_000.0 + np.arange(3000, dtype="f8")
+    old = BASE + np.arange(3000, dtype="f8")
+    st.append(KEY, new, np.sin(new), epoch="s1")
+    st.append(KEY, old, np.cos(old), epoch="pin-1")
+    st.add_source(TR, dtype="trace")
+    st.append_traces(TR, new[:5], np.arange(3.0), np.ones((5, 3)), epoch="e__t0")
+    st.append_traces(TR, old[:5], np.arange(4.0), np.ones((5, 4)), epoch="e__pin")
+    if finalized:
+        st.finalize_rollups(KEY)
+    for reader in (st, ZarrStore(path, mode="r")):
+        for max_points in (10_000, 100):
+            qx, _ = reader.query(KEY, old[0] - 1.0, new[-1] + 1.0, max_points=max_points)
+            fx = qx[np.isfinite(qx)]
+            assert len(fx) and np.all(np.diff(fx) >= 0), max_points
+            assert fx[0] <= old[-1] and fx[-1] >= new[0]   # both epochs present
+        rt, _ = reader.read_raw(KEY, old[0], new[-1])
+        np.testing.assert_array_equal(rt, np.concatenate([old, new]))
+        starts = [b[0][0] for b in reader.read_raw_trace(TR, 0.0, 1e12)]
+        assert starts == [old[0], new[0]]
+
+
+def test_index_skips_missing_epoch_group(tmp_path):
+    """A dangling epoch name listed between two real epochs (a crash in the old
+    name-before-group order) is not in the index: every reader answers from the
+    real epochs with no KeyError. A later append to that name creates its group
+    and commits; the warm index picks it up in its listed place, as a cold
+    reopen does."""
+    path = tmp_path / "s"
+    st, t, v = _filled(path)
+    t2 = t[-1] + 1000.0 + np.arange(100, dtype="f8")
+    v2 = 5000.0 + np.arange(100, dtype="f8")
+    st.append(KEY, t2, v2, epoch="s2")
+    g = zarr.open_group(store=str(path), mode="a")[ZarrStore._gname(KEY)]
+    g.attrs["epochs"] = ["s1", "ghost", "s2"]
+
+    st = ZarrStore(path)
+    assert list(st._epoch_index(KEY)) == ["s1", "s2"]
+    assert st.has(KEY)
+    assert st.coverage(KEY) == [(t[0], t[-1]), (t2[0], t2[-1])]
+    rt, rv = st.read_raw(KEY, 0.0, 1e12)
+    np.testing.assert_array_equal(rt, np.concatenate([t, t2]))
+    np.testing.assert_array_equal(rv, np.concatenate([v, v2]))
+    qx, _ = st.query(KEY, 0.0, 1e12, max_points=10_000)
+    np.testing.assert_array_equal(qx[np.isfinite(qx)], np.concatenate([t, t2]))
+    assert st.read_raw_trace(KEY, 0.0, 1e12) == []
+
+    t3 = t2[-1] + 1000.0 + np.arange(50, dtype="f8")
+    st.append(KEY, t3, np.ones(50), epoch="ghost")
+    rt, _ = st.read_raw(KEY, 0.0, 1e12)
+    np.testing.assert_array_equal(rt, np.concatenate([t, t2, t3]))
+    cold = ZarrStore(path)
+    assert list(st._epoch_index(KEY)) == ["s1", "ghost", "s2"]
+    assert st._epoch_index(KEY) == cold._epoch_index(KEY)
+    assert st.coverage(KEY) == cold.coverage(KEY)
+
+
+@pytest.mark.parametrize("persisted", [False, True], ids=["not-persisted", "persisted"])
+def test_epoch_index_after_failed_commit_matches_disk(monkeypatch, tmp_path, persisted):
+    """A commit (the epoch attrs write) fails with the index loaded, either
+    before anything reached disk or after the doc was saved (a failing fsync).
+    The warm index must not keep a guess: it answers what a cold reopen loads
+    from disk (n 1000, or 1100 when the commit persisted)."""
+    path = tmp_path / "s"
+    st, t, v = _filled(path)
+    assert st.has(KEY)                             # loads the index
+    t2 = t[-1] + 0.5 + np.arange(100, dtype="f8") * 0.5
+    real = zarr.Group.update_attributes
+
+    def update_attributes(g, new_attributes):
+        if new_attributes.get("n") == 1100:
+            if persisted:
+                real(g, new_attributes)
+            raise OSError(5, "I/O error")
+        return real(g, new_attributes)
+
+    monkeypatch.setattr(zarr.Group, "update_attributes", update_attributes)
+    with pytest.raises(OSError):
+        st.append(KEY, t2, 2000.0 + np.arange(100, dtype="f8"), epoch="s1")
+    monkeypatch.undo()
+
+    cold = ZarrStore(path)
+    assert st._epoch_index(KEY) == cold._epoch_index(KEY)
+    assert st._epoch_index(KEY)["s1"]["n"] == (1100 if persisted else 1000)
+    for w, c in zip(st.read_raw(KEY, 0.0, 1e12), cold.read_raw(KEY, 0.0, 1e12), strict=True):
+        np.testing.assert_array_equal(w, c)
+    assert st.coverage(KEY) == cold.coverage(KEY)
