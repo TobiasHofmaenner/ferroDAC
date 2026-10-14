@@ -23,6 +23,16 @@ a failure rewrites the same cells). Pending data is bounded per source
 and counted). Nothing a store failure raises reaches the bus pump: failures are
 logged at a limited rate and counted in ``stats()``.
 
+Each stored epoch keeps non-decreasing times (the store's fast reads rely on
+it). A reading stamped strictly before the last one accepted for its key (a
+wall-clock step back, or a remote agent's clock) rolls that key to a new epoch,
+``<session epoch>-c<k>`` (traces: ``<that>__t<gen>``), and the source continues
+there exactly as stamped; a closed scalar epoch gets its final rollup once its
+last samples are flushed. Equal timestamps are legal and roll nothing. A key rolls at
+most ``max_rolls`` times per process; after that, out-of-order readings are
+dropped and counted (``ooo_dropped``). Rolls are counted in ``clock_steps`` and
+logged, nothing else.
+
 Grows indefinitely for now (retention config arrives with the search UI). Rollups
 are rebuilt on a coarse cadence so query stays fast without paying O(N) per flush.
 Qt-free.
@@ -52,12 +62,14 @@ _ROLLUP_EVERY = 50_000  # rebuild an epoch's rollup pyramid every N new samples
 _MAX_PENDING = 500_000  # unflushed scalar samples kept per source (store failing)
 _MAX_PENDING_SCANS = 256  # unflushed trace scans kept per source (store failing)
 _BACKOFF_MAX = 30.0     # seconds: cap of the per-source retry backoff (1, 2, 4 … s)
+_MAX_ROLLS = 32         # clock-step epoch rolls per key per process, then drop + count
 
 
 class StoreWriter:
     def __init__(self, store, chunk=_CHUNK, flush_interval=_INTERVAL,
                  rollup_every=_ROLLUP_EVERY, *, clock=time.monotonic,
-                 max_pending=_MAX_PENDING, max_pending_scans=_MAX_PENDING_SCANS):
+                 max_pending=_MAX_PENDING, max_pending_scans=_MAX_PENDING_SCANS,
+                 max_rolls=_MAX_ROLLS):
         self.store = store
         self._chunk = chunk
         self._interval = flush_interval
@@ -65,6 +77,7 @@ class StoreWriter:
         self._clock = clock             # monotonic seconds: flush age + retry backoff
         self._max_pending = max(1, int(max_pending))
         self._max_scans = max(1, int(max_pending_scans))
+        self._max_rolls = max(0, int(max_rolls))
         # Pending (unflushed) data, per source key, oldest first. A scalar segment is
         # [epoch, deque(t), deque(v)]: a key's samples go to its last segment while
         # the epoch is unchanged, so a flush writes each segment to ITS epoch. A
@@ -79,14 +92,22 @@ class StoreWriter:
         self._since_rollup: dict = {}   # (key, epoch) -> samples appended since rollup
         self._trace_x: dict = {}        # key -> last axis seen (for epoch rolling)
         self._trace_gen: dict = {}      # key -> axis generation (epoch suffix)
+        # Clock-step policy (_admit): a key's epoch is self._epoch until a reading
+        # stamped before its last accepted one rolls it to f"{self._epoch}-c{k}".
+        self._last_t: dict = {}         # key -> t of its last accepted reading
+        self._key_epoch: dict = {}      # key -> its epoch once rolled (else self._epoch)
+        self._rolls: dict = {}          # key -> clock-step rolls so far (<= max_rolls)
+        self._closing: set = set()      # (key, epoch) closed by a roll, still pending:
+        #                                 rollup queued once its last segment lands
+        self._ooo_keys: set = set()     # keys whose out-of-order drops were logged
         self._device_records: dict = {}  # device_id -> merged provenance snapshot (pushed
         #                                  from the GUI thread; captured at flush time)
         self._device_written: dict = {}  # device_id -> last snapshot persisted (to diff)
         # Counters for stats(). errors: failed store appends plus readings feed()
         # could not ingest; dropped: samples/scans discarded by the pending cap;
         # skipped_failed: failed readings not persisted (status != 0, or a trace
-        # scan with no finite value). clock_steps and ooo_dropped are reserved for
-        # a clock-step policy in _ingest; nothing increments them yet.
+        # scan with no finite value); clock_steps: epoch rolls on a backward clock
+        # step; ooo_dropped: out-of-order readings dropped once a key's rolls ran out.
         self.errors = 0
         self.dropped = 0
         self.skipped_failed = 0
@@ -112,7 +133,8 @@ class StoreWriter:
         self._rollup_stop = False
         self._rollup_thread = None
         # one epoch per app session, so a restart leaves a real coverage gap (the
-        # resolver breaks the line there) instead of bridging stop→resume.
+        # resolver breaks the line there) instead of bridging stop→resume. A key
+        # that rolls on a clock step continues in "<this>-c<k>" (_key_epoch).
         self._epoch = "s%d" % int(time.time())
 
     # -- device provenance (snapshot pushed from the GUI thread) -------------
@@ -225,7 +247,10 @@ class StoreWriter:
         #                                          `v` poisons min/max rollup buckets —
         #                                          absence (a coverage gap) is the one
         #                                          representation of "no data"
-        key, t, ep = r.key, float(r.t), self._epoch
+        key, t = r.key, float(r.t)
+        ep = self._admit(key, t)
+        if ep is None:
+            return                               # out of order, rolls exhausted
         dq = self._pend.get(key)
         if dq is None:
             dq = self._pend[key] = deque()
@@ -250,7 +275,7 @@ class StoreWriter:
                       "samples; dropping the oldest until it recovers", key, self._max_pending)
         self.dropped += over
         while over > 0:
-            _ep, tb, vb = dq[0]
+            ep, tb, vb = dq[0]
             k = min(over, len(tb))
             for _ in range(k):
                 tb.popleft()
@@ -258,7 +283,58 @@ class StoreWriter:
             over -= k
             if not tb:
                 dq.popleft()
+                self._segment_done(key, ep)
         return self._max_pending
+
+    def _admit(self, key, t):
+        """The clock-step policy: the epoch a reading of ``key`` stamped ``t``
+        goes to, or None to drop it. Call only for a reading that passed the
+        failed/non-finite filters. ``t`` strictly before the key's last accepted
+        time rolls the key to a new epoch (while it has rolls left: one more
+        clock_steps, a warning with the step, the closed epoch queued for its
+        final rollup) or, with no rolls left, is dropped (one more ooo_dropped,
+        logged at a limited rate). An accepted reading becomes the key's last."""
+        last = self._last_t.get(key)
+        if last is not None and t < last:
+            k = self._rolls.get(key, 0)
+            if k >= self._max_rolls:
+                self.ooo_dropped += 1
+                if key not in self._ooo_keys or self.ooo_dropped % 1000 == 0:
+                    self._ooo_keys.add(key)
+                    log.warning("store writer: %r stepped back %.3f s after %d epoch "
+                                "roll(s); dropping its out-of-order readings (x%d in all)",
+                                key, last - t, k, self.ooo_dropped)
+                return None
+            k += 1
+            self._rolls[key] = k
+            old = self._key_epoch.get(key, self._epoch)
+            new = self._key_epoch[key] = f"{self._epoch}-c{k}"
+            self.clock_steps += 1
+            log.warning("store writer: the clock of %r stepped back %.3f s; continuing "
+                        "it in epoch %r (roll %d of %d)", key, last - t, new, k,
+                        self._max_rolls)
+            self._close_epoch(key, old)
+        self._last_t[key] = t
+        return self._key_epoch.get(key, self._epoch)
+
+    def _close_epoch(self, key, ep) -> None:
+        """``key`` left scalar epoch ``ep`` for good: queue its final rollup now
+        if nothing of it is pending, else once its pending segment is written
+        (_segment_done). An epoch never written (or a trace key's) has none."""
+        dq = self._pend.get(key)
+        if dq and any(seg[0] == ep for seg in dq):
+            self._closing.add((key, ep))
+        elif (key, ep) in self._written:
+            self._queue_rollup((key, ep))
+
+    def _segment_done(self, key, ep) -> None:
+        """``key``'s pending segment of ``ep`` left the deque (written, or dropped
+        by the cap). A closed epoch has no other segment, so it is complete:
+        queue its final rollup if any of it was written."""
+        if (key, ep) in self._closing:
+            self._closing.discard((key, ep))
+            if (key, ep) in self._written:
+                self._queue_rollup((key, ep))
 
     def _feed_trace(self, key, t, trace, now) -> None:
         x = np.asarray(trace.x, dtype="f8")
@@ -269,6 +345,10 @@ class StoreWriter:
             self.skipped_failed += 1             # a failed sweep (no finite bin) is not
             return                               # data; checked before the axis compare
         #                                          so its fallback axis rolls no epoch
+        t = float(t)
+        ep = self._admit(key, t)                 # before the axis compare: a dropped
+        if ep is None:                           # scan leaves the axis state alone
+            return
         last = self._trace_x.get(key)
         # A new config-epoch ONLY on a MEANINGFUL axis change (shape, or values
         # beyond tolerance). Real instruments (RGA) jitter the swept axis by tiny
@@ -281,7 +361,7 @@ class StoreWriter:
         dq = self._tpend.get(key)
         if dq is None:
             dq = self._tpend[key] = deque()
-        dq.append((f"{self._epoch}__t{self._trace_gen[key]}", float(t), x, y))
+        dq.append((f"{ep}__t{self._trace_gen[key]}", t, x, y))
         if len(dq) > self._max_scans:            # only while its appends keep failing
             if key not in self._dropping:
                 self._dropping.add(key)
@@ -341,6 +421,7 @@ class StoreWriter:
                 return False
             dq.popleft()
             self._wrote(key, ep, len(tb))
+            self._segment_done(key, ep)
         self._oldest.pop(key, None)
         self._recovered(key)
         return True
