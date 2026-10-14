@@ -102,6 +102,39 @@ def test_read_back_wins_over_the_commanded_value():
     assert dev._sink_values["sem_voltage"] == 1180.0
 
 
+class _DeadReadbackLink(_Link):
+    """A link whose port dies between the ACK and the read-back: the read-back
+    query raises the OSError (SerialException) a vanished port gives."""
+
+    def __init__(self, *args, dead: str, **kw):
+        super().__init__(*args, **kw)
+        self._dead = dead
+
+    def query(self, mnemonic, *args, **kw):
+        if mnemonic == self._dead:
+            raise OSError("port vanished")
+        return super().query(mnemonic, *args, **kw)
+
+
+def test_readback_error_after_ack_still_completes_the_command():
+    """The ACK was received, so the command is done even when the read-back dies on
+    the port: the writer is released (not left waiting in 'sending' until it times
+    out), the sink shows the ACKed value and is re-announced, and the OSError still
+    reaches the poll loop."""
+    dev = _dev()
+    w = _Writer(dev, "filament", True)
+    _wait_queued(dev)
+    fake = _fake(FIE=0)
+    dev._link = _DeadReadbackLink(fake, PORT, 19200, dead="FIE")
+    with pytest.raises(OSError, match="port vanished"):
+        dev._service_writes()                            # the poll thread's turn
+    w.join()                                             # well before _ACK_TIMEOUT
+    assert w.error is None
+    assert dev._sink_values["filament"] is True          # ACKed
+    assert dev.take_sink_dirty()
+    assert fake.sent == ["FIE ,1"]                       # the read-back never got out
+
+
 def test_nak_keeps_real_state_and_raises():
     dev = _dev()
     dev._sink_values["filament"] = True                  # the instrument's real state

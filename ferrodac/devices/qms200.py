@@ -697,10 +697,12 @@ class QMS200Device(BaseDevice):
         A command no longer 'queued' (withdrawn by its timed-out writer) is skipped.
         On the ACK the sink takes the value, then its read-back (best effort; the
         instrument's answer wins), the sink is marked dirty (the app re-announces) and
-        the writer is released. A refused command (NAK / no reply) fails with that
-        error, its sink keeps the real state, and the link is dropped: the rest stay
-        queued for the reopened link (whose reopen reads the state back); the failed
-        one is not retried."""
+        the writer is released. The ACK makes the command done: a port error raised
+        by the read-back (OSError / SerialException) still marks the sink dirty and
+        the command done and releases the writer, then propagates to the poll loop.
+        A refused command (NAK / no reply) fails with that error, its sink keeps the
+        real state, and the link is dropped: the rest stay queued for the reopened
+        link (whose reopen reads the state back); the failed one is not retried."""
         while self._link is not None:
             with self._q_lock:
                 if not self._write_q:
@@ -720,10 +722,12 @@ class QMS200Device(BaseDevice):
                 self._drop_link(str(exc))
                 break
             self._sink_values[cmd.sink_id] = cmd.value     # ACKed
-            self._readback_control(cmd.sink_id)
-            self._mark_sink_dirty()
-            cmd.state = "done"
-            cmd.done.set()
+            try:
+                self._readback_control(cmd.sink_id)
+            finally:                                      # ACKed: done even if the
+                self._mark_sink_dirty()                   # read-back dies on the port
+                cmd.state = "done"
+                cmd.done.set()
 
     def _fail_pending(self, why: str) -> None:
         """Fail every control still queued ('<why> — control not sent'), releasing its
