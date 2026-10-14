@@ -6,16 +6,18 @@ one SETPOINT sink, injected straight into the manager's active set; its ``_write
 replaced by a recorder. The first write blocks on a gate (and the test waits until it
 is inside it), so the writes that follow are all pending together.
 
-The failure-surfacing tests (DW-2) make ``_write`` raise: a failed op is logged by the
-'manager' logger, signalled once per throttle window (device_op_failed) and folded into
-the device descriptor's last_error until the same sink's next successful write.
+The failure-surfacing tests (DW-2) make ``_write`` (or an option's ``_on_option``) raise:
+a failed op is logged by the 'manager' logger, signalled once per throttle window
+(device_op_failed) and folded into the device descriptor's last_error until the same
+sink's (or option's) next success, whichever path made it: a UI write, a saved-output
+restore or a *_sync verb.
 """
 import logging
 import threading
 import time
 
 from ferrodac.core.base import BaseDevice
-from ferrodac.core.device import Interface, Sink, SinkKind, Source
+from ferrodac.core.device import Interface, Option, Sink, SinkKind, Source
 from ferrodac.core.manager import DeviceManager
 
 
@@ -345,24 +347,25 @@ def test_op_error_summary_names_the_newest_and_counts_the_rest():
     assert dev.describe().last_error is None
 
 
+class _Cfg(_Dev):
+    """An async_config device with one text option, 'host', whose change raises
+    RuntimeError('host unreachable') while ``refuse`` is true."""
+    async_config = True
+
+    def __init__(self):
+        BaseDevice.__init__(self, "cfg:1", "Cfg", Interface(kind="sim"),
+                            options=[Option("host", "Host", kind="text")])
+        self.refuse = True
+
+    def _on_option(self, key, value):
+        if self.refuse:
+            raise RuntimeError("host unreachable")
+
+
 def test_async_option_failure_is_reported_and_cleared(qapp):
     """An async_config option change that raises (run on the device lane) is signalled
     as 'option <key>' and shown in last_error; a later success of the same key clears
     it."""
-    from ferrodac.core.device import Option
-
-    class _Cfg(_Dev):
-        async_config = True
-
-        def __init__(self):
-            BaseDevice.__init__(self, "cfg:1", "Cfg", Interface(kind="sim"),
-                                options=[Option("host", "Host", kind="text")])
-            self.refuse = True
-
-        def _on_option(self, key, value):
-            if self.refuse:
-                raise RuntimeError("host unreachable")
-
     mgr = DeviceManager([], engine=None, registry=None)
     dev = _Cfg()
     mgr._active[dev.instance_id] = dev
@@ -405,6 +408,71 @@ def test_remote_write_failure_is_shown_locally(qapp):
         assert fired == [(iid, "write sp", "current 1 A out of range")]
         fail[0] = False
         assert mgr.write_sync(iid, "sp", 2.0) == (True, "")
+        assert mgr.descriptor(iid).last_error is None
+    finally:
+        mgr.stop()
+
+
+def test_remote_option_failure_is_shown_locally(qapp):
+    """set_option_sync (the hub's remote config / API path) returns (False, why) for an
+    option change that raises, notes it on the descriptor and reports it on the GUI
+    thread once; its next success returns (True, ''), clears the note and refreshes
+    the views (active/available_changed, marshalled home). The test drains those
+    queued signals before the manager stops, so none is left for a later test."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Cfg()
+    iid = dev.instance_id
+    mgr._active[iid] = dev
+    fired: list = []
+    mgr.device_op_failed.connect(lambda *a: fired.append(a))
+
+    def _off_gui(value):
+        out: list = []
+        t = threading.Thread(
+            target=lambda: out.append(mgr.set_option_sync(iid, "host", value)))
+        t.start()
+        t.join(5)
+        return out
+
+    try:
+        assert _off_gui("a") == [(False, "host unreachable")]
+        assert mgr.descriptor(iid).last_error == "option host failed: host unreachable"
+        _spin(qapp, lambda: False, timeout=0.2)
+        assert fired == [(iid, "option host", "host unreachable")]
+
+        dev.refuse = False
+        refreshed: list = []
+        mgr.active_changed.connect(lambda: refreshed.append("active"))
+        mgr.available_changed.connect(lambda: refreshed.append("available"))
+        assert _off_gui("b") == [(True, "")]
+        assert mgr.descriptor(iid).last_error is None
+        assert _spin(qapp, lambda: {"active", "available"} <= set(refreshed))
+        assert len(fired) == 1
+    finally:
+        mgr.stop()
+
+
+def test_saved_output_write_clears_the_sink_error(qapp):
+    """apply_saved_outputs writes like a UI write as far as last_error goes: a saved
+    value that lands clears the failure an earlier write to that sink left."""
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Dev()
+    iid = dev.instance_id
+    fail = _failing(dev)
+    mgr._active[iid] = dev
+    fired: list = []
+    mgr.device_op_failed.connect(lambda *a: fired.append(a))
+    try:
+        mgr.write(iid, "sp", 1.0)
+        assert _spin(qapp, lambda: fired)
+        assert "out of range" in (mgr.descriptor(iid).last_error or "")
+
+        fail[0] = False
+        mgr._saved_outputs[mgr._saved_key(dev, iid)] = {"sp": 2.0}
+        results: list = []
+        mgr.apply_saved_outputs(iid, on_result=results.append)
+        assert _spin(qapp, lambda: results)
+        assert results == [[("sp", True, "")]]
         assert mgr.descriptor(iid).last_error is None
     finally:
         mgr.stop()

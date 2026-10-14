@@ -254,6 +254,12 @@ class DeviceManager(QObject):
         secrets: SecretStore | None = None,
     ):
         super().__init__(parent)
+        # The manager's own (GUI) thread, the one that built it (it is never moved).
+        # _emit_gui compares thread idents, not self.thread(): PySide ties the QThread
+        # wrapper that call returns to this manager, and managers freed together by
+        # the cyclic GC were seen to delete the GUI thread's QThread object with it
+        # (Qt's next plugin load then segfaults).
+        self._home_ident = threading.get_ident()
         self._discoverable = [d for d in drivers if getattr(d, "discoverable", False)]
         self._available: dict[str, Device] = {}
         self._active: dict[str, Device] = {}
@@ -292,10 +298,11 @@ class DeviceManager(QObject):
 
     def _emit_gui(self, sig) -> None:
         """Emit a public signal FROM ANY THREAD, delivered on the manager's own
-        thread. On the manager's thread it's a plain synchronous emit (no timing
-        change for local callers); from a foreign thread it trampolines through
-        the queued ``_marshal`` — the *_sync verbs' road home (see _marshal)."""
-        if QThread.currentThread() is self.thread():
+        thread. On the manager's thread (``_home_ident``) it's a plain synchronous
+        emit (no timing change for local callers); from a foreign thread it
+        trampolines through the queued ``_marshal`` — the *_sync verbs' road home
+        (see _marshal)."""
+        if threading.get_ident() == self._home_ident:
             sig.emit()
         else:
             self._marshal.emit(sig)
@@ -830,7 +837,9 @@ class DeviceManager(QObject):
         """Write this device's saved outputs (saved_outputs(), limited to ``sink_ids``
         when given) as ONE op on the device's lane, after the work already queued for
         it, sequentially in that order. Every write is attempted; a failure does not
-        stop the later ones. On the GUI thread when done:
+        stop the later ones. Each sink's outcome is noted on the device like a UI
+        write's (_run_write): a failure goes into its descriptor's last_error, a
+        success clears that sink's earlier failure. On the GUI thread when done:
         emit active_changed (and provenance_changed if the device re-declared a σ
         model), drop the successfully written ids (a failed one stays pending, so it
         can be retried or discarded), then call ``on_result([(sink_id, ok, msg)])``.
@@ -853,8 +862,11 @@ class DeviceManager(QObject):
                 try:
                     device.write(sid, value)
                 except Exception as exc:        # noqa: BLE001 — reported per sink
-                    results.append((sid, False, str(exc) or type(exc).__name__))
+                    msg = str(exc) or type(exc).__name__
+                    _note_op_error(device, f"sink:{sid}", msg)
+                    results.append((sid, False, msg))
                 else:
+                    _note_op_error(device, f"sink:{sid}", None)
                     results.append((sid, True, ""))
 
         def _finished(_op):
