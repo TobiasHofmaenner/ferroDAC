@@ -21,10 +21,24 @@ are deleted by PySide's QCoreApplication teardown, where destroying a chart's
 graphics items drops Python references that re-enter widget and QGraphicsScene
 teardown mid-destruction (SIGSEGV); with them gone the run exits through normal
 finalisation (atexit handlers, coverage data, the real exit status).
+
+Selection: a test that uses a Qt fixture (qapp, make_window, control_surface) is
+marked `ui` at collection, before -m selection, so the Qt-free gates (-m "not ui",
+incl. Windows) never run it whatever its own marks say.
+
+Temp dirs: for the session, tempfile's default directory is under pytest's basetemp,
+so the ad-hoc tempfile.mkdtemp() dirs tests make are pruned with it (pytest keeps the
+3 most recent runs); the XDG config dir made at import is removed at unconfigure.
+
+Strict skips: with FERRODAC_STRICT_SKIPS=1 (set in CI) a test or module skipped
+because pytest.importorskip could not import a locked dependency fails the session —
+in a `uv sync`-ed environment that is a broken install, not an optional feature.
 """
 
 import gc
 import os
+import re
+import shutil
 import sys
 import tempfile
 
@@ -42,7 +56,9 @@ os.environ.setdefault("QT_API", "pyside6")
 # source mid-test — the race that made test_chart_dimensional_routing_gate_and_migration
 # fail whenever the config dir held a persisted def (deterministic in isolation on a dev
 # machine, order-sensitive in-suite once any earlier test had persisted one).
-os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="ferrodac-test-xdg-")
+# Removed in pytest_unconfigure.
+_XDG_DIR = tempfile.mkdtemp(prefix="ferrodac-test-xdg-")
+os.environ["XDG_CONFIG_HOME"] = _XDG_DIR
 
 # Isolate the home directory the same way: os.path.expanduser("~") reads HOME on
 # POSIX and USERPROFILE on Windows, and the code under test writes below it (the
@@ -231,3 +247,97 @@ def _dispose_leftover_windows():
            if _is_test_window(w) and shiboken6.getCppPointer(w)[0] not in before]
     for w in new:
         _dispose_window(w)
+
+
+# -- selection: Qt-fixture tests are `ui` ------------------------------------------
+# Fixtures that build or need the QApplication (control_surface: tests/conftest.py).
+_QT_FIXTURES = frozenset({"qapp", "make_window", "control_surface"})
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_collection_modifyitems(items):
+    """Mark every test that uses a Qt fixture `ui`. tryfirst: the mark plugin's -m
+    deselection runs in this same hook and must see the marker."""
+    for item in items:
+        if (_QT_FIXTURES.intersection(getattr(item, "fixturenames", ()))
+                and item.get_closest_marker("ui") is None):
+            item.add_marker(pytest.mark.ui)
+
+
+# -- temp dirs ---------------------------------------------------------------------
+@pytest.fixture(scope="session", autouse=True)
+def _tempfile_under_basetemp(tmp_path_factory):
+    """Point tempfile's default directory (tempfile.tempdir) at basetemp/tempfile for
+    the session: mkdtemp()/mkstemp()/TemporaryDirectory() without an explicit dir —
+    in tests and in the code under test — land there and are pruned with the
+    basetemp by pytest's retention instead of piling up in the system temp dir.
+    Restores the previous value at session end."""
+    saved = tempfile.tempdir
+    tempfile.tempdir = str(tmp_path_factory.mktemp("tempfile", numbered=False))
+    try:
+        yield
+    finally:
+        tempfile.tempdir = saved
+
+
+def pytest_unconfigure(config):
+    """Remove the session's XDG config dir (made at import, above)."""
+    shutil.rmtree(_XDG_DIR, ignore_errors=True)
+
+
+# -- FERRODAC_STRICT_SKIPS: a skipped locked import fails the session -------------
+# importorskip targets that are NOT locked dependencies (absent from uv.lock), so
+# skipping on them is expected even under FERRODAC_STRICT_SKIPS. Every other module
+# a "could not import" skip names is treated as locked.
+_OPTIONAL_IMPORTS = frozenset({"xarray"})          # test_plugin_sdk's dataset export
+# pytest.importorskip's reason: "could not import 'mod': <error>" (the report text
+# carries pytest's "Skipped: " prefix).
+_IMPORT_SKIP = re.compile(r"(?:Skipped: )?could not import (['\"])(?P<mod>.+?)\1")
+_strict_skip_hits = []                             # (nodeid, reason) per offending skip
+
+
+def _locked_import_skip(reason):
+    """The module an importorskip skip reason names when it is a locked dependency
+    (any module outside _OPTIONAL_IMPORTS), else None. Skips that are not import
+    failures (platform skips such as the Windows docs_* e2e skip, explicit
+    pytest.skip calls, minversion skips) give None."""
+    m = _IMPORT_SKIP.match(reason)
+    if m is None:
+        return None
+    mod = m.group("mod")
+    return None if mod.split(".")[0] in _OPTIONAL_IMPORTS else mod
+
+
+def _note_strict_skip(report):
+    if os.environ.get("FERRODAC_STRICT_SKIPS") != "1":
+        return
+    if not report.skipped or hasattr(report, "wasxfail"):
+        return
+    if isinstance(report.longrepr, tuple):          # (path, lineno, reason)
+        reason = str(report.longrepr[2])
+        if _locked_import_skip(reason) is not None:
+            _strict_skip_hits.append((report.nodeid, reason))
+
+
+def pytest_runtest_logreport(report):
+    _note_strict_skip(report)                       # importorskip in a test
+
+
+def pytest_collectreport(report):
+    _note_strict_skip(report)                       # module-level importorskip
+
+
+def pytest_sessionfinish(session):
+    """A skipped locked import fails an otherwise green run (exit status 1)."""
+    if _strict_skip_hits and session.exitstatus in (pytest.ExitCode.OK,
+                                                    pytest.ExitCode.NO_TESTS_COLLECTED):
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+
+
+def pytest_terminal_summary(terminalreporter):
+    if _strict_skip_hits:
+        terminalreporter.section(
+            "FERRODAC_STRICT_SKIPS: locked dependencies could not be imported",
+            red=True)
+        for nodeid, reason in _strict_skip_hits:
+            terminalreporter.line(f"{nodeid}: {reason}")

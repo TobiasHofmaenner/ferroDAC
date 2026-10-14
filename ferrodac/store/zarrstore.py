@@ -33,6 +33,9 @@ _TOP = 512           # build levels until the top tier has <= this many buckets
 # read-modify-write every flush — audit mechanism #2). Chunk size is fixed at
 # array creation, so this applies to new epochs; existing stores keep theirs.
 _CHUNK = 1 << 14     # raw array chunk (~16k samples)
+# Trace epoch time-array chunk (scans per t chunk): sizes the trace 't' array, the
+# per-chunk time index ('cidx') and the windowed trace read — all three must agree.
+_TCHUNK = 4096
 
 # Gap/coverage algebra + display decimation live in the shared policy modules
 # (DESIGN §22 I-10) — one implementation for the store, RAM tier, and resolver.
@@ -611,7 +614,7 @@ class ZarrStore:
             eg = g.require_group(epoch)
             if "y" not in eg:                        # first scan: arrays + axis
                 first = True
-                eg.create_array("t", shape=(0,), chunks=(4096,), dtype="f8")
+                eg.create_array("t", shape=(0,), chunks=(_TCHUNK,), dtype="f8")
                 eg.create_array("y", shape=(0, m), chunks=(256, m), dtype="f8")
                 self._put(eg, "x", x)
             ta, ya = eg["t"], eg["y"]
@@ -631,7 +634,7 @@ class ZarrStore:
                         "m": int(m), "t0": float(t)})
         elif n0 == 0:                                # arrays existed but were empty
             upd["t0"] = float(t)
-        if n0 % 4096 == 0:                           # first scan of a new t-chunk →
+        if n0 % _TCHUNK == 0:                        # first scan of a new t-chunk →
             cidx = self._chunk_index(hk, eg)         # extend the per-chunk time index
             cidx.append(float(t))
             upd["cidx"] = list(cidx)
@@ -656,7 +659,7 @@ class ZarrStore:
                 continue
             if a["t1"] < t0 or a["t0"] > t1:
                 continue
-            lo, hi = self._window_slice(a, 4096, t0, t1)   # see read_raw: bisect the
+            lo, hi = self._window_slice(a, _TCHUNK, t0, t1)  # see read_raw: bisect the
             t = np.asarray(eg["t"][lo:hi])                 # per-chunk time index
             i0 = lo + int(np.searchsorted(t, t0, side="left"))
             i1 = lo + int(np.searchsorted(t, t1, side="right"))

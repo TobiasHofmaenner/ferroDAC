@@ -1,17 +1,200 @@
-"""The test harness keeps a run off the developer's real machine state: the app's
-settings store, the home directory and everything under it (Documents, the
-spectral-library cache) are redirected into the session tmp dir by the root
-conftest, and every settings access goes through app_settings() so that redirect
-reaches it on every platform (a QSettings built from the organisation/application
-names alone always opens the native store: the Windows registry, the macOS plist)."""
+"""The test harness itself (the repo-root conftest).
+
+- A test that uses a Qt fixture is `ui`-marked before -m selection runs, so the
+  Qt-free gates (-m "not ui", incl. the Windows job) never build a QApplication.
+- tempfile's default directory points under pytest's basetemp, so ad-hoc
+  mkdtemp() dirs are pruned with it instead of piling up in the system temp dir;
+  the import-time XDG config dir is removed at unconfigure.
+- FERRODAC_STRICT_SKIPS=1 fails the session when a locked dependency could not be
+  imported (pytest.importorskip), so a broken install is not a run of silent skips.
+
+- The app's settings store, the home directory and everything under it are
+  redirected into the session tmp dir, and every settings access goes through
+  app_settings() so that redirect reaches it on every platform.
+"""
+
 import os
 import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+from pathlib import Path
 
 import pytest
 
-_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ROOT = Path(__file__).resolve().parents[1]
+_ROOT = str(ROOT)                      # the same root, for the isolation checks below
+
+# Fixtures that build or need the QApplication (root conftest + tests/conftest).
+QT_FIXTURES = {"qapp", "make_window", "control_surface"}
 
 
+def _root_conftest(config):
+    """The repo-root conftest module as pytest registered it. Importing it by name
+    would get whichever conftest pytest imported last (they are all `conftest`)."""
+    want = ROOT / "conftest.py"
+    for plugin in config.pluginmanager.get_plugins():
+        f = getattr(plugin, "__file__", None)
+        if f and Path(f).resolve() == want:
+            return plugin
+    raise LookupError(f"{want} is not a registered plugin")
+
+
+def test_selected_qt_tests_are_ui_marked(request):
+    unmarked = [item.nodeid for item in request.session.items
+                if QT_FIXTURES.intersection(getattr(item, "fixturenames", ()))
+                and item.get_closest_marker("ui") is None]
+    assert not unmarked, f"Qt-fixture tests without the ui marker: {unmarked}"
+
+
+class _Item:
+    """The slice of a pytest Item the collection hook touches."""
+
+    def __init__(self, *fixturenames, marked=False):
+        self.fixturenames = list(fixturenames)
+        self.marks = [pytest.mark.ui.mark] if marked else []
+
+    def add_marker(self, marker):
+        self.marks.append(getattr(marker, "mark", marker))
+
+    def get_closest_marker(self, name):
+        return next((m for m in self.marks if m.name == name), None)
+
+
+def test_collection_hook_ui_marks_every_qt_fixture_user(request):
+    hook = _root_conftest(request.config).pytest_collection_modifyitems
+    qapp_only = _Item("qapp")
+    window = _Item("make_window", "qapp", "tmp_path")
+    surface = _Item("control_surface", "make_window", "qapp")
+    plain = _Item("tmp_path", "monkeypatch")
+    already = _Item("qapp", marked=True)
+    hook(items=[qapp_only, window, surface, plain, already])
+    for item in (qapp_only, window, surface, already):
+        assert [m.name for m in item.marks] == ["ui"]     # marked once, not twice
+    assert plain.marks == []
+
+
+def test_mkdtemp_is_routed_under_basetemp(tmp_path_factory):
+    base = tmp_path_factory.getbasetemp().resolve()
+    d = Path(tempfile.mkdtemp()).resolve()
+    assert d.is_relative_to(base), (d, base)
+    fd, f = tempfile.mkstemp()
+    os.close(fd)
+    assert Path(f).resolve().is_relative_to(base), (f, base)
+
+
+def test_strict_skip_reason_matcher(request):
+    match = _root_conftest(request.config)._locked_import_skip
+    # pytest.importorskip's reason, as the report carries it ("Skipped: " prefixed)
+    # and bare: locked dependencies (and the committed contract stubs) are flagged
+    for mod in ("grpc", "qtpy", "qtpy.QtWebEngineWidgets", "serial", "segno",
+                "ferrodac_contract.v1.data_plane_pb2"):
+        reason = f"could not import {mod!r}: No module named {mod.split('.')[0]!r}"
+        assert match(reason) == mod
+        assert match("Skipped: " + reason) == mod
+    # the optional (unlocked) module is not
+    assert match("could not import 'xarray': No module named 'xarray'") is None
+    assert match("Skipped: could not import 'xarray.core': boom") is None
+    # nor are skips that are not import failures: the Windows docs_* e2e skip, a
+    # platform skip, a version skip
+    assert match("Skipped: the collab relay e2e leaks non-daemon asyncio executor "
+                 "threads that hang process exit on the Windows runner; covered on "
+                 "Linux") is None
+    assert match("Skipped: POSIX only") is None
+    assert match("module 'grpc' has __version__ '1.0', required is: '2.0'") is None
+
+
+_PROBE = textwrap.dedent('''
+    import os
+
+    import pytest
+
+
+    def test_qt(qapp):                      # deselected by -m "not ui"
+        pass
+
+
+    def test_locked_dep_missing():
+        with open(os.environ["PROBE_OUT"], "w") as f:
+            f.write(os.environ["XDG_CONFIG_HOME"])
+        pytest.importorskip("ferrodac_probe_missing_dep")
+
+
+    def test_optional_dep_missing():
+        pytest.skip("could not import 'xarray': No module named 'xarray'")
+
+
+    def test_platform_skip():
+        pytest.skip("POSIX only")
+''')
+
+_PROBE_MODULE_SKIP = textwrap.dedent('''
+    import pytest
+
+    pytest.importorskip("ferrodac_probe_missing_module_level")
+
+
+    def test_never_collected():
+        pass
+''')
+
+
+def _run_probe(tmp_path, strict):
+    """Run pytest in a subprocess over two probe files, with the root conftest
+    loaded as a plugin (-p conftest)."""
+    (tmp_path / "probe").mkdir()
+    (tmp_path / "probe" / "test_probe.py").write_text(_PROBE)
+    (tmp_path / "probe" / "test_probe_module.py").write_text(_PROBE_MODULE_SKIP)
+    out = tmp_path / "xdg.txt"
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("FERRODAC_STRICT_SKIPS", "PYTEST_ADDOPTS")}
+    env.update(PYTHONPATH=str(ROOT), PROBE_OUT=str(out))
+    if strict:
+        env["FERRODAC_STRICT_SKIPS"] = "1"
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "conftest", "-p", "no:cacheprovider",
+         "-W", "ignore::pytest.PytestUnknownMarkWarning", "-m", "not ui", "-rs",
+         f"--basetemp={tmp_path / 'bt'}", str(tmp_path / "probe")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    return proc, (out.read_text() if out.exists() else "")
+
+
+def _strict_section(log):
+    """The lines of the FERRODAC_STRICT_SKIPS terminal-summary section ('' if none);
+    it ends at the next '=====' section rule (the -rs short summary follows it)."""
+    lines = log.splitlines()
+    start = next((i for i, ln in enumerate(lines)
+                  if ln.startswith("=") and "FERRODAC_STRICT_SKIPS" in ln), None)
+    if start is None:
+        return ""
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].startswith("=")), len(lines))
+    return "\n".join(lines[start + 1:end])
+
+
+def test_strict_skips_fail_the_session_on_a_locked_import(tmp_path):
+    proc, xdg = _run_probe(tmp_path, strict=True)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
+    assert "1 deselected" in log, log                     # the qapp test, ui-marked
+    summary = _strict_section(log)
+    assert "ferrodac_probe_missing_dep" in summary, log
+    assert "ferrodac_probe_missing_module_level" in summary, log
+    assert "xarray" not in summary and "POSIX only" not in summary, log
+    assert xdg and not os.path.exists(xdg), log           # XDG dir removed at exit
+
+
+def test_without_strict_skips_import_skips_stay_skips(tmp_path):
+    proc, xdg = _run_probe(tmp_path, strict=False)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.OK, log
+    assert _strict_section(log) == "", log
+    assert "1 deselected" in log, log
+    assert xdg and not os.path.exists(xdg), log
+
+
+# -- isolation of settings and home (STQ-16) -------------------------------------
 def _under(path, root) -> bool:
     p = os.path.normcase(os.path.realpath(str(path)))
     r = os.path.normcase(os.path.realpath(str(root)))

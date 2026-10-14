@@ -12,7 +12,7 @@ import tempfile
 
 import numpy as np
 
-from ferrodac.store import ZarrStore
+from ferrodac.store import ZarrStore, zarrstore
 
 BASE = 1_000_000.0
 
@@ -111,25 +111,34 @@ def test_append_after_finalize_preserves_rollup_attrs():
     assert g.attrs.get("n") == 60_100
 
 
-def test_windowed_read_uses_chunk_index_and_matches_full_read():
+def test_windowed_read_uses_chunk_index_and_matches_full_read(monkeypatch):
     """read_raw/read_raw_trace/query bisect the per-chunk time index ('cidx') to the
     chunks a window touches instead of decompressing the whole t array (O(epoch) per
     read; the play tick reads a small window every 50 ms). The windowed result must
-    be IDENTICAL to a full-array searchsorted, across chunk boundaries."""
+    be IDENTICAL to a full-array searchsorted, across chunk boundaries.
+
+    The chunk constants are shrunk for this test (256 scalar samples, 64 trace
+    scans; production keeps 16384 / 4096): the structure under test — one cidx
+    entry per chunk, windows inside and across chunk boundaries — is the same at
+    any chunk size, and filling 2 production trace chunks took 8,292 single-scan
+    appends (30-45 s)."""
+    monkeypatch.setattr(zarrstore, "_CHUNK", 256)
+    monkeypatch.setattr(zarrstore, "_TCHUNK", 64)
     st = _store()
-    # 3.5 chunks of scalars (chunk = 16384) at 1 Hz
-    n = 16384 * 3 + 8000
+    # 3.5 chunks of scalars at 1 Hz
+    n = 256 * 3 + 125
     t = BASE + np.arange(n, dtype="f8")
-    for i in range(0, n, 5000):                      # batch appends crossing boundaries
-        st.append("dev/a", t[i:i + 5000], np.sin(t[i:i + 5000]), epoch="e")
+    for i in range(0, n, 100):                       # batch appends crossing boundaries
+        st.append("dev/a", t[i:i + 100], np.sin(t[i:i + 100]), epoch="e")
     g = st.root["dev%2Fa"]["e"]
+    assert g["t"].chunks == (256,)                   # the shrunk chunk took effect
     cidx = g.attrs.get("cidx")
     assert cidx is not None and len(cidx) == 4       # one entry per chunk
-    assert cidx[0] == t[0] and cidx[1] == t[16384]
+    assert cidx[0] == t[0] and cidx[1] == t[256]
 
     # windows: inside one chunk, spanning a boundary, spanning everything
     for (a, b) in [(BASE + 100, BASE + 200),
-                   (BASE + 16380, BASE + 16390),
+                   (BASE + 250, BASE + 260),
                    (BASE - 10, BASE + n + 10)]:
         rt, rv = st.read_raw("dev/a", a, b)
         j0 = int(np.searchsorted(t, a, side="left"))
@@ -137,13 +146,17 @@ def test_windowed_read_uses_chunk_index_and_matches_full_read():
         assert np.array_equal(rt, t[j0:j1]), (a, b)
         assert np.array_equal(rv, np.sin(t[j0:j1])), (a, b)
 
-    # trace path: 2.5 chunks of scans (t chunk = 4096)
+    # trace path: 2 chunks of scans + 10 (a third t-chunk)
     st.add_source("dev/tr", dtype="trace")
     x = np.arange(8.0)
-    for i in range(4096 * 2 + 100):
+    for i in range(64 * 2 + 10):
         st.append_trace("dev/tr", BASE + i, x, np.full(8, float(i)), epoch="tr")
-    blocks = st.read_raw_trace("dev/tr", BASE + 4090, BASE + 4100)
+    tg = st.root["dev%2Ftr"]["tr"]
+    assert tg["t"].chunks == (64,)
+    tcidx = tg.attrs.get("cidx")
+    assert tcidx == [BASE, BASE + 64, BASE + 128]    # one entry per trace t-chunk
+    blocks = st.read_raw_trace("dev/tr", BASE + 60, BASE + 70)
     assert len(blocks) == 1
     bt, by, bx = blocks[0]
-    assert list(bt) == [BASE + i for i in range(4090, 4101)]
-    assert by[0][0] == 4090.0 and by[-1][0] == 4100.0
+    assert list(bt) == [BASE + i for i in range(60, 71)]
+    assert by[0][0] == 60.0 and by[-1][0] == 70.0
