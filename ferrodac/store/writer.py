@@ -20,6 +20,7 @@ import time
 
 import numpy as np
 
+from ..core.reading import scalar_value
 from ..core.trace import Trace
 
 _CHUNK = 4096            # samples buffered per source before a flush
@@ -128,10 +129,9 @@ class StoreWriter:
                 if isinstance(v, Trace):
                     self._feed_trace(r.key, r.t, v)
                     continue
-                if isinstance(v, bool):
-                    v = 1.0 if v else 0.0        # persist bool as 0/1 scalar
-                elif not isinstance(v, (int, float)):
-                    continue
+                v = scalar_value(v)              # bool → 0/1; numpy scalars → float
+                if v is None:
+                    continue                     # complex/text/image/timedelta: no scalar
                 if not np.isfinite(v):
                     continue                     # a failed read (devices emit NaN with
                 #                                  status≠0) is NOT data: NaN in `v` poisons

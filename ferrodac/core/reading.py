@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import numbers
 from dataclasses import dataclass
+
+import numpy as np
 
 
 @dataclass(frozen=True)
@@ -27,3 +30,25 @@ class Reading:
     def key(self) -> str:
         """Global source key: 'device_instance/source'."""
         return f"{self.device}/{self.source}"
+
+
+def scalar_value(v) -> float | None:
+    """`v` as a plain float if it is a real scalar sample, else None.
+
+    Accepts Python and numpy bools (as 1.0/0.0) and every `numbers.Real` —
+    int, float and numpy's np.integer/np.floating (np.float32, np.int64, np.uint8,
+    np.float16, …), which a plain `isinstance(v, (int, float))` check drops
+    (only np.float64 subclasses float). Complex, text, Trace and image values
+    return None, and so do Reals that can't be converted: np.timedelta64
+    (registered as numbers.Integral, but float() refuses it) and ints/Fractions
+    beyond float range. Never raises — the sinks call it on a whole bus batch.
+    Non-finite floats pass through; callers decide about NaN/inf.
+    """
+    if isinstance(v, (bool, np.bool_)):
+        return 1.0 if v else 0.0
+    if isinstance(v, numbers.Real):
+        try:
+            return float(v)
+        except (TypeError, ValueError, OverflowError):
+            return None
+    return None
