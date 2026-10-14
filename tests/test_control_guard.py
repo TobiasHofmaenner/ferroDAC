@@ -475,14 +475,30 @@ def test_parked_replay_never_drives_derived_control(derived_rig):
     assert got == [0.0, 2.0, 4.0, 6.0, 8.0]              # ...but the analysis still runs
 
 
-def test_go_live_restream_never_drives_derived_control(derived_rig):
+@pytest.mark.parametrize("offloaded", [False, True], ids=["inline", "offloaded"])
+def test_go_live_restream_never_drives_derived_control(qapp, derived_rig, offloaded):
     """Going live (or a tail-drag while live) re-renders the window through the
-    playback bus while is_live() is already True: still history, still no write."""
+    playback bus while is_live() is already True: still history, still no write.
+    Because is_live() is True, an offloaded processor runs on the worker, so the
+    not-live origin must survive _offload_processor -> _proc_worker -> _derived."""
     dash, writes, flag = derived_rig()
-    got = _collect(dash.data_bus, "dbl/dbl1")
+    key = "dbl/dbl1"                                     # inline (requires_gui)
+    if offloaded:
+        gate = threading.Event()
+        gate.set()                                       # never blocks
+        dash.add_processor(_Gate.kind, "gauge/p", pid="gate1", gate=gate)
+        dash.set_route("dbl/dbl1", "psu#voltage", False)
+        dash.set_route("gate/gate1", "psu#voltage", True)
+        key = "gate/gate1"
+    got = _collect(dash.data_bus, key)
     _historic(dash, range(3))
+    if offloaded:
+        _pump_until_idle(qapp, dash)
+        _drain(dash.data_bus)
+        assert got and got[-1] == 4.0                    # conflated; the latest lands
+    else:
+        assert got == [0.0, 2.0, 4.0]
     assert writes == []
-    assert got == [0.0, 2.0, 4.0]
 
 
 def test_live_input_drives_derived_control(derived_rig):
