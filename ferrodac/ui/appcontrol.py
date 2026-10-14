@@ -312,9 +312,14 @@ def build_control_surface(app) -> ControlSurface:
                                  value=p.get("value"))
     s.register("device.set_sink", _device_set_sink,
                description="Set a device control sink (setpoint/toggle/enum/action) by instance_id "
-                           "+ sink_id — works for LOCAL and REMOTE (hub) devices alike. value: "
-                           "number/bool/str, or omit for an ACTION. (sink.set {key,value} is the "
-                           "port-keyed equivalent — same effect.)",
+                           "+ sink_id — works for LOCAL and REMOTE (hub) devices alike. value by "
+                           "kind — toggle: true/false, 1/0, or the string true/false, on/off, "
+                           "yes/no, 1/0; setpoint: a finite number or numeric string (true/false "
+                           "= 1/0), clamped to the sink's min/max; enum: exactly one of its "
+                           "options; action: omit value. Anything else (null, NaN/inf, 2, "
+                           "'maybe', an unlisted option) is REJECTED and never reaches the device "
+                           "— a local write errors; a remote one is refused by the owning client. "
+                           "(sink.set {key,value} is the port-keyed equivalent — same effect.)",
                params={"instance_id": {"type": "string", "required": True},
                        "sink_id": {"type": "string", "required": True},
                        "value": {"type": "any"}})
@@ -336,9 +341,15 @@ def build_control_surface(app) -> ControlSurface:
     s.register("sink.set", _sink_set,
                description="Set ANY device control sink by its port key (see sink.list) — the ONE "
                            "control verb: a local sink writes to the device here, a remote (hub) "
-                           "sink routes the command to the owning client. value: bool/number/option "
-                           "string; for an ACTION sink omit value (or pass true). Remote writes are "
-                           "async — confirm via the sink's readback source (source.read).",
+                           "sink routes the command to the owning client. value by kind — toggle: "
+                           "true/false, 1/0, or the string true/false, on/off, yes/no, 1/0; "
+                           "setpoint: a finite number or numeric string (true/false = 1/0), "
+                           "clamped to the sink's min/max; enum: exactly one of its options; "
+                           "ACTION: omit value (or pass true). Anything else (null, NaN/inf, 2, "
+                           "'maybe', an unlisted option) is REJECTED and never reaches the device "
+                           "— a local write errors; a remote one is refused by the owning client. "
+                           "Remote writes are async — confirm via the sink's readback source "
+                           "(source.read).",
                params={"key": {"type": "string", "required": True},
                        "value": {"type": "any"}},
                returns="{ok, key, value, location, note?}")

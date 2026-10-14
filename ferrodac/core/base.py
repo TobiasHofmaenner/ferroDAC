@@ -32,6 +32,7 @@ from dataclasses import replace
 from typing import Optional, Sequence
 
 from .reading import Reading
+from .sinkvalue import coerce_sink_value
 from .identity import Fingerprint
 from .device import (
     CheckResult,
@@ -329,23 +330,12 @@ class BaseDevice(Device):
 
     @staticmethod
     def _coerce(schema: Sink, value):
-        if schema.kind == SinkKind.TOGGLE:
-            return bool(value)
-        if schema.kind == SinkKind.ENUM:
-            options = schema.params[0].options if schema.params else ()
-            if options and value not in options:
-                raise ValueError(f"{value!r} not in {options}")
-            return value
-        if schema.kind == SinkKind.SETPOINT:
-            v = float(value)
-            p = schema.params[0] if schema.params else None
-            if p is not None:
-                if p.minimum is not None:
-                    v = max(p.minimum, v)
-                if p.maximum is not None:
-                    v = min(p.maximum, v)
-            return v
-        return value
+        """The canonical value for ``schema`` under the core sink-value contract
+        (core.sinkvalue): strict TOGGLE spellings, a finite clamped SETPOINT, one of
+        an ENUM's options. Raises SinkValueError (a ValueError) for anything else, so
+        ``write`` never hands a rejected value to ``_write`` or stores it. Kept as
+        a staticmethod hook: drivers (QMS) and plugins call or override it."""
+        return coerce_sink_value(schema, value)
 
     # -- data plane (push) ----------------------------------------------------
     def start(self, emit) -> None:
