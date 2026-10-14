@@ -5,6 +5,14 @@ under one `pytest` invocation: puts the repo root, the hub package and the
 generated contract stubs on the path, and forces headless Qt so UI smoke tests
 run without a display.
 
+Isolation: before anything is imported, XDG_CONFIG_HOME points at a tmp dir and
+HOME and USERPROFILE at `home/` under the session tmp dir (the `session_tmp`
+fixture). Once Qt is loaded, the app's settings store,
+ferrodac.ui._common.app_settings(), is switched to an INI file under
+`settings/` in that dir (QSettings.setDefaultFormat + setPath), so no test reads
+or writes the real settings (the Windows registry, the macOS plist,
+~/.config/ferroDAC).
+
 Qt window lifetime: every MainWindow a test builds through `make_window` is
 deleted when that test ends, an autouse safety net deletes any other new
 MainWindow/TimelineWindow, and the session `qapp` fixture sweeps what is left
@@ -36,6 +44,18 @@ os.environ.setdefault("QT_API", "pyside6")
 # machine, order-sensitive in-suite once any earlier test had persisted one).
 os.environ["XDG_CONFIG_HOME"] = tempfile.mkdtemp(prefix="ferrodac-test-xdg-")
 
+# Isolate the home directory the same way: os.path.expanduser("~") reads HOME on
+# POSIX and USERPROFILE on Windows, and the code under test writes below it (the
+# spectral-library cache ~/Documents/ferroDAC/library is created when
+# ferrodac.analysis.library is imported; the extensions root and the Documents
+# fallbacks resolve there). Set before any ferrodac import.
+_SESSION_TMP = tempfile.mkdtemp(prefix="ferrodac-test-")
+_HOME = os.path.join(_SESSION_TMP, "home")
+os.makedirs(_HOME)
+os.environ["HOME"] = os.environ["USERPROFILE"] = _HOME
+# Where app_settings() keeps its INI file once _isolate_qsettings() has run.
+_SETTINGS_DIR = os.path.join(_SESSION_TMP, "settings")
+
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 for _p in (_ROOT,
            os.path.join(_ROOT, "server"),        # hub.* (server-side servicer)
@@ -58,6 +78,24 @@ def _qapplication():
         return None
     app = qtw.QApplication.instance()
     return app if isinstance(app, qtw.QApplication) else None
+
+
+_qsettings_isolated = False
+
+
+def _isolate_qsettings() -> None:
+    """Switch app_settings() to an INI file under the session tmp dir: it opens
+    QSettings(QSettings.defaultFormat(), UserScope, "ferroDAC", "ferroDAC"), so
+    the default format and that format's UserScope path decide where it lands.
+    Applies to QSettings objects built afterwards; idempotent."""
+    global _qsettings_isolated
+    if _qsettings_isolated:
+        return
+    from qtpy.QtCore import QSettings
+    QSettings.setDefaultFormat(QSettings.Format.IniFormat)
+    QSettings.setPath(QSettings.Format.IniFormat, QSettings.Scope.UserScope,
+                      _SETTINGS_DIR)
+    _qsettings_isolated = True
 
 
 def _is_test_window(w) -> bool:
@@ -110,6 +148,7 @@ def qapp():
     normally."""
     from qtpy.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
+    _isolate_qsettings()
     # Mirror the app's segfault guard (ferrodac-segfault-gc): cyclic GC of a
     # QObject-with-timer on a non-GUI thread corrupts Qt → SIGSEGV. UI tests spin
     # real worker threads (hub agent/viewer/docs sync), so without this the cyclic
@@ -122,6 +161,23 @@ def qapp():
         pass
     yield app
     _sweep_windows(app)
+
+
+@pytest.fixture(scope="session")
+def session_tmp():
+    """The session's tmp root: it holds the isolated HOME (``home/``) and the
+    settings store (``settings/``)."""
+    import pathlib
+    return pathlib.Path(_SESSION_TMP)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_settings():
+    """Safety net for tests that use Qt without the qapp fixture (or build their
+    own QApplication): once QtCore is loaded, settings are isolated before the
+    test runs. Never imports Qt into a Qt-free run."""
+    if "PySide6.QtCore" in sys.modules:
+        _isolate_qsettings()
 
 
 @pytest.fixture

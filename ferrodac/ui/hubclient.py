@@ -21,6 +21,7 @@ from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
 
 from .. import net
 from ..net import convert
+from ._common import app_settings
 
 
 class HubController(QObject):
@@ -162,9 +163,7 @@ class HubController(QObject):
         self._update_local()
         aid = f"ferrodac@{socket.gethostname()}"
         self._aid = aid
-        from qtpy.QtCore import QSettings
-        name = (QSettings("ferroDAC", "ferroDAC").value(
-            "collab/name", "", type=str) or "").strip()
+        name = (app_settings().value("collab/name", "", type=str) or "").strip()
         self._collab_actor = name or aid          # presence/cursor label
         if as_agent:
             self._agent = HubAgent(addr, agent_id=aid,

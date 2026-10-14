@@ -126,11 +126,10 @@ def test_resolve_stays_inside_the_project(tmp_path):
 
 # -- §9 stage b: the photo tile + forward-compat layout guard --------------------
 
-def test_photo_tile_follows_the_time_window(tmp_path, qapp=None):
+def test_photo_tile_follows_the_time_window(tmp_path, qapp, monkeypatch):
     """The tile shows the newest media snapshot AT OR BEFORE the shared window's
     head — scrubbing surfaces the time-correlated photo; live shows the latest."""
-    from qtpy.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
+    import ferrodac.core.media as media_mod
     from ferrodac.core.markers import SessionClock
     from ferrodac.core.media import MediaService
     from ferrodac.ui.panels import PhotoTilePanel
@@ -142,14 +141,11 @@ def test_photo_tile_follows_the_time_window(tmp_path, qapp=None):
         readings["cam/frame"] = _reading("cam/frame", _frame(color=color),
                                          t0 - 30 + i * 10)     # t0-30, -20, -10
         svc._latest = lambda r=dict(readings): r
-        # bypass staleness for the two older frames (they were live "back then")
-        import ferrodac.core.media as media_mod
-        real_time = media_mod.time.time
-        media_mod.time.time = lambda: t0 - 30 + i * 10 + 0.1
-        try:
+        # bypass staleness for the two older frames (they were live "back then"):
+        # move the service's clock, not the process-wide time.time
+        with monkeypatch.context() as mp:
+            mp.setattr(media_mod, "_now", lambda now=t0 - 30 + i * 10 + 0.1: now)
             svc.snapshot("cam/frame")
-        finally:
-            media_mod.time.time = real_time
     tags = sorted((m for m in markers.visible()), key=lambda m: m.t)
     assert len(tags) == 3
 

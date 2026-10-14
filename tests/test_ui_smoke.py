@@ -860,23 +860,23 @@ def test_editor_args_template():
 @pytest.mark.ui
 def test_open_doc_external_uses_configured_command(qapp, monkeypatch, make_window):
     """↗ Open externally runs the CONFIGURED editor command directly (no OS chooser)."""
-    from qtpy.QtCore import QSettings
+    from ferrodac.ui._common import app_settings
     w = make_window()
     try:
-        QSettings("ferroDAC", "ferroDAC").setValue("editor/command", "konsole -e nvim {file}")
+        app_settings().setValue("editor/command", "konsole -e nvim {file}")
         launched = {}
         monkeypatch.setattr("subprocess.Popen", lambda args, **kw: launched.update(args=args))
         w._open_doc_external("/proj/README.md")
         assert launched["args"] == ["konsole", "-e", "nvim", "/proj/README.md"]
         # blank command → falls back to the OS open (no subprocess)
-        QSettings("ferroDAC", "ferroDAC").setValue("editor/command", "")
+        app_settings().setValue("editor/command", "")
         launched.clear()
         revealed = {}
         monkeypatch.setattr(w, "_reveal_path", lambda p: revealed.update(p=p))
         w._open_doc_external("/proj/README.md")
         assert launched == {} and revealed["p"] == "/proj/README.md"
     finally:
-        QSettings("ferroDAC", "ferroDAC").remove("editor/command")
+        app_settings().remove("editor/command")
         w.close()
 
 
@@ -1488,9 +1488,9 @@ def test_git_identity_attributes_commits(qapp, make_window):
     """A configured git identity attributes project commits to the real user."""
     import os
     import subprocess
-    from qtpy.QtCore import QSettings
+    from ferrodac.ui._common import app_settings
     w = make_window()
-    s = QSettings("ferroDAC", "ferroDAC")
+    s = app_settings()
     try:
         s.setValue("git/name", "Grace Hopper")
         s.setValue("git/email", "grace@navy.mil")
@@ -2313,12 +2313,12 @@ def test_hub_link_state_aggregation(qapp, make_window):
 def test_hub_autoconnect_gating(qapp, make_window):
     """maybe_autoconnect reconnects only when the persisted flag is set (and uses the
     saved address/roles). hub.connect is stubbed so no real network happens."""
-    from qtpy.QtCore import QSettings
+    from ferrodac.ui._common import app_settings
     w = make_window()
     try:
         if not w.hub.available:
             pytest.skip("grpcio unavailable")
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         calls = []
         w.hub.connect = lambda *a: calls.append(a)
         s.setValue("hub/autoconnect", False)

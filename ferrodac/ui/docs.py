@@ -40,6 +40,8 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from ._common import app_settings
+
 _DIST = os.path.join(os.path.dirname(__file__), "web", "dist")
 
 
@@ -60,10 +62,8 @@ def launch_external_editor(path: str) -> str:
     """Open `path` in the user's CONFIGURED editor command (QSettings
     ``editor/command``), else the OS default handler. Returns '' on success or an
     error string. The built-in default behind a DocView's ``↗ Open externally``."""
-    from qtpy.QtCore import QSettings
     from qtpy.QtGui import QDesktopServices
-    cmd = (QSettings("ferroDAC", "ferroDAC").value(
-        "editor/command", "", type=str) or "").strip()
+    cmd = (app_settings().value("editor/command", "", type=str) or "").strip()
     if cmd:
         import subprocess
         try:
@@ -78,9 +78,8 @@ def launch_external_editor(path: str) -> str:
 def configure_editor_command(parent=None) -> None:
     """Prompt for the external-editor command and store it (QSettings). The built-in
     behind a DocView's ``⚙``."""
-    from qtpy.QtCore import QSettings
     from qtpy.QtWidgets import QInputDialog
-    s = QSettings("ferroDAC", "ferroDAC")
+    s = app_settings()
     cur = s.value("editor/command", "", type=str) or ""
     text, ok = QInputDialog.getText(
         parent, "External editor command",
