@@ -1097,6 +1097,301 @@ def test_commit_project_reports_failure(qapp, monkeypatch):
         w.close()
 
 
+# -- re-sliced clips (SP-9): no orphaned / needless clip files ------------------------
+
+def _media_tag(w, rel, rec_mid="", t=10.0, t_end=20.0):
+    from ferrodac.core.tag import MEDIA
+    return w.dashboard.markers.add(
+        t, t_end=t_end, kind=MEDIA, label="clip",
+        payload={"file": rel, "files": [rel], "source": "cam/frame", "format": "mp4",
+                 "clip": "documentation", "rec_mid": rec_mid})
+
+
+def _touch(path, data=b"clip"):
+    import os
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(data)
+
+
+@pytest.mark.ui
+def test_reslice_deletes_superseded_clip(qapp):
+    """A clip file no tag references any more (re-sliced away) is deleted."""
+    import os
+    w = _mainwindow(qapp)
+    try:
+        proj = w._project_mgr.active.path
+        c1 = os.path.join(proj, "media", "c1.mp4")
+        _touch(c1)
+        _touch(os.path.join(proj, "media", "c2.mp4"))
+        _media_tag(w, "media/c2.mp4")                    # the tag now points at c2
+        assert w._delete_unreferenced_media(proj, {"media/c1.mp4"}) == ["media/c1.mp4"]
+        assert not os.path.exists(c1)
+        assert os.path.exists(os.path.join(proj, "media", "c2.mp4"))
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_reslice_keeps_clip_referenced_elsewhere(qapp):
+    """A file another tag still references, a deleted tag included (its tombstone can
+    still sync or be restored), is kept."""
+    import os
+    w = _mainwindow(qapp)
+    try:
+        proj = w._project_mgr.active.path
+        shared = os.path.join(proj, "media", "shared.mp4")
+        gone = os.path.join(proj, "media", "gone.mp4")
+        _touch(shared)
+        _touch(gone)
+        _media_tag(w, "media/new.mp4")
+        _media_tag(w, "media/shared.mp4")                # a second tag uses the file
+        w.dashboard.markers.remove(_media_tag(w, "media/gone.mp4"))   # tombstoned
+        assert w._delete_unreferenced_media(
+            proj, {"media/shared.mp4", "media/gone.mp4"}) == []
+        assert os.path.exists(shared) and os.path.exists(gone)
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_reslice_ignores_escaping_paths(qapp):
+    """Only files inside the project's media/ are ever deleted: '../x' escapes and
+    non-media project files named by a (synced, possibly hostile) payload survive."""
+    import os
+    w = _mainwindow(qapp)
+    try:
+        proj = w._project_mgr.active.path
+        outside = os.path.join(os.path.dirname(proj), "outside.mp4")
+        _touch(outside)
+        try:
+            meta = os.path.join(proj, "project.json")
+            assert os.path.exists(meta)
+            assert w._delete_unreferenced_media(
+                proj, {"../outside.mp4", "project.json", "media/../project.json"}) == []
+            assert os.path.exists(outside) and os.path.exists(meta)
+        finally:
+            os.remove(outside)
+    finally:
+        w.close()
+
+
+class _CountingMaterializer:
+    """Stands in for ClipMaterializer: records calls; optionally writes a new clip."""
+
+    def __init__(self, proj=None, new_rel=None):
+        self.calls, self._proj, self._new = [], proj, new_rel
+
+    def materialize(self, cam, t0, t1, label):
+        import os
+        self.calls.append((cam, t0, t1))
+        if self._new is None:
+            return None
+        path = os.path.join(self._proj, self._new)
+        _touch(path, b"re-sliced")
+        return {"file": self._new, "files": [self._new], "path": path}
+
+
+def _settle(w, qapp, secs=1.0):
+    import time
+    deadline = time.time() + secs                        # > the 700 ms re-slice debounce
+    while time.time() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    _wait_tasks(w, qapp)
+
+
+@pytest.mark.ui
+def test_no_reslice_when_span_unchanged(qapp):
+    """An edit that keeps the recording's span (a comment, the export setting run_dir)
+    does not re-slice its clips — that used to write a duplicate clip every time."""
+    from ferrodac.core.tag import RECORDING
+    w = _mainwindow(qapp)
+    try:
+        assert w._video_store is not None                # tag_changed → re-slice wired
+        w._video_store = object()
+        mat = _CountingMaterializer()
+        w._clip_materializer = lambda *_a: mat
+        mk = w.dashboard.markers
+        rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
+        _media_tag(w, "media/c.mp4", rec_mid=rec)
+        mk.update(rec, comment="x")
+        mk.update(rec, run_dir="reports/run_x")
+        _settle(w, qapp)
+        assert mat.calls == []
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_reslice_on_span_change_replaces_and_deletes_old_clip(qapp):
+    """Moving the recording re-slices its clip over the new span, re-points the tag and
+    deletes the superseded file."""
+    import os
+    from ferrodac.core.tag import RECORDING
+    w = _mainwindow(qapp)
+    try:
+        proj = w._project_mgr.active.path
+        old = os.path.join(proj, "media", "old.mp4")
+        _touch(old)
+        w._video_store = object()
+        mat = _CountingMaterializer(proj, "media/new.mp4")
+        w._clip_materializer = lambda *_a: mat
+        mk = w.dashboard.markers
+        rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
+        tag = _media_tag(w, "media/old.mp4", rec_mid=rec)
+        mk.update(rec, t=12.0)
+        _settle(w, qapp)
+        assert mat.calls == [("cam", 12.0, 20.0)]
+        m = mk.get(tag)
+        assert (m.t, m.t_end) == (12.0, 20.0)
+        assert m.payload["file"] == "media/new.mp4"
+        assert m.payload["files"] == ["media/new.mp4"]
+        assert not os.path.exists(old)
+        assert os.path.exists(os.path.join(proj, "media", "new.mp4"))
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_reslice_keeps_old_clip_when_new_lands_elsewhere(qapp, tmp_path):
+    """The superseded file is only deleted when its replacement is inside the
+    project's media/ — never on the word of a clip written somewhere else."""
+    import os
+    from ferrodac.core.tag import RECORDING
+    w = _mainwindow(qapp)
+    try:
+        proj = w._project_mgr.active.path
+        old = os.path.join(proj, "media", "old.mp4")
+        _touch(old)
+        w._video_store = object()
+        mat = _CountingMaterializer(str(tmp_path), "media/new.mp4")
+        w._clip_materializer = lambda *_a: mat
+        mk = w.dashboard.markers
+        rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
+        _media_tag(w, "media/old.mp4", rec_mid=rec)
+        mk.update(rec, t=12.0)
+        _settle(w, qapp)
+        assert mat.calls == [("cam", 12.0, 20.0)]
+        assert os.path.exists(old)
+    finally:
+        w.close()
+
+
+class _BlockingVideoStore:
+    """An ambient VideoStore stand-in whose segment lookup (run by the re-slice off the
+    GUI thread) waits for `go`, then reports one existing segment file."""
+
+    def __init__(self, seg):
+        import threading
+        self.go, self._seg = threading.Event(), seg
+
+    def segments_overlapping(self, cam, t0, t1):
+        self.go.wait(10)
+        return [{"path": self._seg}]
+
+
+@pytest.mark.ui
+def test_reslice_stays_in_its_project_across_a_switch(qapp, tmp_path):
+    """A project switch while a re-slice runs must not split it across projects: the
+    new clip lands in the project the tag and the old file belong to (so deleting the
+    superseded file leaves the tag pointing at a clip that exists)."""
+    import os
+    from ferrodac.core.tag import RECORDING
+    w = _mainwindow(qapp)
+    seg = tmp_path / "segment.mp4"
+    seg.write_bytes(b"ambient segment")
+    store = _BlockingVideoStore(str(seg))
+    try:
+        p1 = w._project_mgr.active.path
+        old = os.path.join(p1, "media", "old.mp4")
+        _touch(old)
+        w._video_store = store
+        mk = w.dashboard.markers
+        rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
+        tag = _media_tag(w, "media/old.mp4", rec_mid=rec)
+        mk.update(rec, t=12.0)
+        w._clip_rematerialize_pending[rec].stop()       # drive the re-slice directly
+        w._do_rematerialize(rec)                        # blocked in the worker
+        other = w._project_mgr.track(str(tmp_path / "other"), "Other")
+        w._switch_project(other.id)
+        store.go.set()
+        _settle(w, qapp)
+        m = mk.get(tag)
+        new = m.payload["file"]
+        assert new != "media/old.mp4" and (m.t, m.t_end) == (12.0, 20.0)
+        assert os.path.exists(os.path.join(p1, new))    # the tag's clip exists, in P1
+        assert not os.path.exists(os.path.join(other.path, new))
+        assert not os.path.exists(old)                  # superseded + unreferenced
+    finally:
+        store.go.set()
+        w.close()
+
+
+class _GatedMaterializer:
+    """A ClipMaterializer stand-in whose materialize() (run off the GUI thread) waits
+    on a per-t0 Event, then writes a clip named after its t0."""
+
+    def __init__(self, proj, t0s):
+        import threading
+        self._proj = proj
+        self.gates = {t0: threading.Event() for t0 in t0s}
+
+    def materialize(self, cam, t0, t1, label):
+        import os
+        self.gates[t0].wait(10)
+        rel = f"media/clip_{t0:g}.mp4"
+        path = os.path.join(self._proj, rel)
+        _touch(path, b"re-sliced")
+        return {"file": rel, "files": [rel], "path": path}
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("order", [(12.0, 14.0), (14.0, 12.0)],
+                         ids=["older-finishes-first", "newer-finishes-first"])
+def test_overlapping_reslices_leave_one_current_clip(qapp, order):
+    """Two re-slices of one recording in flight at once (the marker moved again while
+    ffmpeg ran), finishing in either order: the stale one neither re-points the tag nor
+    leaves its clip behind, and the current one deletes the clip the tag really held —
+    media/ ends with exactly the tag's clip, over the marker's span."""
+    import os
+    from ferrodac.core.tag import RECORDING
+    w = _mainwindow(qapp)
+    mat = None
+    try:
+        proj = w._project_mgr.active.path
+        _touch(os.path.join(proj, "media", "old.mp4"))
+        w._video_store = object()
+        mat = _GatedMaterializer(proj, (12.0, 14.0))
+        w._clip_materializer = lambda *_a: mat
+        mk = w.dashboard.markers
+        rec = mk.add(10.0, t_end=20.0, kind=RECORDING)
+        tag = _media_tag(w, "media/old.mp4", rec_mid=rec)
+        for t in (12.0, 14.0):
+            mk.update(rec, t=t)
+            w._clip_rematerialize_pending[rec].stop()   # drive the re-slice directly
+            w._do_rematerialize(rec)                    # blocked in the worker
+
+        def reslicing():
+            return [k for k in w._tasks.active() if k.title == "Re-slicing clips"]
+
+        assert len(reslicing()) == 2
+        mat.gates[order[0]].set()
+        assert _process_until(qapp, lambda: len(reslicing()) == 1, timeout=10)
+        mat.gates[order[1]].set()
+        _wait_tasks(w, qapp)
+        m, r = mk.get(tag), mk.get(rec)
+        assert (m.t, m.t_end) == (r.t, r.t_end) == (14.0, 20.0)
+        assert sorted(os.listdir(os.path.join(proj, "media"))) == ["clip_14.mp4"]
+        assert m.payload["file"] == "media/clip_14.mp4"
+        assert m.payload["files"] == ["media/clip_14.mp4"]
+    finally:
+        if mat is not None:
+            for g in mat.gates.values():
+                g.set()
+        w.close()
+
+
 @pytest.mark.ui
 def test_collab_recognises_cloned_hub_project(qapp, tmp_path):
     """Docs collab must turn on for a LOCAL working copy of a shared project (a clone),

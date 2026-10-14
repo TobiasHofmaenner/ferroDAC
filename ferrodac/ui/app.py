@@ -2685,8 +2685,13 @@ class MainWindow(QMainWindow):
         p = self._project_mgr.active if getattr(self, "_project_mgr", None) else None
         return p.path if p is not None else None
 
-    def _clip_materializer(self):
+    def _clip_materializer(self, media_dir=None):
+        """A ClipMaterializer over the ambient video store. Its clips go to
+        `media_dir` when one is given, else to the ACTIVE project's media/ as read
+        when each clip is cut."""
         from ..core.media import ClipMaterializer
+        if media_dir is not None:
+            return ClipMaterializer(self._video_store, media_dir=lambda: media_dir)
         return ClipMaterializer(
             self._video_store,
             media_dir=lambda: (self._project_mgr.active.media_dir
@@ -2767,9 +2772,11 @@ class MainWindow(QMainWindow):
                  exclusive=f"bundle-clip:{rec_mid}")
 
     def _rematerialize_clips_for(self, mid: str) -> None:
-        """A RECORDING marker moved → re-slice its clips from ambient over the
-        new span (the §9.3 promise: the clip follows the marker). Debounced per
-        marker; ffmpeg runs off the GUI thread."""
+        """A RECORDING marker was edited → re-slice its clips from ambient over
+        the new span (the §9.3 promise: the clip follows the marker). Debounced per
+        marker; ffmpeg runs off the GUI thread. Clips whose span already matches
+        the marker are left alone (_do_rematerialize), so an edit that does not
+        move the span (a comment, the export's run_dir) re-slices nothing."""
         if self._video_store is None:
             return
         m = self.dashboard.markers.get(mid)
@@ -2785,18 +2792,43 @@ class MainWindow(QMainWindow):
         t.start(700)                                   # coalesce a drag's edits
 
     def _do_rematerialize(self, mid: str) -> None:
+        """Re-slice the recording's clips whose span differs from the marker's;
+        each re-pointed tag's superseded file is deleted once no tag (tombstones
+        included) references it, so a re-slice leaves no orphaned clip behind.
+
+        Bound to the project active when it is called: the new clips go to that
+        project's media/ and superseded files are deleted from there, even if the
+        user switches project while ffmpeg runs; a file is only deleted when this
+        re-slice's clip landed in that media/.
+
+        Re-slices can overlap (the marker moves again while ffmpeg runs; the
+        superseded task never checks its cancel flag, so it still completes). So on
+        completion the recording is re-read: if it is gone or no longer spans what
+        this batch cut, the batch is stale — no tag is re-pointed and its new clips
+        are deleted (unless something references them). Otherwise each tag's
+        superseded files are read from the tag's CURRENT payload (an overlapping
+        re-slice may already have re-pointed it), and a tag deleted meanwhile is
+        skipped, its new clip deleted the same way."""
         m = self.dashboard.markers.get(mid)
         if m is None or m.t_end is None or self._video_store is None:
             return
-        mat = self._clip_materializer()
+        proj = self._project_root()
+        if not proj:
+            return
+        media_dir = os.path.join(proj, "media")
+        media_root = os.path.join(os.path.abspath(media_dir), "")
+        a, b = m.t, m.t_end
         jobs = []
         for tag in list(self.dashboard.markers.all()):
             if tag.kind == "media" and (tag.payload or {}).get("rec_mid") == mid:
+                if (tag.t_end is not None and abs(tag.t - a) < 1e-6
+                        and abs(tag.t_end - b) < 1e-6):
+                    continue                           # span unchanged → keep the clip
                 cam = (tag.payload.get("source", "") or "").rsplit("/", 1)[0]
                 jobs.append((tag.id, cam, dict(tag.payload)))
         if not jobs:
             return
-        a, b = m.t, m.t_end
+        mat = self._clip_materializer(media_dir)
 
         def work(_ctx):
             out = []
@@ -2806,18 +2838,70 @@ class MainWindow(QMainWindow):
                 except Exception:                      # noqa: BLE001
                     res = None
                 if res is not None:
-                    out.append((tag_id, payload, res))
+                    out.append((tag_id, res))
             return out
 
         def done(out):
-            for tag_id, payload, res in out:
-                self.dashboard.markers.update(
-                    tag_id, t=a, t_end=b,
-                    payload={**payload, "file": res["file"],
-                             "files": res["files"]})
+            markers = self.dashboard.markers
+            rec = markers.get(mid)
+            stale = (rec is None or rec.t_end is None or abs(rec.t - a) >= 1e-6
+                     or abs(rec.t_end - b) >= 1e-6)   # a newer edit owns the span
+            for tag_id, res in out:
+                path = res.get("path")
+                landed = (isinstance(path, str) and path
+                          and os.path.abspath(path).startswith(media_root))
+                tag = None if stale else markers.get(tag_id)
+                if tag is None:                        # stale batch / tag deleted
+                    if landed:
+                        self._delete_unreferenced_media(proj, res["files"])
+                    continue
+                payload = dict(tag.payload or {})
+                prev = payload.get("files")
+                prev = [*(prev if isinstance(prev, (list, tuple)) else []),
+                        payload.get("file")]
+                old = {f for f in prev if isinstance(f, str) and f}
+                markers.update(tag_id, t=a, t_end=b,
+                               payload={**payload, "file": res["file"],
+                                        "files": res["files"]})
+                if landed:
+                    self._delete_unreferenced_media(proj, old - set(res["files"]))
 
         run_task(work, title="Re-slicing clips", exclusive=f"reclip:{mid}",
                  on_done=done)
+
+    def _delete_unreferenced_media(self, project_path, rels) -> list:
+        """Delete the project media files in `rels` (project-relative, e.g.
+        'media/x.mp4') that no tag references any more — tombstones included, since
+        a deleted tag can still sync or come back. Only files inside the project's
+        media/ are touched (a '..' escape or a non-media file named by a synced
+        payload is skipped). Returns the rels removed; a failed delete is logged.
+        The next boundary commit records the deletion of a clip git still tracks."""
+        if not project_path or not rels:
+            return []
+        from ..core.media import MediaService
+        referenced = set()
+        for m in self.dashboard.markers.snapshot():
+            pl = m.payload if isinstance(m.payload, dict) else {}
+            files = pl.get("files")
+            refs = list(files) if isinstance(files, (list, tuple)) else []
+            refs.append(pl.get("file"))
+            referenced.update(os.path.normpath(r) for r in refs
+                              if isinstance(r, str) and r)
+        media_root = os.path.join(os.path.abspath(project_path), "media") + os.sep
+        removed = []
+        for rel in sorted(r for r in rels if isinstance(r, str) and r):
+            if os.path.normpath(rel) in referenced:
+                continue
+            p = MediaService._contained(rel, project_path)
+            if p is None or not os.path.abspath(p).startswith(media_root):
+                continue
+            try:
+                os.remove(p)
+                removed.append(rel)
+            except OSError as exc:
+                logging.getLogger("ferrodac").warning(
+                    "could not delete superseded clip %s: %s", p, exc)
+        return removed
 
     def _run_recording_export(self, dest, sources, t0, t1, *, flush, exclusive,
                               on_ok, on_fail):
