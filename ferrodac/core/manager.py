@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import faulthandler
 import logging
+import math
 import os
 import sys
 import threading
@@ -94,17 +95,35 @@ class _OpWorker(QThread):
 # at interpreter exit. Only DeviceManager.stop() parks, after its own bounded waits
 # on the device work, so the reap (and any forced exit) always comes after stop()
 # has waited that work out. The reap is BOUNDED: _REAP_TIMEOUT_S seconds in total (env
-# FERRODAC_REAP_TIMEOUT_S, default 15) across all parked threads. If any is still
-# running after that, the reaper logs the stuck threads, dumps every thread's
-# traceback (faulthandler, to stderr), flushes logging and force-exits the process
-# with exit code 3 (_EXIT_REAP_FORCED: forced exit, a parked thread did not finish)
-# rather than hanging forever or aborting in Qt.
+# FERRODAC_REAP_TIMEOUT_S, a finite number >= 0, default 15) across all parked threads,
+# each wait() call clamped to _MAX_WAIT_MS. If any is still running after that, the
+# reaper logs the stuck threads, dumps every thread's traceback (faulthandler, to the
+# crash log ferrodac.diagnostics keeps open, else to stderr; the windowed build has
+# no stderr), flushes logging and force-exits the process with exit code 3
+# (_EXIT_REAP_FORCED: forced exit, a parked thread did not finish) rather than
+# hanging forever or aborting in Qt.
 _parked: list = []
 
-try:
-    _REAP_TIMEOUT_S = float(os.environ.get("FERRODAC_REAP_TIMEOUT_S", "15"))
-except ValueError:
-    _REAP_TIMEOUT_S = 15.0
+_REAP_TIMEOUT_DEFAULT_S = 15.0
+# Per-call cap for QThread.wait(unsigned long), which is 32 bit on Windows: a larger
+# value raises OverflowError, the reaper's except swallows it, and the still-running
+# thread would count as finished (then Qt aborts on it at exit).
+_MAX_WAIT_MS = 2**31 - 1
+
+
+def _reap_timeout_from_env() -> float:
+    """FERRODAC_REAP_TIMEOUT_S as seconds: only a finite value >= 0 is accepted;
+    anything else (unset, not a number, inf, nan, negative) gives the 15 s default.
+    A non-finite budget would make the reaper itself raise at exit, which ends in the
+    very Qt abort ("QThread: Destroyed while thread is still running") it prevents."""
+    try:
+        v = float(os.environ.get("FERRODAC_REAP_TIMEOUT_S", _REAP_TIMEOUT_DEFAULT_S))
+    except ValueError:
+        return _REAP_TIMEOUT_DEFAULT_S
+    return v if math.isfinite(v) and v >= 0 else _REAP_TIMEOUT_DEFAULT_S
+
+
+_REAP_TIMEOUT_S = _reap_timeout_from_env()
 
 _EXIT_REAP_FORCED = 3   # process exit code: forced exit, parked thread did not finish
 
@@ -116,14 +135,15 @@ def _park_thread(t) -> None:
 
 
 def _reap_parked() -> None:
-    """atexit: wait for the parked threads within one shared _REAP_TIMEOUT_S budget;
-    if any is still running, log it, dump all tracebacks and os._exit(3)."""
+    """atexit: wait for the parked threads within one shared _REAP_TIMEOUT_S budget
+    (each wait() call at most _MAX_WAIT_MS); if any is still running, log it, dump
+    all tracebacks (crash log, else stderr) and os._exit(3)."""
     if not _parked:
         return
     deadline = time.monotonic() + _REAP_TIMEOUT_S
     stuck = []
     for t in list(_parked):
-        left_ms = max(0, int((deadline - time.monotonic()) * 1000))
+        left_ms = min(max(0, int((deadline - time.monotonic()) * 1000)), _MAX_WAIT_MS)
         try:
             if not t.wait(left_ms):
                 stuck.append(t)
@@ -134,9 +154,14 @@ def _reap_parked() -> None:
     log.error("exit: %d parked thread(s) still running after the %.1f s reap budget, "
               "forcing exit with code %d: %s", len(stuck), _REAP_TIMEOUT_S,
               _EXIT_REAP_FORCED, ", ".join(repr(t) for t in stuck))
+    # The windowed build (console=False) has sys.stderr None: dump to the crash log
+    # diagnostics keeps open, if it was installed (looked up, not imported: core does
+    # not depend on diagnostics), else to stderr.
+    dump_to = getattr(sys.modules.get("ferrodac.diagnostics"), "_crash_file", None) \
+        or sys.stderr
     try:
-        faulthandler.dump_traceback(all_threads=True)
-    except Exception:                    # noqa: BLE001 — no usable stderr (windowed build)
+        faulthandler.dump_traceback(file=dump_to, all_threads=True)
+    except Exception:                    # noqa: BLE001 — no crash log and no stderr
         pass
     logging.shutdown()
     for stream in (sys.stdout, sys.stderr):
