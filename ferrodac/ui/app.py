@@ -380,6 +380,13 @@ class MainWindow(QMainWindow):
         self._pending_share: dict = {}      # pid -> local path: push its history once the
         #                                     hub provisions a repo (git_remote arrives)
         # tags are GLOBAL — autosaved to tags.json on any change (own debounce)
+        self._tags_clean_load = False      # tags.json parsed cleanly at startup → the
+        #                                    session's first save backs it up to .bak
+        self._tags_backed_up = False       # that once-per-session .bak copy is done
+        self._tags_save_warned = False     # a failed save logs once per session
+        self._tags_save_blocked = False    # unreadable tags.json could not be moved
+        #                                    aside → never save over it this session
+        self._tags_problem = None          # the load problem reported to the user
         self._tag_save_timer = QTimer(self)
         self._tag_save_timer.setSingleShot(True)
         self._tag_save_timer.setInterval(1000)
@@ -1498,16 +1505,42 @@ class MainWindow(QMainWindow):
         return os.path.join(self._app_dir(), "tags.json")
 
     def _load_global_tags(self) -> None:
+        """Load tags.json into the catalog without ever losing it to a bad file.
+
+        * Unreadable (I/O error, bad JSON, not a list): the file is moved aside to
+          ``tags.json.corrupt-<stamp>``, the catalog is restored from
+          ``tags.json.bak`` when that parses, the user is told, and the legacy
+          migration is NOT run (it would save an old session's markers over it).
+        * Partly readable: the readable tags load, the unreadable entries are kept
+          verbatim for the next save, a ``tags.json.partial-<stamp>`` copy is
+          taken and the user is told.
+        * Clean: marks the load clean, so the session's first save backs the file
+          up to ``tags.json.bak``.
+        """
+        markers = self.dashboard.markers
         path = self._global_tags_path()
         if os.path.exists(path):
             try:
                 with open(path, encoding="utf-8") as fh:
-                    self.dashboard.markers.from_list(json.load(fh))
+                    n, bad = markers.from_list(json.load(fh))
+            except (OSError, ValueError, RecursionError) as exc:  # JSONDecodeError ⊂ ValueError
+                self._quarantine_global_tags(path, exc)
                 return
-            except Exception:                       # noqa: BLE001
-                pass
-        # one-time migration: lift markers embedded in a legacy session / working
-        # layout into the global tag store.
+            if bad:
+                try:
+                    copy = self._aside_path(path, "partial")
+                    shutil.copy2(path, copy)
+                    where = f"original copied to {os.path.basename(copy)}"
+                except OSError as exc:
+                    where = f"could not copy the original: {exc}"
+                self._report_tags_problem(
+                    f"Tag catalog {path}: {n} loaded, {len(bad)} unreadable kept "
+                    f"as-is ({where}).")
+            else:
+                self._tags_clean_load = True
+            return
+        # one-time migration (no tags.json yet): lift markers embedded in a legacy
+        # session / working layout into the global tag store.
         for src in (os.path.join(self._app_dir(), "session.json"),
                     self._project_mgr.active.working_path):
             if src and os.path.exists(src):
@@ -1517,24 +1550,99 @@ class MainWindow(QMainWindow):
                 except Exception:                   # noqa: BLE001
                     embedded = []
                 if embedded:
-                    self.dashboard.markers.from_list(embedded)
+                    try:
+                        markers.from_list(embedded)
+                    except ValueError:              # not a list → nothing to lift
+                        continue
                     self._save_global_tags()
                     return
+
+    @staticmethod
+    def _aside_path(path: str, kind: str) -> str:
+        """``<path>.<kind>-<YYYYmmddTHHMMSS>``, suffixed -1, -2… if it exists, so
+        an earlier set-aside copy is never overwritten."""
+        base = f"{path}.{kind}-{time.strftime('%Y%m%dT%H%M%S')}"
+        out, i = base, 1
+        while os.path.exists(out):
+            out, i = f"{base}-{i}", i + 1
+        return out
+
+    def _quarantine_global_tags(self, path: str, err: Exception) -> None:
+        """An unreadable tags.json: move it aside (so no save can overwrite it),
+        restore the catalog from tags.json.bak if that parses, and report."""
+        aside = self._aside_path(path, "corrupt")
+        try:
+            os.replace(path, aside)
+            note = f"moved aside to {os.path.basename(aside)}"
+        except OSError as exc:
+            self._tags_save_blocked = True          # it stays at `path`: never save over it
+            note = (f"could not be moved aside ({exc}); tag autosave is off for "
+                    f"this session so it is not overwritten")
+        bak = path + ".bak"
+        if os.path.exists(bak):
+            try:
+                with open(bak, encoding="utf-8") as fh:
+                    n, bad = self.dashboard.markers.from_list(json.load(fh))
+                restored = f"Restored {n} tag(s) from {os.path.basename(bak)}"
+                if bad:
+                    restored += f" ({len(bad)} unreadable kept as-is)"
+            except (OSError, ValueError, RecursionError) as exc:
+                restored = f"The backup {os.path.basename(bak)} is unreadable too ({exc})"
+        else:
+            restored = f"No {os.path.basename(bak)} to restore from"
+        self._report_tags_problem(
+            f"Tag catalog {path} is unreadable ({err}); {note}. {restored}.")
+
+    def _report_tags_problem(self, msg: str) -> None:
+        """Record a tag-catalog load problem (``_tags_problem``), log it as a
+        WARNING and show it in a non-modal box on the next event-loop turn, so
+        it never blocks startup."""
+        self._tags_problem = msg
+        logging.getLogger("ferrodac").warning("%s", msg)
+        QTimer.singleShot(0, self._show_tags_problem)
+
+    def _show_tags_problem(self) -> None:
+        box = QMessageBox(QMessageBox.Warning, "Tag catalog", self._tags_problem or "",
+                          QMessageBox.Ok, self)
+        box.setModal(False)
+        box.setAttribute(Qt.WA_DeleteOnClose, True)
+        box.show()
 
     def _schedule_tag_save(self):
         if getattr(self, "_autosave_on", False):
             self._tag_save_timer.start()
 
     def _save_global_tags(self):
+        """Write the catalog to tags.json durably: a temp file, flushed and
+        fsynced, then an atomic replace. The session's first save after a CLEAN
+        load first copies the existing tags.json to tags.json.bak. Failures are
+        logged as a warning, once per session."""
+        if self._tags_save_blocked:
+            return
         path = self._global_tags_path()
+        if self._tags_clean_load and not self._tags_backed_up:
+            self._tags_backed_up = True
+            try:
+                if os.path.exists(path):
+                    shutil.copy2(path, path + ".bak")
+            except Exception:                        # noqa: BLE001
+                self._warn_tag_save(path)
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(self.dashboard.markers.to_list(), fh)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, path)                    # atomic
         except Exception:                            # noqa: BLE001
-            pass
+            self._warn_tag_save(path)
+
+    def _warn_tag_save(self, path: str) -> None:
+        if not self._tags_save_warned:
+            self._tags_save_warned = True
+            logging.getLogger("ferrodac").warning(
+                "could not save the tag catalog to %s", path, exc_info=True)
 
     def _migrate_legacy_session(self) -> None:
         """Carry an existing global session.json into the Default project's
@@ -2500,7 +2608,8 @@ class MainWindow(QMainWindow):
         from ..store import export_window
         try:
             export_window(dest, self.dashboard.export_sources(), self.resolver,
-                          m.t, m.t_end, tags=self.dashboard.markers.to_list(),
+                          m.t, m.t_end,
+                          tags=self.dashboard.markers.to_list(include_unparsed=False),
                           store=self.store_writer.store if self.store_writer else None,
                           media_root=self._project_root())
             csv = os.path.join(dest, "data.csv")
@@ -2721,7 +2830,7 @@ class MainWindow(QMainWindow):
             return
         from ..store import export_window
         resolver = self.resolver
-        tags = self.dashboard.markers.to_list()
+        tags = self.dashboard.markers.to_list(include_unparsed=False)
         writer = self.store_writer if flush else None
         store = self.store_writer.store if self.store_writer else None
         root = self._project_root()          # media_root: clips+photos into the bundle

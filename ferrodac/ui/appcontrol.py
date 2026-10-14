@@ -1175,7 +1175,9 @@ def build_control_surface(app) -> ControlSurface:
     # NOT gui()-wrapped: export_window reads via the resolver (RAM+store+hub) and can be
     # slow, so it runs OFF the GUI thread. But the source/marker/window SNAPSHOT is taken
     # ON the GUI thread first (they're GUI-owned), then handed to export_window off-thread —
-    # exactly like the app's own _export_task.
+    # exactly like the app's own _export_task. Tags go in as well-formed marker dicts only
+    # (include_unparsed=False): entries tags.json kept verbatim but could not read would
+    # break the export.
     def _export_inputs(p):
         def snap():
             tc = app.time_context
@@ -1188,7 +1190,7 @@ def build_control_surface(app) -> ControlSurface:
             sw = getattr(app, "store_writer", None)
             root = app._project_root() if hasattr(app, "_project_root") else None
             return {"sources": app.dashboard.export_sources(),
-                    "tags": app.dashboard.markers.to_list(),
+                    "tags": app.dashboard.markers.to_list(include_unparsed=False),
                     "t0": float(t0), "t1": float(t1),
                     "resolver": getattr(app, "resolver", None),
                     "store": sw.store if sw is not None else None, "root": root}
