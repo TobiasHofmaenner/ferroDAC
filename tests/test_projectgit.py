@@ -190,7 +190,7 @@ def _diverged(tmp_path, a_edit, b_edit):
     a = tmp_path / "a"
     a.mkdir()
     ra = ProjectRepo(str(a))
-    (a / "working.json").write_text('{"view": "base"}\n')
+    (a / "layout.json").write_text('{"view": "base"}\n')
     assert ra.commit("base")
     ra.set_remote(str(bare))
     assert ra.push()[0]
@@ -236,16 +236,16 @@ def test_pull_policy_overrides_user_config(tmp_path, git_isolated):
 @pytest.mark.parametrize("user_cfg", ["", "[pull]\n\trebase = false\n"],
                          ids=["stock-git", "merge-configured-git"])
 def test_pull_conflict_aborts_cleanly(tmp_path, git_isolated, user_cfg):
-    """Both sides edit working.json differently: the pull is undone (merge --abort),
+    """Both sides edit layout.json differently: the pull is undone (merge --abort),
     the file is A's own version with no conflict markers, and the report names it."""
     git_isolated.write_text(user_cfg)
-    _bare, a, ra = _diverged(tmp_path, ("working.json", '{"view": "A"}\n', "from a"),
-                             ("working.json", '{"view": "B"}\n', "from b"))
+    _bare, a, ra = _diverged(tmp_path, ("layout.json", '{"view": "A"}\n', "from a"),
+                             ("layout.json", '{"view": "B"}\n', "from b"))
     head = _git_out(a, "rev-parse", "HEAD")
     ok, msg = ra.pull()
     assert ok is False
-    assert "working.json" in msg, msg
-    text = (a / "working.json").read_text()
+    assert "layout.json" in msg, msg
+    text = (a / "layout.json").read_text()
     assert text == '{"view": "A"}\n' and "<<<<<<<" not in text
     assert ra.in_conflict() is False
     assert not (a / ".git" / "MERGE_HEAD").exists()
@@ -255,8 +255,8 @@ def test_pull_conflict_aborts_cleanly(tmp_path, git_isolated, user_cfg):
 def test_pull_reports_when_abort_fails(tmp_path, git_isolated, monkeypatch):
     """If `merge --abort` cannot clean up, Pull says so instead of claiming nothing
     changed."""
-    _bare, _a, ra = _diverged(tmp_path, ("working.json", '{"view": "A"}\n', "from a"),
-                              ("working.json", '{"view": "B"}\n', "from b"))
+    _bare, _a, ra = _diverged(tmp_path, ("layout.json", '{"view": "A"}\n', "from a"),
+                              ("layout.json", '{"view": "B"}\n', "from b"))
     real = ra._git
 
     def no_abort(*args, **kw):
@@ -266,25 +266,25 @@ def test_pull_reports_when_abort_fails(tmp_path, git_isolated, monkeypatch):
     monkeypatch.setattr(ra, "_git", no_abort)
     ok, msg = ra.pull()
     assert ok is False
-    assert "could not be undone" in msg and "working.json" in msg, msg
+    assert "could not be undone" in msg and "layout.json" in msg, msg
     assert ra.in_conflict() is True
 
 
 def _raw_conflict(p):
-    """Leave `p` mid-merge with a conflict in working.json, via plain git."""
+    """Leave `p` mid-merge with a conflict in layout.json, via plain git."""
     from ferrodac.core.projectgit import ProjectRepo
     repo = ProjectRepo(str(p))
-    (p / "working.json").write_text('{"view": "base"}\n')
+    (p / "layout.json").write_text('{"view": "base"}\n')
     assert repo.commit("base")
     subprocess.run(["git", "-C", str(p), "checkout", "-q", "-b", "other"], check=True)
-    (p / "working.json").write_text('{"view": "other"}\n')
+    (p / "layout.json").write_text('{"view": "other"}\n')
     assert repo.commit("other")
     subprocess.run(["git", "-C", str(p), "checkout", "-q", "main"], check=True)
-    (p / "working.json").write_text('{"view": "mine"}\n')
+    (p / "layout.json").write_text('{"view": "mine"}\n')
     assert repo.commit("mine")
     r = subprocess.run(["git", "-C", str(p), "merge", "other"], capture_output=True)
     assert r.returncode != 0 and (p / ".git" / "MERGE_HEAD").exists()
-    assert "<<<<<<<" in (p / "working.json").read_text()
+    assert "<<<<<<<" in (p / "layout.json").read_text()
     return repo
 
 
@@ -298,7 +298,7 @@ def test_commit_refuses_in_conflict_state(tmp_path, git_isolated):
     repo = _raw_conflict(p)
     repo.set_remote(str(bare))
     assert repo.in_conflict() is True
-    assert repo.conflicted_files() == ["working.json"]
+    assert repo.conflicted_files() == ["layout.json"]
     head = _git_out(p, "rev-parse", "HEAD")
     (p / "notes.md").write_text("new\n")
     assert repo.commit("Recorded run") is None
@@ -372,3 +372,126 @@ def test_timeout_removes_own_lock(tmp_path, git_isolated, monkeypatch):
     assert repo.last_error
     monkeypatch.setattr(repo, "_git", real)
     assert repo.commit("second")                    # the repo is usable again
+
+
+# -- managed .gitignore: bulk video + per-machine files (SP-9) ------------------------
+
+_MANAGED = ("*.tmp", "media/*.mp4", "media/*.mov", "media/*.webm", "media/*.mkv",
+            "reports/*/media/*.mp4", "reports/*/media/*.mov", "/working.json")
+
+
+def _plain_commit(p, msg="pre-fix"):
+    """Commit everything with plain git, the way a pre-SP-9 client did (no ignore
+    block) — to stage a project that already tracks clips / working.json."""
+    from ferrodac.core.projectgit import ProjectRepo
+    ProjectRepo(str(p)).init()
+    subprocess.run(["git", "-C", str(p), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(p), "commit", "-q", "-m", msg], check=True)
+
+
+def _tracked(p):
+    return set(_git_out(p, "ls-files").splitlines())
+
+
+def test_ensure_ignore_writes_managed_block_preserving_user_lines(tmp_path, git_isolated):
+    from ferrodac.core.projectgit import ProjectRepo
+    p = tmp_path / "p"
+    p.mkdir()
+    (p / ".gitignore").write_text("build/\n")
+    repo = ProjectRepo(str(p))
+    repo.init()
+    assert repo.ensure_ignore() is True
+    text = (p / ".gitignore").read_text()
+    lines = text.splitlines()
+    assert lines[0] == "build/"                          # the user's line is kept
+    begin = [i for i, ln in enumerate(lines) if ln.startswith("# >>> ferroDAC managed")]
+    end = [i for i, ln in enumerate(lines) if ln == "# <<< ferroDAC managed <<<"]
+    assert len(begin) == 1 and len(end) == 1 and begin[0] < end[0]
+    assert set(_MANAGED) <= set(lines[begin[0] + 1:end[0]])
+    before = (p / ".gitignore").read_bytes()
+    assert repo.ensure_ignore() is False                 # current → no rewrite
+    assert (p / ".gitignore").read_bytes() == before
+
+    # an older block is replaced IN PLACE; user lines on both sides survive
+    (p / ".gitignore").write_text("build/\n# >>> ferroDAC managed (v0) >>>\nold-pattern\n"
+                                  "# <<< ferroDAC managed <<<\ndist/\n")
+    assert repo.ensure_ignore() is True
+    lines = (p / ".gitignore").read_text().splitlines()
+    assert lines[0] == "build/" and lines[-1] == "dist/"
+    assert "old-pattern" not in lines and set(_MANAGED) <= set(lines)
+    assert not [f for f in os.listdir(p) if f.endswith(".tmp")]   # atomic, no leftovers
+
+
+def test_new_clips_not_committed_old_clips_stay_tracked(tmp_path, git_isolated):
+    """New video in media/ (and run-bundle copies) is never committed; a clip an older
+    version already committed stays tracked, so no pull deletes a collaborator's file.
+    Photos are still versioned."""
+    from ferrodac.core.projectgit import ProjectRepo
+    p = tmp_path / "p"
+    (p / "media").mkdir(parents=True)
+    (p / "media" / "a.mp4").write_bytes(b"old clip")
+    _plain_commit(p)
+    repo = ProjectRepo(str(p))
+    repo.ensure_ignore()
+    (p / "media" / "b.mp4").write_bytes(b"new clip")
+    (p / "media" / "p.png").write_bytes(b"photo")
+    (p / "reports" / "run_1" / "media").mkdir(parents=True)
+    (p / "reports" / "run_1" / "media" / "b.mp4").write_bytes(b"bundle copy")
+    assert repo.commit("Recorded run_1"), repo.last_error
+    files = _tracked(p)
+    assert "media/a.mp4" in files and "media/p.png" in files and ".gitignore" in files
+    assert "media/b.mp4" not in files
+    assert "reports/run_1/media/b.mp4" not in files
+    assert (p / "media" / "b.mp4").exists()
+
+
+def test_working_json_untracked_but_kept_on_disk(tmp_path, git_isolated):
+    """The per-machine session file (and *.tmp leftovers) leave the index at the next
+    commit; the files stay on disk. Only the project-root working.json is affected."""
+    from ferrodac.core.projectgit import ProjectRepo
+    p = tmp_path / "p"
+    (p / "sub").mkdir(parents=True)
+    (p / "working.json").write_text('{"view": "mine"}\n')
+    (p / "sub" / "working.json").write_text("user data\n")
+    (p / "project.json.tmp").write_text("half-written\n")
+    (p / "notes.md").write_text("n\n")
+    _plain_commit(p)
+    assert {"working.json", "project.json.tmp"} <= _tracked(p)
+    repo = ProjectRepo(str(p))
+    assert repo.commit("checkpoint"), repo.last_error
+    files = _tracked(p)
+    assert "working.json" not in files and "project.json.tmp" not in files
+    assert "sub/working.json" in files and "notes.md" in files
+    assert "working.json" not in _git_out(p, "ls-tree", "--name-only", "HEAD").split()
+    assert (p / "working.json").read_text() == '{"view": "mine"}\n'
+    assert (p / "project.json.tmp").exists()
+    assert repo.ensure_ignore() is False and repo.commit("again") is None   # settled
+
+
+def test_pull_after_remote_untrack_keeps_local_working_json(tmp_path, git_isolated):
+    """B (this version) commits + pushes the working.json untrack. A pulls: pull()
+    un-versions A's own copy first, so merging B's removal cannot delete A's file."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    a = tmp_path / "a"
+    a.mkdir()
+    (a / "working.json").write_text('{"view": "A"}\n')
+    (a / "notes.md").write_text("shared\n")
+    _plain_commit(a, "base")                         # a project from before the fix
+    ra = ProjectRepo(str(a))
+    ra.set_remote(str(bare))
+    assert ra.push()[0]
+    b = tmp_path / "b"
+    ProjectRepo.clone(str(bare), str(b))
+    rb = ProjectRepo(str(b))
+    assert rb.commit("Edited documents"), rb.last_error   # untracks working.json
+    assert "working.json" not in _tracked(b)
+    assert rb.push()[0]
+
+    ok, msg = ra.pull()
+    assert ok is True, msg
+    assert (a / "working.json").read_text() == '{"view": "A"}\n'
+    assert "working.json" not in _tracked(a)
+    assert "Stop versioning per-machine files" in [h["message"] for h in ra.log()]
+    assert ra.in_conflict() is False and not ra.is_dirty()

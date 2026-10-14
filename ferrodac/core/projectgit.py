@@ -6,6 +6,12 @@ folder; this versions them with git. Measurements are NOT here (they stay in the
 data plane). Commits happen at BOUNDARIES (a recording saved, a named layout, a manual
 checkpoint, settled doc edits), never per keystroke.
 
+Not everything in the folder is versioned: a managed block in the project's .gitignore
+(see ensure_ignore) keeps out new video clips (bulk media, also copied into run
+bundles), *.tmp leftovers and the per-machine working session (working.json). Clips an
+older version already committed stay tracked, so no pull deletes anyone's file; backups
+walk the folder and still include every clip.
+
 Everything is defensive: git missing or a failure never raises into the app — a commit
 just doesn't happen.
 """
@@ -17,6 +23,7 @@ import os
 import re
 import subprocess
 import time
+import uuid
 
 log = logging.getLogger(__name__)
 
@@ -30,6 +37,45 @@ _IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
 _LOCK_STALE_S = 900
 
 _UNRESOLVED = "unresolved merge — resolve it with git first"
+
+# The ferroDAC-managed block of a project's .gitignore: everything between these marker
+# lines is rewritten by ensure_ignore (the user's own lines around it are kept).
+_IGNORE_BEGIN = "# >>> ferroDAC managed (edits inside this block are overwritten) >>>"
+_IGNORE_BEGIN_PREFIX = "# >>> ferroDAC managed"
+_IGNORE_END = "# <<< ferroDAC managed <<<"
+_IGNORE_PATTERNS = (
+    "*.tmp",                                     # half-written atomic-save leftovers
+    "media/*.mp4", "media/*.mov", "media/*.webm", "media/*.mkv",   # new video clips
+    "reports/*/media/*.mp4", "reports/*/media/*.mov",   # their run-bundle copies
+    "/working.json",                             # the per-machine working session
+)
+# Of those, the patterns whose already-tracked files are also dropped from the index
+# (kept on disk). Media is ignore-only: untracking a clip would make every pull delete
+# a collaborator's copy.
+_UNTRACK = ("/working.json", "*.tmp")
+
+
+def _with_managed_block(text: str) -> str:
+    """`text` (a .gitignore) with the managed block current: an existing block (the
+    last begin marker before the first end marker) is replaced in place, else the
+    block is appended. Every other line is kept, in the file's own (LF or CRLF)
+    line-ending style."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    block = [_IGNORE_BEGIN, *_IGNORE_PATTERNS, _IGNORE_END]
+    end = next((i for i, ln in enumerate(lines) if ln.strip() == _IGNORE_END), None)
+    begin = None
+    if end is not None:
+        begin = next((i for i in range(end - 1, -1, -1)
+                      if lines[i].startswith(_IGNORE_BEGIN_PREFIX)), None)
+    if begin is not None:
+        lines[begin:end + 1] = block
+    else:
+        if lines and lines[-1].strip():
+            lines.append("")                     # a blank line before the block
+        lines += block
+    return nl.join(lines) + nl
+
 
 # userinfo (user[:pass]@) in an http(s) URL — a credential baked into a remote URL
 _USERINFO = re.compile(r"^(https?://)[^/@]*@", re.IGNORECASE)
@@ -157,10 +203,53 @@ class ProjectRepo:
         except Exception:                       # noqa: BLE001
             return False
 
+    def ensure_ignore(self) -> bool:
+        """Make the project's .gitignore carry the current ferroDAC-managed block
+        (user lines kept; written atomically, and only when it changes), then drop
+        already-tracked per-machine files (_UNTRACK: the root working.json, *.tmp)
+        from the index — the files stay on disk. Returns True if it changed the
+        .gitignore or the index. Git failures raise (callers handle them)."""
+        changed = False
+        path = os.path.join(self.path, ".gitignore")
+        try:
+            with open(path, "rb") as fh:
+                old = fh.read()
+        except FileNotFoundError:
+            old = b""
+        new = _with_managed_block(old.decode("utf-8", errors="surrogateescape")
+                                  ).encode("utf-8", errors="surrogateescape")
+        if new != old:
+            # a unique sibling (*.tmp, so never committed), created with the usual
+            # umask-derived mode, then atomically renamed over .gitignore
+            tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                with open(tmp, "xb") as fh:
+                    fh.write(new)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            changed = True
+        if self.is_repo():
+            files = set()
+            for pat in _UNTRACK:
+                out = self._git("ls-files", "-c", "-i", "-z", "-x", pat).stdout
+                files.update(f for f in out.split("\0") if f)
+            if files:
+                self._git("--literal-pathspecs", "rm", "-q", "--cached", "--",
+                          *sorted(files))
+                changed = True
+        return changed
+
     def commit(self, message: str, author=None):
-        """Stage everything and commit if there's anything to commit. `author` is an
-        optional (name, email) attributing the commit to the real user (else the repo's
-        configured identity). Returns the new sha, or None (nothing to commit / failure).
+        """Stage everything not ignored and commit if there's anything to commit (the
+        managed .gitignore is brought up to date first, see ensure_ignore). `author`
+        is an optional (name, email) attributing the commit to the real user (else the
+        repo's configured identity). Returns the new sha, or None (nothing to commit /
+        failure).
 
         Refuses (None, `last_error` set, nothing staged) while a merge/rebase is
         unresolved — `add -A` would commit the conflict markers. Removes a stale
@@ -181,6 +270,7 @@ class ProjectRepo:
                 log.warning("not committing %s: %s", self.path, _UNRESOLVED)
                 return None
             t0 = time.time()                    # a lock newer than this is our git's
+            self.ensure_ignore()
             self._git("add", "-A")
             if not self._git("status", "--porcelain").stdout.strip():
                 return None                     # clean → nothing to record
@@ -274,9 +364,30 @@ class ProjectRepo:
         (no rebase, no editor). If the merge conflicts it is undone (`merge --abort`)
         and the conflicting files are reported — the working copy is left as it was,
         never with conflict markers. Refused while a merge is already unresolved.
+
+        Before fetching, the managed .gitignore is brought up to date (ensure_ignore)
+        and, if that changed anything, committed as 'Stop versioning per-machine files'
+        (with any other pending changes): once this side no longer tracks working.json,
+        merging a remote commit that un-versions it cannot delete the local file.
         `cred` as in `push`. Returns (ok, message)."""
         if self.in_conflict():
             return False, "Unresolved merge — resolve it with git first; nothing pulled."
+        if self.remote_url():                   # (no remote → _remote_op says so)
+            try:
+                if self.ensure_ignore() and self.commit(
+                        "Stop versioning per-machine files") is None \
+                        and self.last_error:
+                    return False, f"Not pulled: {self.last_error}"
+            except FileNotFoundError:
+                return False, "git is not installed"
+            except subprocess.TimeoutExpired:
+                return False, "Not pulled: git timed out updating .gitignore."
+            except Exception as exc:            # noqa: BLE001 — never break the app
+                log.warning("pull prep failed in %s: %s", self.path, exc)
+                why = [ln.strip() for ln in str(getattr(exc, "stderr", None) or exc)
+                       .splitlines() if ln.strip()]
+                return False, ("Not pulled: could not update .gitignore"
+                               + (f" ({why[0]})" if why else "") + ".")
         ok, msg = self._remote_op("pull", "--no-rebase", "--ff", "--no-edit", "origin",
                                   self.current_branch(), ok_msg="Up to date.", cred=cred)
         if ok or not self.in_conflict():
