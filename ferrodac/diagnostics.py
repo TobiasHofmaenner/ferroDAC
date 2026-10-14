@@ -156,13 +156,36 @@ def _write(s: str) -> None:
             pass
 
 
+_CRASH_BACKUPS = 3      # previous runs' crash logs kept: ferrodac.crash.log.1 … .3
+
+
+def _shift_previous(path: str, keep: int = _CRASH_BACKUPS) -> None:
+    """Keep the previous run's non-empty `path` as `path`.1 (.1 → .2 … up to
+    .`keep`; the oldest falls off), so a relaunch after a crash doesn't destroy
+    its trace. A refused rename (Windows: a second instance holds the file open)
+    is ignored: the caller then appends to the existing file."""
+    try:
+        if os.path.getsize(path) == 0:
+            return
+    except OSError:
+        return                                # no previous file
+    try:
+        for i in range(keep - 1, 0, -1):
+            if os.path.exists(f"{path}.{i}"):
+                os.replace(f"{path}.{i}", f"{path}.{i + 1}")
+        os.replace(path, f"{path}.1")
+    except OSError:
+        pass
+
+
 def _install_faulthandler(logdir: str) -> None:
     global _crash_file
     if logdir:
         try:
             os.makedirs(logdir, exist_ok=True)
-            _crash_file = open(os.path.join(logdir, "ferrodac.crash.log"),
-                               "w", encoding="utf-8")
+            path = os.path.join(logdir, "ferrodac.crash.log")
+            _shift_previous(path)
+            _crash_file = open(path, "a", encoding="utf-8")
         except Exception:
             _crash_file = None
     # The fatal-signal dump goes to a real fd: the crash log if we have one (it
