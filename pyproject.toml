@@ -35,10 +35,12 @@ dependencies = [
     "psutil>=5.9",
     # Hub networking — publish to / consume from a ferroDAC hub (agent + viewer).
     # Optional at runtime (the app degrades via net.GRPC_AVAILABLE), but bundled so
-    # the feature works in the packaged client. The protobuf floor satisfies the
-    # generated contract stubs (gencode requires runtime >= 6.33.5).
-    "grpcio>=1.82.1",   # floor set by the generated stubs (see server/proto/gen.sh)
-    "protobuf>=6.33.5",
+    # the feature works in the packaged client. Both bounds are set by the generated
+    # contract stubs (server/proto/gen.sh): the protobuf runtime must be >= gencode
+    # 7.35.0, same major; grpcio must be >= the grpcio-tools that generated them.
+    # tests/test_contract_stubs.py pins these to the committed stubs.
+    "grpcio>=1.82.1,<2",
+    "protobuf>=7.35.0,<8",
     # Computer-vision sources (camera OCR).
     "opencv-python-headless>=4.8",
     # The "General" OCR engine — a DNN (PP-OCR via ONNX Runtime). Optional: the

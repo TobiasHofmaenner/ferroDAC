@@ -2,9 +2,11 @@
 # Milestone 1: the gRPC data plane + the durable Zarr store (sync target + read
 # tier, DESIGN §12.1). FastAPI/REST + remote object storage arrive later.
 
-grpcio>=1.82.1   # must satisfy the GENERATED stubs (gen.sh pins the tools)
-# Match the generated contract stubs (gencode requires runtime >= 6.33.5).
-protobuf>=6.33.5
+# Both bounds are set by the GENERATED contract stubs (gen.sh pins the tools): the
+# protobuf runtime must be >= gencode 7.35.0, same major; grpcio >= the generating
+# grpcio-tools. Keep in step with pyproject.toml (tests/test_contract_stubs.py).
+grpcio>=1.82.1,<2
+protobuf>=7.35.0,<8
 
 # The shared store engine (ferrodac.store, copied into the image) runs the SAME
 # ZarrStore server-side, so local↔hub sync is a chunk copy. Keep these in step
