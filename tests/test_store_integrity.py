@@ -718,7 +718,14 @@ def test_finalize_thread_concurrent_with_appends(tmp_path):
     threads = [threading.Thread(target=write), threading.Thread(target=finalize)]
     for th in threads:
         th.start()
-    time.sleep(1.0)
+    # Run until the writer has crossed a chunk boundary and the finalizer has
+    # overlapped it at least twice -- a condition, not a wall-clock budget, so a
+    # loaded CI box only makes the test slower, never fail. 20 s is a generous cap.
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline and not errors:
+        if done["passes"] >= 2 and done["rows"] > C:
+            break
+        time.sleep(0.02)
     stop.set()
     for th in threads:
         th.join(10)
