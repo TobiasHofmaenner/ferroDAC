@@ -229,6 +229,9 @@ def test_source_join_does_not_query_coverage_sync(qapp):
     try:
         assert _drain(qapp, deferred, lambda: bool(_bars(win, "dev/a")))
         calls.clear()
+        # no periodic tick from here on: the fill below must come from the
+        # coverage refresh _rebuild_sources itself requests, not the 2 s cadence
+        win._live_timer.stop()
         store.keys.append("dev/new")                       # a device joined
         win._apply_store_sources(["dev/a", "dev/new"])     # the catalog delivery
         assert "dev/new" in win.ribbon._rows               # its row shows at once
@@ -237,9 +240,42 @@ def test_source_join_does_not_query_coverage_sync(qapp):
         assert not win.ribbon._bars["dev/new"].isVisible()
         assert _bars(win, "dev/a") == tuple(cover["dev/a"])   # survivor kept
         assert calls.on(main) == [], calls.on(main)       # no GUI-thread coverage
-        assert _drain(qapp, deferred, lambda: bool(_bars(win, "dev/new")))
+        assert _drain(qapp, deferred, lambda: bool(_bars(win, "dev/new")),
+                      timeout=1.5)
         assert _bars(win, "dev/new") == tuple(cover["dev/new"])   # filled on delivery
         assert calls.on(main) == [], calls.on(main)
+    finally:
+        _close(win, reads)
+
+
+@pytest.mark.ui
+def test_catalog_is_listed_on_the_2s_cadence(qapp):
+    """The store catalog is listed every 4th 500 ms view tick (2 s), not on every
+    tick, and off the GUI thread."""
+    now = time.time()
+    cover = {"dev/a": [(now - 300.0, now)], "dev/b": [(now - 60.0, now)]}
+    main = threading.get_ident()
+    win, reads, calls, _store, deferred = _open(cover, list(cover))
+    try:
+        win._live_timer.stop()                              # the test drives the ticks
+        assert _drain(qapp, deferred,
+                      lambda: win._listed and all(_bars(win, k) for k in cover))
+        calls.clear()
+        win._cov_ticks = 0
+
+        def sources_calls():
+            return [c for c in calls.log if c[0] == "sources"]
+
+        for _ in range(3):
+            win._live_tick()
+        _drain(qapp, deferred, lambda: False, timeout=0.2)
+        assert sources_calls() == []                        # not on ticks 1-3
+        win._live_tick()                                    # tick 4 = 2 s
+        assert _drain(qapp, deferred, lambda: bool(sources_calls()), timeout=1.5)
+        _drain(qapp, deferred, lambda: False, timeout=0.2)
+        got = sources_calls()
+        assert len(got) == 1, got                           # exactly one listing
+        assert got[0][2] != main                            # on the read pool
     finally:
         _close(win, reads)
 
@@ -305,7 +341,9 @@ def test_live_open_keeps_a_user_moved_ribbon(qapp):
         before = vb.viewRange()[0]
         assert _drain(qapp, deferred, lambda: bool(_bars(win, "dev/a")))
         assert tc.width == pytest.approx(600.0)             # not re-framed
-        assert vb.viewRange()[0] == pytest.approx(before)
+        # absolute: the default relative tolerance is ~±1800 s on an epoch
+        # timestamp, wide enough to pass a re-framed (~500 s shifted) view
+        assert vb.viewRange()[0] == pytest.approx(before, abs=1e-3)
     finally:
         _close(win, reads)
 
