@@ -8,15 +8,23 @@ The recogniser is **pluggable** — a detector picks an engine by key:
   - ``tesseract`` — fast and light, great on clean printed digits with a
                     character whitelist; weak on segmented / styled displays.
 
-Each engine takes the cropped ROI and the detector (for its preprocessing /
-whitelist prefs) and returns ``(text, debug_image)``.
+Each engine takes the cropped ROI, the detector (for its preprocessing / whitelist
+/ min_conf prefs) and a ``mode`` and returns an :class:`OcrResult` (text, confidence,
+debug image). ``mode='line'`` reads the crop as one line of text; ``'detect'`` (only
+engines with ``supports_detect``) first locates text boxes in it. The detector runs
+the line read and falls back to a detect read when that is refused
+(``Detector.read``).
 """
 
 from __future__ import annotations
 
+import logging
 import shutil
 import subprocess
+import threading
 import unicodedata
+from dataclasses import dataclass, field
+from typing import Optional
 
 import numpy as np
 
@@ -31,6 +39,8 @@ except Exception:  # pragma: no cover
     _HAVE_CV2 = False
 
 _TESSERACT = shutil.which("tesseract")
+
+log = logging.getLogger(__name__)
 
 
 def have_ocr() -> bool:
@@ -159,15 +169,28 @@ def _rotate(gray, deg):
 # --------------------------------------------------------------------------- #
 #  Engines
 # --------------------------------------------------------------------------- #
+@dataclass
+class OcrResult:
+    """One engine read: the ``text`` (restricted to the detector's whitelist), the
+    engine's confidence ``conf`` in [0, 1] (None when the engine reports none, as
+    Tesseract, or read nothing) and the ``debug`` image the engine saw (grayscale,
+    for the dialog)."""
+
+    text: str
+    conf: Optional[float] = None
+    debug: Optional[np.ndarray] = field(default=None, compare=False, repr=False)
+
+
 class _Engine:
     key = ""
     label = ""
+    supports_detect = False      # has a 'detect' mode (text detection + recognition)
 
     def available(self) -> bool:
         return False
 
-    def read(self, rgb, det):                 # -> (text, debug_gray)
-        return "", None
+    def read(self, rgb, det, mode="line") -> OcrResult:
+        return OcrResult("")
 
 
 class TesseractEngine(_Engine):
@@ -177,19 +200,35 @@ class TesseractEngine(_Engine):
     def available(self) -> bool:
         return _TESSERACT is not None and _HAVE_CV2
 
-    def read(self, rgb, det):
+    def read(self, rgb, det, mode="line") -> OcrResult:
+        """One Tesseract run (``det.psm`` page mode, whatever ``mode``): it reports
+        no confidence, so ``conf`` is None and the min_conf gate does not apply."""
         gray = preprocess(rgb, det.invert, det.threshold, det.scale, det.adaptive,
                           det.denoise, det.rotate, det.thresh_value)
-        return recognize(gray, det.whitelist, det.psm), gray
+        return OcrResult(recognize(gray, det.whitelist, det.psm), None, gray)
 
 
 class GeneralEngine(_Engine):
-    """PP-OCR (RapidOCR / ONNX Runtime) — a DNN that reads the *raw colour* crop."""
+    """PP-OCR (RapidOCR / ONNX Runtime) — a DNN that reads the *raw colour* crop.
+
+    ``mode='line'`` runs recognition only on the whole crop (no text detection, no
+    angle classification): on a tight single-value ROI that reads every character,
+    where the detector cuts the value into pieces and drops minus signs.
+    ``mode='detect'`` pads the crop and runs the full pipeline, for a loose ROI; its
+    boxes below ``det.min_conf`` are dropped, the rest joined in reading order.
+
+    One model instance is shared by every detector and thread (the CV runner's pool
+    and the dialog): it is built lazily, once, under ``_lock``; a failed build is
+    logged once and disables the engine (``_ok = False``) instead of being retried
+    on every read."""
 
     key = "general"
     label = "General — DNN (PP-OCR), most robust"
+    supports_detect = True
     _ocr = None
-    _ok = None
+    _ok = None                  # None: not probed; False: not importable / build failed
+    _lock = threading.Lock()    # guards the lazy model build and _failures
+    _failures = 0               # model call exceptions (rate-limits their log)
 
     def available(self) -> bool:
         if GeneralEngine._ok is None:
@@ -201,26 +240,90 @@ class GeneralEngine(_Engine):
         return bool(GeneralEngine._ok)
 
     def _engine(self):
-        if GeneralEngine._ocr is None:
-            from rapidocr_onnxruntime import RapidOCR
-            GeneralEngine._ocr = RapidOCR()
-        return GeneralEngine._ocr
+        """The shared RapidOCR instance, built on first use; None if it cannot be."""
+        eng = GeneralEngine._ocr
+        if eng is not None:
+            return eng
+        with GeneralEngine._lock:
+            if GeneralEngine._ocr is None and GeneralEngine._ok is not False:
+                try:
+                    from rapidocr_onnxruntime import RapidOCR
+                    GeneralEngine._ocr = RapidOCR()
+                except Exception:
+                    log.warning("General OCR engine: the PP-OCR model could not be "
+                                "loaded; the engine is disabled", exc_info=True)
+                    GeneralEngine._ok = False
+            return GeneralEngine._ocr
 
-    def read(self, rgb, det):
+    def _run(self, img, **kw):
+        """Call the model on an RGB image; a model exception is logged (the first 3
+        and every 100th) and reads as nothing."""
+        eng = self._engine()
+        if eng is None:
+            return None
+        try:
+            res, _elapse = eng(cv2.cvtColor(img, cv2.COLOR_RGB2BGR), **kw)
+            return res
+        except Exception:
+            with GeneralEngine._lock:
+                GeneralEngine._failures += 1
+                n = GeneralEngine._failures
+            if n <= 3 or n % 100 == 0:
+                log.warning("General OCR engine: model call failed (failure #%d)", n,
+                            exc_info=True)
+            return None
+
+    def read(self, rgb, det, mode="line") -> OcrResult:
         img = rgb
         if det.rotate:
             img = _rotate(img, det.rotate)
+        if mode == "detect":
+            text, conf, img = self._read_detect(img, det)
+        else:
+            text, conf, img = self._read_line(img)
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+        return OcrResult(_whitelist_filter(text, det.whitelist), conf, gray)
+
+    def _read_line(self, img):
+        h = img.shape[0]
+        if h < 48:                              # the recogniser's input height
+            f = 48.0 / max(h, 1)
+            img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+        res = self._run(img, use_det=False, use_cls=False, use_rec=True)
+        text = " ".join(str(t) for t, _s in res or ()).strip()   # [[text, score]]
+        if not text:
+            return "", None, img
+        return text, min(float(s) for _t, s in res), img
+
+    def _read_detect(self, img, det):
         h = img.shape[0]
         if h < 96:                              # DNN likes a reasonable height
             f = 96.0 / max(h, 1)
             img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
-        try:
-            res, _ = self._engine()(cv2.cvtColor(img, cv2.COLOR_RGB2BGR))
-        except Exception:
-            res = None
-        text = " ".join(t for _b, t, _s in res) if res else ""
-        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-        return _whitelist_filter(text, det.whitelist), gray
+        # the text detector needs a margin round the text: on a tight crop it cuts
+        # the value into pieces
+        pad = max(16, img.shape[0] // 2)
+        img = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
+        res = self._run(img, use_det=True, use_cls=True, use_rec=True)
+        boxes = []                              # (centre y, min x, height, text, score)
+        for box, text, score in res or ():
+            if float(score) < det.min_conf:
+                continue
+            ys = [float(p[1]) for p in box]
+            boxes.append((sum(ys) / len(ys), min(float(p[0]) for p in box),
+                          max(ys) - min(ys), str(text), float(score)))
+        if not boxes:
+            return "", None, img
+        conf = min(b[4] for b in boxes)
+        cys = [b[0] for b in boxes]
+        if max(cys) - min(cys) > 0.5 * float(np.median([b[2] for b in boxes])):
+            # more than one line: keep the lines apart, so the parser refuses a
+            # numeric read rather than fusing two values into one
+            boxes.sort(key=lambda b: (b[0], b[1]))
+            return " ".join(b[3] for b in boxes), conf, img
+        boxes.sort(key=lambda b: b[1])          # one line: left to right
+        sep = "" if det.numeric else " "
+        return sep.join(b[3] for b in boxes), conf, img
 
 
 _ENGINES = [GeneralEngine(), TesseractEngine()]

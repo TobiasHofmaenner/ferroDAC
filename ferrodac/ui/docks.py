@@ -52,7 +52,7 @@ from ..core.device import DeviceDescriptor, RateMode, SinkKind
 from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
-from ..vision.ocr import available_engines, get_engine, ocr_backend, qimage_to_rgb
+from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
 from ._common import STATUS_COLORS, clear_layout, color_for, fmt
 from .workspace import Dashboard
 
@@ -2166,6 +2166,11 @@ class ImageConfigDialog(QDialog):
         for val, label in DECIMAL_LABELS:
             self._decimal.addItem(label, val)
         form.addRow("Decimal", self._decimal)
+        self._min_conf = self._spin(0.0, 1.0, 0.7, step=0.05, decimals=2)
+        self._min_conf.setToolTip(
+            "Refuse a read the engine scores below this (status 1). Tesseract "
+            "reports no score, so it is not applied there.")
+        form.addRow("Min confidence", self._min_conf)
 
         # preprocessing
         self._invert = QCheckBox("Invert")
@@ -2304,6 +2309,7 @@ class ImageConfigDialog(QDialog):
             on_fail=self._fail.currentData(),
             whitelist=self._whitelist.text(),
             decimal=self._decimal.currentData(),
+            min_conf=self._min_conf.value(),
             invert=self._invert.isChecked(),
             threshold=self._thresh.isChecked(),
             adaptive=self._adaptive.isChecked(),
@@ -2330,21 +2336,20 @@ class ImageConfigDialog(QDialog):
             self._result.setText("draw a box over a live frame first")
             return
         det = self._current_detector()
-        rgb = qimage_to_rgb(img)
-        text, dbg = get_engine(det.engine).read(det.crop(rgb), det)
-        det.last_text = text
-        value, status = det._finalize(*det._parse_raw(text))
+        value, text, status = det.read(qimage_to_rgb(img))   # the runner's read path
+        dbg = det.last_debug
         if dbg is not None and dbg.ndim == 2:        # show what the engine sees
             h, w = dbg.shape
             qimg = QImage(dbg.tobytes(), w, h, w, QImage.Format.Format_Grayscale8)
             self._preview.setPixmap(QPixmap.fromImage(qimg).scaled(
                 self._preview.width(), self._preview.height(),
                 Qt.KeepAspectRatio, Qt.SmoothTransformation))
+        conf = "" if det.last_conf is None else f"  conf {det.last_conf:.2f}"
         if det.last_reason:
-            note = f"  (parse failed: {det.last_reason})"
+            note = f"  (refused: {det.last_reason})"
         else:
             note = "  (outside accept range)" if status else ""
-        self._result.setText(f"“{text}”  →  {value}" + note)
+        self._result.setText(f"“{text}”{conf}  →  {value}" + note)
 
     def _add(self):
         roi = self.editor.current_roi()
@@ -2371,6 +2376,7 @@ class ImageConfigDialog(QDialog):
         self._fail.setCurrentIndex(max(0, self._fail.findData(det.on_fail)))
         self._whitelist.setText(det.whitelist)
         self._decimal.setCurrentIndex(max(0, self._decimal.findData(det.decimal)))
+        self._min_conf.setValue(det.min_conf)
         self._invert.setChecked(det.invert)
         self._thresh.setChecked(det.threshold)
         self._adaptive.setChecked(det.adaptive)

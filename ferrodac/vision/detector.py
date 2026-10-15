@@ -3,10 +3,11 @@
 It crops its region of interest, recognises text, and turns it into a trustworthy
 routable value:
 
-    OCR text → parse → gain·x + offset → accept-window → stability filter
+    OCR text → confidence gate → parse → gain·x + offset → accept-window → stability
 
 with a failure policy (NaN gap / zero / hold-last) whenever a step rejects the
-read. The Dashboard registers each Detector as a normal SourcePort.
+read. The OCR is a line read first and, when that is refused, a detect read (see
+``Detector.read``). The Dashboard registers each Detector as a normal SourcePort.
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .ocr import get_engine, normalize_ocr_text, preprocess
+from .ocr import OcrResult, get_engine, normalize_ocr_text, preprocess
 
 # One number: sign, digits with '.'/',' separators (a bare leading or trailing one
 # allowed: '.5', '5.'), optional exponent. Spaces are NOT part of a number.
@@ -51,7 +52,7 @@ _LEGACY_WHITELIST_PRESETS = {"float": "0123456789.-", "int": "0123456789-"}
 
 # Configurable fields that are serialized with a saved session.
 CONFIG_FIELDS = (
-    "engine", "parse_as", "on_fail", "whitelist", "decimal", "unit",
+    "engine", "parse_as", "on_fail", "whitelist", "decimal", "min_conf", "unit",
     "scale", "invert", "threshold", "adaptive", "thresh_value", "denoise", "rotate",
     "gain", "offset", "vmin", "vmax", "smooth", "rate_hz",
 )
@@ -143,6 +144,9 @@ class Detector:
     on_fail: str = "nan"           # nan | zero | hold
     whitelist: str = WHITELIST_PRESETS["float"]
     decimal: str = "auto"          # decimal separator: auto | . | ,  (parse_number)
+    # refuse an engine read scoring below this (Tesseract reports no score: not
+    # applied); measured: wrong General reads score 0.43-0.63, right ones >= 0.83
+    min_conf: float = 0.7
     unit: str = ""
     psm: int = 7
     # preprocessing
@@ -164,7 +168,9 @@ class Detector:
     panel: object = None
     last_text: str = ""
     last_value: object = None
-    last_reason: str = ""          # why the last text did not parse ("" if it did)
+    last_reason: str = ""          # why the last read failed gate/parse ("" if parsed)
+    last_conf: Optional[float] = None    # the last read's engine confidence
+    last_debug: object = field(default=None, repr=False, compare=False)  # its image
     _good: object = field(default=None, repr=False)        # rolling window
     _last_good: object = field(default=None, repr=False)
 
@@ -198,14 +204,42 @@ class Detector:
                           self.adaptive, self.denoise, self.rotate, self.thresh_value)
 
     def read(self, rgb):
-        """OCR + parse + transform + range + stability → (value, raw_text, status)."""
-        text, _dbg = get_engine(self.engine).read(self.crop(rgb), self)
-        self.last_text = text
-        value, status = self._finalize(*self._parse_raw(text))
+        """OCR + gate + parse + transform + range + stability →
+        (value, raw_text, status).
+
+        A line read first (for the General engine: recognition only, the whole crop
+        as one line). If it is refused (below ``min_conf``, or it does not parse) and
+        the engine has a detect mode, a detect read (text boxes on a padded crop) is
+        tried and kept if it parses; otherwise the line read stands, with its reason.
+        ``last_text`` / ``last_conf`` / ``last_debug`` / ``last_reason`` describe the
+        read kept."""
+        eng = get_engine(self.engine)
+        crop = self.crop(rgb)
+        res = eng.read(crop, self, mode="line")
+        raw, ok = self._accept(res)
+        if not ok and eng.supports_detect:
+            reason = self.last_reason
+            alt = eng.read(crop, self, mode="detect")
+            alt_raw, alt_ok = self._accept(alt)
+            if alt_ok:
+                res, raw, ok = alt, alt_raw, True
+            else:
+                self.last_reason = reason
+        self.last_text, self.last_conf, self.last_debug = res.text, res.conf, res.debug
+        value, status = self._finalize(raw, ok)
         self.last_value = value
-        return value, text, status
+        return value, res.text, status
 
     # -- pipeline stages -----------------------------------------------------
+    def _accept(self, res: OcrResult):
+        """An engine read → (raw_value, ok): refused as 'low confidence' when the
+        engine scored it below ``min_conf`` (a None score skips the gate), else
+        ``_parse_raw``. Sets ``last_reason``."""
+        if res.conf is not None and res.conf < self.min_conf:
+            self.last_reason = f"low confidence ({res.conf:.2f} < {self.min_conf:g})"
+            return None, False
+        return self._parse_raw(res.text)
+
     def _parse_raw(self, text: str):
         """OCR text → (raw_value, ok) — no transform / failure policy yet.
 

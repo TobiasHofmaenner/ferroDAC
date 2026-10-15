@@ -1,0 +1,296 @@
+"""The General (PP-OCR) engine and the detector's read path (AVD-4).
+
+The engine used to run full text detection + classification + recognition on the
+tight ROI crop and join the boxes in detector order without their scores: on a tight
+crop the detector cut values into pieces ('N', '口', ['.2E-', '5', '1']) and lost
+minus signs, and a wrong read published at status 0. Now a detector reads in two
+steps: a recognition-only line read, gated on the engine's confidence (min_conf);
+only when that is refused, a detect read on a padded crop whose boxes are
+score-filtered and x-ordered, and kept only if it parses.
+"""
+
+import math
+import sys
+import threading
+import time
+import types
+from concurrent.futures import ThreadPoolExecutor
+
+import numpy as np
+import pytest
+
+cv2 = pytest.importorskip("cv2")
+
+from ferrodac.vision import detector as D  # noqa: E402
+from ferrodac.vision import ocr  # noqa: E402
+
+
+def _box(x, y, w=30, h=30):
+    """A RapidOCR box: four [x, y] corners, clockwise from the top left."""
+    return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+
+
+class FakeOCR:
+    """Stands in for a RapidOCR instance: records each call (kwargs and the image
+    shape) and answers from canned results — ``line`` (text, score) for a
+    recognition-only call, ``detect`` [(x, y, text, score)] for a detect call."""
+
+    def __init__(self, line=None, detect=None):
+        self.line = line
+        self.detect = detect
+        self.calls = []
+
+    def __call__(self, img, use_det=None, use_cls=None, use_rec=None):
+        self.calls.append({"shape": img.shape, "use_det": use_det,
+                           "use_cls": use_cls, "use_rec": use_rec})
+        if use_det is False:                     # recognition only: [[text, score]]
+            return ([list(self.line)] if self.line else None), [0.03]
+        if not self.detect:                      # nothing detected
+            return None, None
+        return ([[_box(x, y), t, s] for x, y, t, s in self.detect],
+                [0.05, 0.0, 0.03])
+
+
+@pytest.fixture
+def fake_general(monkeypatch):
+    """Install a FakeOCR as the General engine's model: ``fake_general(line=...,
+    detect=...)`` returns it."""
+    def install(**kw):
+        fake = FakeOCR(**kw)
+        monkeypatch.setattr(ocr.GeneralEngine, "_ocr", fake)
+        monkeypatch.setattr(ocr.GeneralEngine, "_ok", True)
+        return fake
+    return install
+
+
+def _frame(h=40, w=100):
+    return np.full((h, w, 3), 255, np.uint8)
+
+
+def _det(**kw):
+    h, w = kw.pop("shape", (40, 100))
+    kw.setdefault("engine", "general")
+    return D.Detector(id="d", name="n", sink_key="s", roi=(0, 0, w, h), **kw)
+
+
+def test_line_mode_is_rec_only(fake_general):
+    fake = fake_general(line=("-0.75", 0.99))
+    res = ocr.GeneralEngine().read(_frame(), _det(), mode="line")
+    assert res == ocr.OcrResult("-0.75", 0.99)
+    (call,) = fake.calls
+    assert call["use_det"] is False and call["use_cls"] is False
+    assert call["use_rec"] is True
+    assert call["shape"][0] >= 48                       # upscaled to h >= 48
+    # an accepted line read is the whole read: no detect fallback
+    det = _det()
+    assert det.read(_frame()) == (-0.75, "-0.75", 0)
+    assert len(fake.calls) == 2
+    assert det.last_conf == 0.99 and det.last_reason == ""
+
+
+def test_detect_mode_sorts_by_x_and_joins_numeric(fake_general):
+    fake_general(detect=[(50, 10, ".2E-", 0.9), (10, 10, "1", 0.95),
+                         (120, 10, "5", 0.97)])
+    res = ocr.GeneralEngine().read(_frame(), _det(), mode="detect")
+    assert res == ocr.OcrResult("1.2E-5", 0.9)
+
+
+def test_detect_mode_joins_text_with_spaces(fake_general):
+    fake_general(detect=[(80, 10, "ON", 0.9), (10, 10, "PUMP", 0.95)])
+    res = ocr.GeneralEngine().read(_frame(), _det(parse_as="text", whitelist=""),
+                                   mode="detect")
+    assert res == ocr.OcrResult("PUMP ON", 0.9)
+
+
+def test_detect_mode_drops_low_score_boxes(fake_general):
+    fake_general(detect=[(10, 10, "1", 0.95), (40, 10, "7", 0.3),
+                         (70, 10, "2", 0.97)])
+    res = ocr.GeneralEngine().read(_frame(), _det(), mode="detect")
+    assert res == ocr.OcrResult("12", 0.95)
+
+
+def test_detect_mode_multiline_not_merged(fake_general):
+    """Two lines (80 px apart, boxes 30 px tall) must not fuse into one number: x
+    order alone would join '12' and '34' into 1234 at status 0."""
+    fake = fake_general(line=("1234", 0.5),                  # refused: low confidence
+                        detect=[(10, 10, "12", 0.99), (10, 90, "34", 0.99)])
+    det = _det()
+    value, text, status = det.read(_frame())
+    assert math.isnan(value) and status == 1
+    assert len(fake.calls) == 2
+    assert det.last_reason.startswith("low confidence")     # the line read's reason
+    res = ocr.GeneralEngine().read(_frame(), _det(), mode="detect")
+    assert res.text == "12 34"                               # (y, x) order, spaces
+
+
+def test_detect_mode_pads_crop(fake_general):
+    fake = fake_general(detect=[(10, 10, "5", 0.99)])
+    ocr.GeneralEngine().read(_frame(40, 100), _det(), mode="detect")
+    up_h, up_w = 96, 240                     # the h < 96 upscale: 40x100 -> 96x240
+    pad = max(16, up_h // 2)
+    (call,) = fake.calls
+    assert call["shape"][:2] == (up_h + 2 * pad, up_w + 2 * pad)
+    assert call["use_det"] is True
+
+
+def test_low_confidence_fails_status_1(fake_general):
+    fake = fake_general(line=("12", 0.43), detect=[])
+    det = _det()
+    value, text, status = det.read(_frame())
+    assert math.isnan(value) and text == "12" and status == 1
+    assert len(fake.calls) == 2                              # the detect read ran
+    assert det.last_conf == 0.43 and det.last_text == "12"
+    assert det.last_reason.startswith("low confidence")
+
+
+def test_line_parse_failure_falls_back_to_detect(fake_general):
+    fake = fake_general(line=("1.26-5", 0.83),
+                        detect=[(10, 10, "1", 0.95), (50, 10, ".2E-", 0.9),
+                                (120, 10, "5", 0.97)])
+    det = _det()
+    value, text, status = det.read(_frame())
+    assert (value, text, status) == (1.2e-5, "1.2E-5", 0)
+    assert len(fake.calls) == 2
+    assert [c["use_det"] for c in fake.calls] == [False, True]
+    assert det.last_conf == 0.9 and det.last_reason == ""
+
+
+def test_min_conf_is_a_saved_config_field():
+    assert "min_conf" in D.CONFIG_FIELDS
+    assert _det().min_conf == 0.7                            # old layouts load this
+
+
+def test_engine_lazy_init_constructs_once(monkeypatch):
+    built = []
+
+    class SlowRapidOCR:
+        def __init__(self):
+            built.append(self)
+            time.sleep(0.05)
+
+    fake_mod = types.ModuleType("rapidocr_onnxruntime")
+    fake_mod.RapidOCR = SlowRapidOCR
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake_mod)
+    monkeypatch.setattr(ocr.GeneralEngine, "_ocr", None)
+    monkeypatch.setattr(ocr.GeneralEngine, "_ok", True)
+    eng = ocr.GeneralEngine()
+    start = threading.Barrier(8)
+
+    def get(_):
+        start.wait()
+        return eng._engine()
+
+    with ThreadPoolExecutor(8) as pool:
+        got = list(pool.map(get, range(8)))
+    assert len(built) == 1
+    assert all(m is built[0] for m in got)
+
+
+def test_engine_failed_init_is_cached_and_logged_once(monkeypatch, caplog):
+    tries = []
+
+    class BrokenRapidOCR:
+        def __init__(self):
+            tries.append(1)
+            raise RuntimeError("no model files")
+
+    fake_mod = types.ModuleType("rapidocr_onnxruntime")
+    fake_mod.RapidOCR = BrokenRapidOCR
+    monkeypatch.setitem(sys.modules, "rapidocr_onnxruntime", fake_mod)
+    monkeypatch.setattr(ocr.GeneralEngine, "_ocr", None)
+    monkeypatch.setattr(ocr.GeneralEngine, "_ok", True)
+    eng = ocr.GeneralEngine()
+    with caplog.at_level("WARNING", logger="ferrodac.vision"):
+        for _ in range(3):
+            assert eng.read(_frame(), _det()) == ocr.OcrResult("", None)
+    assert len(tries) == 1                                   # not retried every read
+    assert not eng.available()
+    assert len([r for r in caplog.records if "no model files" in r.getMessage()
+                or (r.exc_info and "no model files" in str(r.exc_info[1]))]) == 1
+
+
+def test_model_exception_reads_empty_and_is_logged(monkeypatch, caplog):
+    class Raising:
+        def __call__(self, *a, **kw):
+            raise RuntimeError("onnx boom")
+
+    monkeypatch.setattr(ocr.GeneralEngine, "_ocr", Raising())
+    monkeypatch.setattr(ocr.GeneralEngine, "_ok", True)
+    monkeypatch.setattr(ocr.GeneralEngine, "_failures", 0)
+    with caplog.at_level("WARNING", logger="ferrodac.vision"):
+        for _ in range(5):
+            res = ocr.GeneralEngine().read(_frame(), _det(), mode="line")
+            assert res == ocr.OcrResult("", None)
+    assert 1 <= len(caplog.records) <= 3                     # rate-limited
+
+
+def test_tesseract_result_has_no_confidence(monkeypatch):
+    calls = []
+
+    def fake_recognize(gray, whitelist="", psm=7):
+        calls.append(gray.shape)
+        return "12.5"
+
+    monkeypatch.setattr(ocr, "_TESSERACT", "/nonexistent/tesseract")
+    monkeypatch.setattr(ocr, "recognize", fake_recognize)
+    det = _det(engine="tesseract", min_conf=0.99)
+    res = ocr.TesseractEngine().read(_frame(), det, mode="detect")   # mode ignored
+    assert res.text == "12.5" and res.conf is None
+    assert not ocr.TesseractEngine.supports_detect
+    # no score: the 0.99 threshold is not applied, and there is no detect fallback
+    assert det.read(_frame()) == (12.5, "12.5", 0)
+    assert det.last_conf is None
+    assert len(calls) == 2
+
+
+def _render(text, scale=2, thickness=4):
+    """``text`` in black Hershey simplex on white, and the tight ROI around it."""
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (w, h), base = cv2.getTextSize(text, font, scale, thickness)
+    img = np.full((h + base + 40, w + 40, 3), 255, np.uint8)
+    cv2.putText(img, text, (20, h + 20), font, scale, (0, 0, 0), thickness)
+    ys, xs = np.nonzero(img[:, :, 0] < 128)
+    x0, y0 = int(xs.min()), int(ys.min())
+    return img, (x0, y0, int(xs.max()) - x0 + 1, int(ys.max()) - y0 + 1)
+
+
+def test_real_model_reads_rendered_value():
+    pytest.importorskip("rapidocr_onnxruntime")
+    img, roi = _render("-0.75")
+    det = D.Detector(id="d", name="n", sink_key="s", roi=roi, engine="general")
+    assert ocr.get_engine("general").key == "general"      # the real model, no fallback
+    value, _text, status = det.read(img)
+    assert (value, status) == (-0.75, 0)
+    assert det.last_conf is not None and det.last_conf >= det.min_conf
+
+
+def test_dialog_test_read_shows_conf_and_reason(make_window, fake_general):
+    """The dialog's Test read runs the detector's own read path and shows the
+    engine's confidence and why the read was refused."""
+    from qtpy.QtGui import QImage
+
+    from ferrodac.ui.docks import ImageConfigDialog
+
+    fake_general(line=("12", 0.43), detect=[])
+    w = make_window()
+    dlg = ImageConfigDialog(w.dashboard, "cam")
+    try:
+        assert dlg._gather()["min_conf"] == 0.7
+        dlg._engine.setCurrentIndex(dlg._engine.findData("general"))
+        img = QImage(100, 40, QImage.Format.Format_RGB888)
+        img.fill(0xFFFFFF)
+        dlg.panel = types.SimpleNamespace(_last_img=img)
+        dlg.editor.set_current_roi((0, 0, 100, 40))
+        dlg._test_read()
+        shown = dlg._result.text()
+        assert "0.43" in shown and "low confidence" in shown
+        det = D.Detector(id="det1", name="P", sink_key="cam", roi=(0, 0, 4, 4),
+                         min_conf=0.55)
+        with w.dashboard._det_lock:                      # no CVRunner thread
+            w.dashboard._detectors["det1"] = det
+        dlg._reload_list()
+        dlg._on_select(0)
+        assert dlg._current_detector().min_conf == pytest.approx(0.55)
+    finally:
+        dlg._timer.stop()
+        dlg.deleteLater()
