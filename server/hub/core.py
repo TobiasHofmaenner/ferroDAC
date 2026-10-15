@@ -44,6 +44,33 @@ def _offer(q: "asyncio.Queue", item) -> None:
             pass
 
 
+# Cap on a RELIABLE watcher queue (tags / projects / prompts). These channels must not
+# drop an event silently (a missed delete or close would desync the viewer for good), but
+# a viewer that stops reading must not grow the hub's memory without bound either.
+RELIABLE_WATCH_MAX = 10_000
+
+
+def _offer_reliable(q: "asyncio.Queue", item) -> None:
+    """Non-blocking enqueue onto a RELIABLE watcher queue; never raises. On overflow
+    the whole backlog is discarded and the ``None`` sentinel enqueued instead: the
+    watch stream that meets it ends with RESOURCE_EXHAUSTED, and the client reconnects
+    and re-receives the full snapshot (tags/projects include tombstones; the prompt
+    snapshot holds only OPEN prompts, so a close lost here is not repaired — see
+    WatchPrompts). Unlike `_offer`, nothing is ever dropped silently."""
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        while True:
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        try:
+            q.put_nowait(None)
+        except asyncio.QueueFull:                # unreachable: the queue was just drained
+            pass
+
+
 class Subscriber:
     """A live viewer stream. `refs` is the set of (device_uuid, source_id) it
     wants, or None for 'everything'."""
@@ -455,10 +482,9 @@ class Hub:
 
     def _emit_prompt(self, event) -> None:
         for q in list(self._prompt_watchers):
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:              # a slow viewer drops — its reconnect snapshot heals
-                pass
+            # bounded; an overflow discards the backlog (queued closes too) and ends the
+            # stream, and the reconnect snapshot carries no tombstones — see WatchPrompts
+            _offer_reliable(q, event)
 
     def prompt_opened(self, wire, agent_outq) -> None:
         """An owning agent raised a prompt → register it (with its owner route) + fan out to
@@ -541,7 +567,7 @@ class Hub:
 
     def _emit_tag(self, event: pb.TagEvent) -> None:
         for q in self._tag_watchers:
-            q.put_nowait(event)                  # unbounded queue — tags are reliable
+            _offer_reliable(q, event)            # bounded; overflow → resync, never a drop
 
     # -- project storage (FOLDERS, via ferrodac.core.projects — mountable) ---
     def _load_projects(self) -> None:
@@ -686,7 +712,7 @@ class Hub:
 
     def _emit_project(self, event: pb.ProjectEvent) -> None:
         for q in self._project_watchers:
-            q.put_nowait(event)                  # unbounded — projects are reliable
+            _offer_reliable(q, event)            # bounded; overflow → resync, never a drop
 
     # -- docs (live collaborative editing; opaque Yjs relay + materialised .md) --
     def _doc_paths(self, doc_id: str) -> "tuple[str | None, str | None]":

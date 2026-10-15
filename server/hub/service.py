@@ -14,13 +14,25 @@ import asyncio
 import logging
 import uuid as _uuid
 
+import grpc
+
 from ferrodac.core.wirecheck import is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
-from .core import CONTRACT_VERSION, HUB_VERSION, DocMember, Hub, Subscriber
+from .core import (CONTRACT_VERSION, HUB_VERSION, RELIABLE_WATCH_MAX, DocMember, Hub,
+                   Subscriber)
 
 log = logging.getLogger("hub")
+
+
+async def _end_on_overflow(context) -> None:
+    """A reliable watch queue overflowed (core._offer_reliable left its None sentinel):
+    end the stream with RESOURCE_EXHAUSTED. The client's reconnect loop dials again and
+    resyncs from the snapshot. With no context (a direct call) the caller just returns."""
+    if context is not None:
+        await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                            "watch backlog overflow — reconnect to resync")
 
 
 class IngestServicer(rpc.IngestServicer):
@@ -141,15 +153,23 @@ class ViewerServicer(rpc.ViewerServicer):
         """Interaction §7.3: OPEN device prompts — snapshot of open, then live opens/closes.
         Register BEFORE snapshotting so nothing is missed in the gap (a dup is an
         idempotent add-by-id in the viewer's store)."""
-        # UNBOUNDED: prompts are low-volume (like tags/projects), and a dropped 'closed' would
-        # strand a resolved prompt on a viewer forever with no in-connection recovery.
-        q: asyncio.Queue = asyncio.Queue()
+        # BOUNDED, and an overflow IS lossy: _offer_reliable discards the backlog ('closed'
+        # events included) and the stream ends with RESOURCE_EXHAUSTED. The reconnect
+        # snapshot re-sends only OPEN prompts (no tombstones), and neither HubPromptWatch
+        # nor the viewer inbox withdraws a card missing from it, so a close lost this way
+        # leaves a stale card until someone answers it (the hub then replies "no such open
+        # prompt"). Known client-side gap, out of scope for HY-7.
+        q: asyncio.Queue = asyncio.Queue(maxsize=RELIABLE_WATCH_MAX)
         self.hub.add_prompt_watcher(q)
         try:
             for wire in self.hub.open_prompts():
                 yield pb.PromptEvent(opened=wire)
             while True:
-                yield await q.get()
+                event = await q.get()
+                if event is None:            # overflow sentinel → end; re-snapshot is OPEN-only
+                    await _end_on_overflow(context)
+                    return
+                yield event
         except asyncio.CancelledError:      # client/stream went away — clean end
             pass
         finally:
@@ -225,7 +245,9 @@ class TagsServicer(rpc.TagsServicer):
         return pb.TagAck(ok=True)
 
     async def WatchTags(self, request, context):  # noqa: N802
-        q: asyncio.Queue = asyncio.Queue()       # unbounded — tags are reliable
+        # bounded but never lossy — tags are reliable: an overflow ends the stream
+        # (RESOURCE_EXHAUSTED) and the client resyncs from the snapshot.
+        q: asyncio.Queue = asyncio.Queue(maxsize=RELIABLE_WATCH_MAX)
         # register BEFORE snapshotting (same as WatchCatalog): a tag caught in
         # both the snapshot and the live stream arrives twice, which the client
         # merges idempotently by id+version.
@@ -235,7 +257,11 @@ class TagsServicer(rpc.TagsServicer):
                 etype = pb.TagEvent.REMOVED if tag.deleted else pb.TagEvent.ADDED
                 yield pb.TagEvent(type=etype, tag=tag)
             while True:
-                yield await q.get()
+                event = await q.get()
+                if event is None:            # overflow sentinel → end; the client resyncs
+                    await _end_on_overflow(context)
+                    return
+                yield event
         except asyncio.CancelledError:      # client/stream went away — clean end
             pass
         finally:
@@ -278,7 +304,9 @@ class ProjectsServicer(rpc.ProjectsServicer):
         return pb.ProjectAck(ok=True)
 
     async def WatchProjects(self, request, context):  # noqa: N802
-        q: asyncio.Queue = asyncio.Queue()       # unbounded — projects are reliable
+        # bounded but never lossy — projects are reliable: an overflow ends the
+        # stream (RESOURCE_EXHAUSTED) and the client resyncs from the snapshot.
+        q: asyncio.Queue = asyncio.Queue(maxsize=RELIABLE_WATCH_MAX)
         self.hub.add_project_watcher(q)          # register BEFORE snapshot (no gap)
         try:
             for project in self.hub.project_snapshot():
@@ -286,7 +314,11 @@ class ProjectsServicer(rpc.ProjectsServicer):
                          else pb.ProjectEvent.ADDED)
                 yield pb.ProjectEvent(type=etype, project=project)
             while True:
-                yield await q.get()
+                event = await q.get()
+                if event is None:            # overflow sentinel → end; the client resyncs
+                    await _end_on_overflow(context)
+                    return
+                yield event
         except asyncio.CancelledError:      # client/stream went away — clean end
             pass
         finally:
@@ -315,7 +347,10 @@ class DocsServicer(rpc.DocsServicer):
         self.hub = hub
 
     async def Session(self, request_iterator, context):  # noqa: N802
-        outq: asyncio.Queue = asyncio.Queue()      # this client's single out-stream
+        # this client's single out-stream. Deliberately UNBOUNDED (unlike the reliable
+        # watch queues): doc_join replays a room's whole update log into it, so a cap
+        # could make a large room unjoinable.
+        outq: asyncio.Queue = asyncio.Queue()
         members: dict[str, DocMember] = {}         # doc_id -> our membership
         agent = "?"
 
