@@ -182,6 +182,73 @@ def test_outgen_replays_the_open_prompt_mirror():
     assert opened == ["p-1"], f"mirror replay wrong: {opened}"
 
 
+
+def test_outgen_drains_an_uplink():
+    """The out generator drains the bounded _Uplink exactly like the old queue: the
+    hello + prompt replay first, then the queued messages (control overtakes
+    readings), and it ends on the uplink's close (None)."""
+    from ferrodac_contract.v1 import data_plane_pb2 as pb
+
+    from ferrodac.net.agent import _Uplink
+
+    ag = HubAgent("127.0.0.1:1", agent_id="t")           # never started: offline
+    ag.publish_prompt(pb.WirePrompt(id="p-1", device_uuid="d", question="A?"))
+    readings = pb.AgentMessage(readings=pb.ReadingBatch(readings=[
+        pb.Reading(device_uuid="d", source_id="s", t=1.0, scalar=2.0)]))
+    ack = pb.AgentMessage(ack=pb.Ack(request_id="r1", ok=True))
+
+    async def session():
+        ag._stop = asyncio.Event()
+        ag._outq = _Uplink()
+        ag._outq.put(readings)
+        ag._outq.put(ack)
+        out = []
+        async for m in ag._outgen():
+            out.append(m)
+            if m.WhichOneof("msg") == "readings":        # the backlog is drained…
+                ag._outq.put(None)                       # …close: the generator ends
+        return out
+
+    msgs = asyncio.run(session())
+    kinds = [m.WhichOneof("msg") for m in msgs]
+    assert kinds == ["hello", "prompt", "ack", "readings"], kinds
+    assert msgs[1].prompt.opened.id == "p-1"
+    assert msgs[2] == ack and msgs[3] == readings
+
+
+def test_agent_uplink_drops_oldest_readings_under_backlog():
+    """A stalled Session stream (HTTP/2 flow control) must not grow the agent's
+    out-queue without bound (209 MB in 8 s with raw frames): past the default cap
+    (50k readings) the OLDEST live readings are dropped, control messages are never
+    dropped (they overtake the readings), and stop() still ends the generator."""
+    from ferrodac_contract.v1 import data_plane_pb2 as pb
+
+    ag = HubAgent("127.0.0.1:1", agent_id="t")           # never started: drive the hooks
+    ag._on_loop_created(None)                            # what the worker thread does
+    big = pb.AgentMessage(readings=pb.ReadingBatch(readings=[
+        pb.Reading(device_uuid="d", source_id="s", t=float(i), scalar=1.0)
+        for i in range(1000)]))
+    for _ in range(60):                                  # 60k readings queued
+        ag._safe_put(big)
+    ag._safe_put(pb.AgentMessage(ack=pb.Ack(request_id="r1", ok=True)))
+
+    async def drain():
+        out = []
+        while True:                                      # until get() would block
+            try:
+                out.append(await asyncio.wait_for(ag._outq.get(), 0.05))
+            except asyncio.TimeoutError:
+                break
+        ag._do_stop()                                    # closes the uplink…
+        assert await asyncio.wait_for(ag._outq.get(), 1.0) is None   # …→ gen ends
+        return out
+
+    msgs = asyncio.run(drain())
+    assert msgs[0].WhichOneof("msg") == "ack", "the ack queued behind 60k readings"
+    n = sum(len(m.readings.readings) for m in msgs if m.WhichOneof("msg") == "readings")
+    assert n <= 50_000, f"uplink unbounded: {n} readings retained"
+    assert n + ag._outq.dropped == 60_000
+
 def test_promptwatch_respond_reports_the_ack():
     """§7.3 answer relay: the viewer must HEAR what became of its answer — a delivered
     Ack, an authoritative hub rejection (ok=False: prompt gone), or NO Ack at all

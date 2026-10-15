@@ -4,6 +4,10 @@ Runs grpc.aio in its own thread (the app owns the Qt loop); the public methods
 are called from the GUI thread and marshal onto the agent loop. Reconnects with
 backoff and re-announces its devices on every (re)connect, so the hub's view
 self-heals. The agent dials *out* — egress only.
+
+The out-stream is fed through a bounded ``_Uplink``: when the Session stream
+stalls (HTTP/2 flow control on a slow link), the oldest live readings are dropped
+instead of piling up in RAM, while control messages are never dropped.
 """
 
 from __future__ import annotations
@@ -11,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections import deque
 
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
@@ -19,6 +24,82 @@ from . import CONTRACT_VERSION, call_soon_safe, convert, watch_connectivity
 from .session import ReconnectingClient
 
 log = logging.getLogger("hub.agent")
+
+
+class _Uplink:
+    """The agent's bounded out-queue to the hub (loop-confined: ``put`` and ``get``
+    both run on the agent's asyncio loop — ``_safe_put`` is reached via
+    call_soon_threadsafe — so it needs no lock).
+
+    Mirrors the bus conflate lane (bus.py) that feeds it, which this queue used to
+    undo by being unbounded (209 MB in 8 s with raw frames when the stream stalled):
+
+    - Control messages (announce, retire, ack, prompt, …) go to their own FIFO and
+      are NEVER dropped; ``get`` serves them first, so they overtake queued readings.
+    - ``readings`` messages are kept in order and, while the backlog exceeds
+      ``max_readings`` readings or ``max_bytes`` serialized bytes, the OLDEST batch
+      is dropped (counted in ``dropped``). The newest batch always survives, even if
+      it alone exceeds a cap. Only the live view loses samples: durability is not
+      this stream's job (recorded data reaches the hub through the store sync).
+    - ``put(None)`` closes it: once the control FIFO is drained ``get`` returns None
+      (the out generator's end), dropping any readings still queued.
+    """
+
+    def __init__(self, max_readings: int = 50_000, max_bytes: int = 32 << 20):
+        self._max_readings = max_readings
+        self._max_bytes = max_bytes
+        self._ctrl: deque = deque()            # control messages, never dropped
+        self._data: deque = deque()            # (msg, n_readings, n_bytes), oldest first
+        self._readings = 0                     # readings queued in _data
+        self._bytes = 0                        # serialized bytes queued in _data
+        self.dropped = 0                       # readings dropped (oldest-first)
+        self._closed = False
+        self._warned = False                   # drop-warning latch (once per episode)
+        self._wake = asyncio.Event()
+
+    def put(self, msg) -> None:
+        if msg is None:
+            self._closed = True
+        elif msg.WhichOneof("msg") == "readings":
+            n, nbytes = len(msg.readings.readings), msg.ByteSize()
+            self._data.append((msg, n, nbytes))
+            self._readings += n
+            self._bytes += nbytes
+            while len(self._data) > 1 and (self._readings > self._max_readings
+                                           or self._bytes > self._max_bytes):
+                _, n, nbytes = self._data.popleft()
+                self._readings -= n
+                self._bytes -= nbytes
+                self.dropped += n
+                if not self._warned:
+                    self._warned = True
+                    log.warning("hub uplink backlog: dropping the oldest live readings "
+                                "(%d readings / %d bytes queued) — the link cannot "
+                                "keep up (live view only; recorded data syncs "
+                                "separately)",
+                                self._readings, self._bytes)
+        else:
+            self._ctrl.append(msg)
+        self._wake.set()
+
+    async def get(self):
+        while True:
+            if self._ctrl:
+                return self._ctrl.popleft()
+            if self._closed:
+                return None
+            if self._data:
+                msg, n, nbytes = self._data.popleft()
+                self._readings -= n
+                self._bytes -= nbytes
+                if (self._warned and self._readings < self._max_readings // 2
+                        and self._bytes < self._max_bytes // 2):
+                    self._warned = False
+                    log.info("hub uplink backlog cleared (%d live readings dropped "
+                             "so far)", self.dropped)
+                return msg
+            self._wake.clear()
+            await self._wake.wait()
 
 
 class HubAgent(ReconnectingClient):
@@ -30,7 +111,7 @@ class HubAgent(ReconnectingClient):
                  on_add_device=None, on_remove_device=None, on_prompt_response=None):
         super().__init__(addr, on_state)       # thread / loop / stop / reconnect FSM
         self._agent_id = agent_id
-        self._outq: "asyncio.Queue | None" = None
+        self._outq: "_Uplink | None" = None
         self._lock = threading.Lock()
         self._devices: dict = {}               # uuid -> pb.DeviceDescriptor
         self._id2uuid: dict = {}               # device-id (instance_id OR data_id) -> uuid
@@ -65,12 +146,12 @@ class HubAgent(ReconnectingClient):
         self._unconvertible: set = set()
 
     def _on_loop_created(self, loop) -> None:
-        self._outq = asyncio.Queue()           # so _send has a queue before session 1
+        self._outq = _Uplink()                 # so _send has an uplink before session 1
 
     def _do_stop(self) -> None:
         super()._do_stop()                     # set the stop event…
         if self._outq is not None:
-            self._outq.put_nowait(None)        # …and unblock the out generator
+            self._outq.put(None)               # …and unblock the out generator
 
     # -- public API (any thread) --------------------------------------------
     def announce(self, descriptor) -> None:
@@ -147,15 +228,15 @@ class HubAgent(ReconnectingClient):
 
     def _safe_put(self, msg) -> None:
         try:
-            self._outq.put_nowait(msg)
+            self._outq.put(msg)
         except Exception:
             pass
 
     async def _run_session(self, ch) -> None:
-        # A FRESH queue per session: readings that piled up while offline die with
-        # the old queue (they're the live view only — durability is the store sync),
+        # A FRESH uplink per session: readings that piled up while offline die with
+        # the old one (they're the live view only — durability is the store sync),
         # and a half-cancelled previous generator can never steal from the new one.
-        self._outq = asyncio.Queue()
+        self._outq = _Uplink()
         # report the REAL link from the channel state, not from the outgoing
         # generator running (which fires even when the hub is down)
         watcher = asyncio.ensure_future(
