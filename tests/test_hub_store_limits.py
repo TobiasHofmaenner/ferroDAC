@@ -106,6 +106,17 @@ class _ArrayStore:
     def read_raw_trace(self, uuid, t0, t1):
         return [(self.t[:len(self.Y)], self.Y, np.arange(10.0))]
 
+    # SY-4: the hub counts a window before it reads it, and reads trace blocks
+    # with their epoch; a count under the cap takes the read path measured here
+    def count_raw(self, uuid, t0, t1):
+        return len(self.t)
+
+    def count_raw_trace(self, uuid, t0, t1):
+        return int(self.Y.size)
+
+    def read_raw_trace_blocks(self, uuid, t0, t1):
+        return [("e0", t, Y, x) for t, Y, x in self.read_raw_trace(uuid, t0, t1)]
+
 
 def _peak_bytes(fn):
     tracemalloc.start()
