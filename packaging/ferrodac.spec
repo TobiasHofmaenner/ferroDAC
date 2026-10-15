@@ -205,8 +205,22 @@ _NEVER_BUNDLE = ("libGL.so", "libGLX", "libEGL.so", "libGLdispatch",
                  # stacks — the xcb smoke caught the plugin refusing to load.
                  # X protocol bindings are stable ABI on every Linux desktop.
                  "libxcb")
+
+
+def _wheel_vendored(name):
+    """A library a wheel vendors in its ``<dist>.libs/`` dir (auditwheel): its
+    SONAME is hash-mangled (``libdrm-b0291a67.so.2.4.0``), so it is a private
+    copy only that package links against and never stands in for the target's
+    own stack. Stripping one breaks its package: the frozen Linux binary's
+    self-check found cv2 failing to import without its libdrm-<hash>
+    (opencv-python-headless), and Pillow's _imaging (rapidocr imports PIL) links
+    a libxcb-<hash> the same way."""
+    return os.path.dirname(name.replace("\\", "/")).endswith(".libs")
+
+
 a.binaries = [(name, path, kind) for (name, path, kind) in a.binaries
-              if not os.path.basename(name).startswith(_NEVER_BUNDLE)]
+              if _wheel_vendored(name)
+              or not os.path.basename(name).startswith(_NEVER_BUNDLE)]
 # Belt for the same class: opencv wheels ship their own Qt tree (cv2/qt) that
 # hijacks plugin resolution in the frozen app. The env bans full opencv-python
 # (uv override), but strip any cv2/qt remnant so a transitive reintroduction
