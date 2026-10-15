@@ -4,7 +4,7 @@
 QT := QT_QPA_PLATFORM=offscreen
 UV := uv run
 
-.PHONY: help sync test test-core test-ui test-int bench run hub codegen render
+.PHONY: help sync test test-core test-ui test-int bench run hub hub-lock codegen render
 
 help:  ## show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -36,6 +36,20 @@ run:  ## launch the app
 
 hub:  ## build + run the hub container (from server/)
 	cd server && docker compose up -d --build
+
+# The hub image installs server/requirements.txt: GENERATED (never hand-edit) from
+# the floors in server/requirements.in, constrained to the app's uv.lock (so the
+# hub runs the versions the app is tested with), resolved for the image's Python
+# 3.13 on x86_64 Linux and hashed (the Dockerfile installs with --require-hashes).
+# Re-run after editing requirements.in or after `uv lock` moves a shared package;
+# tests/test_contract_stubs.py fails until you do.
+hub-lock:  ## regenerate the hub's hashed server/requirements.txt (from .in + uv.lock)
+	mkdir -p build
+	uv export --frozen --no-dev --no-emit-project --no-hashes --format requirements-txt > build/app-constraints.txt
+	uv pip compile server/requirements.in -c build/app-constraints.txt \
+	  --python-version 3.13 --python-platform x86_64-manylinux_2_28 \
+	  --generate-hashes --custom-compile-command "make hub-lock" \
+	  -o server/requirements.txt
 
 codegen:  ## regenerate the gRPC stubs from the .proto (dockerised protoc)
 	sh server/proto/gen.sh

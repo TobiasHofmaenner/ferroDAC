@@ -11,7 +11,7 @@ ROOT="$(cd "$HERE/.." && pwd)"            # server/
 
 docker run --rm -e HU="$(id -u)" -e HG="$(id -g)" -v "$ROOT":/work -w /work \
   python:3.12-slim sh -c '
-    pip install -q grpcio-tools==1.82.1  # pinned: generated code demands grpcio>=THIS — keep in lockstep with server/requirements.txt + pyproject.toml
+    pip install -q grpcio-tools==1.82.1  # pinned: generated code demands grpcio>=THIS — keep in lockstep with server/requirements.in + pyproject.toml
     mkdir -p gen
     python -m grpc_tools.protoc -I proto --python_out=gen --grpc_python_out=gen \
       proto/ferrodac_contract/v1/data_plane.proto
@@ -21,7 +21,7 @@ docker run --rm -e HU="$(id -u)" -e HG="$(id -g)" -v "$ROOT":/work -w /work \
 echo "stubs regenerated → server/gen/ferrodac_contract/v1/"
 # The stubs refuse an older runtime on import: protobuf must be >= this gencode
 # version (same major), grpcio >= GRPC_GENERATED_VERSION. Show both, then check the
-# declared floors (pyproject.toml, server/requirements.txt) still cover them.
+# declared floors (pyproject.toml, server/requirements.in) still cover them.
 grep -h -e "^# Protobuf Python Version:" -e "^GRPC_GENERATED_VERSION" \
   "$ROOT/gen/ferrodac_contract/v1/data_plane_pb2.py" \
   "$ROOT/gen/ferrodac_contract/v1/data_plane_pb2_grpc.py"

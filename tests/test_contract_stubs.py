@@ -11,6 +11,11 @@ without moving the floors fails here instead of in the field.
 
 They also pin the hand-mirrored CONTRACT_VERSION (app, hub, .proto comment) equal,
 and the ferrodac.net._probe_grpc reporting that gates GRPC_AVAILABLE.
+
+The hub image installs server/requirements.txt, which `make hub-lock` compiles
+(hashed, for the image's Python 3.13) from the floors in server/requirements.in,
+constrained to the app's uv.lock: the hub must run the SAME grpcio/protobuf/numpy/
+zarr/numcodecs the app was tested with. The last tests pin that.
 """
 
 import importlib
@@ -19,6 +24,7 @@ import re
 import tomllib
 
 from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,11 +64,9 @@ def _pyproject_requirements() -> list[Requirement]:
 
 
 def _server_requirements_path() -> str:
-    # The hand-edited floors live in requirements.in once the hub requirements are
-    # compiled (hashed requirements.txt); until then requirements.txt holds them.
-    srv = os.path.join(_ROOT, "server")
-    src = os.path.join(srv, "requirements.in")
-    return src if os.path.exists(src) else os.path.join(srv, "requirements.txt")
+    # The hand-edited hub floors; server/requirements.txt is compiled from them
+    # (`make hub-lock`: exact pins + hashes) and is checked by the hub-lock tests.
+    return os.path.join(_ROOT, "server", "requirements.in")
 
 
 def _server_requirements() -> list[Requirement]:
@@ -183,3 +187,68 @@ def test_probe_grpc_ok_in_locked_env():
 
     assert _probe_grpc() == (True, "")
     assert GRPC_AVAILABLE is True and GRPC_UNAVAILABLE_REASON == ""
+
+
+# --- the hub image's compiled requirements vs. the app lock -------------------
+
+# The packages the hub shares with the app: the contract runtime and the store
+# engine (ferrodac.store runs server-side, so hub<->app sync is a chunk copy).
+_HUB_SHARED = ("grpcio", "protobuf", "numpy", "zarr", "numcodecs")
+
+
+def _hub_pins() -> dict[str, tuple[str, list[str]]]:
+    """{canonical name: (pinned version, [its --hash options])} parsed from the
+    compiled server/requirements.txt ('name==version \\' then '--hash=...' lines)."""
+    pins: dict[str, tuple[str, list[str]]] = {}
+    current = None
+    path = os.path.join(_ROOT, "server", "requirements.txt")
+    for raw in _read(path).splitlines():
+        line = raw.split("#", 1)[0].strip().rstrip("\\").strip()
+        if not line:
+            continue
+        if line.startswith("--hash="):
+            assert current is not None, f"orphan hash line: {raw!r}"
+            pins[current][1].append(line)
+            continue
+        m = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^\]]*\])?==([^\s;]+)", line)
+        assert m, f"server/requirements.txt: not an exact 'name==version' pin: {raw!r}"
+        current = canonicalize_name(m.group(1))
+        pins[current] = (m.group(3), [])
+    return pins
+
+
+def _app_lock_versions() -> dict[str, str]:
+    with open(os.path.join(_ROOT, "uv.lock"), "rb") as fh:
+        lock = tomllib.load(fh)
+    return {canonicalize_name(p["name"]): p["version"]
+            for p in lock["package"] if "version" in p}
+
+
+def test_hub_requirements_match_app_lock():
+    """Every package pinned in server/requirements.txt that the app also locks has
+    the app's version (an unpinned hub image resolved newer grpcio/protobuf/numpy/
+    zarr/numcodecs than the app was ever tested with). Regenerate with
+    `make hub-lock` after `uv lock` moves any of them."""
+    pins = _hub_pins()
+    missing = [n for n in _HUB_SHARED if n not in pins]
+    assert not missing, f"server/requirements.txt does not pin {missing}"
+    lock = _app_lock_versions()
+    drift = {n: (v, lock[n]) for n, (v, _h) in pins.items()
+             if n in lock and Version(v) != Version(lock[n])}
+    assert not drift, f"hub pin != uv.lock (hub, app): {drift}; run `make hub-lock`"
+
+
+def test_hub_requirements_compiled_from_in():
+    """server/requirements.txt is the compiled form of requirements.in: every
+    requirement there is pinned at a version its specifier allows (an edited .in
+    that was never recompiled fails here), and every pin carries a hash (the image
+    installs with pip --require-hashes)."""
+    pins = _hub_pins()
+    for req in _server_requirements():
+        name = canonicalize_name(req.name)
+        assert name in pins, f"{req} (requirements.in) is not pinned; run `make hub-lock`"
+        assert req.specifier.contains(pins[name][0], prereleases=True), (
+            f"pinned {name}=={pins[name][0]} violates requirements.in {req}; "
+            f"run `make hub-lock`")
+    unhashed = [n for n, (_v, hashes) in pins.items() if not hashes]
+    assert not unhashed, f"no --hash for {unhashed}; run `make hub-lock`"

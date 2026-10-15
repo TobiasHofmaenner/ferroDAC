@@ -10,6 +10,8 @@ name: Tests
 # the dep lists used to be hand-copied per job and had already drifted.
 # Every action is pinned to a commit SHA (tag in the trailing comment; Dependabot
 # bumps both, see .github/dependabot.yml) and setup-uv pins the uv version too.
+# The hub does NOT run in that environment: the hub-image job builds its Docker
+# image and runs smoke tests on the image's own interpreter and libraries.
 
 on:
   push:
@@ -167,3 +169,22 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=all -- dist/)"
       - name: npm audit (high or critical fails; moderate/low are informational)
         run: npm audit --audit-level=high
+
+  hub-image:
+    # The hub ships as a Docker image (server/Dockerfile: digest-pinned Python 3.13 +
+    # the hashed server/requirements.txt), not the locked app env the jobs above
+    # test. Build it exactly as docker-compose does (context = repo root) and run
+    # the contract imports and the store-and-forward sync e2e inside it.
+    name: hub image (build + smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - name: Build the hub image
+        run: docker build -f server/Dockerfile -t ferrodac-hub:ci .
+      - name: Hub, store and contract stubs import on the image's interpreter
+        run: >-
+          docker run --rm ferrodac-hub:ci python -c
+          'import hub.main, ferrodac.store; from ferrodac_contract.v1 import data_plane_pb2_grpc'
+      - name: Sync e2e (server/tests/sync_e2e.py) inside the image
+        run: docker run --rm ferrodac-hub:ci python tests/sync_e2e.py

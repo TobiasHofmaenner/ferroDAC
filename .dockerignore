@@ -8,11 +8,19 @@
 *.egg-info/
 .venv/
 venv/
-node_modules/
-dist/
-build/
-*.zarr/
-*.zarr
+# at ANY depth: a bare `node_modules/` matches only at the context root, and
+# ferrodac/ui/web/node_modules (~200 MB) rode into the image via COPY ferrodac.
+# (The hub never serves the UI's web bundle, so its dist/ stays out too.)
+**/node_modules/
+**/dist/
+**/build/
+# Zarr stores (directory or file) and test/lint debris
+**/*.zarr
+**/.coverage*
+**/.pytest_cache/
+**/.ruff_cache/
+# secrets: the hub's Gitea token etc. live in .env files, never in an image layer
+**/.env
 # the desktop app's packaging, docs, prototypes and GUI entry point aren't part
 # of the hub image
 packaging/
