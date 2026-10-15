@@ -1032,7 +1032,7 @@ class MainWindow(QMainWindow):
             s.setValue("hub/addr", addr)            # remember for next time
             s.setValue("hub/agent", as_agent)
             s.setValue("hub/viewer", as_viewer)
-            self.hub.connect(addr, as_agent, as_viewer)
+            self.hub.connect_to_hub(addr, as_agent, as_viewer)
 
     def maybe_autoconnect(self) -> None:
         """Reconnect to the last hub on launch if we were connected when we quit
@@ -1049,7 +1049,7 @@ class MainWindow(QMainWindow):
         if addr and (agent or viewer):
             # still-open prompts re-publish via _on_hub_connection →
             # _republish_local_prompts (the one hook every connect path shares)
-            self.hub.connect(addr, agent, viewer)
+            self.hub.connect_to_hub(addr, agent, viewer)
 
     def _add_tag(self):
         dlg = _MarkerDialog(parent=self)

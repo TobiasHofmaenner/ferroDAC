@@ -66,7 +66,7 @@ def main() -> int:
     mgr.active_descriptors = lambda: [DESC]      # pretend this device is live
     dash = Dashboard(WorkspaceArea(), engine, mgr)
     hub = HubController(dash, engine, mgr)
-    hub.connect(addr, as_agent=True, as_viewer=False)
+    hub.connect_to_hub(addr, as_agent=True, as_viewer=False)
 
     # a raw viewer stub (separate thread) collects what the agent publishes
     got, vlock, vstop = [], threading.Lock(), threading.Event()

@@ -166,7 +166,9 @@ class HubController(QObject):
         return self._hub_sources_loading
 
     # -- lifecycle -----------------------------------------------------------
-    def connect(self, addr: str, as_agent: bool, as_viewer: bool) -> None:
+    def connect_to_hub(self, addr: str, as_agent: bool, as_viewer: bool) -> None:
+        """Connect to the hub at `addr` in the given roles, dropping any current
+        link first. Not named `connect`: that would shadow QObject.connect."""
         from ..net.agent import HubAgent
         from ..net.tags import HubTagSync
         from ..net.viewer import HubViewer

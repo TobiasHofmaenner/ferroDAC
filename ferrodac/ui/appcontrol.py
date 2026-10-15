@@ -249,8 +249,8 @@ def build_control_surface(app) -> ControlSurface:
         addr = p.get("addr")
         if not addr:
             raise ControlError("hub.connect needs 'addr'")
-        app.hub.connect(str(addr), bool(p.get("as_agent", True)),
-                        bool(p.get("as_viewer", True)))
+        app.hub.connect_to_hub(str(addr), bool(p.get("as_agent", True)),
+                               bool(p.get("as_viewer", True)))
         return {"ok": True, "addr": addr}
     s.register("hub.connect", gui(_hub_connect), description="Connect to a hub.",
                params={"addr": {"type": "string", "required": True},
