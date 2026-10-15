@@ -538,6 +538,27 @@ class ZarrStore:
         except KeyError:
             return False
 
+    @_locked
+    def epoch_rollup_state(self, uuid, epoch) -> dict | None:
+        """``{n, rolled_n, dirty, modality}`` of one epoch, or None when the store
+        holds no such source or epoch: the committed n, the rows the last
+        finalize_rollups rolled up (None before the first), whether appends have
+        outdated the rollups since (``dirty``; False for a trace epoch, which has
+        none) and "scalar" or "trace". What a rollup scheduler decides on (the
+        hub's RollupScheduler, per synced push). Served from the epoch index, so
+        no group is opened once the source's index is loaded."""
+        try:
+            meta = self._epoch_index(uuid).get(epoch)
+        except KeyError:
+            return None
+        if meta is None:
+            return None
+        rolled = meta.get("rolled_n")
+        return {"n": self._committed_n(meta),
+                "rolled_n": None if rolled is None else int(rolled),
+                "dirty": bool(meta.get("dirty")),
+                "modality": meta.get("modality") or "scalar"}
+
     # -- config / state stream (sparse; folds to state-at-T) -----------------
     @_locked
     def emit_config(self, uuid, t: float, key: str, value) -> None:

@@ -4,8 +4,9 @@ An agent syncs a local Zarr store to the hub's Zarr store over the Store service
 (GetSyncState + PushChunk), and the hub is then read back as a resolver tier
 (ListSources / GetCoverage / Query / ReadRaw). Verifies cold backfill mirrors
 exactly, live tails upload incrementally, the hub refuses a stale offset
-(ABORTED) and an offset-less replay (INVALID_ARGUMENT) without appending, and the
-read RPCs return the data.
+(ABORTED) and an offset-less replay (INVALID_ARGUMENT) without appending, the
+hub's RollupScheduler finalizes a synced epoch once it is idle, and the read RPCs
+return the data.
 
 Run (from server/):  PYTHONPATH=..:.:gen python tests/sync_e2e.py
 """
@@ -15,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import os
 import tempfile
+import time
 
 os.environ.setdefault("GRPC_VERBOSITY", "NONE")
 
@@ -101,6 +103,18 @@ async def main() -> int:
         (n, hub_store.epoch_lengths(), local.epoch_lengths())
     print("✓ stale offset → ABORTED, legacy replay → INVALID_ARGUMENT; nothing "
           "appended, next sync sends 0")
+
+    # 2c) the hub finalizes what it was synced: the wire carries no final flag, so
+    #     the hub's own RollupScheduler (built, not started, by build_server) gives
+    #     an idle synced epoch its rollup pyramid. The trace epoch has none.
+    st = hub_store.epoch_rollup_state("dev/g1", "s1")
+    assert st["dirty"] is True and st["n"] == 600, st
+    _hub.rollups.clock = lambda: time.monotonic() + 3600.0  # everything is idle
+    done = await asyncio.to_thread(_hub.rollups.run_once)
+    st = hub_store.epoch_rollup_state("dev/g1", "s1")
+    assert done == 1 and st["dirty"] is False and st["rolled_n"] == 600, (done, st)
+    assert _hub.rollups.pending() == set(), _hub.rollups.pending()
+    print("✓ hub finalizes after sync: dev/g1/s1 rolled up (dirty False)")
 
     # 3) READ TIER: read the hub back via the Store service (as a resolver tier)
     srcs = await asyncio.to_thread(lambda: stub.ListSources(pb.SourcesRequest()))

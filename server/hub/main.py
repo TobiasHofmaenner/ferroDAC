@@ -15,6 +15,7 @@ import grpc
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
 from .core import HUB_VERSION, Hub
+from .rollups import RollupScheduler
 from .service import (
     BackupServicer,
     DocsServicer,
@@ -74,8 +75,13 @@ def build_server(hub: "Hub | None" = None, store=None, video_store=None
     """Wire a gRPC server around a Hub (shared by main and the e2e test). `store`
     is the hub's durable ZarrStore (sync target + read tier); `video_store` is the
     ambient-video segment store (§9.3 phase 3 sync target + backfill); both may be
-    None."""
+    None.
+
+    With a store, ``hub.rollups`` is the RollupScheduler that finalizes synced
+    epochs (None without one). It is built here but NOT started: serve() starts
+    it, so a test drives ``hub.rollups.run_once()`` deterministically."""
     hub = hub or Hub()
+    hub.rollups = RollupScheduler(store) if store is not None else None
     # Match the clients' lifted message cap (ferrodac.net.GRPC_CHANNEL_OPTIONS): the
     # default 4 MiB is too small for a backlogged store-sync chunk or a full-res
     # ReadRawTrace response. (Clients also split sync pushes to stay well under it.)
@@ -98,7 +104,7 @@ def build_server(hub: "Hub | None" = None, store=None, video_store=None
     rpc.add_TagsServicer_to_server(TagsServicer(hub), server)
     rpc.add_ProjectsServicer_to_server(ProjectsServicer(hub), server)
     rpc.add_DocsServicer_to_server(DocsServicer(hub), server)
-    rpc.add_StoreServicer_to_server(StoreServicer(store), server)
+    rpc.add_StoreServicer_to_server(StoreServicer(store, rollups=hub.rollups), server)
     rpc.add_VideoStoreServicer_to_server(VideoStoreServicer(video_store), server)
     rpc.add_BackupServicer_to_server(BackupServicer(hub), server)
     return server, hub
@@ -168,6 +174,8 @@ async def serve() -> None:
     server.add_insecure_port(addr)
     await server.start()
     log.info("ferroDAC hub %s listening on %s (gRPC, insecure)", HUB_VERSION, addr)
+    if hub.rollups is not None:
+        hub.rollups.start()                          # finalizes synced epochs
     backup_task = asyncio.create_task(_backup_loop(hub)) if _backup_dir() else None
 
     stop = asyncio.Event()
@@ -183,6 +191,8 @@ async def serve() -> None:
         backup_task.cancel()
         hub.flush_backups()                          # final backup before we go
     await server.stop(grace=2.0)
+    if hub.rollups is not None:
+        hub.rollups.stop()                           # no pushes left to note
 
 
 def main() -> None:

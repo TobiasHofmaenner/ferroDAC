@@ -442,10 +442,14 @@ class StoreServicer(rpc.StoreServicer):
     float-by-float protobuf conversion, so it runs in a THREAD-POOL executor (like
     BackupServicer) — otherwise one slow historic Query stalls the single event
     loop that also carries every live stream. The hub's ZarrStore serializes
-    concurrent access behind its own RLock (DESIGN §21.2)."""
+    concurrent access behind its own RLock (DESIGN §21.2).
 
-    def __init__(self, store):
+    ``rollups`` (a hub.rollups.RollupScheduler, or None) is told of every
+    accepted push, so the hub finalizes what it was synced."""
+
+    def __init__(self, store, rollups=None):
         self.store = store
+        self.rollups = rollups
 
     @staticmethod
     async def _run(fn):
@@ -466,7 +470,8 @@ class StoreServicer(rpc.StoreServicer):
         the request carries ``start``, appends it only at the epoch's committed
         n. A stale offset aborts ABORTED (the detail names the n the epoch
         holds); a malformed or refused chunk aborts INVALID_ARGUMENT. Nothing
-        is appended in either case."""
+        is appended in either case. An accepted chunk is noted with the
+        rollup scheduler, which finalizes the epoch later (hub.rollups)."""
         if self.store is None:
             return pb.ChunkAck(n=0)
         # Imported here, not at module level: only a hub with a store needs the
@@ -490,6 +495,8 @@ class StoreServicer(rpc.StoreServicer):
             log.warning("sync: refused a chunk for %s/%s: %s", request.source,
                         request.epoch, exc)
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        if self.rollups is not None:
+            self.rollups.note_push(request.source, request.epoch)
         return pb.ChunkAck(n=n)
 
     async def ListSources(self, request, context):  # noqa: N802
