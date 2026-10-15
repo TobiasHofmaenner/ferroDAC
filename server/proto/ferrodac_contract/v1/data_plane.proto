@@ -766,6 +766,11 @@ message Chunk {
   repeated double x = 7;         // trace: swept axis (length m)
   int32 m = 8;                   // trace bins (0 = scalar)
   string token = 9;
+  // Row offset the chunk was read from. Set: the hub appends it only when its
+  // epoch holds exactly `start` rows, else ABORTED (detail "... epoch holds N").
+  // Unset (an old client): the chunk must start strictly after the epoch's last
+  // time, else INVALID_ARGUMENT. A refused chunk is never appended.
+  optional int64 start = 10;
 }
 message ChunkAck { int64 n = 1; } // the epoch's new length on the hub
 

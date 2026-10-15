@@ -11,7 +11,7 @@ Qt-free and dependency-light (zarr + numpy) so the hub can run the same engine
 server-side. Scalar sources for now; trace/waveform epochs are the next slice.
 """
 
-from .zarrstore import ZarrStore
+from .zarrstore import ChunkRejected, OffsetMismatch, ZarrStore
 from .resolver import RamTier, Resolver
 from .writer import StoreWriter
 from .replay import Mode, PlaybackSource, ReplayController, TimeContext
@@ -24,4 +24,4 @@ from .prefetcher import PlaybackPrefetcher
 __all__ = ["ZarrStore", "Resolver", "RamTier", "StoreWriter", "Mode",
            "PlaybackSource", "ReplayController", "TimeContext", "ReadService",
            "SyncEngine", "LocalTransport", "export_window", "append_media_to_bundle",
-           "PrefetchCache", "PlaybackPrefetcher"]
+           "PrefetchCache", "PlaybackPrefetcher", "ChunkRejected", "OffsetMismatch"]

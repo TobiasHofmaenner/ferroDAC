@@ -15,9 +15,15 @@ Contract:
   wait, not sleep-polling, so a wake is instant — and a wake landing DURING a
   pass is remembered (the following sleep returns at once, no lost trigger;
   the prefetcher's budget-exhausted self-wake relies on this).
-* ``stop(timeout)`` = signal + bounded ``join(timeout)`` — shutdown never
-  blocks forever, and the thread is a daemon so a timed-out join cannot hang
-  process exit either. Idempotent; ``start()`` after ``stop()`` restarts.
+* ``stop(timeout)`` = ``request_stop()`` + bounded ``join(timeout)`` —
+  shutdown never blocks forever, and the thread is a daemon so a timed-out join
+  cannot hang process exit either. Idempotent; ``start()`` after ``stop()``
+  restarts.
+* Each ``start()`` hands its loop a fresh RUN TOKEN (an Event) that
+  ``request_stop()`` sets. A loop tests only its own token, so a run whose
+  ``stop()`` join timed out (``fn`` still busy) finishes that pass and exits —
+  a later ``start()`` never revives it. Two loops may then briefly overlap;
+  ``fn`` asks ``stop_requested()`` (its own run's token) to bail out early.
 * An exception escaping ``fn`` is caught + logged (one line, traceback at
   debug) and NEVER kills the loop — a periodic service survives a bad pass and
   retries next tick. A loop that wants its own per-pass error reporting (the
@@ -56,6 +62,8 @@ class PeriodicWorker:
         self._stopping = False
         self._wake_pending = False
         self._thread: "threading.Thread | None" = None
+        self._token: "threading.Event | None" = None   # the current run's token
+        self._local = threading.local()               # .token on each loop thread
 
     # -- lifecycle -----------------------------------------------------------
     @property
@@ -63,13 +71,17 @@ class PeriodicWorker:
         return self._thread is not None
 
     def start(self) -> bool:
-        """Spawn the loop thread. Returns False (no-op) if already running."""
+        """Spawn the loop thread with a fresh run token. Returns False (no-op) if
+        already running. A previous run still alive after a timed-out stop()
+        keeps its own (set) token and exits after its current pass."""
         if self._thread is not None:
             return False
+        token = threading.Event()
         with self._cond:
             self._stopping = False        # restartable after a stop()
-        self._thread = threading.Thread(target=self._run, name=self.name,
-                                        daemon=True)
+            self._token = token
+        self._thread = threading.Thread(target=self._run, args=(token,),
+                                        name=self.name, daemon=True)
         self._thread.start()
         return True
 
@@ -80,18 +92,40 @@ class PeriodicWorker:
             self._wake_pending = True
             self._cond.notify_all()
 
-    def stop(self, timeout: float = 2.0) -> None:
-        """Signal the loop to exit and join it (bounded). Idempotent."""
+    def request_stop(self) -> None:
+        """Signal the current run to exit after its pass, without waiting.
+        Thread-safe, idempotent."""
         with self._cond:
             self._stopping = True
+            if self._token is not None:
+                self._token.set()
             self._cond.notify_all()
+
+    def stop(self, timeout: float = 2.0) -> None:
+        """request_stop(), then join the loop thread (bounded). Idempotent. A
+        thread still alive after the join is forgotten, not revived: it exits
+        once its pass returns."""
+        self.request_stop()
         t = self._thread
         if t is not None:
             t.join(timeout)
+            if t.is_alive():
+                log.info("%s: still in a pass after %.2fs; it exits when the pass "
+                         "returns", self.name, timeout)
             self._thread = None
 
+    def stop_requested(self) -> bool:
+        """On a loop thread (inside ``fn`` or a hook): whether THAT run was asked
+        to stop — a long pass polls this to bail out early. Any other caller gets
+        the worker's state: stopped and not started since."""
+        token = getattr(self._local, "token", None)
+        if token is not None:
+            return token.is_set()
+        return self._stopping
+
     # -- worker (loop thread) ------------------------------------------------
-    def _run(self) -> None:
+    def _run(self, token: threading.Event) -> None:
+        self._local.token = token
         if self._on_start is not None:
             try:
                 self._on_start()
@@ -101,30 +135,34 @@ class PeriodicWorker:
                 self._finish()
                 return
         try:
-            if not self._run_immediately and not self._sleep():
+            if not self._run_immediately and not self._sleep(token):
                 return                    # stopped before the first pass
-            while not self._stopping:
+            while not token.is_set():
                 try:
                     self._fn()
                 except Exception:         # noqa: BLE001 — a bad pass never kills the loop
                     log.debug("%s: periodic pass failed", self.name,
                               exc_info=True)
-                if not self._sleep():
+                if not self._sleep(token):
                     break
         finally:
             self._finish()
 
-    def _sleep(self) -> bool:
-        """Wait one interval — or return early on wake()/stop(). False iff stopping."""
+    def _sleep(self, token: threading.Event) -> bool:
+        """Wait one interval — or return early on wake() or this run's stop.
+        False iff this run is stopping (a pending wake is then left for the
+        next run, not consumed)."""
         deadline = time.monotonic() + self.interval
         with self._cond:
-            while not self._stopping and not self._wake_pending:
+            while not token.is_set() and not self._wake_pending:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     break
                 self._cond.wait(remaining)
+            if token.is_set():
+                return False
             self._wake_pending = False
-            return not self._stopping
+            return True
 
     def _finish(self) -> None:
         if self._on_stop is not None:

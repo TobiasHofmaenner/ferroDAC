@@ -3,7 +3,9 @@
 An agent syncs a local Zarr store to the hub's Zarr store over the Store service
 (GetSyncState + PushChunk), and the hub is then read back as a resolver tier
 (ListSources / GetCoverage / Query / ReadRaw). Verifies cold backfill mirrors
-exactly, live tails upload incrementally, and the read RPCs return the data.
+exactly, live tails upload incrementally, the hub refuses a stale offset
+(ABORTED) and an offset-less replay (INVALID_ARGUMENT) without appending, and the
+read RPCs return the data.
 
 Run (from server/):  PYTHONPATH=..:.:gen python tests/sync_e2e.py
 """
@@ -23,7 +25,7 @@ from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
 from hub.main import build_server
-from ferrodac.store import ZarrStore, SyncEngine
+from ferrodac.store import ChunkRejected, OffsetMismatch, ZarrStore, SyncEngine
 from ferrodac.net.sync import GrpcSyncTransport
 
 BASE = 1_000_000.0
@@ -68,8 +70,39 @@ async def main() -> int:
     assert n == 200 and hub_store.epoch_lengths()[("dev/g1", "s1")] == 600
     print(f"✓ live tail over gRPC: uploaded {n}; idempotent otherwise")
 
-    # 3) READ TIER: read the hub back via the Store service (as a resolver tier)
+    # 2b) the hub appends a push only at its committed n: a raw Chunk claiming
+    #     start=0 for the held epoch is ABORTED, an offset-less (legacy) replay of a
+    #     held range is INVALID_ARGUMENT, and neither appends anything.
     stub = rpc.StoreStub(channel)
+    held = local.read_epoch("dev/g1", "s1", 0, 100)
+    raw = dict(source="dev/g1", epoch="s1", dtype="scalar",
+               t=held["t"].tolist(), v=held["v"].tolist())
+    for msg, want in ((pb.Chunk(start=0, **raw), grpc.StatusCode.ABORTED),
+                      (pb.Chunk(**raw), grpc.StatusCode.INVALID_ARGUMENT)):
+        try:
+            await asyncio.to_thread(stub.PushChunk, msg, timeout=10)
+        except grpc.RpcError as exc:
+            assert exc.code() == want, (exc.code(), want, exc.details())
+        else:
+            raise AssertionError(f"hub accepted a replay (wanted {want})")
+    tx = GrpcSyncTransport(channel)
+    try:
+        await asyncio.to_thread(tx.push, "dev/g1", "s1", held, start=0)
+        raise AssertionError("transport did not raise OffsetMismatch")
+    except OffsetMismatch as exc:
+        assert exc.have == 600 and exc.start == 0, (exc.have, exc.start)
+    try:
+        await asyncio.to_thread(tx.push, "dev/g1", "s1", held)
+        raise AssertionError("transport did not raise ChunkRejected")
+    except ChunkRejected as exc:
+        assert not isinstance(exc, OffsetMismatch), exc
+    n = await asyncio.to_thread(engine.sync_once)
+    assert n == 0 and hub_store.epoch_lengths() == local.epoch_lengths(), \
+        (n, hub_store.epoch_lengths(), local.epoch_lengths())
+    print("✓ stale offset → ABORTED, legacy replay → INVALID_ARGUMENT; nothing "
+          "appended, next sync sends 0")
+
+    # 3) READ TIER: read the hub back via the Store service (as a resolver tier)
     srcs = await asyncio.to_thread(lambda: stub.ListSources(pb.SourcesRequest()))
     keys = {s.key for s in srcs.sources}
     assert {"dev/g1", "rga/spec"} <= keys, keys
