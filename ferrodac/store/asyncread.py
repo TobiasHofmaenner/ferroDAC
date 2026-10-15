@@ -189,6 +189,15 @@ class ReadService:
         self._pool.submit(job)
         return ticket
 
+    def cached_coverage(self, series):
+        """The coverage last fetched for `series`, however old (the TTL is not
+        applied), or None if it was never fetched or has been invalidated. Reads
+        the cache only, no I/O, so the GUI thread can call it for a first paint
+        while `coverage_many` refreshes in the background."""
+        with self._lock:
+            ent = self._cov_cache.get(series)
+        return None if ent is None else list(ent[1])
+
     def invalidate(self, series=None) -> None:
         """Drop cached coverage (hub connect/disconnect, epoch roll)."""
         with self._lock:

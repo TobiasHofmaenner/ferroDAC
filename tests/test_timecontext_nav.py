@@ -108,9 +108,8 @@ def test_timeline_fit_and_date_jump_set_explicit_window(monkeypatch):
             return (500.0, 800.0)
 
     monkeypatch.setattr(timeline, "DateJumpDialog", FakeDateJump)
-    fake = types.SimpleNamespace(
-        tc=tc, _sources=[], _day_densities=lambda: {},
-        resolver=types.SimpleNamespace(coverage=lambda k: []))
+    fake = types.SimpleNamespace(tc=tc, _sources=[], _cover={},
+                                 _day_densities=lambda: {})
     timeline.TimelineWindow._open_calendar(fake)
     assert tc.window == (500.0, 800.0)
     assert tc.following is False and tc.playing is False
