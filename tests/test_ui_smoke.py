@@ -1892,6 +1892,144 @@ def test_recording_export_callers_complete_async(qapp, make_window, monkeypatch)
         w.close()
 
 
+# -- doc /rec Export now (ui-charts-12) --------------------------------------------
+
+def _fake_doc_export(monkeypatch, *, delay=0.0, error=None):
+    """Replace ferrodac.store.export_window with a fake that records the thread it
+    ran on, sleeps `delay`, then raises `error` or writes data.csv and returns a
+    manifest. Returns the list of threads it ran on."""
+    import os
+    import threading
+    import time as _time
+    import ferrodac.store as store_mod
+    threads = []
+
+    def fake(dest, sources, reader, t0, t1, fill=False, tags=None, store=None,
+             media_root=None):
+        threads.append(threading.current_thread())
+        _time.sleep(delay)
+        if error is not None:
+            raise error
+        os.makedirs(dest, exist_ok=True)
+        with open(os.path.join(dest, "data.csv"), "w") as fh:
+            fh.write("t\n")
+        return {"sources": []}
+    monkeypatch.setattr(store_mod, "export_window", fake)
+    return threads
+
+
+def _stub_plot_render(monkeypatch, w):
+    """Stand in for the off-screen plot render: answer at once with no plots."""
+    calls = []
+
+    def render(rec_id, dest_dir, spec=None, on_done=None, timeout_s=60.0):
+        calls.append(rec_id)
+        on_done([])
+    monkeypatch.setattr(w, "_render_recording_plots", render)
+    return calls
+
+
+@pytest.mark.ui
+def test_doc_export_runs_off_gui_thread(qapp, make_window, monkeypatch):
+    """ui-charts-12: the doc /rec Export now ran export_window INLINE on the GUI
+    thread (1-1.5 s for 1 h x 10 sources, 37 s for 24 h). It now runs as a task:
+    the call returns at once and on_done still gets the CSV, then the plots."""
+    import threading
+    import time as _time
+    threads = _fake_doc_export(monkeypatch, delay=0.2)
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        renders = _stub_plot_render(monkeypatch, w)
+        got = []
+        t0 = _time.perf_counter()
+        w._export_recording_for_doc(rid, got.append)
+        assert _time.perf_counter() - t0 < 0.05        # the GUI thread is not held
+        assert got == []
+        _wait_tasks(w, qapp)
+        assert _process_until(qapp, lambda: got, 5.0)
+        assert threads and threads[0] is not threading.main_thread()
+        assert [f["kind"] for f in got[0]] == ["csv"]
+        assert got[0][0]["name"] == "data.csv"
+        assert renders == [rid]                         # the plots render after it
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_doc_export_failure_is_surfaced(qapp, make_window, monkeypatch):
+    """A failed CSV export was swallowed (`except Exception: pass`). It is now shown
+    in the status bar, and on_done is still answered (with the plots)."""
+    import time as _time
+    _fake_doc_export(monkeypatch, error=RuntimeError("disk full"))
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        renders = _stub_plot_render(monkeypatch, w)
+        got = []
+        w._export_recording_for_doc(rid, got.append)
+        _wait_tasks(w, qapp)
+        assert _process_until(qapp, lambda: got, 5.0)
+        assert got == [[]]                              # answered: no CSV, no plots
+        assert renders == [rid]                         # the plots still render
+        msg = w.statusBar().currentMessage()
+        assert msg.startswith("Export failed"), msg
+        assert "disk full" in msg
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_doc_export_flushes_writer(qapp, make_window, monkeypatch):
+    """Export now drains the store writer's pending buffer first, on the worker (as
+    Stop-Recording does), so the newest samples of the span are in the CSV."""
+    import threading
+    import time as _time
+    threads = _fake_doc_export(monkeypatch)
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        _stub_plot_render(monkeypatch, w)
+        flushed = []
+        real = w.store_writer.flush_all
+
+        def spy():
+            flushed.append(threading.current_thread())
+            return real()
+        monkeypatch.setattr(w.store_writer, "flush_all", spy)
+        got = []
+        w._export_recording_for_doc(rid, got.append)
+        _wait_tasks(w, qapp)
+        assert _process_until(qapp, lambda: got, 5.0)
+        assert len(flushed) == 1
+        assert flushed[0] is not threading.main_thread()
+        assert threads == flushed                       # flushed on the export's worker
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_doc_export_second_request_is_refused(qapp, make_window, monkeypatch):
+    """A second Export now of the same recording while the first runs is refused at
+    once: on_done([]) and the status bar says why. The first one still completes."""
+    import time as _time
+    _fake_doc_export(monkeypatch, delay=0.3)
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        _stub_plot_render(monkeypatch, w)
+        first, second = [], []
+        w._export_recording_for_doc(rid, first.append)
+        w._export_recording_for_doc(rid, second.append)
+        assert second == [[]]
+        assert "already being exported" in w.statusBar().currentMessage()
+        _wait_tasks(w, qapp)
+        assert _process_until(qapp, lambda: first, 5.0)
+        assert [f["kind"] for f in first[0]] == ["csv"]
+    finally:
+        w.close()
+
+
 @pytest.mark.ui
 def test_recording_plot_export_restreams_through_private_processors(
         qapp, make_window, monkeypatch, tmp_path):
