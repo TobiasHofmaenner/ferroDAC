@@ -259,7 +259,7 @@ def test_engine_lazy_init_constructs_once(monkeypatch):
     built = []
 
     class SlowRapidOCR:
-        def __init__(self):
+        def __init__(self, **kw):           # the thread kwargs
             built.append(self)
             time.sleep(0.05)
 
@@ -285,7 +285,7 @@ def test_engine_failed_init_is_cached_and_logged_once(monkeypatch, caplog):
     tries = []
 
     class BrokenRapidOCR:
-        def __init__(self):
+        def __init__(self, **kw):           # the thread kwargs
             tries.append(1)
             raise RuntimeError("no model files")
 

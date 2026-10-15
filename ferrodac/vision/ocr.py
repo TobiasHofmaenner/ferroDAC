@@ -21,6 +21,7 @@ read when that is refused (``Detector.read``).
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 import subprocess
 import threading
@@ -47,6 +48,22 @@ log = logging.getLogger(__name__)
 
 def have_ocr() -> bool:
     return _HAVE_CV2 and bool(available_engines())
+
+
+def _env_count(name: str, default: int) -> int:
+    """The environment variable ``name`` as a count >= 1; unset, not an integer or
+    below 1 gives ``default``."""
+    try:
+        v = int(os.environ.get(name, default))
+    except ValueError:
+        return default
+    return v if v >= 1 else default
+
+
+def _ocr_threads() -> int:
+    """ONNX Runtime intra-op threads per General-engine read:
+    ``FERRODAC_OCR_THREADS``, default 1. Read when the model is built (once)."""
+    return _env_count("FERRODAC_OCR_THREADS", 1)
 
 
 # --------------------------------------------------------------------------- #
@@ -282,7 +299,11 @@ class GeneralEngine(_Engine):
     One model instance is shared by every detector and thread (the CV runner's pool
     and the dialog): it is built lazily, once, under ``_lock``; a failed build is
     logged once and disables the engine (``_ok = False``) instead of being retried
-    on every read."""
+    on every read. It is built with ``_ocr_threads()`` intra-op threads (env
+    ``FERRODAC_OCR_THREADS``, default 1) and one inter-op thread, which RapidOCR
+    applies to its detection, classification and recognition sessions: RapidOCR's
+    own default (every core) made one read take ~17 cores. The CPU the CV runner's
+    reads use is then bounded at its workers x these threads."""
 
     key = "general"
     label = "General — DNN (PP-OCR), most robust"
@@ -310,7 +331,9 @@ class GeneralEngine(_Engine):
             if GeneralEngine._ocr is None and GeneralEngine._ok is not False:
                 try:
                     from rapidocr_onnxruntime import RapidOCR
-                    GeneralEngine._ocr = RapidOCR()
+                    GeneralEngine._ocr = RapidOCR(
+                        intra_op_num_threads=_ocr_threads(),
+                        inter_op_num_threads=1)
                 except Exception:
                     log.warning("General OCR engine: the PP-OCR model could not be "
                                 "loaded; the engine is disabled", exc_info=True)
