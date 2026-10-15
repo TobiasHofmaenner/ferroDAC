@@ -11,10 +11,11 @@ The recogniser is **pluggable** — a detector picks an engine by key:
 Each engine takes the cropped ROI, the detector (for its preprocessing / whitelist
 / min_conf prefs) and a ``mode`` and returns an :class:`OcrResult` (text, confidence,
 debug image). ``mode='line'`` reads the crop as one line of text (the General engine
-first cuts it down to the ink, so a loose ROI's value is not shrunk);
-``'detect'`` (only engines with ``supports_detect``) first locates text boxes in the
-whole crop. The detector runs the line read and falls back to a detect read when that
-is refused (``Detector.read``).
+first cuts it down to the ink's rows, and to its columns where the strips beside the
+ink are flat, so a loose ROI's value is not shrunk and a faint edge glyph is not
+dropped); ``'detect'`` (only engines with ``supports_detect``) first locates text
+boxes in the whole crop. The detector runs the line read and falls back to a detect
+read when that is refused (``Detector.read``).
 """
 
 from __future__ import annotations
@@ -167,16 +168,29 @@ def _rotate(gray, deg):
                           borderMode=cv2.BORDER_REPLICATE)
 
 
+_FLAT = 0.15        # a side strip is flat within this fraction of the ink contrast
+
+
 def _ink_crop(img):
-    """``img`` (RGB) cut down to its ink's bounding box plus a margin of
-    max(2, ink height // 8) px, clamped to the image; the whole image when it has
-    no ink.
+    """``img`` (RGB) cut down to its ink for the line read; the whole image when it
+    has no ink.
 
     Ink is the minority class of a grayscale Otsu threshold, so dark-on-light and
-    light-on-dark displays both work. A loose ROI squeezed whole into the
-    recogniser's 48 px input shrinks the value to a fraction of that height, and it
-    reads confidently wrong (a dropped minus or point); its ink fills the cut-down
-    crop."""
+    light-on-dark displays both work. Rows: the ink's vertical extent plus a margin
+    m = max(2, ink height // 8) px. Columns: the ink's horizontal extent plus m, but
+    each side strip that cut would remove (within those rows) is removed only when it
+    is flat: after a 3x3 box blur no pixel differs from the strip's median by more
+    than ``_FLAT`` x the ink contrast (the gap between the two Otsu class means). A
+    side strip that is not flat keeps its columns, out to the crop's edge. All
+    clamped to the image.
+
+    The cut is for a loose ROI: squeezed whole into the recogniser's 48 px input, the
+    value shrinks to a fraction of that height and reads confidently wrong (a
+    dropped minus or point). The flatness test is for a glyph lighter than the
+    global threshold, washed out by a reflection or a sign drawn lighter than the
+    digits: it is not ink, and cutting to the ink's columns dropped it and read the
+    rest ('0.75' for '-0.75') at full confidence, on a tight ROI too. A clean or
+    lightly noisy margin is flat, so a loose ROI still loses it."""
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
     ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1] > 0
     if 2 * int(ink.sum()) > ink.size:          # bright is the majority: dark ink
@@ -186,8 +200,24 @@ def _ink_crop(img):
         return img
     y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
     m = max(2, (y1 - y0) // 8)
-    h, w = img.shape[:2]
-    return img[max(0, y0 - m):min(h, y1 + m), max(0, x0 - m):min(w, x1 + m)]
+    h, w = gray.shape
+    r0, r1 = max(0, y0 - m), min(h, y1 + m)
+    c0, c1 = max(0, x0 - m), min(w, x1 + m)
+    tol = _FLAT * abs(float(gray[ink].mean()) - float(gray[~ink].mean()))
+    band = gray[r0:r1].astype(np.float32)
+    if c0 > 0 and not _flat(band[:, :c0], tol):
+        c0 = 0                                  # a faint glyph left of the ink
+    if c1 < w and not _flat(band[:, c1:], tol):
+        c1 = w                                  # ... or right of it
+    return img[r0:r1, c0:c1]
+
+
+def _flat(strip, tol):
+    """True when, after a 3x3 box blur (which keeps camera noise from counting), no
+    pixel of ``strip`` (float grayscale) differs from its median by more than
+    ``tol``."""
+    smooth = cv2.blur(strip, (3, 3), borderType=cv2.BORDER_REPLICATE)
+    return float(np.abs(smooth - np.median(strip)).max()) <= tol
 
 
 # --------------------------------------------------------------------------- #
@@ -236,11 +266,13 @@ class GeneralEngine(_Engine):
     """PP-OCR (RapidOCR / ONNX Runtime) — a DNN that reads the *raw colour* crop.
 
     ``mode='line'`` runs recognition only (no text detection, no angle
-    classification) on the crop cut down to its ink's bounding box (``_ink_crop``):
-    on a tight single-value ROI that reads every character, where the detector cuts
-    the value into pieces and drops minus signs; on a loose ROI the cut keeps the
-    value from shrinking to a fraction of the recogniser's 48 px input, where it
-    read confidently wrong ('0.75' for '-0.75').
+    classification) on the crop cut down to its ink (``_ink_crop``): the ink's rows
+    and the ink's columns, except that a strip beside the ink that is not flat (it
+    may hold a glyph lighter than the ink threshold) is kept out to the crop's edge.
+    On a tight single-value ROI recognition only reads every character, where the
+    detector cuts the value into pieces and drops minus signs; on a loose ROI the
+    cut keeps the value from shrinking to a fraction of the recogniser's 48 px
+    input, where it read confidently wrong ('0.75' for '-0.75').
     ``mode='detect'`` pads the whole crop and runs the full pipeline; its
     boxes below ``det.min_conf`` are dropped, the rest joined in reading order. A
     detect read whose text touches the ROI edge (a kept box reaching into the pad)
@@ -315,7 +347,7 @@ class GeneralEngine(_Engine):
         return OcrResult(_whitelist_filter(text, det.whitelist), conf, gray)
 
     def _read_line(self, img):
-        img = _ink_crop(img)                    # a loose ROI: read only the ink
+        img = _ink_crop(img)                    # a loose ROI: cut to the ink
         h = img.shape[0]
         if h < 48:                              # the recogniser's input height
             f = 48.0 / max(h, 1)

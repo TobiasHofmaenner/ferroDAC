@@ -207,10 +207,11 @@ class Detector:
         """OCR + gate + parse + transform + range + stability →
         (value, raw_text, status).
 
-        A line read first (for the General engine: recognition only, the crop cut
-        down to its ink read as one line). If it is refused (below ``min_conf``, or
-        it does not parse) and the engine has a detect mode, a detect read (text boxes
-        on the whole crop, padded) is tried and kept if it parses; a detect read whose
+        A line read first (for the General engine: recognition only, on the crop cut
+        to its ink's rows, and to its columns where the strips beside the ink are
+        flat, read as one line). If it is refused (below ``min_conf``, or it does not
+        parse) and the engine has a detect mode, a detect read (text boxes on the
+        whole crop, padded) is tried and kept if it parses; a detect read whose
         text touches the ROI edge is refused (it reads nothing). Otherwise the line
         read stands, with its reason.
         ``last_text`` / ``last_conf`` / ``last_debug`` / ``last_reason`` describe the

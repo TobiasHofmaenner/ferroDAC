@@ -4,11 +4,16 @@ The engine used to run full text detection + classification + recognition on the
 tight ROI crop and join the boxes in detector order without their scores: on a tight
 crop the detector cut values into pieces ('N', '口', ['.2E-', '5', '1']) and lost
 minus signs, and a wrong read published at status 0. Now a detector reads in two
-steps: a recognition-only line read on the crop cut down to its ink (a loose ROI
-squeezed whole to the recogniser's 48 px input read confidently wrong), gated on the
-engine's confidence (min_conf); only when that is refused, a detect read on the
-whole crop, padded, whose boxes are score-filtered and x-ordered, refused when its
-text touches the ROI edge, and kept only if it parses.
+steps: a recognition-only line read, gated on the engine's confidence (min_conf);
+only when that is refused, a detect read on the whole crop, padded, whose boxes are
+score-filtered and x-ordered, refused when its text touches the ROI edge, and kept
+only if it parses.
+
+The line read's crop is cut to the ink's rows (a loose ROI squeezed whole to the
+recogniser's 48 px input read confidently wrong) and to the ink's columns, except
+that a strip beside the ink that is not flat keeps its columns: a glyph lighter
+than the ink threshold (a reflection, a lighter sign) is not ink, and cutting it
+off read the rest of the value at status 0.
 """
 
 import math
@@ -144,29 +149,53 @@ def test_detect_mode_pads_crop(fake_general):
 @pytest.mark.parametrize("ink, ground", [(0, 255),       # dark on light
                                          (255, 0)])      # light on dark
 def test_line_mode_reads_only_the_ink(fake_general, ink, ground):
-    """A loose ROI: the line read cuts the crop down to the ink's bounding box (plus
-    max(2, ink height // 8) px) before the upscale to the recogniser's 48 px, so the
-    value is not shrunk to a fraction of it; the detect fallback still gets the whole
-    crop, padded. Ink is the minority Otsu class, so both polarities work, and a
-    crop with no ink is read whole."""
+    """A loose ROI: the line read cuts the crop to the ink's rows (plus m = max(2,
+    ink height // 8) px) before the upscale to the recogniser's 48 px, so the value
+    is not shrunk to a fraction of it. Columns: the ink's extent plus m, except that
+    a side strip that is not flat (a glyph fainter than the Otsu threshold: not ink)
+    keeps its columns out to the crop's edge; camera noise is flat. The detect
+    fallback still gets the whole crop, padded. Ink is the minority Otsu class, so
+    both polarities work, and a crop with no ink is read whole."""
+    faint = 170 if ground == 255 else 85     # a third of the way from ground to ink
+
+    def line_read(frame):
+        fake = fake_general(line=("12", 0.43), detect=[])    # refused: falls back
+        _det(shape=(200, 300)).read(frame)
+        line, detect = fake.calls
+        assert line["use_det"] is False and detect["use_det"] is True
+        up_h, up_w = 200, 300                    # h >= 96: no upscale
+        pad = max(16, up_h // 2)
+        assert detect["shape"][:2] == (up_h + 2 * pad, up_w + 2 * pad)
+        return line["shape"][:2], cv2.cvtColor(line["img"], cv2.COLOR_BGR2GRAY)
+
     frame = np.full((200, 300, 3), ground, np.uint8)
     frame[90:110, 100:160] = ink                             # 20x60 block of "text"
-    fake = fake_general(line=("12", 0.43), detect=[])        # refused: falls back
-    det = _det(shape=(200, 300))
-    det.read(frame)
-    line, detect = fake.calls
-    assert line["use_det"] is False and detect["use_det"] is True
-    # the ink bbox 20x60 + 2 px each side = 24x64, upscaled x2 to h 48
-    assert line["shape"][:2] == (48, 128)
-    gray = cv2.cvtColor(line["img"], cv2.COLOR_BGR2GRAY)
+    # flat sides: the ink bbox 20x60 + 2 px each side = 24x64, upscaled x2 to h 48
+    shape, gray = line_read(frame)
+    assert shape == (48, 128)
     assert abs(int(gray[24, 64]) - ink) < 8                  # the block fills it
     assert abs(int(gray[0, 0]) - ground) < 8                 # a thin margin round it
-    up_h, up_w = 200, 300                    # h >= 96: no upscale
-    pad = max(16, up_h // 2)
-    assert detect["shape"][:2] == (up_h + 2 * pad, up_w + 2 * pad)
+    # camera noise (sigma 6) in the margins is still flat: the same cut
+    rng = np.random.default_rng(0)
+    noisy = np.clip(frame + rng.normal(0, 6, frame.shape), 0, 255).astype(np.uint8)
+    assert line_read(noisy)[0] == (48, 128)
+    # a faint glyph left of the ink: rows 88..112, columns 0..162 (the left strip
+    # kept to the crop edge, the flat right one cut), upscaled x2
+    left = frame.copy()
+    left[92:108, 60:90] = faint
+    shape, gray = line_read(left)
+    assert shape == (48, 2 * 162)
+    assert abs(int(gray[24, 2 * 75]) - faint) < 8            # the faint glyph is in
+    assert abs(int(gray[24, 2 * 130]) - ink) < 8
+    # ... right of it: columns 98..300
+    right = frame.copy()
+    right[92:108, 200:230] = faint
+    shape, gray = line_read(right)
+    assert shape == (48, 2 * (300 - 98))
+    assert abs(int(gray[24, 2 * (215 - 98)]) - faint) < 8
     # no ink: the whole crop, upscaled to h 48
-    fake.calls.clear()
-    det.read(_frame(40, 100))
+    fake = fake_general(line=("12", 0.43), detect=[])
+    _det().read(_frame(40, 100))
     assert fake.calls[0]["shape"][:2] == (48, 120)
 
 
@@ -341,9 +370,57 @@ def test_real_model_reads_loose_roi(text, value, font, scale, thickness):
     height): squeezed whole to the recogniser's 48 px input, the value shrank to a
     fraction of it and the line read came out confidently wrong at status 0 ('0.75',
     '1.2E5', '123456' at conf 0.94-0.997). The line read now cuts the crop down to
-    the ink first."""
+    the ink's rows and, the blank margins beside it being flat, its columns first."""
     pytest.importorskip("rapidocr_onnxruntime")
     img, roi = _render(text, scale, thickness, font, grow=40)
+    det = D.Detector(id="d", name="n", sink_key="s", roi=roi, engine="general")
+    assert ocr.get_engine("general").key == "general"      # the real model, no fallback
+    got, _text, status = det.read(img)
+    assert (got, status) == (pytest.approx(value), 0), det.last_text
+
+
+def _faint_edge_scene(text, sign_gray=None):
+    """``text`` (Hershey simplex, scale 2, thickness 4) whose leading glyph is lighter
+    than the crop's global Otsu threshold, and the tight ROI around its ink.
+
+    Without ``sign_gray``: ink 20 on a grey 200 display under a reflection of +140 (a
+    disc of radius ink height, blurred with sigma ink height / 3) centred on the first
+    glyph. With it: black digits on white, the leading minus at grey ``sign_gray``."""
+    font, scale, thickness = cv2.FONT_HERSHEY_SIMPLEX, 2, 4
+    (w, h), base = cv2.getTextSize(text, font, scale, thickness)
+    mask = np.zeros((h + base + 40, w + 40), np.uint8)
+    cv2.putText(mask, text, (20, h + 20), font, scale, 255, thickness)
+    ys, xs = np.nonzero(mask > 127)
+    x0, y0, x1, y1 = int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())
+    ink_h = y1 - y0 + 1
+    a = mask.astype(np.float32) / 255
+    if sign_gray is None:
+        img = 200 * (1 - a) + 20 * a
+        glare = np.zeros(mask.shape, np.float32)
+        cv2.circle(glare, (x0 + ink_h // 2, y0 + ink_h // 2), ink_h, 1.0, -1)
+        img = img + 140 * cv2.GaussianBlur(glare, (0, 0), ink_h / 3)
+    else:
+        sign = np.zeros(mask.shape, np.uint8)
+        cv2.putText(sign, "-", (20, h + 20), font, scale, 255, thickness)
+        s = sign.astype(np.float32) / 255
+        img = 255 * (1 - a) * (1 - s) + sign_gray * s
+    img = np.repeat(np.clip(img, 0, 255).astype(np.uint8)[..., None], 3, axis=2)
+    return img, (x0, y0, x1 - x0 + 1, ink_h)
+
+
+@pytest.mark.parametrize("text, value, sign_gray", [
+    ("-0.75", -0.75, None),
+    ("12345.6", 12345.6, None),
+    ("-12.5", -12.5, 170),
+], ids=["reflection-minus", "reflection-digit", "light-sign"])
+def test_real_model_keeps_a_faint_edge_glyph(text, value, sign_gray):
+    """A tight ROI whose leading glyph is lighter than the global Otsu threshold (a
+    reflection washes it out, or the sign is drawn lighter than the digits): it is
+    not ink, and a crop cut to the ink's columns dropped it, reading 0.75, 2345.6
+    and 12.5 at status 0. The side strip holding it is not flat, so the line read
+    keeps those columns."""
+    pytest.importorskip("rapidocr_onnxruntime")
+    img, roi = _faint_edge_scene(text, sign_gray)
     det = D.Detector(id="d", name="n", sink_key="s", roi=roi, engine="general")
     assert ocr.get_engine("general").key == "general"      # the real model, no fallback
     got, _text, status = det.read(img)
