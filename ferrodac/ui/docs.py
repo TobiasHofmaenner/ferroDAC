@@ -12,6 +12,7 @@ all keep this same file-as-truth contract (the live layer materialises to the fi
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 from dataclasses import dataclass, field
 from typing import Callable
@@ -490,11 +491,18 @@ class DocView(QWidget):
 
     def _open_link(self, href: str) -> None:
         """Follow a link clicked in the preview (the page itself never navigates):
-        http/https/mailto open in the system handler; a relative link to an existing
-        .md/.markdown/.txt (resolved against the doc's folder) opens in THIS view; any
-        other existing local target only has its folder revealed — it is never
-        opened, so never executed; every other scheme (javascript:, data:, vbscript:,
-        file:, …) or a missing target is ignored, with a status line.
+        http/https/mailto open in the system handler; a RELATIVE link to an existing
+        .md/.markdown/.txt (percent-decoded, resolved against the doc's folder) opens
+        in THIS view; any other existing local target — a relative non-document, or
+        an absolute local path ('/…' or '\\…', even to a .md) — only has its folder
+        revealed: it is never opened in the view, nor executed. Every other scheme
+        (javascript:, data:, vbscript:, file:, …), a host, a decoded path with a
+        drive or UNC prefix in either slash style ('c:/…', '\\\\host\\share',
+        '//host/share', '\\\\?\\…'; judged with ntpath, so the rule is the same on
+        every platform), or a missing target is ignored, with a status line. The
+        drive/UNC refusal comes BEFORE any filesystem call: on Windows even probing
+        a UNC path contacts that host (an NTLM leak), and following it would open,
+        or autosave to, a share.
 
         While collaborating, a document link is NOT followed in place: switching
         docs ends the session, and the editor's final save of the session text
@@ -508,11 +516,13 @@ class DocView(QWidget):
         path = url.path(QUrl.ComponentFormattingOption.FullyDecoded)
         if not (scheme or url.host() or path):
             return                                   # a bare #anchor / ?query
-        if scheme or url.host() or not self._dir:
+        if scheme or url.host() or not self._dir or ntpath.splitdrive(path)[0]:
             self.bridge.linkStatus.emit(f"link not opened: {href}")
-            return
+            return                                   # no filesystem probe at all
+        relative = not path.startswith(("/", "\\"))
         target = os.path.normpath(os.path.join(self._dir, path))
-        if os.path.isfile(target) and target.lower().endswith(_DOC_EXTS):
+        if (relative and os.path.isfile(target)
+                and target.lower().endswith(_DOC_EXTS)):
             if self._collab_on:
                 self.bridge.linkStatus.emit(
                     f"stop collaborating to open {path} here")

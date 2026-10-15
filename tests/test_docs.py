@@ -1371,13 +1371,16 @@ def test_link_policy_reveals_folders_and_ignores_the_rest(qapp, tmp_path,
                                                           monkeypatch):
     """The decision behind a clicked preview link (HY-12): http/https/mailto → the
     system handler; a relative .md/.markdown/.txt → this view; any other existing
-    local target → only its FOLDER is revealed (the file is never opened, so never
-    executed); every other scheme or a missing target → ignored, with a status."""
+    local target (an absolute path included) → only its FOLDER is revealed (the
+    file is never opened, so never executed); every other scheme, a drive/UNC path
+    or a missing target → ignored, with a status."""
     from qtpy.QtCore import QUrl
     opened = _record_open_url(monkeypatch)
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "run.sh").write_text("echo hi\n", encoding="utf-8")
     (tmp_path / "my notes.txt").write_text("notes\n", encoding="utf-8")
+    (tmp_path / "abs").mkdir()
+    (tmp_path / "abs" / "other.md").write_text("# other\n", encoding="utf-8")
     dv = _open_links_doc(tmp_path, "# a\n", name="a.md")
     statuses = []
     dv.bridge.linkStatus.connect(statuses.append)
@@ -1398,9 +1401,32 @@ def test_link_policy_reveals_folders_and_ignores_the_rest(qapp, tmp_path,
             assert dv.path == doc, href
             if href != "#sec":                      # an in-page anchor is no-op
                 assert statuses and statuses[-1], href
+        # A drive or UNC prefix, in either slash style, is refused BEFORE any
+        # filesystem probe (on Windows a probe of \\host\share contacts the host).
+        probes = []
+        for name in ("isfile", "exists", "isdir"):
+            real = getattr(os.path, name)
+            monkeypatch.setattr(
+                f"ferrodac.ui.docs.os.path.{name}",
+                lambda p, _n=name, _r=real: probes.append((_n, p)) or _r(p))
+        for href in ("%5C%5Cevil%5Cshare%5Cx.md", "%2F%2Fevil%2Fshare%2Fx.md",
+                     "c%3A/x.md", "/%5Cevil%5Cshare%5Cx.md",
+                     "%5C%5C%3F%5CC:%5Cx.md"):
+            statuses.clear()
+            probes.clear()
+            dv._open_link(href)
+            seen = probes[:]                        # (pytest itself may probe later)
+            assert seen == [], (href, seen)
+            assert len(opened) == 4, (href, opened)
+            assert dv.path == doc, href
+            assert statuses and statuses[-1], href
+        # An absolute local path never opens in the view: only its folder is shown.
+        dv._open_link(str(tmp_path / "abs" / "other.md"))
+        assert dv.path == doc
+        assert opened[4:] == [QUrl.fromLocalFile(str(tmp_path / "abs")).toString()]
         dv._open_link("my%20notes.txt")              # percent-decoded, relative
         assert dv.path == str(tmp_path / "my notes.txt")
-        assert len(opened) == 4
+        assert len(opened) == 5
     finally:
         dv.deleteLater()
 
