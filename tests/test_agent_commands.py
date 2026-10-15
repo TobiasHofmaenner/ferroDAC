@@ -102,6 +102,7 @@ def test_slow_write_does_not_block_other_devices(monkeypatch):
     ag._send = sent.append
 
     async def run():
+        ag._stop = asyncio.Event()           # set up by the worker before any session
         session = asyncio.ensure_future(ag._run_session(None))
         try:
             down.put_nowait(pb.HubMessage(command=_cmd("r1", "U1")))

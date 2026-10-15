@@ -276,39 +276,46 @@ class HubAgent(ReconnectingClient):
             watch_connectivity(ch, self._addr, self._notify))
         try:
             call = rpc.IngestStub(ch).Session(self._outgen())
-            async for hub_msg in call:
-                which = hub_msg.WhichOneof("msg")
-                if which == "frame_demand":
-                    fd = hub_msg.frame_demand
-                    ref = (fd.device_uuid, fd.source_id)
-                    if fd.active:
-                        self.demanded_frames.add(ref)
-                    else:
-                        self.demanded_frames.discard(ref)
-                    if self._on_frame_demand is not None:
-                        try:
-                            self._on_frame_demand(fd.device_uuid, fd.source_id,
-                                                  fd.active)
-                        except Exception:      # noqa: BLE001 — a bad callback
-                            log.debug("frame-demand callback failed",
-                                      exc_info=True)
-                elif which in ("command", "configure"):
-                    msg = getattr(hub_msg, which)    # its device's lane: ordered there,
-                    self._enqueue(msg.device_uuid, which, msg)   # never blocks the rest
-                elif which in ("add_device", "remove_device"):
-                    self._enqueue(_LIFECYCLE_LANE, which, getattr(hub_msg, which))
-                elif which == "prompt_response":
-                    self._handle_prompt_response(hub_msg.prompt_response)
-                # welcome: nothing to do
+            # raced against stop: a call blocked on an unresponsive hub is cancelled
+            # at once instead of holding stop() (and the GUI's disconnect) up
+            await self._pump_until_stopped(call, self._pump(call))
         finally:
             self.demanded_frames.clear()       # a reconnect re-sends active demand
-            # This session's queued and running operations die with it: the hub fails
-            # their pending requests ('client disconnected') when the session drops.
+            # This session's queued and running operations die with it (a stop
+            # cancels one in flight too): the hub fails their pending requests
+            # ('client disconnected') when the session drops.
             for task in self._lane_tasks.values():
                 task.cancel()
             self._lane_tasks.clear()
             self._lanes.clear()
             watcher.cancel()
+
+    async def _pump(self, call) -> None:
+        """Dispatch the hub's messages on one Session call until it ends."""
+        async for hub_msg in call:
+            which = hub_msg.WhichOneof("msg")
+            if which == "frame_demand":
+                fd = hub_msg.frame_demand
+                ref = (fd.device_uuid, fd.source_id)
+                if fd.active:
+                    self.demanded_frames.add(ref)
+                else:
+                    self.demanded_frames.discard(ref)
+                if self._on_frame_demand is not None:
+                    try:
+                        self._on_frame_demand(fd.device_uuid, fd.source_id,
+                                              fd.active)
+                    except Exception:          # noqa: BLE001 — a bad callback
+                        log.debug("frame-demand callback failed",
+                                  exc_info=True)
+            elif which in ("command", "configure"):
+                msg = getattr(hub_msg, which)        # its device's lane: ordered there,
+                self._enqueue(msg.device_uuid, which, msg)   # never blocks the rest
+            elif which in ("add_device", "remove_device"):
+                self._enqueue(_LIFECYCLE_LANE, which, getattr(hub_msg, which))
+            elif which == "prompt_response":
+                self._handle_prompt_response(hub_msg.prompt_response)
+            # welcome: nothing to do
 
     # -- operation lanes (loop-confined: only ever touched on the agent loop) -
     def _enqueue(self, lane: str, kind: str, msg) -> None:
