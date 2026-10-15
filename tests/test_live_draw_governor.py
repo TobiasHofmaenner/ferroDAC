@@ -134,3 +134,48 @@ def test_engine_reports_drain_period(qapp):
         assert engine.period_ms == pytest.approx(period, abs=0.01)
     finally:
         engine.shutdown()
+
+
+@pytest.mark.ui
+def test_engine_period_is_an_ewma_of_the_inter_fire_interval(qapp, monkeypatch):
+    """Deterministic: a fake clock drives _drain directly. The first fire has no
+    interval (the period stays at the nominal seed); each later fire moves the EWMA
+    a tenth of the way towards the measured gap."""
+    import ferrodac.core.engine as engine_mod
+    from ferrodac.core.engine import Engine
+    engine = Engine(drain_ms=20)
+    engine._timer.stop()                         # only the fake-clock calls below fire
+    now = [0.0]
+    # swap the module's `time` (it only reads monotonic) rather than patching the
+    # process-wide time.monotonic under the bus/Qt threads
+    monkeypatch.setattr(engine_mod, "time",
+                        types.SimpleNamespace(monotonic=lambda: now[0]))
+    try:
+        engine._drain()                          # t = 0: first fire, not measured
+        assert engine.period_ms == 20.0
+        now[0] = 0.05
+        engine._drain()                          # 50 ms gap: 20 + 0.1·30
+        assert engine.period_ms == pytest.approx(23.0)
+        now[0] = 0.25
+        engine._drain()                          # 200 ms gap: 23 + 0.1·177
+        assert engine.period_ms == pytest.approx(40.7)
+        assert engine.stats()["period_ms"] == pytest.approx(40.7)
+    finally:
+        monkeypatch.undo()
+        engine.shutdown()
+
+
+@pytest.mark.ui
+def test_engine_period_rises_when_the_gui_thread_stalls(qapp):
+    """Live: the GUI thread sleeps ~100 ms between event-loop passes, so the 20 ms
+    timer can only fire every ~100 ms and the EWMA climbs well above nominal."""
+    from ferrodac.core.engine import Engine
+    engine = Engine(drain_ms=20)
+    try:
+        for _ in range(6):                       # ~0.6 s: >= 4 measured stalled fires
+            qapp.processEvents()
+            time.sleep(0.1)
+        qapp.processEvents()
+        assert engine.period_ms > 30             # nominal 20; ~47 after 4 fires
+    finally:
+        engine.shutdown()
