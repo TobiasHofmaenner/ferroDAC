@@ -1722,6 +1722,52 @@ def test_xlink_y_only_gesture_does_not_broadcast(qapp):
 
 
 @pytest.mark.ui
+def test_xlink_y_only_gesture_on_live_chart_does_not_broadcast(qapp):
+    """UC-3: a wheel or drag over a LIVE chart's Y axis (AxisItem -> vb.wheelEvent /
+    mouseDragEvent with axis=1) leaves X and its autorange alone. It must not broadcast the
+    chart's scrolling X: that set_x_range'd every sibling and switched their X autorange
+    off, so they froze while the source kept scrolling. The axis-drag emits mask
+    [True, True], so only the source's X autorange tells the gesture was Y-only."""
+    from ferrodac.core.reading import Reading
+    area, dash, pa, pb = _xlink_pair()
+    try:
+        dash.add_remote_device("g1", "G1", [("p", "P", "float", "")], [])
+        dash.add_remote_device("g2", "G2", [("p", "P", "float", "")], [])
+        dash.set_route("g1/p", pa.panel_id, True)
+        dash.set_route("g2/p", pb.panel_id, True)
+        T = 1.7e9
+
+        def stream(i0, i1):                   # both sources stream, 10 batches per second
+            for i in range(i0, i1):
+                t = T + i * 0.1
+                batch = [Reading("g1", "p", t, 2.0), Reading("g2", "p", t, 1.0)]
+                for p in dash.panels():
+                    p.feed(batch)
+                qapp.processEvents()
+
+        stream(0, 50)                         # 0..5 s: both charts autorange their X
+        va, vb = pa.plot.getViewBox(), pb.plot.getViewBox()
+        assert _process_until(qapp, lambda: va.viewRange()[0][1] >= T + 4.5
+                              and vb.viewRange()[0][1] >= T + 4.5)
+        calls = []
+        dashboard_cb = pa.on_x_range
+        pa.on_x_range = lambda t0, t1: (calls.append((t0, t1)), dashboard_cb(t0, t1))
+        va.scaleBy(x=None, y=1.1)             # wheel over A's left axis (axis=1) ...
+        va.sigRangeChangedManually.emit([False, True])
+        va.translateBy(y=0.5)                 # ... and a drag over it: mask says nothing
+        va.sigRangeChangedManually.emit([True, True])
+        qapp.processEvents()
+        assert calls == []                    # Y-only: nothing broadcast
+        assert va.autoRangeEnabled()[0]       # the gesture left A's X autorange on
+        assert vb.autoRangeEnabled()[0]       # B was not frozen
+        stream(50, 150)                       # 5..15 s: B keeps scrolling with its data
+        assert _process_until(qapp, lambda: vb.viewRange()[0][1] >= T + 14)
+        assert vb.autoRangeEnabled()[0]
+    finally:
+        area.close()
+
+
+@pytest.mark.ui
 def test_xlink_autorange_button_relinks(qapp):
     """UC-3: the 'A' (auto-range) button on a linked chart puts the siblings' X back on
     autorange, so it undoes a linked pan for the whole group the way the pan moved it."""
