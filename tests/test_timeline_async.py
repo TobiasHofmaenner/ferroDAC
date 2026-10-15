@@ -70,11 +70,12 @@ class SpyStore:
 
 
 def _drain(qapp, deferred, cond, timeout=5.0):
-    """Pump Qt events and run queued ReadService deliveries on this (GUI) thread
-    until cond() holds."""
+    """Pump Qt events (unless qapp is None) and run queued ReadService deliveries
+    on this (GUI) thread until cond() holds."""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        qapp.processEvents()
+        if qapp is not None:
+            qapp.processEvents()
         while deferred:
             deferred.pop(0)()
         if cond():
@@ -123,6 +124,100 @@ def test_timeline_open_does_no_coverage_io_on_gui_thread(qapp):
             assert win.ribbon._bars[k].isVisible()
     finally:
         _close(win, reads)
+
+
+def _age_cache(reads, seconds):
+    """Make every cached coverage entry `seconds` older (past any TTL)."""
+    with reads._lock:
+        for s, (ts, iv) in list(reads._cov_cache.items()):
+            reads._cov_cache[s] = (ts - seconds, iv)
+
+
+def _warm(qapp, reads, deferred, keys):
+    """Fetch `keys`' coverage through the ReadService (filling its cache) and
+    drain the delivery; returns what was delivered."""
+    got = {}
+    reads.coverage_many(keys, key="warm", on_result=got.update)
+    assert _drain(qapp, deferred, lambda: set(got) == set(keys)), got
+    return got
+
+
+@pytest.mark.ui
+def test_timeline_open_seeds_bars_from_the_warm_cache(qapp):
+    """A ReadService that already holds coverage (e.g. from an earlier Timeline)
+    paints the bars at open, before any delivery and without I/O — even when the
+    cached entries are past their TTL. The async refresh then replaces them."""
+    from ferrodac.ui.timeline import TimelineWindow
+    now = time.time()
+    keys = ["dev/a", "dev/b"]
+    old = {"dev/a": [(now - 3000.0, now - 2000.0), (now - 1000.0, now - 10.0)],
+           "dev/b": [(now - 500.0, now - 10.0)]}
+    calls = _Calls()
+    resolver = SpyResolver(old, calls)
+    store = SpyStore(keys, calls)
+    deferred = []
+    reads = ReadService(resolver, deliver=deferred.append)
+    win = None
+    try:
+        assert _warm(qapp, reads, deferred, keys) == old
+        _age_cache(reads, 3600.0)                          # stale: past the 2 s TTL
+        new = {"dev/a": [(now - 3000.0, now)], "dev/b": [(now - 500.0, now)]}
+        resolver.cover = new                               # what a fresh read returns
+        calls.clear()
+        main = threading.get_ident()
+        win = TimelineWindow(resolver, store, TimeContext(), reads=reads,
+                             sources_fn=lambda: {k: k for k in keys})
+        # before draining any delivery: the bars are the cached intervals
+        assert win.ribbon._rows == keys
+        for k in keys:
+            assert _bars(win, k) == tuple(old[k]), win.ribbon._bar_state
+            assert win.ribbon._bars[k].isVisible()
+        assert calls.on(main) == [], calls.on(main)        # no GUI-thread I/O
+        assert [c for c in calls.log if c[0].startswith("coverage")] == []
+        # the async refresh (the cache is stale) then fills in the fresh answer
+        assert _drain(qapp, deferred,
+                      lambda: all(_bars(win, k) == tuple(new[k]) for k in keys)), \
+            win.ribbon._bar_state
+        assert calls.on(main) == [], calls.on(main)
+    finally:
+        if win is not None:
+            win.close()
+        reads.shutdown()
+
+
+def test_cached_coverage_reads_the_cache_regardless_of_ttl():
+    """ReadService.cached_coverage returns the last fetched coverage however old
+    (no TTL), a copy, and None for a series never fetched or invalidated. No I/O."""
+    now = time.time()
+    cover = {"dev/a": [(now - 60.0, now)], "dev/b": [(now - 30.0, now)]}
+    calls = _Calls()
+    deferred = []
+    reads = ReadService(SpyResolver(cover, calls), deliver=deferred.append)
+    try:
+        assert reads.cached_coverage("dev/a") is None      # never fetched
+        _warm(None, reads, deferred, ["dev/a", "dev/b"])
+        calls.clear()
+        assert reads.cached_coverage("dev/a") == cover["dev/a"]
+        assert reads.cached_coverage("dev/never") is None
+        _age_cache(reads, 3600.0)                           # past the TTL ...
+        assert reads.cached_coverage("dev/a") == cover["dev/a"]   # ... still served
+        stale = []                                          # (coverage_many does
+        reads.coverage_many(["dev/a"], ttl=2.0, key="t",    # see it as stale)
+                            on_result=stale.append)
+        assert _drain(None, deferred, lambda: bool(stale))
+        assert [c[1] for c in calls.log] == ["dev/a"]
+        calls.clear()
+        got = reads.cached_coverage("dev/b")
+        got.append((0.0, 1.0))                              # a copy: the cache is
+        assert reads.cached_coverage("dev/b") == cover["dev/b"]   # untouched
+        reads.invalidate("dev/a")
+        assert reads.cached_coverage("dev/a") is None
+        assert reads.cached_coverage("dev/b") == cover["dev/b"]
+        reads.invalidate()
+        assert reads.cached_coverage("dev/b") is None
+        assert calls.log == []                              # no I/O in any of it
+    finally:
+        reads.shutdown()
 
 
 @pytest.mark.ui
