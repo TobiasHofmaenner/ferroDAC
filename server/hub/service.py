@@ -152,8 +152,12 @@ class ViewerServicer(rpc.ViewerServicer):
         """Interaction §7.3: OPEN device prompts — snapshot of open, then live opens/closes.
         Register BEFORE snapshotting so nothing is missed in the gap (a dup is an
         idempotent add-by-id in the viewer's store)."""
-        # BOUNDED but never lossy: a dropped 'closed' would strand a resolved prompt on a
-        # viewer, so an overflow ends the stream (RESOURCE_EXHAUSTED) instead of dropping.
+        # BOUNDED, and an overflow IS lossy: _offer_reliable discards the backlog ('closed'
+        # events included) and the stream ends with RESOURCE_EXHAUSTED. The reconnect
+        # snapshot re-sends only OPEN prompts (no tombstones), and neither HubPromptWatch
+        # nor the viewer inbox withdraws a card missing from it, so a close lost this way
+        # leaves a stale card until someone answers it (the hub then replies "no such open
+        # prompt"). Known client-side gap, out of scope for HY-7.
         q: asyncio.Queue = asyncio.Queue(maxsize=RELIABLE_WATCH_MAX)
         self.hub.add_prompt_watcher(q)
         try:
@@ -161,7 +165,7 @@ class ViewerServicer(rpc.ViewerServicer):
                 yield pb.PromptEvent(opened=wire)
             while True:
                 event = await q.get()
-                if event is None:            # overflow sentinel → end; the client resyncs
+                if event is None:            # overflow sentinel → end; re-snapshot is OPEN-only
                     await _end_on_overflow(context)
                     return
                 yield event

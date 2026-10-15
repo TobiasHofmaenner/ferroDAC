@@ -54,8 +54,9 @@ def _offer_reliable(q: "asyncio.Queue", item) -> None:
     """Non-blocking enqueue onto a RELIABLE watcher queue; never raises. On overflow
     the whole backlog is discarded and the ``None`` sentinel enqueued instead: the
     watch stream that meets it ends with RESOURCE_EXHAUSTED, and the client reconnects
-    and re-receives the full snapshot (tags/projects include tombstones). Unlike
-    `_offer`, nothing is ever dropped silently."""
+    and re-receives the full snapshot (tags/projects include tombstones; the prompt
+    snapshot holds only OPEN prompts, so a close lost here is not repaired — see
+    WatchPrompts). Unlike `_offer`, nothing is ever dropped silently."""
     try:
         q.put_nowait(item)
     except asyncio.QueueFull:
@@ -468,7 +469,9 @@ class Hub:
 
     def _emit_prompt(self, event) -> None:
         for q in list(self._prompt_watchers):
-            _offer_reliable(q, event)              # bounded; overflow → resync, never a drop
+            # bounded; an overflow discards the backlog (queued closes too) and ends the
+            # stream, and the reconnect snapshot carries no tombstones — see WatchPrompts
+            _offer_reliable(q, event)
 
     def prompt_opened(self, wire, agent_outq) -> None:
         """An owning agent raised a prompt → register it (with its owner route) + fan out to
