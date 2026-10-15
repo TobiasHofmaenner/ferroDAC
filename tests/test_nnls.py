@@ -66,6 +66,25 @@ def test_kkt_holds_on_library_mixes():
         assert (np.abs(g[x > 0]) <= 1e-9).all(), (trial, g)
 
 
+def test_step_back_restores_feasibility():
+    # Pins the Lawson-Hanson step-back loop (the half that restores feasibility
+    # when a passive-set subproblem goes negative): none of the seeded random,
+    # library-mix or scipy problem sets above ever enter that loop, so a solver
+    # that just clipped the subproblem solution at 0 would pass them all. Here
+    # the shared column enters first, the two unit columns then drive its
+    # coefficient negative, and one step-back drops it: the optimum is [1, 1, 0]
+    # (clipping instead gives [6, 6, 0]).
+    A = np.array([[1.0, 0.0, 1.0],
+                  [0.0, 1.0, 1.0],
+                  [0.0, 0.0, 0.1]])
+    b = np.array([1.0, 1.0, -0.5])
+    x = dc._nnls(A, b)
+    assert x == pytest.approx([1.0, 1.0, 0.0], rel=1e-12)
+    assert x[2] == 0.0
+    g = _kkt_scaled_gradient(A, b, x)               # about [0, 0, 0.05] unscaled
+    assert (g >= -1e-9).all(), g
+
+
 @pytest.mark.parametrize("ca, cb", [
     # Large columns (the weighted gas fit's shape: inverse-noise weights make
     # the columns huge), A.T @ b scaled by 1e2: pins that the solution scales
