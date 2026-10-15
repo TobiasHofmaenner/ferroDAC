@@ -5,16 +5,19 @@ the same for video, one SEGMENT file at a time. The model is identical (DESIGN
 §12.1 applied to the media plane):
 
   * SYNC (agent -> hub): for every local segment the remote doesn't hold, upload
-    its bytes and mark it hub-confirmed locally. The **remote's** reported set of
-    held segments is the reconciliation truth, so a wiped hub re-receives
-    everything and footage captured while offline backfills naturally.
+    its bytes and mark it hub-confirmed locally once the push returns (a push the
+    remote did not store raises). The **remote's** reported set of held segments
+    is the reconciliation truth, so a wiped hub re-receives everything and
+    footage captured while offline backfills naturally.
   * BACKFILL (hub -> agent): on demand, when the local store has no segment
     covering a scrubbed instant, pull the covering segment from the remote and
     import it — the video twin of the read tier's history back-read.
 
 Transport-agnostic: a `transport` provides `have()` / `push_segment()` /
 `pull_segment()` (+ optional `cameras()` / `coverage()` for merging the hub's
-coverage into the ribbon). `LocalVideoTransport` is the in-process one (tests /
+coverage into the ribbon). `push_segment()` returns the bytes the remote wrote
+(0 when it already held the segment) and raises whenever the remote does not
+end up holding it. `LocalVideoTransport` is the in-process one (tests /
 same-box hubs); a gRPC client implements the same protocol in production.
 
 Headless + Qt-free: capture never depends on this — the engine is a *separate*
@@ -36,7 +39,9 @@ class VideoSyncEngine:
     def sync_once(self) -> int:
         """One pass: upload every local segment the remote is missing, marking
         each hub-confirmed. Returns the count uploaded. Idempotent — a no-op once
-        the remote has caught up (safe to call on a timer)."""
+        the remote has caught up (safe to call on a timer). A push that raises
+        ends the pass with that segment (and the rest) unmarked: retried next
+        pass."""
         remote_have = set(self.transport.have())         # {(cam, seg_key)}
         sent = 0
         for cam in self.local.cameras():
@@ -49,6 +54,10 @@ class VideoSyncEngine:
                 data = self.local.read_segment_bytes(cam, e["t0"])
                 if data is None:                         # file vanished → skip, not fatal
                     continue
+                # Raises on every outcome where the remote does not hold it (no
+                # store, commit failed, deadline), so the mark below is reached
+                # only for a stored segment. A return of 0 bytes means the remote
+                # already held it: still hub-confirmed.
                 self.transport.push_segment(cam, e["t0"], e["t1"], data)
                 self.local.mark_synced(cam, e["t0"])
                 sent += 1
@@ -81,8 +90,16 @@ class LocalVideoTransport:
     def have(self) -> set:
         return self.target.have()
 
-    def push_segment(self, cam, t0, t1, data) -> None:
-        self.target.import_segment(cam, t0, t1, data)
+    def push_segment(self, cam, t0, t1, data) -> int:
+        """Import into the target; like the hub, raise when the target does not
+        end up holding the segment (import_segment returns 0 both for 'already
+        held' and for a failed commit)."""
+        n = self.target.import_segment(cam, t0, t1, data)
+        if n == 0:
+            key = seg_key(t0)
+            if not any(seg_key(e["t0"]) == key for e in self.target.segments(cam)):
+                raise RuntimeError("segment not stored")
+        return n
 
     def pull_segment(self, cam, t) -> "tuple | None":
         e = self.target.segment_entry_at(cam, t)

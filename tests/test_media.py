@@ -654,6 +654,54 @@ def test_video_sync_backfills_a_wiped_hub(tmp_path):
     assert n == 1 and hub2.have() == local.have()
 
 
+def test_video_push_failure_is_not_marked_synced(tmp_path):
+    """A push the hub refused or did not store raises (SY-5): nothing is marked
+    hub-confirmed, so the 'prune only synced' retention never drops that footage,
+    and the next pass uploads it again."""
+    from ferrodac.core.videostore import VideoStore
+    from ferrodac.core.videosync import VideoSyncEngine
+    local = VideoStore(str(tmp_path / "local"))
+    base = 1_700_000_000.0
+    for i in range(2):
+        _write_seg(local, "camA", base + i * 120, base + (i + 1) * 120)
+
+    class _Refusing:                                   # a hub that stores nothing
+        pushes = 0
+
+        def have(self):
+            return set()
+
+        def push_segment(self, cam, t0, t1, data):
+            self.pushes += 1
+            raise RuntimeError("segment not stored")
+
+    tx = _Refusing()
+    with pytest.raises(RuntimeError):
+        VideoSyncEngine(local, tx).sync_once()
+    assert tx.pushes == 1
+    assert not any(e["synced"] for e in local.segments("camA"))
+
+
+def test_local_video_transport_raises_when_the_target_did_not_store(tmp_path, monkeypatch):
+    """The in-process transport keeps the hub's contract: a push the target does
+    not end up holding raises; one it already held returns 0 (marked synced)."""
+    from ferrodac.core.videostore import VideoStore
+    from ferrodac.core.videosync import LocalVideoTransport, VideoSyncEngine
+    local = VideoStore(str(tmp_path / "local"))
+    hub = VideoStore(str(tmp_path / "hub"))
+    base = 1_700_000_000.0
+    _write_seg(local, "camA", base, base + 120)
+    tx = LocalVideoTransport(hub)
+    monkeypatch.setattr(hub, "commit", lambda *a, **k: False)   # the file never lands
+    with pytest.raises(RuntimeError, match="not stored"):
+        VideoSyncEngine(local, tx).sync_once()
+    assert not local.segments("camA")[0]["synced"]
+    monkeypatch.undo()
+    data = local.read_segment_bytes("camA", base)
+    assert tx.push_segment("camA", base, base + 120, data) == len(data)
+    assert tx.push_segment("camA", base, base + 120, data) == 0     # already held
+
+
 def test_video_backfill_pulls_a_missing_segment_on_demand(tmp_path):
     from ferrodac.core.videostore import VideoStore
     from ferrodac.core.videosync import LocalVideoTransport, VideoSyncEngine

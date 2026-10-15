@@ -4,8 +4,9 @@ The media-plane twin of net/sync.py: a gRPC `transport` for
 `core.videosync.VideoSyncEngine`. `have()` calls GetVideoState (the
 reconciliation truth), `push_segment()` streams a segment file up via
 PushSegment, and `pull_segment()` streams one back down via PullSegment (the
-on-demand scrub backfill). A **synchronous** channel on a **background thread** —
-a separate consumer of the local video store, never blocking capture.
+on-demand scrub backfill), each under a deadline. A **synchronous** channel on a
+**background thread** — a separate consumer of the local video store, never
+blocking capture.
 
 Degrades to a no-op if grpcio isn't importable.
 """
@@ -31,18 +32,30 @@ _TIMEOUT = 8.0          # read side (pull/coverage) must not hang forever
 
 
 class GrpcVideoTransport:
-    """`have()` / `push_segment()` / `pull_segment()` over the hub's VideoStore."""
+    """`have()` / `push_segment()` / `pull_segment()` over the hub's VideoStore.
+    Every call has a deadline (`have_timeout` for GetVideoState, `push_timeout`
+    for a whole streamed segment upload, `timeout` for the reads), so a hub that
+    stops answering fails the pass instead of hanging the sync thread."""
 
-    def __init__(self, channel, token: str = "", timeout: float = _TIMEOUT):
+    def __init__(self, channel, token: str = "", timeout: float = _TIMEOUT,
+                 have_timeout: float = 30.0, push_timeout: float = 120.0):
         self.stub = rpc.VideoStoreStub(channel)
         self.token = token
         self.timeout = timeout
+        self.have_timeout = have_timeout
+        self.push_timeout = push_timeout
 
     def have(self) -> set:
-        resp = self.stub.GetVideoState(pb.VideoStateRequest(token=self.token))
+        resp = self.stub.GetVideoState(pb.VideoStateRequest(token=self.token),
+                                       timeout=self.have_timeout)
         return {(k.cam, int(k.key)) for k in resp.have}
 
-    def push_segment(self, cam, t0, t1, data) -> None:
+    def push_segment(self, cam, t0, t1, data) -> int:
+        """Stream one segment up; returns the hub's ack (bytes written, 0 when it
+        already held that segment). Every outcome where the hub does not hold
+        the segment raises grpc.RpcError: FAILED_PRECONDITION (no video store),
+        INTERNAL (not stored), DEADLINE_EXCEEDED, ... (a hub older than this
+        contract acked 0 for those instead)."""
         def gen():
             first = True
             for i in range(0, len(data), _SLICE):
@@ -56,7 +69,8 @@ class GrpcVideoTransport:
             if first:                                    # empty (shouldn't occur) — header only
                 yield pb.VideoSegment(cam=cam, t0=float(t0), t1=float(t1),
                                       token=self.token)
-        self.stub.PushSegment(gen())
+        ack = self.stub.PushSegment(gen(), timeout=self.push_timeout)
+        return int(ack.bytes)
 
     def pull_segment(self, cam, t) -> "tuple | None":
         stream = self.stub.PullSegment(
