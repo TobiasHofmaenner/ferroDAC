@@ -595,30 +595,33 @@ class HubController(QObject):
                 self.status.emit(f"⚠ configure failed: {detail}")
         self._viewer.set_config(device_uuid, on_result=on_result, **kw)
 
-    def _on_agent_configure(self, device_uuid, action, *args):
+    def _on_agent_configure(self, device_uuid, action, *args, ttl=None):
         """A hub Configure for a device THIS agent owns → apply locally (§5.3). Agent
         worker thread; returns (ok, detail) for the Ack. The re-announced descriptor
-        carries the new state back to the viewer."""
+        carries the new state back to the viewer. ``ttl`` (seconds left to start it)
+        bounds an option change's wait on the device lane, as for a command."""
         inst = self.manager.instance_for_uuid(device_uuid)
         if inst is None:
             return False, "device not on this agent"
         if action == "option":
-            return self.manager.set_option_sync(inst, args[0], args[1])
+            return self.manager.set_option_sync(inst, args[0], args[1], ttl=ttl)
         if action == "rate":
             return self.manager.set_rate_sync(inst, args[0])
         if action == "rename":
             return self.manager.rename_sync(inst, args[0])
         return False, f"unknown configure action: {action}"
 
-    def _on_agent_command(self, device_uuid, sink_id, value):
+    def _on_agent_command(self, device_uuid, sink_id, value, ttl=None):
         """A hub command for a device THIS agent owns → run the local sink write
         (§5.3). Called on the agent's worker thread (off its loop), so the blocking
-        device write is safe here; returns (ok, detail) for the Ack. The device's
-        readback source captures the actual effect (§7.5)."""
+        device write is safe here; returns (ok, detail) for the Ack. ``ttl`` is what is
+        left of the command's time to live: the device lane does not start the write
+        after it ('expired, not applied'). The device's readback source captures the
+        actual effect (§7.5)."""
         inst = self.manager.instance_for_uuid(device_uuid)
         if inst is None:
             return False, "device not on this agent"
-        return self.manager.write_sync(inst, sink_id, value)
+        return self.manager.write_sync(inst, sink_id, value, ttl=ttl)
 
     def _feed_agent(self, batch) -> None:
         if self._agent is None:

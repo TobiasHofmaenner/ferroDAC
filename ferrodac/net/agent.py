@@ -8,6 +8,15 @@ self-heals. The agent dials *out* — egress only.
 The out-stream is fed through a bounded ``_Uplink``: when the Session stream
 stalls (HTTP/2 flow control on a slow link), the oldest live readings are dropped
 instead of piling up in RAM, while control messages are never dropped.
+
+Remote operations from the hub (Command, Configure, AddDevice, RemoveDevice) run in
+lanes, not inline in the Session reader: one lane per device for commands and
+configures, one shared lane for device additions/removals. A slow write therefore
+holds up only later operations on the same device (which stay in order); other
+devices, frame demand and prompt answers go on. Each message carries the hub's Ack
+timeout (``ttl_ms``): one still queued when it can no longer be acked in time is
+acked 'NOT applied' and never run, and the time it has left goes with a command or
+configure into the device's own lane (the ``ttl`` its callback receives).
 """
 
 from __future__ import annotations
@@ -15,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
 from collections import deque
 
 from ferrodac_contract.v1 import data_plane_pb2 as pb
@@ -24,6 +34,20 @@ from . import CONTRACT_VERSION, call_soon_safe, convert, watch_connectivity
 from .session import ReconnectingClient
 
 log = logging.getLogger("hub.agent")
+
+# A remote operation's time to live when the hub sent none (ttl_ms = 0: an older hub);
+# the hub's own Ack timeout.
+_DEFAULT_TTL_S = 10.0
+# Kept back from the TTL for the Ack's trip to the hub: an operation not started
+# within TTL - margin of its arrival is dropped, so its 'NOT applied' Ack still
+# reaches the hub before the hub gives up on it.
+_ACK_MARGIN_S = 1.5
+# The lane of the device lifecycle operations (AddDevice / RemoveDevice); no device
+# uuid can collide with it.
+_LIFECYCLE_LANE = "\0lifecycle"
+# The Ack detail of an operation dropped because its deadline passed in the lane.
+_EXPIRED_DETAIL = ("expired on the agent before it could run (queued behind a slow "
+                   "operation on this device) — NOT applied")
 
 
 class _Uplink:
@@ -108,9 +132,16 @@ class HubAgent(ReconnectingClient):
 
     def __init__(self, addr: str, agent_id: str = "ferrodac", on_state=None,
                  on_frame_demand=None, on_command=None, on_configure=None,
-                 on_add_device=None, on_remove_device=None, on_prompt_response=None):
+                 on_add_device=None, on_remove_device=None, on_prompt_response=None,
+                 clock=time.monotonic):
         super().__init__(addr, on_state)       # thread / loop / stop / reconnect FSM
         self._agent_id = agent_id
+        self._clock = clock                    # deadlines of the queued operations
+        # The current session's operation lanes (loop-confined): lane key (a device
+        # uuid, or _LIFECYCLE_LANE) -> asyncio.Queue of (kind, msg, deadline), and the
+        # task draining it. A lane and its task exist only while it has work.
+        self._lanes: dict = {}
+        self._lane_tasks: dict = {}
         self._outq: "_Uplink | None" = None
         self._lock = threading.Lock()
         self._devices: dict = {}               # uuid -> pb.DeviceDescriptor
@@ -125,11 +156,13 @@ class HubAgent(ReconnectingClient):
         # (uuid, source_id, active) — viewers started/stopped watching a camera
         # (§9). Called on the AGENT's asyncio thread; the wirer marshals.
         self._on_frame_demand = on_frame_demand
-        # control (§5.3): (device_uuid, sink_id, value) -> (ok: bool, detail: str).
+        # control (§5.3): (device_uuid, sink_id, value, *, ttl) -> (ok: bool, detail).
         # Runs the local device write; called off the agent loop (may block on I/O).
+        # ttl: seconds left to START the write (the device lane drops it after that).
         self._on_command = on_command
-        # configure (§5.3): (device_uuid, action, *args) -> (ok, detail), where action
-        # is "option"/(key,value), "rate"/(hz,) or "rename"/(name,). Off-loop too.
+        # configure (§5.3): (device_uuid, action, *args, ttl) -> (ok, detail), where
+        # action is "option"/(key,value), "rate"/(hz,) or "rename"/(name,); ttl as for
+        # on_command (a keyword argument). Off-loop too.
         self._on_configure = on_configure
         # remote device addition: (instance_id) -> (ok, detail). Onboards a local
         # available device on request from another client. Off the agent loop.
@@ -259,32 +292,88 @@ class HubAgent(ReconnectingClient):
                         except Exception:      # noqa: BLE001 — a bad callback
                             log.debug("frame-demand callback failed",
                                       exc_info=True)
-                elif which == "command":
-                    await self._handle_command(hub_msg.command)
-                elif which == "configure":
-                    await self._handle_configure(hub_msg.configure)
-                elif which == "add_device":
-                    await self._handle_add_device(hub_msg.add_device)
-                elif which == "remove_device":
-                    await self._handle_remove_device(hub_msg.remove_device)
+                elif which in ("command", "configure"):
+                    msg = getattr(hub_msg, which)    # its device's lane: ordered there,
+                    self._enqueue(msg.device_uuid, which, msg)   # never blocks the rest
+                elif which in ("add_device", "remove_device"):
+                    self._enqueue(_LIFECYCLE_LANE, which, getattr(hub_msg, which))
                 elif which == "prompt_response":
                     self._handle_prompt_response(hub_msg.prompt_response)
                 # welcome: nothing to do
         finally:
             self.demanded_frames.clear()       # a reconnect re-sends active demand
+            # This session's queued and running operations die with it: the hub fails
+            # their pending requests ('client disconnected') when the session drops.
+            for task in self._lane_tasks.values():
+                task.cancel()
+            self._lane_tasks.clear()
+            self._lanes.clear()
             watcher.cancel()
 
-    async def _handle_command(self, cmd) -> None:
+    # -- operation lanes (loop-confined: only ever touched on the agent loop) -
+    def _enqueue(self, lane: str, kind: str, msg) -> None:
+        """Queue a hub operation on its lane with its deadline: its TTL (the hub's
+        ttl_ms, or _DEFAULT_TTL_S from an older hub) less _ACK_MARGIN_S, from now.
+        Starts the lane's task unless one is already draining it."""
+        ttl = msg.ttl_ms / 1000 or _DEFAULT_TTL_S
+        deadline = self._clock() + max(0.0, ttl - _ACK_MARGIN_S)
+        q = self._lanes.get(lane)
+        if q is None:
+            q = self._lanes[lane] = asyncio.Queue()
+        q.put_nowait((kind, msg, deadline))
+        task = self._lane_tasks.get(lane)
+        if task is None or task.done():
+            self._lane_tasks[lane] = asyncio.ensure_future(self._run_lane(lane, q))
+
+    async def _run_lane(self, lane: str, q: "asyncio.Queue") -> None:
+        """Run one lane's operations in arrival order until it is empty, then forget
+        the lane (no await between the empty check and that, so an _enqueue cannot
+        slip in between). One whose deadline has passed is acked 'NOT applied' and
+        not run: the hub is about to report it unacknowledged, so it must not apply."""
+        while True:
+            try:
+                kind, msg, deadline = q.get_nowait()
+            except asyncio.QueueEmpty:
+                if self._lanes.get(lane) is q:
+                    del self._lanes[lane]
+                    self._lane_tasks.pop(lane, None)
+                return
+            if self._clock() > deadline:
+                log.warning("hub %s %s expired before it could run — not applied",
+                            kind, msg.request_id)
+                self._send(pb.AgentMessage(ack=pb.Ack(
+                    request_id=msg.request_id, ok=False, detail=_EXPIRED_DETAIL)))
+                continue
+            try:
+                if kind == "command":
+                    await self._handle_command(msg, deadline)
+                elif kind == "configure":
+                    await self._handle_configure(msg, deadline)
+                elif kind == "add_device":
+                    await self._handle_add_device(msg)
+                else:
+                    await self._handle_remove_device(msg)
+            except Exception:                  # noqa: BLE001 — keep the lane going
+                log.exception("hub %s %s failed", kind, msg.request_id)
+
+    def _ttl_left(self, deadline: float) -> float:
+        """Seconds left until ``deadline`` (the ttl handed to the device lane)."""
+        return max(0.0, deadline - self._clock())
+
+    async def _handle_command(self, cmd, deadline: float) -> None:
         """Execute a hub command on the local device and Ack the result (§5.3). The
         write may BLOCK on device I/O, so it runs off the agent loop (a physicist's
-        control must never stall the session). The actual effect is captured by the
-        sink's readback source (§7.5), not this Ack — the Ack reports acceptance."""
+        control must never stall the session). on_command gets ``ttl``, the time left
+        until ``deadline``: the device lane does not start the write after that. The
+        actual effect is captured by the sink's readback source (§7.5), not this Ack —
+        the Ack reports acceptance."""
         value = self._command_value(cmd)
         ok, detail = False, "no command handler on this agent"
         if self._on_command is not None:
             try:
                 ok, detail = await asyncio.to_thread(
-                    self._on_command, cmd.device_uuid, cmd.sink_id, value)
+                    self._on_command, cmd.device_uuid, cmd.sink_id, value,
+                    ttl=self._ttl_left(deadline))
             except Exception as exc:           # noqa: BLE001 — surface it in the Ack
                 ok, detail = False, str(exc)
         self._send(pb.AgentMessage(ack=pb.Ack(
@@ -341,9 +430,10 @@ class HubAgent(ReconnectingClient):
             return cmd.text
         return None                            # trigger (ACTION) or unset
 
-    async def _handle_configure(self, cfg) -> None:
+    async def _handle_configure(self, cfg, deadline: float) -> None:
         """Apply a hub Configure (option/rate/rename) to the local device and Ack
-        (§5.3). The new state returns to the viewer on the re-announced descriptor."""
+        (§5.3); on_configure gets ``ttl`` like on_command. The new state returns to the
+        viewer on the re-announced descriptor."""
         action, args = self._configure_action(cfg)
         ok, detail = False, "no configure handler on this agent"
         if action is None:
@@ -351,7 +441,8 @@ class HubAgent(ReconnectingClient):
         elif self._on_configure is not None:
             try:
                 ok, detail = await asyncio.to_thread(
-                    self._on_configure, cfg.device_uuid, action, *args)
+                    self._on_configure, cfg.device_uuid, action, *args,
+                    ttl=self._ttl_left(deadline))
             except Exception as exc:           # noqa: BLE001 — surface it in the Ack
                 ok, detail = False, str(exc)
         self._send(pb.AgentMessage(ack=pb.Ack(

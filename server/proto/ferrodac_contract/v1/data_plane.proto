@@ -238,6 +238,10 @@ message Command {
     string text = 6;
     bool trigger = 7;            // for ACTION sinks
   }
+  // How long the hub waits for this command's Ack (ms). The agent drops a command it
+  // could not start in time (Ack ok=false, "NOT applied") rather than apply it after
+  // the hub has given up on it. 0 (an older hub) = the agent's default.
+  uint32 ttl_ms = 8;
 }
 
 message OptionSet {
@@ -256,6 +260,7 @@ message Configure {
     double rate_hz = 4;
     string rename = 5;
   }
+  uint32 ttl_ms = 6;             // the hub's Ack timeout (ms) — as Command.ttl_ms
 }
 
 // Remote device addition: hub -> agent, "onboard this available device of yours".
@@ -264,6 +269,7 @@ message Configure {
 message AddDevice {
   string request_id = 1;
   string instance_id = 2;
+  uint32 ttl_ms = 3;             // the hub's Ack timeout (ms) — as Command.ttl_ms
 }
 
 // Remote device removal: hub -> agent, "retire this active device of yours". The reverse
@@ -273,6 +279,7 @@ message AddDevice {
 message RemoveDevice {
   string request_id = 1;
   string instance_id = 2;
+  uint32 ttl_ms = 3;             // the hub's Ack timeout (ms) — as Command.ttl_ms
 }
 
 // Up the Session stream (agent -> hub).

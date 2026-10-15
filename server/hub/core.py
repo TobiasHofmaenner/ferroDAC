@@ -26,6 +26,25 @@ log = logging.getLogger("hub")
 CONTRACT_VERSION = 1   # wire contract version; MIRRORED in ferrodac/net/__init__.py + the .proto — keep equal
 HUB_VERSION = "0.1.0"
 
+# How long the hub waits for an agent's Ack to a Command / Configure / AddDevice /
+# RemoveDevice. Sent down as the message's ttl_ms: the agent drops one it could not
+# start in time ('NOT applied') instead of applying it after the hub gave up on it.
+_ACK_TIMEOUT_S = 10.0
+
+
+def _ttl_ms() -> int:
+    """The Ack timeout as the down-messages' ttl_ms."""
+    return round(_ACK_TIMEOUT_S * 1000)
+
+
+def _no_ack(rid: str) -> "pb.Ack":
+    """The Ack reported when the agent did not acknowledge in time. Not a failure of
+    the operation: one already running on the agent (a slow device write) may still
+    complete, and its effect then shows on the device's readback."""
+    return pb.Ack(request_id=rid, ok=False,
+                  detail=f"agent did not acknowledge within {_ACK_TIMEOUT_S:g} s — it "
+                         "may still complete; check the device readback")
+
 
 def _offer(q: "asyncio.Queue", item) -> None:
     """Non-blocking enqueue; drop the oldest on overflow. The live tier is
@@ -279,11 +298,11 @@ class Hub:
         fut = asyncio.get_running_loop().create_future()
         self._pending_cmds[rid] = (fut, outq)
         _offer(outq, pb.HubMessage(add_device=pb.AddDevice(
-            request_id=rid, instance_id=req.instance_id)))
+            request_id=rid, instance_id=req.instance_id, ttl_ms=_ttl_ms())))
         try:
-            return await asyncio.wait_for(fut, timeout=10.0)
+            return await asyncio.wait_for(fut, timeout=_ACK_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return pb.Ack(request_id=rid, ok=False, detail="the client did not respond")
+            return _no_ack(rid)
         finally:
             self._pending_cmds.pop(rid, None)
 
@@ -317,7 +336,7 @@ class Hub:
             return pb.Ack(ok=False, detail="no agent owns this device")
         rid = _uuid.uuid4().hex
         cmd = pb.Command(request_id=rid, device_uuid=req.device_uuid,
-                         sink_id=req.sink_id)
+                         sink_id=req.sink_id, ttl_ms=_ttl_ms())
         which = req.WhichOneof("value")             # copy the value arm the viewer set
         if which == "scalar":
             cmd.scalar = req.scalar
@@ -331,9 +350,9 @@ class Hub:
         self._pending_cmds[rid] = (fut, outq)
         _offer(outq, pb.HubMessage(command=cmd))
         try:
-            return await asyncio.wait_for(fut, timeout=10.0)
+            return await asyncio.wait_for(fut, timeout=_ACK_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return pb.Ack(request_id=rid, ok=False, detail="agent did not respond")
+            return _no_ack(rid)
         finally:
             self._pending_cmds.pop(rid, None)
 
@@ -345,7 +364,8 @@ class Hub:
         if outq is None:
             return pb.Ack(ok=False, detail="no agent owns this device")
         rid = _uuid.uuid4().hex
-        cfg = pb.Configure(request_id=rid, device_uuid=req.device_uuid)
+        cfg = pb.Configure(request_id=rid, device_uuid=req.device_uuid,
+                           ttl_ms=_ttl_ms())
         which = req.WhichOneof("action")
         if which == "option":
             cfg.option.CopyFrom(req.option)
@@ -357,9 +377,9 @@ class Hub:
         self._pending_cmds[rid] = (fut, outq)
         _offer(outq, pb.HubMessage(configure=cfg))
         try:
-            return await asyncio.wait_for(fut, timeout=10.0)
+            return await asyncio.wait_for(fut, timeout=_ACK_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return pb.Ack(request_id=rid, ok=False, detail="agent did not respond")
+            return _no_ack(rid)
         finally:
             self._pending_cmds.pop(rid, None)
 
@@ -376,11 +396,11 @@ class Hub:
         fut = asyncio.get_running_loop().create_future()
         self._pending_cmds[rid] = (fut, outq)
         _offer(outq, pb.HubMessage(remove_device=pb.RemoveDevice(
-            request_id=rid, instance_id=desc.instance_id)))
+            request_id=rid, instance_id=desc.instance_id, ttl_ms=_ttl_ms())))
         try:
-            return await asyncio.wait_for(fut, timeout=10.0)
+            return await asyncio.wait_for(fut, timeout=_ACK_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return pb.Ack(request_id=rid, ok=False, detail="agent did not respond")
+            return _no_ack(rid)
         finally:
             self._pending_cmds.pop(rid, None)
 
