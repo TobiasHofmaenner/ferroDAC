@@ -193,30 +193,175 @@ class _FakeGitea:
         return f"https://git/{pid}.git", "u", "TOKEN"
 
 
+def _publish_rpc(svc, rec):
+    """One PublishProject RPC through a ProjectsServicer (the only path that
+    provisions)."""
+    import asyncio
+    return asyncio.run(svc.PublishProject(pb.PublishProjectRequest(project=rec), None))
+
+
 def test_hub_provisions_git_remote_once(tmp_path):
     """The transparent dial: a project with no remote gets a CREDENTIAL-FREE remote
     provisioned (once); the token is never in the fanned-out record."""
+    from hub.service import ProjectsServicer
     hub = Hub(projects_dir=str(tmp_path / "p"), gitea=_FakeGitea())
-    assert hub.publish_project(_rec("P1", "Proj", version=1))
+    svc = ProjectsServicer(hub)
+    assert _publish_rpc(svc, _rec("P1", "Proj", version=1)).detail == ""
     assert hub._projects["P1"].git_remote == "https://git/P1.git"
     assert "TOKEN" not in hub._projects["P1"].git_remote
     rec2 = _rec("P1", "Proj", version=2)
     rec2.git_remote = "https://git/P1.git"          # already carries a remote
-    assert hub.publish_project(rec2)
+    assert _publish_rpc(svc, rec2).detail == ""
     assert hub.gitea.calls == ["P1"]                # provisioned exactly once
 
 
 def test_hub_git_credential_only_for_known_provisioned_projects(tmp_path):
     """GetGitCredential hands out the ephemeral token only for a project we know and
     that carries a provisioned remote — never for an unknown/native/deleted one."""
+    from hub.service import ProjectsServicer
     hub = Hub(projects_dir=str(tmp_path / "p"), gitea=_FakeGitea())
-    hub.publish_project(_rec("P1", "Proj", version=1))
+    _publish_rpc(ProjectsServicer(hub), _rec("P1", "Proj", version=1))
     assert hub.git_credential("P1") == ("https://git/P1.git", "u", "TOKEN")
     assert hub.git_credential("unknown") is None    # not a known project
     # a native-dial hub (no gitea) never hands out a credential
     hub2 = Hub(projects_dir=str(tmp_path / "q"), gitea=None)
-    hub2.publish_project(_rec("P2", "Proj", version=1))
+    _publish_rpc(ProjectsServicer(hub2), _rec("P2", "Proj", version=1))
     assert hub2.git_credential("P2") is None
+
+
+def test_hub_publish_project_does_no_network(tmp_path):
+    """Hub.publish_project is a pure merge/persist on the event loop: it never calls
+    Gitea (a provision is up to 3 blocking HTTP requests; it used to run here, ON the
+    loop, whenever the off-loop attempt in the RPC had come back empty)."""
+    gitea = _FakeGitea()
+    hub = Hub(projects_dir=str(tmp_path / "p"), gitea=gitea)
+    assert hub.publish_project(_rec("P1", "Proj", version=1))
+    assert gitea.calls == []
+    assert hub._projects["P1"].git_remote == ""
+
+
+def test_publish_provisions_once_off_loop_on_failure(tmp_path):
+    """A failed provision ("" back) is tried ONCE per publish, on the hub's own
+    Gitea pool thread — never retried on the event loop (or the default executor,
+    which the Store servicer shares)."""
+    import threading
+    from hub.service import ProjectsServicer
+
+    class FailingGitea(_FakeGitea):
+        def provision(self, pid):
+            self.calls.append(threading.current_thread().name)
+            return ""
+
+    gitea = FailingGitea()
+    hub = Hub(projects_dir=str(tmp_path / "p"), gitea=gitea)
+    ack = _publish_rpc(ProjectsServicer(hub), _rec("P1", "Proj", version=1))
+    assert ack.ok and ack.detail == ""
+    assert len(gitea.calls) == 1, gitea.calls
+    assert gitea.calls[0].startswith("hub-gitea"), gitea.calls
+    assert hub._projects["P1"].git_remote == ""         # stored without a remote
+
+
+def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, monkeypatch):
+    """A slow Gitea bounds the RPC at PROVISION_DEADLINE_S and never stalls the event
+    loop; the URL lands later on the stored record (persisted + fanned out as UPDATED
+    at the SAME version, which clients accept)."""
+    import asyncio
+    import threading
+    import time
+    import hub.core as core
+    from hub.service import ProjectsServicer
+    monkeypatch.setattr(core, "PROVISION_DEADLINE_S", 0.2)
+    release = threading.Event()
+
+    class SlowGitea(_FakeGitea):
+        def provision(self, pid):
+            self.calls.append(pid)
+            release.wait(2.0)                           # safety bound for a broken hub
+            return f"https://git/{pid}.git"
+
+    gitea = SlowGitea()
+    hub = Hub(projects_dir=str(tmp_path / "p"), gitea=gitea)
+    svc = ProjectsServicer(hub)
+
+    async def run():
+        q: asyncio.Queue = asyncio.Queue()
+        hub.add_project_watcher(q)
+        gaps = []
+        running = True
+
+        async def ticker():
+            last = time.monotonic()
+            while running:
+                await asyncio.sleep(0.01)
+                now = time.monotonic()
+                gaps.append(now - last)
+                last = now
+
+        tick = asyncio.create_task(ticker())
+        await asyncio.sleep(0.03)
+        t0 = time.monotonic()
+        try:
+            ack = await svc.PublishProject(
+                pb.PublishProjectRequest(project=_rec("P1", "Proj", version=1)), None)
+            elapsed = time.monotonic() - t0
+            stored_remote = hub._projects["P1"].git_remote
+        finally:
+            running = False
+            await tick
+        assert ack.ok
+        assert elapsed < 0.5, elapsed
+        assert stored_remote == ""                      # published without a remote …
+        assert max(gaps) < 0.1, max(gaps)               # … and the loop never stalled
+        first = await asyncio.wait_for(q.get(), 1.0)
+        assert first.type == pb.ProjectEvent.ADDED and first.project.git_remote == ""
+
+        release.set()                                   # Gitea answers late
+        ev = await asyncio.wait_for(q.get(), 2.0)
+        assert ev.type == pb.ProjectEvent.UPDATED
+        assert ev.project.git_remote == "https://git/P1.git"
+        assert ev.project.version == 1                  # same version: no LWW bump
+
+    asyncio.run(run())
+    assert gitea.calls == ["P1"]
+    assert hub._projects["P1"].git_remote == "https://git/P1.git"
+    assert Project(str(tmp_path / "p" / "P1")).git_remote == "https://git/P1.git"
+
+
+def test_publish_inherits_stored_remote_without_provisioning(tmp_path):
+    """A re-publish lacking a remote (a client replaying its record before the
+    provisioned URL reached it) inherits the stored remote — no second provision."""
+    from hub.service import ProjectsServicer
+    gitea = _FakeGitea()
+    hub = Hub(projects_dir=str(tmp_path / "p"), gitea=gitea)
+    svc = ProjectsServicer(hub)
+    _publish_rpc(svc, _rec("P1", "Proj", version=1))
+    assert gitea.calls == ["P1"]
+    assert _publish_rpc(svc, _rec("P1", "Renamed", version=2)).detail == ""
+    assert hub._projects["P1"].git_remote == "https://git/P1.git"
+    assert hub._projects["P1"].name == "Renamed"
+    assert Project(str(tmp_path / "p" / "P1")).git_remote == "https://git/P1.git"
+    assert gitea.calls == ["P1"]                        # unchanged
+
+
+def test_gitea_circuit_breaker_skips_calls_after_failure():
+    """After a failed provision the provisioner stops calling Gitea for a while:
+    a second provision inside the window returns "" with no API call."""
+    import time
+    from hub.gitea import GiteaProvisioner
+    g = GiteaProvisioner("http://gitea:3000", "t")
+    calls = []
+
+    def boom(method, path, body=None):
+        calls.append((method, path))
+        raise OSError("gitea down")
+
+    g._api = boom
+    assert g.provision("a") == ""
+    n = len(calls)
+    assert n >= 1
+    assert g.provision("b") == ""                      # inside the window
+    assert len(calls) == n                             # no _api call at all
+    assert 0 < g._fail_until - time.monotonic() <= 60.0
 
 
 def test_publish_blanks_unsafe_git_remote(tmp_path):

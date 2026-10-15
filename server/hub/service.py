@@ -284,27 +284,18 @@ class ProjectsServicer(rpc.ProjectsServicer):
         # A shared record may only carry a network remote (http(s), ssh, scp-like):
         # every member clones it. Blank anything else (an option-shaped or
         # '<transport>::' URL, a local/NAS path, git://) from any client, old ones
-        # included — with Gitea on, the blank is provisioned just below.
+        # included — with Gitea on, the blank gets the stored or a provisioned remote
+        # just below.
         if project.git_remote:
             try:
                 check_remote_url(project.git_remote)
             except ValueError as exc:
                 log.warning("project %r: dropped its git_remote (%s)", project.id, exc)
                 project.git_remote = ""
-        # Provision the git repo (blocking Gitea HTTP, up to ~45 s) OFF the event loop
-        # — otherwise one first-time share stalls every live stream on the hub. Only
-        # the FIRST publish of a project with no remote provisions; then git_remote is
-        # set and publish_project's own provision block is a no-op.
-        if (not project.deleted and self.hub.gitea is not None
-                and not project.git_remote):
-            loop = asyncio.get_running_loop()
-            try:
-                url = await loop.run_in_executor(
-                    None, self.hub.gitea.provision, project.id)
-            except Exception:                        # noqa: BLE001 — never drop the record
-                url = None
-            if url:
-                project.git_remote = url
+        # Transparent dial: inherit the stored remote or provision one (blocking Gitea
+        # HTTP on the hub's own pool, never on the event loop), waiting at most
+        # PROVISION_DEADLINE_S; a slower Gitea's URL follows as a later UPDATED.
+        await self.hub.attach_git_remote(project)
         changed = self.hub.publish_project(project)
         return pb.ProjectAck(ok=True, detail="" if changed else "stale/duplicate")
 
