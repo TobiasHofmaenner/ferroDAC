@@ -137,7 +137,8 @@ def test_open_timeline_and_tick(qapp, make_window):
     try:
         w._open_timeline()
         qapp.processEvents()
-        w._timeline_win._live_tick()                # exercises the source-sync path
+        for _ in range(4):                          # every 4th tick (2 s) runs the
+            w._timeline_win._live_tick()            # source-sync + coverage path
         qapp.processEvents()
     finally:
         w.close()
