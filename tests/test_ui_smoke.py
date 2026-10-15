@@ -3790,3 +3790,154 @@ def test_rebuild_ports_isolates_bad_descriptor(qapp, make_window, monkeypatch, c
     finally:
         w.close()
         qapp.processEvents()
+
+
+def _detector_dialog(make_window, monkeypatch, delay, raises=()):
+    """(window, dialog, calls) for the text-detection dialog's preview (AVD-7): an
+    image panel showing a 200x100 frame, its dialog with Live off (each test drives
+    its own requests), and a fake OCR engine that sleeps ``delay`` per read and
+    records (thread, crop shape) in ``calls``. Each read first raises the next
+    exception in ``raises``; once they are used up it reads "12.5"."""
+    import threading
+    import time
+
+    from qtpy.QtGui import QImage
+
+    from ferrodac.ui.docks import ImageConfigDialog
+    from ferrodac.vision import detector as vdet
+    from ferrodac.vision.ocr import OcrResult
+
+    calls = []
+    pending = list(raises)
+
+    class SlowEngine:
+        supports_detect = False
+
+        def read(self, rgb, det, mode="line"):
+            calls.append((threading.current_thread(), rgb.shape))
+            time.sleep(delay)
+            if pending:
+                raise pending.pop(0)
+            return OcrResult("12.5", 0.97)
+
+    monkeypatch.setattr(vdet, "get_engine", lambda key: SlowEngine())
+    w = make_window()
+    pid = w.dashboard.add_panel("image")
+    panel = w.dashboard.panel(pid)
+    img = QImage(200, 100, QImage.Format.Format_RGB888)
+    img.fill(0xFFFFFF)
+    panel.add_source("cam/frame", None)
+    panel.feed([types.SimpleNamespace(key="cam/frame", t=1.0, value=img, status=0)])
+    dlg = ImageConfigDialog(w.dashboard, pid)
+    dlg._live.setChecked(False)
+    return w, dlg, calls
+
+
+def _close_detector_dialog(w, dlg, qapp):
+    dlg.close()                                  # stops the timers, drops the pool
+    dlg.deleteLater()
+    w.close()
+    qapp.processEvents()
+
+
+@pytest.mark.ui
+def test_detector_preview_runs_off_gui_thread(qapp, make_window, monkeypatch):
+    """The detector dialog's preview read (Test, Live, a drawn ROI) ran the OCR on the
+    GUI thread, freezing the app 1-2 s per read. It now crops the ROI on the GUI
+    thread and reads it in the dialog's own worker: the request returns at once and
+    the result lands when the read finishes."""
+    import threading
+    import time
+
+    w, dlg, calls = _detector_dialog(make_window, monkeypatch, delay=0.3)
+    try:
+        dlg.editor.set_current_roi((20, 10, 100, 50))
+        t0 = time.perf_counter()
+        dlg._request_preview()
+        assert time.perf_counter() - t0 < 0.05       # the 0.3 s read is not waited on
+        assert "12.5" not in dlg._result.text()
+        assert _process_until(qapp, lambda: "12.5" in dlg._result.text())
+        assert "conf 0.97" in dlg._result.text()
+        ((thread, shape),) = calls
+        assert thread is not threading.main_thread()
+        assert thread.name.startswith("fd-ocr-preview")
+        assert shape == (50, 100, 3)                 # only the ROI crosses threads
+    finally:
+        _close_detector_dialog(w, dlg, qapp)
+
+
+@pytest.mark.ui
+def test_detector_preview_skips_when_busy(qapp, make_window, monkeypatch):
+    """A request while a preview read is in flight starts no second read: it marks
+    the preview dirty, and ONE more read follows when the running one lands."""
+    import time
+
+    w, dlg, calls = _detector_dialog(make_window, monkeypatch, delay=0.3)
+    try:
+        dlg.editor.set_current_roi((20, 10, 100, 50))
+        dlg._request_preview()
+        assert _process_until(qapp, lambda: len(calls) == 1)
+        dlg._request_preview()
+        dlg._request_preview()
+        assert len(calls) == 1                       # one read in flight at most
+        assert _process_until(qapp, lambda: len(calls) == 2)
+        deadline = time.time() + 0.8                 # the dirty re-read lands ...
+        while time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert len(calls) == 2                       # ... and nothing more follows
+        assert dlg._preview_fut is None and not dlg._preview_dirty
+    finally:
+        _close_detector_dialog(w, dlg, qapp)
+
+
+@pytest.mark.ui
+def test_detector_preview_failure_shows_reason(qapp, make_window, monkeypatch):
+    """A preview read that raises shows "preview failed: <message>", or the
+    exception's type name when its message is empty (it rendered as a bare
+    "preview failed: "), and frees the single-flight slot: the next request
+    reads again."""
+    w, dlg, calls = _detector_dialog(make_window, monkeypatch, delay=0.0,
+                                     raises=[RuntimeError("boom"), RuntimeError()])
+    try:
+        dlg.editor.set_current_roi((20, 10, 100, 50))
+        dlg._request_preview()
+        assert _process_until(qapp, lambda: "preview failed" in dlg._result.text())
+        assert "preview failed: boom" in dlg._result.text()
+        assert dlg._preview_fut is None
+        dlg._result.setText("")
+        dlg._request_preview()                       # not wedged by the failure
+        assert _process_until(qapp, lambda: "preview failed" in dlg._result.text())
+        assert "preview failed: RuntimeError" in dlg._result.text()
+        assert dlg._preview_fut is None
+        dlg._request_preview()                       # a good read still lands
+        assert _process_until(qapp, lambda: "12.5" in dlg._result.text())
+        assert len(calls) == 3 and dlg._preview_fut is None
+    finally:
+        _close_detector_dialog(w, dlg, qapp)
+
+
+@pytest.mark.ui
+def test_detector_preview_roi_debounced(qapp, make_window, monkeypatch):
+    """A burst of ROI changes (redrawing the box) gives one preview read, 250 ms
+    after the last change, instead of one read per change."""
+    import time
+
+    w, dlg, calls = _detector_dialog(make_window, monkeypatch, delay=0.02)
+    try:
+        dlg.editor.set_current_roi((20, 10, 100, 50))
+        for _ in range(5):
+            dlg.editor.roi_changed.emit()
+        deadline = time.time() + 0.1
+        while time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
+        assert calls == []                           # still settling
+        assert _process_until(qapp, lambda: len(calls) == 1)
+        deadline = time.time() + 0.5
+        while time.time() < deadline:
+            qapp.processEvents()
+            time.sleep(0.01)
+        assert len(calls) == 1
+    finally:
+        _close_detector_dialog(w, dlg, qapp)

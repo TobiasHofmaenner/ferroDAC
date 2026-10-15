@@ -428,8 +428,8 @@ def test_real_model_keeps_a_faint_edge_glyph(text, value, sign_gray):
 
 
 def test_dialog_test_read_shows_conf_and_reason(make_window, fake_general):
-    """The dialog's Test read runs the detector's own read path and shows the
-    engine's confidence and why the read was refused."""
+    """The dialog's Test read runs the detector's own read path (off the GUI thread,
+    AVD-7) and shows the engine's confidence and why the read was refused."""
     from qtpy.QtGui import QImage
 
     from ferrodac.ui.docks import ImageConfigDialog
@@ -444,7 +444,9 @@ def test_dialog_test_read_shows_conf_and_reason(make_window, fake_general):
         img.fill(0xFFFFFF)
         dlg.panel = types.SimpleNamespace(_last_img=img)
         dlg.editor.set_current_roi((0, 0, 100, 40))
-        dlg._test_read()
+        dlg._request_preview()
+        dlg._preview_fut.result(timeout=10)          # the read runs in the dialog's pool
+        dlg._collect_preview()                       # what the dialog's timer does
         shown = dlg._result.text()
         assert "0.43" in shown and "low confidence" in shown
         det = D.Detector(id="det1", name="P", sink_key="cam", roi=(0, 0, 4, 4),
@@ -455,5 +457,5 @@ def test_dialog_test_read_shows_conf_and_reason(make_window, fake_general):
         dlg._on_select(0)
         assert dlg._current_detector().min_conf == pytest.approx(0.55)
     finally:
-        dlg._timer.stop()
+        dlg.close()                                  # stops its timers and its pool
         dlg.deleteLater()
