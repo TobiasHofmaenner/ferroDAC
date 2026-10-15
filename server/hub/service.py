@@ -16,6 +16,7 @@ import uuid as _uuid
 
 import grpc
 
+from ferrodac.core.videostore import seg_key
 from ferrodac.core.wirecheck import check_remote_url, is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
@@ -427,6 +428,16 @@ class DocsServicer(rpc.DocsServicer):
 import numpy as np
 
 
+# A hub run without HUB_STORE_DIR (or whose store failed to open under
+# HUB_STORE_OPTIONAL=1) is live-only: its read RPCs answer empty, but it must not
+# pretend to take sync, or every agent reports 'synced' and re-uploads its whole
+# history each pass into nothing.
+_NO_STORE = ("hub has no durable store (HUB_STORE_DIR unset or failed to open) — "
+             "sync refused")
+_NO_VIDEO_STORE = ("hub has no video store (HUB_VIDEO_DIR / HUB_STORE_DIR unset or "
+                   "failed to open) — sync refused")
+
+
 def _chunk_from_pb(req) -> dict:
     if req.dtype == "trace":
         t = np.asarray(req.t, dtype="f8")
@@ -442,7 +453,10 @@ class StoreServicer(rpc.StoreServicer):
     float-by-float protobuf conversion, so it runs in a THREAD-POOL executor (like
     BackupServicer) — otherwise one slow historic Query stalls the single event
     loop that also carries every live stream. The hub's ZarrStore serializes
-    concurrent access behind its own RLock (DESIGN §21.2)."""
+    concurrent access behind its own RLock (DESIGN §21.2).
+
+    With no store (a live-only hub) the read RPCs answer empty and the sync RPCs
+    (GetSyncState, PushChunk) abort FAILED_PRECONDITION."""
 
     def __init__(self, store):
         self.store = store
@@ -453,7 +467,7 @@ class StoreServicer(rpc.StoreServicer):
 
     async def GetSyncState(self, request, context):  # noqa: N802
         if self.store is None:
-            return pb.SyncState()
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_STORE)
 
         def work():
             return pb.SyncState(epochs=[
@@ -466,9 +480,10 @@ class StoreServicer(rpc.StoreServicer):
         the request carries ``start``, appends it only at the epoch's committed
         n. A stale offset aborts ABORTED (the detail names the n the epoch
         holds); a malformed or refused chunk aborts INVALID_ARGUMENT. Nothing
-        is appended in either case."""
+        is appended in either case. A hub without a store aborts
+        FAILED_PRECONDITION."""
         if self.store is None:
-            return pb.ChunkAck(n=0)
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_STORE)
         # Imported here, not at module level: only a hub with a store needs the
         # store engine (main._open_store imports it the same way).
         from ferrodac.store import ChunkRejected, OffsetMismatch
@@ -647,7 +662,10 @@ class VideoStoreServicer(rpc.VideoStoreServicer):
     backfill, a thin wrapper over the hub's VideoStore. Blocking file I/O runs in
     the thread-pool executor (like StoreServicer) so a multi-MB segment transfer
     never stalls the single event loop that also carries every live stream. Auth
-    is the reserved token seam (allow-all)."""
+    is the reserved token seam (allow-all).
+
+    With no video store the read RPCs answer empty and the sync RPCs
+    (GetVideoState, PushSegment) abort FAILED_PRECONDITION."""
 
     def __init__(self, video_store):
         self.store = video_store
@@ -658,7 +676,7 @@ class VideoStoreServicer(rpc.VideoStoreServicer):
 
     async def GetVideoState(self, request, context):  # noqa: N802
         if self.store is None:
-            return pb.VideoState()
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_VIDEO_STORE)
 
         def work():
             return pb.VideoState(have=[
@@ -667,6 +685,14 @@ class VideoStoreServicer(rpc.VideoStoreServicer):
         return await self._run(work)
 
     async def PushSegment(self, request_iterator, context):  # noqa: N802
+        """Store one streamed segment; acks the bytes written, or 0 when the hub
+        already held a segment at that t0. A segment the hub does not end up
+        holding (the file never landed, no data) aborts INTERNAL, so the client
+        never marks it synced; a stream with no message aborts INVALID_ARGUMENT,
+        and a hub without a video store aborts FAILED_PRECONDITION before
+        reading the stream."""
+        if self.store is None:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_VIDEO_STORE)
         cam = None
         t0 = t1 = 0.0
         buf = bytearray()
@@ -674,10 +700,21 @@ class VideoStoreServicer(rpc.VideoStoreServicer):
             if cam is None:
                 cam, t0, t1 = msg.cam, msg.t0, msg.t1
             buf += msg.data
-        if self.store is None or cam is None or not buf:
-            return pb.VideoSegmentAck(bytes=0)
+        if cam is None:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                                "empty PushSegment stream")
         data = bytes(buf)
-        n = await self._run(lambda: self.store.import_segment(cam, t0, t1, data))
+
+        def work():
+            n = self.store.import_segment(cam, t0, t1, data)
+            if n == 0:                                   # 'already held' or not stored
+                key = seg_key(t0)
+                if not any(seg_key(e["t0"]) == key for e in self.store.segments(cam)):
+                    return None
+            return n
+        n = await self._run(work)
+        if n is None:
+            await context.abort(grpc.StatusCode.INTERNAL, "segment not stored")
         return pb.VideoSegmentAck(bytes=n)
 
     async def ListVideoCameras(self, request, context):  # noqa: N802

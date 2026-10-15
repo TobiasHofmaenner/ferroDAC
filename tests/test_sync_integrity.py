@@ -430,3 +430,120 @@ def test_offset_refusal_heals_a_lagging_sync_state(monkeypatch, tmp_path):
     assert hub.epoch_lengths() == {(KEY, "s1"): 40}   # … and the state healed
     assert eng.sync_once() == 60
     _assert_mirrors(local, hub)
+
+
+# -- a hub without a durable store (SY-5) --------------------------------------
+def test_runner_reports_storeless_hub(tmp_path, caplog):
+    from ferrodac.net.sync import HubStoreUnavailable, SyncRunner
+
+    class _Storeless:                                 # GetSyncState aborted FAILED_PRECONDITION
+        last_report: dict = {}
+        calls = 0
+
+        def sync_once(self, should_stop=None):
+            self.calls += 1
+            raise HubStoreUnavailable("hub has no durable store (HUB_STORE_DIR unset "
+                                      "or failed to open) — sync refused")
+
+    seen = []
+    r = SyncRunner(ZarrStore(tmp_path / "local"), "127.0.0.1:1",
+                   on_status=lambda s, d: seen.append((s, d)))
+    r._engine = eng = _Storeless()
+    with caplog.at_level(logging.INFO, logger="ferrodac.sync"):
+        for _ in range(3):
+            r._pass()
+    assert eng.calls == 3
+    assert seen[-1] == ("error", "hub has no durable store — not syncing")
+    assert [d for s, d in seen if s == "error"] == \
+        ["hub has no durable store — not syncing"] * 3
+    assert not [s for s, _ in seen if s == "idle"]
+    logged = [rec for rec in caplog.records if "durable store" in rec.getMessage()]
+    assert len(logged) == 1                           # once, not every 5 s
+
+
+def test_video_runner_reports_storeless_hub(tmp_path, caplog):
+    """A hub without a video store refuses GetVideoState / PushSegment with
+    FAILED_PRECONDITION: the video runner reports a clean one-line detail on
+    every pass (it shares hubclient.sync_status with SyncRunner) and logs it
+    once per outage, again only after a successful pass ended the outage."""
+    grpc = pytest.importorskip("grpc")
+    from ferrodac.core.videostore import VideoStore
+    from ferrodac.net.videosync import VideoSyncRunner
+
+    class _Refused(grpc.RpcError):                    # what the sync stub raises
+        def code(self):
+            return grpc.StatusCode.FAILED_PRECONDITION
+
+        def details(self):
+            return ("hub has no video store (HUB_VIDEO_DIR / HUB_STORE_DIR unset "
+                    "or failed to open) — sync refused")
+
+        def __str__(self):
+            return ("<_InactiveRpcError of RPC that terminated with:\n"
+                    "\tstatus = StatusCode.FAILED_PRECONDITION\n"
+                    f"\tdetails = \"{self.details()}\"\n>")
+
+    class _Engine:
+        calls = 0
+        storeless = True
+
+        def sync_once(self):
+            self.calls += 1
+            if self.storeless:
+                raise _Refused()
+            return 0
+
+    seen = []
+    r = VideoSyncRunner(VideoStore(str(tmp_path / "video")), "127.0.0.1:1",
+                        on_status=lambda s, d: seen.append((s, d)))
+    r._engine = eng = _Engine()
+    clean = "hub has no video store — not syncing video"
+    with caplog.at_level(logging.INFO, logger="ferrodac.videosync"):
+        for _ in range(3):
+            r._pass()
+        assert eng.calls == 3
+        assert seen == [("error", clean)] * 3
+        warned = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+        assert len(warned) == 1                       # once, not every 10 s
+        assert "\n" not in warned[0].getMessage()     # concise, not the RpcError repr
+
+        eng.storeless = False                         # the hub got a store …
+        r._pass()
+        assert seen[-1] == ("idle", "video up to date")
+        eng.storeless = True                          # … and lost it again
+        r._pass()
+        r._pass()
+    assert seen[-1] == ("error", clean)
+    warned = [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
+    assert len(warned) == 2                           # a new outage logs once more
+
+
+def test_grpc_transport_maps_failed_precondition():
+    grpc = pytest.importorskip("grpc")
+    pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
+    from ferrodac.net.sync import GrpcSyncTransport, HubStoreUnavailable
+
+    class _Refused(grpc.RpcError):
+        def code(self):
+            return grpc.StatusCode.FAILED_PRECONDITION
+
+        def details(self):
+            return "hub has no durable store — sync refused"
+
+    class _Stub:
+        def GetSyncState(self, *a, **k):              # noqa: N802
+            raise _Refused()
+
+        def PushChunk(self, *a, **k):                 # noqa: N802
+            raise _Refused()
+
+    channel = grpc.insecure_channel("127.0.0.1:1")    # lazy: never connects
+    try:
+        tx = GrpcSyncTransport(channel)
+        tx.stub = _Stub()
+        with pytest.raises(HubStoreUnavailable):
+            tx.state()
+        with pytest.raises(HubStoreUnavailable):
+            tx.push(KEY, "s1", _scalar(BASE + np.arange(3.0)), start=0)
+    finally:
+        channel.close()

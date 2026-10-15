@@ -4,8 +4,9 @@ The media-plane twin of net/sync.py: a gRPC `transport` for
 `core.videosync.VideoSyncEngine`. `have()` calls GetVideoState (the
 reconciliation truth), `push_segment()` streams a segment file up via
 PushSegment, and `pull_segment()` streams one back down via PullSegment (the
-on-demand scrub backfill). A **synchronous** channel on a **background thread** —
-a separate consumer of the local video store, never blocking capture.
+on-demand scrub backfill), each under a deadline. A **synchronous** channel on a
+**background thread** — a separate consumer of the local video store, never
+blocking capture.
 
 Degrades to a no-op if grpcio isn't importable.
 """
@@ -29,20 +30,42 @@ if GRPC_AVAILABLE:
 _SLICE = 1 << 20        # 1 MiB per streamed message — well under the 64 MiB cap
 _TIMEOUT = 8.0          # read side (pull/coverage) must not hang forever
 
+_NO_VIDEO_STORE = "hub has no video store — not syncing video"
+
+
+def _hub_has_no_video_store(exc) -> bool:
+    """A hub without a video store refuses GetVideoState / PushSegment with
+    FAILED_PRECONDITION (a legitimate live-only hub, not a transient fault)."""
+    return (GRPC_AVAILABLE and isinstance(exc, grpc.RpcError)
+            and callable(getattr(exc, "code", None))
+            and exc.code() == grpc.StatusCode.FAILED_PRECONDITION)
+
 
 class GrpcVideoTransport:
-    """`have()` / `push_segment()` / `pull_segment()` over the hub's VideoStore."""
+    """`have()` / `push_segment()` / `pull_segment()` over the hub's VideoStore.
+    Every call has a deadline (`have_timeout` for GetVideoState, `push_timeout`
+    for a whole streamed segment upload, `timeout` for the reads), so a hub that
+    stops answering fails the pass instead of hanging the sync thread."""
 
-    def __init__(self, channel, token: str = "", timeout: float = _TIMEOUT):
+    def __init__(self, channel, token: str = "", timeout: float = _TIMEOUT,
+                 have_timeout: float = 30.0, push_timeout: float = 120.0):
         self.stub = rpc.VideoStoreStub(channel)
         self.token = token
         self.timeout = timeout
+        self.have_timeout = have_timeout
+        self.push_timeout = push_timeout
 
     def have(self) -> set:
-        resp = self.stub.GetVideoState(pb.VideoStateRequest(token=self.token))
+        resp = self.stub.GetVideoState(pb.VideoStateRequest(token=self.token),
+                                       timeout=self.have_timeout)
         return {(k.cam, int(k.key)) for k in resp.have}
 
-    def push_segment(self, cam, t0, t1, data) -> None:
+    def push_segment(self, cam, t0, t1, data) -> int:
+        """Stream one segment up; returns the hub's ack (bytes written, 0 when it
+        already held that segment). Every outcome where the hub does not hold
+        the segment raises grpc.RpcError: FAILED_PRECONDITION (no video store),
+        INTERNAL (not stored), DEADLINE_EXCEEDED, ... (a hub older than this
+        contract acked 0 for those instead)."""
         def gen():
             first = True
             for i in range(0, len(data), _SLICE):
@@ -56,7 +79,8 @@ class GrpcVideoTransport:
             if first:                                    # empty (shouldn't occur) — header only
                 yield pb.VideoSegment(cam=cam, t0=float(t0), t1=float(t1),
                                       token=self.token)
-        self.stub.PushSegment(gen())
+        ack = self.stub.PushSegment(gen(), timeout=self.push_timeout)
+        return int(ack.bytes)
 
     def pull_segment(self, cam, t) -> "tuple | None":
         stream = self.stub.PullSegment(
@@ -97,7 +121,10 @@ class VideoSyncRunner:
     """Runs `VideoSyncEngine.sync_once()` on a background thread every `interval`
     seconds (and once on start) until stopped. Reconnect-safe: a failed pass is
     logged and retried; the hub's reported state drives what re-uploads, so
-    nothing is lost or duplicated. Mirrors net.sync.SyncRunner.
+    nothing is lost or duplicated. Mirrors net.sync.SyncRunner, including a hub
+    without a video store (FAILED_PRECONDITION): reported as ('error', 'hub has
+    no video store — not syncing video') on every pass and logged once per
+    outage (a successful pass ends the outage).
 
     The thread ("ferrodac-videosync") is the shared PeriodicWorker skeleton
     (§21.4); the channel is opened/closed ON that thread via on_start/on_stop."""
@@ -111,6 +138,7 @@ class VideoSyncRunner:
         self._on_status = on_status
         self._channel = None
         self._engine: "VideoSyncEngine | None" = None
+        self._storeless_logged = False   # the store-less hub was logged (once per outage)
         self._worker = PeriodicWorker(self._pass, interval, "ferrodac-videosync",
                                       run_immediately=True,
                                       on_start=self._open, on_stop=self._close)
@@ -146,7 +174,17 @@ class VideoSyncRunner:
                 self._report("idle", f"synced {n} clip segment(s)")
             else:
                 self._report("idle", "video up to date")
+            self._storeless_logged = False
         except Exception as exc:                         # noqa: BLE001 (reconnect next tick)
+            if _hub_has_no_video_store(exc):
+                if not self._storeless_logged:
+                    self._storeless_logged = True
+                    why = (exc.details() if callable(getattr(exc, "details", None))
+                           else "") or "hub has no video store"
+                    log.warning("video sync: %s; not syncing video (retry every %.0fs)",
+                                why.splitlines()[0], self.interval)
+                self._report("error", _NO_VIDEO_STORE)
+                return
             log.warning("video sync pass failed (retry in %.0fs): %s",
                         self.interval, exc)
             self._report("error", str(exc).splitlines()[0][:80])
