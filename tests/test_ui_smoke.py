@@ -1768,6 +1768,47 @@ def test_xlink_y_only_gesture_on_live_chart_does_not_broadcast(qapp):
 
 
 @pytest.mark.ui
+def test_xlink_y_only_gesture_on_follower_does_not_broadcast(qapp):
+    """UC-3: a FOLLOWER that adopted a sibling's range (set_x_range) has X autorange off,
+    so a wheel or drag over its Y axis cannot be told apart by autorange. It must not
+    re-broadcast the adopted range: that froze any sibling still autoranging (here a chart
+    added after the linked pan) and moved it off its own data onto the follower's window."""
+    from ferrodac.core.reading import Reading
+    area, dash, pa, pb = _xlink_pair()
+    try:
+        T = 1.7e9
+        pa.plot.setXRange(T, T + 1.0, padding=0)          # pan A — B follows (set_x_range)
+        pa.plot.getViewBox().sigRangeChangedManually.emit([True, True])
+        vb = pb.plot.getViewBox()
+        assert vb.autoRangeEnabled()[0] is False
+        c = dash.add_panel("chart")                       # a chart added AFTER the pan
+        pc = dash.panel(c)
+        dash.add_remote_device("g3", "G3", [("p", "P", "float", "")], [])
+        dash.set_route("g3/p", pc.panel_id, True)
+        for i in range(50):                               # its data: T+10 .. T+15 s
+            batch = [Reading("g3", "p", T + 10.0 + i * 0.1, 3.0)]
+            for p in dash.panels():
+                p.feed(batch)
+            qapp.processEvents()
+        vc = pc.plot.getViewBox()
+        assert _process_until(qapp, lambda: vc.viewRange()[0][1] >= T + 10)
+        assert vc.autoRangeEnabled()[0]
+        calls = []
+        dashboard_cb = pb.on_x_range
+        pb.on_x_range = lambda t0, t1: (calls.append((t0, t1)), dashboard_cb(t0, t1))
+        vb.scaleBy(x=None, y=1.1)                         # wheel over B's left axis ...
+        vb.sigRangeChangedManually.emit([False, True])
+        vb.translateBy(y=0.5)                             # ... and a drag over it
+        vb.sigRangeChangedManually.emit([True, True])
+        qapp.processEvents()
+        assert calls == []                                # B's adopted X: nothing broadcast
+        assert vc.autoRangeEnabled()[0]                   # C still autoranges its X
+        assert vc.viewRange()[0][1] >= T + 10             # and still shows its own data
+    finally:
+        area.close()
+
+
+@pytest.mark.ui
 def test_xlink_autorange_button_relinks(qapp):
     """UC-3: the 'A' (auto-range) button on a linked chart puts the siblings' X back on
     autorange, so it undoes a linked pan for the whole group the way the pan moved it."""

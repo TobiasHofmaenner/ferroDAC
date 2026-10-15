@@ -365,9 +365,10 @@ class ChartPanel(Panel):
         # their data. A Y-only gesture (wheel/drag over the Y axis) is not broadcast either:
         # a chart still autoranging X after the gesture never broadcasts (every gesture that
         # moves X turns X autorange off), and an X-frozen chart skips the broadcast when X
-        # equals the last range it sent (a drag's mask is always [True, True]).
+        # equals the last range it sent or adopted (set_x_range) (a drag's mask is always
+        # [True, True]).
         self.on_x_range = None                # callback(t0, t1) — set by the Dashboard
-        self._last_x_broadcast = None         # last X range sent (X-frozen Y-only gestures)
+        self._last_x_broadcast = None         # last X range sent or adopted from a sibling
         self._pi.vb.sigRangeChangedManually.connect(self._emit_manual_x_range)
         # The 'A' (auto-range) button re-links: the Dashboard puts the linked siblings'
         # X back on autorange too, so 'A' undoes a linked pan the way the pan spread.
@@ -1015,8 +1016,9 @@ class ChartPanel(Panel):
         setRange(disableAutoRange=True), so a chart still autoranging X after the gesture
         was touched on Y only (wheel/drag over the Y axis) → no broadcast, else a live
         chart's scrolling X would freeze every sibling. An X-frozen chart skips the
-        broadcast when X equals the last range it sent. Re-entrancy is guarded on the
-        Dashboard side."""
+        broadcast when X equals the last range it sent or adopted (set_x_range), so a
+        follower's Y-only gesture does not re-broadcast its sibling's range. Re-entrancy
+        is guarded on the Dashboard side."""
         if self.on_x_range is None:
             return
         if self._pi.vb.autoRangeEnabled()[0]:
@@ -1042,6 +1044,10 @@ class ChartPanel(Panel):
         self.plot.setXRange(t0, t1, padding=0)
         self._last_zoom_x = (float(t0), float(t1))    # stamp so a later Y-only zoom on THIS
         #                                               panel is still recognised as X-unchanged
+        self._last_x_broadcast = (float(t0), float(t1))  # and a Y-only gesture on this
+        #                                               follower does not re-broadcast the
+        #                                               adopted range (it would freeze any
+        #                                               sibling still autoranging onto it)
 
     def set_x_autorange(self):
         """Put this chart's X back on autorange (a linked sibling's 'A' button) — it then
