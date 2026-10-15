@@ -1709,6 +1709,8 @@ def test_route_to_chart_backfills_recorded_history(qapp, make_window):
         assert "dev/temp" not in panel._buf              # nothing shown yet
         db.set_route("dev/temp", pid, True)              # route → backfill fires
         assert "dev/temp" in panel._buf
+        # the backfill read rides ReadService (off the GUI thread) and lands async
+        assert _process_until(qapp, lambda: len(panel._buf["dev/temp"]) > 0)
         # backfilled from a bounded downsampled query (display-res, not full-res raw):
         # 200 samples < budget → all returned, but never more than the point budget
         n = len(panel._buf["dev/temp"])

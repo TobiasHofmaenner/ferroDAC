@@ -281,19 +281,34 @@ class ChartFeed:
 
     # -- route backfill (#8) ---------------------------------------------------
     def backfill_route(self, source_key: str, panel) -> None:
-        """A source was just routed onto a chart → backfill it from its recorded history
-        over the CURRENT window, so the chart shows the existing data instead of starting
-        live from the click moment (#8). Fed DIRECTLY to that panel (not the shared replay
-        bus) so panels already showing this source aren't double-fed.
+        """A source was just routed onto a display → backfill it from its recorded history
+        over the CURRENT window, so the display shows the existing data instead of starting
+        live from the click moment (#8). Delivered DIRECTLY to that panel (not the shared
+        replay bus) so panels already showing this source aren't double-fed.
 
-        Scalars come from a BOUNDED, DOWNSAMPLED query (the display only needs ~pixels of
-        detail): rollup-backed, so it's ~10 ms even over a whole-session grow window and
-        returns ~display-resolution points — NOT the full-res `read_raw`, which read
-        millions of samples on the GUI thread (measured multi-second freezes on long
-        sessions) only for the chart buffer to decimate them away. Because the query is
-        cheap it stays SYNCHRONOUS on the GUI thread, so no live tick interleaves older
-        history behind newer points. Traces (low volume) keep their full read. No-op with
-        no store / no feed target."""
+        Every DATA read (query / query_trace) is ASYNC via ReadService (§21.4), off the
+        calling (GUI) thread. This fires per display route, including import_layout
+        restores and device rebinds, and the query is hub-capable: run inline it cost
+        64-608 ms per route (a 4 s RPC timeout on a stalled hub). The one synchronous
+        resolver touch left is the dtype lookup behind `playback._is_trace` (trace vs
+        scalar path): memoised per tier, but while the hub tier's catalog is unknown it
+        answers with a blocking ListSources RPC (retried after every failure). Until the
+        result lands the chart shows its legend entry plus the live tail (LIVE) or nothing
+        (PARKED); a value display keeps what it showed (a new readout: its placeholder).
+
+        - Charts: ownership is assigned synchronously (PARKED → the query owns the curve,
+          so the feed gate is right at once; a DERIVED key — processor output, never
+          stored — stays on the feed path), then the pixel-budgeted min/max envelope is
+          requested through `_query_window_curve` — the same (panel, key) request slot as
+          the parked window draw, so a later reconcile/zoom supersedes it, and delivery
+          follows I-11: owned results replace the curve, un-owned ones (LIVE/PLAYING) land
+          under the newer buffered samples.
+        - Value displays (7-seg, bars): only the window's LAST sample is fed; their feed's
+          per-key time guard keeps a newer live value that arrived meanwhile.
+        - Traces: a bounded full read (≤400 scans).
+
+        Headless (no ReadService): every path reads synchronously from the LOCAL tiers
+        only. No-op with no store / no feed target."""
         replay, resolver, tc = self._replay(), self._resolver(), self._tc()
         if (replay is None or resolver is None
                 or tc is None or not hasattr(panel, "feed")):
@@ -337,28 +352,46 @@ class ChartFeed:
                 # follows the mode, exactly like reconcile: PARKED → the query owns
                 # the new curve (feed skips it); LIVE/PLAYING → un-owned (I-11 (2)):
                 # samples already buffered past the envelope's end are kept, and the
-                # tail / play slices append on top.
-                x, y = resolver.query(source_key, t0, t1, max_points=_BACKFILL_POINTS)
-                if len(x) == 0:
-                    return
-                owned = tc.mode is Mode.PARKED
+                # tail / play slices append on top. A DERIVED key (processor output,
+                # never stored) stays on the feed path even PARKED — the synchronous
+                # stand-in for the old "no data → not owned" check, which needed the
+                # read itself.
+                owned = (tc.mode is Mode.PARKED
+                         and not self._is_derived(source_key))
                 if owned:
                     panel.set_query_owned(panel._query_owned | {source_key})
-                x, y = _clip((x, y), t1)
-                panel.set_window_curve(source_key, x, y, keep_newer=not owned)
+                mp = max(400, int(panel.plot.width()) * 2)
+                self._query_window_curve(panel, source_key, t0, t1, mp, owned)
                 return
-            # non-chart value displays (7-seg, bars): churn to the latest value
-            from ..store.decimate import envelope_midline
-            x, y = resolver.query(source_key, t0, t1, max_points=_BACKFILL_POINTS)
-            x, y = envelope_midline(x, y)
+            # non-chart value displays (7-seg, bars): only the latest value is shown
             dev, _, src = source_key.rpartition("/")
-            readings = [Reading(dev, src, float(x[i]), float(y[i]))
-                        for i in range(len(x)) if x[i] == x[i]]   # drop NaN gap markers
+
+            def _latest(res, panel=panel, dev=dev, src=src):
+                from ..store.decimate import envelope_midline
+                x, y = _clip(res, t1)
+                ok = np.isfinite(x)                  # drop NaN gap markers
+                # the last bucket's (min, max) pair → its mid value, as before
+                x, y = envelope_midline(x[ok][-2:], y[ok][-2:])
+                if not len(x):
+                    return
+                try:
+                    panel.feed([Reading(dev, src, float(x[-1]), float(y[-1]))])
+                except RuntimeError:                 # the panel was removed before
+                    pass                             # the read landed
+
+            reads = self._reads()
+            if reads is None:                        # headless/tests: sync, LOCAL only
+                _latest(resolver.query(source_key, t0, t1, _BACKFILL_POINTS,
+                                       local_only=True))
+                return
+
+            def _failed(exc, key=source_key):
+                log.debug("route backfill failed for %s: %s", key, exc)
+            reads.query(source_key, t0, t1, _BACKFILL_POINTS,
+                        key=("backfill-val", id(panel), source_key),
+                        on_result=_latest, on_error=_failed)
         except Exception as exc:                    # noqa: BLE001 — never break a route
             log.debug("route backfill failed for %s: %s", source_key, exc)
-            return
-        if readings:
-            panel.feed(readings)
 
     # -- reconcile: THE display-state entry point (DESIGN §22 I-8) ---------------
     def reconcile(self, force: bool = False) -> None:
