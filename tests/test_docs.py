@@ -724,6 +724,56 @@ def test_collab_checkpoints_on_its_own_after_200_updates(qapp):
 
 
 @pytest.mark.ui
+def test_collab_reseed_while_active_resends_full_state(qapp):
+    """A re-join while collaborating (HY-11): after a reconnect the hub answers every
+    re-join with a DocSeed, and an active view must push its FULL state back: as the
+    baseline (compaction=True) when the hub picked it to seed (a restarted hub with no
+    baseline), else as a healing update (compaction=False). It used to ignore the
+    seed, so a restarted hub took the seeder's next keystroke for the baseline. The
+    live session itself is kept (no reset of the editor or the Yjs doc)."""
+    import base64
+
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "R.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("# rejoin\n")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        _wait_html(qapp, dv.view, "rejoin")
+        sent, snaps = [], []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.snapshotRequested.connect(snaps.append)
+        dv.bridge.collabSeed.emit(True, "", "a")         # first join: seed
+        assert _pump(qapp, lambda: bool(sent)), "seeder emitted no Yjs update"
+        dv.view.page().runJavaScript("window.__doc.insert(' more')")
+        assert _pump(qapp, lambda: len(sent) >= 2), "the edit emitted no update"
+        _pump(qapp, lambda: False, 1.5)                  # the edits' snapshot settles
+
+        for should_seed in (True, False):                # re-join: seeder, then warm
+            n, k = len(sent), len(snaps)
+            dv.bridge.collabSeed.emit(should_seed, "server text", "a")
+            assert _pump(qapp, lambda n=n: len(sent) > n), \
+                f"re-join (should_seed={should_seed}) re-sent nothing"
+            assert len(sent) == n + 1
+            u, c = sent[n]
+            assert c is should_seed, f"compaction={c} for should_seed={should_seed}"
+            full = base64.b64decode(u)
+            assert b"rejoin" in full and b" more" in full, \
+                "the re-sent update is not the full doc state"
+            # what the relay dropped offline includes the .md snapshot: re-sent
+            assert _pump(qapp, lambda k=k: len(snaps) > k, 5.0), \
+                "the re-join did not re-materialise the .md snapshot"
+            assert snaps[-1] == "# rejoin\n more"
+        text = _js(qapp, dv.view, "window.__doc.text()")
+        assert text == "# rejoin\n more", f"the re-join reset the live doc: {text!r}"
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
 def test_collab_local_fanout_and_seed(qapp):
     """Two local views sharing one controller (docked + popped-out window of the same
     doc): the hub treats the app as ONE member, so the controller must (a) seed a 2nd

@@ -524,7 +524,19 @@ function scheduleMaterialise() {
 }
 
 function enterCollab(shouldSeed, seedText, actor) {
-  if (collabActive) return;
+  if (collabActive) {
+    // A re-join (the hub sends a DocSeed on every join, so after each reconnect):
+    // keep the live session and push the FULL state. As the baseline if the hub
+    // picked this view to seed (a restarted hub with no baseline, which would
+    // otherwise take our next keystroke for one), else as a healing update that
+    // carries every edit made while offline (idempotent in Yjs). The relay drops
+    // what was queued offline, so also re-materialise: a dropped .md snapshot is
+    // re-sent (the hub honours only the leader's).
+    if (ydoc && bridge)
+      bridge.collabSendUpdate(b64encode(Y.encodeStateAsUpdate(ydoc)), !!shouldSeed);
+    scheduleMaterialise();
+    return;
+  }
   actorName = actor || "editor";
   // The seeder establishes the shared doc. Prefer THIS view's current text (the
   // local .md the user is looking at) over the server's — on the FIRST ever
