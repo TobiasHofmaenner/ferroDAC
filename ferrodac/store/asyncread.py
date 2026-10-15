@@ -11,8 +11,10 @@ correct:
 - **coverage TTL cache** — coverage grows slowly at the live edge, so the
   Timeline's 500 ms tick reads a ~2 s cache instead of rescanning every epoch.
 - **key coalescing / supersession** — a newer request for the same key cancels
-  the in-flight one (its result is discarded at delivery), so a fast scrub can
-  never pile up work: at most one in-flight + the latest wins.
+  the older one, so a fast scrub can never pile up work: at most one in-flight +
+  the latest wins. A request stays registered under its key until its delivery
+  RUNS on the consumer thread, and `cancelled` is re-checked there — so a result
+  already queued on the GUI when a newer request arrives is discarded too.
 
 The tier protocol itself stays synchronous; the resolver + ZarrStore are made
 thread-safe by their own locks (DESIGN §21.2), so reads here run concurrently
@@ -28,7 +30,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 class Ticket:
     """A handle to a submitted read. `cancel()` is cooperative: a not-yet-run job
-    is skipped, an in-flight one has its result discarded at delivery."""
+    is skipped; an in-flight or already-queued one has its result discarded at
+    delivery (checked on the consumer thread)."""
 
     __slots__ = ("_cancelled",)
 
@@ -92,6 +95,22 @@ class ReadService:
             return args[0]()
         raise ValueError(kind)
 
+    def _release(self, key, ticket) -> None:
+        """Free `key` if `ticket` still holds it (a newer request may own it now)."""
+        with self._lock:
+            if self._pending.get(key) is ticket:
+                self._pending.pop(key, None)
+
+    def _post(self, key, ticket, fn, arg) -> None:
+        """Marshal `fn(arg)` to the consumer thread. The ticket keeps `key` until the
+        delivery RUNS, so a newer same-key request made while this result sits in the
+        consumer's queue still cancels it — and the consumer-side check drops it."""
+        def run():
+            self._release(key, ticket)
+            if not ticket.cancelled:
+                fn(arg)
+        self._deliver(run)
+
     def _submit(self, kind, args, key, on_result, on_error) -> Ticket:
         ticket = Ticket()
         with self._lock:
@@ -101,21 +120,23 @@ class ReadService:
             self._pending[key] = ticket
 
         def job():
+            posted = False
             try:
                 if ticket.cancelled:
                     return
-                res = self._call(kind, args)
-            except Exception as exc:       # noqa: BLE001 — reported, never crashes
-                err = exc                  # bind: `exc` is cleared after the block,
-                if not ticket.cancelled and on_error is not None:   # a deferred
-                    self._deliver(lambda: on_error(err))            # lambda needs it
-                return
+                try:
+                    res = self._call(kind, args)
+                except Exception as exc:   # noqa: BLE001 — reported, never crashes
+                    if not ticket.cancelled and on_error is not None:
+                        self._post(key, ticket, on_error, exc)   # binds exc now
+                        posted = True
+                    return
+                if not ticket.cancelled and on_result is not None:
+                    self._post(key, ticket, on_result, res)
+                    posted = True
             finally:
-                with self._lock:
-                    if self._pending.get(key) is ticket:
-                        self._pending.pop(key, None)
-            if not ticket.cancelled and on_result is not None:
-                self._deliver(lambda: on_result(res))
+                if not posted:            # nothing queued → free the key now; a
+                    self._release(key, ticket)   # queued delivery frees it as it runs
 
         self._pool.submit(job)
         return ticket
@@ -139,7 +160,7 @@ class ReadService:
         ticket = Ticket()
         if not stale:
             if on_result is not None:
-                self._deliver(lambda: on_result(cached))
+                self._deliver(lambda: None if ticket.cancelled else on_result(cached))
             return ticket
         with self._lock:
             old = self._pending.get(key)
@@ -149,6 +170,7 @@ class ReadService:
 
         def job():
             result = dict(cached)
+            posted = False
             try:
                 for s in stale:
                     if ticket.cancelled:
@@ -157,12 +179,12 @@ class ReadService:
                     result[s] = iv
                     with self._lock:
                         self._cov_cache[s] = (time.monotonic(), iv)
+                if not ticket.cancelled and on_result is not None:
+                    self._post(key, ticket, on_result, result)
+                    posted = True
             finally:
-                with self._lock:
-                    if self._pending.get(key) is ticket:
-                        self._pending.pop(key, None)
-            if not ticket.cancelled and on_result is not None:
-                self._deliver(lambda: on_result(result))
+                if not posted:
+                    self._release(key, ticket)
 
         self._pool.submit(job)
         return ticket

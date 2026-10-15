@@ -128,3 +128,29 @@ def test_deliver_marshal_is_used():
     assert _wait(lambda: "res" in out)
     assert marshalled                          # deliver wrapped the callback
     svc.shutdown()
+
+
+def test_superseded_result_dropped_even_if_already_queued():
+    """Supersession must hold at DELIVERY, on the consumer thread: A's read finished
+    and its result already sits in the consumer's queue when B is submitted on the
+    same key — A must still be dropped (I-11 (1)). Regression: the worker released
+    A's key before posting, so B never cancelled it and the stale A ran after B."""
+    gate = threading.Event()
+
+    class Gated:
+        def query(self, series, t0, t1, max_points=2000):
+            gate.wait(5)
+            return ([t0, t1], [1.0, 2.0])
+
+    queue = []
+    svc = ReadService(Gated(), deliver=queue.append)
+    got = []
+    svc.query("a/b", 0, 1, key="k", on_result=lambda res: got.append("A"))
+    gate.set()                                 # release A
+    assert _wait(lambda: len(queue) == 1)      # A done; its delivery is QUEUED
+    svc.query("a/b", 0, 2, key="k", on_result=lambda res: got.append("B"))
+    assert _wait(lambda: len(queue) == 2)      # B done too
+    for fn in list(queue):                     # the consumer drains in post order
+        fn()
+    assert got == ["B"], got                   # only the newest request's result
+    svc.shutdown()

@@ -11,11 +11,27 @@ directly (that seam moves in step 3).
 Collaborators are injected as zero-arg accessors because they are created in
 stages during app startup and are None in degraded modes (no durable store,
 headless); accessors also keep ChartFeed constructible in Qt-free tests.
+
+I-11 — the asynchronous curve-result delivery invariant. A window/zoom query result
+that lands after its submit (ReadService → GUI thread) is applied only if:
+
+1. it is the NEWEST request issued for that (panel, key) — checked on the GUI thread
+   at delivery (`_seq`/`_win_req`), not only on the read worker;
+2. an UN-OWNED result (LIVE reset, PLAYING backdrop, LIVE/PLAYING route backfill)
+   never overwrites samples newer than its own last sample: buffered samples past
+   the envelope's end (the live tail, or advance() slices that landed while it was in
+   flight) are kept — `set_window_curve(..., keep_newer=True)`; and
+3. an OWNED (PARKED) result additionally requires the key to still be query-owned,
+   and replaces the whole curve (the feed is gated off for owned keys).
+
+Every envelope is clipped to its request's t1 before it is handed over.
 """
 
 from __future__ import annotations
 
 import logging
+
+import numpy as np
 
 from ..core.reading import Reading
 from ..core.trace import Trace
@@ -24,6 +40,15 @@ from ..store.replay import Mode
 _BACKFILL_POINTS = 4000
 
 log = logging.getLogger("ferrodac")
+
+
+def _clip(res, t1):
+    """The query envelope up to the request's t1 (defensive: I-11 (2) keeps the
+    buffered samples past the envelope's last x, so that edge must not overshoot)."""
+    x = np.asarray(res[0], dtype="f8")
+    y = np.asarray(res[1], dtype="f8")
+    keep = ~(x > t1)                       # NaN gap markers pass; the panel strips them
+    return x[keep], y[keep]
 
 
 class ChartFeed:
@@ -35,6 +60,10 @@ class ChartFeed:
         self._replay = replay           # () -> ReplayController | None
         self._last_mode: Mode | None = None
         self._is_derived = lambda key: False         # set by attach()
+        # I-11 (1): the newest window/zoom request per (id(panel), key). A result
+        # whose seq no longer matches was superseded and is dropped at delivery.
+        self._seq = 0
+        self._win_req: dict[tuple[int, str], int] = {}
 
     # -- feed streams (DESIGN §22 steps 3+4) ---------------------------------------
     def attach(self, live_bus, playback_bus=None, is_derived=None) -> None:
@@ -170,14 +199,17 @@ class ChartFeed:
                 # collapse halved every spike, so the identical data showed a
                 # different amplitude depending on which path drew it. Ownership
                 # follows the mode, exactly like reconcile: PARKED → the query owns
-                # the new curve (feed skips it); LIVE/PLAYING → un-owned, and the
-                # tail / play slices append on top past the envelope's end.
+                # the new curve (feed skips it); LIVE/PLAYING → un-owned (I-11 (2)):
+                # samples already buffered past the envelope's end are kept, and the
+                # tail / play slices append on top.
                 x, y = resolver.query(source_key, t0, t1, max_points=_BACKFILL_POINTS)
                 if len(x) == 0:
                     return
-                if tc.mode is Mode.PARKED:
+                owned = tc.mode is Mode.PARKED
+                if owned:
                     panel.set_query_owned(panel._query_owned | {source_key})
-                panel.set_window_curve(source_key, x, y)
+                x, y = _clip((x, y), t1)
+                panel.set_window_curve(source_key, x, y, keep_newer=not owned)
                 return
             # non-chart value displays (7-seg, bars): churn to the latest value
             from ..store.decimate import envelope_midline
@@ -199,7 +231,8 @@ class ChartFeed:
         - LIVE:    the feed owns every curve. On a reset (force=True — go-live or
                    the grow tail dragged back), draw the window's historic envelope
                    UN-OWNED so feed() keeps appending the live tail on top (the
-                   feed monotonicity guard drops the overlap).
+                   feed monotonicity guard drops the overlap; a tail that landed
+                   while the query was in flight is kept — I-11 (2)).
         - PARKED:  the query owns each STORED SCALAR curve (derived / trace /
                    unrecorded keys stay on the feed path): assign ownership, then
                    draw pixel-budgeted envelopes.
@@ -253,7 +286,9 @@ class ChartFeed:
                 # play frame), and on the LIVE reset path (go-live / grow-extend-back).
                 # Un-owned so feed()/advance() keep appending on top (the monotonicity
                 # guard drops the overlap) — owned would make the feed skip it and the
-                # curve would scroll out of view as the window slides forward.
+                # curve would scroll out of view as the window slides forward. The
+                # envelope lands async: what was appended meanwhile past its last
+                # sample survives the draw (I-11 (2)).
                 self._draw_windows(tc, owned=False)
 
     def _draw_windows(self, tc, owned: bool) -> None:
@@ -269,8 +304,9 @@ class ChartFeed:
         local+sync so it can never block on the hub', yet the field watchdog caught
         it blocking the GUI 3.5 s MEDIAN × 67 events (big dirty epochs + store-lock
         contention during prefetch backfill; the local store is not free either).
-        Delivery is guarded by ownership and superseded per (panel, key) — the same
-        key the zoom re-query uses, so the newest request wins."""
+        Delivery follows I-11 (module docstring): superseded per (panel, key) — the
+        same key the zoom re-query uses, so the newest request wins — owned results
+        guarded by ownership, un-owned ones merged under the newer buffered samples."""
         resolver, replay = self._resolver(), self._replay()
         if resolver is None or replay is None:
             return
@@ -291,24 +327,48 @@ class ChartFeed:
             except Exception:                        # noqa: BLE001 — never break a park
                 log.debug("parked window draw failed", exc_info=True)
 
+    def _stamp(self, panel, key):
+        """Issue the newest request id for (panel, key) — I-11 (1)."""
+        self._seq += 1
+        tag = (id(panel), key)
+        self._win_req[tag] = self._seq
+        return tag, self._seq
+
+    def _settle(self, tag, seq) -> bool:
+        """At delivery (GUI thread): True iff `seq` is still the newest request for
+        `tag` (I-11 (1)); settles that entry so it does not outlive its request."""
+        if self._win_req.get(tag) != seq:
+            return False                             # superseded by a newer request
+        del self._win_req[tag]
+        return True
+
     def _query_window_curve(self, panel, key, t0, t1, mp, owned) -> None:
         reads = self._reads()
         if reads is None:                            # headless/tests: synchronous
             try:
-                x, y = self._resolver().query(key, t0, t1, mp, local_only=True)
-                panel.set_window_curve(key, x, y)
+                x, y = _clip(self._resolver().query(key, t0, t1, mp, local_only=True), t1)
+                panel.set_window_curve(key, x, y, keep_newer=not owned)
             except Exception:                        # noqa: BLE001 — one bad curve ≠ blank chart
                 log.debug("window query failed for %s", key, exc_info=True)
             return
+        tag, seq = self._stamp(panel, key)
 
         def draw(res, panel=panel, key=key, owned=owned):
+            if not self._settle(tag, seq):
+                return                               # superseded since submit (I-11 (1))
             if owned and key not in getattr(panel, "_query_owned", ()):
                 return                               # re-parked / gone live since submit
+            x, y = _clip(res, t1)
             try:
-                panel.set_window_curve(key, res[0], res[1])
+                panel.set_window_curve(key, x, y, keep_newer=not owned)   # I-11 (2)/(3)
             except RuntimeError:                     # panel removed before delivery
                 pass
-        reads.query(key, t0, t1, mp, key=("chart-win", id(panel), key), on_result=draw)
+
+        def failed(exc, key=key):
+            self._settle(tag, seq)
+            log.debug("window query failed for %s: %s", key, exc)
+        reads.query(key, t0, t1, mp, key=("chart-win", id(panel), key),
+                    on_result=draw, on_error=failed)
 
     # -- zoom re-query (Fix B) ---------------------------------------------------
     def on_chart_zoom(self, panel, t0, t1) -> None:
@@ -331,8 +391,19 @@ class ChartFeed:
                 self._query_zoom_curve(p, key, lo, hi, mp)
 
     def _query_zoom_curve(self, panel, key, t0, t1, mp) -> None:
+        tag, seq = self._stamp(panel, key)
+
         def draw(res):
-            # still query-owned (not gone live / re-parked) → paint the finer sub-window
+            if not self._settle(tag, seq):
+                return                               # superseded since submit (I-11 (1))
+            # still query-owned (not gone live / re-parked) → paint the finer sub-window,
+            # replacing the whole curve (owned — I-11 (3))
             if key in getattr(panel, "_query_owned", ()):
-                panel.set_window_curve(key, res[0], res[1])
-        self._reads().query(key, t0, t1, mp, key=("chart-win", id(panel), key), on_result=draw)
+                x, y = _clip(res, t1)
+                panel.set_window_curve(key, x, y)
+
+        def failed(exc):
+            self._settle(tag, seq)
+            log.debug("zoom query failed for %s: %s", key, exc)
+        self._reads().query(key, t0, t1, mp, key=("chart-win", id(panel), key),
+                            on_result=draw, on_error=failed)
