@@ -48,7 +48,8 @@ from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
 from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
 from ..vision.detector import CONFIG_FIELDS
-from .panels import PANEL_TYPES, ExportConfigDialog, Panel, PanelConfigDialog
+from .panels import (PANEL_TYPES, ExportConfigDialog, LiveDrawGovernor, Panel,
+                     PanelConfigDialog)
 
 _SINK_DTYPE = {
     SinkKind.SETPOINT: "float",
@@ -284,6 +285,10 @@ class Dashboard(QObject):
         self.data_bus = data_bus if data_bus is not None else engine
         self.manager = manager
         self._panels: dict = {}                 # panel_id -> Panel
+        # ONE live redraw governor for every chart (closed loop on the engine's
+        # drain-timer period): the redraw load is dashboard-wide, so is the throttle.
+        self._draw_governor = LiveDrawGovernor(
+            lambda: getattr(self.engine, "period_ms", None))
         self.clock = SessionClock()             # one shared time origin
         self.markers = MarkerModel(self)        # tags + record bookmarks
         # ports_changed is COALESCED: every mutation calls _emit_ports(), and the
@@ -510,6 +515,9 @@ class Dashboard(QObject):
             # siblings to the same range, so the app re-queries every time-chart for it.
             if hasattr(panel, "on_zoom"):
                 panel.on_zoom = lambda t0, t1, p=panel: self._chart_zoomed(p, t0, t1)
+            # Live redraws: every chart consults the one dashboard-wide governor.
+            if hasattr(panel, "governor"):
+                panel.governor = self._draw_governor
             if self.default_sink_id is None and kind == "chart":
                 self.default_sink_id = pid
 

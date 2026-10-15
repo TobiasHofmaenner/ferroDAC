@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
-from qtpy.QtCore import QObject, QTimer, Signal
+from qtpy.QtCore import QObject, Qt, QTimer, Signal
 
 from .bus import Bus
 from .reading import Reading
@@ -34,8 +34,19 @@ class Engine(QObject):
         self._max_batch = max_batch     # caps a post-stall catch-up batch (§21.2)
         self._drain_ms = 0.0            # EWMA of the GUI drain cost
         self._drain_ms_max = 0.0
+        # EWMA of the timer's INTER-FIRE period, seeded at the nominal interval: it
+        # stretches past drain_ms when the GUI thread is too busy to fire the timer on
+        # time, so it measures the whole thread's load, not just the drain cost
+        self._period_ms = float(drain_ms)
+        self._last_fire = None          # monotonic time of the previous fire
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._drain)
+        # PreciseTimer so the measured period reads the real load on every platform:
+        # Qt on Windows delivers a CoarseTimer over 20 ms as a USER timer on the
+        # 15.625 ms system tick, so a 50 ms drain would read ~62.5 ms, above the
+        # LiveDrawGovernor's leave_ms=60, and the governor would never release after
+        # the first stall over 75 ms (every live chart stuck on the trailing draw)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.start(drain_ms)
 
     @property
@@ -54,10 +65,19 @@ class Engine(QObject):
     def latest(self) -> dict:
         return self._bus.latest()
 
+    @property
+    def period_ms(self) -> float:
+        """EWMA of the drain timer's inter-fire period in ms: about the nominal
+        drain_ms while the GUI event loop keeps up, longer when the GUI thread is
+        overloaded. The dashboard's LiveDrawGovernor reads it."""
+        return self._period_ms
+
     def stats(self) -> dict:
-        """Drain timing + per-sink lane stats — the observability hook (§21.2)."""
+        """Drain timing (cost + timer period) + per-sink lane stats — the
+        observability hook (§21.2)."""
         return {"drain_ms": round(self._drain_ms, 2),
                 "drain_ms_max": round(self._drain_ms_max, 2),
+                "period_ms": round(self._period_ms, 2),
                 **self._bus.stats()}
 
     # -- device streaming ----------------------------------------------------
@@ -87,6 +107,10 @@ class Engine(QObject):
     # -- drain (GUI thread): pump the bus, then notify -----------------------
     def _drain(self) -> None:
         t0 = time.monotonic()
+        if self._last_fire is not None:        # the first fire has no interval yet
+            period = (t0 - self._last_fire) * 1000.0
+            self._period_ms += 0.1 * (period - self._period_ms)
+        self._last_fire = t0
         if self._bus.drain(self._max_batch):   # inline sinks + worker enqueues
             dt = (time.monotonic() - t0) * 1000.0
             self._drain_ms += 0.1 * (dt - self._drain_ms)
