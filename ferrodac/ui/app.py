@@ -2581,15 +2581,25 @@ class MainWindow(QMainWindow):
         (two polls in a row, 50 ms apart, so queued deliveries and autoranges
         settle). After `timeout_s` it exports what it has, says the plots may be
         incomplete, and logs a warning. One export runs at a time: another one is
-        refused at once with on_done([])."""
+        refused at once with on_done([]).
+
+        When it refuses (another export running, no durable store) or cannot
+        start, the reason is shown in the status bar AFTER on_done([]), so a
+        caller's own "no files" message does not hide it."""
         done = on_done or (lambda files: None)
+
+        def refuse(message: str, ms: int) -> None:
+            try:
+                done([])
+            finally:                           # shown last: the reason, not the
+                self.statusBar().showMessage(message, ms)   # caller's "no files"
+
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None:
             done([])
             return
         if self._plot_render is not None:
-            self.statusBar().showMessage("Plot export already running", 5000)
-            done([])
+            refuse("Plot export already running", 5000)
             return
         charts = [p for p in self.dashboard.panels()
                   if getattr(p, "export_item", None) and p.export_item() is not None]
@@ -2597,9 +2607,7 @@ class MainWindow(QMainWindow):
             done([])
             return
         if self.resolver is None or self.replay is None:
-            self.statusBar().showMessage(
-                "Durable store unavailable — plot export disabled", 6000)
-            done([])
+            refuse("Durable store unavailable — plot export disabled", 6000)
             return
         os.makedirs(dest_dir, exist_ok=True)
         from .plotrender import OffscreenPlotRender
@@ -2616,8 +2624,7 @@ class MainWindow(QMainWindow):
                 "recording plot export could not start", exc_info=True)
             if job is not None:
                 job.close()
-            self.statusBar().showMessage("Plot export failed — see the log", 6000)
-            done([])
+            refuse("Plot export failed — see the log", 6000)
             return
         timer = QTimer(self)
         timer.setInterval(50)
