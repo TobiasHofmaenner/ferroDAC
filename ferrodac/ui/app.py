@@ -2733,9 +2733,16 @@ class MainWindow(QMainWindow):
             pass
 
     def _export_recording_for_doc(self, rec_id: str, on_done) -> None:
-        """Export-NOW for the /rec macro: render the recording's CSV + plots fresh into
-        the canonical reports/<run>/, then call on_done([{name, abspath, kind}]). The
-        CSV is written inline; the plots render asynchronously."""
+        """Export-NOW for the /rec macro: export the recording's CSV bundle and render
+        its plots fresh into the canonical reports/<run>/, then call
+        on_done([{name, abspath, kind}]). Asynchronous: the CSV export runs off the
+        GUI thread as a task (the store writer flushed first, as Stop-Recording
+        does), and the plots render once it has finished.
+
+        A failed CSV export is logged and shown in the status bar ('Export failed:
+        …', after on_done so the plot render does not clear it); the plots still
+        render and on_done gets them alone. A second Export now of the same
+        recording while one runs is refused: on_done([]) and a status message."""
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None or self.resolver is None:
             on_done([])
@@ -2744,21 +2751,38 @@ class MainWindow(QMainWindow):
         if dest is None:
             on_done([])
             return
-        files = []
-        from ..store import export_window
-        try:
-            export_window(dest, self.dashboard.export_sources(), self.resolver,
-                          m.t, m.t_end,
-                          tags=self.dashboard.markers.to_list(include_unparsed=False),
-                          store=self.store_writer.store if self.store_writer else None,
-                          media_root=self._project_root())
+        plots_dir = os.path.join(dest, "plots")
+
+        def ok(_man):
+            files = []
             csv = os.path.join(dest, "data.csv")
             if os.path.exists(csv):
                 files.append({"name": "data.csv", "abspath": csv, "kind": "csv"})
-        except Exception:                          # noqa: BLE001
-            pass
-        self._render_recording_plots(rec_id, os.path.join(dest, "plots"),
-                                     on_done=lambda plots: on_done(files + plots))
+            self._render_recording_plots(rec_id, plots_dir,
+                                         on_done=lambda plots: on_done(files + plots))
+
+        def fail(msg):
+            logging.getLogger("ferrodac").warning(
+                "recording export for document failed: %s", msg)
+
+            def plotted(plots):
+                try:
+                    on_done(plots)
+                finally:                       # shown last: the render clears the bar
+                    self.statusBar().showMessage(f"Export failed: {msg}", 10000)
+
+            self._render_recording_plots(rec_id, plots_dir, on_done=plotted)
+
+        task = self._export_task(dest, self.dashboard.export_sources(), m.t, m.t_end,
+                                 title="Exporting recording for document",
+                                 on_ok=ok, on_fail=fail, flush=True,
+                                 exclusive=f"docexport:{rec_id}")
+        if task is None:                       # this recording's export is running
+            try:
+                on_done([])
+            finally:                           # shown last, as the plot render does
+                self.statusBar().showMessage(
+                    "This recording is already being exported", 5000)
 
     def _list_recording_exports(self, rec_id: str) -> list:
         """The recording's ALREADY-exported files (the /rec macro lists these first,
@@ -3045,15 +3069,18 @@ class MainWindow(QMainWindow):
             self._bundle_clips_into_run(mid, t0, t1, tags)
 
     def _export_task(self, dest, sources, t0, t1, *, title, on_ok,
-                     on_fail=None, flush=False, exclusive="") -> None:
-        """Run an export_window off the GUI thread as a cancellable Task (§21.3),
-        so Stop-Recording / File▸Export never freeze on a big span. `flush` also
-        drains the store writer's pending buffer first (thread-safe). `on_ok(man)`
-        / `on_fail(msg)` run on the GUI thread. A failed hub read fails the export
-        (on_fail); an export that finished with manifest warnings (a hub coverage
-        it could not fetch) shows them in the status bar after on_ok."""
+                     on_fail=None, flush=False, exclusive=""):
+        """Run an export_window off the GUI thread as a background Task (§21.3),
+        so Stop-Recording / File▸Export / the doc /rec Export now never freeze on a
+        big span. `flush` also drains the store writer's pending buffer first
+        (thread-safe). `on_ok(man)` / `on_fail(msg)` run on the GUI thread. A
+        failed hub read fails the export (on_fail); an export that finished with
+        manifest warnings (a hub coverage it could not fetch) shows them in the
+        status bar after on_ok. Returns the Task, or None when there is no runner
+        or resolver or an export with the same `exclusive` key is still running
+        (rejected; neither callback runs)."""
         if self._tasks is None or self.resolver is None:
-            return
+            return None
         from ..store import export_window
         resolver = self.resolver
         tags = self.dashboard.markers.to_list(include_unparsed=False)
@@ -3084,7 +3111,7 @@ class MainWindow(QMainWindow):
                     "⚠ Export finished with warnings: " + "; ".join(warnings), 15000)
 
         span = max(0, int(t1 - t0))
-        self._tasks.run(
+        return self._tasks.run(
             work, title=title,
             why=f"Materialising {span} s across {len(sources)} source(s) as a "
                 "reimportable CSV bundle",
