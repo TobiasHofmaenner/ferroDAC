@@ -130,7 +130,19 @@ def _dispose_window(w) -> None:
     import shiboken6
     if shiboken6.isValid(w):
         if w.isVisible():
-            w.close()
+            w.close()                    # the app's own shutdown (closeEvent)
+        mgr = getattr(w, "manager", None)
+        if mgr is not None:
+            # closeEvent stops the device manager only for a SHOWN window; a hidden
+            # one (most tests) left its discovery QThread running, and a process
+            # that exited within a scan of its last window aborted in ~QThread
+            # ("QThread: Destroyed while thread is still running"). stop() is
+            # idempotent, wakes the scan loop at once and parks a thread still
+            # probing for the exit reaper.
+            try:
+                mgr.stop()
+            except Exception:            # noqa: BLE001 — disposal is best-effort
+                pass
         w.deleteLater()
     _process_deferred_deletes()
     gc.collect()
