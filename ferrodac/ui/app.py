@@ -148,8 +148,12 @@ class MainWindow(QMainWindow):
 
         # durable store: persist EVERYTHING continuously (§7.4) so data survives a
         # restart and a span can be recorded retroactively. Degrades to the RAM
-        # ring if zarr/disk is unavailable.
+        # ring if zarr/disk is unavailable — never silently: store_error keeps the
+        # reason, a permanent red status-bar label says so from construction, and
+        # main() raises one critical dialog per launch (alert_store_disabled).
         self.store_writer = None
+        self.store_error = None          # why the durable store is disabled; None = up
+        self._store_alerted = False      # alert_store_disabled() already shown
         self._video_store = None         # §9.3 ambient video segment store
         self._video_capture = None       # the rotation service
         self.resolver = None
@@ -224,6 +228,14 @@ class MainWindow(QMainWindow):
             )
         except Exception as exc:                       # noqa: BLE001
             logging.getLogger("ferrodac").warning("durable store disabled: %s", exc)
+            self.store_error = f"{type(exc).__name__}: {exc}"
+            self._store_disabled_label = QLabel("⚠ Durable store disabled — RAM only")
+            self._store_disabled_label.setStyleSheet(
+                "color: #ff5c5c; font-weight: bold; padding: 0 6px;")
+            self._store_disabled_label.setToolTip(
+                "Data is recorded into memory only and is lost when the app closes.\n"
+                f"{self.store_error}")
+            self.statusBar().addPermanentWidget(self._store_disabled_label)
 
         # the single owner of chart curve-buffer writes (DESIGN §22 I-6, step 1):
         # every store-query draw goes through it. Accessors late-bind because the
@@ -1176,6 +1188,23 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"📷 {label}: {reason}", 6000)
 
     # -- record --------------------------------------------------------------
+    def alert_store_disabled(self) -> None:
+        """The critical dialog for a disabled durable store (see store_error): shown
+        at most once per window, and only when called — main() calls it once per
+        launch, after the window is up. Never from the constructor, so a window
+        built without an event loop (the tests, the --self-check gui check) can't
+        block on a modal dialog."""
+        if self.store_error is None or self._store_alerted:
+            return
+        self._store_alerted = True
+        store = os.path.join(self._app_dir(), "store.zarr")
+        QMessageBox.critical(
+            self, "Durable store disabled",
+            "ferroDAC could not open its local data store, so this session records "
+            "into memory only: the data is lost when the app closes, and the "
+            "timeline and export are unavailable.\n\n"
+            f"{self.store_error}\n\nStore: {store}")
+
     def _app_dir(self) -> str:
         """The data root: the ``app_dir`` this window was built with (tests isolate it
         that way), else <Documents>/ferroDAC."""
@@ -4291,6 +4320,9 @@ def main(argv=None) -> int:
     manager = DeviceManager(drivers, engine=engine, registry=registry, secrets=secrets)
     win = MainWindow(manager, engine, extensions=ext_mgr)
     win.show()
+    # a disabled durable store gets its one critical dialog per launch, once the
+    # event loop runs (the permanent status-bar label stays after it is dismissed)
+    QTimer.singleShot(0, win.alert_store_disabled)
     win._meta_prompt_on = True              # gently nudge for notes on newly-added devices
     # device_added = an EXPLICIT user add only. active_changed (the old wiring) also
     # fires on every restore/reconnect/config-apply — each pass popped a meta dialog
