@@ -1122,6 +1122,7 @@ class NumericPanel(Panel):
         self._outer.setContentsMargins(6, 6, 6, 6)
         self._outer.setSpacing(6)
         self._readouts: dict = {}
+        self._last_t: dict = {}          # key -> t of the sample shown (time guard)
         self._placeholder = QLabel("Route sources here.")
         self._placeholder.setStyleSheet("color:#7f8a99;")
         self._outer.addWidget(self._placeholder)
@@ -1136,6 +1137,7 @@ class NumericPanel(Panel):
         self._placeholder.setVisible(False)
 
     def remove_source(self, key):
+        self._last_t.pop(key, None)
         ro = self._readouts.pop(key, None)
         if ro is not None:
             ro.hide()                    # before the reparent — else the visible readout
@@ -1144,10 +1146,17 @@ class NumericPanel(Panel):
         self._placeholder.setVisible(not self._readouts)
 
     def feed(self, batch):
+        # Per-key time guard: a sample OLDER than the one shown is dropped, so a
+        # route backfill landing late (ChartFeed, async) never replaces a newer live
+        # value. clear_history resets it for the new slice.
         for r in batch:
             ro = self._readouts.get(r.key)
-            if ro is not None:
+            if ro is not None and not r.t < self._last_t.get(r.key, float("-inf")):
+                self._last_t[r.key] = r.t
                 ro.set_value(r.value, r.status)
+
+    def clear_history(self):
+        self._last_t.clear()             # the head jumped: the next slice may be older
 
 
 # --------------------------------------------------------------------------- #
@@ -2648,6 +2657,7 @@ class BarsPanel(Panel):
         lay.addWidget(self._view)
         self._labels: dict = {}              # key -> bar label
         self._vals: dict = {}                # key -> latest value
+        self._last_t: dict = {}              # key -> t of that value (time guard)
         self._order: list = []               # routed keys, in routing order
 
     def add_source(self, key, source):
@@ -2661,18 +2671,26 @@ class BarsPanel(Panel):
     def remove_source(self, key):
         self._labels.pop(key, None)
         self._vals.pop(key, None)
+        self._last_t.pop(key, None)
         if key in self._order:
             self._order.remove(key)
         self._redraw()
 
     def feed(self, batch):
+        # Per-key time guard (as NumericPanel): a late route backfill never
+        # replaces a newer live value; clear_history resets it.
         changed = False
         for r in batch:
-            if r.key in self._vals and isinstance(r.value, (int, float, bool)):
+            if (r.key in self._vals and isinstance(r.value, (int, float, bool))
+                    and not r.t < self._last_t.get(r.key, float("-inf"))):
+                self._last_t[r.key] = r.t
                 self._vals[r.key] = float(r.value)
                 changed = True
         if changed:
             self._redraw()
+
+    def clear_history(self):
+        self._last_t.clear()                 # the head jumped: the next slice may be older
 
     def _redraw(self):
         labels = [self._labels[k] for k in self._order]
