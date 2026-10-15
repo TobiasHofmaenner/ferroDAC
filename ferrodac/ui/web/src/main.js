@@ -537,6 +537,13 @@ function enterCollab(shouldSeed, seedText, actor) {
     // cleared on entry and nothing materialised since), so the baseline it pushes is the
     // document and not an empty Yjs update. That seed goes up only inside the full
     // state below ("reseed" origin: the update handler does not send it again).
+    // A doc with no Yjs history at all (an empty .md and an empty seed text, or a
+    // waiting view that received nothing yet) pushes NOTHING: its state would be
+    // the empty update b'\x00\x00', which the hub would persist as the baseline (and
+    // count the room seeded for good) or log as an incremental (blocking cold
+    // re-seeding and eviction). An empty seeder thus stays the hub's pending seeder,
+    // like a fresh seeder whose empty seed emits nothing; its first edit is the
+    // baseline.
     // The relay drops what was queued offline, so also re-materialise: a dropped
     // .md snapshot is re-sent (the hub honours only the leader's).
     if (shouldSeed && !collabReady && ydoc) {
@@ -545,7 +552,7 @@ function enterCollab(shouldSeed, seedText, actor) {
         ydoc.transact(() => ytext.insert(0, lastSynced || seedText || ""), "reseed");
       collabReady = true;
     }
-    if (ydoc && bridge)
+    if (ydoc && bridge && ydoc.store.clients.size > 0)
       bridge.collabSendUpdate(b64encode(Y.encodeStateAsUpdate(ydoc)), !!shouldSeed);
     scheduleMaterialise();
     return;

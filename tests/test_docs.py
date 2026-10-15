@@ -824,6 +824,42 @@ def test_collab_reseed_while_awaiting_state_seeds_first(qapp, local, seeded):
 
 
 @pytest.mark.ui
+@pytest.mark.parametrize("first, again, actor", [
+    (False, True, "b"),     # awaiting state, then picked to seed: nothing to seed
+    (True, True, "a"),      # an empty seeder re-joins as the seeder
+    (False, False, "b"),    # awaiting state, re-joins still awaiting
+])
+def test_collab_rejoin_with_empty_doc_sends_nothing(qapp, first, again, actor):
+    """An EMPTY doc (empty .md, empty seed text) has no Yjs history, so a re-join
+    must push nothing: its full state would be b'\\x00\\x00'. As a compaction the
+    hub persisted that as the room's baseline and then counted the room seeded for
+    good (later joiners never became ready, the room never re-seeded from the .md);
+    as an incremental it landed in the room log and blocked cold re-seeding and
+    eviction. With nothing sent, an empty seeder stays the hub's pending seeder and
+    its first real edit becomes the baseline."""
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "E.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        assert _pump(qapp, lambda: dv._js_ready), "the page never became ready"
+        sent = []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.collabSeed.emit(first, "", actor)      # join with an empty doc
+        _pump(qapp, lambda: False, 0.5)
+        dv.bridge.collabSeed.emit(again, "", actor)      # re-join, still empty
+        _pump(qapp, lambda: False, 1.5)
+        assert sent == [], f"an empty doc pushed {len(sent)} update(s): {sent!r}"
+        assert _js(qapp, dv.view, "window.__doc.text()") == ""
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
 def test_collab_local_fanout_and_seed(qapp):
     """Two local views sharing one controller (docked + popped-out window of the same
     doc): the hub treats the app as ONE member, so the controller must (a) seed a 2nd
