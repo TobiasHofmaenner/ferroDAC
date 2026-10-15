@@ -536,8 +536,9 @@ def test_owned_envelope_still_replaces_whole_curve(qapp):
 # -- ui-charts-9: the route backfill rides ReadService, never the GUI thread -------
 
 class _SpyResolver:
-    """Raises on ANY use: the route backfill must not touch the resolver on the
-    calling (GUI) thread — the hub tier's blocking RPC lives behind it."""
+    """Raises on ANY use: the route backfill's data reads must not run on the
+    calling (GUI) thread — the hub tier's blocking RPC lives behind them. (The
+    trace/scalar dtype probe goes through replay.playback, faked here.)"""
 
     def __getattr__(self, name):
         raise AssertionError(f"resolver.{name} called on the calling thread")
@@ -576,6 +577,35 @@ def test_backfill_is_async(parked):
     cf.backfill_route("dev/a", vpanel)
     assert reads.keys[-1] == ("backfill-val", id(vpanel), "dev/a")
     assert vpanel.fed == []
+
+
+@pytest.mark.ui
+def test_backfill_parked_derived_key_stays_on_the_feed_path(qapp):
+    """PARKED ownership is decided BEFORE the async read, so the old "no stored data →
+    not owned" check is replaced by the derived-key rule: a stored key routed while
+    parked is query-owned at once, a DERIVED key (processor output, never stored) is
+    not — else feed() would gate off the only path its readings take (the playback
+    bus) and the routed curve would stay blank while parked."""
+    from ferrodac.core.bus import Bus
+    from ferrodac.core.reading import Reading
+    st, tc, now, panel, reads, cf = _ui_rig()
+    panel.add_source("proc/out", types.SimpleNamespace(unit="", name="out", label="out"))
+    engine_bus, playback = Bus(), Bus()
+    cf.attach(engine_bus, playback, is_derived=lambda k: k == "proc/out")
+    tc.park(BASE + 150)
+    assert tc.mode is Mode.PARKED
+    cf.backfill_route("dev/a", panel)
+    cf.backfill_route("proc/out", panel)
+    assert "dev/a" in panel._query_owned                 # stored → the query owns it
+    assert "proc/out" not in panel._query_owned          # derived → the feed does
+    assert [k[2] for k in reads.keys] == ["dev/a", "proc/out"]
+    playback.publish(Reading("proc", "out", BASE + 120.0, 1.5))
+    playback.drain()                                     # the re-run processor emits
+    b = panel._buf["proc/out"]
+    assert len(b) == 1 and b.y[-1] == 1.5                # …and it reached the curve
+    deliver = reads.pending[-1][4]
+    deliver((np.array([]), np.array([])))                # nothing stored for it
+    assert len(panel._buf["proc/out"]) == 1              # the fed sample survives
 
 
 @pytest.mark.ui

@@ -150,15 +150,19 @@ class ChartFeed:
         live from the click moment (#8). Delivered DIRECTLY to that panel (not the shared
         replay bus) so panels already showing this source aren't double-fed.
 
-        Every read is ASYNC via ReadService (§21.4) — no resolver call runs on the calling
-        (GUI) thread. This fires per display route, including import_layout restores and
-        device rebinds, and the query is hub-capable: run inline it cost 64-608 ms per
-        route (a 4 s RPC timeout on a stalled hub). Until the result lands the chart shows
-        its legend entry plus the live tail (LIVE) or nothing (PARKED); a value display
-        keeps what it showed (a new readout: its placeholder).
+        Every DATA read (query / query_trace) is ASYNC via ReadService (§21.4), off the
+        calling (GUI) thread. This fires per display route, including import_layout
+        restores and device rebinds, and the query is hub-capable: run inline it cost
+        64-608 ms per route (a 4 s RPC timeout on a stalled hub). The one synchronous
+        resolver touch left is the dtype lookup behind `playback._is_trace` (trace vs
+        scalar path): memoised per tier, but while the hub tier's catalog is unknown it
+        answers with a blocking ListSources RPC (retried after every failure). Until the
+        result lands the chart shows its legend entry plus the live tail (LIVE) or nothing
+        (PARKED); a value display keeps what it showed (a new readout: its placeholder).
 
         - Charts: ownership is assigned synchronously (PARKED → the query owns the curve,
-          so the feed gate is right at once), then the pixel-budgeted min/max envelope is
+          so the feed gate is right at once; a DERIVED key — processor output, never
+          stored — stays on the feed path), then the pixel-budgeted min/max envelope is
           requested through `_query_window_curve` — the same (panel, key) request slot as
           the parked window draw, so a later reconcile/zoom supersedes it, and delivery
           follows I-11: owned results replace the curve, un-owned ones (LIVE/PLAYING) land
@@ -167,7 +171,7 @@ class ChartFeed:
           per-key time guard keeps a newer live value that arrived meanwhile.
         - Traces: a bounded full read (≤400 scans).
 
-        Headless (no ReadService): the scalar paths read synchronously from the LOCAL tiers
+        Headless (no ReadService): every path reads synchronously from the LOCAL tiers
         only. No-op with no store / no feed target."""
         replay, resolver, tc = self._replay(), self._resolver(), self._tc()
         if (replay is None or resolver is None
