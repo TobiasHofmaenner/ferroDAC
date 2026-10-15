@@ -3792,11 +3792,12 @@ def test_rebuild_ports_isolates_bad_descriptor(qapp, make_window, monkeypatch, c
         qapp.processEvents()
 
 
-def _detector_dialog(make_window, monkeypatch, delay):
+def _detector_dialog(make_window, monkeypatch, delay, raises=()):
     """(window, dialog, calls) for the text-detection dialog's preview (AVD-7): an
     image panel showing a 200x100 frame, its dialog with Live off (each test drives
     its own requests), and a fake OCR engine that sleeps ``delay`` per read and
-    records (thread, crop shape) in ``calls``."""
+    records (thread, crop shape) in ``calls``. Each read first raises the next
+    exception in ``raises``; once they are used up it reads "12.5"."""
     import threading
     import time
 
@@ -3807,6 +3808,7 @@ def _detector_dialog(make_window, monkeypatch, delay):
     from ferrodac.vision.ocr import OcrResult
 
     calls = []
+    pending = list(raises)
 
     class SlowEngine:
         supports_detect = False
@@ -3814,6 +3816,8 @@ def _detector_dialog(make_window, monkeypatch, delay):
         def read(self, rgb, det, mode="line"):
             calls.append((threading.current_thread(), rgb.shape))
             time.sleep(delay)
+            if pending:
+                raise pending.pop(0)
             return OcrResult("12.5", 0.97)
 
     monkeypatch.setattr(vdet, "get_engine", lambda key: SlowEngine())
@@ -3883,6 +3887,32 @@ def test_detector_preview_skips_when_busy(qapp, make_window, monkeypatch):
             time.sleep(0.01)
         assert len(calls) == 2                       # ... and nothing more follows
         assert dlg._preview_fut is None and not dlg._preview_dirty
+    finally:
+        _close_detector_dialog(w, dlg, qapp)
+
+
+@pytest.mark.ui
+def test_detector_preview_failure_shows_reason(qapp, make_window, monkeypatch):
+    """A preview read that raises shows "preview failed: <message>", or the
+    exception's type name when its message is empty (it rendered as a bare
+    "preview failed: "), and frees the single-flight slot: the next request
+    reads again."""
+    w, dlg, calls = _detector_dialog(make_window, monkeypatch, delay=0.0,
+                                     raises=[RuntimeError("boom"), RuntimeError()])
+    try:
+        dlg.editor.set_current_roi((20, 10, 100, 50))
+        dlg._request_preview()
+        assert _process_until(qapp, lambda: "preview failed" in dlg._result.text())
+        assert "preview failed: boom" in dlg._result.text()
+        assert dlg._preview_fut is None
+        dlg._result.setText("")
+        dlg._request_preview()                       # not wedged by the failure
+        assert _process_until(qapp, lambda: "preview failed" in dlg._result.text())
+        assert "preview failed: RuntimeError" in dlg._result.text()
+        assert dlg._preview_fut is None
+        dlg._request_preview()                       # a good read still lands
+        assert _process_until(qapp, lambda: "12.5" in dlg._result.text())
+        assert len(calls) == 3 and dlg._preview_fut is None
     finally:
         _close_detector_dialog(w, dlg, qapp)
 

@@ -2383,7 +2383,7 @@ class ImageConfigDialog(QDialog):
         try:
             value, text, status = fut.result()
         except Exception as e:
-            self._result.setText(f"preview failed: {e or type(e).__name__}")
+            self._result.setText(f"preview failed: {str(e) or type(e).__name__}")
         else:
             self._show_preview(det, value, text, status)
         if self._preview_dirty:
