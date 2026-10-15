@@ -237,6 +237,7 @@ def test_publish_blanks_unsafe_git_remote(tmp_path):
     assert publish(native, "B", "--upload-pack=touch /tmp/pwned") == ""
     assert publish(native, "C", "/srv/nas/r.git") == ""          # local: never shared
     assert publish(native, "D", "git://h/o/r.git") == ""
+    assert publish(native, "G", "ssh://%2DoProxyCommand=x/y") == ""  # git decodes it
     assert publish(native, "E", "https://github.com/o/r.git") == \
         "https://github.com/o/r.git"                             # a network remote stays
     assert publish(native, "F", "git@github.com:o/r.git") == "git@github.com:o/r.git"

@@ -18,10 +18,11 @@ A third check gates git remote URLs, which reach git's argv on the client
 (clone, ``remote add``/``set-url``) and travel in the shared project record:
 
 * ``check_remote_url`` refuses anything git could read as an option (a leading
-  ``-``, an ssh host starting with ``-``) or as a ``<transport>::`` remote
-  helper, and admits only the network forms (http, https, ssh, git+ssh,
-  ssh+git, scp-like ``user@host:path``) unless the caller opts into local paths
-  and ``file://`` (``allow_local``, for a remote the user typed themselves).
+  ``-``, an ssh host or user starting with ``-``, percent-encoded or not) or as
+  a ``<transport>::`` remote helper, and admits only the network forms (http,
+  https, ssh, git+ssh, ssh+git, scp-like ``user@host:path``) unless the caller
+  opts into local paths and ``file://`` (``allow_local``, for a remote the user
+  typed themselves).
 
 Shared by the hub (``server/hub``) and the app, so both sides agree on one rule.
 """
@@ -30,7 +31,7 @@ from __future__ import annotations
 
 import os
 import re
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
@@ -57,10 +58,13 @@ def contained(base: str, *parts: str) -> "str | None":
     return None
 
 
-# git's "<transport>::<address>" remote-helper syntax (ext::, fd::, any helper)
-_HELPER = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*::")
-# "<scheme>://" — git treats exactly this shape as a URL
-_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://")
+# git's "<transport>::<address>" remote-helper syntax (ext::, fd::, any helper).
+# Names follow git's is_urlschemechar: first an alphanumeric (a digit too, so
+# "0x::" is a helper), then alphanumerics, '+', '-' or '.'.
+_HELPER = re.compile(r"[A-Za-z0-9][A-Za-z0-9+.-]*::")
+# "<scheme>://" — git treats exactly this shape (same name rule) as a URL, and
+# execs git-remote-<scheme> for a scheme it has no built-in transport for
+_SCHEME = re.compile(r"([A-Za-z0-9][A-Za-z0-9+.-]*)://")
 # scp-like "[user@]host:path". Without a user part the host needs 2+ characters,
 # so a drive path like C:\x stays a path; with one ("git@h:o/r") one is enough.
 _SCP = re.compile(r"(?:[^@/\s]+@[A-Za-z0-9][A-Za-z0-9.-]*|[A-Za-z0-9][A-Za-z0-9.-]+)"
@@ -74,9 +78,14 @@ def check_remote_url(url, *, allow_local: bool = False) -> str:
 
     Always refused: a non-string or empty value; NUL, CR or LF anywhere; a
     leading ``-`` (git would parse it as an option); ``<transport>::`` remote
-    helpers (``ext::``, ``fd::``, ...); a ``<scheme>://`` URL other than http,
-    https, ssh, git+ssh, ssh+git (``git://`` included) — and those need a host
-    that is present and, like the whole authority, does not start with ``-``.
+    helpers (``ext::``, ``fd::``, ``0x::``, ...: any name git's helper syntax
+    admits, digit-first included); a ``<scheme>://`` URL other than http, https,
+    ssh, git+ssh, ssh+git (``git://`` included) — and those need a host that is
+    present. The host and the whole authority (``user@host:port``) are checked
+    AFTER percent-decoding, because git url-decodes ssh://, git+ssh:// and
+    ssh+git:// URLs before it parses the host: neither may start with ``-``
+    (``ssh://%2DoProxyCommand=x/y`` is the host ``-oProxyCommand=x`` to git)
+    or contain a decoded NUL, CR or LF.
     Accepted: the network URLs just named and scp-like ``[user@]host:path``
     (without ``user@`` the host needs 2+ characters, so ``C:\\x`` is not one).
     With `allow_local`, also ``file://`` URLs and any other (local or NAS)
@@ -108,8 +117,12 @@ def check_remote_url(url, *, allow_local: bool = False) -> str:
             raise ValueError(f"the remote URL is malformed ({exc})") from None
         if not host:
             raise ValueError("the remote URL has no host")
-        if host.startswith("-") or parts.netloc.startswith("-"):
+        host, authority = unquote(host), unquote(parts.netloc)
+        if host.startswith("-") or authority.startswith("-"):
             raise ValueError("the remote URL's host or user name starts with '-'")
+        if any(c in authority for c in "\0\r\n"):
+            raise ValueError("the remote URL's host or user name contains an "
+                             "encoded NUL or line-break character")
         return url
     if _SCP.fullmatch(url):
         return url

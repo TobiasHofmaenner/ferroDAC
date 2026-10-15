@@ -596,14 +596,21 @@ def test_pull_after_remote_untrack_keeps_local_working_json(tmp_path, git_isolat
 _REJECTED_ALWAYS = ["--upload-pack=x", "-u", "ext::sh -c x", "fd::3",
                     "ssh://-oProxyCommand=x/y", "ssh://-oProxyCommand=x@h/y",
                     "https://", "", "a\nb", "https://h/o\r.git", "/srv/r\0.git",
-                    "git://h/o/r.git"]
+                    "git://h/o/r.git",
+                    # git percent-decodes ssh-family URLs before it parses the host
+                    "ssh://%2DoProxyCommand=x/y", "git+ssh://%2Do@h/y",
+                    # git's helper/scheme names may start with a digit
+                    "0x::foo", "9p::x", "1ext::sh -c x", "0x://foo",
+                    "ssh://h%0A/y", "ssh://g%00@h/y"]
 
 
 def test_check_remote_url_strict_accepts_network_forms():
     from ferrodac.core.wirecheck import check_remote_url
     for url in ("https://h/o/r.git", "http://h:3000/o/r.git", "ssh://git@h:22/o/r.git",
                 "git@h:o/r.git", "git+ssh://git@h/o/r.git", "ssh+git://h/o/r.git",
-                "HTTPS://git.example.com/o/r.git", "gitea.local:o/r.git"):
+                "HTTPS://git.example.com/o/r.git", "gitea.local:o/r.git",
+                "192.168.1.10:o/r.git", "git@10.0.0.5:o/r.git",
+                "ssh://git@h/o%20r.git"):
         assert check_remote_url(url) == url
         assert check_remote_url(url, allow_local=True) == url
 
