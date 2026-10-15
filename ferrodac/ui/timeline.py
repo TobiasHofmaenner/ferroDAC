@@ -919,18 +919,20 @@ class TimelineWindow(QtWidgets.QMainWindow):
         # (not park): in GROW mode park() only moves the head, leaving the anchor at
         # launch — so parking into the PAST made window = (min(anchor, head), head)
         # collapse to (head, head), a zero-width line. park_window sets the back edge
-        # (the anchor when growing) so the window keeps its width.
-        half = max(0.5, self.tc.width / 2)
+        # (the anchor when growing) so the window keeps its width. The width is the
+        # current WINDOW's (tc.width is only the slide width; a stale value in grow
+        # mode) — window_width falls back to tc.width if the window has collapsed.
+        half = max(0.5, self.tc.window_width / 2)
         self.tc.park_window(t - half, t + half)
 
     def _fit_to_view(self):
-        """Snap the window/head to whatever the ribbon currently shows — navigate
-        the finder (drag=pan, scroll=zoom) to frame a region, then Fit."""
+        """Snap the window to exactly what the ribbon currently shows (front
+        clamped to now) — navigate the finder (drag=pan, scroll=zoom) to frame a
+        region, then Fit. park_window sets BOTH edges (the anchor in grow mode)."""
         x0, x1 = self.ribbon.getPlotItem().getViewBox().viewRange()[0]
         if x1 - x0 < 1e-6:
             return
-        self.tc.width = x1 - x0
-        self.tc.park(x1)
+        self.tc.park_window(x0, x1)
 
     def _frame_slice(self):
         """Reverse of Fit: zoom the finder to frame the current window (with a
@@ -964,8 +966,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
         dlg = DateJumpDialog(earliest, time.time(), self._day_densities(), self)
         if dlg.exec():
             t0, t1 = dlg.epoch_range()
-            self.tc.width = max(1.0, t1 - t0)
-            self.tc.park(t1)                  # jump the head to the selected range
+            self.tc.park_window(t0, t1)       # the window becomes the picked range
+            #                                   (front clamped to now; both edges set)
 
     def _jump(self, a, b):
         self.t0, self.t1 = a, b

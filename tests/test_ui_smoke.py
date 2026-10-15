@@ -2078,21 +2078,24 @@ def test_dev_journal_reconciles_live_and_historic(qapp, make_window):
 def test_timeline_recenter_past_keeps_window_width(qapp, make_window):
     """Double-clicking the finder to jump into the PAST while in grow mode must not
     collapse the window to a line (regression: park() left the grow-anchor at launch,
-    so parking before it made window = (head, head))."""
+    so parking before it made window = (head, head)), and keeps the current grow
+    span (not the stale slide width tc.width)."""
     w = make_window()
     try:
         if w.time_context is None:
             pytest.skip("durable store unavailable")
         tc = w.time_context
         tc.grow = True
-        tc.anchor = tc.head                          # grow from launch (== now)
+        tc.anchor = tc.head - 3600                   # an hour-wide grow window
         w._open_timeline()
         qapp.processEvents()
         tl = w._timeline_win
-        past = tc.head - 3600                         # an hour back
+        span = tc.window[1] - tc.window[0]
+        assert span > tc.width                       # wider than the slide width
+        past = tc.head - 7200                         # two hours back
         tl._recenter(past)                           # the double-click handler
         t0, t1 = tc.window
-        assert t1 - t0 > 1.0, (t0, t1)               # NOT collapsed to a line
+        assert abs((t1 - t0) - span) < 1e-3, (t0, t1)   # NOT collapsed; width kept
         assert t0 < past < t1                        # window straddles the click
     finally:
         w.close()

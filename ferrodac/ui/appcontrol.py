@@ -1091,11 +1091,15 @@ def build_control_surface(app) -> ControlSurface:
 
     def _time_seek(p):
         tc = _require_tc()
-        tc.park(float(p["t"]))             # stops live-follow + replay; clamps to now; nav+
+        tc.shift_to(float(p["t"]))         # translate the window (keeps its width; moves
+        #                                    the grow anchor too); stops motion; clamps
+        #                                    to now; nav+
         return _tc_snapshot(tc)
     s.register("time.seek", gui(_time_seek),
-               description="Jump the head to t (unix seconds), stopping live-follow. "
-                           "Clamped to now; the landed window re-streams.",
+               description="Jump the head to t (unix seconds), stopping live-follow. The "
+                           "window moves with the head and keeps its current width (in "
+                           "grow mode the start moves too). Clamped to now; the landed "
+                           "window re-streams.",
                params={"t": {"type": "number", "required": True}},
                returns="the transport snapshot")
 
@@ -1162,11 +1166,13 @@ def build_control_surface(app) -> ControlSurface:
                 raise ControlError("time.step: dir must be 'back' or 'forward'")
             forward = d == "forward"
         half = tc.width / 2.0              # half the width — matches the PlayerBar step
-        tc.park(tc.head + (half if forward else -half))   # parks the head; clamps to now
+        tc.shift_to(tc.head + (half if forward else -half))   # translate; clamps to now
         return _tc_snapshot(tc)
     s.register("time.step", gui(_time_step),
-               description="Nudge the parked head by half a window backward/forward. Give "
-                           "dir=back|forward (or forward=true/false). Parks; clamps to now.",
+               description="Nudge the head by half the window width setting backward/"
+                           "forward; the window moves with it and keeps its current "
+                           "width (in grow mode the start moves too). Give dir=back|"
+                           "forward (or forward=true/false). Parks; clamps to now.",
                params={"dir": {"type": "string", "enum": ["back", "forward"]},
                        "forward": {"type": "boolean"}},
                returns="the transport snapshot")
