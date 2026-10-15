@@ -1227,3 +1227,242 @@ def test_refresh_doc_collab_targets_the_open_document(qapp, tmp_path):
     # no hub link → nothing to collaborate on
     hub.connected = False
     assert target(notes) == (None, None)
+
+
+# -- preview links (HY-12): a link never runs script or navigates the page away --
+
+def _open_links_doc(tmp_path, body, name="links.md"):
+    from ferrodac.ui.docs import DocView
+    p = tmp_path / name
+    p.write_text(body, encoding="utf-8")
+    dv = DocView()
+    dv.resize(640, 420)
+    dv.open(str(p))
+    return dv
+
+
+def _record_open_url(monkeypatch):
+    """Record QDesktopServices.openUrl calls (as strings) instead of launching a
+    browser / file manager."""
+    from qtpy.QtGui import QDesktopServices
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl",
+                        lambda url: opened.append(url.toString()) or True)
+    return opened
+
+
+def _on_home_page(dv):
+    return dv.view.url().toString().endswith("/dist/index.html")
+
+
+def _js_once(qapp, webview, expr, timeout=5.0):
+    """Run a side-effecting JS snippet exactly ONCE (``_js`` re-evaluates until it
+    gets a result, which would click twice) and return its result."""
+    out = {}
+    webview.page().runJavaScript(expr, lambda r: out.__setitem__("v", r))
+    _pump(qapp, lambda: "v" in out, timeout)
+    return out.get("v")
+
+
+@pytest.mark.ui
+def test_javascript_links_are_inert(qapp, tmp_path, monkeypatch):
+    """Regression (HY-12): a `javascript:` link ran script in the page that hosts the
+    privileged Qt `bridge` (it could call bridge.save). Every spelling of an unsafe
+    scheme loses its href, and clicking the links changes nothing."""
+    _record_open_url(monkeypatch)
+    dv = _open_links_doc(tmp_path, (
+        "# links\n\n"
+        "[plain](javascript:void(document.title='pwned'))\n\n"
+        "[upper](JAVASCRIPT:void(document.title='pwned'))\n\n"
+        "[tab](<java\tscript:void(document.title='pwned')>)\n\n"
+        "<javascript:void(document.title='pwned')>\n\n"
+        "[data](data:text/html,hi) [vb](vbscript:x) [file](file:///etc/hosts)\n"))
+    try:
+        html = _wait_html(qapp, dv.view, ">file</a>")
+        assert ">file</a>" in html, html[:300]
+        title = _js(qapp, dv.view, "document.title")
+        assert title
+        assert _js_once(qapp, dv.view,
+                        "for (const a of document.querySelectorAll('#doc a'))"
+                        " a.click(); true") is True
+        _pump(qapp, lambda: False, 1.0)
+        assert _on_home_page(dv), dv.view.url().toString()
+        assert _js(qapp, dv.view, "document.title") == title, "a link ran script"
+        low = _js(qapp, dv.view, "document.getElementById('doc').innerHTML").lower()
+        for bad in ('href="javascript', 'href="vbscript', 'href="data:',
+                    'href="file:'):
+            assert bad not in low, (bad, low[:400])
+        assert low.count("blocked-link") == 6, low[:400]
+        # markdown percent-encodes a tab inside a link, so feed a RAW tab-split /
+        # space-led href to the page's sanitiser directly (the URL parser
+        # normalises both to javascript:)
+        out = _js(qapp, dv.view,
+                  "window.__doc.postProcess('<a href=\"java\\tscript:x\">t</a>"
+                  "<a href=\" javascript:x\">s</a><a href=\"#sec\">h</a>"
+                  "<a href=\"notes.md\">r</a><a href=\"https://e.x/\">w</a>"
+                  "<a href=\"mailto:a@b.c\">m</a>')")
+        assert out is not None
+        assert "script:" not in out and out.count("blocked-link") == 2, out
+        for kept in ('href="#sec"', 'href="notes.md"', 'href="https://e.x/"',
+                     'href="mailto:a@b.c"'):
+            assert kept in out, (kept, out)
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_http_link_opens_externally_not_in_view(qapp, tmp_path, monkeypatch):
+    """Regression (HY-12): an http(s) link navigated the preview itself (replacing
+    the editor). It now opens in the system browser and the view stays put."""
+    opened = _record_open_url(monkeypatch)
+    dv = _open_links_doc(tmp_path, "# l\n\n[site](https://example.com/x)\n")
+    try:
+        _wait_html(qapp, dv.view, "site</a>")
+        assert _js_once(qapp, dv.view,
+                        "document.querySelector('#doc a').click(); true") is True
+        assert _pump(qapp, lambda: bool(opened), 10.0), "openUrl was not called"
+        assert opened == ["https://example.com/x"]
+        _pump(qapp, lambda: False, 0.5)
+        assert _on_home_page(dv), dv.view.url().toString()
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_page_refuses_navigation_away(qapp, tmp_path):
+    """Regression (HY-12): the page that hosts the bridge could be navigated
+    anywhere. Only the bundled renderer may load; a scripted navigation is refused
+    and the editor survives."""
+    dv = _open_links_doc(tmp_path, "# stay\n")
+    try:
+        _wait_html(qapp, dv.view, "stay")
+        home = dv.view.url()
+        assert _on_home_page(dv), home.toString()
+        dv.view.page().runJavaScript("location.href = 'file:///etc/hosts'")
+        _pump(qapp, lambda: False, 1.5)
+        assert dv.view.url() == home, dv.view.url().toString()
+        assert _js(qapp, dv.view, "!!document.getElementById('doc')") is True
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_relative_md_link_opens_in_view(qapp, tmp_path, monkeypatch):
+    """Regression (HY-12): a relative link to a sibling .md navigated the preview to
+    a file under dist/ and destroyed the editor. It now opens that doc in this
+    view (resolved against the doc's folder; the #fragment is dropped)."""
+    _record_open_url(monkeypatch)
+    other = tmp_path / "other.md"
+    other.write_text("# the other doc\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# first\n\n[next](other.md#intro)\n")
+    try:
+        _wait_html(qapp, dv.view, "next</a>")
+        assert _js_once(qapp, dv.view,
+                        "document.querySelector('#doc a').click(); true") is True
+        assert _pump(qapp, lambda: dv.path == str(other), 10.0), dv.path
+        assert "the other doc" in _wait_html(qapp, dv.view, "the other doc")
+        assert _on_home_page(dv), dv.view.url().toString()
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_link_policy_reveals_folders_and_ignores_the_rest(qapp, tmp_path,
+                                                          monkeypatch):
+    """The decision behind a clicked preview link (HY-12): http/https/mailto → the
+    system handler; a relative .md/.markdown/.txt → this view; any other existing
+    local target → only its FOLDER is revealed (the file is never opened, so never
+    executed); every other scheme or a missing target → ignored, with a status."""
+    from qtpy.QtCore import QUrl
+    opened = _record_open_url(monkeypatch)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "run.sh").write_text("echo hi\n", encoding="utf-8")
+    (tmp_path / "my notes.txt").write_text("notes\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# a\n", name="a.md")
+    statuses = []
+    dv.bridge.linkStatus.connect(statuses.append)
+    folder = QUrl.fromLocalFile(str(tmp_path / "data")).toString()
+    try:
+        dv._open_link("mailto:a@b.c")
+        dv._open_link("HTTPS://example.com/")
+        dv._open_link("data/run.sh")                 # a script: reveal, never run
+        dv._open_link("data")                        # a folder: reveal it
+        assert opened == ["mailto:a@b.c", "https://example.com/", folder, folder]
+        doc = dv.path
+        for href in ("javascript:alert(1)", "data:text/html,hi", "vbscript:x",
+                     "file:///etc/hosts", "//evil.example/x", "missing.md",
+                     "java%09script:x", "#sec"):
+            statuses.clear()
+            dv._open_link(href)
+            assert len(opened) == 4, (href, opened)
+            assert dv.path == doc, href
+            if href != "#sec":                      # an in-page anchor is no-op
+                assert statuses and statuses[-1], href
+        dv._open_link("my%20notes.txt")              # percent-decoded, relative
+        assert dv.path == str(tmp_path / "my notes.txt")
+        assert len(opened) == 4
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_doc_link_saves_pending_edits_to_their_own_file(qapp, tmp_path,
+                                                        monkeypatch):
+    """Following a .md link swaps the document under the editor (HY-12). Edits still
+    waiting on the 600 ms autosave debounce are saved FIRST, into the doc they were
+    made in — not, after the switch, over the linked file."""
+    _record_open_url(monkeypatch)
+    other = tmp_path / "b.md"
+    other.write_text("# doc B\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# doc A\n\n[to b](b.md)\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "to b</a>")
+        assert _js_once(qapp, dv.view, "document.querySelector("
+                        "'#toolbar [data-mode=split]').click(); true") is True
+        assert _pump(qapp, lambda: _js(
+            qapp, dv.view, "!!document.querySelector('.cm-editor')") is True)
+        # type, then click the link at once (inside the autosave debounce)
+        assert _js_once(qapp, dv.view, "window.__doc.insert('typed in A');"
+                        " document.querySelector('#doc a').click(); true") is True
+        assert _pump(qapp, lambda: dv.path == str(other), 10.0), dv.path
+        # past the debounce (a hidden page's timers can fire up to ~1 s late)
+        _pump(qapp, lambda: False, 2.5)
+        assert other.read_text(encoding="utf-8") == "# doc B\n", \
+            "doc A's edits were saved over the linked file"
+        assert (tmp_path / "a.md").read_text(encoding="utf-8").endswith("typed in A")
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_doc_link_not_followed_while_collaborating(qapp, tmp_path, monkeypatch):
+    """Switching docs ends a live session, and the editor's final save of the
+    session text reaches Qt after the switch — so while collaborating, a .md link
+    is not followed in place (it would overwrite the linked file); a status line
+    says why."""
+    from types import SimpleNamespace
+    _record_open_url(monkeypatch)
+    other = tmp_path / "b.md"
+    other.write_text("# doc B\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    statuses = []
+    dv.bridge.linkStatus.connect(statuses.append)
+    noop = lambda *a, **k: None                       # noqa: E731
+    ctl = SimpleNamespace(doc_open=noop, doc_close=noop, doc_send_update=noop,
+                          doc_send_awareness=noop, doc_send_snapshot=noop)
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        dv.set_collab_target(ctl, "p::a.md")
+        dv.start_collab()
+        assert _pump(qapp, lambda: dv._collab_on)
+        dv.bridge.collabSeed.emit(True, "", "alice")
+        _pump(qapp, lambda: False, 0.5)
+        dv._open_link("b.md")
+        _pump(qapp, lambda: False, 1.0)
+        assert dv.path == str(tmp_path / "a.md")
+        assert dv._collab_on
+        assert statuses and "b.md" in statuses[-1], statuses
+        assert other.read_text(encoding="utf-8") == "# doc B\n"
+    finally:
+        dv._stop_collab()
+        dv.deleteLater()
