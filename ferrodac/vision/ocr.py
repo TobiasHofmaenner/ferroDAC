@@ -10,10 +10,11 @@ The recogniser is **pluggable** — a detector picks an engine by key:
 
 Each engine takes the cropped ROI, the detector (for its preprocessing / whitelist
 / min_conf prefs) and a ``mode`` and returns an :class:`OcrResult` (text, confidence,
-debug image). ``mode='line'`` reads the crop as one line of text; ``'detect'`` (only
-engines with ``supports_detect``) first locates text boxes in it. The detector runs
-the line read and falls back to a detect read when that is refused
-(``Detector.read``).
+debug image). ``mode='line'`` reads the crop as one line of text (the General engine
+first cuts it down to the ink, so a loose ROI's value is not shrunk);
+``'detect'`` (only engines with ``supports_detect``) first locates text boxes in the
+whole crop. The detector runs the line read and falls back to a detect read when that
+is refused (``Detector.read``).
 """
 
 from __future__ import annotations
@@ -166,6 +167,29 @@ def _rotate(gray, deg):
                           borderMode=cv2.BORDER_REPLICATE)
 
 
+def _ink_crop(img):
+    """``img`` (RGB) cut down to its ink's bounding box plus a margin of
+    max(2, ink height // 8) px, clamped to the image; the whole image when it has
+    no ink.
+
+    Ink is the minority class of a grayscale Otsu threshold, so dark-on-light and
+    light-on-dark displays both work. A loose ROI squeezed whole into the
+    recogniser's 48 px input shrinks the value to a fraction of that height, and it
+    reads confidently wrong (a dropped minus or point); its ink fills the cut-down
+    crop."""
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1] > 0
+    if 2 * int(ink.sum()) > ink.size:          # bright is the majority: dark ink
+        ink = ~ink
+    ys, xs = np.nonzero(ink)
+    if not len(ys):
+        return img
+    y0, y1, x0, x1 = int(ys.min()), int(ys.max()) + 1, int(xs.min()), int(xs.max()) + 1
+    m = max(2, (y1 - y0) // 8)
+    h, w = img.shape[:2]
+    return img[max(0, y0 - m):min(h, y1 + m), max(0, x0 - m):min(w, x1 + m)]
+
+
 # --------------------------------------------------------------------------- #
 #  Engines
 # --------------------------------------------------------------------------- #
@@ -211,10 +235,13 @@ class TesseractEngine(_Engine):
 class GeneralEngine(_Engine):
     """PP-OCR (RapidOCR / ONNX Runtime) — a DNN that reads the *raw colour* crop.
 
-    ``mode='line'`` runs recognition only on the whole crop (no text detection, no
-    angle classification): on a tight single-value ROI that reads every character,
-    where the detector cuts the value into pieces and drops minus signs.
-    ``mode='detect'`` pads the crop and runs the full pipeline, for a loose ROI; its
+    ``mode='line'`` runs recognition only (no text detection, no angle
+    classification) on the crop cut down to its ink's bounding box (``_ink_crop``):
+    on a tight single-value ROI that reads every character, where the detector cuts
+    the value into pieces and drops minus signs; on a loose ROI the cut keeps the
+    value from shrinking to a fraction of the recogniser's 48 px input, where it
+    read confidently wrong ('0.75' for '-0.75').
+    ``mode='detect'`` pads the whole crop and runs the full pipeline; its
     boxes below ``det.min_conf`` are dropped, the rest joined in reading order. A
     detect read whose text touches the ROI edge (a kept box reaching into the pad)
     is refused as a whole: on a tight ROI those boxes are fragments of a value the
@@ -288,6 +315,7 @@ class GeneralEngine(_Engine):
         return OcrResult(_whitelist_filter(text, det.whitelist), conf, gray)
 
     def _read_line(self, img):
+        img = _ink_crop(img)                    # a loose ROI: read only the ink
         h = img.shape[0]
         if h < 48:                              # the recogniser's input height
             f = 48.0 / max(h, 1)

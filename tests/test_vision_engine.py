@@ -4,10 +4,11 @@ The engine used to run full text detection + classification + recognition on the
 tight ROI crop and join the boxes in detector order without their scores: on a tight
 crop the detector cut values into pieces ('N', '口', ['.2E-', '5', '1']) and lost
 minus signs, and a wrong read published at status 0. Now a detector reads in two
-steps: a recognition-only line read, gated on the engine's confidence (min_conf);
-only when that is refused, a detect read on a padded crop whose boxes are
-score-filtered and x-ordered, refused when its text touches the ROI edge, and kept
-only if it parses.
+steps: a recognition-only line read on the crop cut down to its ink (a loose ROI
+squeezed whole to the recogniser's 48 px input read confidently wrong), gated on the
+engine's confidence (min_conf); only when that is refused, a detect read on the
+whole crop, padded, whose boxes are score-filtered and x-ordered, refused when its
+text touches the ROI edge, and kept only if it parses.
 """
 
 import math
@@ -36,8 +37,8 @@ def _box(x, y, w=30, h=30):
 
 
 class FakeOCR:
-    """Stands in for a RapidOCR instance: records each call (kwargs and the image
-    shape) and answers from canned results — ``line`` (text, score) for a
+    """Stands in for a RapidOCR instance: records each call (kwargs, the image and
+    its shape) and answers from canned results — ``line`` (text, score) for a
     recognition-only call, ``detect`` [(x, y, text, score)] for a detect call."""
 
     def __init__(self, line=None, detect=None):
@@ -46,7 +47,7 @@ class FakeOCR:
         self.calls = []
 
     def __call__(self, img, use_det=None, use_cls=None, use_rec=None):
-        self.calls.append({"shape": img.shape, "use_det": use_det,
+        self.calls.append({"shape": img.shape, "img": img, "use_det": use_det,
                            "use_cls": use_cls, "use_rec": use_rec})
         if use_det is False:                     # recognition only: [[text, score]]
             return ([list(self.line)] if self.line else None), [0.03]
@@ -138,6 +139,35 @@ def test_detect_mode_pads_crop(fake_general):
     (call,) = fake.calls
     assert call["shape"][:2] == (up_h + 2 * pad, up_w + 2 * pad)
     assert call["use_det"] is True
+
+
+@pytest.mark.parametrize("ink, ground", [(0, 255),       # dark on light
+                                         (255, 0)])      # light on dark
+def test_line_mode_reads_only_the_ink(fake_general, ink, ground):
+    """A loose ROI: the line read cuts the crop down to the ink's bounding box (plus
+    max(2, ink height // 8) px) before the upscale to the recogniser's 48 px, so the
+    value is not shrunk to a fraction of it; the detect fallback still gets the whole
+    crop, padded. Ink is the minority Otsu class, so both polarities work, and a
+    crop with no ink is read whole."""
+    frame = np.full((200, 300, 3), ground, np.uint8)
+    frame[90:110, 100:160] = ink                             # 20x60 block of "text"
+    fake = fake_general(line=("12", 0.43), detect=[])        # refused: falls back
+    det = _det(shape=(200, 300))
+    det.read(frame)
+    line, detect = fake.calls
+    assert line["use_det"] is False and detect["use_det"] is True
+    # the ink bbox 20x60 + 2 px each side = 24x64, upscaled x2 to h 48
+    assert line["shape"][:2] == (48, 128)
+    gray = cv2.cvtColor(line["img"], cv2.COLOR_BGR2GRAY)
+    assert abs(int(gray[24, 64]) - ink) < 8                  # the block fills it
+    assert abs(int(gray[0, 0]) - ground) < 8                 # a thin margin round it
+    up_h, up_w = 200, 300                    # h >= 96: no upscale
+    pad = max(16, up_h // 2)
+    assert detect["shape"][:2] == (up_h + 2 * pad, up_w + 2 * pad)
+    # no ink: the whole crop, upscaled to h 48
+    fake.calls.clear()
+    det.read(_frame(40, 100))
+    assert fake.calls[0]["shape"][:2] == (48, 120)
 
 
 @pytest.mark.parametrize("x, y", [(40, 60),      # left: x < 48
@@ -279,15 +309,16 @@ def test_tesseract_result_has_no_confidence(monkeypatch):
     assert len(calls) == 2
 
 
-def _render(text, scale=2, thickness=4):
-    """``text`` in black Hershey simplex on white, and the tight ROI around it."""
-    font = cv2.FONT_HERSHEY_SIMPLEX
+def _render(text, scale=2, thickness=4, font=cv2.FONT_HERSHEY_SIMPLEX, grow=0):
+    """``text`` in black Hershey ``font`` on white, and the ROI around it: the ink's
+    bounding box (tight), grown by ``grow`` px of white on each side (loose)."""
+    m = 20 + grow                                # the white margin round the text
     (w, h), base = cv2.getTextSize(text, font, scale, thickness)
-    img = np.full((h + base + 40, w + 40, 3), 255, np.uint8)
-    cv2.putText(img, text, (20, h + 20), font, scale, (0, 0, 0), thickness)
+    img = np.full((h + base + 2 * m, w + 2 * m, 3), 255, np.uint8)
+    cv2.putText(img, text, (m, h + m), font, scale, (0, 0, 0), thickness)
     ys, xs = np.nonzero(img[:, :, 0] < 128)
-    x0, y0 = int(xs.min()), int(ys.min())
-    return img, (x0, y0, int(xs.max()) - x0 + 1, int(ys.max()) - y0 + 1)
+    x0, y0 = int(xs.min()) - grow, int(ys.min()) - grow
+    return img, (x0, y0, int(xs.max()) + grow - x0 + 1, int(ys.max()) + grow - y0 + 1)
 
 
 def test_real_model_reads_rendered_value():
@@ -298,6 +329,25 @@ def test_real_model_reads_rendered_value():
     value, _text, status = det.read(img)
     assert (value, status) == (-0.75, 0)
     assert det.last_conf is not None and det.last_conf >= det.min_conf
+
+
+@pytest.mark.parametrize("text, value, font, scale, thickness", [
+    ("-0.75", -0.75, cv2.FONT_HERSHEY_DUPLEX, 1, 2),
+    ("1.2E-5", 1.2e-5, cv2.FONT_HERSHEY_PLAIN, 0.6, 1),
+    ("12345.6", 12345.6, cv2.FONT_HERSHEY_SIMPLEX, 1, 2),
+], ids=["minus", "exponent", "seven-digits"])
+def test_real_model_reads_loose_roi(text, value, font, scale, thickness):
+    """A loose ROI (the text 40 px inside each edge, filling a small part of the crop
+    height): squeezed whole to the recogniser's 48 px input, the value shrank to a
+    fraction of it and the line read came out confidently wrong at status 0 ('0.75',
+    '1.2E5', '123456' at conf 0.94-0.997). The line read now cuts the crop down to
+    the ink first."""
+    pytest.importorskip("rapidocr_onnxruntime")
+    img, roi = _render(text, scale, thickness, font, grow=40)
+    det = D.Detector(id="d", name="n", sink_key="s", roi=roi, engine="general")
+    assert ocr.get_engine("general").key == "general"      # the real model, no fallback
+    got, _text, status = det.read(img)
+    assert (got, status) == (pytest.approx(value), 0), det.last_text
 
 
 def test_dialog_test_read_shows_conf_and_reason(make_window, fake_general):
