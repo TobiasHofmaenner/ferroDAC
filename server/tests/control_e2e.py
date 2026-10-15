@@ -44,7 +44,7 @@ async def main() -> int:
     psu = FakePowerSupply.discover()[0]
     psu.set_uuid(UUID)
 
-    def on_command(uuid, sink_id, value):
+    def on_command(uuid, sink_id, value, ttl=None):
         if uuid != psu.uuid:
             return False, "unknown device"
         try:

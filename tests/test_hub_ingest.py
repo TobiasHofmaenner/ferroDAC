@@ -169,3 +169,41 @@ def test_session_teardown_leaves_no_pending_tasks():
         assert _catalog(hub) == []
 
     asyncio.run(run())
+
+
+def test_hub_timeout_detail_is_honest_and_ttl_sent(monkeypatch):
+    """The hub stamps its Ack timeout on every down-message as ttl_ms (the agent drops
+    one it cannot start in time), and an unacknowledged request is reported as what it
+    is: no Ack in time, NOT a failed write — it may still complete on the device."""
+    import hub.core as core
+
+    monkeypatch.setattr(core, "_ACK_TIMEOUT_S", 0.05)
+
+    async def run():
+        hub = Hub()
+        outq: asyncio.Queue = asyncio.Queue(maxsize=64)  # an agent that never acks
+        hub._agent_outq["U1"] = outq
+        hub._agent_conns[AGENT] = outq
+        hub.announce(_desc("U1"))
+
+        acks = [
+            await hub.send_command(pb.CommandRequest(device_uuid="U1", sink_id="sp",
+                                                     scalar=1.0)),
+            await hub.send_config(pb.ConfigureRequest(device_uuid="U1", rename="x")),
+            await hub.add_device(pb.AddDeviceRequest(agent_id=AGENT,
+                                                     instance_id="i-U2")),
+            await hub.remove_device(pb.RemoveDeviceRequest(device_uuid="U1")),
+        ]
+        for ack in acks:
+            assert not ack.ok
+            assert "may still complete" in ack.detail, ack.detail
+        downs = [outq.get_nowait() for _ in range(4)]
+        assert [d.WhichOneof("msg") for d in downs] == \
+            ["command", "configure", "add_device", "remove_device"]
+        assert downs[0].command.ttl_ms == 50
+        assert downs[1].configure.ttl_ms == 50
+        assert downs[2].add_device.ttl_ms == 50
+        assert downs[3].remove_device.ttl_ms == 50
+        assert hub._pending_cmds == {}
+
+    asyncio.run(run())
