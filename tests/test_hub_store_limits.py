@@ -162,12 +162,23 @@ class _SpyVideoStore:
 
 
 def test_pushsegment_byte_cap(monkeypatch):
+    """The upload is cut off at the message that crosses the cap, not after the
+    stream is drained: buffering the whole stream and checking its size afterwards
+    leaves the hub's buffer as unbounded as the client's upload."""
     monkeypatch.setattr(service, "MAX_SEGMENT_BYTES", 2048)
     store = _SpyVideoStore()
     svc = VideoStoreServicer(store)
     ctx = _Ctx()
+    seen = []
+
+    async def recording(msgs):
+        for m in msgs:
+            seen.append(m)
+            yield m
+
     with pytest.raises(_Aborted):
-        asyncio.run(svc.PushSegment(_stream(_segment_msgs(3)), ctx))
+        asyncio.run(svc.PushSegment(recording(_segment_msgs(6)), ctx))   # 6 x 1 KiB
+    assert len(seen) == 3                    # 1 KiB + 1 KiB fit; the 3rd crosses 2048
     assert ctx.code == grpc.StatusCode.RESOURCE_EXHAUSTED
     assert store.imported == []
 
