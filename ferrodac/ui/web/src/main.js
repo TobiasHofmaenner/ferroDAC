@@ -91,6 +91,16 @@ let awareness = null;
 let actorName = "";
 let pendingDiskText = null;  // external .md edit awaiting an explicit "reload from disk"
 let matTimer = null;      // debounce: materialise the text → local .md + server snapshot
+// Periodic checkpoint: while collaborating, every 5 s check whether the doc changed
+// and 30 s passed since the last checkpoint or 200 updates accumulated; if so send
+// the FULL Yjs state as a compaction. The hub keeps only the room leader's or seeder's
+// (others' are dropped): it becomes the persisted baseline and trims the hub's update
+// log. The Qt controller drops it while the doc is open in more than one local view.
+const COMPACT_AFTER_MS = 30000;
+const COMPACT_AFTER_UPDATES = 200;
+let compactTimer = null;  // setInterval while collaborating
+let updatesSinceCompact = 0;
+let lastCompactAt = 0;
 
 // base64 ↔ Uint8Array — Yjs updates are binary, the Qt/JS bridge carries strings.
 function b64encode(u8) {
@@ -489,6 +499,19 @@ function onIncoming(_relpath, incoming) {
 }
 
 // -- collaboration --------------------------------------------------------
+// Send a compaction (the full doc state) if there were updates since the last one
+// and 30 s have passed or 200 updates accumulated; `force` skips those thresholds.
+function maybeCompact(force) {
+  if (!collabActive || !collabReady || !ydoc || !bridge) return false;
+  if (updatesSinceCompact === 0) return false;
+  if (!force && updatesSinceCompact < COMPACT_AFTER_UPDATES
+      && Date.now() - lastCompactAt < COMPACT_AFTER_MS) return false;
+  updatesSinceCompact = 0;
+  lastCompactAt = Date.now();
+  bridge.collabSendUpdate(b64encode(Y.encodeStateAsUpdate(ydoc)), true);
+  return true;
+}
+
 function scheduleMaterialise() {
   clearTimeout(matTimer);
   matTimer = setTimeout(() => {
@@ -511,6 +534,7 @@ function enterCollab(shouldSeed, seedText, actor) {
   ydoc = new Y.Doc();
   const ytext = ydoc.getText("md");
   ydoc.on("update", (u, origin) => {
+    updatesSinceCompact++;                             // local AND remote → checkpoint
     if (origin !== "remote" && bridge)
       bridge.collabSendUpdate(b64encode(u), false);   // local edit → up
     else if (origin === "remote")
@@ -531,6 +555,9 @@ function enterCollab(shouldSeed, seedText, actor) {
   if (!editor) makeEditor("");
   collabActive = true;
   collabReady = shouldSeed;                      // seeder has state now; others await it
+  updatesSinceCompact = 0;
+  lastCompactAt = Date.now();
+  compactTimer = setInterval(() => maybeCompact(false), 5000);
   // Clear the editor so it matches the EMPTY ytext before binding — otherwise
   // y-codemirror could push this view's stale file text into the shared doc
   // (the duplication trap). The seeder then fills the doc from the file text.
@@ -553,6 +580,9 @@ function leaveCollab() {
   collabActive = false;
   collabReady = false;
   clearTimeout(matTimer);
+  clearInterval(compactTimer);
+  compactTimer = null;
+  updatesSinceCompact = 0;
   lastSynced = finalText;
   if (bridge) bridge.save(finalText);            // land the final text in the local .md
   renderPresence([]);
@@ -755,6 +785,8 @@ window.__doc = {
     { changes: { from: editor.state.doc.length, insert: s } }),
   html: () => $("doc").innerHTML,
   text,
+  // send the periodic compaction NOW (skips the 30 s / 200-update thresholds)
+  compactNow: () => maybeCompact(true),
   // /rec macro test hooks
   recordings: () => recordingsCache,
   startCompletion: () => editor && startCompletion(editor),

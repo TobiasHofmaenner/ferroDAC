@@ -15,6 +15,7 @@ import logging
 import os
 import posixpath
 import threading
+import time
 import uuid as _uuid
 from concurrent.futures import ThreadPoolExecutor
 
@@ -128,11 +129,14 @@ class DocMember:
 class DocRoom:
     """A live collaborative-editing room for one document. The hub never parses the
     Yjs bytes — it keeps a compacted `baseline` (the seed/last compaction) plus a
-    `log` of incrementals since, and replays baseline+log to each joiner. `leader`
-    (lowest seq) is the SOLE writer of the materialised `.md`."""
+    `log` of incrementals since, and replays baseline+log to each joiner. `log_meta`
+    runs parallel to `log` — (monotonic arrival time, author) per entry — so a
+    compaction can keep the peers' updates its full state may not contain yet.
+    `leader` (lowest seq) is the SOLE writer of the materialised `.md`, and its
+    periodic compactions are the room's durable checkpoints."""
 
     __slots__ = ("doc_id", "members", "seeded", "seeder", "baseline", "log",
-                 "leader", "_seq", "md_path", "blob_path")
+                 "log_meta", "leader", "_seq", "md_path", "blob_path")
 
     def __init__(self, doc_id: str, md_path: str, blob_path: str):
         self.doc_id = doc_id
@@ -141,16 +145,23 @@ class DocRoom:
         self.seeder: "DocMember | None" = None    # who builds the doc from text
         self.baseline: bytes = b""                # compacted full-state Yjs update
         self.log: list[bytes] = []                # incrementals since the baseline
+        self.log_meta: "list[tuple[float, DocMember]]" = []   # (monotonic t, author)
         self.leader: "DocMember | None" = None    # sole .md materialiser
         self._seq = 0
         self.md_path = md_path                    # materialised text on the server
         self.blob_path = blob_path                # the .ycrdt baseline blob
 
 
+# A room's update log is normally trimmed by its leader's periodic compaction; one
+# that grows this long means no compaction is arriving (e.g. an old client leads).
+_DOC_LOG_WARN = 5000
+
+
 class Hub:
     def __init__(self, tags_path: "str | None" = None,
                  projects_dir: "str | None" = None, gitea=None,
-                 backup_dir: "str | None" = None) -> None:
+                 backup_dir: "str | None" = None,
+                 doc_log_grace_s: float = 10.0) -> None:
         self.gitea = gitea                          # transparent dial: auto-provision repos
         self._gitea_pool: "ThreadPoolExecutor | None" = None   # lazy; see attach_git_remote
         self._devices: dict[str, pb.DeviceDescriptor] = {}
@@ -201,9 +212,13 @@ class Hub:
             log.info("project backup → %s", backup_dir)
         # Docs (DESIGN §10.x): live collaborative-editing rooms keyed by doc_id.
         # The hub is a DUMB relay of opaque Yjs bytes — it never parses them. Rooms
-        # live in RAM (fan-out cache); durability is the .ycrdt baseline + the
-        # materialised .md, both inside the hub project's docs/ folder.
+        # live in RAM (fan-out cache); durability is the .ycrdt baseline (the seed,
+        # then the leader's periodic compactions) + the materialised .md, both inside
+        # the hub project's docs/ folder. A room with no members and nothing outside
+        # its baseline is evicted. A compaction keeps the peers' log entries younger
+        # than `doc_log_grace_s` (they may be missing from the leader's full state).
         self._rooms: dict[str, DocRoom] = {}
+        self._doc_log_grace_s = doc_log_grace_s
 
     # -- catalog -------------------------------------------------------------
     def snapshot(self) -> list:
@@ -885,15 +900,30 @@ class Hub:
         room = self._rooms.get(doc_id)
         if room is None or member not in room.members:
             return
-        if compaction:                           # leader-only: new baseline, drop the log
-            if member is room.leader or member is room.seeder:
-                room.baseline, room.log, room.seeded = update, [], True
-                self._persist_blob(room)
+        if compaction:                           # a member's full-state checkpoint
+            if member is not room.leader and member is not room.seeder:
+                return                           # not the leader's: drop, no fan-out
+            # The new baseline holds everything the leader had applied: its own
+            # updates, and peers' updates that reached it. Keep only the peers'
+            # updates recent enough that they may still have been in flight to it.
+            now = time.monotonic()
+            kept = [(u, (t, author))
+                    for u, (t, author) in zip(room.log, room.log_meta, strict=True)
+                    if author is not member and now - t < self._doc_log_grace_s]
+            room.log = [u for u, _ in kept]
+            room.log_meta = [meta for _, meta in kept]
+            room.baseline, room.seeded = update, True
+            self._persist_blob(room)
         elif member is room.seeder and not room.seeded:
             room.baseline, room.seeded = update, True   # the seeder's first update IS the baseline
             self._persist_blob(room)
         else:
             room.log.append(update)              # incremental — not persisted (compaction is)
+            room.log_meta.append((time.monotonic(), member))
+            if len(room.log) == _DOC_LOG_WARN:
+                log.warning("doc %s: %d updates since the last compaction — is its "
+                            "leader an old client that never compacts?",
+                            doc_id, len(room.log))
         msg = pb.DocServerMsg(update=pb.DocUpdate(
             doc_id=doc_id, update=update, compaction=compaction))
         for m in room.members:
@@ -937,7 +967,11 @@ class Hub:
                     doc_id=doc_id, should_seed=True, text=self._read_doc_text(room))))
         if room.leader is member:                # promote the longest-connected member
             room.leader = min(room.members, key=lambda m: m.seq) if room.members else None
-        self._emit_presence(room)                # keep the room in RAM (baseline persists)
+        if not room.members and not room.log:    # idle, all state in the .ycrdt (or
+            self._rooms.pop(doc_id, None)        # never seeded): evict; a join reloads it
+            return
+        # (an idle room still holding unpersisted log entries stays in RAM)
+        self._emit_presence(room)
 
     def _emit_presence(self, room: DocRoom) -> None:
         msg = pb.DocServerMsg(presence=pb.DocPresence(
@@ -947,8 +981,9 @@ class Hub:
 
     def _persist_blob(self, room: DocRoom) -> None:
         """Write the compacted baseline blob (.ycrdt) atomically. Only the seed
-        update and compactions change it — incrementals are not persisted (bounded
-        I/O); a clean restart replays this baseline, a crash loses <1 compaction."""
+        update and the leader's periodic compactions change it — incrementals are
+        not persisted (bounded I/O); a restart replays this baseline and loses at
+        most the edits since the last compaction."""
         if not room.blob_path or not room.baseline:
             return
         try:
