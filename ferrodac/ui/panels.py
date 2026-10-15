@@ -953,7 +953,7 @@ class ChartPanel(Panel):
                 self._curves[key].setData([], [])
         self._query_owned = new
 
-    def set_window_curve(self, key, x, y):
+    def set_window_curve(self, key, x, y, keep_newer=False):
         """Draw a curve from a pre-reduced store-query envelope (min/max polyline, pixel-budgeted).
         Called ONLY by ChartFeed (DESIGN §22 I-6) — never wire another writer to this.
         Fed through the (now non-decimating) buffer so conversion, the σ band, and the coverage
@@ -962,18 +962,34 @@ class ChartPanel(Panel):
         re-inserts breaks from live coverage.
 
         Draws only — ownership is assigned separately by set_query_owned. A PARKED chart
-        owns its stored curves (feed skips them); the grow-mode extended-back-while-LIVE
-        envelope is drawn with the key simply NOT in the owned set, so feed() keeps
-        appending the live tail — the feed monotonicity guard drops the redundant older
-        re-stream (≤ the envelope's last time) and keeps the forward live points."""
+        owns its stored curves (feed skips them): the envelope replaces the WHOLE curve
+        (``keep_newer=False``). An UN-OWNED envelope (LIVE reset, PLAYING backdrop,
+        LIVE/PLAYING backfill) is drawn with the key simply NOT in the owned set and
+        ``keep_newer=True`` (chartfeed I-11 (2)): it replaces only the buffered samples up
+        to its own last time and keeps the newer ones — the live tail or advance() slices
+        that landed while the query was in flight — then feed() keeps appending, its
+        monotonicity guard dropping the redundant older re-stream (≤ the curve's last time)."""
         buf = self._buf.get(key)
         if buf is None:
             return
         x = np.asarray(x, dtype="f8")
         y = np.asarray(y, dtype="f8")
         finite = np.isfinite(x)                    # drop resolver gap markers (gap_split re-adds)
+        ex, ey = x[finite], y[finite]
+        tail = None
+        if keep_newer and len(buf):
+            cut = float(ex[-1]) if len(ex) else float("-inf")
+            i = int(np.searchsorted(buf.x, cut, side="right"))
+            if i < len(buf):
+                # COPY: the lane properties are views over the backing arrays that the
+                # clear() + append() below overwrite.
+                tail = (buf.x[i:].copy(), buf.y[i:].copy(),
+                        buf.sigma_lo[i:].copy(), buf.sigma_hi[i:].copy())
         buf.clear()
-        buf.append(x[finite], y[finite])
+        buf.append(ex, ey)
+        if tail is not None:
+            tx, ty, tlo, thi = tail
+            buf.append(tx, ty, (tlo, thi))
         self._set_curve_data(key)
 
     def clear_history(self):

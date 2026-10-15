@@ -8,8 +8,10 @@ seed of the §22.2 step-6 selftest harness.
 """
 import os
 import tempfile
+import types
 
 import numpy as np
+import pytest
 
 from ferrodac.store import Mode, Resolver, TimeContext, ZarrStore
 from ferrodac.ui.chartfeed import ChartFeed
@@ -42,7 +44,7 @@ class _FakePanel:
             self.cleared.append(k)
         self._query_owned = new
 
-    def set_window_curve(self, key, x, y):
+    def set_window_curve(self, key, x, y, keep_newer=False):
         self.drawn[key] = len(x)
         self.drawn_y[key] = np.asarray(y, dtype="f8")
 
@@ -331,9 +333,11 @@ class _FakeReads:
 
     def __init__(self):
         self.pending = []                       # (series, t0, t1, mp, on_result)
+        self.errors = []                        # the matching on_error callbacks
 
-    def query(self, series, t0, t1, mp, key=None, on_result=None):
+    def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
         self.pending.append((series, t0, t1, mp, on_result))
+        self.errors.append(on_error)
 
 
 def test_zoom_requeries_owned_curves_and_discards_stale_results():
@@ -410,3 +414,118 @@ def test_full_transition_matrix_invariants():
     check("caught-up-to-live", Mode.LIVE)                           # 1303e36
     tc.park(BASE + 80);        check("park-again", Mode.PARKED)
     tc.follow_now();           check("go-live", Mode.LIVE)          # 0dd6072
+
+
+# -- I-11: the async delivery invariant (ui-charts-4) ------------------------------
+
+def test_superseded_window_result_dropped_at_delivery():
+    """I-11 (1): a window result applies only if it is the NEWEST request issued for
+    its (panel, key), checked at delivery on the GUI thread. Two reconciles race; the
+    newer result lands first, then the older one arrives late and must be dropped."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    st.append("dev/a", BASE + np.arange(3000) * 0.1, np.ones(3000), epoch="e0")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FakePanel()
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)
+    cf.reconcile(force=True)                    # a second navigation before delivery
+    assert [p[0] for p in reads.pending] == ["dev/a", "dev/a"]
+    (_, o0, o1, _, older), (_, n0, n1, _, newer) = reads.pending
+    newer((np.linspace(n0, n1, 7), np.ones(7)))
+    assert panel.drawn["dev/a"] == 7
+    older((np.linspace(o0, o1, 3), np.ones(3)))  # the stale one lands last
+    assert panel.drawn["dev/a"] == 7            # …and is dropped, not painted
+
+
+def _ui_rig():
+    """A REAL ChartPanel (linear Y) over a 300 s / 10 Hz store of ones, a hand-fired
+    FakeReads, and a TimeContext whose clock the test advances (now[0])."""
+    from ferrodac.ui.panels import ChartPanel
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    t = BASE + np.arange(3000) * 0.1            # history BASE..BASE+300
+    st.append("dev/a", t, np.ones_like(t), epoch="e0")
+    st.finalize_rollups("dev/a")
+    now = [BASE + 300.0]
+    tc = TimeContext(width=100.0, now_fn=lambda: now[0])
+    panel = ChartPanel()
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    panel.apply_config({"logy": False})
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    return st, tc, now, panel, reads, cf
+
+
+@pytest.mark.ui
+def test_unowned_envelope_keeps_tail_that_arrived_in_flight(qapp):
+    """I-11 (2), the t_livehole repro: the go-live reset submits the window envelope
+    UN-OWNED; 3 s of live tail (a 5.0 'spike') lands while it is in flight. The late
+    envelope used to clear the buffer — the last x went 303.0 → 299.9, the spike was
+    lost, and the feed's monotonic guard then left a permanent hole. It must replace
+    only samples up to its own last sample and keep the newer tail."""
+    from ferrodac.core.reading import Reading
+    st, tc, now, panel, reads, cf = _ui_rig()
+    tc.follow_now()
+    panel.clear_history()
+    cf.reconcile(force=True)                    # go-live reset: async envelope submitted
+    assert len(reads.pending) == 1
+    for _ in range(30):                         # live tail arrives while in flight
+        now[0] += 0.1
+        panel.feed([Reading("dev", "a", now[0], 5.0)])
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(Resolver([st]).query(series, q0, q1, mp))   # the envelope lands late
+    b = panel._buf["dev/a"]
+    assert b.x[-1] == now[0]                    # the live tail end survived
+    assert int((b.y == 5.0).sum()) == 30        # …with every spike sample
+    assert b.x[0] < q1                          # and the history is drawn under it
+    assert np.all(np.diff(b.x) > 0)             # time order kept across the seam
+
+
+@pytest.mark.ui
+def test_play_slices_survive_late_backdrop(qapp):
+    """I-11 (2), PLAYING: Play submits the window backdrop un-owned; advance()
+    appends the play slices past t1 while it is in flight. The late backdrop must
+    land UNDER those slices, not erase them."""
+    st, tc, now, panel, reads, cf = _ui_rig()
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)                    # PARKED: owned request (left in flight)
+    tc.play()
+    cf.reconcile()                              # PARKED→PLAYING: un-owned backdrop
+    assert tc.mode is Mode.PLAYING and panel._query_owned == set()
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    cf.advance(q1, q1 + 2.0)                    # the playhead walks on: slices > t1
+    b = panel._buf["dev/a"]
+    played = b.x[b.x > q1].copy()
+    assert len(played) >= 15                    # 10 Hz → ~20 samples appended
+    deliver(Resolver([st]).query(series, q0, q1, mp))
+    b = panel._buf["dev/a"]
+    assert np.isin(played, b.x).all()           # every play slice survived
+    assert b.x[0] < q1                          # the backdrop is drawn under them
+    assert np.all(np.diff(b.x) > 0)
+
+
+@pytest.mark.ui
+def test_owned_envelope_still_replaces_whole_curve(qapp):
+    """I-11 (3): a PARKED (owned) result replaces the WHOLE curve — whatever the
+    buffer held (here a live tail newer than the parked window) is gone."""
+    from ferrodac.core.reading import Reading
+    st, tc, now, panel, reads, cf = _ui_rig()
+    panel.feed([Reading("dev", "a", BASE + 290.0 + i * 0.1, 5.0) for i in range(30)])
+    assert len(panel._buf["dev/a"]) == 30
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)                    # owned: the feed is gated off
+    assert panel._query_owned == {"dev/a"}
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    env_x, env_y = Resolver([st]).query(series, q0, q1, mp)
+    deliver((env_x, env_y))
+    b = panel._buf["dev/a"]
+    assert not (b.y == 5.0).any()               # the pre-existing points are replaced
+    assert b.x[-1] <= q1
+    assert len(b) == int(np.isfinite(np.asarray(env_x, dtype="f8")).sum())
