@@ -4,7 +4,9 @@ The real measurement is a manual run on the lab boxes' displays; these only pin
 that the bench runs end to end (offscreen, a tiny workload, and the chart
 viewports really are painted in the timed pass) and that --compare applies the
 decision's rule: candidate p95 paint time <= 1.2x the baseline's, same box and
-workload, never a headless result.
+workload, never a headless result, the baseline on the pinned 6.9 line and the
+candidate on a different Qt (else the --with overlay measured nothing, or the
+two files were swapped).
 """
 
 import copy
@@ -57,8 +59,11 @@ def test_runs_end_to_end_painting_every_chart(qapp, bench, monkeypatch):
     json.dumps(r)                               # what --out writes
 
 
-def _result(p95, **env):
-    return {"env": {"qt": "6.x", "host": "lab", "platform": "xcb", "screen": "DP-1",
+BASE_QT, CAND_QT = "6.9.3", "6.11.2"     # the pinned line vs a newer 6.x LTS
+
+
+def _result(p95, qt, **env):
+    return {"env": {"qt": qt, "host": "lab", "platform": "xcb", "screen": "DP-1",
                     "dpr": 1.0, "exposed": True, **env},
             "workload": {"charts": 4, "points": 50_000, "frames": 200, "warmup": 20,
                          "step": 10, "size": [1600, 1000]},
@@ -67,29 +72,46 @@ def _result(p95, **env):
 
 
 def test_compare_applies_the_1_2x_p95_rule(bench):
-    base = _result(10.0)
-    assert bench.compare(base, _result(12.0))[0] == 0      # exactly 1.2x passes
-    assert bench.compare(base, _result(9.0))[0] == 0
-    code, report = bench.compare(base, _result(12.5))
+    base = _result(10.0, BASE_QT)
+    assert bench.compare(base, _result(12.0, CAND_QT))[0] == 0    # exactly 1.2x passes
+    assert bench.compare(base, _result(9.0, CAND_QT))[0] == 0
+    code, report = bench.compare(base, _result(12.5, CAND_QT))
     assert code == 1 and "FAIL" in report
 
 
 def test_compare_refuses_results_that_are_not_comparable(bench):
-    base = _result(10.0)
-    assert bench.compare(base, _result(10.0, host="other"))[0] == 2
-    assert bench.compare(base, _result(10.0, dpr=2.0))[0] == 2
-    other = _result(10.0)
+    base = _result(10.0, BASE_QT)
+    assert bench.compare(base, _result(10.0, CAND_QT, host="other"))[0] == 2
+    assert bench.compare(base, _result(10.0, CAND_QT, dpr=2.0))[0] == 2
+    other = _result(10.0, CAND_QT)
     other["workload"]["points"] = 10_000
     assert bench.compare(base, other)[0] == 2
     headless = copy.deepcopy(base)
     headless["valid_for_acceptance"] = False
-    code, report = bench.compare(headless, headless)
-    assert code == 2 and "not valid for acceptance" in report
+    code, report = bench.compare(headless, _result(10.0, CAND_QT))
+    assert code == 2 and "baseline is not valid for acceptance" in report
+
+
+def test_compare_refuses_an_unmeasured_or_swapped_candidate(bench):
+    base = _result(10.0, BASE_QT)
+    # the --with overlay was missing or did not take effect: both runs are 6.9.3
+    code, report = bench.compare(base, _result(10.0, BASE_QT))
+    assert code == 2 and "no candidate was measured" in report
+    # swapped arguments: a 1.3x slower candidate would read as 0.77x and PASS
+    code, report = bench.compare(_result(13.0, CAND_QT), _result(10.0, BASE_QT))
+    assert code == 2
+    assert f"baseline Qt {CAND_QT!r} is not on the pinned 6.9 line" in report
+    # any baseline off the pinned line, even when the candidate differs from it
+    code, report = bench.compare(_result(10.0, "6.8.3"), _result(10.0, CAND_QT))
+    assert code == 2 and "not on the pinned 6.9 line" in report
 
 
 def test_cli_compare_exit_code(bench, tmp_path):
-    a, b = tmp_path / "a.json", tmp_path / "b.json"
-    a.write_text(json.dumps(_result(10.0)))
-    b.write_text(json.dumps(_result(13.0)))
+    a, b, c = tmp_path / "a.json", tmp_path / "b.json", tmp_path / "c.json"
+    a.write_text(json.dumps(_result(10.0, BASE_QT)))
+    b.write_text(json.dumps(_result(13.0, CAND_QT)))
+    c.write_text(json.dumps(_result(11.0, CAND_QT)))
     assert bench.main(["--compare", str(a), str(b)]) == 1
-    assert bench.main(["--compare", str(a), str(a)]) == 0
+    assert bench.main(["--compare", str(a), str(c)]) == 0
+    assert bench.main(["--compare", str(a), str(a)]) == 2   # same Qt: nothing measured
+    assert bench.main(["--compare", str(c), str(a)]) == 2   # swapped

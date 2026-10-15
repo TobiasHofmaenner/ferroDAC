@@ -31,8 +31,15 @@ Usage, from the repo root, on the box's real display:
 Acceptance (decision STQ-21): the upgrade target is the latest 6.x LTS line, and
 it is accepted when its p95 paint time is at most 1.2x the 6.9.3 p95 on BOTH lab
 boxes (Kali and Windows). `--compare` exits 0 on pass, 1 on fail, and 2 when the
-two results are not comparable (different host, platform, screen or workload) or
-either was measured on a headless platform.
+two results are not comparable:
+  - different host, platform, screen or workload;
+  - either was measured on a headless platform;
+  - the baseline's Qt is not on the pinned BASELINE_LINE (6.9, the pyproject.toml
+    PySide6 pin): a wrong file, or BASELINE and CANDIDATE swapped (which would
+    invert the ratio);
+  - the candidate reports the baseline's Qt: the `--with` overlay was missing or
+    did not take effect, so no candidate was measured.
+The candidate is not required to be newer than the baseline, only different.
 
 Platforms: use xcb on the Kali box (set QT_QPA_PLATFORM=xcb under a Wayland
 session) and the native platform on Windows. The offscreen and minimal platforms
@@ -56,6 +63,9 @@ DEFAULT_FRAMES = 200
 DEFAULT_WARMUP = 20
 DEFAULT_SIZE = (1600, 1000)
 MAX_RATIO = 1.2              # decision STQ-21: candidate p95 <= 1.2 x 6.9.3 p95
+# The baseline's Qt line: the pyproject.toml pin (PySide6>=6.9,<6.10) that decision
+# STQ-21 measures every candidate against. Move it together with that pin.
+BASELINE_LINE = "6.9"
 STEP = 10                    # samples each curve scrolls per frame
 HEADLESS = frozenset({"offscreen", "minimal"})
 _T0 = 1_700_000_000.0
@@ -192,12 +202,29 @@ def run_bench(charts: int = DEFAULT_CHARTS, points: int = DEFAULT_POINTS,
             "samples": {"paint_ms": paint_ms, "frame_ms": frame_ms}}
 
 
+def _on_line(version, line: str) -> bool:
+    """True when the Qt `version` ("6.9.3") belongs to the release `line` ("6.9")."""
+    return str(version).split(".")[:len(line.split("."))] == line.split(".")
+
+
 def compare(base: dict, cand: dict, max_ratio: float = MAX_RATIO) -> tuple:
     """(exit code, report) for the STQ-21 rule: candidate p95 paint time at most
     `max_ratio` x the baseline's, both measured on the same box, platform, screen
-    and workload, neither on a headless platform. Codes: 0 pass, 1 fail,
-    2 not comparable."""
+    and workload, neither on a headless platform. Also not comparable: a baseline
+    whose Qt is not on BASELINE_LINE (a wrong file, or the arguments swapped,
+    which inverts the ratio) and a candidate that reports the baseline's Qt (the
+    `--with` overlay did not take effect, so no candidate was measured). Codes:
+    0 pass, 1 fail, 2 not comparable."""
     problems = []
+    base_qt, cand_qt = base["env"].get("qt"), cand["env"].get("qt")
+    if not _on_line(base_qt, BASELINE_LINE):
+        problems.append(f"baseline Qt {base_qt!r} is not on the pinned {BASELINE_LINE} "
+                        f"line (the pyproject.toml PySide6 pin, decision STQ-21): "
+                        f"wrong file, or BASELINE and CANDIDATE swapped?")
+    if cand_qt == base_qt:
+        problems.append(f"candidate reports the baseline's Qt {cand_qt!r}: the "
+                        f"--with overlay was missing or did not take effect, so "
+                        f"no candidate was measured")
     for key in ("host", "platform", "screen", "dpr"):
         if base["env"].get(key) != cand["env"].get(key):
             problems.append(f"{key} differs: {base['env'].get(key)!r} vs "
@@ -212,8 +239,8 @@ def compare(base: dict, cand: dict, max_ratio: float = MAX_RATIO) -> tuple:
     b95, c95 = base["paint_ms"]["p95"], cand["paint_ms"]["p95"]
     if not b95 > 0:
         problems.append(f"baseline p95 is {b95!r} ms; no ratio")
-    lines = [f"baseline  Qt {base['env']['qt']}: paint p95 {b95:.2f} ms",
-             f"candidate Qt {cand['env']['qt']}: paint p95 {c95:.2f} ms"]
+    lines = [f"baseline  Qt {base_qt}: paint p95 {b95:.2f} ms",
+             f"candidate Qt {cand_qt}: paint p95 {c95:.2f} ms"]
     if problems:
         return 2, "\n".join(lines + ["NOT COMPARABLE:"]
                             + [f"  - {p}" for p in problems])
