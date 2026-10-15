@@ -148,9 +148,10 @@ class SyncEngine:
         # apply_chunk → append leaves a RECEIVER epoch dirty with no rollup pyramid,
         # so a query there takes the O(N) raw path until something rebuilds it
         # (coverage() still gap-splits a dirty epoch). A transport that can rebuild
-        # it offers finalize(): only the in-process LocalTransport does; the gRPC
-        # transport has none, so this does not finalize a hub's epochs. Best-effort
-        # (never fails a sync) and skipped on a stopped pass.
+        # it offers finalize(): only the in-process LocalTransport does. The gRPC
+        # transport has none: a hub finalizes the epochs synced to it on its own
+        # (server/hub/rollups.py, RollupScheduler). Best-effort (never fails a
+        # sync) and skipped on a stopped pass.
         finalize = getattr(self.transport, "finalize", None)
         if finalize is not None and not rep["stopped"]:
             for source, epoch in touched:
@@ -191,5 +192,6 @@ class LocalTransport:
     def finalize(self, source, epoch) -> None:
         """(Re)build the target's rollup pyramid + gap-split intervals for a just-synced
         epoch. Only this in-process transport offers it: the gRPC transport has no
-        counterpart (the wire carries no final flag)."""
+        counterpart (the wire carries no final flag); a hub schedules the same
+        rebuild itself when its synced epochs go idle or grow (RollupScheduler)."""
         self.target.finalize_rollups(source, epoch)

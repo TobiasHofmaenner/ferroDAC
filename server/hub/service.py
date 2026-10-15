@@ -458,8 +458,12 @@ class StoreServicer(rpc.StoreServicer):
     With no store (a live-only hub) the read RPCs answer empty and the sync RPCs
     (GetSyncState, PushChunk) abort FAILED_PRECONDITION."""
 
-    def __init__(self, store):
+    ``rollups`` (a hub.rollups.RollupScheduler, or None) is told of every
+    accepted push, so the hub finalizes what it was synced."""
+
+    def __init__(self, store, rollups=None):
         self.store = store
+        self.rollups = rollups
 
     @staticmethod
     async def _run(fn):
@@ -481,7 +485,8 @@ class StoreServicer(rpc.StoreServicer):
         n. A stale offset aborts ABORTED (the detail names the n the epoch
         holds); a malformed or refused chunk aborts INVALID_ARGUMENT. Nothing
         is appended in either case. A hub without a store aborts
-        FAILED_PRECONDITION."""
+        FAILED_PRECONDITION. An accepted chunk is noted with the rollup
+        scheduler, which finalizes the epoch later (hub.rollups)."""
         if self.store is None:
             await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_STORE)
         # Imported here, not at module level: only a hub with a store needs the
@@ -505,6 +510,8 @@ class StoreServicer(rpc.StoreServicer):
             log.warning("sync: refused a chunk for %s/%s: %s", request.source,
                         request.epoch, exc)
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        if self.rollups is not None:
+            self.rollups.note_push(request.source, request.epoch)
         return pb.ChunkAck(n=n)
 
     async def ListSources(self, request, context):  # noqa: N802
