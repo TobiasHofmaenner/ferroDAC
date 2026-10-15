@@ -22,6 +22,11 @@ from ferrodac.vision.ocr import _whitelist_filter
     ("\uff11\uff12\uff13", 123.0),            # fullwidth 123
     ("+1.00E+03 mbar", 1000.0),
     ("23.4 C", 23.4),
+    ("25.0 sec", 25.0),                       # a unit's e is not an exponent
+    ("25.0sec", 25.0),
+    ("70 eV", 70.0),
+    ("23.4 degC", 23.4),
+    ("1e3", 1000.0),
     ("1,5", 1.5),
     (".5", 0.5),
     ("5.", 5.0),
@@ -34,6 +39,9 @@ def test_parse_accepts(text, expected):
 
 @pytest.mark.parametrize("text", [
     "12 34", "1.2-5", "1.2E-", "1,234", "12.3.4", "1.2,3", "", "OL", "--",
+    "1.2E", "7e",                             # an exponent glued on, nothing after it
+    "E-01", "E5",                             # an error code, not -1 / 5
+    "10\u2075", "2.5\u00d710\u2075",        # superscript digits never fuse (105)
 ])
 def test_parse_rejects(text):
     value, reason = D.parse_number(text)          # decimal='auto'
@@ -80,10 +88,20 @@ def test_detector_reads_typographic_minus_through_the_engine_filter():
 
 
 def test_superscript_unit_exponent_fails_safe():
-    """NFKC turns a unit's superscript digit into an ASCII one ('m\u00b3' -> 'm3'), so
+    """A unit's superscript digit is split off as an ASCII one ('m\u00b3' -> 'm 3'), so
     the read fails instead of guessing which digits belong to the value."""
     value, reason = D.parse_number(_whitelist_filter("12.5 m\u00b3", _FLOAT))
     assert value is None and reason
+
+
+def test_unit_e_through_the_engine_filter():
+    """The float preset keeps e/E for exponents, so the DNN engine's filter turns
+    '25.0 sec' into '25.0 e': that lone e is a unit letter, not a broken exponent."""
+    assert _whitelist_filter("25.0 sec", _FLOAT) == "25.0 e"
+    assert D.parse_number(_whitelist_filter("25.0 sec", _FLOAT)) == (25.0, "")
+    assert D.parse_number(_whitelist_filter("70 eV", _FLOAT)) == (70.0, "")
+    assert D.parse_number(_whitelist_filter("1.2E-5", _FLOAT)) == (1.2e-5, "")
+    assert D.parse_number(_whitelist_filter("1.2E", _FLOAT))[1] == "broken exponent"
 
 
 def test_whitelist_filter_without_whitelist_keeps_the_text():

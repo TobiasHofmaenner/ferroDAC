@@ -24,6 +24,11 @@ from .ocr import get_engine, normalize_ocr_text, preprocess
 _NUM_TOKEN_RE = re.compile(r"[-+]?(?:\d+(?:[.,]\d+)*[.,]?|[.,]\d+)(?:[eE][-+]?\d+)?")
 _STRAY_RE = re.compile(r"[0-9.,+\-]")          # a numeric char outside the token
 _EXP_TAIL_RE = re.compile(r"\s*[eE]")          # '1.2E-' / '1.2 E-5': a broken exponent
+# An e/E that is a unit letter, not an exponent: not glued to a digit/separator
+# before it, and no (signed) digit after it. '25.0 sec' -> '25.0 s c', '70 eV' ->
+# '70  V'; '1.2E-5' and '1e3' keep theirs; '1.2E' (glued, nothing after) stays and
+# is refused as a broken exponent.
+_UNIT_E_RE = re.compile(r"(?<![0-9.,])[eE](?![-+]?\d)")
 _TRUE = ("1", "on", "true", "yes", "hi", "high")
 _FALSE = ("0", "off", "false", "no", "lo", "low")
 
@@ -86,15 +91,17 @@ def parse_number(text: str, decimal: str = "auto"):
     The text is normalised by ``ocr.normalize_ocr_text`` (NFKC: fullwidth digits /
     points; minus look-alikes become '-'), the same step the engine whitelist filter
     runs first. It must hold exactly ONE number (spaces split numbers, they are never
-    deleted); unit letters and spaces around it are fine, but a stray digit, sign or
-    separator, or a broken exponent ('1.2E-'), rejects the read rather than reading a
+    deleted); unit letters and spaces around it are fine (an e/E that is not an
+    exponent, as in 'sec', 'eV' or 'degC', is a unit letter), but a stray digit, sign
+    or separator, a broken exponent ('1.2E-', '1.2E') or an exponent marker before
+    the number ('E-01', an error code) rejects the read rather than reading a
     fragment of it. ``decimal`` is the decimal separator: '.' (',' only as thousands
     groups), ',' (the mirror image) or 'auto' — one separator at most; a lone ',' is
     the decimal unless exactly three digits follow it (then it is ambiguous).
     """
     if decimal not in DECIMAL_MODES:
         raise ValueError(f"decimal must be one of {DECIMAL_MODES}, not {decimal!r}")
-    t = normalize_ocr_text(text or "")
+    t = _UNIT_E_RE.sub(" ", normalize_ocr_text(text or ""))
     if not t.strip():
         return None, "no text"
     tokens = list(_NUM_TOKEN_RE.finditer(t))
@@ -106,6 +113,8 @@ def parse_number(text: str, decimal: str = "auto"):
     head, tail = t[:m.start()], t[m.end():]
     if _EXP_TAIL_RE.match(tail):
         return None, "broken exponent"
+    if head.rstrip()[-1:] in ("e", "E"):            # 'E-01': an error code, not -1
+        return None, "exponent marker before the number"
     for where, part in (("before", head), ("after", tail)):
         stray = _STRAY_RE.search(part)
         if stray:

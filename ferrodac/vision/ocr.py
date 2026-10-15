@@ -108,13 +108,24 @@ _DASHES = str.maketrans(dict.fromkeys(
     "\u2212\u2010\u2011\u2012\u2013\u2014\ufe63\uff0d", "-"))
 
 
+# super/subscript digits and signs: split off as ' ' + the ASCII char BEFORE NFKC
+# (which would fuse them into the number: '10\u2075' -> '105', 'm\u00b3' -> 'm3')
+_SCRIPTS = str.maketrans({c: " " + d for c, d in zip(
+    "\u2070\u00b9\u00b2\u00b3\u2074\u2075\u2076\u2077\u2078\u2079"
+    "\u2080\u2081\u2082\u2083\u2084\u2085\u2086\u2087\u2088\u2089"
+    "\u207a\u207b\u208a\u208b", "01234567890123456789+-+-", strict=True)})
+
+
 def normalize_ocr_text(text: str) -> str:
     """NFKC-normalise OCR text (fullwidth digits / points / commas become ASCII) and
     map minus / dash look-alikes to '-'. Shared by the whitelist filter and
     ``detector.parse_number`` so both see the same characters.
 
-    NFKC also turns super/subscript digits into ASCII ones: 'm\u00b3' becomes 'm3'."""
-    return unicodedata.normalize("NFKC", text).translate(_DASHES)
+    A super/subscript digit or sign is split off first, as a space plus the ASCII
+    character ('m\u00b3' becomes 'm 3', '10\u2075' becomes '10 5'), so it can
+    never fuse into the value: the read then fails to parse (a stray digit, or two
+    numbers) instead of publishing 105 for 10\u2075."""
+    return unicodedata.normalize("NFKC", text.translate(_SCRIPTS)).translate(_DASHES)
 
 
 def _whitelist_filter(text: str, whitelist: str) -> str:
@@ -125,9 +136,9 @@ def _whitelist_filter(text: str, whitelist: str) -> str:
     whitelist would otherwise blank: '\u221212.5' gives '-12.5', not '12.5'. Blanking
     (not deleting) keeps the pieces apart, so a read the whitelist cannot represent
     fails to parse instead of fusing into another number: '1.2E-5' under
-    '0123456789.-' gives '1.2 -5', not '1.2-5'. Side effect: a unit's superscript
-    digit becomes an ASCII one, so '12.5 m\u00b3' gives '12.5 3', which fails to
-    parse (two numbers) rather than reading 12.5.
+    '0123456789.-' gives '1.2 -5', not '1.2-5'. A unit's superscript digit is
+    split off as an ASCII one, so '12.5 m\u00b3' gives '12.5 3', which fails to
+    parse (a stray digit) rather than reading 12.5.
 
     With an empty whitelist (text / bool detectors) the text is only stripped, not
     normalised: those publish what the engine read."""
