@@ -6,7 +6,8 @@ crop the detector cut values into pieces ('N', '口', ['.2E-', '5', '1']) and lo
 minus signs, and a wrong read published at status 0. Now a detector reads in two
 steps: a recognition-only line read, gated on the engine's confidence (min_conf);
 only when that is refused, a detect read on a padded crop whose boxes are
-score-filtered and x-ordered, and kept only if it parses.
+score-filtered and x-ordered, refused when its text touches the ROI edge, and kept
+only if it parses.
 """
 
 import math
@@ -26,7 +27,11 @@ from ferrodac.vision import ocr  # noqa: E402
 
 
 def _box(x, y, w=30, h=30):
-    """A RapidOCR box: four [x, y] corners, clockwise from the top left."""
+    """A RapidOCR box: four [x, y] corners, clockwise from the top left.
+
+    Detect-mode coordinates are in the padded image: for the default 40x100 frame
+    (upscaled to 96x240, pad 48) the crop is x 48..288, y 48..144. A box reaching
+    outside that is text touching the ROI edge, which the engine refuses."""
     return [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
 
 
@@ -89,48 +94,79 @@ def test_line_mode_is_rec_only(fake_general):
 
 
 def test_detect_mode_sorts_by_x_and_joins_numeric(fake_general):
-    fake_general(detect=[(50, 10, ".2E-", 0.9), (10, 10, "1", 0.95),
-                         (120, 10, "5", 0.97)])
+    fake_general(detect=[(100, 60, ".2E-", 0.9), (60, 60, "1", 0.95),
+                         (170, 60, "5", 0.97)])
     res = ocr.GeneralEngine().read(_frame(), _det(), mode="detect")
     assert res == ocr.OcrResult("1.2E-5", 0.9)
 
 
 def test_detect_mode_joins_text_with_spaces(fake_general):
-    fake_general(detect=[(80, 10, "ON", 0.9), (10, 10, "PUMP", 0.95)])
+    fake_general(detect=[(130, 60, "ON", 0.9), (60, 60, "PUMP", 0.95)])
     res = ocr.GeneralEngine().read(_frame(), _det(parse_as="text", whitelist=""),
                                    mode="detect")
     assert res == ocr.OcrResult("PUMP ON", 0.9)
 
 
 def test_detect_mode_drops_low_score_boxes(fake_general):
-    fake_general(detect=[(10, 10, "1", 0.95), (40, 10, "7", 0.3),
-                         (70, 10, "2", 0.97)])
+    fake_general(detect=[(60, 60, "1", 0.95), (90, 60, "7", 0.3),
+                         (120, 60, "2", 0.97)])
     res = ocr.GeneralEngine().read(_frame(), _det(), mode="detect")
     assert res == ocr.OcrResult("12", 0.95)
 
 
 def test_detect_mode_multiline_not_merged(fake_general):
     """Two lines (80 px apart, boxes 30 px tall) must not fuse into one number: x
-    order alone would join '12' and '34' into 1234 at status 0."""
+    order alone would join '12' and '34' into 1234 at status 0. The 200x200 frame
+    (no upscale, pad 100: crop x and y 100..300) holds both boxes inside the crop."""
     fake = fake_general(line=("1234", 0.5),                  # refused: low confidence
-                        detect=[(10, 10, "12", 0.99), (10, 90, "34", 0.99)])
-    det = _det()
-    value, text, status = det.read(_frame())
+                        detect=[(110, 110, "12", 0.99), (110, 190, "34", 0.99)])
+    det = _det(shape=(200, 200))
+    value, text, status = det.read(_frame(200, 200))
     assert math.isnan(value) and status == 1
     assert len(fake.calls) == 2
     assert det.last_reason.startswith("low confidence")     # the line read's reason
-    res = ocr.GeneralEngine().read(_frame(), _det(), mode="detect")
+    res = ocr.GeneralEngine().read(_frame(200, 200), _det(shape=(200, 200)),
+                                   mode="detect")
     assert res.text == "12 34"                               # (y, x) order, spaces
 
 
 def test_detect_mode_pads_crop(fake_general):
-    fake = fake_general(detect=[(10, 10, "5", 0.99)])
+    fake = fake_general(detect=[(60, 60, "5", 0.99)])
     ocr.GeneralEngine().read(_frame(40, 100), _det(), mode="detect")
     up_h, up_w = 96, 240                     # the h < 96 upscale: 40x100 -> 96x240
     pad = max(16, up_h // 2)
     (call,) = fake.calls
     assert call["shape"][:2] == (up_h + 2 * pad, up_w + 2 * pad)
     assert call["use_det"] is True
+
+
+@pytest.mark.parametrize("x, y", [(40, 60),      # left: x < 48
+                                  (270, 60),     # right: x + 30 > 288
+                                  (60, 30),      # top: y < 48
+                                  (60, 130)])    # bottom: y + 30 > 144
+def test_detect_mode_refuses_text_touching_roi_edge(fake_general, x, y):
+    """On a tight ROI the detector cuts a value into fragments; a fragment box that
+    reaches into the replicated pad band is text cut by the ROI edge. The whole detect
+    read is refused (not just that box: dropping it would fuse the rest), so the
+    refused line read stands, with its reason, at status 1."""
+    line = ("-0 75", 0.9)                        # refused: two numbers
+    reason = D.parse_number("-0 75")[1]
+    fake = fake_general(line=line, detect=[(x, y, "-0.75", 0.99)])
+    det = _det()
+    value, text, status = det.read(_frame())
+    assert math.isnan(value) and status == 1 and text == "-0 75"
+    assert len(fake.calls) == 2                              # the detect read ran
+    assert det.last_reason == reason and det.last_conf == 0.9
+    res = ocr.GeneralEngine().read(_frame(), _det(), mode="detect")
+    assert res == ocr.OcrResult("", None)
+    # the same box fully inside the crop is accepted
+    fake_general(line=line, detect=[(60, 60, "-0.75", 0.99)])
+    det = _det()
+    assert det.read(_frame()) == (-0.75, "-0.75", 0)
+    assert det.last_reason == "" and det.last_conf == 0.99
+    # a box dropped for its low score is not looked at
+    fake_general(line=line, detect=[(60, 60, "-0.75", 0.99), (x, y, "7", 0.3)])
+    assert _det().read(_frame()) == (-0.75, "-0.75", 0)
 
 
 def test_low_confidence_fails_status_1(fake_general):
@@ -145,8 +181,8 @@ def test_low_confidence_fails_status_1(fake_general):
 
 def test_line_parse_failure_falls_back_to_detect(fake_general):
     fake = fake_general(line=("1.26-5", 0.83),
-                        detect=[(10, 10, "1", 0.95), (50, 10, ".2E-", 0.9),
-                                (120, 10, "5", 0.97)])
+                        detect=[(60, 60, "1", 0.95), (100, 60, ".2E-", 0.9),
+                                (170, 60, "5", 0.97)])
     det = _det()
     value, text, status = det.read(_frame())
     assert (value, text, status) == (1.2e-5, "1.2E-5", 0)

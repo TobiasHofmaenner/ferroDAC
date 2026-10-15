@@ -215,7 +215,10 @@ class GeneralEngine(_Engine):
     angle classification): on a tight single-value ROI that reads every character,
     where the detector cuts the value into pieces and drops minus signs.
     ``mode='detect'`` pads the crop and runs the full pipeline, for a loose ROI; its
-    boxes below ``det.min_conf`` are dropped, the rest joined in reading order.
+    boxes below ``det.min_conf`` are dropped, the rest joined in reading order. A
+    detect read whose text touches the ROI edge (a kept box reaching into the pad)
+    is refused as a whole: on a tight ROI those boxes are fragments of a value the
+    detector cut apart, and joining the rest would publish a wrong number.
 
     One model instance is shared by every detector and thread (the CV runner's pool
     and the dialog): it is built lazily, once, under ``_lock``; a failed build is
@@ -300,19 +303,27 @@ class GeneralEngine(_Engine):
         if h < 96:                              # DNN likes a reasonable height
             f = 96.0 / max(h, 1)
             img = cv2.resize(img, None, fx=f, fy=f, interpolation=cv2.INTER_CUBIC)
+        h_up, w_up = img.shape[:2]
         # the text detector needs a margin round the text: on a tight crop it cuts
         # the value into pieces
-        pad = max(16, img.shape[0] // 2)
+        pad = max(16, h_up // 2)
         img = cv2.copyMakeBorder(img, pad, pad, pad, pad, cv2.BORDER_REPLICATE)
         res = self._run(img, use_det=True, use_cls=True, use_rec=True)
         boxes = []                              # (centre y, min x, height, text, score)
+        edge = False                            # a kept box reaches into the pad
         for box, text, score in res or ():
             if float(score) < det.min_conf:
                 continue
+            xs = [float(p[0]) for p in box]
             ys = [float(p[1]) for p in box]
-            boxes.append((sum(ys) / len(ys), min(float(p[0]) for p in box),
-                          max(ys) - min(ys), str(text), float(score)))
-        if not boxes:
+            edge = edge or (min(xs) < pad or min(ys) < pad
+                            or max(xs) > pad + w_up or max(ys) > pad + h_up)
+            boxes.append((sum(ys) / len(ys), min(xs), max(ys) - min(ys),
+                          str(text), float(score)))
+        if not boxes or edge:
+            # text touching the ROI edge: on a tight crop these boxes are fragments
+            # of the value, and dropping only them would fuse the rest into a wrong
+            # number. Refuse the whole read (the line read's refusal stands)
             return "", None, img
         conf = min(b[4] for b in boxes)
         cys = [b[0] for b in boxes]
