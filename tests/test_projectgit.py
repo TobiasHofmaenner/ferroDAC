@@ -53,7 +53,7 @@ def test_projectrepo_push_pull(tmp_path):
     assert ok, msg
 
     b = str(tmp_path / "b")                               # a second checkout of the remote
-    ProjectRepo.clone(str(bare), b)
+    ProjectRepo.clone(str(bare), b, allow_local=True)    # a local path: opt in
     rb = ProjectRepo(b)
     (tmp_path / "b" / "g.txt").write_text("two\n")
     assert rb.commit("second")
@@ -195,7 +195,7 @@ def _diverged(tmp_path, a_edit, b_edit):
     ra.set_remote(str(bare))
     assert ra.push()[0]
     b = tmp_path / "b"
-    ProjectRepo.clone(str(bare), str(b))
+    ProjectRepo.clone(str(bare), str(b), allow_local=True)
     rb = ProjectRepo(str(b))
     name, content, msg = b_edit
     (b / name).write_text(content)
@@ -577,7 +577,7 @@ def test_pull_after_remote_untrack_keeps_local_working_json(tmp_path, git_isolat
     ra.set_remote(str(bare))
     assert ra.push()[0]
     b = tmp_path / "b"
-    ProjectRepo.clone(str(bare), str(b))
+    ProjectRepo.clone(str(bare), str(b), allow_local=True)
     rb = ProjectRepo(str(b))
     assert rb.commit("Edited documents"), rb.last_error   # untracks working.json
     assert "working.json" not in _tracked(b)
@@ -589,3 +589,125 @@ def test_pull_after_remote_untrack_keeps_local_working_json(tmp_path, git_isolat
     assert "working.json" not in _tracked(a)
     assert "Stop versioning per-machine files" in [h["message"] for h in ra.log()]
     assert ra.in_conflict() is False and not ra.is_dirty()
+
+
+# -- remote-URL hygiene (HY-2): no option/helper URLs, '--' before every URL ----------
+
+_REJECTED_ALWAYS = ["--upload-pack=x", "-u", "ext::sh -c x", "fd::3",
+                    "ssh://-oProxyCommand=x/y", "ssh://-oProxyCommand=x@h/y",
+                    "https://", "", "a\nb", "https://h/o\r.git", "/srv/r\0.git",
+                    "git://h/o/r.git",
+                    # git percent-decodes ssh-family URLs before it parses the host
+                    "ssh://%2DoProxyCommand=x/y", "git+ssh://%2Do@h/y",
+                    # git's helper/scheme names may start with a digit
+                    "0x::foo", "9p::x", "1ext::sh -c x", "0x://foo",
+                    "ssh://h%0A/y", "ssh://g%00@h/y",
+                    # git strips the [IPv6] brackets from the decoded host, and
+                    # reads '[host]:path' as scp-like with the bracketed host
+                    "ssh://%5B-oProxyCommand=x%5D/y",
+                    "git+ssh://%5B-oProxyCommand=x%5D:22/y",
+                    "ssh://%5B%2DoProxyCommand=x%5D/y",
+                    "ssh://%5B-oProxyCommand=x%5D@h/y",
+                    "[-oProxyCommand=x]:path"]
+
+
+def test_check_remote_url_strict_accepts_network_forms():
+    from ferrodac.core.wirecheck import check_remote_url
+    for url in ("https://h/o/r.git", "http://h:3000/o/r.git", "ssh://git@h:22/o/r.git",
+                "git@h:o/r.git", "git+ssh://git@h/o/r.git", "ssh+git://h/o/r.git",
+                "HTTPS://git.example.com/o/r.git", "gitea.local:o/r.git",
+                "192.168.1.10:o/r.git", "git@10.0.0.5:o/r.git",
+                "ssh://git@h/o%20r.git",
+                "ssh://[::1]/y", "ssh://git@[::1]:22/y"):
+        assert check_remote_url(url) == url
+        assert check_remote_url(url, allow_local=True) == url
+
+
+@pytest.mark.parametrize("url", _REJECTED_ALWAYS)
+def test_check_remote_url_rejects_option_and_helper_forms(url):
+    from ferrodac.core.wirecheck import check_remote_url
+    with pytest.raises(ValueError):
+        check_remote_url(url)
+    with pytest.raises(ValueError):
+        check_remote_url(url, allow_local=True)
+
+
+def test_check_remote_url_local_paths_need_allow_local():
+    from ferrodac.core.wirecheck import check_remote_url
+    for url in ("/srv/r.git", "file:///srv/r.git", r"C:\r", "C:/repos/r.git",
+                "../sibling.git", r"\\nas\share\r.git"):
+        with pytest.raises(ValueError):
+            check_remote_url(url)
+        assert check_remote_url(url, allow_local=True) == url
+
+
+def test_clone_rejects_dash_url_without_running_git(tmp_path, monkeypatch):
+    """An option-shaped or helper URL is refused BEFORE any git runs — whatever the
+    installed git would make of it — and set_remote refuses it before creating a
+    repo."""
+    from ferrodac.core import projectgit
+    from ferrodac.core.projectgit import ProjectRepo
+
+    def no_git(*a, **k):
+        raise AssertionError(f"git ran: {a!r}")
+    monkeypatch.setattr(projectgit.subprocess, "run", no_git)
+    dest = tmp_path / "dest"
+    for url in ("--upload-pack=touch pwned", "ext::sh -c x"):
+        with pytest.raises(ValueError):
+            ProjectRepo.clone(url, str(dest))
+        with pytest.raises(ValueError):
+            ProjectRepo.clone(url, str(dest), allow_local=True)
+        with pytest.raises(ValueError):
+            ProjectRepo(str(tmp_path / "p")).set_remote(url)
+    with pytest.raises(ValueError):                     # strict: a local path is refused
+        ProjectRepo.clone(str(tmp_path / "remote.git"), str(dest))
+    assert not dest.exists() and not (tmp_path / "p").exists()
+
+
+def test_clone_and_set_remote_put_double_dash_before_url(tmp_path, monkeypatch):
+    """Every git argv that carries a URL has '--' before it (so no URL can be read as
+    an option, whatever the git version), and the URL still round-trips."""
+    from ferrodac.core import projectgit
+    from ferrodac.core.projectgit import ProjectRepo
+    real_run = subprocess.run
+    argvs = []
+
+    def recording_run(argv, *a, **k):
+        argvs.append(list(argv))
+        return real_run(argv, *a, **k)
+    monkeypatch.setattr(projectgit.subprocess, "run", recording_run)
+
+    def argv_with(*words):
+        hits = [a for a in argvs if all(w in a for w in words)]
+        assert hits, (words, argvs)
+        return hits[-1]
+
+    r = ProjectRepo(str(tmp_path / "p"))
+    url = "https://git.example.com/o/r.git"
+    r.set_remote(url)                                       # no origin yet → add
+    argv = argv_with("remote", "add", url)
+    assert "--" in argv and argv.index("--") < argv.index("origin") < argv.index(url)
+    assert r.remote_url() == url
+
+    url2 = "ssh://git@git.example.com:22/o/r.git"
+    r.set_remote(url2)                                      # origin exists → set-url
+    argv = argv_with("remote", "set-url", url2)
+    assert "--" in argv and argv.index("--") < argv.index("origin") < argv.index(url2)
+    assert r.remote_url() == url2
+
+    subprocess.run(["git", "-C", str(tmp_path / "p"), "remote", "set-url", "origin",
+                    "https://u:TOKEN@git.example.com/o/r.git"], check=True)
+    assert r.sanitize_origin() is True                      # self-heal also uses '--'
+    clean = "https://git.example.com/o/r.git"
+    argv = argv_with("remote", "set-url", clean)
+    assert "--" in argv and argv.index("--") < argv.index("origin") < argv.index(clean)
+    assert r.remote_url() == clean
+
+    bare = tmp_path / "remote.git"
+    real_run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    dest = str(tmp_path / "clone")
+    assert ProjectRepo.clone(str(bare), dest, allow_local=True) == dest
+    argv = argv_with("clone", str(bare))
+    assert argv.index("clone") < argv.index("--") < argv.index(str(bare)) \
+        < argv.index(dest)
+    assert ProjectRepo(dest).remote_url() == str(bare)

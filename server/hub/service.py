@@ -16,7 +16,7 @@ import uuid as _uuid
 
 import grpc
 
-from ferrodac.core.wirecheck import is_safe_id
+from ferrodac.core.wirecheck import check_remote_url, is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
@@ -280,6 +280,16 @@ class ProjectsServicer(rpc.ProjectsServicer):
         project = request.project
         if not is_safe_id(project.id):           # refuse BEFORE provisioning a repo for it
             return pb.ProjectAck(ok=False, detail="invalid project id")
+        # A shared record may only carry a network remote (http(s), ssh, scp-like):
+        # every member clones it. Blank anything else (an option-shaped or
+        # '<transport>::' URL, a local/NAS path, git://) from any client, old ones
+        # included — with Gitea on, the blank is provisioned just below.
+        if project.git_remote:
+            try:
+                check_remote_url(project.git_remote)
+            except ValueError as exc:
+                log.warning("project %r: dropped its git_remote (%s)", project.id, exc)
+                project.git_remote = ""
         # Provision the git repo (blocking Gitea HTTP, up to ~45 s) OFF the event loop
         # — otherwise one first-time share stalls every live stream on the hub. Only
         # the FIRST publish of a project with no remote provisions; then git_remote is

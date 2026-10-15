@@ -194,7 +194,11 @@ class ExtensionManager:
 
     def clone(self, url: str, ref: str = None):
         """Clone (or fetch+update) a repo into the extensions dir and check out a
-        pinned ref. Returns (clone_dir, resolved_commit_sha)."""
+        pinned ref. Returns (clone_dir, resolved_commit_sha). The URL follows `--`
+        in the clone argv, and a ref starting with '-' (which git would read as an
+        option) is refused before any git runs."""
+        if ref and ref.startswith("-"):
+            raise ExtensionError(f"invalid ref {ref!r} (starts with '-')")
         dest = os.path.join(self.root, "clones", _repo_name(url))
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         if os.path.isdir(os.path.join(dest, ".git")):
@@ -202,7 +206,7 @@ class ExtensionManager:
         else:
             if os.path.exists(dest):
                 shutil.rmtree(dest, ignore_errors=True)
-            self._git(["clone", url, dest])
+            self._git(["clone", "--", url, dest])
         if ref:
             self._git(["checkout", ref], cwd=dest)
         sha = self._git(["rev-parse", "HEAD"], cwd=dest).strip()

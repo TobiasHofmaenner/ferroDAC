@@ -28,6 +28,8 @@ import subprocess
 import time
 import uuid
 
+from .wirecheck import check_remote_url
+
 log = logging.getLogger(__name__)
 
 _FMT = "%H%x1f%an%x1f%at%x1f%s"          # sha, author, unix-time, subject (US-separated)
@@ -346,17 +348,23 @@ class ProjectRepo:
         out = self._git("remote", "get-url", "origin", check=False)
         return out.stdout.strip() if out.returncode == 0 else ""
 
-    def set_remote(self, url: str) -> None:
+    def set_remote(self, url: str, allow_local: bool = True) -> None:
         """Point 'origin' at a git URL. Any embedded `user:token@` credential is
         STRIPPED before it touches .git/config — we never store secrets on disk; the
         hub credential is injected ephemerally at push/pull time instead. (SSH URLs
-        and bare HTTPS pass through unchanged.)"""
-        url = strip_credentials(url)
+        and bare HTTPS pass through unchanged.)
+
+        The URL is checked first (wirecheck.check_remote_url): an option-shaped or
+        `<transport>::` URL raises ValueError before any git runs or a repo is
+        created. `allow_local` (default True, for a remote the user typed) also
+        admits local paths and file://; pass False for a hub-supplied URL. The URL
+        follows `--` in git's argv, so git can never read it as an option."""
+        url = check_remote_url(strip_credentials(url), allow_local=allow_local)
         self.init()
         if self.remote_url():
-            self._git("remote", "set-url", "origin", url)
+            self._git("remote", "set-url", "--", "origin", url)
         else:
-            self._git("remote", "add", "origin", url)
+            self._git("remote", "add", "--", "origin", url)
 
     def sanitize_origin(self) -> bool:
         """Self-heal: if origin still carries an embedded credential (provisioned
@@ -365,7 +373,7 @@ class ProjectRepo:
         cur = self.remote_url()
         clean = strip_credentials(cur)
         if cur and clean != cur:
-            self._git("remote", "set-url", "origin", clean, check=False)
+            self._git("remote", "set-url", "--", "origin", clean, check=False)
             log.info("scrubbed an embedded credential from %s origin URL", self.path)
             return True
         return False
@@ -451,15 +459,20 @@ class ProjectRepo:
         return (r.returncode == 0, out or ok_msg)
 
     @staticmethod
-    def clone(url: str, dest: str, cred=None) -> str:
+    def clone(url: str, dest: str, cred=None, allow_local: bool = False) -> str:
         """Clone a git URL to dest (raises on failure). For 'check out a shared
         project'. `url` is stored credential-free in the new clone's config; `cred`
         (username, password), if given, authenticates this one clone ephemerally —
-        the token never lands in the clone's .git/config."""
-        url = strip_credentials(url)
+        the token never lands in the clone's .git/config.
+
+        The URL must pass wirecheck.check_remote_url (ValueError, and no git runs,
+        if not): by default only network forms (http(s), ssh, scp-like), as a
+        shared record's URL must be; `allow_local` also admits local paths and
+        file://. URL and dest follow `--`, so neither can be read as an option."""
+        url = check_remote_url(strip_credentials(url), allow_local=allow_local)
         cargs, cenv = _credential_helper(cred)
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **cenv}
-        r = subprocess.run(["git", *cargs, "clone", url, dest],
+        r = subprocess.run(["git", *cargs, "clone", "--", url, dest],
                            capture_output=True, text=True, env=env, timeout=300)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or r.stdout or "clone failed").strip())

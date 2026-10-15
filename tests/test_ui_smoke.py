@@ -27,6 +27,16 @@ def _wait_tasks(w, qapp, timeout=10.0):
     qapp.processEvents()
 
 
+def _alias_remote(monkeypatch, bare, alias="https://git.example.com/o/shared.git"):
+    """A hub-supplied git remote must be a network URL (HY-2), so hand out `alias`
+    and have every git this process starts fetch/push it from the local bare repo
+    instead (url.<bare>.insteadOf, via git's GIT_CONFIG_* environment)."""
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.{bare}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", alias)
+    return alias
+
+
 def _process_until(qapp, cond, timeout=3.0):
     """Pump the event loop until cond() is true (or timeout). The reliable way to await a
     deferred ``QTimer.singleShot(0, …)`` — a SINGLE processEvents() can miss a 0-ms timer whose
@@ -1408,7 +1418,7 @@ def test_collab_recognises_cloned_hub_project(qapp, tmp_path, make_window):
 
 
 @pytest.mark.ui
-def test_push_on_share(qapp, tmp_path, make_window):
+def test_push_on_share(qapp, tmp_path, monkeypatch, make_window):
     """Sharing commits + (once the hub provisions a repo) pushes the project's content,
     so a collaborator clones the real thing — not an empty repo."""
     import os
@@ -1432,7 +1442,7 @@ def test_push_on_share(qapp, tmp_path, make_window):
 
         # the hub provisions the repo + echoes the record back with the git_remote
         rec2 = dict(pushed[-1])
-        rec2["git_remote"] = str(bare)
+        rec2["git_remote"] = _alias_remote(monkeypatch, bare)
         w._project_mgr.apply_hub_record(rec2)
         w._on_hub_projects_changed()                       # → push the queued content
         _wait_tasks(w, qapp)                                # push runs in the background
@@ -1463,10 +1473,11 @@ def test_clone_hub_project(qapp, tmp_path, monkeypatch, make_window):
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
         rs.set_remote(str(bare))
         assert rs.push()[0]
-        # a hub record (same id) pointing at the shared repo
+        # a hub record (same id) pointing at the shared repo (by a network URL)
         w._project_mgr.apply_hub_record(
             {"id": sid, "name": "Shared", "version": 1, "sources": [], "windows": [],
-             "layouts": {}, "deleted": False, "git_remote": str(bare)})
+             "layouts": {}, "deleted": False,
+             "git_remote": _alias_remote(monkeypatch, bare)})
         # clone it (the folder picker is monkeypatched to a temp parent)
         parent = tmp_path / "checkouts"
         parent.mkdir()

@@ -1789,7 +1789,9 @@ class MainWindow(QMainWindow):
             self._pending_share.pop(pid, None)
 
             def work(repo, url=url, pid=pid):             # worker thread, queued per repo
-                repo.set_remote(url)                      # credential-free origin
+                # credential-free origin; a hub-supplied URL must be a network
+                # form (ValueError → on_error below otherwise)
+                repo.set_remote(url, allow_local=False)
                 cred = self.hub.git_credential(pid)       # ephemeral (url, user, pass)
                 creds = (cred[1], cred[2]) if cred else None
                 return repo.push(creds)                   # token injected for this push only
@@ -1839,7 +1841,9 @@ class MainWindow(QMainWindow):
         def clone_work(ctx, pid=pid, url=url, dest=dest):
             cred = self.hub.git_credential(pid)           # ephemeral (url, user, pass)
             creds = (cred[1], cred[2]) if cred else None
-            return ProjectRepo.clone(url, dest, creds)    # token injected for this clone only
+            # token injected for this clone only; the record's URL must be a network
+            # form (clone's strict default) — else ValueError → "Clone failed"
+            return ProjectRepo.clone(url, dest, creds)
 
         self._tasks.run(
             clone_work,

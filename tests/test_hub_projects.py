@@ -217,3 +217,35 @@ def test_hub_git_credential_only_for_known_provisioned_projects(tmp_path):
     hub2 = Hub(projects_dir=str(tmp_path / "q"), gitea=None)
     hub2.publish_project(_rec("P2", "Proj", version=1))
     assert hub2.git_credential("P2") is None
+
+
+def test_publish_blanks_unsafe_git_remote(tmp_path):
+    """PublishProject only stores a network git remote (http(s)/ssh/scp-like): an
+    option, <helper>:: or local-path remote from any client is blanked before it is
+    stored or fanned out — and with Gitea on, the blank is provisioned instead."""
+    import asyncio
+    from hub.service import ProjectsServicer
+
+    def publish(svc, pid, remote):
+        rec = _rec(pid, "Proj", version=1, git_remote=remote)
+        ack = asyncio.run(svc.PublishProject(pb.PublishProjectRequest(project=rec), None))
+        assert ack.ok
+        return svc.hub._projects[pid].git_remote
+
+    native = ProjectsServicer(Hub(projects_dir=str(tmp_path / "n"), gitea=None))
+    assert publish(native, "A", "ext::sh -c touch% /tmp/pwned") == ""
+    assert publish(native, "B", "--upload-pack=touch /tmp/pwned") == ""
+    assert publish(native, "C", "/srv/nas/r.git") == ""          # local: never shared
+    assert publish(native, "D", "git://h/o/r.git") == ""
+    assert publish(native, "G", "ssh://%2DoProxyCommand=x/y") == ""  # git decodes it
+    assert publish(native, "H", "ssh://%5B-oProxyCommand=x%5D/y") == ""  # ...and unbrackets
+    assert publish(native, "E", "https://github.com/o/r.git") == \
+        "https://github.com/o/r.git"                             # a network remote stays
+    assert publish(native, "F", "git@github.com:o/r.git") == "git@github.com:o/r.git"
+    assert Project(os.path.join(str(tmp_path / "n"), "A")).git_remote == ""
+
+    gitea = _FakeGitea()
+    provisioned = ProjectsServicer(Hub(projects_dir=str(tmp_path / "g"), gitea=gitea))
+    assert publish(provisioned, "P1", "ext::sh -c x") == "https://git/P1.git"
+    assert publish(provisioned, "P2", "https://h/o/r.git") == "https://h/o/r.git"
+    assert gitea.calls == ["P1"]                                 # kept remote: no provision
