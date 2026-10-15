@@ -524,7 +524,39 @@ function scheduleMaterialise() {
 }
 
 function enterCollab(shouldSeed, seedText, actor) {
-  if (collabActive) return;
+  if (collabActive) {
+    // A re-join (the hub sends a DocSeed on every join, so after each reconnect):
+    // keep the live session and push the FULL state. As the baseline if the hub
+    // picked this view to seed (a restarted hub with no baseline, which would
+    // otherwise take our next keystroke for one), else as a healing update that
+    // carries every edit made while offline (idempotent in Yjs).
+    // A view picked to seed while it still awaits its initial state (the hub
+    // re-designated it after the seeder left the room cold, or a restarted hub has
+    // no baseline blob) has no document yet: seed it first, like a fresh seeder
+    // (this view's local text over the server's; lastSynced, as the editor was
+    // cleared on entry and nothing materialised since), so the baseline it pushes is the
+    // document and not an empty Yjs update. That seed goes up only inside the full
+    // state below ("reseed" origin: the update handler does not send it again).
+    // A doc with no Yjs history at all (an empty .md and an empty seed text, or a
+    // waiting view that received nothing yet) pushes NOTHING: its state would be
+    // the empty update b'\x00\x00', which the hub would persist as the baseline (and
+    // count the room seeded for good) or log as an incremental (blocking cold
+    // re-seeding and eviction). An empty seeder thus stays the hub's pending seeder,
+    // like a fresh seeder whose empty seed emits nothing; its first edit is the
+    // baseline.
+    // The relay drops what was queued offline, so also re-materialise: a dropped
+    // .md snapshot is re-sent (the hub honours only the leader's).
+    if (shouldSeed && !collabReady && ydoc) {
+      const ytext = ydoc.getText("md");
+      if (ytext.length === 0)
+        ydoc.transact(() => ytext.insert(0, lastSynced || seedText || ""), "reseed");
+      collabReady = true;
+    }
+    if (ydoc && bridge && ydoc.store.clients.size > 0)
+      bridge.collabSendUpdate(b64encode(Y.encodeStateAsUpdate(ydoc)), !!shouldSeed);
+    scheduleMaterialise();
+    return;
+  }
   actorName = actor || "editor";
   // The seeder establishes the shared doc. Prefer THIS view's current text (the
   // local .md the user is looking at) over the server's — on the FIRST ever
@@ -535,6 +567,7 @@ function enterCollab(shouldSeed, seedText, actor) {
   const ytext = ydoc.getText("md");
   ydoc.on("update", (u, origin) => {
     updatesSinceCompact++;                             // local AND remote → checkpoint
+    if (origin === "reseed") return;                   // sent as the full state instead
     if (origin !== "remote" && bridge)
       bridge.collabSendUpdate(b64encode(u), false);   // local edit → up
     else if (origin === "remote")

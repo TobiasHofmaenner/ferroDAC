@@ -355,3 +355,167 @@ def test_set_devices_skips_unconvertible_descriptor(monkeypatch, caplog):
     ag.set_devices([_desc(uuid="u1"), _desc(uuid="bad"), _desc(uuid="u3", name="C")])
     errs = [r for r in caplog.records if r.name == "hub.agent" and r.levelname == "ERROR"]
     assert len(errs) == 1                                 # …per episode, not per call
+
+
+# -- docs relay across a reconnect (HY-11) -----------------------------------
+#
+# HubDocSync's out-queue used to be ONE queue for the client's whole life. After a
+# reconnect the dead session's request generator was still parked on it, so it
+# took the first message meant for the new session (lost) and could take stop()'s
+# sentinel too. Each session now owns a fresh queue its generator is pinned to.
+
+_DOC = "p1::a.md"
+
+
+def _free_addr() -> str:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return f"127.0.0.1:{port}"
+
+
+async def _until(pred, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        await asyncio.sleep(0.05)
+    return bool(pred())
+
+
+def _across_hub_restart(tmp_path, after):
+    """Alice and Bob share a doc room on an in-process hub; the hub is restarted on
+    the same port; once both have reconnected and re-joined the room on the new
+    hub, ``await after(alice, bob, bob_updates)`` runs and its result is returned.
+    Both clients and the hub are torn down afterwards."""
+    import base64
+
+    from ferrodac.net.docs import HubDocSync
+    from hub.core import Hub
+    from hub.main import build_server
+
+    addr = _free_addr()
+    (tmp_path / "p1" / "docs").mkdir(parents=True)
+    (tmp_path / "p1" / "docs" / "a.md").write_text("x", encoding="utf-8")
+    a_states, b_states, a_seeds, b_seeds, b_updates = [], [], [], [], []
+    a = HubDocSync(addr, agent_id="alice",
+                   on_seed=lambda d, s, t: a_seeds.append(s),
+                   on_state=lambda c, d: a_states.append(c))
+    b = HubDocSync(addr, agent_id="bob",
+                   on_seed=lambda d, s, t: b_seeds.append(s),
+                   on_update=lambda d, u: b_updates.append(base64.b64decode(u)),
+                   on_state=lambda c, d: b_states.append(c))
+
+    async def serve():
+        hub = Hub(projects_dir=str(tmp_path))
+        srv, _ = build_server(hub=hub)
+        srv.add_insecure_port(addr)
+        await srv.start()
+        return srv, hub
+
+    async def scenario():
+        srv, _ = await serve()
+        srv2 = None
+        try:
+            a.start()
+            b.start()
+            a.join(_DOC, actor="alice")
+            assert await _until(lambda: a_seeds, 10), "alice never got a DocSeed"
+            b.join(_DOC, actor="bob")
+            assert await _until(lambda: b_seeds, 10), "bob never got a DocSeed"
+            a.send_update(_DOC, base64.b64encode(b"PRE").decode())
+            assert await _until(lambda: b"PRE" in b_updates, 5), \
+                "no fan-out before the restart"
+
+            await srv.stop(grace=None)                  # the hub goes away …
+            assert await _until(lambda: False in a_states and False in b_states, 10), \
+                "the clients never noticed the hub going away"
+            n_a, n_b = a_states.count(True), len(b_seeds)
+            srv2, hub2 = await serve()                  # … and comes back, same port
+
+            def rejoined():
+                room = hub2._rooms.get(_DOC)
+                return (room is not None and len(room.members) == 2
+                        and a_states.count(True) > n_a and len(b_seeds) > n_b)
+            assert await _until(rejoined, 15), "the clients did not re-join the room"
+            await asyncio.sleep(0.3)                    # let bob's replay land
+            return await after(a, b, b_updates)
+        finally:
+            await asyncio.to_thread(a.stop)
+            await asyncio.to_thread(b.stop)
+            if srv2 is not None:
+                await srv2.stop(grace=None)
+
+    return asyncio.run(scenario())
+
+
+@pytest.mark.integration
+def test_docsync_first_update_after_hub_restart_is_delivered(tmp_path):
+    """The FIRST update after a reconnect must reach the peer: the dead session's
+    generator, still parked on a shared out-queue, used to swallow it (bob got
+    only POST1 and POST2)."""
+    import base64
+
+    async def after(a, b, b_updates):
+        for i in range(3):
+            a.send_update(_DOC, base64.b64encode(f"POST{i}".encode()).decode())
+
+        def posts():
+            return [u for u in b_updates if u.startswith(b"POST")]
+        await _until(lambda: len(posts()) >= 3, 5)
+        return posts()
+
+    got = _across_hub_restart(tmp_path, after)
+    assert got == [b"POST0", b"POST1", b"POST2"], f"bob received {got}"
+
+
+@pytest.mark.integration
+def test_docsync_stop_after_reconnect_is_prompt(tmp_path):
+    """stop() after a reconnect ends the LIVE session at once: its sentinel goes to
+    the live session's own queue, not to the dead session's parked generator."""
+    async def after(a, b, b_updates):
+        worker = a._thread
+        t = time.monotonic()
+        await asyncio.to_thread(a.stop)
+        elapsed = time.monotonic() - t
+        alive = worker.is_alive()
+        worker.join(timeout=10)                     # don't leak it into later tests
+        return elapsed, alive
+
+    elapsed, alive = _across_hub_restart(tmp_path, after)
+    assert elapsed < 1.0, f"stop() after a reconnect took {elapsed:.2f} s"
+    assert not alive, "stop() returned with the worker thread still running"
+
+
+def test_docsync_stop_against_silent_hub_is_prompt():
+    """A hub that accepts TCP but never speaks HTTP/2 leaves the Docs session call
+    blocked: stop() must still return at once with the worker gone."""
+    from ferrodac.net.docs import HubDocSync
+
+    in_session = threading.Event()
+
+    class DocSync(HubDocSync):
+        async def _run_session(self, ch):
+            in_session.set()
+            await super()._run_session(ch)
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(16)                                    # TCP handshake, then silence
+    try:
+        c = DocSync("127.0.0.1:%d" % s.getsockname()[1], agent_id="t")
+        c.start()
+        worker = c._thread
+        assert in_session.wait(5), "session never started"
+        c.join(_DOC, actor="t")
+        time.sleep(0.3)                             # …blocked on the silent hub
+        t = time.monotonic()
+        c.stop()
+        elapsed = time.monotonic() - t
+        alive = worker.is_alive()
+        worker.join(timeout=30)
+    finally:
+        s.close()
+    assert elapsed < 1.0, f"stop() took {elapsed:.2f} s against a silent hub"
+    assert not alive, "stop() returned with the worker thread still running"

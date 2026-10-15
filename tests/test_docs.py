@@ -724,6 +724,142 @@ def test_collab_checkpoints_on_its_own_after_200_updates(qapp):
 
 
 @pytest.mark.ui
+def test_collab_reseed_while_active_resends_full_state(qapp):
+    """A re-join while collaborating (HY-11): after a reconnect the hub answers every
+    re-join with a DocSeed, and an active view must push its FULL state back: as the
+    baseline (compaction=True) when the hub picked it to seed (a restarted hub with no
+    baseline), else as a healing update (compaction=False). It used to ignore the
+    seed, so a restarted hub took the seeder's next keystroke for the baseline. The
+    live session itself is kept (no reset of the editor or the Yjs doc)."""
+    import base64
+
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "R.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("# rejoin\n")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        _wait_html(qapp, dv.view, "rejoin")
+        sent, snaps = [], []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.snapshotRequested.connect(snaps.append)
+        dv.bridge.collabSeed.emit(True, "", "a")         # first join: seed
+        assert _pump(qapp, lambda: bool(sent)), "seeder emitted no Yjs update"
+        dv.view.page().runJavaScript("window.__doc.insert(' more')")
+        assert _pump(qapp, lambda: len(sent) >= 2), "the edit emitted no update"
+        _pump(qapp, lambda: False, 1.5)                  # the edits' snapshot settles
+
+        for should_seed in (True, False):                # re-join: seeder, then warm
+            n, k = len(sent), len(snaps)
+            dv.bridge.collabSeed.emit(should_seed, "server text", "a")
+            assert _pump(qapp, lambda n=n: len(sent) > n), \
+                f"re-join (should_seed={should_seed}) re-sent nothing"
+            assert len(sent) == n + 1
+            u, c = sent[n]
+            assert c is should_seed, f"compaction={c} for should_seed={should_seed}"
+            full = base64.b64decode(u)
+            assert b"rejoin" in full and b" more" in full, \
+                "the re-sent update is not the full doc state"
+            # what the relay dropped offline includes the .md snapshot: re-sent
+            assert _pump(qapp, lambda k=k: len(snaps) > k, 5.0), \
+                "the re-join did not re-materialise the .md snapshot"
+            assert snaps[-1] == "# rejoin\n more"
+        text = _js(qapp, dv.view, "window.__doc.text()")
+        assert text == "# rejoin\n more", f"the re-join reset the live doc: {text!r}"
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("local, seeded", [
+    ("", "# server text\n"),        # an empty local view: the server's text seeds
+    ("# local\n", "# local\n"),     # local-first, like a fresh seeder
+])
+def test_collab_reseed_while_awaiting_state_seeds_first(qapp, local, seeded):
+    """A view that joined as a non-seeder and still awaits its initial state, then
+    is picked to seed (the hub re-designates it after the seeder left the room cold,
+    or a restarted hub has no baseline blob): it must build the doc first, like a
+    fresh seeder (local text over the server's), and only then push its full state
+    as the baseline. It used to push its EMPTY Yjs doc (b'\\x00\\x00') with
+    compaction=True, which the hub persisted as the room's baseline."""
+    import base64
+
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "S.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(local)
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        assert _pump(qapp, lambda: dv._js_ready), "the page never became ready"
+        if local:
+            _wait_html(qapp, dv.view, local.strip("# \n"))
+        sent, snaps = [], []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.snapshotRequested.connect(snaps.append)
+        dv.bridge.collabSeed.emit(False, "", "b")        # join: wait for a peer's state
+        _pump(qapp, lambda: False, 0.5)
+        assert sent == [], "a waiting non-seeder sent an update"
+
+        dv.bridge.collabSeed.emit(True, "# server text\n", "b")   # now picked to seed
+        assert _pump(qapp, lambda: bool(sent)), "the re-designated seeder sent nothing"
+        _pump(qapp, lambda: False, 1.5)        # the materialise (800 ms) settles too
+        assert len(sent) == 1, f"expected exactly one update, got {len(sent)}"
+        u, c = sent[0]
+        assert c is True, "the seed did not go up as the baseline (compaction)"
+        full = base64.b64decode(u)
+        assert full != b"\x00\x00", "the baseline is an empty Yjs doc"
+        assert seeded.encode() in full, \
+            f"the baseline does not hold the seeded text {seeded!r}"
+        assert _js(qapp, dv.view, "window.__doc.text()") == seeded
+        assert _pump(qapp, lambda: bool(snaps), 5.0), "no .md snapshot was materialised"
+        assert snaps[-1] == seeded
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("first, again, actor", [
+    (False, True, "b"),     # awaiting state, then picked to seed: nothing to seed
+    (True, True, "a"),      # an empty seeder re-joins as the seeder
+    (False, False, "b"),    # awaiting state, re-joins still awaiting
+])
+def test_collab_rejoin_with_empty_doc_sends_nothing(qapp, first, again, actor):
+    """An EMPTY doc (empty .md, empty seed text) has no Yjs history, so a re-join
+    must push nothing: its full state would be b'\\x00\\x00'. As a compaction the
+    hub persisted that as the room's baseline and then counted the room seeded for
+    good (later joiners never became ready, the room never re-seeded from the .md);
+    as an incremental it landed in the room log and blocked cold re-seeding and
+    eviction. With nothing sent, an empty seeder stays the hub's pending seeder and
+    its first real edit becomes the baseline."""
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "E.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        assert _pump(qapp, lambda: dv._js_ready), "the page never became ready"
+        sent = []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.collabSeed.emit(first, "", actor)      # join with an empty doc
+        _pump(qapp, lambda: False, 0.5)
+        dv.bridge.collabSeed.emit(again, "", actor)      # re-join, still empty
+        _pump(qapp, lambda: False, 1.5)
+        assert sent == [], f"an empty doc pushed {len(sent)} update(s): {sent!r}"
+        assert _js(qapp, dv.view, "window.__doc.text()") == ""
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
 def test_collab_local_fanout_and_seed(qapp):
     """Two local views sharing one controller (docked + popped-out window of the same
     doc): the hub treats the app as ONE member, so the controller must (a) seed a 2nd
