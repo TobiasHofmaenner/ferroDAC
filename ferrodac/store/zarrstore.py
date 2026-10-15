@@ -1284,11 +1284,51 @@ class ZarrStore:
             t, v = t[order], v[order]
         return t, v
 
+    @_locked
+    def count_raw(self, uuid, t0, t1) -> int:
+        """How many samples read_raw(uuid, t0, t1) returns, without reading a
+        value: the same epochs (_overlapping), the same rules per epoch. A flagged
+        (nonmono) epoch counts its masked t[:n]; an indexed one reads at most two
+        t chunks (see _count_rows). 0 for a source the store does not hold. The
+        hub counts a window before it builds a ReadRaw response."""
+        n = 0
+        for key, a in self._overlapping(uuid, t0, t1, scalar=True):
+            n += self._count_rows(self._read_handles(uuid, key), a, _CHUNK, t0, t1)
+        return n
+
+    def _count_rows(self, eg, a, chunk, t0, t1) -> int:
+        """Rows of ONE epoch with t0 <= t <= t1, as its windowed read selects
+        them. ``a`` is its index entry, ``chunk`` the t chunk its cidx indexes.
+        Flagged (nonmono): the masked count over t[:n]. No valid cidx, or a window
+        within two chunks: searchsorted on t[lo:hi] (see _window_slice).
+        Otherwise only the head chunk (for the first row >= t0) and the tail
+        chunk (for the last row <= t1) are read: every row between them is in
+        the window. Call with the lock held."""
+        n = self._committed_n(a)
+        if a.get("nonmono"):
+            t = np.asarray(eg["t"][:n])
+            return int(np.count_nonzero((t >= t0) & (t <= t1)))
+        lo, hi = self._window_slice(a, chunk, t0, t1)
+        cidx = a.get("cidx")
+        if not cidx or len(cidx) != -(-n // chunk) or hi - lo <= 2 * chunk:
+            t = np.asarray(eg["t"][lo:hi])
+            return max(0, int(np.searchsorted(t, t1, side="right"))
+                       - int(np.searchsorted(t, t0, side="left")))
+        i0 = lo + int(np.searchsorted(np.asarray(eg["t"][lo:lo + chunk]), t0,
+                                      side="left"))
+        tl = ((hi - 1) // chunk) * chunk
+        i1 = tl + int(np.searchsorted(np.asarray(eg["t"][tl:hi]), t1, side="right"))
+        return max(0, i1 - i0)
+
     @staticmethod
     def _window_slice(a, chunk, t0, t1):
         """[lo, hi) sample-index bounds of the chunks whose time range can overlap
         [t0, t1], from the epoch's per-chunk first-timestamp index ('cidx' in its
-        index entry ``a``, the mirror of the epoch attrs).
+        index entry ``a``, the mirror of the epoch attrs). lo starts the last chunk
+        whose first stamp is BELOW t0 (not at or below it: a run of equal stamps
+        can straddle a chunk start, and the rows equal to t0 at the end of the
+        previous chunk are in the window); hi ends the last chunk starting at or
+        below t1.
         Falls back to the committed rows [0, n), a correct but slower full read,
         when the index is missing (an epoch written before it existed) or its
         length is not ceil(n/chunk) (damaged or misaligned: bisecting it would
@@ -1302,7 +1342,7 @@ class ZarrStore:
         if not cidx or len(cidx) != -(-n // chunk) or a.get("nonmono"):
             return 0, n
         import bisect
-        k0 = max(0, bisect.bisect_right(cidx, t0) - 1)   # last chunk starting ≤ t0
+        k0 = max(0, bisect.bisect_left(cidx, t0) - 1)    # last chunk starting < t0
         k1 = bisect.bisect_right(cidx, t1)               # chunks starting ≤ t1
         return k0 * chunk, min(n, k1 * chunk)
 
@@ -1395,23 +1435,45 @@ class ZarrStore:
         trace epoch in order of the epoch's t0, each block in time order (a
         flagged nonmono epoch is masked whole and sorted). For analysis/replay.
         `local_only` is accepted for a uniform store interface (ignored — a raw
-        store is always local)."""
+        store is always local). read_raw_trace_blocks also names each block's
+        epoch."""
+        return [(t, Y, x) for _key, t, Y, x in self.read_raw_trace_blocks(uuid, t0, t1)]
+
+    @_locked
+    def read_raw_trace_blocks(self, uuid, t0, t1) -> list:
+        """read_raw_trace with each block's epoch: list of (epoch, times[k],
+        Y[k, m], x[m]). The hub sends the epoch with every block, so a client
+        reading a window in pages can re-join one epoch's pages."""
         out = []
         for key, a in self._overlapping(uuid, t0, t1, scalar=False):
             eg = self._read_handles(uuid, key)
             if a.get("nonmono"):                     # times go backwards: sorted mask
                 tt, yy = self._masked_rows(eg, self._committed_n(a), "y", t0, t1)
                 if len(tt):
-                    out.append((tt, yy, np.asarray(eg["x"][:])))
+                    out.append((key, tt, yy, np.asarray(eg["x"][:])))
                 continue
             lo, hi = self._window_slice(a, _TCHUNK, t0, t1)  # see read_raw: bisect the
             t = np.asarray(eg["t"][lo:hi])                 # per-chunk time index
             i0 = lo + int(np.searchsorted(t, t0, side="left"))
             i1 = lo + int(np.searchsorted(t, t1, side="right"))
             if i1 > i0:
-                out.append((t[i0 - lo:i1 - lo], np.asarray(eg["y"][i0:i1]),
+                out.append((key, t[i0 - lo:i1 - lo], np.asarray(eg["y"][i0:i1]),
                             np.asarray(eg["x"][:])))
         return out
+
+    @_locked
+    def count_raw_trace(self, uuid, t0, t1) -> int:
+        """How many intensities read_raw_trace(uuid, t0, t1) returns: the sum
+        over its epochs of scans x bins, counted like count_raw (per _TCHUNK t
+        chunk) without reading a scan. 0 for a source the store does not hold."""
+        n = 0
+        for key, a in self._overlapping(uuid, t0, t1, scalar=False):
+            eg = self._read_handles(uuid, key)
+            k = self._count_rows(eg, a, _TCHUNK, t0, t1)
+            if k:
+                y = eg["y"]
+                n += k * (int(y.shape[1]) if len(y.shape) > 1 else 0)
+        return n
 
     @_locked
     def query_trace(self, uuid, t0, t1, max_scans=400) -> list:

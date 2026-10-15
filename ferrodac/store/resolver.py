@@ -159,11 +159,32 @@ class Resolver:
             return np.array([]), np.array([])
         return np.concatenate(xs), np.concatenate(ys)
 
-    def read_raw(self, series, t0, t1, local_only: bool = False):
+    @staticmethod
+    def _raw_reader(tier, name: str, strict: bool):
+        """The tier's read for ``name`` ('read_raw' / 'read_raw_trace'), or None.
+        Strict: its ``<name>_bulk`` (paged, long timeout: the hub), else its
+        ``<name>_strict``, else ``<name>`` (a local tier); a strict read's failure
+        is never caught here, so it reaches the caller."""
+        if tier is None:
+            return None
+        for attr in ((f"{name}_bulk", f"{name}_strict", name) if strict else (name,)):
+            fn = getattr(tier, attr, None)
+            if fn is not None:
+                return fn
+        return None
+
+    def read_raw(self, series, t0, t1, local_only: bool = False, *,
+                 strict: bool = False, problems: list = None):
         """FULL-RES scalar samples stitched across tiers (nearest-wins per
-        sub-range), no decimation — the replay/analysis/EXPORT read. Tiers without
-        a read_raw (or with no data) are skipped; the hub fills what's only remote
+        sub-range), no decimation — the replay/analysis read. Tiers without a
+        read_raw (or with no data) are skipped; the hub fills what's only remote
         (unless local_only — the per-tick play path must never wait on a socket).
+
+        ``strict`` (the export read, see read_raw_strict) asks each tier for its
+        strict coverage and reads (see _partition, _raw_reader) and lets a
+        failed read RAISE instead of serving the hub's span as empty; a coverage
+        that could not be fetched is appended to ``problems`` (a list) as a
+        sentence and its last-known value used instead.
 
         Segment reads are HALF-OPEN at interior handoffs: partition edges are
         coverage endpoints, i.e. real sample times, and every tier's read is
@@ -173,10 +194,11 @@ class Resolver:
         {t: v} dict masked it). The boundary sample belongs to the segment that
         STARTS there — unless the next segment is an unowned gap, where this
         interval's true last sample must stay."""
-        segs = self._partition(series, t0, t1, local_only=local_only)
+        segs = self._partition(series, t0, t1, local_only=local_only, strict=strict,
+                               problems=problems)
         ts, vs = [], []
         for i, (a, b, tier) in enumerate(segs):
-            rr = getattr(tier, "read_raw", None) if tier is not None else None
+            rr = self._raw_reader(tier, "read_raw", strict)
             if rr is None:
                 continue
             t, v = rr(series, a, b)
@@ -191,16 +213,19 @@ class Resolver:
         order = np.argsort(t, kind="stable")             # tier boundaries → re-order
         return t[order], v[order]
 
-    def read_raw_trace(self, series, t0, t1, local_only: bool = False) -> list:
+    def read_raw_trace(self, series, t0, t1, local_only: bool = False, *,
+                       strict: bool = False, problems: list = None) -> list:
         """FULL-RES trace blocks stitched across tiers that hold traces (local
         store / hub). list of (times[k], Y[k, m], x[m]). Same half-open seam rule
         as read_raw: a scan exactly on a tier boundary must not appear twice.
         `local_only` skips the networked hub tier — the per-tick play/backfill path
-        must never wait on a socket (mirrors read_raw; DESIGN §21.2)."""
-        segs = self._partition(series, t0, t1, local_only=local_only)
+        must never wait on a socket (mirrors read_raw; DESIGN §21.2). `strict` and
+        `problems` as in read_raw."""
+        segs = self._partition(series, t0, t1, local_only=local_only, strict=strict,
+                               problems=problems)
         out = []
         for i, (a, b, tier) in enumerate(segs):
-            rr = getattr(tier, "read_raw_trace", None) if tier is not None else None
+            rr = self._raw_reader(tier, "read_raw_trace", strict)
             if rr is None:
                 continue
             for (bt, by, bx) in rr(series, a, b):
@@ -210,6 +235,21 @@ class Resolver:
                 if len(bt):
                     out.append((bt, by, bx))
         return out
+
+    def read_raw_strict(self, series, t0, t1, local_only: bool = False,
+                        problems: list = None):
+        """read_raw(strict=True): the EXPORT read. A hub span the coverage claims
+        is read in pages (read_raw_bulk) and a failed read raises; a hub coverage
+        that cannot be fetched lands in ``problems`` and its last-known value is
+        used."""
+        return self.read_raw(series, t0, t1, local_only, strict=True,
+                             problems=problems)
+
+    def read_raw_trace_strict(self, series, t0, t1, local_only: bool = False,
+                              problems: list = None) -> list:
+        """read_raw_trace(strict=True); see read_raw_strict."""
+        return self.read_raw_trace(series, t0, t1, local_only, strict=True,
+                                   problems=problems)
 
     def query_trace(self, series, t0, t1, max_scans=400, local_only: bool = False) -> list:
         """Display-decimated trace blocks stitched across tiers (the waterfall
@@ -235,11 +275,15 @@ class Resolver:
                 return dt
         return "scalar"
 
-    def _partition(self, series, t0, t1, local_only: bool = False):
+    def _partition(self, series, t0, t1, local_only: bool = False,
+                   strict: bool = False, problems: list = None):
         """Tile [t0,t1] into (a, b, tier|None) segments — nearest covering tier
-        wins each segment; None = a true gap (no tier has it)."""
+        wins each segment; None = a true gap (no tier has it). `strict` uses the
+        coverage_strict of a tier that has one (the hub: fresh, or raises); when
+        it raises, a sentence goes to ``problems`` and the tier's cached_coverage
+        (its last known, [] without one) stands in."""
         tiers = self._tiers(local_only)                  # atomic snapshot (§21.2)
-        covs = [list(tier.coverage(series)) for tier in tiers]
+        covs = [self._tier_coverage(tier, series, strict, problems) for tier in tiers]
         edges = {t0, t1}
         for cov in covs:
             for a, b in cov:
@@ -249,7 +293,7 @@ class Resolver:
                     edges.add(b)
         edges = sorted(edges)
         segs = []
-        for a, b in zip(edges, edges[1:]):
+        for a, b in zip(edges, edges[1:], strict=False):
             mid = 0.5 * (a + b)
             owner = None
             for i, cov in enumerate(covs):
@@ -261,3 +305,19 @@ class Resolver:
             else:
                 segs.append((a, b, owner))
         return segs
+
+    @staticmethod
+    def _tier_coverage(tier, series, strict: bool, problems) -> list:
+        cs = getattr(tier, "coverage_strict", None) if strict else None
+        if cs is None:
+            return list(tier.coverage(series))
+        try:
+            return list(cs(series))
+        except Exception as exc:                         # noqa: BLE001 — reported
+            cached = getattr(tier, "cached_coverage", None)
+            cov = list(cached(series)) if cached is not None else []
+            if problems is not None:
+                problems.append(
+                    f"{series}: hub coverage unavailable ({exc}); used the last "
+                    f"known ({len(cov)} interval(s))")
+            return cov

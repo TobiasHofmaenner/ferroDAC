@@ -29,6 +29,11 @@ both.
 
 Qt-free; `reader` is anything exposing ``read_raw(key,t0,t1) -> (t, v)`` and
 ``read_raw_trace(key,t0,t1) -> [(times, Y, x), ...]`` (the Resolver, a ZarrStore).
+A reader that also has ``read_raw_strict`` / ``read_raw_trace_strict`` (the
+Resolver) is read through those: a failed hub read RAISES and aborts the export
+rather than silently leaving out the span the hub holds, and a hub coverage that
+could not be fetched is listed in ``manifest["warnings"]`` (the export then holds
+the local data plus whatever the last-known hub coverage pointed at).
 """
 
 from __future__ import annotations
@@ -147,9 +152,28 @@ def export_window(dest_dir: str, sources: dict, reader, t0, t1, fill: bool = Fal
     When `media_root` (the project root) is given, the span's PHOTOS and video
     CLIPS (kind="media" tags whose files live under media_root) are copied into
     ``<dest>/media/`` and recorded in ``manifest["media"]`` — so an exported run
-    is self-contained: data + tags + video (DESIGN §9.3 phase 2)."""
+    is self-contained: data + tags + video (DESIGN §9.3 phase 2).
+
+    Reads go through the reader's strict reads when it has them (see the module
+    docstring): a read that raises aborts the export before data.csv and
+    manifest.json are written; the problems they report (a hub coverage that
+    could not be fetched) become ``manifest["warnings"]``."""
     os.makedirs(dest_dir, exist_ok=True)
     t0, t1 = float(t0), float(t1)
+    problems: list = []
+    strict_raw = getattr(reader, "read_raw_strict", None)
+    strict_trace = getattr(reader, "read_raw_trace_strict", None)
+
+    def read_raw(key):
+        if strict_raw is not None:
+            return strict_raw(key, t0, t1, problems=problems)
+        return reader.read_raw(key, t0, t1)
+
+    def read_raw_trace(key):
+        if strict_trace is not None:
+            return strict_trace(key, t0, t1, problems=problems)
+        return reader.read_raw_trace(key, t0, t1)
+
     manifest = {
         "ferrodac_export": EXPORT_VERSION,
         "exported_at": datetime.now(timezone.utc).isoformat(),
@@ -180,7 +204,7 @@ def export_window(dest_dir: str, sources: dict, reader, t0, t1, fill: bool = Fal
         # manifest maps each key to its exact column.
         if dtype == "trace":
             pieces = []                              # one file per epoch and unit
-            for times, Y, x in reader.read_raw_trace(key, t0, t1):
+            for times, Y, x in read_raw_trace(key):
                 for u, a, b in _unit_runs(times, timeline, unit):
                     pieces.append((u, times[a:b], Y[a:b], x))
             names: dict = {}
@@ -195,7 +219,7 @@ def export_window(dest_dir: str, sources: dict, reader, t0, t1, fill: bool = Fal
                     "key": key, "name": name, "unit": u, "dtype": "trace",
                     "file": fname, "scans": int(len(times)), "bins": int(np.asarray(x).size)})
         else:
-            t, v = reader.read_raw(key, t0, t1)
+            t, v = read_raw(key)
             if len(t) == 0:
                 continue
             t = np.asarray(t, dtype="f8")
@@ -243,6 +267,8 @@ def export_window(dest_dir: str, sources: dict, reader, t0, t1, fill: bool = Fal
         if media:
             manifest["media_dir"] = "media"
             manifest["media"] = media
+    if problems:
+        manifest["warnings"] = list(dict.fromkeys(problems))   # once each, in order
     with open(os.path.join(dest_dir, "manifest.json"), "w", encoding=_JSON_ENCODING) as fh:
         json.dump(manifest, fh, indent=2)
     return manifest

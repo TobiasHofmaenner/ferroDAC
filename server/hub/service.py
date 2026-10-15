@@ -419,6 +419,14 @@ class DocsServicer(rpc.DocsServicer):
 # --------------------------------------------------------------------------- #
 import numpy as np
 
+# The most values one ReadRaw / ReadRawTrace builds for a client that does not page
+# (RawRequest.max_values == 0, an old app): samples for a scalar read, scans x bins
+# for a trace read. A window over it aborts RESOURCE_EXHAUSTED, counted before
+# anything is read (a whole response used to be built first: +248 MB of RSS for 2M
+# samples, then a send over the message cap).
+_LEGACY_MAX_SCALARS = 3_000_000
+_LEGACY_MAX_TRACE_VALUES = 6_000_000
+
 
 # A hub run without HUB_STORE_DIR (or whose store failed to open under
 # HUB_STORE_OPTIONAL=1) is live-only: its read RPCs answer empty, but it must not
@@ -442,11 +450,12 @@ def _chunk_from_pb(req) -> dict:
 
 class StoreServicer(rpc.StoreServicer):
     """Durable historic data. Every RPC does blocking Zarr disk I/O + a protobuf
-    conversion, so it runs in a THREAD-POOL executor (like BackupServicer) —
-    otherwise one slow historic Query stalls the single event loop that also
-    carries every live stream. ReadRaw/ReadRawTrace hand the store's numpy arrays
-    to the proto directly (no per-sample Python floats or lists). The hub's
-    ZarrStore serializes concurrent access behind its own RLock (DESIGN §21.2).
+    build of the result, so it runs in a THREAD-POOL executor (like
+    BackupServicer) — otherwise one slow historic Query stalls the single event
+    loop that also carries every live stream. ReadRaw/ReadRawTrace count the
+    window first and hand the store's numpy arrays to the proto directly (no
+    per-sample Python floats or lists). The hub's ZarrStore serializes concurrent
+    access behind its own RLock (DESIGN §21.2).
 
     With no store (a live-only hub) the read RPCs answer empty and the sync RPCs
     (GetSyncState, PushChunk) abort FAILED_PRECONDITION.
@@ -519,63 +528,102 @@ class StoreServicer(rpc.StoreServicer):
             return pb.Sources(sources=out)
         return await self._run(work)
 
+    async def _read(self, rpc_name, request, context, work):
+        """Run a read ``work`` in the executor. A failure is logged with its
+        traceback and aborts INTERNAL: an empty success would tell the reader
+        "no data here", which an export or a cache then records as the truth."""
+        try:
+            return await self._run(work)
+        except Exception as exc:                    # noqa: BLE001 — becomes a status
+            log.exception("store: %s(%r) failed", rpc_name, request.source)
+            await context.abort(grpc.StatusCode.INTERNAL,
+                                f"{rpc_name} {request.source!r}: "
+                                f"{type(exc).__name__}: {exc}")
+
     async def GetCoverage(self, request, context):  # noqa: N802
         if self.store is None:
             return pb.Coverage()
 
-        def work():
-            try:
-                return pb.Coverage(intervals=[
-                    pb.Interval(t0=a, t1=b)
-                    for (a, b) in self.store.coverage(request.source)])
-            except Exception:                       # noqa: BLE001  unknown source
-                return pb.Coverage()
-        return await self._run(work)
+        def work():                                 # an unknown source covers []
+            return pb.Coverage(intervals=[
+                pb.Interval(t0=a, t1=b)
+                for (a, b) in self.store.coverage(request.source)])
+        return await self._read("GetCoverage", request, context, work)
 
     async def Query(self, request, context):  # noqa: N802
         if self.store is None:
             return pb.Series()
 
         def work():
-            try:
-                qx, qy = self.store.query(request.source, request.t0, request.t1,
-                                          request.max_points or 2000)
-                return pb.Series(x=[float(v) for v in qx], y=[float(v) for v in qy])
-            except Exception:                       # noqa: BLE001
-                return pb.Series()
-        return await self._run(work)
+            qx, qy = self.store.query(request.source, request.t0, request.t1,
+                                      request.max_points or 2000)
+            return pb.Series(x=[float(v) for v in qx], y=[float(v) for v in qy])
+        return await self._read("Query", request, context, work)
 
     async def ReadRaw(self, request, context):  # noqa: N802
+        """Full-res samples in [t0, t1], COUNTED first (store.count_raw) so no
+        response over the cap is ever built. The cap is the request's max_values,
+        else _LEGACY_MAX_SCALARS. Over it: a paging client (max_values > 0) gets
+        an empty RawScalar whose total_values is the count, and splits the
+        window; an old client gets RESOURCE_EXHAUSTED. A store failure aborts
+        INTERNAL (see _read)."""
         if self.store is None:
             return pb.RawScalar()
+        paging = request.max_values > 0
+        cap = request.max_values if paging else _LEGACY_MAX_SCALARS
 
         def work():
-            try:
-                rt, rv = self.store.read_raw(request.source, request.t0, request.t1)
-                return pb.RawScalar(t=rt, v=rv)            # numpy-direct, no lists
-            except Exception:                       # noqa: BLE001
-                return pb.RawScalar()
-        return await self._run(work)
+            n = self.store.count_raw(request.source, request.t0, request.t1)
+            if n > cap:
+                return n, None
+            rt, rv = self.store.read_raw(request.source, request.t0, request.t1)
+            # numpy-direct: no per-sample Python floats or lists (HY-6)
+            return n, pb.RawScalar(t=np.asarray(rt, dtype="f8"),
+                                   v=np.asarray(rv, dtype="f8"),
+                                   total_values=len(rt))
+        n, resp = await self._read("ReadRaw", request, context, work)
+        if resp is not None:
+            return resp
+        if paging:
+            return pb.RawScalar(total_values=n)
+        await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                            f"ReadRaw {request.source!r}: {n} samples in the window, "
+                            f"over the {cap} a non-paging read may return")
 
     async def ReadRawTrace(self, request, context):  # noqa: N802
+        """Full-res trace scans in [t0, t1] as per-epoch blocks, each naming its
+        epoch. Bounded like ReadRaw: the window's scans x bins
+        (store.count_raw_trace) against max_values, else
+        _LEGACY_MAX_TRACE_VALUES."""
         if self.store is None:
             return pb.RawTrace()
+        paging = request.max_values > 0
+        cap = request.max_values if paging else _LEGACY_MAX_TRACE_VALUES
 
         def work():
-            out = pb.RawTrace()
-            try:
-                for times, Y, x in self.store.read_raw_trace(
-                        request.source, request.t0, request.t1):
-                    Y = np.asarray(Y)
-                    m = int(Y.shape[1]) if Y.ndim == 2 else 0
-                    # numpy-direct and built in place: RawTrace(blocks=[...]) would
-                    # copy each finished block through a serialized bytes object
-                    out.blocks.add(t=np.asarray(times), y=Y.reshape(-1),
-                                   x=np.asarray(x), m=m)
-            except Exception:                       # noqa: BLE001
-                pass
-            return out
-        return await self._run(work)
+            n = self.store.count_raw_trace(request.source, request.t0, request.t1)
+            if n > cap:
+                return n, None
+            out, total = pb.RawTrace(), 0
+            for key, times, Y, x in self.store.read_raw_trace_blocks(
+                    request.source, request.t0, request.t1):
+                Y = np.asarray(Y, dtype="f8")
+                m = int(Y.shape[1]) if Y.ndim == 2 else 0
+                total += Y.size
+                # numpy-direct and built in place: RawTrace(blocks=[...]) would
+                # copy each finished block through a serialized bytes object (HY-6)
+                out.blocks.add(t=np.asarray(times, dtype="f8"), y=Y.reshape(-1),
+                               x=np.asarray(x, dtype="f8"), m=m, epoch=str(key))
+            out.total_values = total
+            return n, out
+        n, resp = await self._read("ReadRawTrace", request, context, work)
+        if resp is not None:
+            return resp
+        if paging:
+            return pb.RawTrace(total_values=n)
+        await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                            f"ReadRawTrace {request.source!r}: {n} values in the "
+                            f"window, over the {cap} a non-paging read may return")
 
 
 class BackupServicer(rpc.BackupServicer):

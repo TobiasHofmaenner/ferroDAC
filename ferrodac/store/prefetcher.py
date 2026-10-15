@@ -241,6 +241,16 @@ class PlaybackPrefetcher:
         return (getattr(self.hub, "read_raw_trace_strict", None)
                 or self.hub.read_raw_trace)(src, a, b)
 
+    def _hub_bulk_read(self, src, a, b):
+        """The pin's read: the hub's paged bulk read (long per-page timeout) when
+        it has one, else the strict read. Raises on a failure."""
+        f = getattr(self.hub, "read_raw_bulk", None)
+        return f(src, a, b) if f is not None else self._hub_read(src, a, b)
+
+    def _hub_bulk_read_trace(self, src, a, b):
+        f = getattr(self.hub, "read_raw_trace_bulk", None)
+        return f(src, a, b) if f is not None else self._hub_read_trace(src, a, b)
+
     def _dtype(self, src) -> str:
         f = getattr(self.hub, "source_dtype", None)
         try:
@@ -260,7 +270,8 @@ class PlaybackPrefetcher:
         fire-and-forget fd-pin daemon thread was killed MID-ZARR-WRITE at exit).
         Returns the number of sources that gained data. ``progress(frac, detail)``
         and ``should_stop()`` are optional cooperative hooks; a stop between
-        sources keeps every completed source durable."""
+        sources keeps every completed source durable. A source that fails (a hub
+        read error) is logged as a warning and skipped; the others still pin."""
         if self.store is None or self.hub is None:
             return 0
         srcs = list(sources or self.sources_fn() or [])
@@ -278,8 +289,9 @@ class PlaybackPrefetcher:
                     progress(i / max(1, len(srcs)), src)
                 try:
                     n += 1 if self._pin_source(src, float(t0), float(t1), ep) else 0
-                except Exception:                   # noqa: BLE001
-                    log.debug("pin %s failed", src, exc_info=True)
+                except Exception as exc:            # noqa: BLE001 — reported, skipped
+                    log.warning("pin %s [%.3f, %.3f] failed: %s", src, float(t0),
+                                float(t1), exc, exc_info=True)
         return n
 
     def _pin_source(self, src, t0, t1, epoch) -> bool:
@@ -311,7 +323,7 @@ class PlaybackPrefetcher:
             # A block's fresh scans land in ONE append_traces write, not one per scan.
             gen, last_x = 0, None
             for a, b in need:
-                for (bt, by, bx) in self._hub_read_trace(src, a, b):
+                for (bt, by, bx) in self._hub_bulk_read_trace(src, a, b):
                     bt = np.asarray(bt, dtype="f8")
                     bx = np.asarray(bx, dtype="f8")
                     if last_x is None or last_x.shape != bx.shape \
@@ -328,7 +340,7 @@ class PlaybackPrefetcher:
             return wrote
         store.add_source(src)
         for a, b in need:
-            t, v = self._hub_read(src, a, b)
+            t, v = self._hub_bulk_read(src, a, b)
             if len(t):
                 m = _fresh(np.asarray(t, dtype="f8"))
                 if m.any():

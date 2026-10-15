@@ -2955,7 +2955,9 @@ class MainWindow(QMainWindow):
         """Run an export_window off the GUI thread as a cancellable Task (§21.3),
         so Stop-Recording / File▸Export never freeze on a big span. `flush` also
         drains the store writer's pending buffer first (thread-safe). `on_ok(man)`
-        / `on_fail(msg)` run on the GUI thread."""
+        / `on_fail(msg)` run on the GUI thread. A failed hub read fails the export
+        (on_fail); an export that finished with manifest warnings (a hub coverage
+        it could not fetch) shows them in the status bar after on_ok."""
         if self._tasks is None or self.resolver is None:
             return
         from ..store import export_window
@@ -2980,13 +2982,20 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage(f"Export failed: {msg}", 8000)
 
+        def done(man):
+            on_ok(man)
+            warnings = man.get("warnings") if isinstance(man, dict) else None
+            if warnings:
+                self.statusBar().showMessage(
+                    "⚠ Export finished with warnings: " + "; ".join(warnings), 15000)
+
         span = max(0, int(t1 - t0))
         self._tasks.run(
             work, title=title,
             why=f"Materialising {span} s across {len(sources)} source(s) as a "
                 "reimportable CSV bundle",
             exclusive=exclusive or f"export:{dest}", on_busy="reject",
-            on_done=on_ok, on_error=fail)
+            on_done=done, on_error=fail)
 
     def _recover_open_recordings(self) -> None:
         """Finalise any recording interrupted by a crash (delegated to the
