@@ -12,10 +12,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid as _uuid
 
 import grpc
 
+from ferrodac.core.videostore import DISK_FLOOR_GB
 from ferrodac.core.wirecheck import check_remote_url, is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
@@ -438,11 +440,12 @@ def _chunk_from_pb(req) -> dict:
 
 
 class StoreServicer(rpc.StoreServicer):
-    """Durable historic data. Every RPC does blocking Zarr disk I/O + a Python
-    float-by-float protobuf conversion, so it runs in a THREAD-POOL executor (like
-    BackupServicer) — otherwise one slow historic Query stalls the single event
-    loop that also carries every live stream. The hub's ZarrStore serializes
-    concurrent access behind its own RLock (DESIGN §21.2)."""
+    """Durable historic data. Every RPC does blocking Zarr disk I/O + a protobuf
+    conversion, so it runs in a THREAD-POOL executor (like BackupServicer) —
+    otherwise one slow historic Query stalls the single event loop that also
+    carries every live stream. ReadRaw/ReadRawTrace hand the store's numpy arrays
+    to the proto directly (no per-sample Python floats or lists). The hub's
+    ZarrStore serializes concurrent access behind its own RLock (DESIGN §21.2)."""
 
     def __init__(self, store):
         self.store = store
@@ -537,7 +540,7 @@ class StoreServicer(rpc.StoreServicer):
         def work():
             try:
                 rt, rv = self.store.read_raw(request.source, request.t0, request.t1)
-                return pb.RawScalar(t=[float(x) for x in rt], v=[float(x) for x in rv])
+                return pb.RawScalar(t=rt, v=rv)            # numpy-direct, no lists
             except Exception:                       # noqa: BLE001
                 return pb.RawScalar()
         return await self._run(work)
@@ -547,19 +550,19 @@ class StoreServicer(rpc.StoreServicer):
             return pb.RawTrace()
 
         def work():
-            blocks = []
+            out = pb.RawTrace()
             try:
                 for times, Y, x in self.store.read_raw_trace(
                         request.source, request.t0, request.t1):
                     Y = np.asarray(Y)
                     m = int(Y.shape[1]) if Y.ndim == 2 else 0
-                    blocks.append(pb.TraceBlock(
-                        t=[float(v) for v in times],
-                        y=[float(v) for v in Y.reshape(-1)],
-                        x=[float(v) for v in np.asarray(x)], m=m))
+                    # numpy-direct and built in place: RawTrace(blocks=[...]) would
+                    # copy each finished block through a serialized bytes object
+                    out.blocks.add(t=np.asarray(times), y=Y.reshape(-1),
+                                   x=np.asarray(x), m=m)
             except Exception:                       # noqa: BLE001
                 pass
-            return pb.RawTrace(blocks=blocks)
+            return out
         return await self._run(work)
 
 
@@ -640,6 +643,30 @@ class BackupServicer(rpc.BackupServicer):
 
 
 _VIDEO_SLICE = 1 << 20        # 1 MiB per streamed segment message (matches Backup)
+_DEFAULT_MAX_SEGMENT_BYTES = 1 << 30
+
+
+def _max_segment_bytes() -> int:
+    """The PushSegment upload cap: env HUB_MAX_SEGMENT_BYTES (a positive integer),
+    else 1 GiB. A malformed or non-positive value logs a warning and keeps the
+    default rather than stopping the hub at import."""
+    raw = os.environ.get("HUB_MAX_SEGMENT_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_SEGMENT_BYTES
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if n <= 0:
+        log.warning("HUB_MAX_SEGMENT_BYTES=%r is not a positive integer; using %d",
+                    raw, _DEFAULT_MAX_SEGMENT_BYTES)
+        return _DEFAULT_MAX_SEGMENT_BYTES
+    return n
+
+
+# A pushed segment is buffered whole in memory before import: past this many bytes
+# the upload aborts RESOURCE_EXHAUSTED instead of growing the buffer without bound.
+MAX_SEGMENT_BYTES = _max_segment_bytes()
 
 
 class VideoStoreServicer(rpc.VideoStoreServicer):
@@ -667,15 +694,31 @@ class VideoStoreServicer(rpc.VideoStoreServicer):
         return await self._run(work)
 
     async def PushSegment(self, request_iterator, context):  # noqa: N802
+        """Receive one streamed segment (header on the first message) and import it.
+        An upload past MAX_SEGMENT_BYTES aborts RESOURCE_EXHAUSTED as soon as it
+        crosses the cap. A hub video disk below DISK_FLOOR_GB free refuses the import
+        RESOURCE_EXHAUSTED ('hub disk low'). Neither refusal writes anything; the
+        agent's sync pass fails and runs again on its next tick."""
+        cap = MAX_SEGMENT_BYTES
         cam = None
         t0 = t1 = 0.0
         buf = bytearray()
         async for msg in request_iterator:               # header on the first message
             if cam is None:
                 cam, t0, t1 = msg.cam, msg.t0, msg.t1
+            if len(buf) + len(msg.data) > cap:
+                await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                                    f"segment exceeds the hub's {cap}-byte upload cap")
             buf += msg.data
         if self.store is None or cam is None or not buf:
             return pb.VideoSegmentAck(bytes=0)
+        free = await self._run(self.store.free_gb)
+        if free < DISK_FLOOR_GB:
+            log.warning("video: refused a segment for %s: hub disk low (%.1f GB free, "
+                        "floor %.1f GB)", cam, free, DISK_FLOOR_GB)
+            await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                                f"hub disk low ({free:.1f} GB free, floor "
+                                f"{DISK_FLOOR_GB:.1f} GB)")
         data = bytes(buf)
         n = await self._run(lambda: self.store.import_segment(cam, t0, t1, data))
         return pb.VideoSegmentAck(bytes=n)
