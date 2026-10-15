@@ -68,7 +68,8 @@ def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
     (axis 0 = charts' X, 1 = waterfalls' Y) and capped at the `cap` most RECENT —
     every line/region (and its label TextItem) is a scene item repainted on every
     frame (bench: ~0.55-1.2 ms each; an uncapped lived-in catalog cost ~0.2-0.8 s
-    PER REPAINT). Off-window/over-budget tags reappear on zoom-in."""
+    PER REPAINT). Off-window/over-budget tags reappear on the next re-sync after the
+    view moves (a settled user gesture; while not live-following, _MarkerRewindow)."""
     current = {m.id: m for m in markers}
     try:
         vb = plot.getPlotItem().vb if hasattr(plot, "getPlotItem") else plot.getViewBox()
@@ -90,6 +91,65 @@ def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
     return current
 
 
+class _MarkerRewindow:
+    """Re-windows a PARKED/PLAYING panel's markers when its time view moves away from
+    the span they were last windowed to (_budget_markers materializes only the view
+    + a 5% pad). Without it a view moved by anything but a user gesture — the
+    autorange onto a newly parked window, zoom_time, a programmatic setXRange, a
+    sliding PLAYING window — keeps the OLD window's tags and shows none of the new.
+
+    Hooks the time axis' range signal (sigXRangeChanged on charts, sigYRangeChanged
+    on waterfalls) and re-syncs when the new range leaves the last windowed span plus
+    the same 5% pad, or zooms in to half that span or less (the item cap and the
+    label budget may then pick other tags). Throttled start-if-idle on a 150 ms
+    single-shot (not restarted per change), so a continuously sliding view still
+    re-syncs every ~150 ms while it keeps leaving the span.
+
+    LIVE is untouched: while ``panel.live_follow`` is true every change is ignored —
+    the live autorange moves the view per tick, and re-syncing per tick churned the
+    items and made the tag lines flash (a17359c). The panel calls mark() at the end
+    of each _sync_markers to record the span it windowed against."""
+
+    _PAD = 0.05          # = _budget_markers' window pad
+    _ZOOM_IN = 0.5       # a view this fraction of the windowed span (or less) re-syncs
+
+    def __init__(self, panel, vb, axis, timer=None):
+        self._panel = panel
+        self._vb = vb
+        self._axis = axis                    # 0 = X (charts), 1 = Y (waterfalls)
+        self._span = None                    # (lo, hi) last windowed; None = unknown
+        if timer is None:
+            timer = QTimer(panel)
+            timer.setSingleShot(True)
+            timer.setInterval(150)
+            timer.timeout.connect(panel._sync_markers)
+        self.timer = timer
+        sig = vb.sigXRangeChanged if axis == 0 else vb.sigYRangeChanged
+        sig.connect(self._on_range)
+
+    def mark(self):
+        """Record the view span the markers were just windowed to."""
+        try:
+            lo, hi = self._vb.viewRange()[self._axis]
+        except Exception:                    # noqa: BLE001 — no view yet
+            lo = hi = None
+        self._span = (float(lo), float(hi)) if hi is not None and hi > lo else None
+
+    def _on_range(self, _vb, rng):
+        p = self._panel
+        if p.live_follow or p.markers is None or self.timer.isActive():
+            return
+        span = self._span
+        if span is not None:
+            lo, hi = float(rng[0]), float(rng[1])
+            lo0, hi0 = span
+            pad = self._PAD * (hi0 - lo0)
+            if (lo >= lo0 - pad and hi <= hi0 + pad
+                    and hi - lo > self._ZOOM_IN * (hi0 - lo0)):
+                return                       # still inside what was windowed
+        self.timer.start()
+
+
 class Panel(Widget):
     """Base class for a BUILT-IN display panel = the public `Widget` contract plus
     any ferroDAC-internal conveniences. Built-ins subclass this; third-party widget
@@ -101,7 +161,8 @@ class Panel(Widget):
     #: view follows the live edge, marker-drawing panels keep their materialized
     #: item population SMALL (the view transform changes on every advance, and each
     #: scene item pays per-paint geometry work); parked/review views get the full
-    #: budget + labels.
+    #: budget + labels. It also gates _MarkerRewindow: only a view that is NOT
+    #: following re-windows its markers as the view moves.
     live_follow = True
 
     def flush_pending_draws(self) -> None:
@@ -380,19 +441,23 @@ class ChartPanel(Panel):
         self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the
         # tag SET changes (markers.changed, coalesced), on a mode flip (ChartFeed.
-        # reconcile), or after a USER pan/zoom settles — NEVER on live autorange.
-        # Materialized markers ride the transform cheaply (~6 ms/tick with 150 lines
-        # + 60 labels, bench); it was re-syncing per live tick — the old
+        # reconcile), after a USER pan/zoom settles, or when a PARKED/PLAYING view
+        # moves out of the span last windowed (_MarkerRewindow) — NEVER on live
+        # autorange. Materialized markers ride the transform cheaply (~6 ms/tick with
+        # 150 lines + 60 labels, bench); it was re-syncing per live tick — the old
         # sigXRangeChanged hook, ~6×/s at ~30 ms each — that churned items and made
         # them FLASH as data streamed in. A user gesture uses sigRangeChangedManually
         # (mouse only, never programmatic/autorange) → a 150 ms single-shot that
-        # fires on settle, so a drag re-syncs once at the end, not per frame.
+        # fires on settle, so a drag re-syncs once at the end, not per frame (each
+        # step restarts the timer the re-window hook may have started).
         self._marker_win_timer = QTimer(self)
         self._marker_win_timer.setSingleShot(True)
         self._marker_win_timer.setInterval(150)
         self._marker_win_timer.timeout.connect(self._sync_markers)
         self._pi.vb.sigRangeChangedManually.connect(
             lambda *_a: self._marker_win_timer.start())
+        self._rewindow = _MarkerRewindow(self, self._pi.vb, axis=0,
+                                         timer=self._marker_win_timer)
         # Live curve redraws are THROTTLED (leading + trailing edge, ~10 Hz): every
         # 50 ms drain used to setData the FULL buffer per touched curve — log remap +
         # isfinite + peak downsample over up to 120k points per curve per tick
@@ -496,7 +561,8 @@ class ChartPanel(Panel):
             return
         # window + cap the materialized items (shared _budget_markers policy — see
         # its docstring). This runs on tag changes / mode flips / a settled user
-        # gesture, NOT per live tick, so labels are affordable while streaming.
+        # gesture / a parked view leaving the windowed span, NOT per live tick, so
+        # labels are affordable while streaming.
         current = _budget_markers(self.markers.visible(), self.plot, axis=0, cap=150)
         labeled = set(sorted(current, key=lambda mid: current[mid].t)
                       [-self._LABEL_BUDGET:])
@@ -519,6 +585,7 @@ class ChartPanel(Panel):
                 self._sync_region(mid, m, entry)
             else:
                 self._sync_line(mid, m, entry, wl)
+        self._rewindow.mark()                     # the span these were windowed to
 
     def _sync_line(self, mid, m, entry, want_label=True):
         x = self._x(m.t)
@@ -1423,6 +1490,9 @@ class WaterfallPanel(Panel):
         self._x0, self._x1 = 0.0, 1.0
         self.markers = None
         self._marker_lines: dict = {}
+        # re-window the markers when a parked view leaves their span (see
+        # _MarkerRewindow; own timer — ChartFeed.reconcile syncs waterfalls directly)
+        self._rewindow = _MarkerRewindow(self, self.plot.getViewBox(), axis=1)
 
     def config_fields(self):
         return super().config_fields() + [
@@ -1624,6 +1694,7 @@ class WaterfallPanel(Panel):
                     item.blockSignals(True)
                     item.setPos(m.t)
                     item.blockSignals(False)
+        self._rewindow.mark()                     # the span these were windowed to
 
     def _on_marker_drag(self, mid):
         item = self._marker_lines.get(mid)
@@ -1713,6 +1784,9 @@ class SpectrumWaterfallPanel(Panel):
         self._x0, self._x1, self._xr = 0.0, 1.0, None
         self.markers = None
         self._marker_lines: dict = {}
+        # re-window the markers when a parked view leaves their span (see
+        # _MarkerRewindow; own timer — ChartFeed.reconcile syncs waterfalls directly)
+        self._rewindow = _MarkerRewindow(self, self.p_wf.getViewBox(), axis=1)
 
     # -- configuration -------------------------------------------------------
     def config_fields(self):
@@ -1951,6 +2025,7 @@ class SpectrumWaterfallPanel(Panel):
                     item.blockSignals(True)
                     item.setPos(m.t)
                     item.blockSignals(False)
+        self._rewindow.mark()                     # the span these were windowed to
 
     def _on_marker_drag(self, mid):
         item = self._marker_lines.get(mid)
