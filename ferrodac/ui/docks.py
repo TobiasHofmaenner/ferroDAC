@@ -49,7 +49,9 @@ from qtpy.QtWidgets import (
 
 from ..core.manager import DeviceManager
 from ..core.device import DeviceDescriptor, RateMode, SinkKind
-from ..vision.detector import FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector
+from ..vision.detector import (
+    DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
+)
 from ..vision.ocr import available_engines, get_engine, ocr_backend, qimage_to_rgb
 from ._common import STATUS_COLORS, clear_layout, color_for, fmt
 from .workspace import Dashboard
@@ -2160,6 +2162,10 @@ class ImageConfigDialog(QDialog):
         form.addRow("Type", self._pair(self._type, self._fail, 1, 1))
         self._whitelist = QLineEdit(WHITELIST_PRESETS["float"])
         form.addRow("Whitelist", self._whitelist)
+        self._decimal = QComboBox()               # numeric types only (_on_type)
+        for val, label in DECIMAL_LABELS:
+            self._decimal.addItem(label, val)
+        form.addRow("Decimal", self._decimal)
 
         # preprocessing
         self._invert = QCheckBox("Invert")
@@ -2267,8 +2273,9 @@ class ImageConfigDialog(QDialog):
 
     # -- behaviour -----------------------------------------------------------
     def _on_type(self):
-        preset = WHITELIST_PRESETS.get(self._type.currentData(), "")
-        self._whitelist.setText(preset)
+        kind = self._type.currentData()
+        self._whitelist.setText(WHITELIST_PRESETS.get(kind, ""))
+        self._decimal.setEnabled(kind in ("float", "int"))
 
     def _refresh_frame(self):
         if self.panel is not None:
@@ -2296,6 +2303,7 @@ class ImageConfigDialog(QDialog):
             parse_as=self._type.currentData(),
             on_fail=self._fail.currentData(),
             whitelist=self._whitelist.text(),
+            decimal=self._decimal.currentData(),
             invert=self._invert.isChecked(),
             threshold=self._thresh.isChecked(),
             adaptive=self._adaptive.isChecked(),
@@ -2332,8 +2340,11 @@ class ImageConfigDialog(QDialog):
             self._preview.setPixmap(QPixmap.fromImage(qimg).scaled(
                 self._preview.width(), self._preview.height(),
                 Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        self._result.setText(
-            f"“{text}”  →  {value}" + ("  (parse failed)" if status else ""))
+        if det.last_reason:
+            note = f"  (parse failed: {det.last_reason})"
+        else:
+            note = "  (outside accept range)" if status else ""
+        self._result.setText(f"“{text}”  →  {value}" + note)
 
     def _add(self):
         roi = self.editor.current_roi()
@@ -2359,6 +2370,7 @@ class ImageConfigDialog(QDialog):
         self._type.setCurrentIndex(max(0, self._type.findData(det.parse_as)))
         self._fail.setCurrentIndex(max(0, self._fail.findData(det.on_fail)))
         self._whitelist.setText(det.whitelist)
+        self._decimal.setCurrentIndex(max(0, self._decimal.findData(det.decimal)))
         self._invert.setChecked(det.invert)
         self._thresh.setChecked(det.threshold)
         self._adaptive.setChecked(det.adaptive)
