@@ -262,7 +262,8 @@ class DocServices:
     configure: Callable = field(default=lambda *a: None)
     saved: Callable = field(default=lambda *a: None)             # after an in-app save
     list_recordings: Callable = field(default=lambda: [])        # -> [{id,label,t0,t1}]
-    export_recording: Callable = field(default=lambda *a: [])    # (rec_id) -> [{name,abspath,kind}]
+    # (rec_id, done) -> None; asynchronous: calls done([{name,abspath,kind}]) once finished
+    export_recording: Callable = field(default=lambda rid, done: done([]))
     list_recording_exports: Callable = field(default=lambda *a: [])  # (rec_id) -> existing
     list_processors: Callable = field(default=lambda: [])        # -> [{kind,label}]
     processor_source: Callable = field(default=lambda *a: "")    # (kind) -> source
@@ -795,14 +796,28 @@ class DocView(QWidget):
         self._emit_files(self.bridge.recordingExports, rec_id, raw)
 
     def _export_recording(self, rec_id: str) -> None:
-        """Render a FRESH export now (the macro's Export-now option)."""
-        raw = []
-        if self.services.export_recording is not None:
+        """Render a FRESH export now (the macro's Export-now option). The service
+        renders asynchronously and calls `done(files)` when finished; only then is
+        recordingExported emitted (the JS awaits it). A service that is missing or
+        raises answers with no files, so the JS never waits forever."""
+        answered = []
+
+        def done(files, rid=rec_id):
+            if answered:                      # once per request
+                return
+            answered.append(True)
             try:
-                raw = self.services.export_recording(rec_id) or []
-            except Exception:                 # noqa: BLE001
-                raw = []
-        self._emit_files(self.bridge.recordingExported, rec_id, raw)
+                self._emit_files(self.bridge.recordingExported, rid, files or [])
+            except RuntimeError:              # the view was closed before it finished
+                pass
+
+        if self.services.export_recording is None:
+            done([])
+            return
+        try:
+            self.services.export_recording(rec_id, done)
+        except Exception:                     # noqa: BLE001
+            done([])
 
     def start_collab(self) -> None:
         """Join the collab session — DEFERRING until the JS bridge handshake completes

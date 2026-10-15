@@ -159,6 +159,7 @@ class MainWindow(QMainWindow):
         self._prefetch_redraw_pending = False   # coalesce prefetch-fill chart redraws
         self.time_context = None
         self.replay = None
+        self._plot_render = None           # the in-flight recording plot export (one)
         # historic-catalog resolve cache — must exist BEFORE the Dashboard is
         # constructed (its _rebuild_device_ports walks _historic_sources on a
         # store that already holds sources). A provenance edit marks it STALE
@@ -2189,9 +2190,10 @@ class MainWindow(QMainWindow):
 
     def _export_plots(self, mid=None):
         """The rec-card 🖼 Plots button: render THIS recording's charts (through the
-        processors, via the shared park+ImageExporter helper) into the canonical
+        processors, via the off-screen render helper) into the canonical
         reports/<run>/plots/ — so the /rec macro finds them — and ALSO copy them to a
-        folder of your choosing. One render, two homes."""
+        folder of your choosing. One render, two homes. The render is asynchronous:
+        the rest runs when it is done."""
         m = self.dashboard.markers.get(mid) if mid else None
         if m is None or m.t_end is None:
             self.statusBar().showMessage("Select a finished recording to export.", 6000)
@@ -2200,23 +2202,27 @@ class MainWindow(QMainWindow):
         if dest is None:
             self.statusBar().showMessage("No active project — can't export plots.", 6000)
             return
-        files = self._render_recording_plots(mid, os.path.join(dest, "plots"))
-        if not files:
-            self.statusBar().showMessage("No charts to export (or the window is empty).", 6000)
-            return
-        folder = QFileDialog.getExistingDirectory(self, "Also save a copy to…")
-        extra = 0
-        if folder:
-            import shutil
-            for f in files:
-                try:
-                    shutil.copy2(f["abspath"], os.path.join(folder, os.path.basename(f["abspath"])))
-                    extra += 1
-                except Exception:              # noqa: BLE001
-                    pass
-        tail = f" (+ copy → {folder})" if extra else ""
-        self.statusBar().showMessage(
-            f"Exported {len(files)} plot(s) → project reports{tail}", 7000)
+
+        def after(files):
+            if not files:
+                self.statusBar().showMessage(
+                    "No charts to export (or the window is empty).", 6000)
+                return
+            folder = QFileDialog.getExistingDirectory(self, "Also save a copy to…")
+            extra = 0
+            if folder:
+                for f in files:
+                    try:
+                        shutil.copy2(f["abspath"],
+                                     os.path.join(folder, os.path.basename(f["abspath"])))
+                        extra += 1
+                    except Exception:              # noqa: BLE001
+                        pass
+            tail = f" (+ copy → {folder})" if extra else ""
+            self.statusBar().showMessage(
+                f"Exported {len(files)} plot(s) → project reports{tail}", 7000)
+
+        self._render_recording_plots(mid, os.path.join(dest, "plots"), on_done=after)
 
     # -- editor /proc macro: cite a processor's source (open science) --------
     def _list_processors(self) -> list:
@@ -2559,69 +2565,154 @@ class MainWindow(QMainWindow):
                     pass
         return dest
 
-    def _render_recording_plots(self, rec_id: str, dest_dir: str, spec=None) -> list:
-        """Render a recording's charts to PNGs via the REAL pipeline so the dataflow
-        PROCESSORS apply (charts aren't raw Zarr): park the timeline on the recording —
-        re-streaming the slice through the processor graph into the panels — then
-        ImageExporter the populated plots at the configured resolution (off-screen,
-        independent of on-screen size), and restore the prior view. A deliberate,
-        progress-pumped action. Returns [{name, abspath, kind}]."""
-        from qtpy.QtWidgets import QApplication
-        from qtpy.QtCore import Qt
-        from pyqtgraph.exporters import ImageExporter
+    def _render_recording_plots(self, rec_id: str, dest_dir: str, spec=None,
+                                on_done=None, timeout_s: float = 60.0) -> None:
+        """Render a recording's plot panels to PNGs via the REAL pipeline, so the
+        dataflow PROCESSORS apply (charts aren't raw Zarr), and call
+        `on_done([{name, abspath, kind}])` when finished. Asynchronous.
+
+        The panels are drawn OFF-SCREEN from a PRIVATE TimeContext parked on the
+        recording (ui/plotrender.py): copies of the panels and processors, fed the
+        window query and the re-stream. The shared timeline is never parked, so the
+        user's view stays as it is and processor-derived control, which pauses
+        while the timeline is not live, keeps running (cross-check A5).
+
+        It exports once the copies' window draws and the re-stream have landed
+        (two polls in a row, 50 ms apart, so queued deliveries and autoranges
+        settle). After `timeout_s` it exports what it has, says the plots may be
+        incomplete, and logs a warning. One export runs at a time: another one is
+        refused at once with on_done([]).
+
+        When it refuses (another export running, no durable store) or cannot
+        start, the reason is shown in the status bar AFTER on_done([]), so a
+        caller's own "no files" message does not hide it."""
+        done = on_done or (lambda files: None)
+
+        def refuse(message: str, ms: int) -> None:
+            try:
+                done([])
+            finally:                           # shown last: the reason, not the
+                self.statusBar().showMessage(message, ms)   # caller's "no files"
+
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None:
-            return []
+            done([])
+            return
+        if self._plot_render is not None:
+            refuse("Plot export already running", 5000)
+            return
         charts = [p for p in self.dashboard.panels()
                   if getattr(p, "export_item", None) and p.export_item() is not None]
         if not charts:
-            return []
+            done([])
+            return
+        if self.resolver is None or self.replay is None:
+            refuse("Durable store unavailable — plot export disabled", 6000)
+            return
         os.makedirs(dest_dir, exist_ok=True)
-        tc = self.time_context
-        was_following = tc.following if tc is not None else False
-        prev = tc.window if tc is not None else None
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        self.statusBar().showMessage("Rendering recording plots…")
-        out = []
+        from .plotrender import OffscreenPlotRender
+        job = None
         try:
-            for p in charts:                       # clean figures — no record overlay
-                if hasattr(p, "set_regions_visible"):
-                    p.set_regions_visible(False)
-            if tc is not None:                     # ← LOADS the slice through processors
-                tc.park_window(m.t, m.t_end)
-            self.dashboard.zoom_to(m.t, m.t_end)
-            QApplication.processEvents()           # flush the re-stream + repaint
-            for p in charts:
-                pi = p.export_item()
+            job = OffscreenPlotRender(self.dashboard, charts, m.t, m.t_end,
+                                      resolver=self.resolver, reads=self.reads,
+                                      runner=self._tasks,
+                                      gui_pump=self._gui_bridge.post_and_wait,
+                                      parent=self)
+            job.start()                        # private park: query draws + re-stream
+        except Exception:                      # noqa: BLE001 — report, never wedge
+            logging.getLogger("ferrodac").warning(
+                "recording plot export could not start", exc_info=True)
+            if job is not None:
+                job.close()
+            refuse("Plot export failed — see the log", 6000)
+            return
+        timer = QTimer(self)
+        timer.setInterval(50)
+        state = {"ready": 0, "deadline": time.monotonic() + float(timeout_s)}
+        self._plot_render = (job, timer, done)
+        self.statusBar().showMessage("Rendering recording plots…")
+
+        def finish(complete: bool) -> None:
+            timer.stop()
+            timer.deleteLater()
+            self._plot_render = None
+            out = []
+            try:
+                if not complete:
+                    logging.getLogger("ferrodac").warning(
+                        "recording plot export: data still loading after %g s — "
+                        "exporting what has landed", timeout_s)
+                out = self._export_offscreen_plots(job, dest_dir, spec)
+            finally:
+                job.close()
+            if complete:
+                self.statusBar().clearMessage()
+            try:
+                done(out)
+            finally:
+                if not complete:               # shown last: the caller's message
+                    self.statusBar().showMessage(   # must not hide it
+                        f"Recording plots: data still loading after {timeout_s:g} s "
+                        "— the plots may be incomplete", 10000)
+
+        def poll() -> None:
+            if job.ready():
+                state["ready"] += 1
+                if state["ready"] >= 2:
+                    finish(True)
+                return
+            state["ready"] = 0
+            if time.monotonic() >= state["deadline"]:
+                finish(False)
+
+        timer.timeout.connect(poll)
+        timer.start()
+
+    def _export_offscreen_plots(self, job, dest_dir: str, spec=None) -> list:
+        """ImageExporter each off-screen copy at its panel's export resolution
+        (off-screen, independent of on-screen size). Returns [{name, abspath,
+        kind}]; a panel that fails is logged and skipped."""
+        from pyqtgraph.exporters import ImageExporter
+        job.prepare_export()
+        out = []
+        for p, cp in job.copies:
+            try:
+                pi = cp.export_item()
                 if pi is None:
                     continue
                 pspec = spec or self.dashboard.export_spec_for(p)   # per-panel resolution
                 png = os.path.join(dest_dir, f"{p.panel_id}.png")
-                try:
-                    exporter = ImageExporter(pi)
-                    exporter.parameters()["width"] = int(pspec.get("width", 1600))
-                    if int(pspec.get("height", 0)) > 0:
-                        exporter.parameters()["height"] = int(pspec["height"])
-                    exporter.export(png)
-                    self._tag_png_dpi(png, int(pspec.get("dpi", 0)))
-                    if os.path.exists(png):
-                        out.append({"name": getattr(p, "title", "") or p.panel_id,
-                                    "abspath": png, "kind": "plot"})
-                except Exception:                  # noqa: BLE001 — skip a bad panel
-                    pass
-        finally:
-            for p in charts:
-                if hasattr(p, "set_regions_visible"):
-                    p.set_regions_visible(True)
-            if tc is not None:                     # put the user back where they were
-                if was_following:
-                    tc.follow_now()
-                elif prev is not None:
-                    tc.park_window(*prev)
-                    self.dashboard.zoom_to(*prev)
-            QApplication.restoreOverrideCursor()
-            self.statusBar().clearMessage()
+                scene = pi.scene()
+                if scene is not None and hasattr(scene, "prepareForPaint"):
+                    scene.prepareForPaint()         # apply a pending (Y) autorange
+                exporter = ImageExporter(pi)
+                exporter.parameters()["width"] = int(pspec.get("width", 1600))
+                if int(pspec.get("height", 0)) > 0:
+                    exporter.parameters()["height"] = int(pspec["height"])
+                exporter.export(png)
+                self._tag_png_dpi(png, int(pspec.get("dpi", 0)))
+                if os.path.exists(png):
+                    out.append({"name": getattr(p, "title", "") or p.panel_id,
+                                "abspath": png, "kind": "plot"})
+            except Exception:                      # noqa: BLE001 — skip a bad panel
+                logging.getLogger("ferrodac").warning(
+                    "plot export failed for %s", p.panel_id, exc_info=True)
         return out
+
+    def _cancel_plot_render(self) -> None:
+        """Drop an in-flight recording plot export (the window is closing): stop its
+        poll, delete its off-screen copies, and answer its caller with no files."""
+        if self._plot_render is None:
+            return
+        job, timer, done = self._plot_render
+        self._plot_render = None
+        timer.stop()
+        job.close()
+        try:
+            done([])
+        except Exception:                          # noqa: BLE001 — closing anyway
+            logging.getLogger("ferrodac").debug("plot export callback failed",
+                                                exc_info=True)
 
     @staticmethod
     def _tag_png_dpi(png: str, dpi: int) -> None:
@@ -2641,15 +2732,18 @@ class MainWindow(QMainWindow):
         except Exception:                          # noqa: BLE001
             pass
 
-    def _export_recording_for_doc(self, rec_id: str) -> list:
+    def _export_recording_for_doc(self, rec_id: str, on_done) -> None:
         """Export-NOW for the /rec macro: render the recording's CSV + plots fresh into
-        the canonical reports/<run>/. Returns [{name, abspath, kind}]."""
+        the canonical reports/<run>/, then call on_done([{name, abspath, kind}]). The
+        CSV is written inline; the plots render asynchronously."""
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None or self.resolver is None:
-            return []
+            on_done([])
+            return
         dest = self._recording_run_dir(m)
         if dest is None:
-            return []
+            on_done([])
+            return
         files = []
         from ..store import export_window
         try:
@@ -2663,8 +2757,8 @@ class MainWindow(QMainWindow):
                 files.append({"name": "data.csv", "abspath": csv, "kind": "csv"})
         except Exception:                          # noqa: BLE001
             pass
-        files += self._render_recording_plots(rec_id, os.path.join(dest, "plots"))
-        return files
+        self._render_recording_plots(rec_id, os.path.join(dest, "plots"),
+                                     on_done=lambda plots: on_done(files + plots))
 
     def _list_recording_exports(self, rec_id: str) -> list:
         """The recording's ALREADY-exported files (the /rec macro lists these first,
@@ -3948,6 +4042,8 @@ class MainWindow(QMainWindow):
             self._do_autosave()
             self._save_global_tags()        # flush the global tag catalog
         self.hub.disconnect()
+        if getattr(self, "_plot_render", None) is not None:
+            self._cancel_plot_render()      # its off-screen copies + private re-stream
         if self.replay is not None:
             self.replay.stop()              # unsubscribe the playback bus (+ cancel
             #                                 any in-flight re-stream via generation)

@@ -529,3 +529,77 @@ def test_owned_envelope_still_replaces_whole_curve(qapp):
     assert not (b.y == 5.0).any()               # the pre-existing points are replaced
     assert b.x[-1] <= q1
     assert len(b) == int(np.isfinite(np.asarray(env_x, dtype="f8")).sum())
+
+
+def test_draws_pending_tracks_inflight_and_errors():
+    """ui-charts-2: draws_pending() counts the window/zoom draws still in flight, so a
+    recording plot export can wait for them. A submit opens one per (panel, key); the
+    CURRENT result closes it (a superseded one does not, its newer request is still
+    open); a failed read closes it too, so an error never leaves the export waiting."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    st.append("dev/a", BASE + np.arange(3000) * 0.1, np.ones(3000), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FakePanel()
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    assert cf.draws_pending() == 0
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)                    # parked: one stored curve → one query
+    assert cf.draws_pending() == 1
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(Resolver([st]).query(series, q0, q1, mp))
+    assert cf.draws_pending() == 0              # the current result closes it
+
+    cf.reconcile(force=True)                    # two navigations before delivery
+    cf.reconcile(force=True)
+    assert cf.draws_pending() == 1              # one open draw per (panel, key)
+    (_, o0, o1, _, older), (_, n0, n1, _, newer) = reads.pending[-2:]
+    older((np.linspace(o0, o1, 3), np.ones(3)))
+    assert cf.draws_pending() == 1              # superseded: the newer one is open
+    newer((np.linspace(n0, n1, 7), np.ones(7)))
+    assert cf.draws_pending() == 0
+
+    cf.reconcile(force=True)
+    assert cf.draws_pending() == 1
+    reads.errors[-1](RuntimeError("store read failed"))
+    assert cf.draws_pending() == 0              # an error closes it as well
+
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)   # a zoom re-query counts too
+    assert cf.draws_pending() == 1
+    reads.errors[-1](RuntimeError("store read failed"))
+    assert cf.draws_pending() == 0
+
+
+def test_inflight_draws_do_not_keep_their_panel_alive():
+    """A window/zoom draw's callbacks hold the panel WEAKLY. A read worker drops
+    them, and a panel whose last reference went with them would be finalised on
+    that worker thread; Qt objects destroyed there crash Qt later (the recording
+    plot export's off-screen copies hit this). A panel gone before delivery is
+    simply not drawn, and the draw still settles."""
+    import gc
+    import weakref
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    st.append("dev/a", BASE + np.arange(3000) * 0.1, np.ones(3000), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panels = [_FakePanel()]
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: panels, resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)                    # a window draw in flight
+    cf.on_chart_zoom(panels[0], BASE + 100, BASE + 110)   # and a zoom re-query
+    assert len(reads.pending) == 2
+    ref = weakref.ref(panels[0])
+    panels.clear()
+    gc.collect()
+    assert ref() is None                        # the callbacks did not keep it alive
+    for series, q0, q1, mp, deliver in reads.pending:
+        deliver(Resolver([st]).query(series, q0, q1, mp))   # lands on nothing
+    assert cf.draws_pending() == 0

@@ -198,6 +198,47 @@ def test_replay_async_load_matches_sync(qapp, tmp_path):
     engine.shutdown()
 
 
+def test_replay_loading_and_private_exclusive_key(qapp, tmp_path):
+    """ui-charts-2: `loading` is True from the park until the off-thread load has
+    finished, so the recording plot export can wait for it. A second controller on
+    a PRIVATE TimeContext (the export) loads under its own task key: the shared
+    controller's load and its load never supersede each other."""
+    import numpy as np
+    from ferrodac.core.engine import Engine
+    from ferrodac.store import ReplayController, TimeContext, ZarrStore
+    from ferrodac.ui.tasks import GuiBridge, TaskRunner
+
+    st = ZarrStore(str(tmp_path / "s.zarr"))
+    st.add_source("dev/ch", name="ch")
+    t = 1000.0 + np.arange(500) * 0.1
+    st.append("dev/ch", t, np.arange(500, dtype="f8"), epoch="e1")
+
+    engine = Engine()
+    runner = TaskRunner()
+    bridge = GuiBridge()
+    shared, private = [], []
+    rc = ReplayController(engine, st, TimeContext(), sources=lambda: ["dev/ch"],
+                          reader=st, runner=runner, gui_pump=bridge.post_and_wait)
+    pc = ReplayController(None, st, TimeContext(), sources=lambda: ["dev/ch"],
+                          reader=st, runner=runner, gui_pump=bridge.post_and_wait,
+                          exclusive="plot-render")
+    rc.bus.subscribe(lambda batch: shared.extend(r.value for r in batch))
+    pc.bus.subscribe(lambda batch: private.extend(r.value for r in batch))
+    assert not rc.loading and not pc.loading
+
+    rc.tc.park_window(1000.0, 1050.0)
+    pc.tc.park_window(1000.0, 1050.0)             # one key would cancel the first
+    assert rc.loading and pc.loading
+    assert len(runner.active()) == 2
+    assert not any(task._cancel.is_set() for task in runner.active())
+    assert _process(qapp, lambda: not rc.loading and not pc.loading, timeout=10.0)
+    assert sorted(shared) == list(range(500))     # both loads ran to the end
+    assert sorted(private) == list(range(500))
+    rc.stop()
+    pc.stop()
+    runner.shutdown()
+    engine.shutdown()
+
 def test_playback_advances_incrementally(qapp, tmp_path):
     """Pressing play must NOT re-stream (and re-clear) the whole window every frame
     — each play-step streams only the newly-entered slice. Regression: play used to

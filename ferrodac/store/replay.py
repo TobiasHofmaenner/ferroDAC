@@ -396,12 +396,17 @@ class ReplayController:
 
     Source selection is a callable (the routed sources, from the Dashboard).
     Qt-free; the engine it subscribes to may be the Qt Engine — only `subscribe`
-    is used. Replay runs synchronously on park for now (off-thread is a later
-    optimisation, signalled by the realtime-rate readout)."""
+    is used. With a `runner` the load runs off-thread (see `_load`); without one
+    it runs synchronously on park.
+
+    A second controller on a PRIVATE TimeContext and its own bus re-streams a
+    window without touching the shared one (the recording plot export); it passes
+    its own `exclusive` task key so its load and the shared one never supersede
+    each other."""
 
     def __init__(self, engine, store, time_context, sources=None, on_reset=None,
                  on_progress=None, reader=None, runner=None, gui_pump=None,
-                 on_advance=None):
+                 on_advance=None, exclusive="replay"):
         self.store = store
         self.tc = time_context
         self.bus = Bus()                             # what the dashboard subscribes to
@@ -425,7 +430,10 @@ class ReplayController:
         # go-live so a superseded worker can't smear stale readings into a new view.
         self._runner = runner
         self._gui_pump = gui_pump
+        self._exclusive = exclusive                  # the runner's task key
         self._generation = 0
+        self._loading_gen = None                     # gen of the off-thread load in
+        #                                              flight (None = idle) → `loading`
         self._was_following = time_context.following
         self._last_nav = time_context.nav            # to detect navigation vs transport
         self._last_window = None                     # last window we rendered (skip if same)
@@ -434,6 +442,13 @@ class ReplayController:
         # longer mirrors live batches onto the playback bus (ChartFeed forwards the
         # engine tail to panels directly). Parameter kept for call-site stability.
         self._ctx_unsub = time_context.subscribe(self._on_context)
+
+    @property
+    def loading(self) -> bool:
+        """An off-thread load is still streaming the current window (it has not
+        finished or failed). Always False on the synchronous path, which finishes
+        inside the navigation that started it."""
+        return self._loading_gen is not None
 
     def _on_context(self) -> None:
         """Correctness-first (inefficient is fine): the window's data is whatever the
@@ -535,11 +550,14 @@ class ReplayController:
             return None
 
         def finish(_res=None):
+            if self._loading_gen == gen:             # not superseded by a newer load
+                self._loading_gen = None
             if cb:
                 cb(None)                             # GUI thread: hide any indicator
 
+        self._loading_gen = gen
         self._runner.run(work, title="Loading history", why=why, cancellable=True,
-                         exclusive="replay", on_busy="supersede",
+                         exclusive=self._exclusive, on_busy="supersede",
                          on_done=finish, on_error=finish)
 
     def _drain_gui(self) -> None:

@@ -226,7 +226,7 @@ def test_macro_bridge_recordings_and_export(qapp):
     recs = [{"id": "rec1", "label": "Bakeout", "t0": 1.0, "t1": 2.0}]
     exp = [{"name": "Pressure", "abspath": png, "kind": "plot"}]
     dv = DocView(DocServices(list_recordings=lambda: recs,
-                 export_recording=lambda rid: exp if rid == "rec1" else [],
+                 export_recording=lambda rid, done: done(exp if rid == "rec1" else []),
                  list_recording_exports=lambda rid: exp if rid == "rec1" else []))
     dv.resize(640, 420)
     try:
@@ -260,6 +260,54 @@ def test_macro_bridge_recordings_and_export(qapp):
 
 
 @pytest.mark.ui
+def test_export_recording_async_contract(qapp):
+    """ui-charts-2: the recording export renders asynchronously, so the service is
+    (rec_id, done) and calls done(files) when finished. recordingExported (which the
+    JS awaits) is emitted then, with paths relative to the open doc. A service that
+    raises still answers, with no files, so the JS never waits forever."""
+    import json
+    from qtpy.QtCore import QTimer
+    from ferrodac.ui.docs import DocServices, DocView
+    d = tempfile.mkdtemp()
+    doc = os.path.join(d, "R.md")
+    with open(doc, "w", encoding="utf-8") as fh:
+        fh.write("# d\n")
+    run = os.path.join(d, "reports", "run1", "plots")
+    os.makedirs(run, exist_ok=True)
+    png = os.path.join(run, "chart-1.png")
+    with open(png, "wb") as fh:
+        fh.write(b"\x89PNG\r\n")
+    exp = [{"name": "Pressure", "abspath": png, "kind": "plot"}]
+    asked = []
+
+    def export(rid, done):
+        asked.append(rid)
+        QTimer.singleShot(50, lambda: done(exp))     # finishes later, not in the call
+
+    dv = DocView(DocServices(export_recording=export))
+    dv.resize(640, 420)
+    try:
+        dv.open(doc)
+        _wait_html(qapp, dv.view, "<h1")
+        out = []
+        dv.bridge.recordingExported.connect(lambda rid, j: out.append((rid, j)))
+        dv.bridge.requestRecordingExport("rec1")
+        assert asked == ["rec1"] and out == []        # nothing emitted until done()
+        assert _pump(qapp, lambda: bool(out))
+        rid, j = out[-1]
+        assert rid == "rec1"
+        assert json.loads(j)[0]["relpath"] == "reports/run1/plots/chart-1.png"
+
+        def broken(rid, done):
+            raise RuntimeError("render failed")
+        dv.services.export_recording = broken
+        dv.bridge.requestRecordingExport("rec2")
+        assert _pump(qapp, lambda: len(out) == 2)
+        assert out[-1] == ("rec2", "[]")
+    finally:
+        dv.deleteLater()
+
+@pytest.mark.ui
 def test_slash_macro_lists_and_inserts(qapp):
     """End-to-end /rec macro: recordings reach the editor; picking one drives the
     on-demand export and inserts relative markdown the preview renders as file://."""
@@ -276,7 +324,7 @@ def test_slash_macro_lists_and_inserts(qapp):
     recs = [{"id": "rec1", "label": "Bakeout", "t0": 1.0, "t1": 2.0}]
     exp = [{"name": "Pressure", "abspath": png, "kind": "plot"}]
     dv = DocView(DocServices(list_recordings=lambda: recs,
-                 export_recording=lambda rid: exp if rid == "rec1" else []))
+                 export_recording=lambda rid, done: done(exp if rid == "rec1" else [])))
     dv.resize(640, 420)
     try:
         dv.open(doc)
@@ -511,7 +559,7 @@ def test_slash_macro_lists_existing_and_export_now(qapp):
     recs = [{"id": "rec1", "label": "Bakeout", "t0": 1.0, "t1": 2.0}]
     existing = [{"name": "Pressure", "abspath": png, "kind": "plot"}]
     dv = DocView(DocServices(list_recordings=lambda: recs,
-                 export_recording=lambda rid: [],
+                 export_recording=lambda rid, done: done([]),
                  list_recording_exports=lambda rid: existing if rid == "rec1" else []))
     dv.resize(640, 420)
     try:
