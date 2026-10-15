@@ -209,8 +209,8 @@ class MainWindow(QMainWindow):
             self.time_context.anchor = self.time_context.head
             self.replay = ReplayController(
                 engine, store, self.time_context,
-                # §22 step 4: the re-stream serves ANALYSIS — all sources when
-                # processors are bound, else only traces (scalar curves are
+                # §22 step 4: the re-stream serves ANALYSIS — the bound
+                # processors' stored inputs plus traces (scalar curves are
                 # query-drawn); with neither, park/scrub re-streams nothing.
                 sources=lambda: self.dashboard.replay_source_keys(),
                 on_reset=self._replay_reset,
