@@ -13,7 +13,9 @@ grpcio is optional — if it's missing the menu offers a clear hint instead.
 
 from __future__ import annotations
 
+import logging
 import socket
+import threading
 
 from qtpy.QtCore import QObject, Qt, Signal
 from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
@@ -22,6 +24,8 @@ from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
 from .. import net
 from ..net import convert
 from ._common import app_settings
+
+log = logging.getLogger("ferrodac.hubclient")
 
 
 class HubController(QObject):
@@ -33,6 +37,8 @@ class HubController(QObject):
     _doc_update = Signal(str, str)        # doc_id, update_b64 — an incoming Yjs update
     _doc_awareness = Signal(str, str)     # doc_id, state_b64 — an incoming awareness update
     _doc_presence = Signal(str, object)   # doc_id, actors list
+    _sources_loaded = Signal(object, object)  # (tier, [(key,name,unit,dtype)]) — the
+    #                                           off-thread ListSources landed
     status = Signal(str)                  # human status line
     sync_status = Signal(str, str)        # store-sync (state, detail) — §12.1
     connection_changed = Signal(bool)     # connected ↔ disconnected (intent/mode)
@@ -65,6 +71,7 @@ class HubController(QObject):
         self._backup_client = None       # hub Backup service client (§20)
         self._gitcred_client = None      # hub git-credential client (transparent dial)
         self._hub_sources: list = []     # cached [(key,name,unit,dtype)] from the hub
+        self._hub_sources_loading = False  # the connect-time ListSources is in flight
         self._agent = None
         self._viewer = None
         self._tagsync = None
@@ -102,6 +109,7 @@ class HubController(QObject):
         self._doc_update.connect(self._on_doc_update_gui, Qt.QueuedConnection)
         self._doc_awareness.connect(self._on_doc_awareness_gui, Qt.QueuedConnection)
         self._doc_presence.connect(self._on_doc_presence_gui, Qt.QueuedConnection)
+        self._sources_loaded.connect(self._on_sources_gui, Qt.QueuedConnection)
         self._do_add.connect(self._gui_add_device, Qt.QueuedConnection)
         self._do_remove.connect(self._gui_remove_device, Qt.QueuedConnection)
 
@@ -147,9 +155,15 @@ class HubController(QObject):
 
     def hub_sources(self) -> list:
         """Cached [(key, name, unit, dtype)] the hub holds (fetched once on
-        connect) — so the historic catalog/Timeline can list hub-only sources
-        without a gRPC call per refresh tick."""
+        connect, OFF the GUI thread) — so the historic catalog/Timeline can list
+        hub-only sources without a gRPC call per refresh tick. Empty until that
+        fetch lands (see `hub_sources_loading`)."""
         return list(self._hub_sources)
+
+    @property
+    def hub_sources_loading(self) -> bool:
+        """True while the connect-time ListSources is still in flight."""
+        return self._hub_sources_loading
 
     # -- lifecycle -----------------------------------------------------------
     def connect(self, addr: str, as_agent: bool, as_viewer: bool) -> None:
@@ -237,7 +251,7 @@ class HubController(QObject):
                 tier = HubReadTier(self._read_chan, reads=self._reads)
                 self._resolver.set_remote(tier)
                 self._read_tier = tier                # exposed for the playback prefetcher
-                self._hub_sources = tier.sources()    # one ListSources for the catalog
+                self._load_hub_sources(tier)          # one ListSources, off the GUI thread
             # video read side: an engine that pulls the hub's segment covering a
             # scrubbed instant the local store lacks (§9.3 phase 3 backfill).
             if self._video_store is not None:
@@ -273,8 +287,50 @@ class HubController(QObject):
             on_presence=lambda d, a: self._doc_presence.emit(d, a),
             on_state=self._state_cb("docs"))
         self._docsync.start()
-        self.status.emit(f"ferroDAC Cloud: connecting to {addr} …")
+        self.status.emit(f"ferroDAC Cloud: connecting to {addr} — loading hub sources …"
+                         if self._hub_sources_loading
+                         else f"ferroDAC Cloud: connecting to {addr} …")
         self.connection_changed.emit(True)
+
+    def _load_hub_sources(self, tier) -> None:
+        """Fetch the hub's source catalog (one ListSources) for the historic
+        catalog WITHOUT blocking the GUI thread: the RPC has a 4 s timeout and ran
+        inline on every connect, launch autoconnect included. Rides the ReadService
+        (§21.4; a reconnect supersedes an in-flight fetch by key); without one
+        (headless / tests) a daemon thread is the fallback. Either way the result
+        is marshalled to the GUI thread by the queued `_sources_loaded` signal, and
+        `_on_sources_gui` drops it if this tier was torn down meanwhile. The fetch
+        also warms the tier's dtype cache (source_dtype)."""
+        self._hub_sources_loading = True
+
+        def landed(srcs):
+            self._sources_loaded.emit(tier, srcs)
+
+        def failed(exc):                    # sources() swallows RPC errors; belt+braces
+            log.debug("hub ListSources failed: %s", exc)
+            self._sources_loaded.emit(tier, [])
+
+        if self._reads is not None:
+            self._reads.call(tier.sources, key="hub-sources",
+                             on_result=landed, on_error=failed)
+        else:
+            threading.Thread(target=lambda: landed(tier.sources()),
+                             name="hub-sources", daemon=True).start()
+
+    def _on_sources_gui(self, tier, srcs) -> None:
+        """The hub's catalog landed (GUI thread). A result for a tier that was
+        disconnected or replaced meanwhile is stale → dropped."""
+        if tier is not self._read_tier:
+            return
+        self._hub_sources_loading = False
+        self._hub_sources = list(srcs or [])
+        n = len(self._hub_sources)
+        if n:
+            self.dashboard.refresh_ports()  # surface the hub's historic catalog as ports
+            self.status.emit(f"ferroDAC Cloud: {n} hub source{'s' if n != 1 else ''} loaded")
+        else:
+            self.status.emit("ferroDAC Cloud: no hub sources listed "
+                             "(none recorded, or the hub did not answer)")
 
     @property
     def video_backfill(self):
@@ -305,6 +361,7 @@ class HubController(QObject):
             self._read_chan.close()
             self._read_chan = None
         self._hub_sources = []
+        self._hub_sources_loading = False      # an in-flight fetch lands stale → dropped
         self._video_backfill = None
         self._read_tier = None
         if self._sync is not None:
