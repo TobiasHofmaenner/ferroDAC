@@ -102,7 +102,8 @@ class Hub:
         self._subs: set[Subscriber] = set()
         self._frame_subs: set[Subscriber] = set()   # WatchFrames watchers (§9)
         self._frame_demand: dict = {}               # (uuid, source) -> watcher count
-        self._agent_outq: dict = {}                 # device uuid -> Ingest out-queue
+        self._agent_outq: dict = {}                 # device uuid -> Ingest out-queue;
+        #   the latest announcer owns the route (release_device is fenced on it)
         self._agent_conns: dict = {}                # agent_id -> Ingest out-queue (Hello);
         #   routes to a client with NO active device (remote-add targets the agent)
         self._pending_cmds: dict = {}               # request_id -> Future[Ack] (control §5.3)
@@ -259,11 +260,23 @@ class Hub:
         finally:
             self._pending_cmds.pop(rid, None)
 
-    def unregister_agent(self, uuid: str) -> None:
-        # per-DEVICE retire only — must NOT fail pending commands (a device retiring
-        # mid-session, e.g. an available device going active on add, would clobber the
-        # add's own Ack). Session teardown fails pending in unregister_agent_session.
+    def release_device(self, uuid: str, outq) -> bool:
+        """An Ingest session lets go of a device it announced (its explicit retire, or
+        its teardown) → retire it from the catalog and drop its route, but ONLY if that
+        session still owns the route. A reconnected session that re-announced the
+        device owns it now; the dead session's late teardown must not remove the live
+        owner's device (the agent never re-announces an unchanged descriptor). With no
+        route at all the device is still retired. Returns False (nothing changed) when
+        another session owns it.
+        Per-DEVICE only — must NOT fail pending commands (a device retiring
+        mid-session, e.g. an available device going active on add, would clobber the
+        add's own Ack). Session teardown fails pending in unregister_agent_session."""
+        owner = self._agent_outq.get(uuid)
+        if owner is not None and owner is not outq:
+            return False
         self._agent_outq.pop(uuid, None)
+        self.retire(uuid)
+        return True
 
     # -- control plane (DESIGN §5.3 / §7.5): route a command to the owning agent -
     async def send_command(self, req) -> "pb.Ack":

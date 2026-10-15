@@ -66,9 +66,8 @@ class IngestServicer(rpc.IngestServicer):
                                  msg.announce.name, msg.announce.uuid, agent)
                     elif which == "readings":
                         self.hub.publish(msg.readings)
-                    elif which == "retire":
-                        self.hub.retire(msg.retire.device_uuid)
-                        self.hub.unregister_agent(msg.retire.device_uuid)
+                    elif which == "retire":     # no-op if a newer session owns it
+                        self.hub.release_device(msg.retire.device_uuid, outq)
                         mine.discard(msg.retire.device_uuid)
                     elif which == "ack":
                         self.hub.deliver_ack(msg.ack)   # control: command result (§5.3)
@@ -85,26 +84,28 @@ class IngestServicer(rpc.IngestServicer):
                 done.set()
 
         task = asyncio.ensure_future(reader())
+        fin = asyncio.ensure_future(done.wait())    # once: the agent stream ended
+        get = None
         try:
             while True:
                 get = asyncio.ensure_future(outq.get())
-                fin = asyncio.ensure_future(done.wait())
                 await asyncio.wait({get, fin}, return_when=asyncio.FIRST_COMPLETED)
-                if get.done():
-                    fin.cancel()
-                    yield get.result()
-                else:
-                    get.cancel()
+                if not get.done():
                     break                       # agent stream ended
+                down, get = get.result(), None
+                yield down
         finally:
-            task.cancel()
+            # cancelled (stream gone) or ended: leave no orphaned per-session task
+            for fut in (get, fin, task):
+                if fut is not None and not fut.done():
+                    fut.cancel()
             self.hub.unregister_agent_session(agent, outq)   # drop the agent-id route
             self.hub.close_prompts_for(outq)   # its open prompts vanish (viewers withdraw)
-            for device_uuid in mine:    # session ended ⇒ its devices vanish
-                self.hub.retire(device_uuid)
-                self.hub.unregister_agent(device_uuid)
-            log.info("agent disconnected: %s (retired %d device(s))",
-                     agent, len(mine))
+            # session ended ⇒ its devices vanish, except those another session has
+            # re-announced since (a reconnect: it owns their route now)
+            released = sum(self.hub.release_device(u, outq) for u in mine)
+            log.info("agent disconnected: %s (retired %d of %d device(s))",
+                     agent, released, len(mine))
 
 
 class ViewerServicer(rpc.ViewerServicer):
