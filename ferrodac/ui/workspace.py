@@ -499,9 +499,12 @@ class Dashboard(QObject):
             # routing menu (compatible_sinks) greys out dimensionally-incompatible sources.
             if hasattr(panel, "on_dim_changed"):
                 panel.on_dim_changed = lambda u, pid=pid: self._on_chart_dim(pid, u)
-            # Cross-panel X (time) link: a manual pan/zoom on one chart aligns the others.
+            # Cross-panel X (time) link: a manual pan/zoom on one chart aligns the others,
+            # and its 'A' button puts them back on X autorange.
             if hasattr(panel, "on_x_range"):
                 panel.on_x_range = lambda t0, t1, p=panel: self._broadcast_x_range(p, t0, t1)
+            if hasattr(panel, "on_x_autorange"):
+                panel.on_x_autorange = lambda p=panel: self._broadcast_x_autorange(p)
             # Zoom re-resolves detail: a manual pan/zoom re-queries the visible sub-window
             # at pixel resolution (the app owns the store read). The X-link moves the
             # siblings to the same range, so the app re-queries every time-chart for it.
@@ -1374,13 +1377,17 @@ class Dashboard(QObject):
             self._emit_ports()
 
     def _broadcast_x_range(self, source_panel, t0: float, t1: float) -> None:
-        """A chart's X (time) range changed → align every other time-chart to it, so a
-        pan/zoom on one moves them together (Option B correlation aid). Guarded so the
-        cascade of setXRange calls doesn't loop. Only panels with set_x_range (time charts)
-        participate — a spectrum's X is m/z, not time. User-toggleable (View ▸ Link
-        time axes): unlinked, each chart pans/zooms alone — resizing every chart at
-        once was 'kind of brutal' UX-wise, and each broadcast also invalidates every
-        sibling's downsample cache (a real per-frame cost with many charts)."""
+        """A USER pan/zoom on a chart's X (time) axis → align every other time-chart to it,
+        so a pan/zoom on one moves them together (Option B correlation aid). Only manual
+        gestures arrive here: a chart never broadcasts its autorange or a programmatic
+        setXRange, which would switch every sibling's X autorange off (the first chart
+        became the master and the others stopped scrolling). A follower's set_x_range
+        does not re-broadcast; the guard still stops any cascade from looping. Only
+        panels with set_x_range (time charts) participate — a spectrum's X is m/z, not
+        time. User-toggleable (View ▸ Link time axes): unlinked, each chart pans/zooms
+        alone — resizing every chart at once was 'kind of brutal' UX-wise, and each
+        broadcast also invalidates every sibling's downsample cache (a real per-frame cost
+        with many charts)."""
         if self._x_linking or not getattr(self, "x_link_enabled", True):
             return
         self._x_linking = True
@@ -1390,6 +1397,16 @@ class Dashboard(QObject):
                     panel.set_x_range(t0, t1)
         finally:
             self._x_linking = False
+
+    def _broadcast_x_autorange(self, source_panel) -> None:
+        """The 'A' (auto-range) button on a linked chart → put every other time-chart's X
+        back on autorange, so 'A' undoes a linked pan for the whole group just as the pan
+        spread to it. Each chart then fits its OWN data (no common window)."""
+        if self._x_linking or not getattr(self, "x_link_enabled", True):
+            return
+        for panel in self._panels.values():
+            if panel is not source_panel and hasattr(panel, "set_x_autorange"):
+                panel.set_x_autorange()
 
     def _chart_zoomed(self, panel, t0: float, t1: float) -> None:
         """A manual pan/zoom settled on a chart → hand the visible range to the app so it can

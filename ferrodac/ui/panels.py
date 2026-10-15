@@ -357,9 +357,23 @@ class ChartPanel(Panel):
         self._k = 1.0
         # Cross-panel X (time) link: broadcast a manual pan/zoom so sibling time-charts stay
         # aligned — recovers correlation-across-charts after the one-axis-per-chart change
-        # (Option B). The Dashboard wires on_x_range and guards re-entrancy.
+        # (Option B). The Dashboard wires on_x_range and guards re-entrancy. ONLY a user
+        # gesture that moved X is broadcast (sigRangeChangedManually: wheel, drag,
+        # rubber-band), never autorange or a programmatic setXRange: those used to
+        # setXRange every sibling, which switched the sibling's own X autorange off — the
+        # first chart to autorange became the master and the others stopped scrolling with
+        # their data. A Y-only gesture (wheel/drag over the Y axis) is not broadcast either:
+        # a chart still autoranging X after the gesture never broadcasts (every gesture that
+        # moves X turns X autorange off), and an X-frozen chart skips the broadcast when X
+        # equals the last range it sent or adopted (set_x_range) (a drag's mask is always
+        # [True, True]).
         self.on_x_range = None                # callback(t0, t1) — set by the Dashboard
-        self._pi.vb.sigXRangeChanged.connect(self._emit_x_range)
+        self._last_x_broadcast = None         # last X range sent or adopted from a sibling
+        self._pi.vb.sigRangeChangedManually.connect(self._emit_manual_x_range)
+        # The 'A' (auto-range) button re-links: the Dashboard puts the linked siblings'
+        # X back on autorange too, so 'A' undoes a linked pan the way the pan spread.
+        self.on_x_autorange = None            # callback() — set by the Dashboard
+        self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the
         # tag SET changes (markers.changed, coalesced), on a mode flip (ChartFeed.
         # reconcile), or after a USER pan/zoom settles — NEVER on live autorange.
@@ -1010,17 +1024,51 @@ class ChartPanel(Panel):
         self.plot.enableAutoRange()           # a freshly-loaded slice auto-fits once;
         #                                       then the user's zoom/pan is respected
 
-    def _emit_x_range(self, _vb, rng):
-        """The X (time) range changed (a pan/zoom) → tell the Dashboard so it aligns the
-        sibling time-charts. Re-entrancy is guarded on the Dashboard side."""
-        if self.on_x_range is not None and rng is not None:
-            self.on_x_range(float(rng[0]), float(rng[1]))
+    def _emit_manual_x_range(self, _mask=None):
+        """A USER pan/zoom (pyqtgraph's sigRangeChangedManually, emitted after the range is
+        applied) → tell the Dashboard so it aligns the sibling time-charts. Only a gesture
+        that moved X is broadcast; the mask is not trusted (a drag always reports
+        [True, True]). Every pyqtgraph gesture that moves X goes through
+        setRange(disableAutoRange=True), so a chart still autoranging X after the gesture
+        was touched on Y only (wheel/drag over the Y axis) → no broadcast, else a live
+        chart's scrolling X would freeze every sibling. An X-frozen chart skips the
+        broadcast when X equals the last range it sent or adopted (set_x_range), so a
+        follower's Y-only gesture does not re-broadcast its sibling's range. Re-entrancy
+        is guarded on the Dashboard side."""
+        if self.on_x_range is None:
+            return
+        if self._pi.vb.autoRangeEnabled()[0]:
+            return                            # X still autoranging → the gesture was Y-only
+        (t0, t1), _ = self._pi.vb.viewRange()
+        last = self._last_x_broadcast
+        if (last is not None and abs(t0 - last[0]) < 1e-9
+                and abs(t1 - last[1]) < 1e-9):
+            return
+        self._last_x_broadcast = (float(t0), float(t1))
+        self.on_x_range(float(t0), float(t1))
+
+    def _emit_x_autorange(self, *_):
+        """The 'A' button was clicked (pyqtgraph has already re-enabled this chart's
+        autorange) → tell the Dashboard so the linked siblings autorange their X too."""
+        if self.on_x_autorange is not None:
+            self.on_x_autorange()
 
     def set_x_range(self, t0, t1):
-        """Adopt a sibling chart's X (time) range (cross-panel link) — exact, no padding."""
+        """Adopt a sibling chart's X (time) range (cross-panel link) — exact, no padding.
+        Switches this chart's X autorange off, as any manual pan does; the source chart's
+        'A' button turns it back on (set_x_autorange)."""
         self.plot.setXRange(t0, t1, padding=0)
         self._last_zoom_x = (float(t0), float(t1))    # stamp so a later Y-only zoom on THIS
         #                                               panel is still recognised as X-unchanged
+        self._last_x_broadcast = (float(t0), float(t1))  # and a Y-only gesture on this
+        #                                               follower does not re-broadcast the
+        #                                               adopted range (it would freeze any
+        #                                               sibling still autoranging onto it)
+
+    def set_x_autorange(self):
+        """Put this chart's X back on autorange (a linked sibling's 'A' button) — it then
+        fits its OWN data; there is no common window across the linked charts."""
+        self.plot.enableAutoRange(x=True)
 
     def zoom_time(self, t0, t1):
         self.plot.setXRange(t0, t1, padding=0.05)     # time is the X axis here

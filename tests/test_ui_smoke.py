@@ -1727,12 +1727,198 @@ def test_charts_share_a_cross_panel_x_link(qapp, make_window):
         db = w.dashboard
         a, b = db.add_panel("chart"), db.add_panel("chart")
         pa, pb = db.panel(a), db.panel(b)
-        pa.plot.setXRange(1000.0, 2000.0, padding=0)     # pan chart A
+        pa.plot.setXRange(1000.0, 2000.0, padding=0)     # pan chart A — the way pyqtgraph's
+        pa.plot.getViewBox().sigRangeChangedManually.emit([True, True])  # drag does it
         qapp.processEvents()
         lo, hi = pb.plot.getViewBox().viewRange()[0]      # chart B follows
         assert lo == pytest.approx(1000.0, abs=1) and hi == pytest.approx(2000.0, abs=1)
     finally:
         w.close()
+
+
+def _xlink_pair():
+    """A bare Dashboard (shown, so the charts have geometry) with the X-link on and two
+    time-charts: (area, dashboard, chart A, chart B)."""
+    from ferrodac.core.engine import Engine
+    from ferrodac.core.manager import DeviceManager
+    from ferrodac.ui.workspace import Dashboard, WorkspaceArea
+    area = WorkspaceArea()
+    area.resize(1200, 800)
+    area.show()
+    dash = Dashboard(area, Engine(), DeviceManager([], engine=Engine(), registry=None))
+    dash.x_link_enabled = True
+    a, b = dash.add_panel("chart"), dash.add_panel("chart")
+    return area, dash, dash.panel(a), dash.panel(b)
+
+
+@pytest.mark.ui
+def test_xlink_ignores_autorange(qapp):
+    """UC-3: a chart's AUTORANGE is not broadcast over the X-link. Chart A's source stops at
+    5 s while chart B's runs to 20 s; A's autorange used to setXRange B onto A's 0..5 s,
+    which switched B's own X autorange off, so B froze while its data kept coming (the first
+    chart became the master and the siblings stopped scrolling)."""
+    from ferrodac.core.reading import Reading
+    area, dash, pa, pb = _xlink_pair()
+    try:
+        dash.add_remote_device("g1", "G1", [("p", "P", "float", "")], [])
+        dash.add_remote_device("g2", "G2", [("p", "P", "float", "")], [])
+        dash.set_route("g1/p", pa.panel_id, True)
+        dash.set_route("g2/p", pb.panel_id, True)
+        T = 1.7e9
+        for i in range(200):        # g2 (chart B) streams 0..20 s; g1 (chart A) stops at 5 s
+            t = T + i * 0.1
+            batch = [Reading("g2", "p", t, 1.0)]
+            if i < 50:
+                batch.append(Reading("g1", "p", t, 2.0))
+            for p in dash.panels():
+                p.feed(batch)
+            qapp.processEvents()
+        vb = pb.plot.getViewBox()
+        _process_until(qapp, lambda: vb.viewRange()[0][1] >= T + 19)
+        assert vb.autoRangeEnabled()[0]                  # B still autoranges its own X
+        assert vb.viewRange()[0][1] >= T + 19            # and shows its data past A's 5 s
+    finally:
+        area.close()
+
+
+@pytest.mark.ui
+def test_xlink_programmatic_range_does_not_move_siblings(qapp):
+    """UC-3: a programmatic setXRange (no user gesture) is not broadcast — only a manual
+    pan/zoom (pyqtgraph's sigRangeChangedManually) moves the linked siblings."""
+    area, _dash, pa, pb = _xlink_pair()
+    try:
+        vb = pb.plot.getViewBox()
+        before = list(vb.viewRange()[0])
+        pa.plot.setXRange(1000.0, 2000.0, padding=0)     # programmatic, no manual emit
+        qapp.processEvents()
+        assert list(vb.viewRange()[0]) == pytest.approx(before)
+        assert vb.autoRangeEnabled()[0]                  # B's own autorange untouched
+    finally:
+        area.close()
+
+
+@pytest.mark.ui
+def test_xlink_y_only_gesture_does_not_broadcast(qapp):
+    """UC-3: a drag always reports mask [True, True], so the chart compares X against what
+    it last broadcast — a Y-only gesture (X unchanged) does not re-broadcast."""
+    area, _dash, pa, _pb = _xlink_pair()
+    try:
+        calls = []
+        dashboard_cb = pa.on_x_range
+        pa.on_x_range = lambda t0, t1: (calls.append((t0, t1)), dashboard_cb(t0, t1))
+        vb = pa.plot.getViewBox()
+        pa.plot.setXRange(1000.0, 2000.0, padding=0)
+        assert calls == []                                # programmatic → nothing yet
+        vb.sigRangeChangedManually.emit([True, True])     # the pan → one broadcast
+        pa.plot.setYRange(0.0, 1.0, padding=0)            # a Y-only change, X as before
+        vb.sigRangeChangedManually.emit([True, True])     # the drag's (unchanged-X) emit
+        assert len(calls) == 1
+        assert calls[0] == pytest.approx((1000.0, 2000.0))
+    finally:
+        area.close()
+
+
+@pytest.mark.ui
+def test_xlink_y_only_gesture_on_live_chart_does_not_broadcast(qapp):
+    """UC-3: a wheel or drag over a LIVE chart's Y axis (AxisItem -> vb.wheelEvent /
+    mouseDragEvent with axis=1) leaves X and its autorange alone. It must not broadcast the
+    chart's scrolling X: that set_x_range'd every sibling and switched their X autorange
+    off, so they froze while the source kept scrolling. The axis-drag emits mask
+    [True, True], so only the source's X autorange tells the gesture was Y-only."""
+    from ferrodac.core.reading import Reading
+    area, dash, pa, pb = _xlink_pair()
+    try:
+        dash.add_remote_device("g1", "G1", [("p", "P", "float", "")], [])
+        dash.add_remote_device("g2", "G2", [("p", "P", "float", "")], [])
+        dash.set_route("g1/p", pa.panel_id, True)
+        dash.set_route("g2/p", pb.panel_id, True)
+        T = 1.7e9
+
+        def stream(i0, i1):                   # both sources stream, 10 batches per second
+            for i in range(i0, i1):
+                t = T + i * 0.1
+                batch = [Reading("g1", "p", t, 2.0), Reading("g2", "p", t, 1.0)]
+                for p in dash.panels():
+                    p.feed(batch)
+                qapp.processEvents()
+
+        stream(0, 50)                         # 0..5 s: both charts autorange their X
+        va, vb = pa.plot.getViewBox(), pb.plot.getViewBox()
+        assert _process_until(qapp, lambda: va.viewRange()[0][1] >= T + 4.5
+                              and vb.viewRange()[0][1] >= T + 4.5)
+        calls = []
+        dashboard_cb = pa.on_x_range
+        pa.on_x_range = lambda t0, t1: (calls.append((t0, t1)), dashboard_cb(t0, t1))
+        va.scaleBy(x=None, y=1.1)             # wheel over A's left axis (axis=1) ...
+        va.sigRangeChangedManually.emit([False, True])
+        va.translateBy(y=0.5)                 # ... and a drag over it: mask says nothing
+        va.sigRangeChangedManually.emit([True, True])
+        qapp.processEvents()
+        assert calls == []                    # Y-only: nothing broadcast
+        assert va.autoRangeEnabled()[0]       # the gesture left A's X autorange on
+        assert vb.autoRangeEnabled()[0]       # B was not frozen
+        stream(50, 150)                       # 5..15 s: B keeps scrolling with its data
+        assert _process_until(qapp, lambda: vb.viewRange()[0][1] >= T + 14)
+        assert vb.autoRangeEnabled()[0]
+    finally:
+        area.close()
+
+
+@pytest.mark.ui
+def test_xlink_y_only_gesture_on_follower_does_not_broadcast(qapp):
+    """UC-3: a FOLLOWER that adopted a sibling's range (set_x_range) has X autorange off,
+    so a wheel or drag over its Y axis cannot be told apart by autorange. It must not
+    re-broadcast the adopted range: that froze any sibling still autoranging (here a chart
+    added after the linked pan) and moved it off its own data onto the follower's window."""
+    from ferrodac.core.reading import Reading
+    area, dash, pa, pb = _xlink_pair()
+    try:
+        T = 1.7e9
+        pa.plot.setXRange(T, T + 1.0, padding=0)          # pan A — B follows (set_x_range)
+        pa.plot.getViewBox().sigRangeChangedManually.emit([True, True])
+        vb = pb.plot.getViewBox()
+        assert vb.autoRangeEnabled()[0] is False
+        c = dash.add_panel("chart")                       # a chart added AFTER the pan
+        pc = dash.panel(c)
+        dash.add_remote_device("g3", "G3", [("p", "P", "float", "")], [])
+        dash.set_route("g3/p", pc.panel_id, True)
+        for i in range(50):                               # its data: T+10 .. T+15 s
+            batch = [Reading("g3", "p", T + 10.0 + i * 0.1, 3.0)]
+            for p in dash.panels():
+                p.feed(batch)
+            qapp.processEvents()
+        vc = pc.plot.getViewBox()
+        assert _process_until(qapp, lambda: vc.viewRange()[0][1] >= T + 10)
+        assert vc.autoRangeEnabled()[0]
+        calls = []
+        dashboard_cb = pb.on_x_range
+        pb.on_x_range = lambda t0, t1: (calls.append((t0, t1)), dashboard_cb(t0, t1))
+        vb.scaleBy(x=None, y=1.1)                         # wheel over B's left axis ...
+        vb.sigRangeChangedManually.emit([False, True])
+        vb.translateBy(y=0.5)                             # ... and a drag over it
+        vb.sigRangeChangedManually.emit([True, True])
+        qapp.processEvents()
+        assert calls == []                                # B's adopted X: nothing broadcast
+        assert vc.autoRangeEnabled()[0]                   # C still autoranges its X
+        assert vc.viewRange()[0][1] >= T + 10             # and still shows its own data
+    finally:
+        area.close()
+
+
+@pytest.mark.ui
+def test_xlink_autorange_button_relinks(qapp):
+    """UC-3: the 'A' (auto-range) button on a linked chart puts the siblings' X back on
+    autorange, so it undoes a linked pan for the whole group the way the pan moved it."""
+    area, _dash, pa, pb = _xlink_pair()
+    try:
+        pa.plot.setXRange(1000.0, 2000.0, padding=0)
+        pa.plot.getViewBox().sigRangeChangedManually.emit([True, True])   # manual pan
+        assert pb.plot.getViewBox().autoRangeEnabled()[0] is False       # B followed it
+        pa._pi.autoBtn.clicked.emit(None)                 # the user clicks 'A' on chart A
+        assert pa.plot.getViewBox().autoRangeEnabled()[0]
+        assert pb.plot.getViewBox().autoRangeEnabled()[0]                # B autoranges again
+    finally:
+        area.close()
 
 
 @pytest.mark.ui
