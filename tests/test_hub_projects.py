@@ -140,6 +140,47 @@ def test_gitea_provision_is_defensive():
     assert g.provision("x") == ""          # any failure → "" (hub leaves git_remote unset)
 
 
+
+def test_gitea_repo_path_quotes_the_name_fully():
+    """The repo name is ONE path segment of the admin-token API: a '/' in it must be
+    percent-encoded, never left to address another API path (quote's default
+    safe='/' used to keep it)."""
+    import urllib.error
+    from hub.gitea import GiteaProvisioner
+    g = GiteaProvisioner("http://gitea:3000", "t", org="ferrodac")
+    calls = []
+
+    def fake_api(method, path, body=None):
+        calls.append((method, path))
+        raise urllib.error.HTTPError(path, 404, "nf", None, None)
+
+    g._api = fake_api
+    assert g.repo_exists("a/b") is False
+    assert calls == [("GET", "/repos/ferrodac/a%2Fb")]
+
+
+def test_gitea_provision_refuses_unsafe_names(caplog):
+    """provision() only ever creates repos for a safe wire id within Gitea's
+    100-char repo-name limit; anything else returns "" without touching the API."""
+    import logging
+    from hub.gitea import GiteaProvisioner
+    g = GiteaProvisioner("http://gitea:3000", "t")
+    calls = []
+
+    def fake_api(method, path, body=None):
+        calls.append((method, path, body))
+        return 201, {}
+
+    g._api = fake_api
+    with caplog.at_level(logging.WARNING, logger="hub.gitea"):
+        assert g.provision("../admin") == ""
+        assert g.provision("a" * 101) == ""
+    assert calls == []                              # refused before any API call
+    assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
+    # the boundary itself is still provisioned
+    assert g.provision("a" * 100).endswith("/ferrodac/" + "a" * 100 + ".git")
+    assert calls
+
 class _FakeGitea:
     def __init__(self):
         self.calls = []
