@@ -878,7 +878,9 @@ class MainWindow(QMainWindow):
             self._retire_remote_prompts()       # relay gone → drop un-answerable remote cards
         if self.reads is not None:
             self.reads.invalidate()             # hub tier joined/left → coverage moved
-        # surface (or retire) the hub's historic catalog as routable ports
+        # surface (or retire) the hub's historic catalog as routable ports — on
+        # connect it is usually still loading (off-thread ListSources); the hub
+        # controller refreshes the ports again when it lands
         self.dashboard.refresh_ports()
         self._refresh_explorer()                # enable/disable the “On the hub…” item
         self._refresh_doc_collab()              # offer/retire the Collaborate toggle
