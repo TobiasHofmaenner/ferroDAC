@@ -9,12 +9,14 @@ on viewers, §6.1). Everything here is pure asyncio, single event loop.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import os
 import posixpath
 import threading
 import uuid as _uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from google.protobuf import json_format
 
@@ -30,6 +32,12 @@ HUB_VERSION = "0.1.0"
 # RemoveDevice. Sent down as the message's ttl_ms: the agent drops one it could not
 # start in time ('NOT applied') instead of applying it after the hub gave up on it.
 _ACK_TIMEOUT_S = 10.0
+
+
+# How long a PublishProject RPC waits for Gitea to provision the project's repo. Past
+# it the record is published without a remote, and the URL is attached when Gitea
+# answers (Hub._late_git_remote). A provision is ≤ 3 HTTP requests of ≤ 5 s each.
+PROVISION_DEADLINE_S = 8.0
 
 
 def _ttl_ms() -> int:
@@ -144,6 +152,7 @@ class Hub:
                  projects_dir: "str | None" = None, gitea=None,
                  backup_dir: "str | None" = None) -> None:
         self.gitea = gitea                          # transparent dial: auto-provision repos
+        self._gitea_pool: "ThreadPoolExecutor | None" = None   # lazy; see attach_git_remote
         self._devices: dict[str, pb.DeviceDescriptor] = {}
         self._subs: set[Subscriber] = set()
         self._frame_subs: set[Subscriber] = set()   # WatchFrames watchers (§9)
@@ -675,7 +684,8 @@ class Hub:
         """Merge a project, last-write-wins on version, persisting it as a real
         project FOLDER. Returns True if it changed our state (and was fanned out);
         False if stale/duplicate or if the id is not a safe path segment (refused
-        before anything is stored, provisioned or fanned out)."""
+        before anything is stored or fanned out). Pure merge/persist: it never talks
+        to Gitea — the RPC attaches a git remote first (`attach_git_remote`)."""
         if not is_safe_id(project.id):
             log.warning("refusing project with unsafe id %r", project.id)
             return False
@@ -685,15 +695,6 @@ class Hub:
         if cur is not None and project.version == cur.version \
                 and not project.deleted and not cur.deleted:
             return False                         # idempotent same-version upsert
-        # transparent dial: the first time we see a project with no remote, provision a
-        # git repo in the bundled Gitea and carry its URL into the stored + fanned-out
-        # record, so every member gets a clone URL without setting up git themselves.
-        if (not project.deleted and self.gitea is not None and not project.git_remote):
-            url = self.gitea.provision(project.id)
-            if url:
-                project.git_remote = url
-                log.info("transparent git: provisioned repo %s/%s for project %r",
-                         getattr(self.gitea, "org", "?"), project.id, project.name)
         self._projects[project.id] = project
         if project.deleted:
             self._remove_project_folder(project.id)
@@ -703,6 +704,70 @@ class Hub:
             etype = pb.ProjectEvent.ADDED if cur is None else pb.ProjectEvent.UPDATED
         self._emit_project(pb.ProjectEvent(type=etype, project=project))
         return True
+
+    async def attach_git_remote(self, project: pb.Project) -> None:
+        """Transparent dial (DESIGN §8.2): give a live project with no remote a git repo
+        in the bundled Gitea, carrying its credential-free URL into `project` before it
+        is merged, so every member gets a clone URL without setting up git.
+
+        No-op if the project is deleted, Gitea is off, or a remote is already set. A
+        live stored record's remote is inherited (a client replaying its record before
+        the URL reached it) instead of provisioning again. Otherwise the blocking
+        provision runs on the hub's own Gitea pool — never on the event loop, nor on
+        the default executor the Store servicer uses — and is awaited for at most
+        PROVISION_DEADLINE_S. Past that the project goes out without a remote and the
+        URL is attached when Gitea answers (`_late_git_remote`). A failure leaves the
+        remote unset."""
+        if project.deleted or self.gitea is None or project.git_remote:
+            return
+        cur = self._projects.get(project.id)
+        if cur is not None and not cur.deleted and cur.git_remote:
+            project.git_remote = cur.git_remote
+            return
+        if self._gitea_pool is None:
+            self._gitea_pool = ThreadPoolExecutor(max_workers=2,
+                                                  thread_name_prefix="hub-gitea")
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(self._gitea_pool, self.gitea.provision, project.id)
+        try:
+            url = await asyncio.wait_for(asyncio.shield(fut), PROVISION_DEADLINE_S)
+        except TimeoutError:
+            log.warning("transparent git: Gitea is slow to provision %s — publishing "
+                        "it without a remote; the URL follows if Gitea provisions it",
+                        project.id)
+            fut.add_done_callback(functools.partial(self._late_git_remote, project.id))
+            return
+        except Exception as exc:                     # noqa: BLE001 — never drop the record
+            log.warning("transparent git: provisioning %s failed: %s", project.id, exc)
+            return
+        if url:
+            project.git_remote = url
+            log.info("transparent git: provisioned repo %s/%s for project %r",
+                     getattr(self.gitea, "org", "?"), project.id, project.name)
+
+    def _late_git_remote(self, project_id: str, fut: "asyncio.Future") -> None:
+        """Done-callback (on the event loop) of a provision that outlived
+        PROVISION_DEADLINE_S. If it produced a URL and the stored record is live with
+        no remote, set the remote, persist the folder and fan the record out as
+        UPDATED at the SAME version (clients only drop an OLDER version as stale)."""
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc is not None:
+            log.warning("transparent git: provisioning %s failed: %s", project_id, exc)
+            return
+        url = fut.result()
+        cur = self._projects.get(project_id)
+        if not url or cur is None or cur.deleted or cur.git_remote:
+            return
+        project = pb.Project()
+        project.CopyFrom(cur)
+        project.git_remote = url
+        self._projects[project_id] = project
+        self._write_project_folder(project)
+        log.info("transparent git: provisioned repo %s/%s for project %r (late)",
+                 getattr(self.gitea, "org", "?"), project_id, project.name)
+        self._emit_project(pb.ProjectEvent(type=pb.ProjectEvent.UPDATED, project=project))
 
     def git_credential(self, project_id: str) -> tuple:
         """The ephemeral (url, username, password) for pushing/pulling this project's

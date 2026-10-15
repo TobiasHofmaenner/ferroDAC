@@ -11,12 +11,15 @@ held in memory client-side and injected at git time (never persisted).
 
 This is the only piece that needs a git server: Gitea runs as its own compose service,
 and the hub merely TALKS to its API (it never reimplements git). Fully defensive — any
-failure returns "" and the project simply has no auto-provisioned remote.
+failure returns "" and the project simply has no auto-provisioned remote. Every call is
+blocking HTTP, so the hub only ever runs `provision` on its own Gitea thread pool
+(Hub.attach_git_remote), never on the event loop.
 """
 from __future__ import annotations
 
 import json
 import logging
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -28,6 +31,13 @@ log = logging.getLogger(__name__)
 # Gitea refuses repo names longer than this.
 _MAX_REPO_NAME = 100
 
+# Per-request HTTP timeout. A provision makes up to 3 requests, so ≤ 15 s in all.
+_HTTP_TIMEOUT_S = 5
+
+# Circuit breaker: after a failed provision, skip Gitea for this long — provision()
+# returns "" at once instead of spending up to 3 timeouts per publish on a dead Gitea.
+_FAIL_COOLDOWN_S = 60.0
+
 
 class GiteaProvisioner:
     def __init__(self, base_url: str, token: str, org: str = "ferrodac",
@@ -38,6 +48,7 @@ class GiteaProvisioner:
         self.token = token
         self.org = org
         self.user = user                          # the token owner (URL username)
+        self._fail_until = 0.0                    # monotonic; breaker open until then
 
     # -- REST ----------------------------------------------------------------
     def _api(self, method: str, path: str, body=None):
@@ -47,7 +58,7 @@ class GiteaProvisioner:
             url, data=data, method=method,
             headers={"Authorization": f"token {self.token}",
                      "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=15) as r:   # noqa: S310 — our own hub→gitea
+        with urllib.request.urlopen(req, timeout=_HTTP_TIMEOUT_S) as r:  # noqa: S310 — our own hub→gitea
             raw = r.read()
             return r.status, (json.loads(raw) if raw else None)
 
@@ -92,14 +103,21 @@ class GiteaProvisioner:
         """Ensure a repo for the project exists and return its credential-free clone
         URL, or "" on any failure (the hub then leaves git_remote unset). An id that is
         not a safe wire id (`is_safe_id`) or exceeds Gitea's 100-char repo-name limit
-        is refused with a warning before any API call."""
+        is refused with a warning before any API call. Blocking (up to 3 requests of
+        ≤ `_HTTP_TIMEOUT_S` each). After a failure, every call within
+        `_FAIL_COOLDOWN_S` returns "" at once without touching the API."""
         if not is_safe_id(project_id) or len(project_id) > _MAX_REPO_NAME:
             log.warning("gitea provision refused for unsafe repo name %r", project_id)
+            return ""
+        if time.monotonic() < self._fail_until:
+            log.debug("gitea provision skipped for %s: Gitea failed recently", project_id)
             return ""
         try:
             self.ensure_org()
             self.ensure_repo(project_id)
             return self.clone_url(project_id)
         except Exception as exc:                  # noqa: BLE001 — never break a publish
-            log.warning("gitea provision failed for %s: %s", project_id, exc)
+            self._fail_until = time.monotonic() + _FAIL_COOLDOWN_S
+            log.warning("gitea provision failed for %s: %s (not calling Gitea again "
+                        "for %g s)", project_id, exc, _FAIL_COOLDOWN_S)
             return ""
