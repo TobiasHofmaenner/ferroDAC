@@ -46,6 +46,7 @@ from ..core.markers import MEDIA, RECORDING, is_movable
 from ..core.plotbuffer import CurveBuffer
 from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
+from ..vision.runner import FrameRef
 from ._common import color_for, fmt
 from .widget import WIDGET_TYPES, Widget
 
@@ -2268,7 +2269,12 @@ class ImagePanel(Panel):
         self.view = VideoView()
         lay.addWidget(self.view)
         self._src_key = None
-        self._last_img = None
+        self._last_img = None              # the frame shown (the detector dialog)
+        # the CV runner's view of it: FrameRef(img, t, seq, mono, interval), one
+        # attribute store per new frame so the runner thread never sees it torn
+        self._last_frame = None
+        self._frame_seq = 0                # frames fed so far (never reset)
+        self._frame_iv = None              # smoothed frame interval (s); None: unknown
         self.on_snapshot = None            # fn(source_key) — the Dashboard wires
         #                                    the app's snapshot service (§9)
         self._snap_btn = QToolButton(self.view)
@@ -2298,16 +2304,29 @@ class ImagePanel(Panel):
         if key == self._src_key:
             self._src_key = None
             self._last_img = None
+            self._last_frame = None        # the CV runner sees the camera gone
+            self._frame_iv = None          # the next camera's rate is its own
             self.view.set_image(None)
             self._snap_btn.setVisible(False)
 
     def feed(self, batch):
-        img = None
+        """Show the batch's newest frame of the bound source. A non-image value
+        (an offline camera's NaN gap) is not a frame: the last one stays, and its
+        age is what the CV runner judges staleness by."""
+        img = t = None
         for r in batch:
             if r.key == self._src_key and isinstance(r.value, QImage):
-                img = r.value
+                img, t = r.value, r.t
         if img is not None:
+            mono = time.monotonic()
+            prev = self._last_frame
+            if prev is not None:
+                dt = mono - prev.mono
+                self._frame_iv = (dt if self._frame_iv is None
+                                  else 0.8 * self._frame_iv + 0.2 * dt)
+            self._frame_seq += 1
             self._last_img = img
+            self._last_frame = FrameRef(img, t, self._frame_seq, mono, self._frame_iv)
             self.view.set_image(img)
 
 

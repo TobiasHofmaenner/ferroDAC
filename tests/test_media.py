@@ -281,6 +281,33 @@ def test_camera_panel_snapshot_button():
     assert shots == ["cam/frame"]
 
 
+def test_image_panel_records_frame_ref(qapp):
+    """AVD-6: the camera view keeps the frame the CV runner reads as one FrameRef
+    (image, the Reading's time, a sequence number, its monotonic arrival time and
+    the smoothed frame interval); a NaN offline gap is not a frame; unrouting the
+    camera clears it."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui.panels import ImagePanel
+    p = ImagePanel()
+    p.add_source("cam/frame", types.SimpleNamespace(unit="", name="Cam"))
+    img1 = _frame()
+    p.feed([Reading("cam", "frame", 42.0, img1)])
+    fr1 = p._last_frame
+    assert fr1.img is img1 and p._last_img is img1
+    assert (fr1.t, fr1.seq, fr1.interval) == (42.0, 1, None)
+    img2 = _frame(color="#a05030")
+    p.feed([Reading("cam", "other", 50.0, _frame()),       # not this panel's
+            Reading("cam", "frame", 43.0, img2)])
+    fr2 = p._last_frame
+    assert fr2.img is img2 and (fr2.t, fr2.seq) == (43.0, 2)
+    assert fr2.mono >= fr1.mono
+    assert fr2.interval == pytest.approx(fr2.mono - fr1.mono)
+    p.feed([Reading("cam", "frame", 44.0, float("nan"), 1)])   # offline gap
+    assert p._last_frame is fr2
+    p.remove_source("cam/frame")
+    assert p._last_frame is None and p._last_img is None
+
+
 def test_events_dock_shows_media_thumbnails(tmp_path):
     """A media row whose file is local gets a clickable thumbnail; a foreign
     reference (file on another box) gets none — the 🖼 button handles that."""

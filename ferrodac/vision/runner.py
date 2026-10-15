@@ -14,20 +14,39 @@ at most workers x threads cores. Every 20 ms the runner (``_tick``):
   - submits nothing while ``workers`` reads are in flight (skip-if-busy): a due
     detector stays due and goes at the next tick with a free worker, so under
     contention the read rate falls below ``rate_hz`` instead of the CPU rising;
-  - skips a frame the detector has already read (the same image object in
-    ``panel._last_img``), so a camera slower than ``rate_hz`` is not re-read.
+  - skips a frame the detector has already read (the same ``seq`` in the panel's
+    ``_last_frame``), so a camera slower than ``rate_hz`` is not re-read;
+  - publishes each read with its frame's time (``FrameRef.t``), not the time the
+    read finished;
+  - treats a frame as stale once it is older than ``max(2 s, 3 read periods,
+    3 frame intervals)`` on the local monotonic clock, or gone (the source was
+    unrouted): the frozen frame is not read, and a detector that has published
+    a read publishes ONE "no value" reading (``Detector.stale_reading``: status 1,
+    whatever its ``on_fail`` policy) per outage. The next read of a fresh frame
+    ends the outage.
 """
 
 from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
+from typing import NamedTuple
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QThread
 
 from ..core.reading import Reading
 from .ocr import _env_count, qimage_to_rgb
+
+
+class FrameRef(NamedTuple):
+    """The frame an image panel shows, as the runner reads it (``ImagePanel.feed``
+    stores one per new frame, in a single attribute store)."""
+    img: object                # the QImage
+    t: float                   # its Reading's time (wall clock of its origin)
+    seq: int                   # the panel's frame count: a new frame, a new seq
+    mono: float                # local time.monotonic() when the panel got it
+    interval: object           # smoothed seconds between frames; None: unknown
 
 
 class CVRunner(QThread):
@@ -44,10 +63,10 @@ class CVRunner(QThread):
                          else _env_count("FERRODAC_OCR_WORKERS", 2))
         self._running = False
         self._last: dict = {}        # detector id -> last submit (monotonic)
-        self._inflight: dict = {}    # detector id -> Future
-        # detector id -> the frame last submitted, compared by identity: it stands
-        # in for a frame sequence number
-        self._last_seq: dict = {}
+        self._inflight: dict = {}    # detector id -> (Future, the frame's t)
+        self._last_seq: dict = {}    # detector id -> FrameRef.seq last submitted
+        self._published: set = set()  # detector ids that have published a read
+        self._stale: set = set()     # detector ids whose stale reading is out
 
     def stop(self) -> None:
         self._running = False
@@ -59,20 +78,24 @@ class CVRunner(QThread):
 
     def _tick(self, pool, now: float) -> None:
         """One scheduling pass at monotonic time ``now`` (module docstring)."""
-        for did, fut in list(self._inflight.items()):
+        for did, (fut, t) in list(self._inflight.items()):
             if fut.done():
                 try:
                     value, status = fut.result()
                 except Exception:
                     value, status = float("nan"), 1
-                self._engine.publish(Reading("cv", did, time.time(), value, status))
+                self._engine.publish(Reading("cv", did, t, value, status))
                 del self._inflight[did]
+                self._published.add(did)
+                self._stale.discard(did)   # a fresh read ends the outage
         dets = self._get()
         ids = {det.id for det in dets}
         for did in [d for d in self._last if d not in ids]:
-            # a removed detector: drop its state (and the frame it holds)
+            # a removed detector: drop its state
             self._last.pop(did, None)
             self._last_seq.pop(did, None)
+            self._published.discard(did)
+            self._stale.discard(did)
         never = float("-inf")
         for det in sorted(dets, key=lambda d: self._last.get(d.id, never)):
             if len(self._inflight) >= self._workers:
@@ -82,12 +105,22 @@ class CVRunner(QThread):
             rate = max(getattr(det, "rate_hz", 5.0), 0.05)
             if now - self._last.get(det.id, never) < 1.0 / rate:
                 continue
-            img = getattr(det.panel, "_last_img", None)
-            if img is None or img is self._last_seq.get(det.id):
-                continue                   # no frame, or one already read
+            fr = getattr(det.panel, "_last_frame", None)
+            if fr is None or now - fr.mono > max(2.0, 3.0 / rate,
+                                                 3.0 * (fr.interval or 0.0)):
+                # no frame, or a frozen one: never read it; say "no value" once
+                if det.id in self._published and det.id not in self._stale:
+                    value, status = det.stale_reading()
+                    self._engine.publish(
+                        Reading("cv", det.id, time.time(), value, status))
+                    self._stale.add(det.id)
+                    self._last[det.id] = now
+                continue
+            if fr.seq == self._last_seq.get(det.id):
+                continue                   # a frame already read
             self._last[det.id] = now
-            self._last_seq[det.id] = img
-            self._inflight[det.id] = pool.submit(self._do_read, det, img)
+            self._last_seq[det.id] = fr.seq
+            self._inflight[det.id] = (pool.submit(self._do_read, det, fr.img), fr.t)
 
     def run(self) -> None:
         self._running = True

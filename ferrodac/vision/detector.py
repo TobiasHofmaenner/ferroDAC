@@ -6,7 +6,8 @@ routable value:
     OCR text → confidence gate → parse → gain·x + offset → accept-window → stability
 
 with a failure policy (NaN gap / zero / hold-last) whenever a step rejects the
-read. The OCR is a line read first and, when that is refused, a detect read (see
+read; a camera whose frames stop coming bypasses that policy (``stale_reading``).
+The OCR is a line read first and, when that is refused, a detect read (see
 ``Detector.read``). The Dashboard registers each Detector as a normal SourcePort.
 """
 
@@ -301,3 +302,18 @@ class Detector:
             return self._last_good, 0
         nan = float("nan") if self.numeric else empty
         return nan, 1
+
+    def stale_reading(self):
+        """The reading for a frame that stopped coming (a stale or vanished camera)
+        → ``(value, 1)``: NaN for a numeric detector, '' for text, False for bool,
+        whatever ``on_fail`` says — 'hold' or 'zero' would pass a dead camera off
+        as a good value. Clears the smoothing window, so the first read after the
+        outage is not averaged with values from before it; ``last_value`` becomes
+        the value published (the camera view's overlay shows it)."""
+        self._good = None
+        if self.numeric:
+            value = float("nan")
+        else:
+            value = False if self.parse_as == "bool" else ""
+        self.last_value = value
+        return value, 1
