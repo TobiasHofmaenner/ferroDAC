@@ -26,7 +26,11 @@ consumer of the local store, so the network never blocks recording.
 
 from __future__ import annotations
 
+import logging
+
 from .videostore import seg_key
+
+log = logging.getLogger(__name__)
 
 
 class VideoSyncEngine:
@@ -35,13 +39,16 @@ class VideoSyncEngine:
     def __init__(self, local_store, transport):
         self.local = local_store
         self.transport = transport
+        self._empty_logged: set = set()      # {(cam, seg_key)} already warned about
 
     def sync_once(self) -> int:
         """One pass: upload every local segment the remote is missing, marking
         each hub-confirmed. Returns the count uploaded. Idempotent — a no-op once
-        the remote has caught up (safe to call on a timer). A push that raises
-        ends the pass with that segment (and the rest) unmarked: retried next
-        pass."""
+        the remote has caught up (safe to call on a timer). A segment whose file
+        has vanished or is empty (0 bytes) is skipped and left unmarked, never
+        pushed (the hub would refuse it every pass and block the rest); an empty
+        one is logged once. A push that raises ends the pass with that segment
+        (and the rest) unmarked: retried next pass."""
         remote_have = set(self.transport.have())         # {(cam, seg_key)}
         sent = 0
         for cam in self.local.cameras():
@@ -52,12 +59,17 @@ class VideoSyncEngine:
                         self.local.mark_synced(cam, e["t0"])
                     continue
                 data = self.local.read_segment_bytes(cam, e["t0"])
-                if data is None:                         # file vanished → skip, not fatal
+                if not data:                             # vanished or empty → skip, unmarked
+                    if data is not None and (cam, key) not in self._empty_logged:
+                        self._empty_logged.add((cam, key))
+                        log.warning("video sync: segment %s of %s is empty (0 bytes);"
+                                    " not uploading it", e.get("file"), cam)
                     continue
-                # Raises on every outcome where the remote does not hold it (no
-                # store, commit failed, deadline), so the mark below is reached
-                # only for a stored segment. A return of 0 bytes means the remote
-                # already held it: still hub-confirmed.
+                # Only non-empty bytes reach the push. It raises on every outcome
+                # where the remote does not hold the segment (no store, commit
+                # failed, deadline), so the mark below is reached only for a
+                # stored segment. A return of 0 bytes means the remote already
+                # held it: still hub-confirmed.
                 self.transport.push_segment(cam, e["t0"], e["t1"], data)
                 self.local.mark_synced(cam, e["t0"])
                 sent += 1

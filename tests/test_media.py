@@ -682,6 +682,30 @@ def test_video_push_failure_is_not_marked_synced(tmp_path):
     assert not any(e["synced"] for e in local.segments("camA"))
 
 
+def test_empty_local_segment_is_skipped_not_blocking(tmp_path, caplog):
+    """A local segment truncated to 0 bytes after commit is skipped like a
+    vanished file and left unmarked. Pushing it would fail every pass ('segment
+    not stored') and block every later segment and camera forever."""
+    import logging
+
+    from ferrodac.core.videostore import VideoStore, seg_key
+    from ferrodac.core.videosync import LocalVideoTransport, VideoSyncEngine
+    local = VideoStore(str(tmp_path / "local"))
+    hub = VideoStore(str(tmp_path / "hub"))
+    base = 1_700_000_000.0
+    paths = [_write_seg(local, "camA", base + i * 120, base + (i + 1) * 120)
+             for i in range(3)]
+    open(paths[0], "wb").close()                       # truncate the first to 0 bytes
+    eng = VideoSyncEngine(local, LocalVideoTransport(hub))
+
+    with caplog.at_level(logging.INFO, logger="ferrodac.core.videosync"):
+        assert eng.sync_once() == 2                     # segments 2 and 3 uploaded
+        assert eng.sync_once() == 0                     # nothing left that can go
+    assert hub.have() == {("camA", seg_key(base + 120)), ("camA", seg_key(base + 240))}
+    assert [e["synced"] for e in local.segments("camA")] == [False, True, True]
+    assert len([r for r in caplog.records if "empty" in r.getMessage()]) == 1
+
+
 def test_local_video_transport_raises_when_the_target_did_not_store(tmp_path, monkeypatch):
     """The in-process transport keeps the hub's contract: a push the target does
     not end up holding raises; one it already held returns 0 (marked synced)."""

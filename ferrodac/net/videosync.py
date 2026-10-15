@@ -30,6 +30,16 @@ if GRPC_AVAILABLE:
 _SLICE = 1 << 20        # 1 MiB per streamed message — well under the 64 MiB cap
 _TIMEOUT = 8.0          # read side (pull/coverage) must not hang forever
 
+_NO_VIDEO_STORE = "hub has no video store — not syncing video"
+
+
+def _hub_has_no_video_store(exc) -> bool:
+    """A hub without a video store refuses GetVideoState / PushSegment with
+    FAILED_PRECONDITION (a legitimate live-only hub, not a transient fault)."""
+    return (GRPC_AVAILABLE and isinstance(exc, grpc.RpcError)
+            and callable(getattr(exc, "code", None))
+            and exc.code() == grpc.StatusCode.FAILED_PRECONDITION)
+
 
 class GrpcVideoTransport:
     """`have()` / `push_segment()` / `pull_segment()` over the hub's VideoStore.
@@ -111,7 +121,10 @@ class VideoSyncRunner:
     """Runs `VideoSyncEngine.sync_once()` on a background thread every `interval`
     seconds (and once on start) until stopped. Reconnect-safe: a failed pass is
     logged and retried; the hub's reported state drives what re-uploads, so
-    nothing is lost or duplicated. Mirrors net.sync.SyncRunner.
+    nothing is lost or duplicated. Mirrors net.sync.SyncRunner, including a hub
+    without a video store (FAILED_PRECONDITION): reported as ('error', 'hub has
+    no video store — not syncing video') on every pass and logged once per
+    outage (a successful pass ends the outage).
 
     The thread ("ferrodac-videosync") is the shared PeriodicWorker skeleton
     (§21.4); the channel is opened/closed ON that thread via on_start/on_stop."""
@@ -125,6 +138,7 @@ class VideoSyncRunner:
         self._on_status = on_status
         self._channel = None
         self._engine: "VideoSyncEngine | None" = None
+        self._storeless_logged = False   # the store-less hub was logged (once per outage)
         self._worker = PeriodicWorker(self._pass, interval, "ferrodac-videosync",
                                       run_immediately=True,
                                       on_start=self._open, on_stop=self._close)
@@ -160,7 +174,17 @@ class VideoSyncRunner:
                 self._report("idle", f"synced {n} clip segment(s)")
             else:
                 self._report("idle", "video up to date")
+            self._storeless_logged = False
         except Exception as exc:                         # noqa: BLE001 (reconnect next tick)
+            if _hub_has_no_video_store(exc):
+                if not self._storeless_logged:
+                    self._storeless_logged = True
+                    why = (exc.details() if callable(getattr(exc, "details", None))
+                           else "") or "hub has no video store"
+                    log.warning("video sync: %s; not syncing video (retry every %.0fs)",
+                                why.splitlines()[0], self.interval)
+                self._report("error", _NO_VIDEO_STORE)
+                return
             log.warning("video sync pass failed (retry in %.0fs): %s",
                         self.interval, exc)
             self._report("error", str(exc).splitlines()[0][:80])
