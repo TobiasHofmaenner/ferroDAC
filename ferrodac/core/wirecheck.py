@@ -18,11 +18,12 @@ A third check gates git remote URLs, which reach git's argv on the client
 (clone, ``remote add``/``set-url``) and travel in the shared project record:
 
 * ``check_remote_url`` refuses anything git could read as an option (a leading
-  ``-``, an ssh host or user starting with ``-``, percent-encoded or not) or as
-  a ``<transport>::`` remote helper, and admits only the network forms (http,
-  https, ssh, git+ssh, ssh+git, scp-like ``user@host:path``) unless the caller
-  opts into local paths and ``file://`` (``allow_local``, for a remote the user
-  typed themselves).
+  ``-`` or ``[-``, an ssh host or user starting with ``-``, percent-encoded or
+  not, inside ``[...]`` IPv6 brackets or not) or as a ``<transport>::`` remote
+  helper, and admits only the network forms (http, https, ssh, git+ssh,
+  ssh+git, scp-like ``user@host:path``) unless the caller opts into local
+  paths and ``file://`` (``allow_local``, for a remote the user typed
+  themselves).
 
 Shared by the hub (``server/hub``) and the app, so both sides agree on one rule.
 """
@@ -77,15 +78,20 @@ def check_remote_url(url, *, allow_local: bool = False) -> str:
     raise ValueError saying why. Callers still put ``--`` before it in argv.
 
     Always refused: a non-string or empty value; NUL, CR or LF anywhere; a
-    leading ``-`` (git would parse it as an option); ``<transport>::`` remote
+    leading ``-`` (git would parse it as an option) or ``[-`` (git reads
+    ``[-oX]:path`` as scp-like and strips the brackets, leaving the ssh host
+    ``-oX``); ``<transport>::`` remote
     helpers (``ext::``, ``fd::``, ``0x::``, ...: any name git's helper syntax
     admits, digit-first included); a ``<scheme>://`` URL other than http, https,
     ssh, git+ssh, ssh+git (``git://`` included) — and those need a host that is
     present. The host and the whole authority (``user@host:port``) are checked
     AFTER percent-decoding, because git url-decodes ssh://, git+ssh:// and
-    ssh+git:// URLs before it parses the host: neither may start with ``-``
-    (``ssh://%2DoProxyCommand=x/y`` is the host ``-oProxyCommand=x`` to git)
-    or contain a decoded NUL, CR or LF.
+    ssh+git:// URLs before it parses the host, and with leading ``[`` removed,
+    because git then strips ``[IPv6]`` brackets from the host before it hands
+    it to ssh: neither may start with ``-`` (``ssh://%2DoProxyCommand=x/y``
+    and ``ssh://%5B-oProxyCommand=x%5D/y`` are both the host
+    ``-oProxyCommand=x`` to git) or contain a decoded NUL, CR or LF. A real
+    IPv6 host (``ssh://git@[::1]:22/y``) passes.
     Accepted: the network URLs just named and scp-like ``[user@]host:path``
     (without ``user@`` the host needs 2+ characters, so ``C:\\x`` is not one).
     With `allow_local`, also ``file://`` URLs and any other (local or NAS)
@@ -94,9 +100,9 @@ def check_remote_url(url, *, allow_local: bool = False) -> str:
         raise ValueError("the remote URL is empty")
     if any(c in url for c in "\0\r\n"):
         raise ValueError("the remote URL contains a NUL or line-break character")
-    if url.startswith("-"):
-        raise ValueError("the remote URL starts with '-' (git would read it as an "
-                         "option)")
+    if url.lstrip("[").startswith("-"):
+        raise ValueError("the remote URL starts with '-' or '[-' (git would read "
+                         "it as an option)")
     if _HELPER.match(url):
         raise ValueError("'<transport>::' remote helpers are not allowed")
     m = _SCHEME.match(url)
@@ -117,7 +123,9 @@ def check_remote_url(url, *, allow_local: bool = False) -> str:
             raise ValueError(f"the remote URL is malformed ({exc})") from None
         if not host:
             raise ValueError("the remote URL has no host")
-        host, authority = unquote(host), unquote(parts.netloc)
+        # git strips [IPv6] brackets from the decoded host before ssh sees it
+        host = unquote(host).lstrip("[")
+        authority = unquote(parts.netloc).lstrip("[")
         if host.startswith("-") or authority.startswith("-"):
             raise ValueError("the remote URL's host or user name starts with '-'")
         if any(c in authority for c in "\0\r\n"):

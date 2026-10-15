@@ -601,7 +601,14 @@ _REJECTED_ALWAYS = ["--upload-pack=x", "-u", "ext::sh -c x", "fd::3",
                     "ssh://%2DoProxyCommand=x/y", "git+ssh://%2Do@h/y",
                     # git's helper/scheme names may start with a digit
                     "0x::foo", "9p::x", "1ext::sh -c x", "0x://foo",
-                    "ssh://h%0A/y", "ssh://g%00@h/y"]
+                    "ssh://h%0A/y", "ssh://g%00@h/y",
+                    # git strips the [IPv6] brackets from the decoded host, and
+                    # reads '[host]:path' as scp-like with the bracketed host
+                    "ssh://%5B-oProxyCommand=x%5D/y",
+                    "git+ssh://%5B-oProxyCommand=x%5D:22/y",
+                    "ssh://%5B%2DoProxyCommand=x%5D/y",
+                    "ssh://%5B-oProxyCommand=x%5D@h/y",
+                    "[-oProxyCommand=x]:path"]
 
 
 def test_check_remote_url_strict_accepts_network_forms():
@@ -610,7 +617,8 @@ def test_check_remote_url_strict_accepts_network_forms():
                 "git@h:o/r.git", "git+ssh://git@h/o/r.git", "ssh+git://h/o/r.git",
                 "HTTPS://git.example.com/o/r.git", "gitea.local:o/r.git",
                 "192.168.1.10:o/r.git", "git@10.0.0.5:o/r.git",
-                "ssh://git@h/o%20r.git"):
+                "ssh://git@h/o%20r.git",
+                "ssh://[::1]/y", "ssh://git@[::1]:22/y"):
         assert check_remote_url(url) == url
         assert check_remote_url(url, allow_local=True) == url
 
