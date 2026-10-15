@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -2095,7 +2096,13 @@ class _ROIEditor(QWidget):
 
 
 class ImageConfigDialog(QDialog):
-    """Add/edit OCR text-detection sources on one image (camera) display sink."""
+    """Add/edit OCR text-detection sources on one image (camera) display sink.
+
+    Its preview (Test read, the Live tick, a redrawn ROI) reads off the GUI thread:
+    the ROI is cropped on the GUI thread and read by the preview detector in the
+    dialog's own one-thread pool, at most one read in flight. A request while one
+    runs marks the preview dirty; ``_refresh_frame`` shows a finished read and then
+    requests the dirty one."""
 
     def __init__(self, dashboard: Dashboard, sink_key: str, parent=None):
         super().__init__(parent)
@@ -2119,10 +2126,21 @@ class ImageConfigDialog(QDialog):
         root.addLayout(self._build_form(), 2)
 
         self._selected_did = None
+        # the preview's OCR (1-2 s a read, plus the model's first load) runs here
+        self._preview_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="fd-ocr-preview")
+        self._preview_fut = None           # the read in flight (None: idle)
+        self._preview_det = None           # the detector it reads with
+        self._preview_dirty = False        # asked again while it ran
+        # a drawn ROI previews once it settles, not on every redraw
+        self._roi_debounce = QTimer(self)
+        self._roi_debounce.setSingleShot(True)
+        self._roi_debounce.setInterval(250)
+        self._roi_debounce.timeout.connect(self._request_preview)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh_frame)
         self._timer.start(150)
-        self.editor.roi_changed.connect(lambda: self._test_read())
+        self.editor.roi_changed.connect(lambda: self._roi_debounce.start())
         self._reload_list()
 
     # -- form ----------------------------------------------------------------
@@ -2240,7 +2258,7 @@ class ImageConfigDialog(QDialog):
 
         row = QHBoxLayout()
         test = QPushButton("Test read")
-        test.clicked.connect(lambda: self._test_read())
+        test.clicked.connect(lambda: self._request_preview())
         self._add_btn = QPushButton("Add detection")
         self._add_btn.clicked.connect(self._add)
         row.addWidget(test)
@@ -2285,12 +2303,14 @@ class ImageConfigDialog(QDialog):
     def _refresh_frame(self):
         if self.panel is not None:
             self.editor.set_frame(getattr(self.panel, "_last_img", None))
-        # live preview: re-OCR every ~3rd tick (~450 ms) so the value tracks
+        self._collect_preview()
+        # live preview: request a read every ~3rd tick (~450 ms) so the value
+        # tracks; with a read still running this only marks the preview dirty
         self._preview_tick = getattr(self, "_preview_tick", 0) + 1
         if (getattr(self, "_live", None) is not None and self._live.isChecked()
                 and self.editor.current_roi() is not None
                 and self._preview_tick % 3 == 0):
-            self._test_read()
+            self._request_preview()
 
     @staticmethod
     def _opt_float(le):
@@ -2329,14 +2349,48 @@ class ImageConfigDialog(QDialog):
         return Detector(id="_preview", sink_key=self.sink_key,
                         roi=self.editor.current_roi() or (0, 0, 1, 1), **cfg)
 
-    def _test_read(self):
+    def _request_preview(self):
+        """Start a preview read of the ROI on the current frame, off the GUI thread
+        (the Test button, the Live tick and a settled ROI all come here). With a
+        read in flight it only marks the preview dirty. The ROI is cropped here
+        (the frame is the GUI's) and read whole by the detector's own read path,
+        the runner's."""
         roi = self.editor.current_roi()
         img = getattr(self.panel, "_last_img", None)
         if roi is None or img is None or img.isNull():
             self._result.setText("draw a box over a live frame first")
             return
+        if self._preview_fut is not None:
+            self._preview_dirty = True
+            return
+        rect = QRect(*(int(v) for v in roi)).intersected(img.rect())
+        if rect.isEmpty():
+            self._result.setText("draw a box over a live frame first")
+            return
         det = self._current_detector()
-        value, text, status = det.read(qimage_to_rgb(img))   # the runner's read path
+        det.roi = (0, 0, rect.width(), rect.height())
+        crop = qimage_to_rgb(img.copy(rect))
+        self._preview_det = det
+        self._preview_fut = self._preview_pool.submit(det.read, crop)
+
+    def _collect_preview(self):
+        """Show the preview read once it has finished (a failed read as 'preview
+        failed'), then request the next one if it was asked for meanwhile."""
+        fut = self._preview_fut
+        if fut is None or not fut.done():
+            return
+        det, self._preview_fut, self._preview_det = self._preview_det, None, None
+        try:
+            value, text, status = fut.result()
+        except Exception as e:
+            self._result.setText(f"preview failed: {e or type(e).__name__}")
+        else:
+            self._show_preview(det, value, text, status)
+        if self._preview_dirty:
+            self._preview_dirty = False
+            self._request_preview()
+
+    def _show_preview(self, det, value, text, status):
         dbg = det.last_debug
         if dbg is not None and dbg.ndim == 2:        # show what the engine sees
             h, w = dbg.shape
@@ -2433,6 +2487,9 @@ class ImageConfigDialog(QDialog):
 
     def closeEvent(self, event):  # noqa: N802
         self._timer.stop()
+        self._roi_debounce.stop()
+        # a read in flight finishes on its own; nothing waits for it or shows it
+        self._preview_pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
 
