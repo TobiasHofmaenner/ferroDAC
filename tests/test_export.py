@@ -329,3 +329,82 @@ def test_export_opens_declare_encoding():
             missing.append(node.lineno)
     assert writes, "guard found no write-mode open() — the AST walk is stale"
     assert not missing, f"open() without encoding= at export.py lines {missing}"
+
+
+# -- a hub read that fails must not export as "no data" (SY-4) -------------------
+class _FakeHubTier:
+    """Mimics HubReadTier: the display reads swallow a failure to empty (as the
+    hub tier's do), the strict ones raise; coverage_strict answers or raises."""
+
+    def __init__(self, cov, *, coverage_fails=False):
+        self.cov = list(cov)
+        self.coverage_fails = coverage_fails
+        self.bulk_reads = []
+
+    def coverage(self, series):
+        return [] if self.coverage_fails else list(self.cov)
+
+    def coverage_strict(self, series):
+        if self.coverage_fails:
+            raise ConnectionError("hub unreachable")
+        return list(self.cov)
+
+    def cached_coverage(self, series):
+        return []
+
+    def query(self, series, t0, t1, max_points=2000):
+        return np.array([]), np.array([])
+
+    def read_raw(self, series, t0, t1):              # display path: error → empty
+        return np.array([]), np.array([])
+
+    def read_raw_trace(self, series, t0, t1):
+        return []
+
+    def read_raw_bulk(self, series, t0, t1):
+        self.bulk_reads.append((series, t0, t1))
+        raise ConnectionError("ReadRaw: DEADLINE_EXCEEDED")
+
+    def read_raw_trace_bulk(self, series, t0, t1):
+        raise ConnectionError("ReadRawTrace: DEADLINE_EXCEEDED")
+
+
+def test_export_fails_loudly_when_hub_read_fails(tmp_path):
+    """A span the hub claims (coverage_strict) whose read fails aborts the export:
+    it used to come back empty from the hub tier and the export silently left
+    those samples out (6M samples exported as 0)."""
+    empty = ZarrStore(str(tmp_path / "client.zarr"))
+    res = Resolver([RamTier(HistoryBuffer()), empty])
+    hub = _FakeHubTier([(BASE, BASE + 100.0)])
+    res.set_remote(hub)
+    dest = str(tmp_path / "out")
+    sources = {"dev:psu/voltage": {"name": "Voltage", "unit": "V", "dtype": "float"}}
+    with pytest.raises(ConnectionError, match="DEADLINE_EXCEEDED"):
+        export_window(dest, sources, res, BASE, BASE + 100.0)
+    assert hub.bulk_reads == [("dev:psu/voltage", BASE, BASE + 100.0)]
+    assert not os.path.exists(os.path.join(dest, "data.csv"))
+    assert not os.path.exists(os.path.join(dest, "manifest.json"))
+
+
+def test_export_warns_when_hub_coverage_unavailable(tmp_path):
+    """Decision: when the hub's coverage cannot be fetched the export completes
+    from the local data, and manifest['warnings'] says what is missing."""
+    d, st = _store_with_data()
+    res = Resolver([RamTier(HistoryBuffer()), st])
+    res.set_remote(_FakeHubTier([(BASE - 500.0, BASE + 500.0)], coverage_fails=True))
+    dest = str(tmp_path / "out")
+    man = export_window(dest, _sources(), res, BASE, BASE + 10.0)
+    rows = _read(os.path.join(dest, "data.csv"))
+    assert len(rows) > 1                                    # the local rows are there
+    assert man["warnings"] and all("hub coverage unavailable" in w
+                                   for w in man["warnings"])
+    assert any("dev:psu/voltage" in w for w in man["warnings"])
+    with open(os.path.join(dest, "manifest.json"), encoding="utf-8") as fh:
+        assert json.load(fh)["warnings"] == man["warnings"]
+
+
+def test_export_without_hub_has_no_warnings():
+    d, st = _store_with_data()
+    res = Resolver([RamTier(HistoryBuffer()), st])
+    man = export_window(os.path.join(d, "ok"), _sources(), res, BASE, BASE + 10.0)
+    assert "warnings" not in man and man["sources"]

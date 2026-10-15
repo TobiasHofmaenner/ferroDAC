@@ -430,3 +430,80 @@ def test_offset_refusal_heals_a_lagging_sync_state(monkeypatch, tmp_path):
     assert hub.epoch_lengths() == {(KEY, "s1"): 40}   # … and the state healed
     assert eng.sync_once() == 60
     _assert_mirrors(local, hub)
+
+
+# -- the hub counts a read before it builds it (SY-4) ----------------------------
+def _stamps(rng, n, chunk):
+    """n non-decreasing stamps with equal-stamp runs: random repeats, a run
+    straddling every chunk start, and one run longer than a whole chunk."""
+    step = rng.choice([0.0, 0.5, 1.0, 2.0], size=n, p=[0.3, 0.2, 0.4, 0.1])
+    for b in range(chunk, n, chunk):                  # runs across every chunk start
+        step[max(1, b - 3):b + 3] = 0.0
+    step[2 * chunk - 10:3 * chunk + 10] = 0.0         # a run over a whole chunk
+    step[0] = 0.0
+    return BASE + np.cumsum(step)
+
+
+def _windows(rng, stamps, k):
+    """k windows [a, b]: endpoints that hit stamps exactly (many of them chunk
+    starts inside equal runs) or fall between them, plus the whole range, two
+    single-stamp windows and one past the end."""
+    pool = np.concatenate(stamps)
+    lo, hi = float(pool.min()), float(pool.max())
+    out = [(lo - 1.0, hi + 1.0), (lo, lo), (hi, hi), (hi + 5.0, hi + 9.0)]
+    while len(out) < k:
+        ends = []
+        for _ in range(2):
+            if rng.random() < 0.6:
+                ends.append(float(rng.choice(pool)))
+            else:
+                ends.append(float(rng.uniform(lo - 2.0, hi + 2.0)))
+        out.append((min(ends), max(ends)))
+    return out
+
+
+def test_count_raw_matches_read_raw(monkeypatch, tmp_path):
+    """count_raw (what ReadRaw checks against its cap) equals len(read_raw) and the
+    numpy truth for 200 seeded windows over 3 epochs: one indexed, one whose chunk
+    index was removed (a legacy epoch: full read), one flagged nonmono (masked).
+    Equal stamps straddle every chunk start, and one run covers a whole chunk:
+    a window starting on such a stamp must still count (and read) the equal rows
+    at the end of the previous chunk. Likewise count_raw_trace for scans x bins.
+    The chunk constants are shrunk (256 / 64) so the head/tail-chunk count runs."""
+    from faults import zarr_epoch
+    from ferrodac.store import zarrstore
+    monkeypatch.setattr(zarrstore, "_CHUNK", 256)
+    monkeypatch.setattr(zarrstore, "_TCHUNK", 64)
+    rng = np.random.default_rng(20261015)
+    path = tmp_path / "s"
+    st = ZarrStore(path)
+    st.add_source(KEY)
+    t1 = _stamps(rng, 256 * 7 + 77, 256)
+    t2 = _stamps(rng, 256 * 5 + 3, 256) + 400.0        # overlaps e1 in time
+    t3 = BASE + 100.0 + rng.uniform(0.0, 600.0, 900)   # goes backwards: flagged
+    for ep, t in (("e1", t1), ("e2", t2), ("e3", t3)):
+        st.append(KEY, t, np.arange(len(t), dtype="f8"), epoch=ep)
+    st.add_source("rga/spec", dtype="trace")
+    s1 = _stamps(rng, 64 * 6 + 9, 64)
+    s2 = _stamps(rng, 64 * 4 + 1, 64) + 150.0
+    st.append_traces("rga/spec", s1, np.arange(8.0), np.ones((len(s1), 8)), epoch="t1")
+    st.append_traces("rga/spec", s2, np.arange(5.0), np.ones((len(s2), 5)), epoch="t2")
+    assert zarr_epoch(path, KEY, "e3").attrs.get("nonmono") is True
+    del zarr_epoch(path, KEY, "e2").attrs["cidx"]                # a legacy epoch
+    del zarr_epoch(path, "rga/spec", "t2").attrs["cidx"]
+    st = ZarrStore(path)                                          # new process
+
+    every = np.concatenate([t1, t2, t3])
+    for a, b in _windows(rng, [t1, t2, t3], 200):
+        rt, _rv = st.read_raw(KEY, a, b)
+        truth = int(np.count_nonzero((every >= a) & (every <= b)))
+        assert len(rt) == truth, (a, b)
+        assert st.count_raw(KEY, a, b) == truth, (a, b)
+    for a, b in _windows(rng, [s1, s2], 200):
+        blocks = st.read_raw_trace("rga/spec", a, b)
+        truth = (8 * int(np.count_nonzero((s1 >= a) & (s1 <= b)))
+                 + 5 * int(np.count_nonzero((s2 >= a) & (s2 <= b))))
+        assert sum(len(bt) * by.shape[1] for bt, by, _bx in blocks) == truth, (a, b)
+        assert st.count_raw_trace("rga/spec", a, b) == truth, (a, b)
+    assert st.count_raw("nope", 0.0, 1e12) == 0
+    assert st.count_raw_trace("nope", 0.0, 1e12) == 0

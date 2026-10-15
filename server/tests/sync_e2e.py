@@ -4,8 +4,9 @@ An agent syncs a local Zarr store to the hub's Zarr store over the Store service
 (GetSyncState + PushChunk), and the hub is then read back as a resolver tier
 (ListSources / GetCoverage / Query / ReadRaw). Verifies cold backfill mirrors
 exactly, live tails upload incrementally, the hub refuses a stale offset
-(ABORTED) and an offset-less replay (INVALID_ARGUMENT) without appending, and the
-read RPCs return the data.
+(ABORTED) and an offset-less replay (INVALID_ARGUMENT) without appending, the
+read RPCs return the data, and a paged bulk read (small pages, so the hub refuses
+and the client splits) equals the hub store's own read.
 
 Run (from server/):  PYTHONPATH=..:.:gen python tests/sync_e2e.py
 """
@@ -118,6 +119,25 @@ async def main() -> int:
     assert len(qy.x) > 0
     print(f"✓ read tier over gRPC: ListSources={len(keys)}, coverage, "
           f"ReadRaw={len(raw.t)} pts, Query={len(qy.x)} pts")
+
+    # 3b) PAGED bulk read: pages of 100 values, so the hub refuses the window with
+    #     its count and the client splits it; the stitched result equals the hub
+    #     store's own read, scalars and trace blocks alike.
+    from ferrodac.net.readtier import HubReadTier
+    paged = HubReadTier(channel, page_values=100)
+    bt, bv = await asyncio.to_thread(paged.read_raw_bulk, "dev/g1", BASE, BASE + 100)
+    ht, hv = hub_store.read_raw("dev/g1", BASE, BASE + 100)
+    assert len(ht) == 600 and np.array_equal(bt, ht) and np.array_equal(bv, hv), \
+        (len(bt), len(ht))
+    refused = await asyncio.to_thread(lambda: stub.ReadRaw(pb.RawRequest(
+        source="dev/g1", t0=BASE, t1=BASE + 100, max_values=100)))
+    assert len(refused.t) == 0 and refused.total_values == 600, refused.total_values
+    tb = await asyncio.to_thread(paged.read_raw_trace_bulk, "rga/spec", BASE, BASE + 100)
+    want = hub_store.read_raw_trace("rga/spec", BASE, BASE + 100)
+    assert len(tb) == len(want) == 1, (len(tb), len(want))
+    assert all(np.array_equal(a, b) for a, b in zip(tb[0], want[0], strict=True))
+    print(f"✓ paged bulk read over gRPC: {len(bt)} samples + {len(tb[0][0])} scans "
+          f"in pages of 100 values, equal to the hub store's read")
 
     # 4) HUB AS A RESOLVER TIER: a client with EMPTY local tiers reads the hub's
     #    history through the resolver (the wiped-local-store / viewer scenario).
