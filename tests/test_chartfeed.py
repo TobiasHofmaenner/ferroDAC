@@ -169,7 +169,10 @@ class _FeedPanel(_FakePanel):
         self.fed.extend(batch)
 
 
-def _stream_rig():
+def _stream_rig(reads=None, panel=None, wrap=lambda resolver: resolver):
+    """The real store + TimeContext + ReplayController behind a ChartFeed. `reads`
+    is the ReadService stand-in (None = headless/synchronous), `panel` the feed
+    target, `wrap` decorates the resolver (a thread spy)."""
     from ferrodac.core.bus import Bus
     from ferrodac.core.reading import Reading
     from ferrodac.store import ReplayController
@@ -181,9 +184,10 @@ def _stream_rig():
     engine_bus = Bus()
     tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
     ctl = ReplayController(engine_bus, st, tc, sources=lambda: ["dev/a"])
-    panel = _FeedPanel()
-    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
-                   reads=lambda: None, time_context=lambda: tc,
+    panel = panel if panel is not None else _FeedPanel()
+    resolver = wrap(Resolver([st]))
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
                    replay=lambda: ctl)
     cf.attach(engine_bus, ctl.bus)
     return engine_bus, tc, ctl, panel, cf, Reading
@@ -328,16 +332,33 @@ def test_backfill_draws_the_envelope_not_a_halved_midline():
 # -- §22 step 6: the full transition matrix + zoom supersession ------------------
 
 class _FakeReads:
-    """Mimics ReadService.query's signature: async, coalesced by ticket key —
+    """Mimics ReadService.query/.call signatures: async, coalesced by ticket key —
     the test fires results by hand to model in-flight/stale deliveries."""
 
     def __init__(self):
         self.pending = []                       # (series, t0, t1, mp, on_result)
         self.errors = []                        # the matching on_error callbacks
+        self.calls = []                         # call(): (fn, on_result, on_error, key)
 
     def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
         self.pending.append((series, t0, t1, mp, on_result))
         self.errors.append(on_error)
+
+    def call(self, fn, *, key, on_result=None, on_error=None):
+        self.calls.append((fn, on_result, on_error, key))
+
+    def run(self, i):
+        """Run call #i's work fn (here, on the test thread) and deliver its result
+        or error — what the pool + the GUI marshal do in the app."""
+        fn, on_result, on_error, _ = self.calls[i]
+        try:
+            res = fn()
+        except Exception as exc:                # noqa: BLE001 — routed like the service
+            if on_error is not None:
+                on_error(exc)
+            return
+        if on_result is not None:
+            on_result(res)
 
 
 def test_zoom_requeries_owned_curves_and_discards_stale_results():
@@ -501,6 +522,7 @@ def test_play_slices_survive_late_backdrop(qapp):
     assert tc.mode is Mode.PLAYING and panel._query_owned == set()
     series, q0, q1, mp, deliver = reads.pending[-1]
     cf.advance(q1, q1 + 2.0)                    # the playhead walks on: slices > t1
+    reads.run(0)                                # …and its (async) slice read lands
     b = panel._buf["dev/a"]
     played = b.x[b.x > q1].copy()
     assert len(played) >= 15                    # 10 Hz → ~20 samples appended
@@ -529,3 +551,126 @@ def test_owned_envelope_still_replaces_whole_curve(qapp):
     assert not (b.y == 5.0).any()               # the pre-existing points are replaced
     assert b.x[-1] <= q1
     assert len(b) == int(np.isfinite(np.asarray(env_x, dtype="f8")).sum())
+
+
+# -- UC-11: advance() is an async single-flight pump (ui-charts-11) -----------------
+
+class _GuardedFeedPanel(_FeedPanel):
+    """Records every fed reading (`fed`) and, per key, what ChartPanel.feed's
+    monotonic guard keeps (`kept`: a sample at or before the curve's last x is
+    dropped) — the contract the pump's inclusive, contiguous slices rely on."""
+
+    def __init__(self):
+        super().__init__()
+        self.kept = {}
+
+    def feed(self, batch):
+        super().feed(batch)
+        for r in batch:
+            k = self.kept.setdefault(r.key, [])
+            if not k or r.t > k[-1]:
+                k.append(r.t)
+
+
+def test_advance_async_single_flight_coalesces_in_order():
+    """With a ReadService, advance() never reads on the GUI thread: ONE slice read
+    is in flight, the slices the playhead walks meanwhile coalesce into the next
+    read, and the tail lands in time order with no gap at either seam. Regression:
+    the per-tick resolver reads ran inline (35-259 ms per tick for 4 curves)."""
+    reads = _FakeReads()
+    _, tc, ctl, panel, cf, _ = _stream_rig(reads, panel=_GuardedFeedPanel())
+    cf.advance(BASE + 10, BASE + 12)
+    cf.advance(BASE + 12, BASE + 14)
+    cf.advance(BASE + 14, BASE + 16)
+    assert len(reads.calls) == 1                # single flight: 12..16 waits, coalesced
+    assert panel.fed == []                      # nothing was read inline
+    reads.run(0)                                # 10..12 lands → the pending range goes
+    assert len(reads.calls) == 2
+    reads.run(1)
+    assert len(reads.calls) == 2                # nothing left to pump
+    raw = [r.t for r in panel.fed]
+    assert raw == sorted(raw)                   # delivered in time order
+    kept = np.array(panel.kept["dev/a"])
+    assert np.all(np.diff(kept) > 0)            # strictly increasing
+    assert kept[0] == pytest.approx(BASE + 10) and kept[-1] == pytest.approx(BASE + 16)
+    assert np.diff(kept).max() < 0.1 + 1e-6     # 10 Hz: no hole at either seam
+    assert len(kept) == 61                      # every sample of [10, 16], once
+
+
+def test_advance_results_dropped_after_navigation():
+    """A slice read in flight when navigation resets the display (reconcile(force))
+    is dropped at delivery; the new play session pumps at once and a stale delivery
+    does not release ITS single-flight slot."""
+    reads = _FakeReads()
+    _, tc, ctl, panel, cf, _ = _stream_rig(reads)
+    cf.advance(BASE + 10, BASE + 12)
+    cf.reconcile(force=True)                    # navigation: a new session (gen)
+    cf.advance(BASE + 20, BASE + 22)            # submits at once — not stuck behind
+    assert len(reads.calls) == 2                # the stale read
+    reads.run(0)                                # the stale slice lands late…
+    assert panel.fed == []                      # …and is dropped, never fed
+    cf.advance(BASE + 22, BASE + 24)            # the new read is still in flight →
+    assert len(reads.calls) == 2                # coalesced, not a second flight
+    reads.run(1)
+    assert len(reads.calls) == 3                # 22..24 submitted on delivery
+    reads.run(2)
+    ts = [r.t for r in panel.fed]
+    assert ts and min(ts) >= BASE + 20 and max(ts) <= BASE + 24
+
+
+def test_advance_read_error_keeps_the_pump_running():
+    """A failed slice read delivers nothing but frees the slot: what accumulated
+    meanwhile is submitted, and the pump keeps advancing."""
+    reads = _FakeReads()
+    _, tc, ctl, panel, cf, _ = _stream_rig(reads)
+    cf.advance(BASE + 10, BASE + 12)
+    cf.advance(BASE + 12, BASE + 14)
+    _, _, on_error, _ = reads.calls[0]
+    on_error(RuntimeError("store hiccup"))
+    assert panel.fed == []
+    assert len(reads.calls) == 2                # the accumulated range was submitted
+    reads.run(1)
+    ts = [r.t for r in panel.fed]
+    assert ts and min(ts) >= BASE + 12 and max(ts) <= BASE + 14
+
+
+def test_advance_reads_off_gui_thread():
+    """The slice read runs on the ReadService pool; the panel is fed only when the
+    delivery runs on the consumer (GUI) thread."""
+    import threading
+    import time
+
+    from ferrodac.store.asyncread import ReadService
+
+    class _Spy:
+        def __init__(self, inner):
+            self.inner, self.threads = inner, []
+
+        def knows(self, *a, **kw):
+            return self.inner.knows(*a, **kw)
+
+        def read_raw(self, *a, **kw):
+            self.threads.append(threading.current_thread())
+            return self.inner.read_raw(*a, **kw)
+
+    queued = []                                 # the deferred GUI marshal
+    spies = []
+    reads = ReadService(None, deliver=queued.append)
+    try:
+        _, tc, ctl, panel, cf, _ = _stream_rig(
+            reads, wrap=lambda r: spies.append(_Spy(r)) or spies[-1])
+        spy = spies[0]
+        cf.advance(BASE + 10, BASE + 12)
+        deadline = time.monotonic() + 10.0
+        while not queued and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert queued, "the slice read never completed"
+        assert panel.fed == []                  # not fed from the worker
+        assert spy.threads
+        assert all(t is not threading.main_thread() for t in spy.threads)
+        assert all(t.name.startswith("fd-read") for t in spy.threads)
+        queued.pop(0)()                         # the GUI thread runs the delivery
+        got = [r for r in panel.fed if BASE + 10 <= r.t <= BASE + 12]
+        assert 15 <= len(got) <= 25             # 10 Hz data → ~20 samples
+    finally:
+        reads.shutdown()

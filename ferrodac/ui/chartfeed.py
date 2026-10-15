@@ -64,6 +64,14 @@ class ChartFeed:
         # whose seq no longer matches was superseded and is dropped at delivery.
         self._seq = 0
         self._win_req: dict[tuple[int, str], int] = {}
+        # advance() pump (PLAYING slices, off the GUI thread): one read in flight
+        # per generation; `_adv_range` accumulates what the playhead walked
+        # meanwhile; `_adv_trace` caches _is_trace per play session. _adv_reset()
+        # (from reconcile) starts a new generation and drops in-flight results.
+        self._adv_gen = 0
+        self._adv_busy = False
+        self._adv_range: tuple[float, float] | None = None
+        self._adv_trace: dict[str, bool] = {}
 
     # -- feed streams (DESIGN §22 steps 3+4) ---------------------------------------
     def attach(self, live_bus, playback_bus=None, is_derived=None) -> None:
@@ -112,13 +120,30 @@ class ChartFeed:
         """PLAYING: the playhead walked prev→new front — append the newly-entered
         slice to each chart's stored scalar curves through the owner (§22 step 4:
         raw re-stream data no longer reaches panels; this is the ONE raw path into
-        a playing chart). Slices are ≤ speed×tick wide, so a handful of samples;
-        the resolver serves them from the RAM ring when playing near now. Synthetic
-        Readings go through feed() so conversion, σ lanes, and the monotonic guard
-        apply unchanged."""
+        a playing chart). Synthetic Readings go through feed() so conversion, σ
+        lanes, and the monotonic guard apply unchanged.
+
+        The slice reads are NOT cheap (each read_raw partitions every local tier's
+        coverage before reading; measured 35-259 ms per 50 ms tick for 4 curves),
+        so with a ReadService they run off the GUI thread as a single-flight
+        pump: this extends the pending range and submits it only when no read is
+        in flight; each delivery submits whatever accumulated meanwhile. The
+        playhead never waits: the chart tail trails it by at most one read.
+        Headless (no ReadService) reads synchronously, as before."""
         resolver, replay = self._resolver(), self._replay()
         if resolver is None or replay is None or seg1 <= seg0:
             return
+        if self._reads() is None:                    # headless/tests: synchronous
+            self._advance_sync(resolver, replay, seg0, seg1)
+            return
+        rng = self._adv_range
+        self._adv_range = (seg0, seg1) if rng is None \
+            else (min(rng[0], seg0), max(rng[1], seg1))
+        if not self._adv_busy:
+            self._adv_submit()
+
+    def _advance_sync(self, resolver, replay, seg0, seg1) -> None:
+        """advance() without a ReadService: read and feed each slice inline."""
         for panel in self._panels():
             if not hasattr(panel, "set_window_curve"):
                 continue                             # not a scalar chart
@@ -142,6 +167,91 @@ class ChartFeed:
                 dev, _, src = key.rpartition("/")
                 feed([Reading(dev, src, float(t[i]), float(v[i]))
                       for i in range(len(t))])
+
+    def _adv_submit(self) -> None:
+        """Submit the accumulated range as ONE pool read covering every chart's
+        stored scalar keys. The ticket key ('chart-advance', gen, lo) is unique
+        (ranges are contiguous and move forward within a generation), so the
+        ReadService never supersedes a slice — dropping one would leave a hole
+        the monotonic guard can never refill."""
+        reads, resolver, replay = self._reads(), self._resolver(), self._replay()
+        rng, self._adv_range = self._adv_range, None
+        if rng is None or reads is None or resolver is None or replay is None:
+            return
+        keys = list(dict.fromkeys(                   # GUI thread: panels are Qt objects
+            k for panel in self._panels()
+            if hasattr(panel, "set_window_curve")
+            and getattr(panel, "feed", None) is not None
+            for k in panel.curve_keys()))
+        if not keys:
+            return
+        lo, hi = rng
+        gen, trace = self._adv_gen, self._adv_trace
+        is_trace = replay.playback._is_trace
+
+        def work():                                  # read pool: no panel access
+            out = {}
+            for key in keys:
+                try:
+                    tr = trace.get(key)
+                    if tr is None:                   # once per key per play session
+                        tr = trace[key] = bool(is_trace(key))
+                    # traces ride the re-stream. LOCAL tiers only, as in the sync
+                    # path: a networked hub read (4 s timeout) would hold the tail
+                    # back by the RPC and tie up a pool worker every tick; a
+                    # hub-only curve is drawn whole by the next park/render.
+                    if tr or not resolver.knows(key, local_only=True):
+                        continue
+                    t, v = resolver.read_raw(key, lo, hi, local_only=True)
+                except Exception:                    # noqa: BLE001 — one bad curve
+                    continue
+                if len(t):
+                    dev, _, src = key.rpartition("/")
+                    out[key] = [Reading(dev, src, float(t[i]), float(v[i]))
+                                for i in range(len(t))]
+            return out
+
+        self._adv_busy = True
+        try:
+            reads.call(work, key=("chart-advance", gen, lo),
+                       on_result=lambda res: self._adv_done(gen, res),
+                       on_error=lambda exc: self._adv_done(gen, {}))
+        except Exception:                            # noqa: BLE001 — pool shut down
+            self._adv_busy = False
+            log.debug("chart advance read not submitted", exc_info=True)
+
+    def _adv_done(self, gen, res) -> None:
+        """A slice read landed (GUI thread). Dropped if a reset started a new
+        generation since submit (that generation owns the busy flag now);
+        otherwise fan each key's Readings out to the charts showing it, then
+        submit what the playhead walked meanwhile."""
+        if gen != self._adv_gen:
+            return                                   # navigated / mode flipped since submit
+        self._adv_busy = False
+        if res:
+            for panel in self._panels():
+                if not hasattr(panel, "set_window_curve"):
+                    continue
+                feed = getattr(panel, "feed", None)
+                if feed is None:
+                    continue
+                batch = [r for key in panel.curve_keys() for r in res.get(key, ())]
+                if not batch:
+                    continue
+                try:
+                    feed(batch)
+                except Exception:                    # noqa: BLE001 — panels isolated
+                    log.debug("chart advance feed failed", exc_info=True)
+        if self._adv_range is not None:
+            self._adv_submit()
+
+    def _adv_reset(self) -> None:
+        """Start a new advance generation: in-flight slice reads are dropped at
+        delivery, the pending range and the _is_trace cache are discarded."""
+        self._adv_gen += 1
+        self._adv_busy = False
+        self._adv_range = None
+        self._adv_trace = {}                         # a new dict: in-flight work keeps its own
 
     # -- route backfill (#8) ---------------------------------------------------
     def backfill_route(self, source_key: str, panel) -> None:
@@ -246,7 +356,9 @@ class ChartFeed:
 
         Cheap when nothing changed: transport ticks call this every frame and it
         no-ops unless the mode flipped or force=True (navigation: the reset path —
-        window or sources changed, so owned curves must redraw)."""
+        window or sources changed, so owned curves must redraw). Either one also
+        resets the advance() pump: a play slice read in flight is dropped when it
+        lands, so it can never append to the redrawn view."""
         tc = self._tc()
         if tc is None:
             return
@@ -255,6 +367,7 @@ class ChartFeed:
         self._last_mode = mode
         if not changed and not force:
             return
+        self._adv_reset()
         if changed:
             # Marker density is review-time UI: while live-following, panels keep a
             # SMALL materialized marker set with no labels (the view transform
