@@ -1222,6 +1222,19 @@ class CollapsibleGroup(QWidget):
     def add(self, widget):
         self._bl.addWidget(widget)
 
+    def set_count(self, count):
+        """Update the count shown in the header."""
+        self._btn.setText(f"{self._title}  ({count})")
+
+    def set_widgets(self, widgets):
+        """Lay the body out as exactly `widgets`, in this order (new ones are
+        re-parented into the body). A widget left out is only taken out of the
+        layout: it stays a child of the body, so the caller disposes of it."""
+        while self._bl.count():
+            self._bl.takeAt(0)
+        for w in widgets:
+            self._bl.addWidget(w)
+
     def _toggle(self):
         vis = not self._body.isVisible()
         self._body.setVisible(vis)
@@ -1601,8 +1614,31 @@ class _MarkerDialog(QDialog):
         return self._label.text().strip(), self._comment.text().strip()
 
 
+def _dispose_widget(w) -> None:
+    """Take one widget down the way clear_layout does: hide() BEFORE the reparent
+    (a visible widget reparented to None shows as a top-level window until its
+    deleteLater lands), then schedule the delete."""
+    w.hide()
+    w.setParent(None)
+    w.deleteLater()
+
+
+def _same_widgets(a, b) -> bool:
+    """Do the two widget lists hold the same widgets in the same order?"""
+    return (b is not None and len(a) == len(b)
+            and all(x is y for x, y in zip(a, b, strict=True)))
+
+
 class EventsPanel(QWidget):
-    """Lists session markers (tags + record bookmarks); edit/remove."""
+    """Lists session markers (tags + record bookmarks); edit/remove.
+
+    Updated incrementally: one card per shown marker, kept with the signature of
+    what it renders (_signature). On a markers change, a card whose signature
+    still matches is reused, a new or changed marker gets a new card, and the
+    cards of vanished markers are disposed. While hidden the panel only marks
+    itself dirty and catches up in showEvent. Each section shows its most recent
+    ``_cap`` markers and ends with a 'Show N older…' button (+``_cap`` per click).
+    """
 
     def __init__(self, markers, clock, on_zoom=None, on_export_csv=None,
                  on_export_plots=None, on_lens=None, projects_provider=None,
@@ -1621,6 +1657,17 @@ class EventsPanel(QWidget):
         self._on_lens = on_lens
         self._projects_provider = projects_provider     # () -> [(id, name)]
         self._collapsed: set = set()                    # folded sections
+        self._cap = 300                                 # cards per section before
+        #                                                 'Show older', and its step
+        self._limit: dict = {}                          # section -> cards it shows
+        self._cards: dict = {}                          # mid -> (card, signature)
+        self._groups: dict = {}                         # section -> CollapsibleGroup
+        self._order: dict = {}                          # section -> its laid-out widgets
+        self._more: dict = {}                           # section -> 'Show older' button
+        self._placeholder = None                        # the 'No events' hint, if shown
+        self._top = None                                # widgets laid out in the host
+        self._built = False                             # synced at least once
+        self._dirty = False                             # a change arrived while hidden
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
@@ -1644,57 +1691,162 @@ class EventsPanel(QWidget):
         self._layout.addStretch(1)
         scroll.setWidget(host)
         root.addWidget(scroll, 1)
-        markers.changed.connect(self._rebuild)
-        self._rebuild()
+        markers.changed.connect(self._refresh)          # coalesced per loop turn
+        self._refresh()
 
-    def _rebuild(self):
-        clear_layout(self._layout)
-        ms = self.markers.visible()                 # the active project lens
+    def _refresh(self):
+        """Sync the cards with the markers; while hidden (after the first sync),
+        only mark the panel dirty: showEvent catches up."""
+        if self._built and not self.isVisible():
+            self._dirty = True
+            return
+        self._sync()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._dirty:                             # changed while hidden: catch up
+            self._sync()
+
+    def _sync(self):
+        self._built = True
+        self._dirty = False
+        ms = self.markers.visible()                 # the active project lens, by time
         # split by shape: a RECORDING is a slice (a span over the data), a TAG is
         # a point in time. Show them as two distinct sections, not one flat list.
         recs = [m for m in ms if m.is_region]
         tags = [m for m in ms if not m.is_region]
+        old, self._cards = self._cards, {}
+        live, top = [], []
+        for title, section in (("Recordings", recs), ("Tags", tags)):   # slices, points
+            if section:
+                live.append(title)
+                top.append(self._sync_section(title, section, old))
+        for card, _sig in old.values():             # deleted, out of the lens, or
+            _dispose_widget(card)                   # past the section's cap
+        for title in [t for t in self._groups if t not in live]:
+            self._drop_more(title)                  # the section emptied
+            self._order.pop(title, None)
+            _dispose_widget(self._groups.pop(title))
         if not ms:
-            hint = ("No events here.\nUntick “All projects” to widen the lens."
-                    if self.markers.lens is not None
-                    else "No events.\nDrop a tag with “＋ Tag”, or hit ● Record.")
-            ph = QLabel(hint)
-            ph.setStyleSheet("color:#7f8a99;")
-            ph.setWordWrap(True)
-            self._layout.addWidget(ph)
-        else:
-            if recs:
-                self._add_section("Recordings", recs)   # slices
-            if tags:
-                self._add_section("Tags", tags)         # points
-        self._layout.addStretch(1)
+            if self._placeholder is None:
+                self._placeholder = QLabel()
+                self._placeholder.setStyleSheet("color:#7f8a99;")
+                self._placeholder.setWordWrap(True)
+            self._placeholder.setText(
+                "No events here.\nUntick “All projects” to widen the lens."
+                if self.markers.lens is not None
+                else "No events.\nDrop a tag with “＋ Tag”, or hit ● Record.")
+            top = [self._placeholder]
+        elif self._placeholder is not None:
+            _dispose_widget(self._placeholder)
+            self._placeholder = None
+        if not _same_widgets(top, self._top):
+            while self._layout.count():             # widgets stay parented (reused)
+                self._layout.takeAt(0)
+            for w in top:
+                self._layout.addWidget(w)
+            self._layout.addStretch(1)
+            self._top = top
         total = len(self.markers.all())
         self._label.setText(f"Events  ({len(ms)}/{total})" if len(ms) != total
                             else f"Events  ({len(ms)})")
 
-    def _add_section(self, title, markers):
-        grp = CollapsibleGroup(title, len(markers), title in self._collapsed,
-                               self._on_group_toggle)
-        for m in markers:
-            grp.add(self._row(m))
-        self._layout.addWidget(grp)
+    def _sync_section(self, title, section, old):
+        """Sync one section (its time-sorted markers) and return its group: the
+        most recent markers up to the section's limit, each reusing its card from
+        `old` (mid -> (card, signature), popped) while the signature matches, then a
+        'Show N older…' button when markers are left out."""
+        shown = section[-self._limit.get(title, self._cap):]
+        widgets = []
+        for m in shown:
+            sig = self._signature(m)
+            prev = old.pop(m.id, None)
+            if prev is not None and prev[1] == sig:
+                card = prev[0]
+            else:
+                if prev is not None:
+                    _dispose_widget(prev[0])
+                card = self._row(m)
+            self._cards[m.id] = (card, sig)
+            widgets.append(card)
+        hidden = len(section) - len(shown)
+        if hidden:
+            widgets.append(self._more_button(title, hidden))
+        else:
+            self._drop_more(title)
+        grp = self._groups.get(title)
+        if grp is None:
+            grp = self._groups[title] = CollapsibleGroup(
+                title, len(section), title in self._collapsed, self._on_group_toggle)
+        else:
+            grp.set_count(len(section))
+        if not _same_widgets(widgets, self._order.get(title)):   # reorder on change only
+            grp.set_widgets(widgets)
+            self._order[title] = widgets
+        return grp
+
+    def _more_button(self, title, hidden):
+        b = self._more.get(title)
+        if b is None:
+            b = self._more[title] = QToolButton()
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(
+                "QToolButton { color:#8b95a4; font-size:11px; border:none;"
+                " padding:3px 4px; } QToolButton:hover { color:#c7d0db; }")
+            b.clicked.connect(lambda _=False, t=title: self._show_older(t))
+        b.setText(f"Show {hidden} older…")
+        return b
+
+    def _drop_more(self, title):
+        b = self._more.pop(title, None)
+        if b is not None:
+            _dispose_widget(b)
+
+    def _show_older(self, title):
+        """'Show N older…': this section shows another _cap cards."""
+        self._limit[title] = self._limit.get(title, self._cap) + self._cap
+        self._sync()
+
+    def _signature(self, m):
+        """What _row renders from the marker. A card is reused while this is
+        unchanged, so every marker field _row shows must be in here."""
+        return (m.label, m.color, m.t, m.t_end, m.comment, m.kind, m.is_region,
+                self._info_text(m), self._thumb_path(m))
+
+    def _info_text(self, m):
+        if m.is_region:
+            return (f"{self.clock.rel(m.t):.0f}–{self.clock.rel(m.t_end):.0f}s "
+                    f"· {m.duration:.0f}s")
+        return f"t={self.clock.rel(m.t):.1f}s"
 
     def _on_group_toggle(self, title, collapsed):
         (self._collapsed.add if collapsed else self._collapsed.discard)(title)
 
-    def _media_thumb(self, m):
-        """A 44 px-high thumbnail for a media tag whose file is on this machine
-        (None otherwise — the 🖼 button then reports 'file on another box').
-        Cached per path: _rebuild redraws every row on each markers change, and
-        re-reading every photo from disk each time would not scale."""
+    def _media_path(self, m):
+        """A media tag's file path per media_resolver, or None."""
         if m.kind != "media" or self._media_resolver is None:
             return None
         try:
-            path = self._media_resolver(m)
+            return self._media_resolver(m) or None
         except Exception:                                # noqa: BLE001
             return None
-        if not path:
-            return None
+
+    def _thumb_path(self, m):
+        """The path of the thumbnail _row shows for m, or None when it shows none.
+        In the signature, so a photo that becomes loadable gets a new card."""
+        path = self._media_path(m)
+        return path if path is not None and self._load_thumb(path) is not None else None
+
+    def _media_thumb(self, m):
+        """A 44 px-high thumbnail for a media tag whose file is on this machine
+        (None otherwise — the 🖼 button then reports 'file on another box')."""
+        path = self._media_path(m)
+        return None if path is None else self._load_thumb(path)
+
+    def _load_thumb(self, path):
+        """Cached per path: every sync asks for the shown media tags' thumbnails
+        (the card signature carries the path), and re-reading every photo from disk
+        each time would not scale. A file that does not load is not cached."""
         pm = self._thumbs.get(path)
         if pm is None:
             src = QPixmap(path)
@@ -1721,11 +1873,7 @@ class EventsPanel(QWidget):
         dot.setStyleSheet(f"background:{m.color}; border-radius:5px;")
         name = QLabel(("◧ " if is_rec else "") + m.label)
         name.setStyleSheet("font-weight:700;")
-        if is_rec:
-            info = QLabel(f"{self.clock.rel(m.t):.0f}–{self.clock.rel(m.t_end):.0f}s "
-                          f"· {m.duration:.0f}s")
-        else:
-            info = QLabel(f"t={self.clock.rel(m.t):.1f}s")
+        info = QLabel(self._info_text(m))
         info.setStyleSheet("color:#7f8a99; font-size:10px;")
         top.addWidget(dot)
         top.addWidget(name)
