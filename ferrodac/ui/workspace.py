@@ -622,6 +622,35 @@ class Dashboard(QObject):
         self.area.remove_panel(panel)
         self._emit_ports()
 
+    def offscreen_copy(self, panel, procs: dict):
+        """A detached copy of a display panel for an off-screen render (the recording
+        plot export): same class, name, settings and routed sources (in the
+        original's order), the same σ / gap / media providers and markers. It is not
+        docked, not a sink and not fed by the app's ChartFeed. Its processor host
+        answers from `procs` (processor_copies()), so it never creates, removes or
+        reads a live processor. The caller owns the copy and deletes it."""
+        cp = type(panel)()
+        cp.panel_id = panel.panel_id
+        cp.set_display_name(panel.title)
+        cp.set_processor_host(
+            None, None, procs.get,
+            lambda key, kind=None: [p for p in procs.values() if p.input_key == key
+                                    and (kind is None or p.kind == kind)])
+        st = panel.state()
+        if st:
+            cp.set_state(st)
+        cp.set_sigma_provider(getattr(self, "_sigma_provider", None))
+        cp.set_gap_provider(getattr(self, "_gap_provider", None))
+        cp.set_media_provider(getattr(self, "_media_provider", None))
+        cp.attach_session(self.clock, self.markers)
+        keys = (panel.curve_keys() if hasattr(panel, "curve_keys")
+                else [k for k, tg in self._routes.items() if panel.panel_id in tg])
+        for key in keys:
+            src = self._sources.get(key)
+            if src is not None:
+                cp.add_source(key, src)
+        return cp
+
     # -- CV detectors (virtual sources reading an image sink's ROI) ----------
     def add_detector(self, sink_key: str, name: str, roi: tuple,
                      parse_as: str = "float", on_fail: str = "nan",
@@ -766,6 +795,21 @@ class Dashboard(QObject):
     def processors_for(self, input_key: str, kind: str = None) -> list:
         return [p for p in self._processors.values()
                 if p.input_key == input_key and (kind is None or p.kind == kind)]
+
+    def processor_copies(self) -> dict:
+        """{pid: a fresh, private instance of each processor}: same kind, id, input
+        and settings, built the way a layout restores one (cls(id, input,
+        **state())). An off-screen re-stream (the recording plot export) runs these,
+        so the live processors' state is never touched. A processor that cannot be
+        rebuilt is left out (logged)."""
+        out = {}
+        for pid, proc in self._processors.items():
+            try:
+                out[pid] = type(proc)(pid, proc.input_key, **(proc.state() or {}))
+            except Exception:                        # noqa: BLE001 — per processor
+                log.warning("processor %r could not be copied for an off-screen "
+                            "render", pid, exc_info=True)
+        return out
 
     # -- trend cursors: thin wrappers over the processor machinery -----------
     def add_cursor(self, source_key: str, mz: float, name: str = None,

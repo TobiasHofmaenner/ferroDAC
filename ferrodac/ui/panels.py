@@ -104,6 +104,10 @@ class Panel(Widget):
     #: budget + labels.
     live_follow = True
 
+    def flush_pending_draws(self) -> None:
+        """Draw now whatever a throttle timer is still holding back, so an image
+        export renders the data the panel already has. Default: nothing held."""
+
 
 class PanelConfigDialog(QDialog):
     """A generic settings dialog built from a panel's config_fields()."""
@@ -934,6 +938,13 @@ class ChartPanel(Panel):
             elif not self._flush_timer.isActive():   # heavy → trailing-edge coalesce
                 self._flush_timer.start()
 
+    def flush_pending_draws(self) -> None:
+        """A trailing-edge curve redraw is pending (heavy charts coalesce to the
+        ~10 Hz timer) → draw it now."""
+        if self._flush_timer.isActive():
+            self._flush_timer.stop()
+            self._flush_dirty_curves()
+
     def _flush_dirty_curves(self):
         self._last_curve_flush = time.monotonic()
         for key in self._dirty_curves:
@@ -1506,6 +1517,13 @@ class WaterfallPanel(Panel):
         self._last_render = self._time_mod.monotonic()
         self._render()
 
+    def flush_pending_draws(self) -> None:
+        """A coalesced (trailing-edge) re-bin is pending → render it now."""
+        t = getattr(self, "_render_timer", None)
+        if t is not None and t.isActive():
+            t.stop()
+            self._do_render()
+
     def feed(self, batch):
         # EVERY complete scan in the batch (a replay batch carries many) — not
         # just the last, else a parked slice shows only one row.
@@ -1810,6 +1828,13 @@ class SpectrumWaterfallPanel(Panel):
     def _do_render_wf(self):
         self._last_render = self._time_mod.monotonic()
         self._render_wf()
+
+    def flush_pending_draws(self) -> None:
+        """A coalesced (trailing-edge) waterfall re-bin is pending → render it now."""
+        t = getattr(self, "_render_timer", None)
+        if t is not None and t.isActive():
+            t.stop()
+            self._do_render_wf()
 
     def feed(self, batch):
         show = None

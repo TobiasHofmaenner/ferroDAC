@@ -25,11 +25,21 @@ that lands after its submit (ReadService → GUI thread) is applied only if:
    and replaces the whole curve (the feed is gated off for owned keys).
 
 Every envelope is clipped to its request's t1 before it is handed over.
+
+A request's callbacks hold its panel WEAKLY: a read worker drops them, and a panel
+whose last reference went with them would be finalised on that worker thread (its
+Qt objects destroyed off the GUI thread, which crashes Qt later). A panel gone
+before delivery is simply not drawn.
+
+`draws_pending()` counts the window/zoom draws still in flight (one per (panel, key),
+closed by the current result or by a failed read), so a caller that must see the
+charts complete — the recording plot export — can wait for them.
 """
 
 from __future__ import annotations
 
 import logging
+import weakref
 
 import numpy as np
 
@@ -65,6 +75,19 @@ class ChartFeed:
         self._seq = 0
         self._win_req: dict[tuple[int, str], int] = {}
 
+    def draws_pending(self) -> int:
+        """Window/zoom draws submitted and not yet settled: one per (panel, key) whose
+        newest request has neither delivered nor failed (I-11 (1) keeps exactly that
+        entry). Zero in the synchronous (no ReadService) path."""
+        return len(self._win_req)
+
+    def cancel_pending(self) -> None:
+        """Forget every window/zoom draw in flight: a result that lands later is no
+        longer the newest for its (panel, key), so it is dropped at delivery (I-11
+        (1)) without touching the panel. For a feed whose panels are about to be
+        deleted (the recording plot export's off-screen copies)."""
+        self._win_req.clear()
+
     # -- feed streams (DESIGN §22 steps 3+4) ---------------------------------------
     def attach(self, live_bus, playback_bus=None, is_derived=None) -> None:
         """Wire the two feed streams through this single forwarding point (I-6/I-7/I-9):
@@ -78,9 +101,12 @@ class ChartFeed:
           (I-9) and waterfall/spectrum trace displays.
 
         In degraded mode (no durable store) there is no playback bus, no
-        TimeContext, and the engine feeds everything, exactly as before."""
+        TimeContext, and the engine feeds everything, exactly as before. An
+        off-screen feed (the recording plot export) passes live_bus=None: it shows
+        a past window only, so no live tail."""
         self._is_derived = is_derived or (lambda key: False)
-        live_bus.subscribe(self._forward_live)
+        if live_bus is not None:
+            live_bus.subscribe(self._forward_live)
         if playback_bus is not None and playback_bus is not live_bus:
             playback_bus.subscribe(self._forward_playback)
 
@@ -352,10 +378,14 @@ class ChartFeed:
                 log.debug("window query failed for %s", key, exc_info=True)
             return
         tag, seq = self._stamp(panel, key)
+        ref = weakref.ref(panel)                     # weak: see the module docstring
 
-        def draw(res, panel=panel, key=key, owned=owned):
+        def draw(res, key=key, owned=owned):
             if not self._settle(tag, seq):
                 return                               # superseded since submit (I-11 (1))
+            panel = ref()
+            if panel is None:
+                return                               # the panel is gone
             if owned and key not in getattr(panel, "_query_owned", ()):
                 return                               # re-parked / gone live since submit
             x, y = _clip(res, t1)
@@ -392,10 +422,14 @@ class ChartFeed:
 
     def _query_zoom_curve(self, panel, key, t0, t1, mp) -> None:
         tag, seq = self._stamp(panel, key)
+        ref = weakref.ref(panel)                     # weak: see the module docstring
 
         def draw(res):
             if not self._settle(tag, seq):
                 return                               # superseded since submit (I-11 (1))
+            panel = ref()
+            if panel is None:
+                return                               # the panel is gone
             # still query-owned (not gone live / re-parked) → paint the finer sub-window,
             # replacing the whole curve (owned — I-11 (3))
             if key in getattr(panel, "_query_owned", ()):

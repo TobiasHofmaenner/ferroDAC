@@ -1717,6 +1717,173 @@ def test_route_to_chart_backfills_recorded_history(qapp, make_window):
         w.close()
 
 
+# -- recording plot export (ui-charts-2) -------------------------------------------
+
+def _recording_with_chart(w, now):
+    """3000 samples of dev/a over [now-4000, now-3700] in the window's store, routed
+    onto the dashboard's chart, and a finished RECORDING over that span. Returns the
+    chart's panel id and the recording's id."""
+    from ferrodac.core.tag import RECORDING
+    from ferrodac.ui.workspace import SourcePort
+    db = w.dashboard
+    st = w.store_writer.store
+    st.add_source("dev/a")
+    ts = now - 4000.0 + np.arange(3000) * 0.1
+    st.append("dev/a", ts, 1.0 + np.sin(ts) ** 2, epoch="e0")
+    st.finalize_rollups("dev/a")
+    db._sources["dev/a"] = SourcePort("dev/a", "A", "float", "", "dev", "device")
+    pid = db.default_sink_id or db.add_panel("chart")
+    db.set_route("dev/a", pid, True)
+    rid = db.markers.add(now - 4000.0, kind=RECORDING, label="REC")
+    db.markers.update(rid, t_end=now - 3700.0)
+    return pid, rid
+
+
+def _spy_exporter(monkeypatch):
+    """Patch ImageExporter.export: record, per call, the most points any curve of the
+    exported plot holds at that moment, and write a stub file (so the export counts)."""
+    from pyqtgraph.exporters import ImageExporter
+    calls = []
+
+    def export(self, fileName=None, toBytes=False, copy=False):
+        n = 0
+        for item in self.item.listDataItems():
+            x = item.getData()[0]
+            n = max(n, 0 if x is None else len(x))
+        calls.append(n)
+        with open(fileName, "wb") as fh:
+            fh.write(b"png")
+    monkeypatch.setattr(ImageExporter, "export", export)
+    return calls
+
+
+@pytest.mark.ui
+def test_recording_plot_export_waits_for_chart_data(qapp, make_window, monkeypatch,
+                                                     tmp_path):
+    """ui-charts-2: the recording plot export (Events 'Plots', doc /rec Export now)
+    exported right after ONE processEvents(), before the window query and the
+    re-stream had landed, so every chart came out blank. It now waits until the
+    charts hold their data. It renders off-screen from a PRIVATE TimeContext, so the
+    shared timeline is never parked and never needs restoring (CG-4 x UC-2, A5)."""
+    import time as _time
+    calls = _spy_exporter(monkeypatch)
+    w = make_window()
+    try:
+        tc = w.time_context
+        nav0 = tc.nav
+        _, rid = _recording_with_chart(w, _time.time())
+        got = []
+        w._render_recording_plots(rid, str(tmp_path), on_done=got.append)
+        assert _process_until(qapp, lambda: got, 15.0)
+        assert calls and calls[0] > 100              # the curve was drawn (0 before)
+        assert len(got[0]) == 1 and got[0][0]["kind"] == "plot"
+        assert tc.following and tc.nav == nav0       # the shared timeline never moved
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_recording_plot_export_never_pauses_live_control(qapp, make_window, monkeypatch,
+                                                         tmp_path):
+    """CG-4 x UC-2 (A5): CG-4 pauses processor-derived control whenever the shared
+    timeline is not live, so the export must not park it. While the export waits for
+    its data the dashboard still reads as live; the user's own navigation meanwhile
+    neither cancels the export nor is undone by it."""
+    import time as _time
+    from ferrodac.ui.chartfeed import ChartFeed
+    calls = _spy_exporter(monkeypatch)
+    hold = [True]
+    real = ChartFeed.draws_pending
+    monkeypatch.setattr(ChartFeed, "draws_pending",
+                        lambda self: 1 if hold[0] else real(self))
+    w = make_window()
+    try:
+        tc = w.time_context
+        now = _time.time()
+        _, rid = _recording_with_chart(w, now)
+        got = []
+        w._render_recording_plots(rid, str(tmp_path), on_done=got.append)
+        _process_until(qapp, lambda: False, 0.3)      # the export is waiting
+        assert not got
+        assert tc.following and w.dashboard._is_live()   # derived control stays live
+        tc.park(now - 100.0)                          # the user navigates meanwhile
+        hold[0] = False
+        assert _process_until(qapp, lambda: got, 15.0)
+        assert len(got[0]) == 1 and calls[0] > 100    # not cancelled; data drawn
+        assert not tc.following                       # the user's view is kept
+        assert tc.head == pytest.approx(now - 100.0, abs=1.0)
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_recording_plot_export_times_out_but_exports(qapp, make_window, monkeypatch,
+                                                     tmp_path):
+    """Data still loading after timeout_s: the plots are exported anyway and the
+    status says they may be incomplete. A second export while one runs is refused."""
+    import time as _time
+    from ferrodac.ui.chartfeed import ChartFeed
+    calls = _spy_exporter(monkeypatch)
+    monkeypatch.setattr(ChartFeed, "draws_pending", lambda self: 1)
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        got, again = [], []
+        w._render_recording_plots(rid, str(tmp_path), on_done=got.append, timeout_s=0.2)
+        w._render_recording_plots(rid, str(tmp_path), on_done=again.append)
+        assert again == [[]]                          # re-entrancy: refused at once
+        assert _process_until(qapp, lambda: got, 10.0)
+        assert calls and len(got[0]) == 1             # exported anyway
+        assert "incomplete" in w.statusBar().currentMessage()
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_recording_plot_export_answered_when_window_closes(qapp, make_window,
+                                                            monkeypatch, tmp_path):
+    """Closing the window while an export waits for its data stops it, deletes its
+    off-screen copies and answers its caller with no files (no exporter call)."""
+    import time as _time
+    from ferrodac.ui.chartfeed import ChartFeed
+    calls = _spy_exporter(monkeypatch)
+    monkeypatch.setattr(ChartFeed, "draws_pending", lambda self: 1)
+    w = make_window()
+    got = []
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        w._render_recording_plots(rid, str(tmp_path), on_done=got.append)
+        assert w._plot_render is not None and got == []
+    finally:
+        w.close()
+    assert got == [[]] and calls == []
+    assert w._plot_render is None
+
+@pytest.mark.ui
+def test_recording_export_callers_complete_async(qapp, make_window, monkeypatch):
+    """Both callers of the now-asynchronous render finish in its callback: the doc
+    /rec Export now hands the CSV + plots to on_done, and the Events 'Plots' button
+    reports the exported plots."""
+    import time as _time
+    from qtpy.QtWidgets import QFileDialog
+    _spy_exporter(monkeypatch)
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: ""))
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        got = []
+        w._export_recording_for_doc(rid, got.append)
+        assert _process_until(qapp, lambda: got, 15.0)
+        kinds = sorted(f["kind"] for f in got[0])
+        assert kinds == ["csv", "plot"], got
+        w._export_plots(rid)
+        assert _process_until(
+            qapp, lambda: "Exported 1 plot" in w.statusBar().currentMessage(), 15.0)
+    finally:
+        w.close()
+
+
 @pytest.mark.ui
 def test_charts_share_a_cross_panel_x_link(qapp, make_window):
     """A manual pan/zoom on one time-chart aligns the others on the X (time) axis, so a
