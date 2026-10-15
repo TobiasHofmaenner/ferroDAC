@@ -21,7 +21,12 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from ferrodac.core.wirecheck import is_safe_id
+
 log = logging.getLogger(__name__)
+
+# Gitea refuses repo names longer than this.
+_MAX_REPO_NAME = 100
 
 
 class GiteaProvisioner:
@@ -55,7 +60,10 @@ class GiteaProvisioner:
 
     def repo_exists(self, name: str) -> bool:
         try:
-            self._api("GET", f"/repos/{self.org}/{urllib.parse.quote(name)}")
+            # each name is ONE path segment: safe='' so a '/' cannot reach another
+            # admin-token API path
+            self._api("GET", f"/repos/{urllib.parse.quote(self.org, safe='')}/"
+                             f"{urllib.parse.quote(name, safe='')}")
             return True
         except urllib.error.HTTPError as exc:
             if exc.code == 404:
@@ -64,7 +72,7 @@ class GiteaProvisioner:
 
     def ensure_repo(self, name: str) -> None:
         if not self.repo_exists(name):
-            self._api("POST", f"/orgs/{self.org}/repos",
+            self._api("POST", f"/orgs/{urllib.parse.quote(self.org, safe='')}/repos",
                       {"name": name, "private": True, "auto_init": False})
 
     def clone_url(self, name: str) -> str:
@@ -81,8 +89,13 @@ class GiteaProvisioner:
 
     # -- the one call the hub makes ------------------------------------------
     def provision(self, project_id: str) -> str:
-        """Ensure a repo for the project exists and return its authed clone URL, or ""
-        on any failure (the hub then leaves git_remote unset)."""
+        """Ensure a repo for the project exists and return its credential-free clone
+        URL, or "" on any failure (the hub then leaves git_remote unset). An id that is
+        not a safe wire id (`is_safe_id`) or exceeds Gitea's 100-char repo-name limit
+        is refused with a warning before any API call."""
+        if not is_safe_id(project_id) or len(project_id) > _MAX_REPO_NAME:
+            log.warning("gitea provision refused for unsafe repo name %r", project_id)
+            return ""
         try:
             self.ensure_org()
             self.ensure_repo(project_id)
