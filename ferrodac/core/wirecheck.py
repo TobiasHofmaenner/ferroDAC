@@ -1,4 +1,5 @@
-"""Wire-id validation + per-boundary path containment (stdlib only).
+"""Wire-id validation, per-boundary path containment, git remote-URL check
+(stdlib only).
 
 Ids that arrive over the wire (project ids, the project half of a doc id) are
 joined into filesystem paths on the hub (project folders, backups, zips, docs)
@@ -13,6 +14,15 @@ applied at every such join:
   strictly inside the resolved base, so a symlink pointing out of the base is
   refused too.
 
+A third check gates git remote URLs, which reach git's argv on the client
+(clone, ``remote add``/``set-url``) and travel in the shared project record:
+
+* ``check_remote_url`` refuses anything git could read as an option (a leading
+  ``-``, an ssh host starting with ``-``) or as a ``<transport>::`` remote
+  helper, and admits only the network forms (http, https, ssh, git+ssh,
+  ssh+git, scp-like ``user@host:path``) unless the caller opts into local paths
+  and ``file://`` (``allow_local``, for a remote the user typed themselves).
+
 Shared by the hub (``server/hub``) and the app, so both sides agree on one rule.
 """
 
@@ -20,6 +30,7 @@ from __future__ import annotations
 
 import os
 import re
+from urllib.parse import urlsplit
 
 _SAFE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 
@@ -44,3 +55,65 @@ def contained(base: str, *parts: str) -> "str | None":
     except (OSError, ValueError):
         pass
     return None
+
+
+# git's "<transport>::<address>" remote-helper syntax (ext::, fd::, any helper)
+_HELPER = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*::")
+# "<scheme>://" — git treats exactly this shape as a URL
+_SCHEME = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*)://")
+# scp-like "[user@]host:path". Without a user part the host needs 2+ characters,
+# so a drive path like C:\x stays a path; with one ("git@h:o/r") one is enough.
+_SCP = re.compile(r"(?:[^@/\s]+@[A-Za-z0-9][A-Za-z0-9.-]*|[A-Za-z0-9][A-Za-z0-9.-]+)"
+                  r":(?!//)\S+")
+_NETWORK_SCHEMES = frozenset({"http", "https", "ssh", "git+ssh", "ssh+git"})
+
+
+def check_remote_url(url, *, allow_local: bool = False) -> str:
+    """Return `url` unchanged if it is a git remote URL safe to hand to git, else
+    raise ValueError saying why. Callers still put ``--`` before it in argv.
+
+    Always refused: a non-string or empty value; NUL, CR or LF anywhere; a
+    leading ``-`` (git would parse it as an option); ``<transport>::`` remote
+    helpers (``ext::``, ``fd::``, ...); a ``<scheme>://`` URL other than http,
+    https, ssh, git+ssh, ssh+git (``git://`` included) — and those need a host
+    that is present and, like the whole authority, does not start with ``-``.
+    Accepted: the network URLs just named and scp-like ``[user@]host:path``
+    (without ``user@`` the host needs 2+ characters, so ``C:\\x`` is not one).
+    With `allow_local`, also ``file://`` URLs and any other (local or NAS)
+    path."""
+    if not isinstance(url, str) or not url:
+        raise ValueError("the remote URL is empty")
+    if any(c in url for c in "\0\r\n"):
+        raise ValueError("the remote URL contains a NUL or line-break character")
+    if url.startswith("-"):
+        raise ValueError("the remote URL starts with '-' (git would read it as an "
+                         "option)")
+    if _HELPER.match(url):
+        raise ValueError("'<transport>::' remote helpers are not allowed")
+    m = _SCHEME.match(url)
+    if m:
+        scheme = m.group(1).lower()
+        if scheme == "file":
+            if allow_local:
+                return url
+            raise ValueError("a file:// remote is local to this machine; use an "
+                             "http(s) or ssh URL")
+        if scheme not in _NETWORK_SCHEMES:
+            raise ValueError(f"the {scheme}:// scheme is not allowed (use http, "
+                             "https or ssh)")
+        try:
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+        except ValueError as exc:               # e.g. a malformed [IPv6] host
+            raise ValueError(f"the remote URL is malformed ({exc})") from None
+        if not host:
+            raise ValueError("the remote URL has no host")
+        if host.startswith("-") or parts.netloc.startswith("-"):
+            raise ValueError("the remote URL's host or user name starts with '-'")
+        return url
+    if _SCP.fullmatch(url):
+        return url
+    if allow_local:
+        return url
+    raise ValueError("not a network git URL (use http(s)://, ssh:// or "
+                     "user@host:path); local paths are not allowed here")

@@ -49,7 +49,7 @@ def test_pull_commits_pending_changes_first(qapp, tmp_path, git_isolated, sync_t
     ra.set_remote(str(bare))
     assert ra.push()[0]
     b = tmp_path / "b"
-    ProjectRepo.clone(str(bare), str(b))
+    ProjectRepo.clone(str(bare), str(b), allow_local=True)
     rb = ProjectRepo(str(b))
     (b / "g.txt").write_text("two\n")
     assert rb.commit("from b")
@@ -157,5 +157,34 @@ def test_dialog_routes_git_through_the_app_queue(qapp, tmp_path, monkeypatch):
         dlg._checkpoint()
         assert did == ["push", "pull", "commit:Mine"]
         assert calls == [repo.path] * 3
+    finally:
+        dlg.deleteLater()
+
+
+def test_set_remote_refuses_an_invalid_url(qapp, tmp_path, monkeypatch, git_isolated):
+    """'Set remote…' with an option/helper URL warns and changes nothing — not the
+    repo's origin, not the (shared) project record; a local path is still allowed
+    for a user-typed remote and is persisted as before."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui import history_view
+    typed = {"url": "--upload-pack=touch pwned"}
+    monkeypatch.setattr(history_view.QInputDialog, "getText",
+                        staticmethod(lambda *a, **k: (typed["url"], True)))
+    warnings = []
+    monkeypatch.setattr(history_view.QMessageBox, "warning",
+                        staticmethod(lambda *a, **k: warnings.append(a[1:3])))
+    changed = []
+    repo = ProjectRepo(str(tmp_path / "p"))
+    dlg = history_view.HistoryDialog(repo, "P", None, on_remote_changed=changed.append)
+    try:
+        dlg._set_remote()
+        assert len(warnings) == 1 and warnings[0][0] == "Invalid remote"
+        assert warnings[0][1]                            # the reason is shown
+        assert changed == [] and repo.remote_url() == ""
+
+        typed["url"] = str(tmp_path / "remote.git")      # a local path: allowed here
+        dlg._set_remote()
+        assert len(warnings) == 1
+        assert changed == [typed["url"]] and repo.remote_url() == typed["url"]
     finally:
         dlg.deleteLater()

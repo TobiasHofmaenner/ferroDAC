@@ -2,8 +2,8 @@
 import time
 
 from qtpy.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout,
-                            QInputDialog, QLabel, QListWidget, QPushButton,
-                            QVBoxLayout)
+                            QInputDialog, QLabel, QListWidget, QMessageBox,
+                            QPushButton, QVBoxLayout)
 
 # shown when the exclusive "project-git-sync" lane rejects an op (one already running);
 # only without the app's git queue, which waits its turn instead of rejecting
@@ -107,7 +107,13 @@ class HistoryDialog(QDialog):
             "no secrets are stored here.", text=self.repo.remote_url())
         if ok:
             url = url.strip()
-            self.repo.set_remote(url)
+            try:
+                # a typed remote may be a local/NAS path; option-shaped and
+                # '<transport>::' URLs are refused (nothing is changed or shared)
+                self.repo.set_remote(url, allow_local=True)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid remote", str(exc))
+                return
             if self._on_remote_changed is not None:   # persist + share via the hub record
                 self._on_remote_changed(url)
             self.refresh()

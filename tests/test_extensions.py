@@ -196,3 +196,25 @@ def test_load_widget_extension(qapp, tmp_path):
         assert WIDGET_TYPES["ext_widget_kind"][0] == "Ext Widget"
     finally:
         WIDGET_TYPES.pop("ext_widget_kind", None)
+
+
+def test_clone_puts_double_dash_before_url_and_refuses_option_refs(tmp_path,
+                                                                  monkeypatch):
+    """The extension clone passes '--' before the URL, and a ref that git would
+    read as an option is refused before any git runs."""
+    from ferrodac.extensions import ExtensionManager
+    from ferrodac.extensions.manager import ExtensionError
+    mgr = ExtensionManager(str(tmp_path / "root"))
+    calls = []
+
+    def fake_git(args, cwd=None):
+        calls.append(list(args))
+        return "f" * 40 + "\n"
+    monkeypatch.setattr(mgr, "_git", fake_git)
+    with pytest.raises(ExtensionError):
+        mgr.clone("https://h/o/r.git", "--orphan=x")
+    assert calls == []
+    url = "https://h/o/r.git"
+    dest, sha = mgr.clone(url, "v1.0")
+    assert calls[0] == ["clone", "--", url, dest]
+    assert calls[1] == ["checkout", "v1.0"] and sha == "f" * 40
