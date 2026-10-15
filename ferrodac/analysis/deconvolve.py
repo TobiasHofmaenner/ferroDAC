@@ -38,20 +38,74 @@ def _rsf(g) -> float:
     return float(r) if r and r > 0 else 1.0
 
 
+class NNLSError(RuntimeError):
+    """The NNLS solve could not run: non-finite input, or the Lawson-Hanson
+    iteration limit was exceeded. Not caught here; it propagates out of
+    :func:`deconvolve` / :func:`deconvolve_mc` to the processor's caller."""
+
+
 def _nnls(A: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Non-negative least squares; scipy if present, else numpy coordinate descent."""
-    try:
-        from scipy.optimize import nnls
-        return nnls(A, b)[0]
-    except Exception:
-        AtA = A.T @ A
-        Atb = A.T @ b
-        diag = np.diag(AtA) + 1e-12
-        x = np.zeros(A.shape[1])
-        for _ in range(400):
-            for j in range(len(x)):
-                x[j] = max(0.0, x[j] + (Atb[j] - AtA[j] @ x) / diag[j])
+    """Non-negative least squares, min ||A x - b|| subject to x >= 0, by the
+    Lawson-Hanson active-set method (pure numpy; scipy is not a dependency).
+
+    Scale-normalised: each column is divided by its norm and b by its norm before
+    solving, so the tolerances are relative and the answer does not depend on the
+    units of the spectrum or of the inverse-noise weights (mbar intensities put
+    those far from 1); the result is scaled back. All-zero columns stay exactly 0,
+    and an empty problem or b = 0 returns zeros. Each passive-set subproblem is
+    solved by lstsq on the columns themselves, not the normal equations, because
+    N2/CO-type columns are near-collinear. Raises :class:`NNLSError` on non-finite
+    input or when the outer plus inner steps exceed 10*k + 30 (k = nonzero
+    columns)."""
+    A = np.asarray(A, float)
+    b = np.asarray(b, float)
+    m, n = A.shape
+    x = np.zeros(n)
+    if m == 0 or n == 0:
         return x
+    if not (np.isfinite(A).all() and np.isfinite(b).all()):
+        raise NNLSError("NNLS: non-finite input")
+    d = np.linalg.norm(A, axis=0)
+    live = d > 0                                # zero columns stay 0
+    beta = float(np.linalg.norm(b))
+    if beta == 0.0 or not live.any():
+        return x
+    As = A[:, live] / d[live]
+    bs = b / beta
+    k = As.shape[1]
+    tol = 10.0 * max(m, k) * np.finfo(float).eps
+    limit = 10 * k + 30                         # outer + inner steps
+    it = 0
+
+    def solve(P):
+        s = np.zeros(k)
+        if P.any():
+            s[P] = np.linalg.lstsq(As[:, P], bs, rcond=None)[0]
+        return s
+
+    y = np.zeros(k)
+    P = np.zeros(k, dtype=bool)                 # passive (free) set
+    w = As.T @ bs                               # negative gradient
+    while (~P).any() and (w[~P] > tol).any():
+        it += 1
+        if it > limit:
+            raise NNLSError("NNLS did not converge")
+        P[int(np.argmax(np.where(P, -np.inf, w)))] = True
+        s = solve(P)
+        while P.any() and s[P].min() < 0.0:     # step back to feasibility
+            it += 1
+            if it > limit:
+                raise NNLSError("NNLS did not converge")
+            neg = P & (s < 0.0)
+            alpha = float(np.min(y[neg] / (y[neg] - s[neg])))
+            y = y + alpha * (s - y)
+            P &= y > tol
+            y[~P] = 0.0
+            s = solve(P)
+        y = s
+        w = As.T @ (bs - As @ y)
+    x[live] = beta * y / d[live]
+    return x
 
 
 def _noise_sigma(y: np.ndarray) -> float:
