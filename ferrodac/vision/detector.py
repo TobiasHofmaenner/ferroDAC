@@ -11,14 +11,23 @@ read. The Dashboard registers each Detector as a normal SourcePort.
 
 from __future__ import annotations
 
+import math
 import re
+import unicodedata
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Optional
 
 from .ocr import get_engine, preprocess
 
-_NUM_RE = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
+# One number: sign, digits with '.'/',' separators (a bare leading or trailing one
+# allowed: '.5', '5.'), optional exponent. Spaces are NOT part of a number.
+_NUM_TOKEN_RE = re.compile(r"[-+]?(?:\d+(?:[.,]\d+)*[.,]?|[.,]\d+)(?:[eE][-+]?\d+)?")
+_STRAY_RE = re.compile(r"[0-9.,+\-]")          # a numeric char outside the token
+_EXP_TAIL_RE = re.compile(r"\s*[eE]")          # '1.2E-' / '1.2 E-5': a broken exponent
+# minus / hyphen / dash look-alikes OCR returns for the sign (after NFKC)
+_DASHES = str.maketrans(dict.fromkeys(
+    "\u2212\u2010\u2011\u2012\u2013\u2014\ufe63\uff0d", "-"))
 _TRUE = ("1", "on", "true", "yes", "hi", "high")
 _FALSE = ("0", "off", "false", "no", "lo", "low")
 
@@ -29,16 +38,92 @@ PARSE_LABELS = [("float", "Float"), ("int", "Integer"),
                 ("bool", "Boolean"), ("text", "Text")]
 FAIL_LABELS = [("nan", "Not-a-number (gap)"), ("zero", "Zero / empty"),
                ("hold", "Hold last good")]
+DECIMAL_LABELS = [("auto", "Auto — 1.5 or 1,5 (1,234 is ambiguous)"),
+                  (".", "Point — 1,234.5"), (",", "Comma — 1.234,5")]
+DECIMAL_MODES = tuple(k for k, _ in DECIMAL_LABELS)
 WHITELIST_PRESETS = {
-    "float": "0123456789.-", "int": "0123456789-", "bool": "", "text": "",
+    "float": "0123456789.,+-eE", "int": "0123456789.,+-", "bool": "", "text": "",
 }
+# The presets before strict parsing: they strip the exponent / '+' / ',' and are
+# upgraded on load (Detector.__post_init__); a hand-edited whitelist is kept.
+_LEGACY_WHITELIST_PRESETS = {"float": "0123456789.-", "int": "0123456789-"}
 
 # Configurable fields that are serialized with a saved session.
 CONFIG_FIELDS = (
-    "engine", "parse_as", "on_fail", "whitelist", "unit",
+    "engine", "parse_as", "on_fail", "whitelist", "decimal", "unit",
     "scale", "invert", "threshold", "adaptive", "thresh_value", "denoise", "rotate",
     "gain", "offset", "vmin", "vmax", "smooth", "rate_hz",
 )
+
+
+def _separators(mant: str, decimal: str):
+    """Digits-and-separators mantissa → (Python float literal, reason)."""
+    if decimal == "auto":
+        seps = [c for c in mant if c in ".,"]
+        if len(set(seps)) > 1:
+            return None, "mixed '.' and ',' separators"
+        if len(seps) > 1:
+            return None, f"more than one {seps[0]!r} separator"
+        if seps == [","]:
+            if len(mant.partition(",")[2]) == 3:
+                return None, "ambiguous comma (decimal or thousands?): pick a separator"
+            return mant.replace(",", "."), ""
+        return mant, ""
+    dec, grp = decimal, ("," if decimal == "." else ".")
+    if mant.count(dec) > 1:
+        return None, f"more than one decimal {dec!r}"
+    whole, has_dec, frac = mant.partition(dec)
+    if grp in frac:
+        return None, f"{grp!r} after the decimal {dec!r}"
+    if grp in whole:
+        groups = whole.split(grp)
+        if not (1 <= len(groups[0]) <= 3 and all(len(g) == 3 for g in groups[1:])):
+            return None, f"{grp!r} is not a thousands separator here"
+        whole = "".join(groups)
+    return whole + ("." if has_dec else "") + frac, ""
+
+
+def parse_number(text: str, decimal: str = "auto"):
+    """OCR text → ``(value, "")`` for exactly one well-formed number, else
+    ``(None, reason)``.
+
+    The text is NFKC-normalised (fullwidth digits / points) and minus look-alikes
+    become '-'. It must hold exactly ONE number (spaces split numbers, they are never
+    deleted); unit letters and spaces around it are fine, but a stray digit, sign or
+    separator, or a broken exponent ('1.2E-'), rejects the read rather than reading a
+    fragment of it. ``decimal`` is the decimal separator: '.' (',' only as thousands
+    groups), ',' (the mirror image) or 'auto' — one separator at most; a lone ',' is
+    the decimal unless exactly three digits follow it (then it is ambiguous).
+    """
+    if decimal not in DECIMAL_MODES:
+        raise ValueError(f"decimal must be one of {DECIMAL_MODES}, not {decimal!r}")
+    t = unicodedata.normalize("NFKC", text or "").translate(_DASHES)
+    if not t.strip():
+        return None, "no text"
+    tokens = list(_NUM_TOKEN_RE.finditer(t))
+    if not tokens:
+        return None, "no number"
+    if len(tokens) > 1:
+        return None, f"more than one number ({len(tokens)})"
+    m = tokens[0]
+    head, tail = t[:m.start()], t[m.end():]
+    if _EXP_TAIL_RE.match(tail):
+        return None, "broken exponent"
+    for where, part in (("before", head), ("after", tail)):
+        stray = _STRAY_RE.search(part)
+        if stray:
+            return None, f"stray {stray.group()!r} {where} the number"
+    tok = m.group()
+    sign = tok[0] if tok[0] in "+-" else ""
+    body = tok[len(sign):]
+    cut = next((i for i, c in enumerate(body) if c in "eE"), len(body))
+    literal, reason = _separators(body[:cut], decimal)
+    if literal is None:
+        return None, reason
+    v = float(sign + literal + body[cut:])
+    if not math.isfinite(v):
+        return None, "number out of range"
+    return v, ""
 
 
 @dataclass
@@ -50,7 +135,8 @@ class Detector:
     engine: str = "general"        # general (DNN) | tesseract
     parse_as: str = "float"        # float | int | bool | text
     on_fail: str = "nan"           # nan | zero | hold
-    whitelist: str = "0123456789.-"
+    whitelist: str = WHITELIST_PRESETS["float"]
+    decimal: str = "auto"          # decimal separator: auto | . | ,  (parse_number)
     unit: str = ""
     psm: int = 7
     # preprocessing
@@ -72,8 +158,16 @@ class Detector:
     panel: object = None
     last_text: str = ""
     last_value: object = None
+    last_reason: str = ""          # why the last text did not parse ("" if it did)
     _good: object = field(default=None, repr=False)        # rolling window
     _last_good: object = field(default=None, repr=False)
+
+    def __post_init__(self):
+        if self.decimal not in DECIMAL_MODES:
+            raise ValueError(f"decimal must be one of {DECIMAL_MODES}, "
+                             f"not {self.decimal!r}")
+        if self.whitelist == _LEGACY_WHITELIST_PRESETS.get(self.parse_as):
+            self.whitelist = WHITELIST_PRESETS[self.parse_as]
 
     @property
     def dtype(self) -> str:
@@ -107,8 +201,13 @@ class Detector:
 
     # -- pipeline stages -----------------------------------------------------
     def _parse_raw(self, text: str):
-        """OCR text → (raw_value, ok) — no transform / failure policy yet."""
+        """OCR text → (raw_value, ok) — no transform / failure policy yet.
+
+        Sets ``last_reason`` to why the text did not parse ("" when it did)."""
+        self.last_reason = ""
         if self.parse_as == "text":
+            if not text:
+                self.last_reason = "no text"
             return text, bool(text)
         if self.parse_as == "bool":
             t = text.strip().lower()
@@ -116,15 +215,12 @@ class Detector:
                 return True, True
             if t in _FALSE:
                 return False, True
+            self.last_reason = "not an on/off word"
             return None, False
-        m = _NUM_RE.search(text.replace(" ", ""))
-        if m:
-            try:
-                v = float(m.group())
-                return (float(round(v)) if self.parse_as == "int" else v), True
-            except ValueError:
-                pass
-        return None, False
+        v, self.last_reason = parse_number(text, self.decimal)
+        if v is None:
+            return None, False
+        return (float(round(v)) if self.parse_as == "int" else v), True
 
     def _finalize(self, raw, ok):
         if ok and self.numeric:

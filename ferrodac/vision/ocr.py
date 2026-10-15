@@ -103,10 +103,14 @@ def recognize(gray: np.ndarray, whitelist: str = "", psm: int = 7) -> str:
 
 
 def _whitelist_filter(text: str, whitelist: str) -> str:
+    """Blank every character outside ``whitelist`` to a space, then collapse runs of
+    spaces. Blanking (not deleting) keeps the pieces apart, so a read the whitelist
+    cannot represent fails to parse instead of fusing into another number: '1.2E-5'
+    under '0123456789.-' gives '1.2 -5', not '1.2-5'."""
     if not whitelist:
         return text.strip()
-    allowed = set(whitelist) | {" "}
-    return "".join(c for c in text if c in allowed).strip()
+    allowed = set(whitelist)
+    return " ".join("".join(c if c in allowed else " " for c in text).split())
 
 
 def _rotate(gray, deg):
