@@ -402,16 +402,19 @@ class Dashboard(QObject):
 
     def replay_source_keys(self) -> list:
         """The sources the parked/playing re-stream must re-drive (§22 step 4 —
-        replay serves ANALYSIS, not pixels): all of them when any processor is
-        bound (the pipeline re-experiences history), else only TRACE sources
-        (waterfall/spectrum displays consume replayed scans). Scalar curves are
-        drawn from the store query by ChartFeed, so with no processors bound,
-        re-materializing millions of scalar Readings would serve nobody — skipping
-        them is what removes the park/scrub freeze."""
-        if self._processors:
-            return list(self._sources)
+        replay serves ANALYSIS, not pixels): the TRACE sources (waterfall/spectrum
+        displays consume replayed scans) plus the stored input of every BOUND
+        processor (the pipeline re-experiences its history), in source order.
+        Scalar curves are drawn from the store query by ChartFeed and only a
+        processor consumes a raw historic scalar, so any other scalar re-streamed
+        at full resolution would serve nobody — skipping them is what removes the
+        park/scrub freeze. A processor chained onto another's DERIVED output needs
+        no read of its own (derived keys are never stored): the upstream
+        processor's re-streamed input regenerates it."""
+        inputs = {p.input_key for p in self._processors.values() if p.input_key}
         return [k for k, p in self._sources.items()
-                if getattr(p, "dtype", "") == "trace"]
+                if getattr(p, "dtype", "") == "trace"
+                or (k in inputs and not getattr(p, "proc_id", ""))]
 
     def is_derived_key(self, key: str) -> bool:
         """True for a processor OUTPUT source — transient readings that ride the
