@@ -60,7 +60,7 @@ class PlaybackPrefetcher:
         self._per_pass = int(per_pass)    # phase-2 backfill chunk budget per pass
         self._watermark: "float | None" = None
         self._wm_nav = -1                 # the tc.nav the watermark was computed for
-        self._pin_seq = 0                 # unique epoch per pin (no cross-pin tail-append)
+        self._pin_seq = 0                 # with the wall-clock ms: a unique epoch per pin
         self._pin_lock = threading.Lock()  # serialize pins (no two writers → no dup/tear)
         # the §21.4 shared loop skeleton: re-target on wake() (TimeContext
         # notifications), else a 0.25 s heartbeat; run_immediately stays False —
@@ -252,8 +252,10 @@ class PlaybackPrefetcher:
     def pin_sync(self, t0, t1, sources=None, epoch=None, progress=None,
                  should_stop=None) -> int:
         """Promote the hub's data over [t0,t1] into the local Zarr store so it
-        survives a restart (the cache is RAM-only). SYNCHRONOUS on the caller's
-        thread — the app runs it as a TaskRunner task (§21.4: a finite,
+        survives a restart (the cache is RAM-only). The pinned epochs are stamped
+        origin="hub", so the store-and-forward sync never uploads them back to
+        the hub (they stay local, readable like any other). SYNCHRONOUS on the
+        caller's thread — the app runs it as a TaskRunner task (§21.4: a finite,
         user-triggered durable job gets progress/cancel/exit-gating; the old
         fire-and-forget fd-pin daemon thread was killed MID-ZARR-WRITE at exit).
         Returns the number of sources that gained data. ``progress(frac, detail)``
@@ -263,10 +265,10 @@ class PlaybackPrefetcher:
             return 0
         srcs = list(sources or self.sources_fn() or [])
         self._pin_seq += 1
-        ep = epoch or f"pin-{int(t0)}-{self._pin_seq}"   # UNIQUE per pin: appends within
-        #                                                  one epoch stay monotonic, and a
-        #                                                  re-pin never tail-appends into an
-        #                                                  older epoch's array (§7.4).
+        # UNIQUE per pin: appends within one epoch stay monotonic, and a re-pin never
+        # tail-appends into an older epoch's array (§7.4). The wall-clock ms keeps it
+        # unique across prefetchers too (one per hub connect, each counting from 1).
+        ep = epoch or f"pin-{int(t0)}-{int(_time.time() * 1000)}-{self._pin_seq}"
         with self._pin_lock:                        # serialize: one durable writer
             n = 0
             for i, src in enumerate(srcs):
@@ -320,7 +322,8 @@ class PlaybackPrefetcher:
                     keep = _fresh(bt)
                     if keep.any():
                         store.append_traces(src, bt[keep], bx,
-                                            np.asarray(by, dtype="f8")[keep], epoch=ep)
+                                            np.asarray(by, dtype="f8")[keep], epoch=ep,
+                                            origin="hub")
                         wrote = True
             return wrote
         store.add_source(src)
@@ -329,6 +332,7 @@ class PlaybackPrefetcher:
             if len(t):
                 m = _fresh(np.asarray(t, dtype="f8"))
                 if m.any():
-                    store.append(src, np.asarray(t)[m], np.asarray(v)[m], epoch=epoch)
+                    store.append(src, np.asarray(t)[m], np.asarray(v)[m], epoch=epoch,
+                                 origin="hub")
                     wrote = True
         return wrote

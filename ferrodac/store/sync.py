@@ -19,6 +19,11 @@ epoch is reported in ``last_report['rejected']`` and not pushed again by this
 engine, and an epoch the local store flagged ``nonmono`` is never uploaded
 (``last_report['excluded']``). Both stay local-only, reported on every pass.
 
+Data that came FROM the hub is never uploaded back: the pass reconciles the local
+store's ``syncable_epoch_lengths()`` (when it has one), which leaves out every
+epoch stamped origin="hub" (pins, a viewer's persisted remote readings) and
+legacy "pin-" epochs. Those stay local, silently: they are the hub's own data.
+
 Headless: the write path (acquisition) doesn't depend on this at all — the
 SyncEngine is a *separate consumer* of the local store, so the network never
 blocks acquisition.
@@ -74,9 +79,10 @@ class SyncEngine:
             log.log(level, msg, *args)
 
     def sync_once(self, should_stop=None) -> int:
-        """One reconciliation pass: for every local epoch, upload whatever the
-        remote is missing (`[n_remote : n_local]`), in order, in chunks, each
-        push carrying its start offset. Returns the number of samples uploaded.
+        """One reconciliation pass: for every syncable local epoch (not one of
+        hub origin, see the module docstring), upload whatever the remote is
+        missing (`[n_remote : n_local]`), in order, in chunks, each push
+        carrying its start offset. Returns the number of samples uploaded.
         Safe to call repeatedly (a no-op once the remote has caught up) and to
         overlap with another pass on the same remote (a stale push is refused,
         never appended twice); see ``last_report`` for what it skipped.
@@ -90,7 +96,9 @@ class SyncEngine:
         self.last_report = rep
         stop = should_stop if should_stop is not None else (lambda: False)
         remote = self.transport.state()              # {(source, epoch): n_remote}
-        local = self.local.epoch_lengths()           # {(source, epoch): n_local}
+        lengths = (getattr(self.local, "syncable_epoch_lengths", None)
+                   or self.local.epoch_lengths)      # hub-origin epochs left out
+        local = lengths()                            # {(source, epoch): n_local}
         flagged = getattr(self.local, "epoch_nonmono", None)
         touched = set()
         for (source, epoch), n_local in local.items():

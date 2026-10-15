@@ -6,7 +6,8 @@ On-disk layout (a Zarr group tree)::
       <source-uuid>/                 group = one source (logical identity)
         .attrs: name, unit, dtype, epochs:[keys...], config:[[t,key,val]...]
         <epoch-key>/                 group = one config-epoch (homogeneous shape)
-          .attrs: t0, t1, n, levels, config:{...}, nonmono (only when set)
+          .attrs: t0, t1, n, levels, config:{...}, nonmono (only when set),
+                  origin (only when set: "hub" = data received from the hub)
           t   [>=n] f8               raw timestamps (epoch seconds, monotonic
                                      unless the epoch is flagged nonmono)
           v   [>=n] f8               raw values  (scalar; trace adds a trailing dim)
@@ -28,6 +29,12 @@ sorted (correct, O(epoch) per read). Unflagged epochs are read by bisection.
 The one exception is the hub side of sync: apply_chunk REFUSES a synced chunk
 whose times go backwards (ChunkRejected), and the sync never uploads an epoch
 flagged here, so a hub never stores a backward step.
+
+An epoch holding data received FROM the hub (a pin, a viewer's persisted remote
+readings) is stamped ``origin: "hub"`` with its first rows. It reads like any
+other epoch, but syncable_epoch_lengths() (what the sync uploads from) leaves it
+out, together with legacy pin epochs (a name starting "pin-") written before the
+attr existed: hub data is never uploaded back to the hub.
 
 Readers filter epochs on an in-memory per-source INDEX of the epoch attrs (n,
 t0/t1, modality, levels, rolled_n, dirty, cidx, intervals, nonmono), loaded once
@@ -173,6 +180,9 @@ class ZarrStore:
         #   the lock (thousands of metadata reads on a lived-in store), and the sync
         #   thread calls it every 5 s — the 1:1-correlated cause of the store-writer
         #   backlog. Lazily built once, then O(1).
+        self._epoch_origin: dict = {}    # {(key, epoch): origin attr, "" when unset}
+        #   for syncable_epoch_lengths: filled by the epoch_lengths sweep and after
+        #   every commit (see _note_epoch_origin); an epoch's origin never changes.
         self._handles: dict = {}         # (gname, epoch) -> (eg, t_array, data_array)
         #   append reopened the source group, epoch group and both arrays every flush
         #   (~6 metadata reads, each a sync→async round-trip); the writer is the only
@@ -415,13 +425,36 @@ class ZarrStore:
                     eg = self._open_epoch(g, ep)
                     if eg is not None:                   # a dangling name has no data
                         out[(key, ep)] = self._committed_n(eg.attrs)
+                        self._epoch_origin.setdefault(
+                            (key, ep), str(eg.attrs.get("origin", "") or ""))
             self._epoch_n = out
         return dict(self._epoch_n)
+
+    @_locked
+    def syncable_epoch_lengths(self) -> dict:
+        """epoch_lengths() minus the epochs this store must never upload: those
+        stamped ``origin: "hub"`` (data received from the hub: a pin, a viewer's
+        persisted remote readings) and legacy pins (a name starting "pin-",
+        written before the attr existed). Store-and-forward sync uploads from
+        this; the hub's own sync state stays epoch_lengths(). The epochs stay
+        local and readable like any other."""
+        return {k: n for k, n in self.epoch_lengths().items()
+                if self._epoch_origin.get(k, "") != "hub"
+                and not k[1].startswith("pin-")}
 
     def _note_epoch_n(self, uuid, epoch: str, n: int) -> None:
         """Keep the epoch_lengths map current on write (call with the lock held)."""
         if self._epoch_n is not None:
             self._epoch_n[(str(uuid), epoch)] = int(n)
+
+    def _note_epoch_origin(self, uuid, epoch: str, attrs) -> None:
+        """After a successful commit: remember the epoch's origin from its
+        committed ``attrs`` ("" when unset) for syncable_epoch_lengths. The attr
+        rides the epoch's first commit and never changes, so the first note
+        stands (call with the lock held)."""
+        k = (str(uuid), epoch)
+        if k not in self._epoch_origin:
+            self._epoch_origin[k] = str(attrs.get("origin", "") or "")
 
     @_locked
     def read_epoch(self, uuid, epoch, start, end) -> dict:
@@ -790,9 +823,13 @@ class ZarrStore:
         return t[sel][order], vals[order]
 
     @_locked
-    def append(self, uuid, t, v, epoch: str = None) -> None:
+    def append(self, uuid, t, v, epoch: str = None, origin: str = "") -> None:
         """Append scalar samples ``t``/``v`` to ``epoch`` (default: the source's
         last epoch, or "e0"). Raises ValueError when their lengths differ.
+
+        ``origin`` ("hub" for data received from the hub, see
+        syncable_epoch_lengths) is stamped on the epoch with its first rows; on
+        an epoch that already holds rows it is ignored (the first one stands).
 
         Commit order (see the module docstring): group and arrays first, then the
         epoch name, then the rows written at [n0, n0+len) with n0 the COMMITTED n,
@@ -842,6 +879,8 @@ class ZarrStore:
         upd.update(self._span_attrs(uuid, key, eg.attrs, n0, t))
         if n0 == 0:
             upd["schema_version"] = self.SCHEMA_VERSION
+            if origin:
+                upd["origin"] = str(origin)
         cidx = self._chunk_index(hk, eg, n0, _CHUNK)
         for b in range(-(-n0 // _CHUNK) * _CHUNK, n, _CHUNK):
             cidx.append(float(t[b - n0]))            # first timestamp of a new chunk
@@ -851,6 +890,7 @@ class ZarrStore:
         self._handles[hk] = (eg, ta, va)
         self._cidx[hk] = cidx
         self._note_epoch_n(uuid, key, n)
+        self._note_epoch_origin(uuid, key, eg.attrs)
 
     def _chunk_index(self, hk, eg, n0, block) -> list:
         """A NEW list: the epoch's per-chunk first-timestamp index for the
@@ -1268,14 +1308,15 @@ class ZarrStore:
 
     # -- traces (2-D: a spectrum/scan per timestamp) -------------------------
     @_locked
-    def append_trace(self, uuid, t, x, y, epoch: str) -> None:
+    def append_trace(self, uuid, t, x, y, epoch: str, origin: str = "") -> None:
         """Append one scan (axis `x`, intensities `y`) at time `t`: append_traces
-        with k=1 (see there for the axis/epoch rules and the commit order)."""
+        with k=1 (see there for the axis/epoch/origin rules and the commit order)."""
         self.append_traces(uuid, [float(t)], x,
-                           np.asarray(y, dtype="f8").reshape(1, -1), epoch=epoch)
+                           np.asarray(y, dtype="f8").reshape(1, -1), epoch=epoch,
+                           origin=origin)
 
     @_locked
-    def append_traces(self, uuid, t, x, Y, epoch: str) -> None:
+    def append_traces(self, uuid, t, x, Y, epoch: str, origin: str = "") -> None:
         """Append k scans sharing the axis `x`: times ``t[k]``, intensities
         ``Y[k, m]``, in ONE block write per array and ONE commit (a per-scan loop
         grew both arrays a row at a time and rewrote the attrs doc per scan, all
@@ -1286,7 +1327,8 @@ class ZarrStore:
         append: group and arrays first, then the epoch name, the rows written at
         the COMMITTED n, and one attrs write committing n last. Same order check
         as append too: scan times that go backwards (inside the batch, or below
-        the committed t1) flag the epoch ``nonmono``; t0/t1 are the min/max."""
+        the committed t1) flag the epoch ``nonmono``; t0/t1 are the min/max.
+        ``origin`` is stamped with the epoch's first scans, as in append."""
         g = self._source(uuid)
         t = np.asarray(t, dtype="f8").ravel()
         x = np.asarray(x, dtype="f8").ravel()
@@ -1333,6 +1375,8 @@ class ZarrStore:
         if n0 == 0:
             upd.update({"schema_version": self.SCHEMA_VERSION, "modality": "trace",
                         "m": int(m)})
+            if origin:
+                upd["origin"] = str(origin)
         cidx = self._chunk_index(hk, eg, n0, _TCHUNK)
         for b in range(-(-n0 // _TCHUNK) * _TCHUNK, n, _TCHUNK):
             cidx.append(float(t[b - n0]))            # first scan of each new t-chunk
@@ -1342,6 +1386,7 @@ class ZarrStore:
         self._handles[hk] = (eg, ta, ya)
         self._cidx[hk] = cidx
         self._note_epoch_n(uuid, epoch, n)
+        self._note_epoch_origin(uuid, epoch, eg.attrs)
 
     @_locked
     def read_raw_trace(self, uuid, t0, t1, local_only: bool = False) -> list:

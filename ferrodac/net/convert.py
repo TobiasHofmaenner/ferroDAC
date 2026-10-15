@@ -197,7 +197,9 @@ def reading_to_proto(r: Reading, device_uuid: str) -> pb.Reading:
     return m
 
 
-def reading_from_proto(m: pb.Reading) -> Reading:
+def reading_from_proto(m: pb.Reading, origin: str = "hub") -> Reading:
+    """A wire Reading as an app Reading, marked ``origin`` ("hub": it came from
+    the hub, so a viewer's StoreWriter keeps it out of the sync)."""
     which = m.WhichOneof("payload")
     if which == "frame":
         value = FramePayload(bytes(m.frame.data), m.frame.encoding,
@@ -214,7 +216,7 @@ def reading_from_proto(m: pb.Reading) -> Reading:
         value = float("nan")
     status = 0 if m.status in (pb.OK, pb.STATUS_UNSPECIFIED) else 1
     return Reading(device=m.device_uuid, source=m.source_id, t=m.t,
-                   value=value, status=status, partial=m.partial)
+                   value=value, status=status, partial=m.partial, origin=origin)
 
 
 # --- tag (own reliable channel, §7.3) --------------------------------------- #
