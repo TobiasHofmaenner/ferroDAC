@@ -56,6 +56,15 @@ class TimeContext:
         return (self.head - self.width, self.head)   # fixed-width sliding
 
     @property
+    def window_width(self) -> float:
+        """Width of the current `window` (back..front). In grow mode that is the
+        anchored span, not `width`; a collapsed window (<= 1e-3, e.g. the grow
+        anchor sitting at the head) falls back to `width`."""
+        t0, t1 = self.window
+        w = t1 - t0
+        return w if w > 1e-3 else self.width
+
+    @property
     def mode(self) -> Mode:
         """The named display state (DESIGN §22 I-8). The one derivation."""
         if self.following:
@@ -81,13 +90,29 @@ class TimeContext:
         self._notify()
 
     def park(self, head: float):
-        # a head jump (scrub/step/calendar) is discontinuous navigation: stop
-        # live-follow AND playback so the controller reloads cleanly at the new
-        # spot. The head can never be in the future — clamp to now.
+        # a head-only jump is discontinuous navigation: stop live-follow AND
+        # playback so the controller reloads cleanly at the new spot. The head can
+        # never be in the future — clamp to now. In grow mode this moves only the
+        # FRONT edge (the anchor stays): right for a front-edge drag, wrong for a
+        # step/seek — those use `shift_to`, which translates the whole window.
         self.following = self.playing = False
         self.head = min(float(head), self._now())
         self.nav += 1
         self._notify()
+
+    def shift_to(self, head: float):
+        """Translate the window so its front lands on `head`, keeping its current
+        width (`window_width`) — the step/seek jump. The front is clamped to now
+        first, so the width survives the clamp. In slide mode this is exactly
+        `park(head)`; in grow mode the anchor moves with the head, so jumping into
+        the past no longer collapses the window onto the old anchor. Navigation
+        like `park` (stops motion, bumps nav)."""
+        h = min(float(head), self._now())
+        if not self.grow:
+            self.park(h)
+            return
+        w = self.window_width
+        self.park_window(h - w, h)
 
     def park_window(self, t0: float, t1: float):
         """Jump the window to cover exactly [t0, t1] (back..front) and stop motion.

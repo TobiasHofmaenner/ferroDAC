@@ -546,6 +546,31 @@ def test_step(control_surface):
 
 
 @pytest.mark.ui
+def test_step_in_grow_mode_keeps_window_width(control_surface):
+    """Grow mode: seek and step translate the window (the anchor moves with the
+    head) instead of collapsing it onto the head (UC-5)."""
+    window, surface = control_surface
+    tc = window.time_context
+    surface.dispatch("time.set_grow", {"on": False}, scope="control")
+    surface.dispatch("time.set_width", {"seconds": 600}, scope="control")
+    surface.dispatch("time.set_grow", {"on": True}, scope="control")   # anchor = head-600
+    w0 = tc.window[1] - tc.window[0]
+    assert w0 >= 600.0
+
+    r = assert_json_able(
+        surface.dispatch("time.seek", {"t": time.time() - 7200.0}, scope="control"))
+    t0, t1 = r["window"]
+    assert abs((t1 - t0) - w0) < 1e-3                 # translated, not collapsed
+    h0 = tc.head
+
+    r = assert_json_able(surface.dispatch("time.step", {"dir": "back"}, scope="control"))
+    t0, t1 = r["window"]
+    assert abs((t1 - t0) - w0) < 1e-3                 # width unchanged
+    assert abs(tc.head - (h0 - 300.0)) < 1e-3         # step = tc.width / 2
+    assert r["grow"] is True
+
+
+@pytest.mark.ui
 def test_transport_commands_need_control_scope(control_surface):
     _, surface = control_surface
     with pytest.raises(ScopeError):
