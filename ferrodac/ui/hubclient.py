@@ -452,6 +452,15 @@ class HubController(QObject):
     # the hub, and the hub never echoes our own edits back to our other views. The
     # controller therefore keeps a list of local bridges per doc and fans edits out
     # to the local peers itself, seeding a newcomer from an existing one.
+    # Compactions (a view's periodic full-state checkpoint) go up only while the doc
+    # has ONE local view: the hub drops every log entry the compacting member authored
+    # (its full state contains them), which holds only if that member is a single Yjs
+    # doc. With two local views, one view's checkpoint can lack the other's in-flight
+    # incrementals, so the hub would trim edits it never saw. Such a compaction is
+    # dropped outright (no hub send, no local fan-out: the local peers already converge
+    # through the incrementals). While a doc is popped out it therefore gets no
+    # checkpoints and its hub log just grows, as it did before compaction existed;
+    # nothing is lost, and checkpoints resume once a single view remains.
     def doc_open(self, doc_id: str, bridge) -> None:
         lst = self._doc_bridges.setdefault(doc_id, [])
         if bridge in lst:
@@ -484,6 +493,8 @@ class HubController(QObject):
 
     def doc_send_update(self, doc_id: str, update_b64: str,
                         compaction: bool = False, sender=None) -> None:
+        if compaction and len(self._doc_bridges.get(doc_id, [])) != 1:
+            return                               # >1 local view: unsafe to trim (above)
         if self._docsync is not None:
             self._docsync.send_update(doc_id, update_b64, compaction)
         self._emit_to_bridges(                   # local fan-out (hub won't echo to us)

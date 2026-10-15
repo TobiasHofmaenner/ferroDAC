@@ -695,7 +695,10 @@ message DocLeave { string doc_id = 1; }
 message DocUpdate {
   string doc_id = 1;
   bytes update = 2;              // opaque Yjs update — the hub never parses it
-  bool compaction = 3;          // leader-only: replace the baseline, clear the log
+  // A full-state checkpoint. From the room's leader or seeder it becomes the persisted
+  // baseline and trims the log to the peers' recent updates (the compacting member's
+  // own entries are dropped); any other member's compaction is dropped.
+  bool compaction = 3;
 }
 
 message DocAwareness {

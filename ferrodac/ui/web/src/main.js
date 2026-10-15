@@ -93,8 +93,9 @@ let pendingDiskText = null;  // external .md edit awaiting an explicit "reload f
 let matTimer = null;      // debounce: materialise the text → local .md + server snapshot
 // Periodic checkpoint: while collaborating, every 5 s check whether the doc changed
 // and 30 s passed since the last checkpoint or 200 updates accumulated; if so send
-// the FULL Yjs state as a compaction. The hub keeps only the room leader's (others'
-// are dropped): it becomes the persisted baseline and trims the hub's update log.
+// the FULL Yjs state as a compaction. The hub keeps only the room leader's or seeder's
+// (others' are dropped): it becomes the persisted baseline and trims the hub's update
+// log. The Qt controller drops it while the doc is open in more than one local view.
 const COMPACT_AFTER_MS = 30000;
 const COMPACT_AFTER_UPDATES = 200;
 let compactTimer = null;  // setInterval while collaborating
