@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 
+from ..core.proc import run_hidden
 from .manifest import (API_VERSION, ManifestError, discover_extensions,
                        load_manifest)
 
@@ -184,8 +185,8 @@ class ExtensionManager:
     # -- git install (clone + pin) -------------------------------------------
     def _git(self, args, cwd=None) -> str:
         try:
-            return subprocess.run(["git", *args], cwd=cwd, check=True,
-                                  capture_output=True, text=True).stdout
+            return run_hidden(["git", *args], cwd=cwd, check=True,
+                              capture_output=True, text=True).stdout
         except FileNotFoundError as exc:
             raise ExtensionError("git is not installed") from exc
         except subprocess.CalledProcessError as exc:
