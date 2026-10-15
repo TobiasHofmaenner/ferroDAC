@@ -677,6 +677,31 @@ def test_value_display_backfill_never_overwrites_newer_live(qapp):
 
 
 @pytest.mark.ui
+def test_value_display_backfill_shows_last_bucket_mid(qapp):
+    """Positive path: with no live value yet, a value display's backfill shows the
+    window's LAST bucket — the mid of its (min, max) pair, at that pair's t — skipping
+    the trailing NaN gap marker; not the NaN, the first sample, the last raw sample
+    or a whole-window value."""
+    from ferrodac.ui.panels import BarsPanel, NumericPanel
+    st, tc, now, _chart, reads, _cf = _ui_rig()
+    num, bars = NumericPanel(), BarsPanel()
+    for p in (num, bars):
+        p.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    cf = ChartFeed(panels=lambda: [num, bars], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    for p in (num, bars):
+        cf.backfill_route("dev/a", p)
+        assert reads.keys[-1] == ("backfill-val", id(p), "dev/a")
+        _, q0, q1, mp, deliver = reads.pending[-1]
+        deliver((np.array([q0 + 1.0, q1 - 1.0, q1 - 1.0, np.nan]),
+                 np.array([1.0, 4.0, 6.0, np.nan])))
+        assert p._last_t.get("dev/a") == q1 - 1.0
+    assert num._readouts["dev/a"].lcd.value() == 5.0
+    assert bars._vals["dev/a"] == 5.0
+
+
+@pytest.mark.ui
 def test_value_display_time_guard_resets(qapp):
     """The NumericPanel/BarsPanel time guard drops an older sample (a same-t re-emit,
     e.g. a processor re-run, still updates), and is reset by clear_history (the head
