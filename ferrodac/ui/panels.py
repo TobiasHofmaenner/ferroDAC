@@ -1045,7 +1045,7 @@ class ChartPanel(Panel):
             if pts <= _LIVE_FLUSH_MAX and (self.governor is None
                                            or self.governor.immediate()):
                 self._flush_dirty_curves()
-            elif not self._flush_timer.isActive():   # heavy → trailing-edge coalesce
+            elif not self._flush_timer.isActive():   # heavy or throttled → trailing-edge coalesce
                 self._flush_timer.start()
 
     def flush_pending_draws(self) -> None:

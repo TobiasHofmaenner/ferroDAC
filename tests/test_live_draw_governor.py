@@ -65,6 +65,22 @@ def test_governor_hysteresis_and_dwell():
     assert g.immediate() is True                 # dwell served (2.5 s) → live again
 
 
+def test_governor_band_holds_after_the_dwell():
+    """The 60..75 band is hysteresis in its own right, not just the dwell: once the
+    dwell is served, a period inside the band still holds the throttle; only a period
+    under leave_ms releases it."""
+    from ferrodac.ui.panels import LiveDrawGovernor
+    period = [80.0]
+    now = [100.0]
+    g = LiveDrawGovernor(lambda: period[0], enter_ms=75, leave_ms=60, min_dwell_s=2,
+                         now_fn=lambda: now[0])
+    assert g.immediate() is False                # 80 ms > 75: throttle engages
+    period[0], now[0] = 70.0, now[0] + 2.5
+    assert g.immediate() is False                # dwell served, but 70 is in the band
+    period[0], now[0] = 55.0, now[0] + 0.1
+    assert g.immediate() is True                 # under 60 → live again
+
+
 def test_governor_holds_its_state_without_a_measurement():
     from ferrodac.ui.panels import LiveDrawGovernor
     period = [None]
@@ -116,6 +132,20 @@ def test_dashboard_shares_one_governor_reading_the_engine(qapp):
         assert a.governor is not None and a.governor is b.governor
         engine._period_ms = 500.0                # the GUI thread can't keep up
         assert a.governor.immediate() is False
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.ui
+def test_engine_drain_timer_is_precise(qapp):
+    """A CoarseTimer over 20 ms rides the 15.625 ms system tick on Windows (a 50 ms
+    drain reads ~62.5 ms, above leave_ms=60): the measured period is only accurate
+    on every platform with a PreciseTimer."""
+    from qtpy.QtCore import Qt
+    from ferrodac.core.engine import Engine
+    engine = Engine()
+    try:
+        assert engine._timer.timerType() == Qt.TimerType.PreciseTimer
     finally:
         engine.shutdown()
 

@@ -17,7 +17,7 @@ from __future__ import annotations
 import time
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
-from qtpy.QtCore import QObject, QTimer, Signal
+from qtpy.QtCore import QObject, Qt, QTimer, Signal
 
 from .bus import Bus
 from .reading import Reading
@@ -41,6 +41,12 @@ class Engine(QObject):
         self._last_fire = None          # monotonic time of the previous fire
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._drain)
+        # PreciseTimer so the measured period reads the real load on every platform:
+        # Qt on Windows delivers a CoarseTimer over 20 ms as a USER timer on the
+        # 15.625 ms system tick, so a 50 ms drain would read ~62.5 ms, above the
+        # LiveDrawGovernor's leave_ms=60, and the governor would never release after
+        # the first stall over 75 ms (every live chart stuck on the trailing draw)
+        self._timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._timer.start(drain_ms)
 
     @property
