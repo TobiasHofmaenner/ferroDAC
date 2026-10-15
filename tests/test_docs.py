@@ -649,6 +649,41 @@ def test_collab_edits_rerender_preview(qapp):
 
 
 @pytest.mark.ui
+def test_collab_periodic_compaction_sends_full_state(qapp):
+    """A collaborating view checkpoints its doc (HY-10): the periodic compaction —
+    forced here via __doc.compactNow() instead of waiting 30 s / 200 updates — sends
+    the FULL Yjs state flagged compaction=True; plain edits stay incrementals."""
+    import base64
+
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "C.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("# checkpoint\n")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        _wait_html(qapp, dv.view, "checkpoint")
+        sent = []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.collabSeed.emit(True, "", "a")         # seed from the local text
+        assert _pump(qapp, lambda: bool(sent)), "seeder emitted no Yjs update"
+        dv.view.page().runJavaScript("window.__doc.insert(' more')")
+        assert _pump(qapp, lambda: len(sent) >= 2), "the edit emitted no update"
+        assert not any(c for _, c in sent), "an incremental was flagged a compaction"
+
+        dv.view.page().runJavaScript("window.__doc.compactNow()")
+        assert _pump(qapp, lambda: any(c for _, c in sent)), "no compaction was sent"
+        full = [base64.b64decode(u) for u, c in sent if c]
+        assert len(full) == 1
+        assert b"checkpoint" in full[0] and b" more" in full[0], \
+            "the compaction is not the full doc state (seed + edit)"
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
 def test_collab_local_fanout_and_seed(qapp):
     """Two local views sharing one controller (docked + popped-out window of the same
     doc): the hub treats the app as ONE member, so the controller must (a) seed a 2nd
