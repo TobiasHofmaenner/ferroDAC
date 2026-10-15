@@ -370,24 +370,19 @@ class HubController(QObject):
         if self._videosync is not None:
             self._videosync.stop()
             self._videosync = None
-        if self._agent is not None:
-            self._agent.stop()
-            self._agent = None
-        if self._viewer is not None:
-            self._viewer.stop()
-            self._viewer = None
-        if self._promptwatch is not None:
-            self._promptwatch.stop()
-            self._promptwatch = None
-        if self._tagsync is not None:
-            self._tagsync.stop()
-            self._tagsync = None
-        if self._projsync is not None:
-            self._projsync.stop()
-            self._projsync = None
-        if self._docsync is not None:
-            self._docsync.stop()
-            self._docsync = None
+        # The six hub stream clients stop in two phases: every one is asked to stop
+        # first, then all are waited for against ONE shared 2 s deadline, so this
+        # GUI-thread call is bounded at 2 s however many are slow to end (each
+        # used to get its own 3 s, one after another). One still running at the
+        # deadline is logged and left to exit on its own (a daemon thread).
+        clients = [c for c in (self._agent, self._viewer, self._promptwatch,
+                               self._tagsync, self._projsync, self._docsync)
+                   if c is not None]
+        if clients:
+            from ..net.session import stop_all
+            stop_all(clients, timeout=2.0)
+        self._agent = self._viewer = self._promptwatch = None
+        self._tagsync = self._projsync = self._docsync = None
         self._doc_bridges.clear()
         if self._project_mgr is not None:
             self._project_mgr.clear_hub()        # hub projects aren't offline

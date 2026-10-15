@@ -107,6 +107,11 @@ class HubDocSync(ReconnectingClient):
 
     async def _run_session(self, ch) -> None:
         call = rpc.DocsStub(ch).Session(self._outgen())
+        # raced against stop: a call blocked on an unresponsive hub is cancelled at
+        # once instead of holding stop() (and the GUI's disconnect) up
+        await self._pump_until_stopped(call, self._pump(call))
+
+    async def _pump(self, call) -> None:
         async for msg in call:
             self._dispatch(msg)
 

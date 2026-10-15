@@ -85,6 +85,12 @@ class _InertSync:
     def stop(self):
         pass
 
+    def request_stop(self):
+        pass
+
+    def join_worker(self, timeout=None):
+        return True
+
     def publish(self, *_a):
         pass
 

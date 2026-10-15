@@ -37,6 +37,13 @@ def _alias_remote(monkeypatch, bare, alias="https://git.example.com/o/shared.git
     return alias
 
 
+def _inert_hub_client():
+    """Stands in for a hub stream client (makes the hub look connected); the
+    window's close disconnects it through the two-phase stop."""
+    return types.SimpleNamespace(request_stop=lambda: None,
+                                 join_worker=lambda timeout=None: True)
+
+
 def _process_until(qapp, cond, timeout=3.0):
     """Pump the event loop until cond() is true (or timeout). The reliable way to await a
     deferred ``QTimer.singleShot(0, …)`` — a SINGLE processEvents() can miss a 0-ms timer whose
@@ -808,7 +815,7 @@ def test_hub_layout_live_sync(qapp, make_window):
     w = make_window()
     try:
         mgr = w._project_mgr
-        w.hub._viewer = types.SimpleNamespace(stop=lambda: None)
+        w.hub._viewer = _inert_hub_client()
         pushed = []
         w.hub.publish_project = lambda rec: pushed.append(rec)
         hp = mgr.apply_hub_record({"id": "h1", "name": "H", "version": 1,
@@ -837,7 +844,7 @@ def test_hub_project_share_and_republish(qapp, make_window):
     w = make_window()
     try:
         mgr = w._project_mgr
-        w.hub._viewer = types.SimpleNamespace(stop=lambda: None)   # pretend connected
+        w.hub._viewer = _inert_hub_client()   # pretend connected
         pushed = []
         w.hub.publish_project = lambda rec: pushed.append(rec)
         local = mgr.track(tempfile.mkdtemp(), "ToShare")
@@ -1393,7 +1400,6 @@ def test_overlapping_reslices_leave_one_current_clip(qapp, order, make_window):
 def test_collab_recognises_cloned_hub_project(qapp, tmp_path, make_window):
     """Docs collab must turn on for a LOCAL working copy of a shared project (a clone),
     not only a ☁ HubProject — the dedup made is_hub False, which used to disable it."""
-    import types
     pytest.importorskip("qtpy.QtWebEngineWidgets")
     from ferrodac.core.projects import Project
     w = make_window()
@@ -1407,7 +1413,7 @@ def test_collab_recognises_cloned_hub_project(qapp, tmp_path, make_window):
         w._project_mgr.track(str(tmp_path / "clone"))         # the local working copy
         w._project_mgr.set_active("HUBX")
         assert not w._project_mgr.active.is_hub               # it's local now…
-        w.hub._viewer = types.SimpleNamespace(stop=lambda: None)   # pretend connected
+        w.hub._viewer = _inert_hub_client()   # pretend connected
         # follow the switch to its README, as _switch_project does (the room is the
         # OPEN doc's — the previous project's README would get none)
         w._open_active_doc()
@@ -1423,7 +1429,6 @@ def test_push_on_share(qapp, tmp_path, monkeypatch, make_window):
     so a collaborator clones the real thing — not an empty repo."""
     import os
     import subprocess
-    import types
     w = make_window()
     try:
         local = w._project_mgr.track(str(tmp_path / "proj"), "ToShare")
@@ -1432,7 +1437,7 @@ def test_push_on_share(qapp, tmp_path, monkeypatch, make_window):
         bare = tmp_path / "remote.git"                   # the "provisioned" remote
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
 
-        w.hub._viewer = types.SimpleNamespace(stop=lambda: None)   # pretend connected
+        w.hub._viewer = _inert_hub_client()   # pretend connected
         pushed = []
         w.hub.publish_project = lambda rec: pushed.append(rec)
         w._share_project(local.id)
