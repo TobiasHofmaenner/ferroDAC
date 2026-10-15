@@ -158,7 +158,7 @@ def test_all_nan_status_0_scan_on_other_axis_rolls_no_epoch(tmp_path):
     assert _trace_epochs(store, "d/spec") == [f"{w._epoch}__t0"]
     assert int(zarr_epoch(tmp_path / "store.zarr", "d/spec", f"{w._epoch}__t0").attrs["n"]) == 2
     assert w.stats()["skipped_failed"] == 1
-    assert w._trace_gen["d/spec"] == 0
+    assert w._trace_gen[("d/spec", False)] == 0          # the key's local stream
 
 
 def test_partially_nan_trace_persisted(tmp_path):
@@ -216,15 +216,15 @@ class FlakyStore:
                 table[key] = left - 1
             raise OSError(errno.EIO, "I/O error")
 
-    def append(self, key, t, v, epoch=None):
+    def append(self, key, t, v, epoch=None, origin=""):
         self.calls.append(("append", key))
         self._take(self.fail, key)
-        return self.inner.append(key, t, v, epoch=epoch)
+        return self.inner.append(key, t, v, epoch=epoch, origin=origin)
 
-    def append_trace(self, key, t, x, y, epoch):
+    def append_trace(self, key, t, x, y, epoch, origin=""):
         self.calls.append(("append_trace", key))
         self._take(self.trace_fail, key)
-        return self.inner.append_trace(key, t, x, y, epoch=epoch)
+        return self.inner.append_trace(key, t, x, y, epoch=epoch, origin=origin)
 
     def finalize_rollups(self, key, epoch=None):
         self.finalized.append((key, epoch))

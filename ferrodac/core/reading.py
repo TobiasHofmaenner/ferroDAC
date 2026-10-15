@@ -25,6 +25,11 @@ class Reading:
     #                        A scalar is symmetric ±σ; a (σ_lo, σ_hi) pair is asymmetric
     #                        (a fit against a physical bound folds — §19.7). Device
     #                        channels leave this None (their σ is a model, §19.3).
+    origin: str = ""   # where this process got it: "" = acquired/derived here,
+    #                    "hub" = received from the hub (a viewer's remote reading).
+    #                    The StoreWriter keeps hub-origin readings in their own
+    #                    origin='hub' epoch, which the store-and-forward sync
+    #                    never uploads back to the hub.
 
     @property
     def key(self) -> str:

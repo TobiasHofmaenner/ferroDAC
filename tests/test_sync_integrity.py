@@ -12,6 +12,11 @@ it already holds. A refused epoch is reported and skipped; a locally flagged
 The engine stops cooperatively between chunks, checks every ack, reports a hub
 that holds more than the local store, and the runner runs at most one pass per
 local store at a time.
+
+Data that came FROM the hub is never uploaded back to it (SY-2): a pin's epoch
+and a viewer's persisted remote readings carry the epoch attr origin='hub' (the
+writer puts the latter in a '<session epoch>__hub' epoch), and the sync reads
+syncable_epoch_lengths(), which leaves them (and legacy 'pin-' epochs) out.
 """
 
 import logging
@@ -20,7 +25,9 @@ import threading
 import numpy as np
 import pytest
 
-from ferrodac.store import ChunkRejected, OffsetMismatch, ZarrStore
+from ferrodac.core.reading import Reading
+from ferrodac.core.trace import Trace
+from ferrodac.store import ChunkRejected, OffsetMismatch, StoreWriter, ZarrStore
 from ferrodac.store.sync import LocalTransport, SyncEngine, SyncError
 
 KEY = "sim:gauge:A/p"
@@ -430,3 +437,147 @@ def test_offset_refusal_heals_a_lagging_sync_state(monkeypatch, tmp_path):
     assert hub.epoch_lengths() == {(KEY, "s1"): 40}   # … and the state healed
     assert eng.sync_once() == 60
     _assert_mirrors(local, hub)
+
+
+# -- hub-sourced data is never re-uploaded (SY-2) ---------------------------------
+class _HubTier:
+    """The read tier a prefetcher pins from, served by a hub ZarrStore."""
+
+    def __init__(self, hub):
+        self.hub = hub
+
+    def coverage(self, s):
+        return self.hub.coverage(s)
+
+    def read_raw_strict(self, s, a, b):
+        return self.hub.read_raw(s, a, b)
+
+    def source_dtype(self, s):
+        return "scalar"
+
+
+def _epoch_attrs(store, key, epoch) -> dict:
+    return store.root[ZarrStore._gname(key)][epoch].attrs.asdict()
+
+
+def test_pin_epoch_is_hub_origin_and_never_synced(tmp_path):
+    """A pin copies hub data into the local store; the sync used to upload it
+    back under the pin's epoch name, so the hub held every pinned row twice."""
+    import types
+
+    from ferrodac.store.prefetcher import PlaybackPrefetcher
+
+    hub = ZarrStore(tmp_path / "hub")
+    hub.add_source("dev/x")
+    t = BASE + np.arange(1000) * 0.1
+    hub.append("dev/x", t, np.ones(1000), epoch="s9")
+    local = ZarrStore(tmp_path / "local")
+    pf = PlaybackPrefetcher(resolver=None, hub=_HubTier(hub), cache=None,
+                            tc=types.SimpleNamespace(), sources_fn=lambda: ["dev/x"],
+                            store=local)
+    assert pf.pin_sync(t[0] - 1, t[-1] + 1) == 1
+    SyncEngine(local, LocalTransport(hub)).sync_once()
+    assert hub.epoch_lengths() == {("dev/x", "s9"): 1000}
+    ht, _ = hub.read_raw("dev/x", t[0] - 1, t[-1] + 1)
+    assert len(ht) == 1000 and len(np.unique(ht)) == 1000
+    for st in (local, ZarrStore(tmp_path / "local")):        # live and reopened
+        (pin,) = [ep for (k, ep) in st.epoch_lengths() if k == "dev/x"]
+        assert st.epoch_lengths()[("dev/x", pin)] == 1000    # still listed locally
+        assert _epoch_attrs(st, "dev/x", pin)["origin"] == "hub"
+        assert st.syncable_epoch_lengths() == {}
+    lt, _ = local.read_raw("dev/x", t[0] - 1, t[-1] + 1)
+    assert len(lt) == 1000                                   # the local copy stays
+
+
+def test_legacy_pin_named_epoch_excluded(tmp_path):
+    """A pin epoch written before the origin attr existed is recognised by its
+    'pin-' name and left out of the sync too."""
+    local = ZarrStore(tmp_path / "local")
+    local.add_source(KEY)
+    t = BASE + np.arange(10.0)
+    local.append(KEY, t, np.sin(t), epoch="pin-123-1")
+    local.append(KEY, t + 100, np.sin(t), epoch="s1")
+    assert "origin" not in _epoch_attrs(local, KEY, "pin-123-1")
+    for st in (local, ZarrStore(tmp_path / "local")):        # live and reopened
+        assert set(st.epoch_lengths()) == {(KEY, "pin-123-1"), (KEY, "s1")}
+        assert st.syncable_epoch_lengths() == {(KEY, "s1"): 10}
+    hub = ZarrStore(tmp_path / "hub")
+    assert SyncEngine(local, LocalTransport(hub)).sync_once() == 10
+    assert hub.epoch_lengths() == {(KEY, "s1"): 10}
+
+
+def test_writer_routes_hub_readings_to_hub_epoch(tmp_path):
+    """A viewer persists the remote readings it receives (local scroll-back) in
+    a '<session epoch>__hub' epoch stamped origin='hub', apart from its own."""
+    store = ZarrStore(tmp_path / "local")
+    w = StoreWriter(store)
+    s = w._epoch
+    w.feed([Reading("loc", "a", BASE, 1.0),
+            Reading("rem", "b", BASE, 2.0, origin="hub")])
+    assert w.flush_all() == []
+    assert set(store.epoch_lengths()) == {("loc/a", s), ("rem/b", s + "__hub")}
+    assert store.syncable_epoch_lengths() == {("loc/a", s): 1}
+    assert _epoch_attrs(store, "rem/b", s + "__hub")["origin"] == "hub"
+    assert "origin" not in _epoch_attrs(store, "loc/a", s)
+    t, v = store.read_raw("rem/b", 0.0, 1e12)
+    assert list(t) == [BASE] and list(v) == [2.0]            # kept locally
+
+
+def test_writer_routes_hub_scans_to_hub_trace_epoch(tmp_path):
+    store = ZarrStore(tmp_path / "local")
+    w = StoreWriter(store)
+    s = w._epoch
+    x = np.arange(4.0)
+    w.feed([Reading("loc", "spec", BASE, Trace(x=x, y=x + 1)),
+            Reading("rem", "spec", BASE, Trace(x=x, y=x + 2), origin="hub")])
+    assert w.flush_all() == []
+    assert set(store.epoch_lengths()) == {("loc/spec", s + "__t0"),
+                                          ("rem/spec", s + "__hub__t0")}
+    assert store.syncable_epoch_lengths() == {("loc/spec", s + "__t0"): 1}
+    assert _epoch_attrs(store, "rem/spec", s + "__hub__t0")["origin"] == "hub"
+
+
+def test_writer_hub_echo_of_a_local_key_rolls_nothing(tmp_path):
+    """The two origins of one key are separate streams: a late hub echo of a
+    local device (before the viewer learns the device is local) neither rolls
+    the local epoch on its older stamp nor lands in it."""
+    store = ZarrStore(tmp_path / "local")
+    w = StoreWriter(store)
+    s = w._epoch
+    w.feed([Reading("d", "a", BASE, 1.0), Reading("d", "a", BASE + 1, 2.0)])
+    w.feed([Reading("d", "a", BASE + 0.5, 1.5, origin="hub")])   # older stamp
+    w.feed([Reading("d", "a", BASE + 2, 3.0)])
+    assert w.flush_all() == []
+    assert w.clock_steps == 0 and w.ooo_dropped == 0
+    assert store.epoch_lengths() == {("d/a", s): 3, ("d/a", s + "__hub"): 1}
+    assert store.syncable_epoch_lengths() == {("d/a", s): 3}
+
+
+def test_viewer_dup_scenario_no_duplicates(tmp_path):
+    """arch-F1: the agent records its device locally and syncs it; a viewer
+    persists the same readings, received from the hub, and (when it also runs
+    as an agent) syncs too. The hub must hold each sample once."""
+    t = BASE + np.arange(1000) * 0.1
+    agent, viewer = ZarrStore(tmp_path / "agent"), ZarrStore(tmp_path / "viewer")
+    wa, wv = StoreWriter(agent), StoreWriter(viewer)
+    wa._epoch, wv._epoch = "s100", "s200"                     # two launches
+    wa.feed([Reading("dev", "x", ti, float(i)) for i, ti in enumerate(t)])
+    wv.feed([Reading("dev", "x", ti, float(i), origin="hub") for i, ti in enumerate(t)])
+    assert wa.flush_all() == [] and wv.flush_all() == []
+    hub = ZarrStore(tmp_path / "hub")
+    SyncEngine(agent, LocalTransport(hub)).sync_once()
+    SyncEngine(viewer, LocalTransport(hub)).sync_once()
+    assert hub.epoch_lengths() == {("dev/x", "s100"): 1000}
+    ht, _ = hub.read_raw("dev/x", 0.0, 1e12)
+    assert len(ht) == 1000 and len(np.unique(ht)) == 1000
+    assert len(viewer.read_raw("dev/x", 0.0, 1e12)[0]) == 1000   # local copy kept
+
+
+def test_reading_from_proto_marks_hub_origin():
+    pb = pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
+    from ferrodac.net import convert
+
+    r = convert.reading_from_proto(pb.Reading(device_uuid="u", source_id="p",
+                                              t=1.0, scalar=2.0))
+    assert r.origin == "hub" and r.key == "u/p" and r.value == 2.0
+    assert Reading("u", "p", 1.0, 2.0).origin == ""          # local by default

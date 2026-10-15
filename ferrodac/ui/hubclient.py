@@ -816,7 +816,8 @@ class HubController(QObject):
                 if img is None:
                     continue
                 from ..core.reading import Reading
-                r = Reading(r.device, r.source, r.t, img, r.status)
+                r = Reading(r.device, r.source, r.t, img, r.status,
+                            origin=r.origin)        # still hub data: never synced
             self.engine.publish(r)
 
     @staticmethod

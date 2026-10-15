@@ -34,6 +34,15 @@ dropped and counted (``ooo_dropped``). Rolls are counted in ``clock_steps`` and
 logged, nothing else. A non-finite timestamp is not a sample: it is counted in
 ``errors`` (``feed``'s backstop) and never becomes a key's last accepted time.
 
+A reading received from the hub (``origin == "hub"``: a viewer's remote reading)
+is persisted too, for local scroll-back, but as its own stream: its session
+epoch is ``<session epoch>__hub`` (rolls and trace epochs derive from that), the
+store stamps it ``origin="hub"``, and the store-and-forward sync never uploads it
+back to the hub. Its clock-step state (last time, rolls, the ``max_rolls``
+budget) and trace-axis state are kept apart from the local readings of the
+same key, so a late hub echo of a local device neither rolls nor joins the
+local epoch.
+
 A source is declared in the store at its first flush with the name, unit and
 dtype its device declares (``set_source_meta``; a key with no declaration keeps
 name = key, no unit and "scalar"/"trace"), and the stored name and unit follow
@@ -97,27 +106,31 @@ class StoreWriter:
         self._max_scans = max(1, int(max_pending_scans))
         self._max_rolls = max(0, int(max_rolls))
         # Pending (unflushed) data, per source key, oldest first. A scalar segment is
-        # [epoch, deque(t), deque(v)]: a key's samples go to its last segment while
-        # the epoch is unchanged, so a flush writes each segment to ITS epoch. A
-        # segment leaves the deque only once its append succeeded.
-        self._pend: dict = {}           # key -> deque of [epoch, deque(t), deque(v)]
-        self._tpend: dict = {}          # key -> deque of (epoch, t, x, y) scans
+        # [epoch, deque(t), deque(v), origin]: a key's samples go to its last segment
+        # while the epoch is unchanged, so a flush writes each segment to ITS epoch
+        # (a hub-origin epoch's name differs from every local one, see _epoch_for).
+        # A segment leaves the deque only once its append succeeded.
+        self._pend: dict = {}           # key -> deque of [epoch, tb, vb, origin] segments
+        self._tpend: dict = {}          # key -> deque of (epoch, t, x, y, origin) scans
         self._oldest: dict = {}         # key -> clock time of its oldest unflushed sample
         self._retry: dict = {}          # key -> (consecutive failures, next attempt time)
         self._dropping: set = set()     # keys in a cap-drop episode (logged once each)
         self._known: set = set()        # sources declared in the store
         self._written: set = set()      # (key, epoch) scalar epochs appended to
         self._since_rollup: dict = {}   # (key, epoch) -> samples appended since rollup
-        self._trace_x: dict = {}        # key -> last axis seen (for epoch rolling)
-        self._trace_gen: dict = {}      # key -> axis generation (epoch suffix)
-        # Clock-step policy (_admit): a key's epoch is self._epoch until a reading
-        # stamped before its last accepted one rolls it to f"{self._epoch}-c{k}".
-        self._last_t: dict = {}         # key -> t of its last accepted reading
-        self._key_epoch: dict = {}      # key -> its epoch once rolled (else self._epoch)
-        self._rolls: dict = {}          # key -> clock-step rolls so far (<= max_rolls)
+        # Per STREAM state, a stream being (key, hub): a key's local readings and the
+        # ones received from the hub (origin "hub") are ordered and axis-tracked apart.
+        self._trace_x: dict = {}        # stream -> last axis seen (for epoch rolling)
+        self._trace_gen: dict = {}      # stream -> axis generation (epoch suffix)
+        # Clock-step policy (_admit): a stream's epoch is _epoch_for(hub) until a
+        # reading stamped before its last accepted one rolls it to
+        # f"{_epoch_for(hub)}-c{k}".
+        self._last_t: dict = {}         # stream -> t of its last accepted reading
+        self._key_epoch: dict = {}      # stream -> its epoch once rolled
+        self._rolls: dict = {}          # stream -> clock-step rolls so far (<= max_rolls)
         self._closing: set = set()      # (key, epoch) closed by a roll, still pending:
         #                                 rollup queued once its last segment lands
-        self._ooo_keys: set = set()     # keys whose out-of-order drops were logged
+        self._ooo_keys: set = set()     # streams whose out-of-order drops were logged
         self._device_records: dict = {}  # device_id -> merged provenance snapshot (pushed
         #                                  from the GUI thread; captured at flush time)
         self._device_written: dict = {}  # device_id -> last snapshot persisted (_norm
@@ -164,7 +177,14 @@ class StoreWriter:
         # clean scalar epoch is deferred: until rollups are incremental, each
         # rollup rebuild of a continued epoch would be O(source lifetime). A key
         # that rolls on a clock step continues in "<this>-c<k>" (_key_epoch).
+        # Hub-origin readings get "<this>__hub" (_epoch_for).
         self._epoch = "s%d" % int(time.time())
+
+    def _epoch_for(self, hub: bool) -> str:
+        """The session epoch of a stream: self._epoch for local readings,
+        "<self._epoch>__hub" for readings received from the hub (stamped
+        origin "hub" in the store, never synced back)."""
+        return self._epoch + ("__hub" if hub else "")
 
     # -- device provenance (snapshot pushed from the GUI thread) -------------
     def set_device_records(self, records: dict) -> None:
@@ -274,8 +294,9 @@ class StoreWriter:
             self.skipped_failed += 1             # status != 0 is a failed read, never
             return                               # data, even with a finite value
         v = r.value
+        hub = getattr(r, "origin", "") == "hub"
         if isinstance(v, Trace):
-            self._feed_trace(r.key, r.t, v, now)
+            self._feed_trace(r.key, r.t, v, now, hub)
             return
         v = scalar_value(v)                      # bool → 0/1; numpy scalars → float
         if v is None:
@@ -288,14 +309,14 @@ class StoreWriter:
         key, t = r.key, float(r.t)
         if not np.isfinite(t):                   # not a sample: feed() counts it in
             raise ValueError(f"non-finite timestamp {t!r}")   # errors; checked before
-        ep = self._admit(key, t)                 # _admit so it never becomes a key's
+        ep = self._admit(key, t, hub)            # _admit so it never becomes a key's
         if ep is None:                           # last accepted time (t < nan is False)
             return                               # out of order, rolls exhausted
         dq = self._pend.get(key)
         if dq is None:
             dq = self._pend[key] = deque()
-        if not dq or dq[-1][0] != ep:
-            dq.append([ep, deque(), deque()])    # a new epoch starts a new segment
+        if not dq or dq[-1][0] != ep:            # a new epoch starts a new segment
+            dq.append([ep, deque(), deque(), "hub" if hub else ""])
         seg = dq[-1]
         seg[1].append(t)
         seg[2].append(v)
@@ -315,7 +336,7 @@ class StoreWriter:
                       "samples; dropping the oldest until it recovers", key, self._max_pending)
         self.dropped += over
         while over > 0:
-            ep, tb, vb = dq[0]
+            ep, tb, vb, _origin = dq[0]
             k = min(over, len(tb))
             for _ in range(k):
                 tb.popleft()
@@ -326,36 +347,41 @@ class StoreWriter:
                 self._segment_done(key, ep)
         return self._max_pending
 
-    def _admit(self, key, t):
+    def _admit(self, key, t, hub=False):
         """The clock-step policy: the epoch a reading of ``key`` stamped ``t``
         goes to, or None to drop it. Call only for a reading that passed the
-        failed/non-finite filters. ``t`` strictly before the key's last accepted
-        time rolls the key to a new epoch (while it has rolls left: one more
-        clock_steps, a warning with the step, the closed epoch queued for its
-        final rollup) or, with no rolls left, is dropped (one more ooo_dropped,
-        logged at a limited rate). An accepted reading becomes the key's last."""
-        last = self._last_t.get(key)
+        failed/non-finite filters. The policy runs per stream (key, hub): a
+        hub-origin reading is ordered against the key's earlier hub-origin
+        readings only, and goes to the stream's own epochs (see _epoch_for).
+        ``t`` strictly before the stream's last accepted time rolls the stream
+        to a new epoch (while it has rolls left: one more clock_steps, a warning
+        with the step, the closed epoch queued for its final rollup) or, with no
+        rolls left, is dropped (one more ooo_dropped, logged at a limited rate).
+        An accepted reading becomes the stream's last."""
+        sk = (key, bool(hub))
+        base = self._epoch_for(hub)
+        last = self._last_t.get(sk)
         if last is not None and t < last:
-            k = self._rolls.get(key, 0)
+            k = self._rolls.get(sk, 0)
             if k >= self._max_rolls:
                 self.ooo_dropped += 1
-                if key not in self._ooo_keys or self.ooo_dropped % 1000 == 0:
-                    self._ooo_keys.add(key)
+                if sk not in self._ooo_keys or self.ooo_dropped % 1000 == 0:
+                    self._ooo_keys.add(sk)
                     log.warning("store writer: %r stepped back %.3f s after %d epoch "
                                 "roll(s); dropping its out-of-order readings (x%d in all)",
                                 key, last - t, k, self.ooo_dropped)
                 return None
             k += 1
-            self._rolls[key] = k
-            old = self._key_epoch.get(key, self._epoch)
-            new = self._key_epoch[key] = f"{self._epoch}-c{k}"
+            self._rolls[sk] = k
+            old = self._key_epoch.get(sk, base)
+            new = self._key_epoch[sk] = f"{base}-c{k}"
             self.clock_steps += 1
             log.warning("store writer: the clock of %r stepped back %.3f s; continuing "
                         "it in epoch %r (roll %d of %d)", key, last - t, new, k,
                         self._max_rolls)
             self._close_epoch(key, old)
-        self._last_t[key] = t
-        return self._key_epoch.get(key, self._epoch)
+        self._last_t[sk] = t
+        return self._key_epoch.get(sk, base)
 
     def _close_epoch(self, key, ep) -> None:
         """``key`` left scalar epoch ``ep`` for good: queue its final rollup now
@@ -376,7 +402,7 @@ class StoreWriter:
             if (key, ep) in self._written:
                 self._queue_rollup((key, ep))
 
-    def _feed_trace(self, key, t, trace, now) -> None:
+    def _feed_trace(self, key, t, trace, now, hub=False) -> None:
         x = np.asarray(trace.x, dtype="f8")
         if len(x) == 0:
             return
@@ -388,22 +414,23 @@ class StoreWriter:
         t = float(t)
         if not np.isfinite(t):                   # as in _ingest: counted, never admitted
             raise ValueError(f"non-finite timestamp {t!r}")
-        ep = self._admit(key, t)                 # before the axis compare: a dropped
+        ep = self._admit(key, t, hub)            # before the axis compare: a dropped
         if ep is None:                           # scan leaves the axis state alone
             return
-        last = self._trace_x.get(key)
+        sk = (key, bool(hub))                    # the axis is tracked per stream
+        last = self._trace_x.get(sk)
         # A new config-epoch ONLY on a MEANINGFUL axis change (shape, or values
         # beyond tolerance). Real instruments (RGA) jitter the swept axis by tiny
         # floats every scan — an exact compare would roll a fresh epoch per scan,
         # fragmenting the store into one-scan epochs (ribbon dots, empty waterfall).
         if last is None or last.shape != x.shape \
                 or not np.allclose(last, x, rtol=1e-4, atol=1e-6):
-            self._trace_gen[key] = self._trace_gen.get(key, -1) + 1   # axis change
-            self._trace_x[key] = x
+            self._trace_gen[sk] = self._trace_gen.get(sk, -1) + 1   # axis change
+            self._trace_x[sk] = x
         dq = self._tpend.get(key)
         if dq is None:
             dq = self._tpend[key] = deque()
-        dq.append((f"{ep}__t{self._trace_gen[key]}", t, x, y))
+        dq.append((f"{ep}__t{self._trace_gen[sk]}", t, x, y, "hub" if hub else ""))
         if len(dq) > self._max_scans:            # only while its appends keep failing
             if key not in self._dropping:
                 self._dropping.add(key)
@@ -450,12 +477,13 @@ class StoreWriter:
         if not force and self._backing_off(key, now):
             return False
         while dq:
-            ep, tb, vb = dq[0]
+            ep, tb, vb, origin = dq[0]
             try:
                 self._declare(key, trace=False)
                 self._capture_device(key, tb[0])     # provenance alongside the data
                 self.store.append(key, np.fromiter(tb, dtype="f8", count=len(tb)),
-                                  np.fromiter(vb, dtype="f8", count=len(vb)), epoch=ep)
+                                  np.fromiter(vb, dtype="f8", count=len(vb)), epoch=ep,
+                                  origin=origin)
             except Exception:                        # noqa: BLE001 — isolate this key
                 self._failed(key, now, "append")
                 return False
@@ -474,11 +502,11 @@ class StoreWriter:
         if not force and self._backing_off(key, now):
             return False
         while dq:
-            ep, t, x, y = dq[0]
+            ep, t, x, y, origin = dq[0]
             try:
                 self._declare(key, trace=True)
                 self._capture_device(key, t)         # provenance alongside the data
-                self.store.append_trace(key, t, x, y, epoch=ep)
+                self.store.append_trace(key, t, x, y, epoch=ep, origin=origin)
             except Exception:                        # noqa: BLE001 — isolate this key
                 self._failed(key, now, "scan append")
                 return False
