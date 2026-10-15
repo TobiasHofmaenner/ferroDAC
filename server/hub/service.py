@@ -447,7 +447,7 @@ class StoreServicer(rpc.StoreServicer):
     concurrent access behind its own RLock (DESIGN §21.2).
 
     With no store (a live-only hub) the read RPCs answer empty and the sync RPCs
-    (GetSyncState, PushChunk) abort FAILED_PRECONDITION."""
+    (GetSyncState, PushChunk) abort FAILED_PRECONDITION.
 
     ``rollups`` (a hub.rollups.RollupScheduler, or None) is told of every
     accepted push, so the hub finalizes what it was synced."""
