@@ -55,6 +55,42 @@ def test_whitelist_filter_breaks_tokens():
     assert _whitelist_filter("1.2E-5", "0123456789.-") == "1.2 -5"
 
 
+_FLOAT = D.WHITELIST_PRESETS["float"]
+
+
+@pytest.mark.parametrize("text, filtered, expected", [
+    ("\u221212.5", "-12.5", -12.5),                    # U+2212 MINUS SIGN
+    ("\uff0d12.5", "-12.5", -12.5),                    # fullwidth hyphen-minus
+    ("\u201312.5", "-12.5", -12.5),                    # en dash
+    ("\uff11\uff12\uff0e\uff15", "12.5", 12.5),        # fullwidth 12.5
+    ("12\uff0c5", "12,5", 12.5),                       # fullwidth comma
+])
+def test_whitelist_filter_normalises_before_blanking(text, filtered, expected):
+    """The engine filters, then parses. The filter must normalise first, or it blanks
+    a typographic minus (reading -12.5 as 12.5) or a fullwidth digit before
+    parse_number ever sees it."""
+    assert _whitelist_filter(text, _FLOAT) == filtered
+    assert D.parse_number(_whitelist_filter(text, _FLOAT)) == (expected, "")
+
+
+def test_detector_reads_typographic_minus_through_the_engine_filter():
+    det = D.Detector(id="d", name="n", sink_key="s", roi=(0, 0, 1, 1))
+    raw = _whitelist_filter("\u221212.5", det.whitelist)
+    assert det._finalize(*det._parse_raw(raw)) == (-12.5, 0)
+
+
+def test_superscript_unit_exponent_fails_safe():
+    """NFKC turns a unit's superscript digit into an ASCII one ('m\u00b3' -> 'm3'), so
+    the read fails instead of guessing which digits belong to the value."""
+    value, reason = D.parse_number(_whitelist_filter("12.5 m\u00b3", _FLOAT))
+    assert value is None and reason
+
+
+def test_whitelist_filter_without_whitelist_keeps_the_text():
+    """Text / bool detectors (empty whitelist) publish what the engine read."""
+    assert _whitelist_filter(" \u221212.5 \u2103 ", "") == "\u221212.5 \u2103"
+
+
 def test_legacy_preset_upgraded_custom_kept():
     det = D.Detector(id="d", name="n", sink_key="s", roi=(0, 0, 1, 1),
                      whitelist="0123456789.-")

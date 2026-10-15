@@ -13,21 +13,17 @@ from __future__ import annotations
 
 import math
 import re
-import unicodedata
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from typing import Optional
 
-from .ocr import get_engine, preprocess
+from .ocr import get_engine, normalize_ocr_text, preprocess
 
 # One number: sign, digits with '.'/',' separators (a bare leading or trailing one
 # allowed: '.5', '5.'), optional exponent. Spaces are NOT part of a number.
 _NUM_TOKEN_RE = re.compile(r"[-+]?(?:\d+(?:[.,]\d+)*[.,]?|[.,]\d+)(?:[eE][-+]?\d+)?")
 _STRAY_RE = re.compile(r"[0-9.,+\-]")          # a numeric char outside the token
 _EXP_TAIL_RE = re.compile(r"\s*[eE]")          # '1.2E-' / '1.2 E-5': a broken exponent
-# minus / hyphen / dash look-alikes OCR returns for the sign (after NFKC)
-_DASHES = str.maketrans(dict.fromkeys(
-    "\u2212\u2010\u2011\u2012\u2013\u2014\ufe63\uff0d", "-"))
 _TRUE = ("1", "on", "true", "yes", "hi", "high")
 _FALSE = ("0", "off", "false", "no", "lo", "low")
 
@@ -87,8 +83,9 @@ def parse_number(text: str, decimal: str = "auto"):
     """OCR text → ``(value, "")`` for exactly one well-formed number, else
     ``(None, reason)``.
 
-    The text is NFKC-normalised (fullwidth digits / points) and minus look-alikes
-    become '-'. It must hold exactly ONE number (spaces split numbers, they are never
+    The text is normalised by ``ocr.normalize_ocr_text`` (NFKC: fullwidth digits /
+    points; minus look-alikes become '-'), the same step the engine whitelist filter
+    runs first. It must hold exactly ONE number (spaces split numbers, they are never
     deleted); unit letters and spaces around it are fine, but a stray digit, sign or
     separator, or a broken exponent ('1.2E-'), rejects the read rather than reading a
     fragment of it. ``decimal`` is the decimal separator: '.' (',' only as thousands
@@ -97,7 +94,7 @@ def parse_number(text: str, decimal: str = "auto"):
     """
     if decimal not in DECIMAL_MODES:
         raise ValueError(f"decimal must be one of {DECIMAL_MODES}, not {decimal!r}")
-    t = unicodedata.normalize("NFKC", text or "").translate(_DASHES)
+    t = normalize_ocr_text(text or "")
     if not t.strip():
         return None, "no text"
     tokens = list(_NUM_TOKEN_RE.finditer(t))

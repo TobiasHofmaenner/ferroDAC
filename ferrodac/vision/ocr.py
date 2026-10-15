@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import shutil
 import subprocess
+import unicodedata
 
 import numpy as np
 
@@ -102,14 +103,38 @@ def recognize(gray: np.ndarray, whitelist: str = "", psm: int = 7) -> str:
         return ""
 
 
+# minus / hyphen / dash look-alikes OCR returns for the sign (after NFKC)
+_DASHES = str.maketrans(dict.fromkeys(
+    "\u2212\u2010\u2011\u2012\u2013\u2014\ufe63\uff0d", "-"))
+
+
+def normalize_ocr_text(text: str) -> str:
+    """NFKC-normalise OCR text (fullwidth digits / points / commas become ASCII) and
+    map minus / dash look-alikes to '-'. Shared by the whitelist filter and
+    ``detector.parse_number`` so both see the same characters.
+
+    NFKC also turns super/subscript digits into ASCII ones: 'm\u00b3' becomes 'm3'."""
+    return unicodedata.normalize("NFKC", text).translate(_DASHES)
+
+
 def _whitelist_filter(text: str, whitelist: str) -> str:
-    """Blank every character outside ``whitelist`` to a space, then collapse runs of
-    spaces. Blanking (not deleting) keeps the pieces apart, so a read the whitelist
-    cannot represent fails to parse instead of fusing into another number: '1.2E-5'
-    under '0123456789.-' gives '1.2 -5', not '1.2-5'."""
+    """Normalise (``normalize_ocr_text``), then blank every character outside
+    ``whitelist`` to a space and collapse runs of spaces.
+
+    Normalising first keeps a typographic minus or a fullwidth digit, which the
+    whitelist would otherwise blank: '\u221212.5' gives '-12.5', not '12.5'. Blanking
+    (not deleting) keeps the pieces apart, so a read the whitelist cannot represent
+    fails to parse instead of fusing into another number: '1.2E-5' under
+    '0123456789.-' gives '1.2 -5', not '1.2-5'. Side effect: a unit's superscript
+    digit becomes an ASCII one, so '12.5 m\u00b3' gives '12.5 3', which fails to
+    parse (two numbers) rather than reading 12.5.
+
+    With an empty whitelist (text / bool detectors) the text is only stripped, not
+    normalised: those publish what the engine read."""
     if not whitelist:
         return text.strip()
     allowed = set(whitelist)
+    text = normalize_ocr_text(text)
     return " ".join("".join(c if c in allowed else " " for c in text).split())
 
 
