@@ -223,13 +223,15 @@ class Ribbon(pg.PlotWidget):
         self.getAxis("left").setWidth(60)
         self._names = names or {}
         self._labels = []
-        self._bars = []
+        self._bars = {}                      # source key -> its ONE BarGraphItem
+        self._bar_state = {}                 # source key -> (y, intervals) last drawn
         self._region_ref = (t0, t1)          # last-set region (for edge detection)
         self._rows = list(sources)
         # video lanes (cameras) live in a band at NEGATIVE y below the scalar rows
         self._video_rows = list(cameras or [])
         self._video_cover = dict(video_cover or {})
-        self._video_bars = []
+        self._video_bars = {}                # camera -> its ONE BarGraphItem
+        self._video_bar_state = {}           # camera -> (y, intervals) last drawn
         self._video_labels = []
         for i, key in enumerate(self._rows):
             y = len(self._rows) - 1 - i
@@ -266,21 +268,46 @@ class Ribbon(pg.PlotWidget):
         self.getPlotItem().getViewBox().sigXRangeChanged.connect(self._reflow)
         self._reflow()
 
-    def _draw_bars(self, cover):
-        """(Re)draw the per-source coverage bars — called on open and whenever
-        live data extends coverage, so the tracks grow with the data."""
-        for b in self._bars:
-            self.removeItem(b)
-        self._bars = []
-        n = len(self._rows)
-        for i, key in enumerate(self._rows):
-            y = n - 1 - i
-            brush = color_for(key)                            # track in its source colour
-            for (a, b) in cover.get(key, []):
-                item = pg.BarGraphItem(x0=a, width=max(b - a, 1.0), y0=y + 0.15,
-                                       height=0.5, brush=brush, pen=None)
+    def _sync_bar_rows(self, rows, cover, items, state, y_of, style) -> None:
+        """Bring one BarGraphItem per row in line with `cover` (row -> [(a, b)]).
+        Each row's intervals live in ONE item as arrays, never one item per
+        interval (20 rows x 1000 intervals rebuilt as 20k items took about a
+        minute per change). Rows that left `rows` lose their item; a row whose
+        (y, intervals) is unchanged is skipped; otherwise its item is created
+        once (`style(row)` gives its brush/pen) or updated in place via setOpts.
+        A row with no intervals keeps a hidden item: an empty BarGraphItem has a
+        (0,0) bounding rect."""
+        keep = set(rows)
+        for gone in [k for k in items if k not in keep]:
+            self.removeItem(items.pop(gone))
+            state.pop(gone, None)
+        for i, row in enumerate(rows):
+            y = y_of(i)
+            ivs = tuple((float(a), float(b)) for a, b in cover.get(row, ()))
+            if row in items and state.get(row) == (y, ivs):
+                continue
+            arr = np.asarray(ivs, dtype=float).reshape(-1, 2)
+            opts = dict(x0=arr[:, 0], width=np.maximum(arr[:, 1] - arr[:, 0], 1.0),
+                        y0=np.full(len(ivs), y + 0.15), height=0.5)
+            item = items.get(row)
+            if item is None:
+                item = pg.BarGraphItem(**opts, **style(row))
                 self.addItem(item)
-                self._bars.append(item)
+                items[row] = item
+            else:
+                item.setOpts(**opts)
+            item.setVisible(bool(ivs))
+            state[row] = (y, ivs)
+
+    def _draw_bars(self, cover):
+        """Sync the per-source coverage bars (one item per source row) — called
+        on open, whenever live data extends coverage (so the tracks grow with
+        the data) and when the rows change."""
+        n = len(self._rows)
+        self._sync_bar_rows(self._rows, cover, self._bars, self._bar_state,
+                            lambda i: n - 1 - i,
+                            lambda key: {"brush": color_for(key),  # its source colour
+                                         "pen": None})
 
     def set_coverage(self, cover):
         self._draw_bars(cover)
@@ -312,18 +339,12 @@ class Ribbon(pg.PlotWidget):
         self._draw_video_bars()
 
     def _draw_video_bars(self) -> None:
-        for b in self._video_bars:
-            self.removeItem(b)
-        self._video_bars = []
+        """Sync the video lanes' bars — one item per camera, like the scalar rows."""
         r, g, b = self._VIDEO_HUE
-        for j, cam in enumerate(self._video_rows):
-            y = self._video_y(j)
-            for (a, b2) in self._video_cover.get(cam, []):
-                item = pg.BarGraphItem(x0=a, width=max(b2 - a, 1.0), y0=y + 0.15,
-                                       height=0.5, brush=(r, g, b, 130),
-                                       pen=pg.mkPen(r, g, b, 220))
-                self.addItem(item)
-                self._video_bars.append(item)
+        self._sync_bar_rows(self._video_rows, self._video_cover, self._video_bars,
+                            self._video_bar_state, self._video_y,
+                            lambda _cam: {"brush": (r, g, b, 130),
+                                          "pen": pg.mkPen(r, g, b, 220)})
 
     def set_video_coverage(self, cover: dict) -> None:
         """Refresh the video lanes' bars (async delivery — the window guards

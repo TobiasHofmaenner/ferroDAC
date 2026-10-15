@@ -624,6 +624,103 @@ def test_ribbon_min_window_is_zoom_relative(qapp):
     assert 0.029 * 100 <= (b2 - a2) < (b - a)         # finer floor when zoomed in
 
 
+def _ribbon_bars(r):
+    import pyqtgraph as pg
+    return [it for it in r.getPlotItem().items if isinstance(it, pg.BarGraphItem)]
+
+
+@pytest.mark.ui
+def test_ribbon_one_item_per_source(qapp):
+    """Each source row is ONE BarGraphItem holding all its coverage intervals as
+    arrays — not one item per interval (20 rows x 1000 intervals used to mean 20k
+    scene items, rebuilt on every ~2 s coverage change)."""
+    from ferrodac.ui.timeline import Ribbon
+    cover = {"a/x": [(0.0, 10.0), (20.0, 30.0), (40.0, 50.0)],
+             "b/y": [(5.0, 5.2)]}
+    r = Ribbon(["a/x", "b/y"], cover, 0.0, 100.0)
+    bars = _ribbon_bars(r)
+    assert len(bars) == 2
+    assert set(bars) == {r._bars["a/x"], r._bars["b/y"]}
+    a = r._bars["a/x"].opts
+    assert list(a["x0"]) == [0, 20, 40]
+    assert list(a["width"]) == [10, 10, 10]
+    assert list(a["y0"]) == pytest.approx([1.15] * 3)          # top row (y=1)
+    assert list(r._bars["b/y"].opts["width"]) == [1.0]         # sub-second floored to 1 s
+    assert list(r._bars["b/y"].opts["y0"]) == pytest.approx([0.15])
+
+
+@pytest.mark.ui
+def test_ribbon_set_coverage_updates_in_place(qapp):
+    """A coverage change updates the changed row's item in place (setOpts) and
+    leaves an unchanged row alone; an emptied row is hidden, not destroyed."""
+    from ferrodac.ui.timeline import Ribbon
+    cover = {"a/x": [(0.0, 10.0), (20.0, 30.0)], "b/y": [(5.0, 9.0)]}
+    r = Ribbon(["a/x", "b/y"], cover, 0.0, 100.0)
+    ia, ib = r._bars["a/x"], r._bars["b/y"]
+    calls = []
+
+    def spy(name, item):
+        orig = item.setOpts
+
+        def wrapped(**kw):
+            calls.append(name)
+            return orig(**kw)
+        item.setOpts = wrapped
+
+    spy("a", ia)
+    spy("b", ib)
+    r.set_coverage({"a/x": [(0.0, 10.0), (20.0, 35.0)], "b/y": [(5.0, 9.0)]})
+    assert r._bars["a/x"] is ia and r._bars["b/y"] is ib       # identity preserved
+    assert calls == ["a"]                                      # unchanged row untouched
+    assert list(ia.opts["width"]) == [10, 15]
+    assert len(_ribbon_bars(r)) == 2
+    calls.clear()
+    r.set_coverage({"a/x": [(0.0, 10.0), (20.0, 35.0)], "b/y": [(5.0, 9.0)]})
+    assert calls == []                                         # nothing changed → no-op
+    r.set_coverage({"a/x": [(0.0, 10.0), (20.0, 35.0)], "b/y": []})
+    assert r._bars["b/y"] is ib and not ib.isVisible()         # emptied → hidden
+    assert len(ib.opts["x0"]) == 0
+    r.set_coverage({"a/x": [(0.0, 10.0), (20.0, 35.0)], "b/y": [(1.0, 2.0)]})
+    assert ib.isVisible() and list(ib.opts["x0"]) == [1.0]
+
+
+@pytest.mark.ui
+def test_ribbon_set_sources_moves_rows(qapp):
+    """Reordering the rows moves each source's bars to its new y (same item);
+    a source that leaves the row set has its item removed from the plot."""
+    from ferrodac.ui.timeline import Ribbon
+    cover = {"a/x": [(0.0, 10.0), (20.0, 30.0)], "b/y": [(5.0, 9.0)]}
+    r = Ribbon(["a/x", "b/y"], cover, 0.0, 100.0)
+    ia, ib = r._bars["a/x"], r._bars["b/y"]
+    assert list(ia.opts["y0"]) == pytest.approx([1.15, 1.15])
+    r.set_sources(["b/y", "a/x"], cover)                       # reversed
+    assert r._bars["a/x"] is ia and r._bars["b/y"] is ib
+    assert list(ia.opts["y0"]) == pytest.approx([0.15, 0.15])  # a/x now the bottom row
+    assert list(ib.opts["y0"]) == pytest.approx([1.15])        # b/y now the top row
+    r.set_sources(["b/y"], cover)                              # a/x left the set
+    assert "a/x" not in r._bars
+    assert _ribbon_bars(r) == [ib]
+    assert list(ib.opts["y0"]) == pytest.approx([0.15])
+
+
+@pytest.mark.ui
+def test_ribbon_large_coverage_fast(qapp):
+    """20 sources x 1000 intervals: a coverage change is a handful of array
+    updates, not 20k item rebuilds (used to take about a minute per change)."""
+    import time
+    from ferrodac.ui.timeline import Ribbon
+    rows = [f"dev/s{i}" for i in range(20)]
+    cov = {k: [(j * 10.0, j * 10.0 + 5.0) for j in range(1000)] for k in rows}
+    grown = {k: v + [(10_000.0, 10_005.0)] for k, v in cov.items()}
+    r = Ribbon(rows, {k: [] for k in rows}, 0.0, 10_010.0)
+    t = time.perf_counter()
+    r.set_coverage(cov)                                        # first fill
+    r.set_coverage(grown)                                      # live growth tick
+    dt = time.perf_counter() - t
+    assert dt < 0.5, f"set_coverage on 20x1000 took {dt:.2f} s"
+    assert len(_ribbon_bars(r)) == 20
+
+
 @pytest.mark.ui
 def test_timeline_respects_channel_lens(qapp, make_window):
     """The Timeline's source list shows the project's curated channels (like the
