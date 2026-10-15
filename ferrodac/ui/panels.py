@@ -56,12 +56,52 @@ from .widget import WIDGET_TYPES, Widget
 # zigzag masks the visual difference; text/axis rendering stays font-antialiased.
 pg.setConfigOptions(antialias=False, background="#11151c", foreground="#c7d0db")
 
-# Draw live curves EVERY drain tick (immediate, ~20 Hz) while the total drawn point
-# count across a chart's dirty curves is at or below this; above it, coalesce to the
-# ~10 Hz flush timer (see ChartPanel.feed). Sized so a below-threshold draw stays
-# well inside the ~50 ms frame budget (measured ~0.2 ms/1k pts/curve for the
-# setData log-remap + peak-downsample); only unusually long/dense charts throttle.
+# Per-chart cap on an IMMEDIATE live draw (every drain tick, ~20 Hz): above this many
+# points summed over a chart's dirty curves, the chart coalesces to its ~10 Hz trailing
+# flush timer (see ChartPanel.feed). It equals one full CurveBuffer (_DEFAULT_CAP), so
+# it only ever throttles a chart with SEVERAL long curves; a single-curve chart stays
+# under it however long it runs. The load ACROSS charts (which this per-chart budget
+# cannot see) is the dashboard-wide LiveDrawGovernor's job.
 _LIVE_FLUSH_MAX = 120_000
+
+
+class LiveDrawGovernor:
+    """Dashboard-wide, closed-loop live redraw policy, shared by every chart.
+
+    A per-chart point budget cannot see the total: eight single-curve charts at ~110k
+    points each spent ~39 ms of every 50 ms drain on redraws. The governor watches the
+    engine's drain-timer period instead (``period_fn`` → the Engine.period_ms EWMA, ms;
+    None = no measurement): the timer firing late means the GUI thread is overloaded.
+    ``immediate()`` turns False (throttled: charts coalesce to their ~10 Hz trailing
+    timer) once the period exceeds ``enter_ms``, and True again only after it has
+    dropped below ``leave_ms`` AND the throttle has held for ``min_dwell_s``. The gap
+    between the two thresholds and the dwell keep it from flapping, since throttling
+    itself shortens the period. Entering is immediate: it is the protective direction.
+    Without a measurement the state is held. Qt-free (``now_fn`` is injectable)."""
+
+    def __init__(self, period_fn, enter_ms: float = 75.0, leave_ms: float = 60.0,
+                 min_dwell_s: float = 2.0, now_fn=time.monotonic):
+        self._period_fn = period_fn
+        self.enter_ms = float(enter_ms)
+        self.leave_ms = float(leave_ms)
+        self.min_dwell_s = float(min_dwell_s)
+        self._now = now_fn
+        self._throttled = False
+        self._since = 0.0                     # when the throttle engaged
+
+    def immediate(self) -> bool:
+        """True → draw a live batch now; False → leave it to the trailing timer."""
+        period = self._period_fn()
+        if period is None:
+            return not self._throttled
+        if not self._throttled:
+            if period > self.enter_ms:
+                self._throttled = True
+                self._since = self._now()
+        elif (period < self.leave_ms
+              and self._now() - self._since >= self.min_dwell_s):
+            self._throttled = False
+        return not self._throttled
 
 
 def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
@@ -459,13 +499,14 @@ class ChartPanel(Panel):
             lambda *_a: self._marker_win_timer.start())
         self._rewindow = _MarkerRewindow(self, self._pi.vb, axis=0,
                                          timer=self._marker_win_timer)
-        # Live curve redraws are THROTTLED (leading + trailing edge, ~10 Hz): every
-        # 50 ms drain used to setData the FULL buffer per touched curve — log remap +
-        # isfinite + peak downsample over up to 120k points per curve per tick
-        # (~108 ms/tick across 4 field charts, bench-measured). Appends stay at drain
-        # rate (cheap); only the setData/redraw coalesces.
+        # Live curve redraws: appends always happen at drain rate (cheap), but each
+        # redraw setData's the FULL buffer per touched curve (log remap + isfinite +
+        # peak downsample over up to 120k points). feed() draws at once (per value)
+        # unless the chart is over _LIVE_FLUSH_MAX or the dashboard's LiveDrawGovernor
+        # reports the GUI thread overloaded; then the redraw coalesces to this ~10 Hz
+        # trailing single-shot. governor=None (a bare chart) → only the point cap.
         self._dirty_curves: set = set()
-        self._last_curve_flush = 0.0
+        self.governor = None                  # LiveDrawGovernor — set by the Dashboard
         self._flush_timer = QTimer(self)
         self._flush_timer.setSingleShot(True)
         self._flush_timer.setInterval(100)
@@ -994,27 +1035,27 @@ class ChartPanel(Panel):
             buf.append(tx, ty, (tlo, thi))
             self._dirty_curves.add(key)
         if self._dirty_curves:
-            # ADAPTIVE: draw immediately (live, every drain tick) while it's cheap —
-            # each setData re-runs pyqtgraph's log-remap + peak downsample over the
-            # WHOLE buffer, ~0.2 ms/1k points/curve. Only once the drawn total is
-            # large enough that per-tick draws would eat the frame budget do we
-            # coalesce to the ~10 Hz timer. So normal sessions feel live (every value
-            # the instant it arrives); only very long/dense charts throttle.
+            # Draw immediately (live, every drain tick, every value the instant it
+            # arrives) unless this chart's dirty curves together exceed
+            # _LIVE_FLUSH_MAX points or the dashboard-wide governor says the GUI
+            # thread is overloaded (drain-timer period too long); then coalesce to
+            # the ~10 Hz trailing timer. Each setData re-runs pyqtgraph's log-remap +
+            # peak downsample over the WHOLE buffer, ~0.2 ms/1k points/curve.
             pts = sum(len(self._buf[k]) for k in self._dirty_curves if k in self._buf)
-            if pts <= _LIVE_FLUSH_MAX:
+            if pts <= _LIVE_FLUSH_MAX and (self.governor is None
+                                           or self.governor.immediate()):
                 self._flush_dirty_curves()
             elif not self._flush_timer.isActive():   # heavy → trailing-edge coalesce
                 self._flush_timer.start()
 
     def flush_pending_draws(self) -> None:
-        """A trailing-edge curve redraw is pending (heavy charts coalesce to the
-        ~10 Hz timer) → draw it now."""
+        """A trailing-edge curve redraw is pending (a heavy chart, or every chart
+        while the governor throttles, coalesces to the ~10 Hz timer) → draw it now."""
         if self._flush_timer.isActive():
             self._flush_timer.stop()
             self._flush_dirty_curves()
 
     def _flush_dirty_curves(self):
-        self._last_curve_flush = time.monotonic()
         for key in self._dirty_curves:
             if key in self._buf:                     # not removed while pending
                 self._set_curve_data(key)
