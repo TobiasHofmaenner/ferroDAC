@@ -452,14 +452,35 @@ class StoreServicer(rpc.StoreServicer):
         return await self._run(work)
 
     async def PushChunk(self, request, context):  # noqa: N802
+        """Append one synced chunk via apply_chunk, which validates it and, when
+        the request carries ``start``, appends it only at the epoch's committed
+        n. A stale offset aborts ABORTED (the detail names the n the epoch
+        holds); a malformed or refused chunk aborts INVALID_ARGUMENT. Nothing
+        is appended in either case."""
         if self.store is None:
             return pb.ChunkAck(n=0)
-        chunk = _chunk_from_pb(request)
+        # Imported here, not at module level: only a hub with a store needs the
+        # store engine (main._open_store imports it the same way).
+        from ferrodac.store import ChunkRejected, OffsetMismatch
+        try:
+            chunk = _chunk_from_pb(request)
+        except ValueError as exc:                     # y not k x m, ...
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                                f"malformed chunk: {exc}")
+        start = request.start if request.HasField("start") else None
 
         def work():
-            return pb.ChunkAck(n=self.store.apply_chunk(
-                request.source, request.epoch, chunk))
-        return await self._run(work)
+            return self.store.apply_chunk(request.source, request.epoch, chunk,
+                                          expect_start=start)
+        try:
+            n = await self._run(work)
+        except OffsetMismatch as exc:
+            await context.abort(grpc.StatusCode.ABORTED, str(exc))
+        except ChunkRejected as exc:
+            log.warning("sync: refused a chunk for %s/%s: %s", request.source,
+                        request.epoch, exc)
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        return pb.ChunkAck(n=n)
 
     async def ListSources(self, request, context):  # noqa: N802
         if self.store is None:

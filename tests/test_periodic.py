@@ -3,8 +3,10 @@ that net/sync.py, net/videosync.py and store/prefetcher.py run on.
 
 What matters: the interval fires, wake() is INSTANT (condition-variable, not
 sleep-polling — and a wake during a pass is never lost), stop() signals + joins
-bounded, an exception in a pass never kills the loop, and the thread carries
-exactly the fd-*/ferrodac-* name the watchdog attributes it by.
+bounded, an exception in a pass never kills the loop, the thread carries
+exactly the fd-*/ferrodac-* name the watchdog attributes it by, and a run whose
+stop() timed out never resumes when the worker is started again (each start()
+gets its own run token).
 """
 
 import threading
@@ -118,3 +120,44 @@ def test_on_start_and_on_stop_run_on_the_worker_thread():
     w.stop(timeout=2.0)                           # join is bounded; hooks already ran
     assert order[0] == ("start", "fd-test-hooks")
     assert order[-1] == ("stop", "fd-test-hooks")
+
+
+def test_timed_out_run_never_resumes_after_restart():
+    """stop() whose join times out (fn is blocked), then start(): the OLD loop
+    must finish its pass and exit — never resume — while the new one ticks.
+    Inside fn, stop_requested() answers for the calling run: True in the
+    stopped run, False in the new one."""
+    release, first = threading.Event(), threading.Event()
+    runs = []                                     # (thread, stop_requested at exit)
+    holder = {}
+
+    def fn():
+        me = threading.current_thread()
+        if not first.is_set():
+            holder["old"] = me
+            first.set()
+            release.wait(5.0)                     # blocked across stop() + start()
+        runs.append((me, w.stop_requested()))
+
+    w = PeriodicWorker(fn, interval=0.01, name="fd-test-restart",
+                       run_immediately=True)
+    w.start()
+    try:
+        assert first.wait(2.0)
+        w.stop(timeout=0.05)                      # the join times out
+        old = holder["old"]
+        assert old.is_alive()
+        assert w.start() is True                  # restart while the old run lives
+        assert _wait_for(lambda: any(t is not old for t, _ in runs))
+        release.set()
+        old.join(2.0)
+        assert not old.is_alive(), "the timed-out run resumed after the restart"
+        old_runs = [s for t, s in runs if t is old]
+        new_runs = [s for t, s in runs if t is not old]
+        assert old_runs == [True]                 # fn ran once there, and saw its stop
+        assert new_runs and not any(new_runs)     # the new run is not stopping
+        assert w.running
+    finally:
+        release.set()
+        w.stop(timeout=2.0)
+    assert w.stop_requested() is True             # a non-loop caller: the worker's state

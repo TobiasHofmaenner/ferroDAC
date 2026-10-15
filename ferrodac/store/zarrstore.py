@@ -25,6 +25,9 @@ backfill, a legacy epoch) is never refused: append, finalize_rollups, coverage
 and scan_nonmonotonic FLAG it with ``nonmono``, and every reader of a flagged
 epoch ignores the chunk index and the pyramid and reads a full-epoch time mask,
 sorted (correct, O(epoch) per read). Unflagged epochs are read by bisection.
+The one exception is the hub side of sync: apply_chunk REFUSES a synced chunk
+whose times go backwards (ChunkRejected), and the sync never uploads an epoch
+flagged here, so a hub never stores a backward step.
 
 Readers filter epochs on an in-memory per-source INDEX of the epoch attrs (n,
 t0/t1, modality, levels, rolled_n, dirty, cidx, intervals, nonmono), loaded once
@@ -42,6 +45,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import re
 import threading
 from urllib.parse import quote
 
@@ -83,6 +87,27 @@ log = logging.getLogger(__name__)
 # so meta.get(k, default) answers exactly as attrs.get(k, default) would.
 _EPOCH_META = ("n", "t0", "t1", "modality", "levels", "rolled_n", "dirty", "cidx",
                "intervals", "nonmono")
+
+
+# A synced epoch name becomes a group (a directory) under its source: one path
+# segment, never '..' or the group's own metadata document (see apply_chunk).
+_EPOCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}$")
+
+
+class ChunkRejected(ValueError):
+    """apply_chunk refused a synced chunk: a bad source or epoch name, a
+    non-finite time or value, times that go backwards, or a malformed shape.
+    Nothing was written."""
+
+
+class OffsetMismatch(ChunkRejected):
+    """apply_chunk refused a synced chunk whose start offset is not the epoch's
+    committed n: the sender's view of the epoch is stale (another pass got there
+    first). Nothing was written; ``have`` is the n the epoch holds."""
+
+    def __init__(self, have, start):
+        self.have, self.start = have, start
+        super().__init__(f"offset mismatch: chunk starts at {start}, epoch holds {have}")
 
 
 class _EpochReads:
@@ -413,12 +438,67 @@ class ZarrStore:
                 "v": np.asarray(eg["v"][start:end])}
 
     @_locked
-    def apply_chunk(self, uuid, epoch, chunk) -> int:
+    def apply_chunk(self, uuid, epoch, chunk, expect_start=None) -> int:
         """Append a synced chunk (from read_epoch) at the same source/epoch — the
-        hub side of store-and-forward. Idempotent-friendly: returns the new n.
-        A chunk whose times go backwards is appended and its epoch flagged
-        ``nonmono`` (see append), never refused: a raise here would stall the
-        sync of every later epoch."""
+        hub side of store-and-forward — and return the epoch's new n.
+
+        ``expect_start`` is the row offset the sender read the chunk from. When
+        given, the chunk is appended only if it equals the epoch's committed n,
+        else OffsetMismatch: two overlapping sync passes cannot append the same
+        tail twice. The check and the append run under one lock hold.
+
+        Everything is validated BEFORE anything is created, and a refused chunk
+        raises ChunkRejected having written nothing: an empty source key; an
+        epoch name that is not one safe path segment (_EPOCH_RE, no '..', not
+        'zarr.json'); a non-finite time; times that go backwards inside the
+        chunk; a first time below the epoch's last committed time (t1), or, on
+        the legacy path with no offset (an old client), not strictly above it,
+        so a blind replay of a held range always fails; scalar values that are
+        non-finite or not one per time; trace scans whose ``y`` is not (k, m)
+        with ``len(x) == m`` and m the width the epoch already holds. A chunk
+        whose times go backwards is thus REFUSED here, never flagged (unlike
+        append): the sync reports that epoch, skips it and syncs the next."""
+        if not str(uuid):
+            raise ChunkRejected("empty source key")
+        if (not isinstance(epoch, str) or not _EPOCH_RE.fullmatch(epoch)
+                or ".." in epoch or epoch == "zarr.json"):
+            raise ChunkRejected(f"bad epoch name {epoch!r}")
+        cur_n, cur_t1, cur_m = self._epoch_tail(uuid, epoch)
+        if expect_start is not None and int(expect_start) != cur_n:
+            if cur_n:
+                # epoch_lengths (the sender's sync state) lags the committed n
+                # after a commit that reached disk and then raised; without this
+                # every later pass would re-read that stale n and be refused.
+                self._note_epoch_n(uuid, epoch, cur_n)
+            raise OffsetMismatch(cur_n, int(expect_start))
+        t = np.asarray(chunk["t"], dtype="f8").ravel()
+        k = len(t)
+        if not np.all(np.isfinite(t)):
+            raise ChunkRejected("non-finite timestamp in the chunk")
+        if k > 1 and np.any(np.diff(t) < 0):
+            raise ChunkRejected("timestamps go backwards inside the chunk")
+        if k and cur_n > 0 and cur_t1 is not None:
+            if expect_start is not None and t[0] < cur_t1:
+                raise ChunkRejected(f"chunk starts at t={t[0]!r}, before the "
+                                    f"epoch's last time {cur_t1!r}")
+            if expect_start is None and t[0] <= cur_t1:
+                raise ChunkRejected(f"chunk without an offset starts at t={t[0]!r}, "
+                                    f"not after the epoch's last time {cur_t1!r}")
+        if chunk["dtype"] == "trace":
+            y = np.asarray(chunk["y"], dtype="f8")
+            x = np.asarray(chunk["x"], dtype="f8").ravel()
+            if y.ndim != 2 or y.shape[0] != k or len(x) != y.shape[1]:
+                raise ChunkRejected(f"trace chunk: {k} times, scans of shape "
+                                    f"{y.shape} and an axis of {len(x)} bins")
+            if cur_m not in (None, y.shape[1]):
+                raise ChunkRejected(f"trace chunk of {y.shape[1]} bins for an epoch "
+                                    f"of {cur_m}")
+        else:
+            v = np.asarray(chunk["v"], dtype="f8").ravel()
+            if len(v) != k:
+                raise ChunkRejected(f"scalar chunk: {k} times but {len(v)} values")
+            if not np.all(np.isfinite(v)):
+                raise ChunkRejected("non-finite value in the chunk")
         if chunk["dtype"] == "trace":
             self.add_source(uuid, dtype="trace")
             self.append_traces(uuid, chunk["t"], chunk["x"], chunk["y"], epoch=epoch)
@@ -432,6 +512,31 @@ class ZarrStore:
 
     def _source(self, uuid):
         return self.root[self._gname(uuid)]
+
+    def _epoch_tail(self, uuid, epoch):
+        """(n, t1, m) of one epoch from its committed attrs (the writer's cached
+        handle when it holds the epoch, else a fresh open): the committed n, the
+        max committed time (None when unset) and a trace epoch's bin count (None
+        for scalars). (0, None, None) when the store holds no such source or
+        epoch. Call with the lock held."""
+        h = self._handles.get((self._gname(uuid), epoch))
+        try:
+            a = h[0].attrs if h is not None else self._source(uuid)[epoch].attrs
+        except KeyError:
+            return 0, None, None
+        t1, m = a.get("t1"), a.get("m")
+        return (self._committed_n(a), None if t1 is None else float(t1),
+                None if m is None else int(m))
+
+    @_locked
+    def epoch_nonmono(self, uuid, epoch) -> bool:
+        """True when the epoch is flagged ``nonmono`` (its times go backwards; see
+        append). The sync never uploads such an epoch. False for a source or
+        epoch the store does not hold. Served from the epoch index."""
+        try:
+            return bool(self._epoch_index(uuid).get(epoch, {}).get("nonmono"))
+        except KeyError:
+            return False
 
     # -- config / state stream (sparse; folds to state-at-T) -----------------
     @_locked

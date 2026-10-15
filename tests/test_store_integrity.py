@@ -17,9 +17,11 @@ released, and that this changes neither its result nor its snapshot (SI-11).
 
 The non-monotonic section (SI-6) pins that an epoch whose timestamps go backwards
 (a clock step, a late backfill, a legacy epoch written before the check existed)
-is FLAGGED ('nonmono'), never refused: append, apply_chunk, finalize_rollups,
-coverage and scan_nonmonotonic detect it, t0/t1 hold its min/max, and every reader
-returns exactly the sorted rows of its window.
+is FLAGGED ('nonmono'), never refused: append, finalize_rollups, coverage and
+scan_nonmonotonic detect it, t0/t1 hold its min/max, and every reader returns
+exactly the sorted rows of its window. The hub's apply_chunk is the exception
+(resolution A3, SY-1): it REFUSES a synced chunk that goes backwards, and the
+sync skips that epoch and carries on with the next.
 
 The epoch-index section (SI-10) pins the per-source in-memory index of the epoch
 attrs: a windowed read opens only the epochs it overlaps (and none just to filter
@@ -983,12 +985,14 @@ def test_flagged_epoch_with_pyramid_query_ignores_levels(tmp_path):
 
 
 @pytest.mark.parametrize("chunk", [60, 1000], ids=["across-pushes", "within-push"])
-def test_apply_chunk_nonmonotonic_does_not_raise_and_sync_continues(tmp_path, chunk):
+def test_hub_refuses_nonmonotonic_chunk_and_sync_continues(tmp_path, chunk):
     """A local epoch whose clock stepped back (rewritten through raw zarr: no
-    flag) syncs without the hub raising, so the next epoch syncs too, and the
-    hub flags its copy. ``chunk=60`` puts the step at a push boundary (caught
-    by t.min() < the committed t1), ``1000`` inside one push (caught by the
-    batch's own diff)."""
+    flag, so the sync does not exclude it) reaches the hub, which REFUSES the
+    chunk that goes backwards (resolution A3): the engine reports the epoch as
+    rejected and the next epoch still syncs. The hub keeps only the monotonic
+    prefix and never stores, so never flags, a backward step. ``chunk=60`` puts
+    the step at a push boundary (below the hub epoch's t1), ``1000`` inside one
+    push (the chunk's own diff)."""
     lp = tmp_path / "local"
     local = ZarrStore(lp)
     local.add_source(KEY)
@@ -1004,16 +1008,20 @@ def test_apply_chunk_nonmonotonic_does_not_raise_and_sync_continues(tmp_path, ch
 
     local = ZarrStore(lp)
     hub = ZarrStore(tmp_path / "hub")
-    assert SyncEngine(local, LocalTransport(hub), chunk=chunk).sync_once() == 150
-    assert hub.epoch_lengths() == local.epoch_lengths() == {(KEY, "s1"): 100,
-                                                            (KEY, "s2"): 50}
-    assert zarr_epoch(tmp_path / "hub", KEY, "s1").attrs["nonmono"] is True
-    assert "nonmono" not in zarr_epoch(tmp_path / "hub", KEY, "s2").attrs
-    et, ev = _sorted_window(np.concatenate([bad, t2]), np.concatenate([v1, v2]),
-                            0.0, 1e12)
+    eng = SyncEngine(local, LocalTransport(hub), chunk=chunk)
+    kept = 60 if chunk == 60 else 0                  # the prefix before the step
+    assert eng.sync_once() == kept + 50
+    assert (KEY, "s1") in eng.last_report["rejected"]
+    want = {(KEY, "s2"): 50}
+    if kept:
+        want[(KEY, "s1")] = kept
+    assert hub.epoch_lengths() == want
+    for ep in want:
+        assert "nonmono" not in zarr_epoch(tmp_path / "hub", KEY, ep[1]).attrs
     ht, hv = hub.read_raw(KEY, 0.0, 1e12)
-    np.testing.assert_array_equal(ht, et)
-    np.testing.assert_array_equal(hv, ev)
+    np.testing.assert_array_equal(ht, np.concatenate([bad[:kept], t2]))
+    np.testing.assert_array_equal(hv, np.concatenate([v1[:kept], v2]))
+    assert eng.sync_once() == 0                      # the refused epoch is not retried
 
 
 def test_flagged_trace_epoch_read_raw_trace_exact(tmp_path):

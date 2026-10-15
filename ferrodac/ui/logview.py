@@ -150,6 +150,7 @@ class SyncStatusWidget(QFrame):
         "connecting": ("#e3b341", "connecting…"),
         "idle": ("#3fb950", "synced"),
         "syncing": ("#58a6ff", "syncing…"),
+        "warn": ("#f0883e", "sync warning"),    # some epochs kept local-only
         "error": ("#f06a5a", "sync error"),
     }
 
