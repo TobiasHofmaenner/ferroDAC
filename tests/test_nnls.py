@@ -66,15 +66,28 @@ def test_kkt_holds_on_library_mixes():
         assert (np.abs(g[x > 0]) <= 1e-9).all(), (trial, g)
 
 
-def test_scale_invariance():
-    # Columns scaled by 1e13 and b by 1e-11: the solution must scale by exactly
-    # 1e-11 / 1e13. An absolute-tolerance Lawson-Hanson stalls or mis-selects here.
+@pytest.mark.parametrize("ca, cb", [
+    # Large columns (the weighted gas fit's shape: inverse-noise weights make
+    # the columns huge), A.T @ b scaled by 1e2: pins that the solution scales
+    # exactly by cb / ca.
+    (1e13, 1e-11),
+    # Small columns, A.T @ b scaled by 1e-24: catches a solver with an absolute
+    # tolerance, which sees no gradient above tol and returns all zeros.
+    (1e-13, 1e-11),
+    # Both scaled by 1e-10 (mbar-sized numbers), A.T @ b scaled by 1e-20: the
+    # same absolute-tolerance failure.
+    (1e-10, 1e-10),
+])
+def test_scale_invariance(ca, cb):
+    # Scaling the columns by ca and b by cb must scale the solution by exactly
+    # cb / ca; the column/b normalisation is what makes the tolerances relative.
     rng = np.random.default_rng(11)
     A = rng.random((20, 6))
     b = A @ np.array([1.0, 0.0, 2.0, 0.5, 0.0, 3.0]) + 0.05 * rng.normal(size=20)
     x1 = dc._nnls(A, b)
-    x2 = dc._nnls(A * 1e13, b * 1e-11)
-    np.testing.assert_allclose(x2 * 1e24, x1, rtol=1e-9,
+    assert np.abs(x1).max() > 0.0
+    x2 = dc._nnls(A * ca, b * cb)
+    np.testing.assert_allclose(x2 * (ca / cb), x1, rtol=1e-9,
                                atol=1e-9 * float(np.abs(x1).max()))
 
 

@@ -36,7 +36,7 @@ def test_noise_sigma_positive_on_stick_spectrum():
 def test_equal_n2_co_mix_is_recovered_exactly():
     # N2 and CO share m/z 28 and differ only in minor fragments (near-collinear
     # columns). A noise-free 1:1 mix must come back 1:1; the old fixed-sweep
-    # coordinate-descent NNLS stopped short at 1.046/0.954.
+    # coordinate-descent NNLS stopped short at 1.046/0.956.
     gases = get_gases(["N2", "CO"])
     x, y = _spectrum({"N2": 1.0, "CO": 1.0})
     amounts, _resid = deconvolve(x, y, gases)
