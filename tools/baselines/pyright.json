@@ -242,7 +242,7 @@
  "ferrodac/ui/hubclient.py": {
   "reportArgumentType": 3,
   "reportAttributeAccessIssue": 17,
-  "reportIncompatibleMethodOverride": 2,
+  "reportIncompatibleMethodOverride": 1,
   "reportOptionalMemberAccess": 1,
   "reportPrivateImportUsage": 1
  },

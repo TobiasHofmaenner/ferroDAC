@@ -198,7 +198,7 @@ def _check_gui() -> str:
     if QApplication.instance() is None:
         # as app.main(): QtWebEngine wants shared GL contexts before the app exists,
         # and garbage is collected on the GUI thread only
-        QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+        QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
         QApplication(["ferroDAC", "--self-check"])
         from ferrodac.diagnostics import install_gui_thread_gc
         install_gui_thread_gc()
@@ -249,7 +249,7 @@ def _say(line: str) -> None:
     if sys.stdout is not None:
         try:
             print(line, flush=True)
-        except Exception:                             # noqa: BLE001 — best-effort
+        except Exception:                             # noqa: BLE001,S110 — best-effort print
             pass
 
 
