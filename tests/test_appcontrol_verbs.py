@@ -613,3 +613,30 @@ def test_docs_require_an_active_project(control_surface):
                 s.dispatch(verb, payload, scope=sc)
     finally:
         w._project_mgr = saved
+
+
+@pytest.mark.ui
+def test_hub_connect_verb_calls_connect_to_hub(control_surface):
+    """The hub.connect verb drives HubController.connect_to_hub (STQ-21: the old
+    HubController.connect shadowed QObject.connect), with the roles defaulting on."""
+    w, s = control_surface
+
+    class _FakeHub:
+        connected = False
+        roles = (False, False)
+        addr = ""
+
+        def __init__(self):
+            self.calls = []
+
+        def connect_to_hub(self, addr, as_agent, as_viewer):
+            self.calls.append((addr, as_agent, as_viewer))
+
+        def disconnect(self):
+            pass                                # MainWindow.closeEvent calls this on teardown
+
+    w.hub = _FakeHub()
+    out = s.dispatch("hub.connect", {"addr": "hub:50051"}, scope="control")
+    assert out == {"ok": True, "addr": "hub:50051"}
+    s.dispatch("hub.connect", {"addr": "hub:50051", "as_agent": False}, scope="control")
+    assert w.hub.calls == [("hub:50051", True, True), ("hub:50051", False, True)]

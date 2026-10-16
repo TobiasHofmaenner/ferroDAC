@@ -1,6 +1,6 @@
 """Hub connect must not block the GUI thread on ListSources (§21.4).
 
-`HubController.connect` used to call `HubReadTier.sources()` — a synchronous gRPC
+`HubController.connect_to_hub` used to call `HubReadTier.sources()` — a synchronous gRPC
 ListSources with a 4 s timeout — inline, so every connect (including the launch
 autoconnect) froze the event loop for as long as the hub took to answer. The
 catalog fetch now rides `ReadService.call` and lands through a completion
@@ -150,7 +150,7 @@ def test_connect_against_a_stalled_hub_does_not_block_the_event_loop(
     hub, dash, status = _controller(reads)
     try:
         t0 = time.monotonic()
-        hub.connect("127.0.0.1:1", as_agent=False, as_viewer=False)
+        hub.connect_to_hub("127.0.0.1:1", as_agent=False, as_viewer=False)
         elapsed = time.monotonic() - t0
         assert elapsed < 1.0, f"connect blocked {elapsed:.2f}s on ListSources"
         assert hub.read_tier is not None
@@ -183,7 +183,7 @@ def test_a_result_landing_after_disconnect_is_dropped(qapp, stalled_hub):
     reads = ReadService(None)
     hub, dash, _status = _controller(reads)
     try:
-        hub.connect("127.0.0.1:1", as_agent=False, as_viewer=False)
+        hub.connect_to_hub("127.0.0.1:1", as_agent=False, as_viewer=False)
         assert _pump(qapp, lambda: bool(calls)), "ListSources never issued"
         hub.disconnect()                           # user disconnects mid-fetch
         assert not hub.hub_sources_loading

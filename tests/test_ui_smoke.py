@@ -3033,7 +3033,7 @@ def test_hub_link_state_aggregation(qapp, make_window):
 @pytest.mark.ui
 def test_hub_autoconnect_gating(qapp, make_window):
     """maybe_autoconnect reconnects only when the persisted flag is set (and uses the
-    saved address/roles). hub.connect is stubbed so no real network happens."""
+    saved address/roles). hub.connect_to_hub is stubbed so no real network happens."""
     from ferrodac.ui._common import app_settings
     w = make_window()
     try:
@@ -3041,7 +3041,7 @@ def test_hub_autoconnect_gating(qapp, make_window):
             pytest.skip("grpcio unavailable")
         s = app_settings()
         calls = []
-        w.hub.connect = lambda *a: calls.append(a)
+        w.hub.connect_to_hub = lambda *a: calls.append(a)
         s.setValue("hub/autoconnect", False)
         w.maybe_autoconnect()
         assert calls == []                               # off → nothing

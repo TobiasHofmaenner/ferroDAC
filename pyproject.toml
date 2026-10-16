@@ -16,8 +16,11 @@ license-files = ["LICENSE"]
 dependencies = [
     # 6.10 color-management regression: QColorTrcLut rebuilds per paint ->
     # minute-long GUI freezes (diagnosed live 2026-07-09, Kali Qt 6.10.2/6.10.3;
-    # 6.9.3 verified green). NB: PySide 6.8 breaks on HubController.connect
-    # name-shadowing; stay on 6.9.x until both are resolved.
+    # 6.9.3 verified green). Stay on 6.9.x until a newer line passes
+    # tools/qt_paint_bench.py: the target is the latest 6.x LTS, accepted when its
+    # p95 paint time is within 1.2x of 6.9.3 on both lab boxes (STQ-21). The other
+    # old blocker, HubController.connect shadowing QObject.connect (PySide 6.8
+    # broke on it), is gone: the method is connect_to_hub.
     "PySide6>=6.9,<6.10",
     "qtpy>=2.4",
     "pyqtgraph>=0.13",
