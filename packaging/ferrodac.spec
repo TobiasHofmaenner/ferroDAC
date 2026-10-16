@@ -2,16 +2,25 @@
 #
 # Build ON WINDOWS (or a Windows CI runner), from the repo root:
 #
-#     pip install -r requirements.txt pyinstaller
-#     pyinstaller packaging/ferrodac.spec
+#     uv sync --locked --group package
+#     uv run pyinstaller packaging/ferrodac.spec
 #
-# Result: dist/ferroDAC.exe  (one-file, windowed, x86-64).
+# Result: dist/ferroDAC.exe  (one-file, windowed, x86-64). Verify it with
+# `dist/ferroDAC.exe --self-check --self-check-out selfcheck.json` (exit 0 = every
+# required check passed; ferrodac/selfcheck.py) — both CI build jobs do.
+#
+# What blocks a build: the local store (zarr + numcodecs), units (pint +
+# uncertainties) and hub networking (grpc + the contract stubs) are REQUIRED — a
+# missing or unimportable one aborts the build instead of shipping a degraded exe.
+# The General OCR engine is optional: a miss prints a CI ::warning:: and the build
+# goes on (OCR then degrades to Tesseract at runtime).
 #
 # NOTE: PyInstaller does not cross-compile. Running this on Linux produces a
 # Linux binary, not a Windows .exe. OCR (camera text detection) additionally
 # needs Tesseract installed separately on the target machine; it degrades
 # gracefully if `tesseract` is not on PATH.
 
+import importlib
 import os
 import sys
 
@@ -97,39 +106,47 @@ for _dp, _dn, _fn in os.walk(_WEB):
     for _f in _fn:
         datas += [(os.path.join(_dp, _f), os.path.relpath(_dp, ROOT))]
 
-# The "General" OCR engine (RapidOCR / ONNX Runtime) — bundle its models + libs.
-# Wrapped so a packaging hiccup can't break the build; the engine degrades to
-# Tesseract at runtime if it isn't bundled.
 binaries = []
 
-# Local data store (DESIGN §7.4) — NEW since the last release, so untested in a
-# frozen build. zarr 3.x registers codecs via entry points and numcodecs ships
-# compiled codecs, both of which PyInstaller misses without collect_all. Wrapped
-# so a bundling hiccup degrades the store (app.py guards it) rather than failing
-# the build.
-try:
-    for _pkg in ("zarr", "numcodecs"):
-        _d, _b, _h = collect_all(_pkg)
-        datas += _d
-        binaries += _b
-        hiddenimports += _h
-except Exception as exc:                                   # noqa: BLE001
-    print(f"[ferrodac.spec] local store not fully bundled: {exc}")
 
-# Units & uncertainty (DESIGN §19). pint ships a data file (default_en.txt) that its
-# PyInstaller hook normally collects, but collect_submodules("ferrodac") has proven
-# unreliable on the Windows runner (see the devices note above) — so pull pint's data
-# explicitly and name both libs as hidden imports to guarantee they're frozen.
-try:
-    _pd, _pb, _ph = collect_all("pint")
-    datas += _pd
-    binaries += _pb
-    hiddenimports += _ph
-    hiddenimports += ["uncertainties", "uncertainties.unumpy"]
-except Exception as exc:                                   # noqa: BLE001
-    print(f"[ferrodac.spec] units/uncertainty libs not fully bundled: {exc}")
+def _require(*modules):
+    """Import modules a release cannot ship without, in this build process.
+    PyInstaller's collect_* helpers only WARN about a package that is missing or
+    fails to import and return nothing, so the build would go on and freeze an exe
+    without it; an ImportError here aborts the build instead."""
+    for _m in modules:
+        importlib.import_module(_m)
 
+
+# Local data store (DESIGN §7.4) — REQUIRED. zarr 3.x registers codecs via entry
+# points and numcodecs ships compiled codecs, both of which PyInstaller misses
+# without collect_all. Not wrapped: any error here aborts the build (a store that
+# fails at runtime leaves the app recording into RAM only).
+_require("zarr", "numcodecs", "numcodecs.blosc", "numcodecs.zstd")
+for _pkg in ("zarr", "numcodecs"):
+    _d, _b, _h = collect_all(_pkg)
+    datas += _d
+    binaries += _b
+    hiddenimports += _h
+
+# Units & uncertainty (DESIGN §19) — REQUIRED. pint ships a data file
+# (default_en.txt) that its PyInstaller hook normally collects, but
+# collect_submodules("ferrodac") has proven unreliable on the Windows runner (see the
+# devices note above) — so pull pint's data explicitly and name both libs as hidden
+# imports to guarantee they're frozen. Not wrapped: any error aborts the build.
+_require("pint", "uncertainties", "uncertainties.unumpy")
+_pd, _pb, _ph = collect_all("pint")
+datas += _pd
+binaries += _pb
+hiddenimports += _ph
+hiddenimports += ["uncertainties", "uncertainties.unumpy"]
+
+# The "General" OCR engine (RapidOCR / ONNX Runtime) — bundle its models + libs.
+# OPTIONAL: wrapped so a packaging hiccup can't break the build, but reported as a
+# GitHub Actions ::warning:: annotation; the engine degrades to Tesseract at
+# runtime if it isn't bundled.
 try:
+    _require("rapidocr_onnxruntime", "onnxruntime")
     hiddenimports += collect_submodules("rapidocr_onnxruntime")
     hiddenimports += collect_submodules("onnxruntime")
     hiddenimports += ["pyclipper", "shapely"]
@@ -138,21 +155,21 @@ try:
     binaries += collect_dynamic_libs("onnxruntime")
     binaries += collect_dynamic_libs("shapely")
 except Exception as exc:                                   # noqa: BLE001
-    print(f"[ferrodac.spec] general OCR engine not bundled: {exc}")
+    print(f"::warning::[ferrodac.spec] general OCR engine not bundled: {exc}")
 
-# Hub networking (gRPC). The contract stubs live under server/gen (outside the
-# ferrodac package); bundle them plus grpc + the protobuf runtime. Wrapped so a
-# bundling hiccup can't break the build — the feature degrades via
-# net.GRPC_AVAILABLE if grpc isn't importable at runtime.
-try:
-    hiddenimports += collect_submodules("ferrodac_contract")
-    grpc_datas, grpc_bins, grpc_hidden = collect_all("grpc")
-    datas += grpc_datas
-    binaries += grpc_bins
-    hiddenimports += grpc_hidden
-    hiddenimports += collect_submodules("google.protobuf")
-except Exception as exc:                                   # noqa: BLE001
-    print(f"[ferrodac.spec] hub networking not bundled: {exc}")
+# Hub networking (gRPC) — REQUIRED. The contract stubs live under server/gen
+# (outside the ferrodac package); bundle them plus grpc + the protobuf runtime.
+# Importing the _grpc stub also validates the grpc/protobuf runtimes against the
+# gencode. Not wrapped: any error aborts the build (at runtime a missing piece
+# would only turn networking off via net.GRPC_AVAILABLE).
+_require("grpc", "google.protobuf", "ferrodac_contract.v1.data_plane_pb2",
+         "ferrodac_contract.v1.data_plane_pb2_grpc")
+hiddenimports += collect_submodules("ferrodac_contract")
+grpc_datas, grpc_bins, grpc_hidden = collect_all("grpc")
+datas += grpc_datas
+binaries += grpc_bins
+hiddenimports += grpc_hidden
+hiddenimports += collect_submodules("google.protobuf")
 
 # Keep only PySide6: exclude the other Qt bindings so qtpy resolves to PySide6
 # and we don't bundle a second toolkit (opencv-python-headless also avoids
@@ -188,8 +205,22 @@ _NEVER_BUNDLE = ("libGL.so", "libGLX", "libEGL.so", "libGLdispatch",
                  # stacks — the xcb smoke caught the plugin refusing to load.
                  # X protocol bindings are stable ABI on every Linux desktop.
                  "libxcb")
+
+
+def _wheel_vendored(name):
+    """A library a wheel vendors in its ``<dist>.libs/`` dir (auditwheel): its
+    SONAME is hash-mangled (``libdrm-b0291a67.so.2.4.0``), so it is a private
+    copy only that package links against and never stands in for the target's
+    own stack. Stripping one breaks its package: the frozen Linux binary's
+    self-check found cv2 failing to import without its libdrm-<hash>
+    (opencv-python-headless), and Pillow's _imaging (rapidocr imports PIL) links
+    a libxcb-<hash> the same way."""
+    return os.path.dirname(name.replace("\\", "/")).endswith(".libs")
+
+
 a.binaries = [(name, path, kind) for (name, path, kind) in a.binaries
-              if not os.path.basename(name).startswith(_NEVER_BUNDLE)]
+              if _wheel_vendored(name)
+              or not os.path.basename(name).startswith(_NEVER_BUNDLE)]
 # Belt for the same class: opencv wheels ship their own Qt tree (cv2/qt) that
 # hijacks plugin resolution in the frozen app. The env bans full opencv-python
 # (uv override), but strip any cv2/qt remnant so a transitive reintroduction
