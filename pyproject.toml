@@ -65,7 +65,8 @@ dev = [
     "pytest-benchmark>=4",
 ]
 package = [
-    # Windows one-file exe (CI + local Windows builds): uv sync --group package
+    # The one-dir release build (packaging/ferrodac.spec; CI + local builds): uv sync
+    # --group package
     "pyinstaller>=6",
 ]
 lint = [

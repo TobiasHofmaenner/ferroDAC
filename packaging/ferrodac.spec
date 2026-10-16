@@ -5,9 +5,11 @@
 #     uv sync --locked --group package
 #     uv run pyinstaller packaging/ferrodac.spec
 #
-# Result: dist/ferroDAC.exe  (one-file, windowed, x86-64). Verify it with
-# `dist/ferroDAC.exe --self-check --self-check-out selfcheck.json` (exit 0 = every
-# required check passed; ferrodac/selfcheck.py) — both CI build jobs do.
+# Result: dist/ferroDAC/ — a one-dir app: ferroDAC.exe (windowed, x86-64) plus the
+# _internal/ folder it loads Python, Qt and the data files from (release CI ships the
+# folder as a zip). Verify it with
+# `dist/ferroDAC/ferroDAC.exe --self-check --self-check-out selfcheck.json` (exit 0 =
+# every required check passed; ferrodac/selfcheck.py) — both CI build jobs do.
 #
 # What blocks a build: the local store (zarr + numcodecs), units (pint +
 # uncertainties) and hub networking (grpc + the contract stubs) are REQUIRED — a
@@ -22,6 +24,7 @@
 
 import importlib
 import os
+import re
 import sys
 
 from PyInstaller.utils.hooks import (collect_all, collect_submodules,
@@ -228,21 +231,56 @@ a.binaries = [(name, path, kind) for (name, path, kind) in a.binaries
 a.binaries = [b for b in a.binaries if "cv2/qt" not in b[0].replace("\\", "/")]
 a.datas = [d for d in a.datas if "cv2/qt" not in d[0].replace("\\", "/")]
 
+# Qt files the app never loads (stack-F8): the QML module tree — no QML or Qt Quick
+# is used (the document view is a QWebEngineView widget: it links the Qt Quick
+# libraries, which stay, but imports no QML module) — and every translation that is
+# not English: the UI is English and installs no QTranslator, and QtWebEngine falls
+# back to its en-US.pak for a locale it has no .pak for. The Qt tree is PySide6/ in
+# the Windows wheel and PySide6/Qt/ in the Linux one.
+_ENGLISH = re.compile(r"(?:^|_)en(?:[-_][A-Za-z]+)?\.(?:qm|pak)$")
+
+
+def _unused_qt_file(name):
+    """True for a bundled file under the Qt tree's qml/, or under its translations/
+    unless English (qt_en.qm, qtbase_en.qm, qtwebengine_locales/en-US.pak, ...)."""
+    parts = name.replace("\\", "/").split("/")
+    if parts[0] != "PySide6":
+        return False
+    sub = parts[2:] if parts[1:2] == ["Qt"] else parts[1:]
+    if sub[:1] == ["qml"]:
+        return True
+    return sub[:1] == ["translations"] and not _ENGLISH.search(parts[-1])
+
+
+a.binaries = [b for b in a.binaries if not _unused_qt_file(b[0])]
+a.datas = [d for d in a.datas if not _unused_qt_file(d[0])]
+
 pyz = PYZ(a.pure)
 
+# One-dir build (stack-F8): the EXE holds only the bootloader and the Python code,
+# and COLLECT lays the binaries and data files out beside it in _internal/. A
+# one-file exe carried them all inside itself and extracted the whole ~1 GB payload
+# to a temp dir on every launch.
 exe = EXE(
     pyz,
     a.scripts,
-    a.binaries,
-    a.datas,
     [],
+    exclude_binaries=True,
     name="ferroDAC",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    runtime_tmpdir=None,
     console=False,        # set True for a debug console
     disable_windowed_traceback=False,
     icon=os.path.join(ROOT, "packaging", "app.ico"),
+)
+
+coll = COLLECT(
+    exe,
+    a.binaries,
+    a.datas,
+    strip=False,
+    upx=False,
+    name="ferroDAC",
 )
