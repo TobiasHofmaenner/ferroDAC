@@ -4,7 +4,7 @@
 QT := QT_QPA_PLATFORM=offscreen
 UV := uv run
 
-.PHONY: help sync test test-core test-ui test-int bench run hub hub-lock codegen render
+.PHONY: help sync test test-core test-ui test-int lint lint-baseline bench run hub hub-lock codegen render
 
 help:  ## show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -24,6 +24,20 @@ test-ui:  ## UI smoke tests only (offscreen Qt)
 
 test-int:  ## the real-gRPC end-to-end tests only
 	$(UV) pytest -m integration -ra
+
+# The lint ratchet (tools/lint_ratchet.py): ruff, pyright and broad-except counts per
+# (file, rule) may not grow past tools/baselines/*.json; zero-tolerance codes
+# (undefined names, syntax errors, ...) fail at any count. Runs all three checks
+# even when one fails. `--group lint` adds the pinned ruff + pyright to the env.
+LINT_CHECKS := ruff pyright excepts
+
+lint:  ## lint ratchet: ruff / pyright / broad-except counts must not grow (CI gate)
+	@rc=0; for c in $(LINT_CHECKS); do \
+	  $(UV) --group lint python tools/lint_ratchet.py $$c || rc=1; done; exit $$rc
+
+lint-baseline:  ## re-record the lint baselines after fixing findings (refuses increases)
+	@rc=0; for c in $(LINT_CHECKS); do \
+	  $(UV) --group lint python tools/lint_ratchet.py $$c --update || rc=1; done; exit $$rc
 
 bench:  ## data-plane benchmarks (saves a baseline; --benchmark-compare for diffs)
 	$(UV) pytest benchmarks/ --benchmark-autosave --benchmark-columns=min,median,rounds

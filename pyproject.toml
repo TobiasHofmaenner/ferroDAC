@@ -65,6 +65,14 @@ package = [
     # Windows one-file exe (CI + local Windows builds): uv sync --group package
     "pyinstaller>=6",
 ]
+lint = [
+    # The lint ratchet (tools/lint_ratchet.py, `make lint`, the CI lint job): uv sync
+    # --group lint. EXACT pins: the committed baselines are finding counts, and a
+    # different ruff/pyright version reports different counts. Bump a pin together
+    # with re-recorded baselines (make lint-baseline).
+    "ruff==0.16.10",
+    "pyright==1.1.414",
+]
 
 [tool.uv]
 # An APP run from source (python -m ferrodac), not an installable library:
@@ -92,6 +100,32 @@ filterwarnings = [
     "ignore::RuntimeWarning:asyncio",
     "error::pytest.PytestUnhandledThreadExceptionWarning",
 ]
+
+[tool.ruff]
+# Lint gate: tools/lint_ratchet.py fails CI when a (file, rule) count grows past the
+# committed baseline in tools/baselines/, or on any zero-tolerance finding.
+target-version = "py312"
+extend-exclude = [
+    "web",           # any dir named web: ferrodac/ui/web, the doc-view JS bundle
+    "server/gen",    # generated gRPC contract stubs
+    "prototypes",
+    "build",
+    "dist",
+]
+
+[tool.ruff.lint]
+# F: pyflakes (undefined/unused names); E9: syntax/IO errors; B: bugbear;
+# BLE001/S110/S112: broad and silent exception handlers (ratcheted separately,
+# `lint_ratchet.py excepts`).
+select = ["F", "E9", "B", "BLE001", "S110", "S112"]
+
+[tool.pyright]
+include = ["ferrodac", "server/hub"]
+# the hub imports its generated stubs as `ferrodac_contract` (server/gen) and its
+# own package as `hub` (server/)
+extraPaths = ["server/gen", "server"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
 
 [tool.coverage.run]
 # CI runs the data-plane (-m "not ui") and UI suites as separate `coverage run`

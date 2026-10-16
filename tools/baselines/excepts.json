@@ -1,0 +1,221 @@
+{
+ "conftest.py": {
+  "S110": 2
+ },
+ "ferrodac/__init__.py": {
+  "BLE001": 1
+ },
+ "ferrodac/_qtbinding.py": {
+  "BLE001": 1
+ },
+ "ferrodac/bench.py": {
+  "S110": 2
+ },
+ "ferrodac/core/base.py": {
+  "BLE001": 4,
+  "S110": 4
+ },
+ "ferrodac/core/bus.py": {
+  "S110": 2
+ },
+ "ferrodac/core/connectors.py": {
+  "S110": 1
+ },
+ "ferrodac/core/control.py": {
+  "S110": 1
+ },
+ "ferrodac/core/engine.py": {
+  "BLE001": 2,
+  "S110": 2
+ },
+ "ferrodac/core/identity.py": {
+  "BLE001": 2,
+  "S110": 1
+ },
+ "ferrodac/core/manager.py": {
+  "S110": 3
+ },
+ "ferrodac/core/projects.py": {
+  "BLE001": 7,
+  "S110": 7
+ },
+ "ferrodac/core/registry.py": {
+  "BLE001": 2
+ },
+ "ferrodac/core/serial_connect.py": {
+  "BLE001": 4,
+  "S110": 3
+ },
+ "ferrodac/core/units.py": {
+  "BLE001": 3,
+  "S110": 1
+ },
+ "ferrodac/devices/camera.py": {
+  "BLE001": 4,
+  "S110": 3,
+  "S112": 1
+ },
+ "ferrodac/devices/keithley6221.py": {
+  "BLE001": 5,
+  "S110": 1
+ },
+ "ferrodac/devices/lsa31.py": {
+  "BLE001": 6,
+  "S110": 2
+ },
+ "ferrodac/devices/lsc.py": {
+  "BLE001": 10,
+  "S110": 6
+ },
+ "ferrodac/devices/qms200.py": {
+  "BLE001": 8,
+  "S110": 5
+ },
+ "ferrodac/devices/tpg256a.py": {
+  "BLE001": 11,
+  "S110": 4
+ },
+ "ferrodac/diagnostics.py": {
+  "BLE001": 5,
+  "S110": 3
+ },
+ "ferrodac/net/__init__.py": {
+  "BLE001": 2,
+  "S110": 1
+ },
+ "ferrodac/net/agent.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "ferrodac/net/convert.py": {
+  "BLE001": 1
+ },
+ "ferrodac/net/docs.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "ferrodac/net/localapi.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "ferrodac/net/projects.py": {
+  "BLE001": 2,
+  "S110": 1
+ },
+ "ferrodac/net/prompts.py": {
+  "BLE001": 1
+ },
+ "ferrodac/net/readtier.py": {
+  "S110": 1
+ },
+ "ferrodac/net/session.py": {
+  "BLE001": 2,
+  "S110": 1
+ },
+ "ferrodac/net/sync.py": {
+  "BLE001": 1,
+  "S110": 3
+ },
+ "ferrodac/net/tags.py": {
+  "BLE001": 2,
+  "S110": 1
+ },
+ "ferrodac/net/videosync.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "ferrodac/store/replay.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "ferrodac/store/sync.py": {
+  "S110": 1
+ },
+ "ferrodac/store/writer.py": {
+  "S110": 1
+ },
+ "ferrodac/store/zarrstore.py": {
+  "BLE001": 2,
+  "S110": 2,
+  "S112": 1
+ },
+ "ferrodac/ui/app.py": {
+  "BLE001": 8,
+  "S110": 15
+ },
+ "ferrodac/ui/appcontrol.py": {
+  "S110": 1
+ },
+ "ferrodac/ui/chartfeed.py": {
+  "S110": 1,
+  "S112": 2
+ },
+ "ferrodac/ui/docks.py": {
+  "BLE001": 2,
+  "S110": 1
+ },
+ "ferrodac/ui/docs.py": {
+  "BLE001": 1,
+  "S110": 5
+ },
+ "ferrodac/ui/hubclient.py": {
+  "S110": 1
+ },
+ "ferrodac/ui/logview.py": {
+  "BLE001": 1
+ },
+ "ferrodac/ui/panels.py": {
+  "BLE001": 9,
+  "S110": 5,
+  "S112": 1
+ },
+ "ferrodac/ui/phonepair.py": {
+  "S110": 1
+ },
+ "ferrodac/ui/player.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "ferrodac/ui/timeline.py": {
+  "BLE001": 6,
+  "S110": 5,
+  "S112": 1
+ },
+ "ferrodac/ui/videocapture.py": {
+  "S110": 1
+ },
+ "ferrodac/ui/videopreview.py": {
+  "S110": 1
+ },
+ "ferrodac/ui/workspace.py": {
+  "BLE001": 2,
+  "S110": 2
+ },
+ "ferrodac/vision/ocr.py": {
+  "BLE001": 3
+ },
+ "ferrodac/vision/runner.py": {
+  "BLE001": 1
+ },
+ "server/hub/core.py": {
+  "S110": 2
+ },
+ "server/tests/frames_e2e.py": {
+  "S110": 2
+ },
+ "server/tests/hub_agent_e2e.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "tests/test_lsc.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "tests/test_net_resilience.py": {
+  "BLE001": 1,
+  "S110": 1
+ },
+ "tests/test_vision_runner.py": {
+  "BLE001": 1
+ }
+}

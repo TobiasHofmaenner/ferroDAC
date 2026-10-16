@@ -1,0 +1,330 @@
+{
+ "ferrodac/analysis/cursor.py": {
+  "reportArgumentType": 1
+ },
+ "ferrodac/analysis/deconvolve.py": {
+  "reportArgumentType": 2
+ },
+ "ferrodac/analysis/gas.py": {
+  "reportArgumentType": 1
+ },
+ "ferrodac/analysis/processor.py": {
+  "reportArgumentType": 1
+ },
+ "ferrodac/core/bus.py": {
+  "reportOptionalCall": 1
+ },
+ "ferrodac/core/engine.py": {
+  "reportAttributeAccessIssue": 1,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/core/history.py": {
+  "reportOptionalSubscript": 24
+ },
+ "ferrodac/core/manager.py": {
+  "reportArgumentType": 2,
+  "reportAttributeAccessIssue": 15,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/core/markers.py": {
+  "reportArgumentType": 7,
+  "reportPossiblyUnboundVariable": 2,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/core/projectgit.py": {
+  "reportOptionalOperand": 1
+ },
+ "ferrodac/core/projects.py": {
+  "reportArgumentType": 3,
+  "reportReturnType": 1
+ },
+ "ferrodac/core/trace.py": {
+  "reportAssignmentType": 3,
+  "reportMissingImports": 1
+ },
+ "ferrodac/core/uncertainty.py": {
+  "reportArgumentType": 1
+ },
+ "ferrodac/core/videostore.py": {
+  "reportArgumentType": 3
+ },
+ "ferrodac/devices/camera.py": {
+  "reportArgumentType": 14,
+  "reportAttributeAccessIssue": 6,
+  "reportCallIssue": 5,
+  "reportPossiblyUnboundVariable": 5,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/devices/fake.py": {
+  "reportArgumentType": 2,
+  "reportIncompatibleMethodOverride": 2
+ },
+ "ferrodac/devices/keithley6221.py": {
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 5
+ },
+ "ferrodac/devices/lsa31.py": {
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 12
+ },
+ "ferrodac/devices/lsc.py": {
+  "reportArgumentType": 14,
+  "reportIncompatibleMethodOverride": 2,
+  "reportOptionalMemberAccess": 8
+ },
+ "ferrodac/devices/python_device.py": {
+  "reportArgumentType": 4,
+  "reportIncompatibleMethodOverride": 1,
+  "reportReturnType": 1
+ },
+ "ferrodac/devices/qms200.py": {
+  "reportArgumentType": 10,
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 21,
+  "reportOptionalSubscript": 1
+ },
+ "ferrodac/devices/shelly_cloud.py": {
+  "reportAttributeAccessIssue": 2,
+  "reportIncompatibleMethodOverride": 1
+ },
+ "ferrodac/devices/tpg256a.py": {
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 8
+ },
+ "ferrodac/diagnostics.py": {
+  "reportArgumentType": 1,
+  "reportAttributeAccessIssue": 4
+ },
+ "ferrodac/extensions/manager.py": {
+  "reportArgumentType": 4
+ },
+ "ferrodac/net/agent.py": {
+  "reportAttributeAccessIssue": 25,
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 3
+ },
+ "ferrodac/net/backup.py": {
+  "reportAttributeAccessIssue": 4,
+  "reportPossiblyUnboundVariable": 5
+ },
+ "ferrodac/net/companion.py": {
+  "reportAttributeAccessIssue": 1,
+  "reportOptionalMemberAccess": 2
+ },
+ "ferrodac/net/convert.py": {
+  "reportArgumentType": 4,
+  "reportAttributeAccessIssue": 54
+ },
+ "ferrodac/net/docs.py": {
+  "reportAttributeAccessIssue": 14,
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 2
+ },
+ "ferrodac/net/gitcred.py": {
+  "reportAttributeAccessIssue": 1
+ },
+ "ferrodac/net/localapi.py": {
+  "reportAttributeAccessIssue": 1,
+  "reportOptionalMemberAccess": 2
+ },
+ "ferrodac/net/projects.py": {
+  "reportAttributeAccessIssue": 4,
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 3
+ },
+ "ferrodac/net/prompts.py": {
+  "reportAttributeAccessIssue": 4,
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 2
+ },
+ "ferrodac/net/readtier.py": {
+  "reportAttributeAccessIssue": 7,
+  "reportPossiblyUnboundVariable": 7
+ },
+ "ferrodac/net/session.py": {
+  "reportOptionalMemberAccess": 6
+ },
+ "ferrodac/net/sync.py": {
+  "reportAttributeAccessIssue": 3,
+  "reportOptionalMemberAccess": 2,
+  "reportPossiblyUnboundVariable": 11
+ },
+ "ferrodac/net/tags.py": {
+  "reportAttributeAccessIssue": 4,
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 3
+ },
+ "ferrodac/net/videosync.py": {
+  "reportAttributeAccessIssue": 8,
+  "reportOptionalMemberAccess": 1,
+  "reportPossiblyUnboundVariable": 11
+ },
+ "ferrodac/net/viewer.py": {
+  "reportAttributeAccessIssue": 9,
+  "reportIncompatibleMethodOverride": 1,
+  "reportOptionalMemberAccess": 1
+ },
+ "ferrodac/plugin/__init__.py": {
+  "reportUnsupportedDunderAll": 4
+ },
+ "ferrodac/store/export.py": {
+  "reportArgumentType": 3
+ },
+ "ferrodac/store/prefetcher.py": {
+  "reportOptionalMemberAccess": 5
+ },
+ "ferrodac/store/replay.py": {
+  "reportArgumentType": 2,
+  "reportOptionalMemberAccess": 1,
+  "reportOptionalSubscript": 2
+ },
+ "ferrodac/store/replay_selftest.py": {
+  "reportArgumentType": 1,
+  "reportSelfClsParameterName": 3
+ },
+ "ferrodac/store/resolver.py": {
+  "reportArgumentType": 5
+ },
+ "ferrodac/store/sync_selftest.py": {
+  "reportArgumentType": 1,
+  "reportAttributeAccessIssue": 8
+ },
+ "ferrodac/store/zarrstore.py": {
+  "reportArgumentType": 69,
+  "reportAttributeAccessIssue": 130,
+  "reportCallIssue": 14,
+  "reportGeneralTypeIssues": 21,
+  "reportIndexIssue": 41,
+  "reportOptionalIterable": 7,
+  "reportOptionalSubscript": 1,
+  "reportReturnType": 1
+ },
+ "ferrodac/ui/app.py": {
+  "reportArgumentType": 23,
+  "reportAttributeAccessIssue": 58,
+  "reportCallIssue": 1,
+  "reportOptionalMemberAccess": 33,
+  "reportPrivateImportUsage": 1,
+  "reportReturnType": 1
+ },
+ "ferrodac/ui/benchmark.py": {
+  "reportAttributeAccessIssue": 3,
+  "reportPrivateImportUsage": 3
+ },
+ "ferrodac/ui/chartfeed.py": {
+  "reportArgumentType": 1
+ },
+ "ferrodac/ui/connections.py": {
+  "reportAttributeAccessIssue": 2
+ },
+ "ferrodac/ui/device_config.py": {
+  "reportAttributeAccessIssue": 1
+ },
+ "ferrodac/ui/docks.py": {
+  "reportArgumentType": 8,
+  "reportAttributeAccessIssue": 110,
+  "reportOptionalCall": 6,
+  "reportOptionalMemberAccess": 3,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/ui/docs.py": {
+  "reportArgumentType": 1,
+  "reportAttributeAccessIssue": 8,
+  "reportOptionalMemberAccess": 1,
+  "reportPrivateImportUsage": 3
+ },
+ "ferrodac/ui/extensions_view.py": {
+  "reportAttributeAccessIssue": 14
+ },
+ "ferrodac/ui/history_view.py": {
+  "reportAttributeAccessIssue": 1
+ },
+ "ferrodac/ui/hubclient.py": {
+  "reportArgumentType": 3,
+  "reportAttributeAccessIssue": 17,
+  "reportIncompatibleMethodOverride": 2,
+  "reportOptionalMemberAccess": 1,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/ui/interactions.py": {
+  "reportAttributeAccessIssue": 4,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/ui/logview.py": {
+  "reportAttributeAccessIssue": 2
+ },
+ "ferrodac/ui/panels.py": {
+  "reportArgumentType": 9,
+  "reportAttributeAccessIssue": 42,
+  "reportCallIssue": 11,
+  "reportIncompatibleMethodOverride": 9,
+  "reportOptionalMemberAccess": 18
+ },
+ "ferrodac/ui/phonepair.py": {
+  "reportArgumentType": 1,
+  "reportAttributeAccessIssue": 5,
+  "reportCallIssue": 1
+ },
+ "ferrodac/ui/player.py": {
+  "reportCallIssue": 5
+ },
+ "ferrodac/ui/plotrender.py": {
+  "reportAttributeAccessIssue": 3
+ },
+ "ferrodac/ui/tasks.py": {
+  "reportAttributeAccessIssue": 5,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/ui/timeline.py": {
+  "reportArgumentType": 6,
+  "reportAttributeAccessIssue": 28,
+  "reportCallIssue": 13,
+  "reportOperatorIssue": 12,
+  "reportOptionalMemberAccess": 14,
+  "reportOptionalSubscript": 2,
+  "reportPrivateImportUsage": 3
+ },
+ "ferrodac/ui/videocapture.py": {
+  "reportArgumentType": 1
+ },
+ "ferrodac/ui/videocleanup.py": {
+  "reportOptionalMemberAccess": 1
+ },
+ "ferrodac/ui/widget.py": {
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/ui/workspace.py": {
+  "reportArgumentType": 9,
+  "reportAttributeAccessIssue": 17,
+  "reportPrivateImportUsage": 1
+ },
+ "ferrodac/vision/detector.py": {
+  "reportArgumentType": 2,
+  "reportAttributeAccessIssue": 2
+ },
+ "ferrodac/vision/ocr.py": {
+  "reportOptionalIterable": 1,
+  "reportOptionalMemberAccess": 40
+ },
+ "server/hub/backup.py": {
+  "reportArgumentType": 1
+ },
+ "server/hub/core.py": {
+  "reportArgumentType": 1,
+  "reportAttributeAccessIssue": 83,
+  "reportReturnType": 2
+ },
+ "server/hub/gitea.py": {
+  "reportArgumentType": 1
+ },
+ "server/hub/main.py": {
+  "reportArgumentType": 1,
+  "reportAttributeAccessIssue": 6
+ },
+ "server/hub/service.py": {
+  "reportAttributeAccessIssue": 61,
+  "reportGeneralTypeIssues": 2,
+  "reportOptionalMemberAccess": 2,
+  "reportPossiblyUnboundVariable": 2
+ }
+}

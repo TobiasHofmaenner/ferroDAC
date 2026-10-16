@@ -1,8 +1,9 @@
 name: Tests
 
 # Runs the pytest suite on every push / PR so a data-plane or UI-wiring
-# regression can't reach the Windows build (or the lab) silently, and checks
-# that the committed web bundle is exactly what its sources + lockfile build.
+# regression can't reach the Windows build (or the lab) silently, gates lint
+# findings with a per-(file, rule) count ratchet, and checks that the committed
+# web bundle is exactly what its sources + lockfile build.
 # The Linux test jobs run under coverage (the data-plane job with its own floor)
 # and a coverage job enforces a floor on their combined data.
 # All test jobs install the SAME locked environment (uv sync ← pyproject + uv.lock;
@@ -139,6 +140,33 @@ jobs:
         run: |
           uv run --no-sync coverage combine coverage-data
           uv run --no-sync coverage report --fail-under=72
+
+  lint:
+    # The lint ratchet (tools/lint_ratchet.py): ruff, pyright and broad-except
+    # finding counts per (file, rule) may not grow past the committed baselines in
+    # tools/baselines/, and zero-tolerance codes (undefined names, redefinitions,
+    # syntax errors) fail at any count. pyright resolves imports against the
+    # locked environment, hence the full sync; its pip wrapper fetches the pinned
+    # pyright npm package on first run. Every check runs even if an earlier one fails.
+    name: lint ratchet (ruff, pyright, excepts)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
+        with:
+          version: "0.11.24"
+          enable-cache: true
+      - name: Install locked environment + lint group
+        run: uv sync --locked --group lint
+      - name: ruff ratchet
+        run: uv run --no-sync python tools/lint_ratchet.py ruff
+      - name: pyright ratchet
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync python tools/lint_ratchet.py pyright
+      - name: broad-except ratchet
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync python tools/lint_ratchet.py excepts
 
   web-bundle:
     # The in-app doc-view bundle (ferrodac/ui/web/dist) is committed and shipped
