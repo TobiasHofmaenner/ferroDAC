@@ -1,15 +1,22 @@
 name: Build Release Binaries
 
 # Builds the one-file binaries — a Windows x86-64 .exe (PyInstaller cannot
-# cross-compile, hence one job per OS) and a Linux x86-64 binary — and
-# publishes both as GitHub Release assets. Both install the SAME locked
-# environment (uv sync ← pyproject + uv.lock), so a release ships exactly the
-# dependency set the test suite ran against.
-# Each job runs the frozen binary's own --self-check (ferrodac/selfcheck.py) before
-# the binary is uploaded or published: a failed required check fails the release,
-# and selfcheck.json is uploaded either way.
-# Triggers on tag pushes like v1.0.0 (a -rc suffix marks the release as a
-# prerelease); also runnable manually.
+# cross-compile, hence one job per OS) and a Linux x86-64 binary — and, for a tag,
+# publishes both as GitHub Release assets.
+# Gate: the `tests` job runs the WHOLE test workflow (tests.yml, via workflow_call)
+# on this commit first, and neither build starts unless every one of its jobs
+# passed — on a tag push and on a manual run alike.
+# Both builds install the SAME locked environment as the tests (uv sync --locked ←
+# pyproject + uv.lock; --locked fails on a stale lockfile instead of re-resolving),
+# so a release ships exactly the dependency set the test suite ran against.
+# Each build job runs the frozen binary's own --self-check (ferrodac/selfcheck.py)
+# before the binary is uploaded as a workflow artifact: a failed required check
+# fails the build (and so the release), and selfcheck.json is uploaded either way.
+# Publishing happens once, in the `release` job: only for a v* tag, only after both
+# builds passed, from their uploaded artifacts (a -rc suffix marks the release as a
+# prerelease). It is the only job with a write token; everything else runs with
+# contents: read. A manual run on a branch tests and builds but publishes nothing.
+# Triggers on tag pushes like v1.0.0; also runnable manually.
 # Every action is pinned to a commit SHA (tag in the trailing comment; Dependabot
 # bumps both, see .github/dependabot.yml) and setup-uv pins the uv version too.
 
@@ -19,14 +26,20 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write        # needed to create the Release and upload the assets
+  contents: read         # the release job alone raises this to write
 
 env:
   # Run the JS actions on Node 24 instead of the deprecated Node 20 runtime.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
+  tests:
+    # The whole test workflow on this very commit (a tag push never triggers
+    # tests.yml by itself). A failure in ANY of its jobs blocks both builds.
+    uses: ./.github/workflows/tests.yml
+
   build-windows:
+    needs: tests
     # Pinned (not windows-latest) for reproducibility; latest is migrating here.
     runs-on: windows-2025
     steps:
@@ -56,7 +69,7 @@ jobs:
           echo "VERSION=$V" >> "$GITHUB_ENV"
 
       - name: Install locked environment (+ PyInstaller)
-        run: uv sync --group package
+        run: uv sync --locked --group package
 
       - name: Build EXE
         shell: bash
@@ -112,15 +125,8 @@ jobs:
           name: ferroDAC-${{ env.VERSION }}-windows-x64
           path: dist/ferroDAC-*.exe
 
-      - name: Publish to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
-        with:
-          files: dist/ferroDAC-*.exe
-          generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-rc') }}
-
   build-linux:
+    needs: tests
     # Built on the OLDEST supported LTS: a PyInstaller binary inherits the
     # builder's glibc floor, so 22.04 keeps it runnable on 22.04-and-newer.
     runs-on: ubuntu-22.04
@@ -160,7 +166,7 @@ jobs:
           echo "VERSION=$V" >> "$GITHUB_ENV"
 
       - name: Install locked environment (+ PyInstaller)
-        run: uv sync --group package
+        run: uv sync --locked --group package
 
       - name: Build binary
         env:
@@ -211,9 +217,31 @@ jobs:
           name: ferroDAC-${{ env.VERSION }}-linux-x64
           path: dist/ferroDAC-*-linux-x64
 
-      - name: Publish to Release
-        if: startsWith(github.ref, 'refs/tags/')
+  release:
+    # The only writer: creates the Release once and attaches both binaries, as
+    # built and self-checked above. Runs for a v* tag only (the version stamp uses
+    # the tag name only for refs/tags/v*, so a release never ships a git-describe
+    # version), and only after both builds, and so the tests, passed.
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # create the Release and upload its assets
+    steps:
+      - name: Download the built binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          pattern: ferroDAC-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the Release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
         with:
-          files: dist/ferroDAC-*-linux-x64
+          files: |
+            dist/ferroDAC-*-windows-x64.exe
+            dist/ferroDAC-*-linux-x64
+          fail_on_unmatched_files: true
+          generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') }}
