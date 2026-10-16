@@ -6,19 +6,24 @@ name: Tests
 # web bundle is exactly what its sources + lockfile build.
 # The Linux test jobs run under coverage (the data-plane job with its own floor)
 # and a coverage job enforces a floor on their combined data.
-# All test jobs install the SAME locked environment (uv sync ← pyproject + uv.lock;
-# the combined-coverage job only its locked dev group);
-# the dep lists used to be hand-copied per job and had already drifted.
+# All test jobs install the SAME locked environment (uv sync --locked ← pyproject +
+# uv.lock; the combined-coverage job only its locked dev group): --locked fails the
+# job on a uv.lock that no longer matches pyproject instead of silently
+# re-resolving. The dep lists used to be hand-copied per job and had already drifted.
 # Every action is pinned to a commit SHA (tag in the trailing comment; Dependabot
 # bumps both, see .github/dependabot.yml) and setup-uv pins the uv version too.
 # The hub does NOT run in that environment: the hub-image job builds its Docker
 # image and runs smoke tests on the image's own interpreter and libraries.
+# build.yml calls this whole workflow (workflow_call) as its `tests` job: a release
+# tag is not a branch push, so that call is what tests the tagged commit, and no
+# binary is built unless every job here passed.
 
 on:
   push:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -50,7 +55,7 @@ jobs:
           version: "0.11.24"
           enable-cache: true
       - name: Install locked environment
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
       - name: Run data-plane + gRPC suite (under coverage)
         run: uv run coverage run -m pytest -m "not ui" -ra
       - name: Upload data-plane coverage data
@@ -82,7 +87,7 @@ jobs:
           version: "0.11.24"
           enable-cache: true
       - name: Install locked environment
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
       - name: Run data-plane suite (store/path layer; gRPC e2e covered on Linux)
         run: uv run pytest -m "not ui and not integration" -ra
 
@@ -103,7 +108,7 @@ jobs:
           version: "0.11.24"
           enable-cache: true
       - name: Install locked environment
-        run: uv sync --group dev
+        run: uv sync --locked --group dev
       - name: Run UI smoke tests (under coverage)
         env:
           QT_QPA_PLATFORM: offscreen
@@ -130,7 +135,7 @@ jobs:
           version: "0.11.24"
           enable-cache: true
       - name: Install the locked dev group only (coverage)
-        run: uv sync --only-group dev
+        run: uv sync --locked --only-group dev
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
           pattern: coverage-*
