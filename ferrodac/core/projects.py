@@ -20,6 +20,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from .errors import report
 from .wirecheck import contained, is_safe_id
 
 PROJECT_VERSION = 1
@@ -588,8 +589,9 @@ class ProjectManager:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(reg, fh, indent=2)
             os.replace(tmp, self.registry_path)      # atomic
-        except Exception:
-            pass
+        except Exception:                            # noqa: BLE001 — kept in memory
+            report(logging.getLogger("ferrodac"), "project registry save",
+                   key=self.registry_path)
 
     reload = _load_registry                          # re-read the registry from disk
 

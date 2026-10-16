@@ -1540,3 +1540,37 @@ def test_doc_link_not_followed_while_collaborating(qapp, tmp_path, monkeypatch):
     finally:
         dv._stop_collab()
         dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_failed_save_is_reported_and_shown(qapp, tmp_path, caplog):
+    """A save that cannot be written is reported (WARNING with the traceback, R1)
+    and shown in the header until a save lands again; a failing post-save hook is
+    reported while the save itself stands (exception policy, quality-F11)."""
+    import logging
+    from ferrodac.ui.docs import DocServices, DocView
+
+    def hook():
+        raise RuntimeError("commit hook broke")
+
+    p = tmp_path / "README.md"
+    p.write_text("# original\n", encoding="utf-8")
+    dv = DocView(DocServices(saved=hook))
+    try:
+        dv.open(str(p))
+        (tmp_path / "README.md.tmp").mkdir()       # the temp file cannot be created
+        with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"):
+            dv._write("# lost\n")
+        assert p.read_text(encoding="utf-8") == "# original\n"
+        assert "NOT saved" in dv._title.text()
+        recs = [r for r in caplog.records if "document save" in r.getMessage()]
+        assert recs and recs[0].exc_info is not None and str(p) in recs[0].getMessage()
+        (tmp_path / "README.md.tmp").rmdir()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"):
+            dv._write("# saved\n")
+        assert p.read_text(encoding="utf-8") == "# saved\n"   # the hook failing
+        assert dv._title.text() == "README.md"                # does not undo it
+        assert any("post-save hook" in r.getMessage() for r in caplog.records)
+    finally:
+        dv.deleteLater()

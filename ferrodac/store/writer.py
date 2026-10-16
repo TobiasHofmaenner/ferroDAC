@@ -66,6 +66,7 @@ from collections import deque
 
 import numpy as np
 
+from ..core.errors import report
 from ..core.reading import scalar_value
 from ..core.trace import Trace
 
@@ -200,10 +201,11 @@ class StoreWriter:
         device in this process diffs against the snapshot the store already holds
         (an earlier launch's), so a restart logs only the fields that changed since;
         a device the store has never seen logs every field. Best-effort: a
-        persistence hiccup must never break acquisition. Skips non-device keys
-        (virtual/derived/ui) — their prefix isn't a known device."""
+        persistence hiccup must never break acquisition; it is reported
+        (rate-limited, per device) and retried at the device's next flush. Skips
+        non-device keys (virtual/derived/ui) — their prefix isn't a known device."""
+        did = str(key).split("/", 1)[0]
         try:
-            did = key.split("/", 1)[0]
             rec = self._device_records.get(did)
             if not rec:
                 return
@@ -222,7 +224,7 @@ class StoreWriter:
                     self.store.emit_device_meta(did, float(t), f, v)
             self._device_written[did] = rec_n
         except Exception:                            # noqa: BLE001 — never block writes
-            pass
+            report(log, "device provenance capture", key=did)
 
     # -- lifecycle -----------------------------------------------------------
     def attach(self, engine) -> None:

@@ -27,17 +27,21 @@ test-int:  ## the real-gRPC end-to-end tests only
 
 # The lint ratchet (tools/lint_ratchet.py): ruff, pyright and broad-except counts per
 # (file, rule) may not grow past tools/baselines/*.json; zero-tolerance codes
-# (undefined names, syntax errors, ...) fail at any count. Runs all three checks
-# even when one fails. `--group lint` adds the pinned ruff + pyright to the env.
+# (undefined names, syntax errors, ...) fail at any count. Then tools/check_excepts.py:
+# no new silent broad `except` in the exception policy's scope (ferrodac/core/errors.py)
+# past tools/baselines/silent_excepts.json. Runs every check even when one fails.
+# `--group lint` adds the pinned ruff + pyright to the env.
 LINT_CHECKS := ruff pyright excepts
 
 lint:  ## lint ratchet: ruff / pyright / broad-except counts must not grow (CI gate)
 	@rc=0; for c in $(LINT_CHECKS); do \
-	  $(UV) --group lint python tools/lint_ratchet.py $$c || rc=1; done; exit $$rc
+	  $(UV) --group lint python tools/lint_ratchet.py $$c || rc=1; done; \
+	$(UV) python tools/check_excepts.py || rc=1; exit $$rc
 
 lint-baseline:  ## re-record the lint baselines after fixing findings (refuses increases)
 	@rc=0; for c in $(LINT_CHECKS); do \
-	  $(UV) --group lint python tools/lint_ratchet.py $$c --update || rc=1; done; exit $$rc
+	  $(UV) --group lint python tools/lint_ratchet.py $$c --update || rc=1; done; \
+	$(UV) python tools/check_excepts.py --update || rc=1; exit $$rc
 
 bench:  ## data-plane benchmarks (saves a baseline; --benchmark-compare for diffs)
 	$(UV) pytest benchmarks/ --benchmark-autosave --benchmark-columns=min,median,rounds

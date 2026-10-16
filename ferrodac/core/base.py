@@ -24,15 +24,23 @@ third-party author wouldn't know to do):
     timestamp per driver.
   * Serial drivers additionally share ONE cross-driver port registry
     (core.serial_arbiter) so two drivers can't grab the same physical port.
+
+A ``_read`` that raises never ends the poll loop: that source's reading for the
+cycle is NaN with status 1, and the failure is reported to the log (rate-limited
+per source, ``errors.report``). It is also named in ``last_error`` until that
+source reads again, unless ``last_error`` already holds an error set elsewhere
+(a connect or link error, a driver's own message), which it never replaces.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import replace
 from typing import Optional, Sequence
 
+from .errors import report
 from .reading import Reading
 from .sinkvalue import coerce_sink_value
 from .identity import Fingerprint
@@ -49,6 +57,8 @@ from .device import (
     Source,
     Status,
 )
+
+log = logging.getLogger(__name__)
 
 
 class _NullGuard:
@@ -509,6 +519,7 @@ class BaseDevice(Device):
                 pass
 
     def _poll_loop(self) -> None:
+        read_errors: dict = {}                  # source id -> its failed read's message
         while self._streaming:
             cycle = time.monotonic()
             now = time.time()
@@ -517,8 +528,17 @@ class BaseDevice(Device):
                 try:
                     with self._guard():         # serialized with writes/reconnect
                         value, status = self._read(src)
-                except Exception:
+                except Exception as exc:        # noqa: BLE001 — a NaN reading, reported
                     value, status = float("nan"), 1
+                    report(log, "poll read", key=f"{self._instance_id}/{src.id}")
+                    msg = f"read {src.id}: {type(exc).__name__}: {exc}"
+                    if self._last_error is None or self._last_error in read_errors.values():
+                        self._last_error = msg  # never over an error set elsewhere
+                    read_errors[src.id] = msg
+                else:
+                    err = read_errors.pop(src.id, None)
+                    if err is not None and self._last_error == err:   # it reads again
+                        self._last_error = next(iter(read_errors.values()), None)
                 if emit is not None:
                     emit(Reading(self.data_id, src.id, now, value, status))
             self._supervise()                   # auto-reconnect a dropped link (opt-in, §21.1)

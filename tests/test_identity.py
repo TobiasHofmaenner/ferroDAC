@@ -12,6 +12,7 @@ gets its own uuid (a port-scoped fingerprint), and a driver's legacy hardware id
 (the camera's truncated one) is re-keyed to the new id, keeping its uuid.
 """
 import json
+import logging
 import time
 
 from ferrodac.core.base import BaseDevice
@@ -377,3 +378,20 @@ def test_camera_hardware_id_not_truncated():
     short = CameraDevice(None, [], "cam:/dev/video0", "Cam")
     assert short.describe().hardware_id == "/dev/video0"
     assert short.legacy_hardware_ids == ()
+
+
+def test_corrupt_registry_is_quarantined(tmp_path, caplog):
+    """An unreadable registry.json is moved aside (registry.json.corrupt-*) and
+    logged as an ERROR before the registry starts empty, so the first save
+    cannot overwrite the only copy of the uuid mapping."""
+    path = tmp_path / "registry.json"
+    path.write_text("{not json")
+    with caplog.at_level(logging.ERROR, logger="ferrodac.core.identity"):
+        reg = DeviceRegistry(str(path))
+    assert reg.uuid_for(FP) is None and not reg.known("u1")
+    assert any(r.levelno == logging.ERROR and r.exc_info for r in caplog.records)
+    aside = [p for p in tmp_path.iterdir() if p.name.startswith("registry.json.corrupt-")]
+    assert len(aside) == 1 and aside[0].read_text() == "{not json"
+    assert not path.exists()
+    reg.register(FP)                             # a save now writes a fresh file
+    assert path.exists() and aside[0].read_text() == "{not json"

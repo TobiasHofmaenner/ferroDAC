@@ -36,11 +36,16 @@ changes how it builds a hardware id names its old ids (``legacy_hardware_ids``) 
 from __future__ import annotations
 
 import json
+import logging
 import os
 import threading
 import uuid as _uuid
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional
+
+from .errors import quarantine, report
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -58,7 +63,15 @@ class DeviceRegistry:
     """Persistent ``uuid ↔ fingerprint`` map, plus foreign-uuid aliases (see
     :meth:`adopt`) and per-machine device names (see :meth:`set_friendly`).
     ``path=None`` keeps it in-memory. Mutations and saves hold a lock: a rename can
-    arrive on a control-plane worker thread (``DeviceManager.rename_sync``)."""
+    arrive on a control-plane worker thread (``DeviceManager.rename_sync``).
+
+    An unreadable registry file is logged as an ERROR and moved aside to
+    ``<path>.corrupt-<UTC stamp>`` (``errors.quarantine``) before the registry
+    starts empty: devices are then onboarded under new uuids, but the old mapping
+    stays there for recovery instead of being overwritten by the next save (only
+    if the rename itself fails, which the ERROR says, does the file stay in
+    place). A failed save is reported to the log (rate-limited); the registry
+    stays in memory."""
 
     def __init__(self, path: Optional[str] = None):
         self.path = path
@@ -202,7 +215,12 @@ class DeviceRegistry:
                 alias: local for alias, local in dict(data.get("aliases", {})).items()
                 if local in self._by_uuid
             }
-        except Exception:
+        except Exception:                           # noqa: BLE001 — logged, quarantined
+            moved = quarantine(self.path)
+            log.error("device registry %s is unreadable; %s; starting with an empty "
+                      "registry (devices get new uuids)", self.path,
+                      f"moved aside to {moved}" if moved else "it could not be moved aside",
+                      exc_info=True)
             self._by_uuid, self._by_fp, self._aliases = {}, {}, {}
 
     def _save(self) -> None:
@@ -216,5 +234,5 @@ class DeviceRegistry:
                     json.dump({"version": 1, "devices": self._by_uuid,
                                "aliases": self._aliases}, fh, indent=2)
                 os.replace(tmp, self.path)
-            except Exception:
-                pass
+            except Exception:                       # noqa: BLE001 — kept in memory
+                report(log, "device registry save", key=self.path)

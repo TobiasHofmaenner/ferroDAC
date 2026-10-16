@@ -41,6 +41,7 @@ import logging
 
 import numpy as np
 
+from ..core.errors import report
 from .zarrstore import ChunkRejected, OffsetMismatch
 
 log = logging.getLogger(__name__)
@@ -158,15 +159,15 @@ class SyncEngine:
         # (coverage() still gap-splits a dirty epoch). A transport that can rebuild
         # it offers finalize(): only the in-process LocalTransport does. The gRPC
         # transport has none: a hub finalizes the epochs synced to it on its own
-        # (server/hub/rollups.py, RollupScheduler). Best-effort (never fails a
-        # sync) and skipped on a stopped pass.
+        # (server/hub/rollups.py, RollupScheduler). Best-effort (a failure is
+        # reported, never fails a sync) and skipped on a stopped pass.
         finalize = getattr(self.transport, "finalize", None)
         if finalize is not None and not rep["stopped"]:
             for source, epoch in touched:
                 try:
                     finalize(source, epoch)
                 except Exception:                    # noqa: BLE001 — never fail a sync on this
-                    pass
+                    report(log, "sync finalize", key=f"{source}/{epoch}")
         return rep["sent"]
 
     def _row_step(self, source, epoch, i, n_local) -> int:

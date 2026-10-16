@@ -28,6 +28,7 @@ import time
 
 import numpy as np
 
+from ..core.errors import report
 from . import GRPC_AVAILABLE
 
 log = logging.getLogger("ferrodac.readtier")
@@ -196,8 +197,8 @@ class HubReadTier:
                                 max_points=int(max_points), token=self.token),
                 timeout=self.timeout)
             return np.asarray(resp.x, dtype="f8"), np.asarray(resp.y, dtype="f8")
-        except Exception as exc:                     # noqa: BLE001
-            log.debug("hub query(%s) failed: %s", series, exc)
+        except Exception:                            # noqa: BLE001 — empty, reported
+            report(log, "hub query", key=str(series))
             return np.array([]), np.array([])
 
     # -- extras the resolver/replay can use ----------------------------------
@@ -353,8 +354,8 @@ class HubReadTier:
             srcs = [(s.key, s.name, s.unit, s.dtype) for s in resp.sources]
             self._dtypes = {k: dt for k, _n, _u, dt in srcs}   # refresh dtype cache
             return srcs
-        except Exception as exc:                     # noqa: BLE001
-            log.debug("hub ListSources failed: %s", exc)
+        except Exception:                            # noqa: BLE001 — empty, reported
+            report(log, "hub ListSources")
             return []
 
     def source_dtype(self, series) -> str:
