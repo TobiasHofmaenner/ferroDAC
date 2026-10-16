@@ -395,3 +395,23 @@ def test_corrupt_registry_is_quarantined(tmp_path, caplog):
     assert not path.exists()
     reg.register(FP)                             # a save now writes a fresh file
     assert path.exists() and aside[0].read_text() == "{not json"
+
+
+def test_unmovable_corrupt_registry_is_never_saved_over(tmp_path, caplog, monkeypatch):
+    """When an unreadable registry.json cannot be moved aside it stays at its
+    path, so saves are off for the session: a register()/adopt()/set_friendly()
+    keeps working in memory but never overwrites the only copy."""
+    import ferrodac.core.identity as identity
+    monkeypatch.setattr(identity, "quarantine", lambda path: None)
+    path = tmp_path / "registry.json"
+    path.write_text("{not json")
+    with caplog.at_level(logging.ERROR, logger="ferrodac.core.identity"):
+        reg = DeviceRegistry(str(path))
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert errors and "saves are off" in errors[0].getMessage()
+    uid = reg.register(FP, friendly="PSU")
+    reg.set_friendly(uid, "renamed")
+    reg.adopt("foreign", Fingerprint("fake.psu", "OTHER"))
+    assert reg.uuid_for(FP) == uid and reg.known("foreign")   # in memory
+    assert path.read_text() == "{not json"
+    assert not (tmp_path / "registry.json.tmp").exists()

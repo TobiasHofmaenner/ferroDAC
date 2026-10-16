@@ -288,7 +288,7 @@ def test_poll_read_failure_is_reported_rate_limited(caplog):
     assert len(got) == 10
     assert all(math.isnan(r.value) and r.status == 1 for r in got)
     warns = [r for r in caplog.records if r.levelno >= logging.WARNING]
-    assert 1 <= len(warns) <= 3
+    assert len(warns) == 3
     assert "pollfail:1/ch" in warns[0].getMessage() and warns[0].exc_info is not None
     assert "OSError" in dev._last_error and "gauge unplugged" in dev._last_error
     assert "OSError" in (dev.describe().last_error or "")

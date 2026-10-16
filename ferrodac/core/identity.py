@@ -68,10 +68,11 @@ class DeviceRegistry:
     An unreadable registry file is logged as an ERROR and moved aside to
     ``<path>.corrupt-<UTC stamp>`` (``errors.quarantine``) before the registry
     starts empty: devices are then onboarded under new uuids, but the old mapping
-    stays there for recovery instead of being overwritten by the next save (only
-    if the rename itself fails, which the ERROR says, does the file stay in
-    place). A failed save is reported to the log (rate-limited); the registry
-    stays in memory."""
+    stays there for recovery instead of being overwritten by the next save. If
+    the rename itself fails, the file stays at ``path`` and saves are off for the
+    rest of the session (the ERROR says so): the registry then lives in memory
+    only, so no save overwrites that only copy. A failed save is reported to the
+    log (rate-limited); the registry stays in memory."""
 
     def __init__(self, path: Optional[str] = None):
         self.path = path
@@ -79,6 +80,7 @@ class DeviceRegistry:
         self._by_uuid: dict[str, dict] = {}      # uuid -> record
         self._by_fp: dict[str, str] = {}         # fingerprint.key -> uuid
         self._aliases: dict[str, str] = {}       # foreign uuid -> local uuid
+        self._save_blocked = False   # unreadable file could not be moved: never save over it
         self._load()
 
     # -- lookups -------------------------------------------------------------
@@ -217,14 +219,20 @@ class DeviceRegistry:
             }
         except Exception:                           # noqa: BLE001 — logged, quarantined
             moved = quarantine(self.path)
+            if moved:
+                note = f"moved aside to {moved}"
+            elif os.path.exists(self.path):
+                self._save_blocked = True           # it stays at `path`: never save over it
+                note = ("it could not be moved aside; registry saves are off this "
+                        "session so it is not overwritten")
+            else:
+                note = "it no longer exists"
             log.error("device registry %s is unreadable; %s; starting with an empty "
-                      "registry (devices get new uuids)", self.path,
-                      f"moved aside to {moved}" if moved else "it could not be moved aside",
-                      exc_info=True)
+                      "registry (devices get new uuids)", self.path, note, exc_info=True)
             self._by_uuid, self._by_fp, self._aliases = {}, {}, {}
 
     def _save(self) -> None:
-        if not self.path:
+        if not self.path or self._save_blocked:
             return
         with self._lock:
             try:

@@ -73,6 +73,14 @@ def counts() -> dict[str, int]:
         return dict(_counts)
 
 
+def _reset_counts() -> None:
+    """Test-only: forget every :func:`report` count, so a test's first failure is
+    logged whatever ran earlier in the process (``tests/conftest.py`` calls it
+    before each test)."""
+    with _lock:
+        _counts.clear()
+
+
 def quarantine(path: str) -> str | None:
     """Rename the unreadable state file ``path`` to
     ``<path>.corrupt-<UTC YYYYmmddTHHMMSSZ>`` (suffixed ``-1``, ``-2``… when that
