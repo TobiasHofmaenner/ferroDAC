@@ -28,6 +28,7 @@ import subprocess
 import time
 import uuid
 
+from .proc import run_hidden
 from .wirecheck import check_remote_url
 
 log = logging.getLogger(__name__)
@@ -135,10 +136,11 @@ class ProjectRepo:
         # Output is decoded with the locale encoding unless `encoding`/`errors` say
         # otherwise (the ANSI code page in the Windows build, which runs without UTF-8
         # mode); a caller that hands paths git printed back to git passes UTF-8.
+        # run_hidden: no console window flashes up per git in the windowed build.
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
-        return subprocess.run(["git", "-C", self.path, *args], check=check,
-                              capture_output=True, text=True, encoding=encoding,
-                              errors=errors, env=env, timeout=timeout)
+        return run_hidden(["git", "-C", self.path, *args], check=check,
+                          capture_output=True, text=True, encoding=encoding,
+                          errors=errors, env=env, timeout=timeout)
 
     def is_repo(self) -> bool:
         return os.path.isdir(os.path.join(self.path, ".git"))
@@ -472,8 +474,8 @@ class ProjectRepo:
         url = check_remote_url(strip_credentials(url), allow_local=allow_local)
         cargs, cenv = _credential_helper(cred)
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **cenv}
-        r = subprocess.run(["git", *cargs, "clone", "--", url, dest],
-                           capture_output=True, text=True, env=env, timeout=300)
+        r = run_hidden(["git", *cargs, "clone", "--", url, dest],
+                       capture_output=True, text=True, env=env, timeout=300)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or r.stdout or "clone failed").strip())
         return dest

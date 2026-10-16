@@ -23,7 +23,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
 import threading
 import unicodedata
 from dataclasses import dataclass, field
@@ -33,6 +32,8 @@ import numpy as np
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtGui import QImage
+
+from ..core.proc import run_hidden
 
 try:
     import cv2
@@ -125,8 +126,8 @@ def recognize(gray: np.ndarray, whitelist: str = "", psm: int = 7) -> str:
     if whitelist:
         cmd += ["-c", f"tessedit_char_whitelist={whitelist}"]
     try:
-        out = subprocess.run(cmd, input=png.tobytes(),
-                             capture_output=True, timeout=5)
+        out = run_hidden(cmd, input=png.tobytes(),
+                         capture_output=True, timeout=5)
         return out.stdout.decode("utf-8", "replace").strip()
     except Exception:
         return ""

@@ -302,13 +302,14 @@ def _ffmpeg_concat(parts: list, out_path: str) -> bool:
     success. Best-effort: any failure returns False for the caller's fallback."""
     import subprocess
     import tempfile
+    from .proc import run_hidden
     listf = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
             listf = fh.name
             for pth in parts:
                 fh.write(f"file '{os.path.abspath(pth)}'\n")
-        r = subprocess.run(
+        r = run_hidden(
             ["ffmpeg", "-nostdin", "-y", "-f", "concat", "-safe", "0",
              "-i", listf, "-c", "copy", out_path],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
