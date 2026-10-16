@@ -25,6 +25,11 @@ Thread affinity (DESIGN §21.2) is declared AT SUBSCRIPTION:
 Ordering: per sink, batches arrive in drain order and publish order within a
 batch — so per-source order holds everywhere. No ordering is promised BETWEEN
 sinks (the writer may lag the chart); that relaxation is what buys isolation.
+
+Failures: a sink's exception never reaches the publisher or the other sinks. It is
+counted (``errors`` in that sink's ``stats()``, either lane) and logged with its
+traceback, the first 3 and every 100th time per sink. A failing ``on_pending``
+observer never breaks ``publish`` either (``errors.report``).
 """
 
 from __future__ import annotations
@@ -34,6 +39,7 @@ import threading
 from collections import deque
 from typing import Callable
 
+from .errors import report
 from .reading import Reading
 
 log = logging.getLogger(__name__)
@@ -144,6 +150,8 @@ class Subscription:
         self.mode = mode
         self.name = name
         self.pump = pump
+        self.errors = 0                   # inline sink exceptions (a worker
+        #                                   sink's are counted by its pump)
 
     def __call__(self) -> None:
         self.close()
@@ -159,7 +167,7 @@ class Subscription:
         return True
 
     def stats(self) -> dict:
-        base = {"thread": self.thread, "mode": self.mode}
+        base = {"thread": self.thread, "mode": self.mode, "errors": self.errors}
         return {**base, **(self.pump.stats() if self.pump else {})}
 
 
@@ -185,7 +193,7 @@ class Bus:
             try:
                 self._on_pending()
             except Exception:             # noqa: BLE001 — observer must never break publish
-                pass
+                report(log, "bus on_pending")
 
     def subscribe(self, sink: Sink, thread: str = INLINE, mode: str = LOSSLESS,
                   name: str = "", conflate_max: int = 100_000) -> Subscription:
@@ -234,8 +242,11 @@ class Bus:
             else:
                 try:
                     sub.sink(batch)
-                except Exception:         # noqa: BLE001 — sinks are isolated
-                    pass
+                except Exception:         # noqa: BLE001 — sinks are isolated: counted, logged
+                    sub.errors += 1
+                    if sub.errors <= 3 or sub.errors % 100 == 0:
+                        log.exception("bus inline sink %r failed (x%d)", sub.name,
+                                      sub.errors)
         if self._on_pending is not None:
             self._pending_armed = True
         return batch

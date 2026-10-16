@@ -1,0 +1,257 @@
+{
+ "ferrodac/core/base.py": [
+  "BaseDevice._supervise#0",
+  "BaseDevice._supervise#1",
+  "BaseDevice.ask#0",
+  "BaseDevice.check#0",
+  "BaseDevice.emit_tag#0",
+  "BaseDevice.withdraw_prompt#0"
+ ],
+ "ferrodac/core/connectors.py": [
+  "ConnectorRegistry.request_pairing#0"
+ ],
+ "ferrodac/core/control.py": [
+  "ControlSurface.context#0",
+  "ControlSurface.emit#0"
+ ],
+ "ferrodac/core/device.py": [
+  "Device.check#0"
+ ],
+ "ferrodac/core/devicelane.py": [
+  "DeviceLane._execute#0"
+ ],
+ "ferrodac/core/engine.py": [
+  "Engine.shutdown#0",
+  "Engine.stop_device#0"
+ ],
+ "ferrodac/core/manager.py": [
+  "DeviceManager._apply_device_config.apply#0",
+  "DeviceManager._apply_device_config.apply#1",
+  "DeviceManager._merge_class#0",
+  "DeviceManager.apply_saved_outputs._write_all#0",
+  "DeviceManager.set_option_sync#0",
+  "_reap_parked#0",
+  "_reap_parked#1",
+  "_reap_parked#2"
+ ],
+ "ferrodac/core/media.py": [
+  "_ffmpeg_concat#0"
+ ],
+ "ferrodac/core/projectgit.py": [
+  "ProjectRepo.conflicted_files#0",
+  "ProjectRepo.in_conflict#0",
+  "ProjectRepo.is_dirty#0",
+  "ProjectRepo.log#0"
+ ],
+ "ferrodac/core/projects.py": [
+  "Project._load#0",
+  "Project._scrub_credentials#0",
+  "Project.apply_record#0",
+  "Project.ensure_readme#0",
+  "Project.layout_panels#0",
+  "Project.recordings#0",
+  "Project.set_sources#0",
+  "Project.sources#0",
+  "Project.to_record#0",
+  "ProjectManager._load_registry#0"
+ ],
+ "ferrodac/core/serial_connect.py": [
+  "_flush_parser#0",
+  "open_and_identify#0",
+  "open_and_identify#1",
+  "read_line#0"
+ ],
+ "ferrodac/core/sinkvalue.py": [
+  "_unwrap#0"
+ ],
+ "ferrodac/core/sourceid.py": [
+  "_model_from_dict#0",
+  "uncertainty_at#0",
+  "uncertainty_at#1"
+ ],
+ "ferrodac/core/units.py": [
+  "convert#0",
+  "parse#0",
+  "parse#1"
+ ],
+ "ferrodac/core/videostore.py": [
+  "VideoStore._load#0"
+ ],
+ "ferrodac/devices/camera.py": [
+  "<module>#0",
+  "CameraDevice.discover#0",
+  "_CaptureController.end#0",
+  "_CaptureController.end_clip#0",
+  "_CaptureController.end_clip#1",
+  "_refresh_video_inputs#0"
+ ],
+ "ferrodac/devices/keithley6221.py": [
+  "<module>#0",
+  "Keithley6221.open#0",
+  "Keithley6221Device._read#0",
+  "probe_port#0",
+  "probe_port#1"
+ ],
+ "ferrodac/devices/lsa31.py": [
+  "<module>#0",
+  "LSA31.open#0",
+  "LSA31Device._connect#0",
+  "LSA31Device._connect#1",
+  "LSA31Device._read#0",
+  "probe_port#0"
+ ],
+ "ferrodac/devices/lsc.py": [
+  "<module>#0",
+  "LSC._dispatch#0",
+  "LSC._reader_loop#0",
+  "LSC._send#0",
+  "LSC.open#0",
+  "LSC.start_reader#0",
+  "LSCDevice._connect#0",
+  "LSCDevice._disconnect#0",
+  "LSCDevice._port_present#0",
+  "LSCDevice._read#0",
+  "probe_port#0"
+ ],
+ "ferrodac/devices/python_device.py": [
+  "PythonDevice._poll_cycle#0",
+  "PythonDevice.check#0",
+  "PythonDevice.check#1"
+ ],
+ "ferrodac/devices/qms200.py": [
+  "<module>#0",
+  "QMS200Device._disconnect#0",
+  "QMS200Device._reopen#0",
+  "_Link._send#0",
+  "_Link.close#0",
+  "_Link.resync#0",
+  "probe_port#0",
+  "probe_port#1"
+ ],
+ "ferrodac/devices/shelly_cloud.py": [
+  "ShellyCloud._enumerate#0",
+  "ShellyCloud._read#0"
+ ],
+ "ferrodac/devices/tpg256a.py": [
+  "<module>#0",
+  "TPG256ADevice._ensure_link#0",
+  "TPG256ADevice._read#0",
+  "_Link._send#0",
+  "_Link.close#0",
+  "_Link.read_firmware#0",
+  "_Link.read_pressure#0",
+  "_Link.read_states#0",
+  "_Link.read_unit#0",
+  "probe_port#0",
+  "probe_port#1"
+ ],
+ "ferrodac/net/__init__.py": [
+  "_drain#0",
+  "_probe_grpc#0"
+ ],
+ "ferrodac/net/agent.py": [
+  "HubAgent._handle_add_device#0",
+  "HubAgent._handle_command#0",
+  "HubAgent._handle_configure#0",
+  "HubAgent._handle_prompt_response#0",
+  "HubAgent._handle_remove_device#0",
+  "HubAgent._pump#0",
+  "HubAgent._safe_put#0"
+ ],
+ "ferrodac/net/companion.py": [
+  "CompanionServer._project_name#0"
+ ],
+ "ferrodac/net/convert.py": [
+  "_app_version#0"
+ ],
+ "ferrodac/net/docs.py": [
+  "HubDocSync._safe_put#0"
+ ],
+ "ferrodac/net/localapi.py": [
+  "LocalApiServer._audit#0",
+  "LocalApiServer._root#0"
+ ],
+ "ferrodac/net/projects.py": [
+  "HubProjectSync._replay#0",
+  "HubProjectSync._send_one#0"
+ ],
+ "ferrodac/net/prompts.py": [
+  "HubPromptWatch._report#0",
+  "HubPromptWatch._respond#0"
+ ],
+ "ferrodac/net/readtier.py": [
+  "_rpc_error#0"
+ ],
+ "ferrodac/net/session.py": [
+  "ReconnectingClient._loop_forever#0",
+  "ReconnectingClient._notify#0"
+ ],
+ "ferrodac/net/sync.py": [
+  "SyncRunner._close#0",
+  "SyncRunner._report#0",
+  "SyncRunner.stop#0"
+ ],
+ "ferrodac/net/videosync.py": [
+  "VideoSyncRunner._report#0"
+ ],
+ "ferrodac/net/viewer.py": [
+  "HubViewer._do_add_remote.go#0",
+  "HubViewer._do_remove_remote.go#0",
+  "HubViewer._do_send_command.go#0",
+  "HubViewer._do_set_config.go#0",
+  "HubViewer._frames#0"
+ ],
+ "ferrodac/store/asyncread.py": [
+  "ReadService._submit.job#0"
+ ],
+ "ferrodac/store/export.py": [
+  "_unit_timeline#0",
+  "append_media_to_bundle#0"
+ ],
+ "ferrodac/store/prefetcher.py": [
+  "PlaybackPrefetcher._dtype#0",
+  "PlaybackPrefetcher._fetch_chunk#0",
+  "PlaybackPrefetcher._hub_cov#0",
+  "PlaybackPrefetcher._pin_source#0"
+ ],
+ "ferrodac/store/replay.py": [
+  "TimeContext._notify#0"
+ ],
+ "ferrodac/store/resolver.py": [
+  "Resolver._tier_coverage#0"
+ ],
+ "ferrodac/store/sync.py": [
+  "SyncEngine._row_step#0"
+ ],
+ "ferrodac/store/uncertainty.py": [
+  "_apply#0",
+  "model_timeline#0",
+  "model_timeline#1"
+ ],
+ "ferrodac/store/writer.py": [
+  "StoreWriter._declare#0"
+ ],
+ "ferrodac/store/zarrstore.py": [
+  "ZarrStore._epoch_intervals#0",
+  "ZarrStore._tail_intervals#0",
+  "ZarrStore.sources#0",
+  "ZarrStore.sources#1"
+ ],
+ "ferrodac/ui/app.py": [
+  "MainWindow._export_plots.after#0",
+  "MainWindow._load_global_tags#0"
+ ],
+ "ferrodac/ui/docs.py": [
+  "DocView._export_recording#0"
+ ],
+ "ferrodac/ui/timeline.py": [
+  "TimelineWindow._restore_state#0"
+ ],
+ "server/hub/core.py": [
+  "Hub._get_room#0",
+  "Hub._read_doc_text#0"
+ ],
+ "server/hub/service.py": [
+  "VideoStoreServicer.GetVideoCoverage.work#0"
+ ]
+}

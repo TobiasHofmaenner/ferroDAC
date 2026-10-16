@@ -4,6 +4,8 @@ The audit's finding: no platform-provided serialization, so each driver
 reinvented its own lock (and the Keithley forgot to). These pin the contract the
 platform now guarantees — Qt-free, so they run in the fast CI gate.
 """
+import logging
+import math
 import threading
 
 import pytest
@@ -255,3 +257,73 @@ def test_poll_sleep_wakes_for_pending_work():
     finally:
         wake.clear()
         dev.stop()
+
+
+class _FailingReadDev(BaseDevice):
+    driver = "pollfailtest"
+
+    def __init__(self):
+        super().__init__("pollfail:1", "PF", Interface(kind="sim"),
+                         sources=[Source(id="ch", name="ch")])
+
+    def _read(self, src):
+        raise OSError("gauge unplugged")
+
+
+def test_poll_read_failure_is_reported_rate_limited(caplog):
+    """A failing _read still yields a NaN / status-1 reading per cycle, but is no
+    longer invisible: reported (rate-limited, errors.report) and named in
+    last_error (exception policy R3/R4)."""
+    dev = _FailingReadDev()
+    got = []
+
+    def emit(r):
+        got.append(r)
+        if len(got) >= 10:
+            dev._streaming = False               # ends _poll_loop after this cycle
+
+    dev._emit, dev._streaming, dev._rate_hz = emit, True, 1000.0
+    with caplog.at_level(logging.WARNING, logger="ferrodac.core.base"):
+        dev._poll_loop()                         # runs on this thread until stopped
+    assert len(got) == 10
+    assert all(math.isnan(r.value) and r.status == 1 for r in got)
+    warns = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warns) == 3
+    assert "pollfail:1/ch" in warns[0].getMessage() and warns[0].exc_info is not None
+    assert "OSError" in dev._last_error and "gauge unplugged" in dev._last_error
+    assert "OSError" in (dev.describe().last_error or "")
+
+
+def _poll_cycles(dev, n):
+    """Run dev._poll_loop on this thread for ``n`` readings; return them."""
+    got = []
+
+    def emit(r):
+        got.append(r)
+        if len(got) >= n:
+            dev._streaming = False
+
+    dev._emit, dev._streaming, dev._rate_hz = emit, True, 1000.0
+    dev._poll_loop()
+    return got
+
+
+def test_poll_read_error_clears_on_recovery_and_never_replaces_another_error():
+    dev = _FailingReadDev()
+    calls = []
+
+    def flaky(src):
+        calls.append(src.id)
+        if len(calls) <= 2:
+            raise OSError("glitch")
+        return 1.0, 0
+
+    dev._read = flaky
+    got = _poll_cycles(dev, 3)
+    assert [r.status for r in got] == [1, 1, 0]
+    assert dev._last_error is None                   # the source reads again: cleared
+
+    dev2 = _FailingReadDev()
+    dev2._last_error = "link lost — auto-reconnecting"    # set elsewhere (supervisor)
+    _poll_cycles(dev2, 2)
+    assert dev2._last_error == "link lost — auto-reconnecting"

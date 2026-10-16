@@ -1,4 +1,5 @@
-"""Shared fixtures for control-surface verb tests.
+"""Shared fixtures for control-surface verb tests, plus an autouse reset of the
+``errors.report`` counters.
 
 `control_surface` builds ferrodac.ui.appcontrol.build_control_surface against a REAL
 offscreen MainWindow (built by the root conftest's make_window factory), so a
@@ -10,6 +11,16 @@ was built to avoid).
 import types
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _fresh_report_counts():
+    """``errors.report`` rate-limits per (where, key) for the life of the process,
+    so a test asserting on its records would depend on which tests ran first.
+    Every test starts with the counters empty."""
+    from ferrodac.core.errors import _reset_counts
+    _reset_counts()
+    yield
 
 
 @pytest.fixture

@@ -31,6 +31,7 @@ from qtpy.QtWidgets import (
 )
 
 from ..core.engine import Engine
+from ..core.errors import report
 from ..core.history import HistoryBuffer
 from ..core.manager import DeviceManager
 from ..core.markers import ORIGIN_DEVICE, RECORDING
@@ -1666,8 +1667,9 @@ class MainWindow(QMainWindow):
     def _save_global_tags(self):
         """Write the catalog to tags.json durably: a temp file, flushed and
         fsynced, then an atomic replace. The session's first save after a CLEAN
-        load first copies the existing tags.json to tags.json.bak. Failures are
-        logged as a warning, once per session."""
+        load first copies the existing tags.json to tags.json.bak. Each failure
+        is shown in the status bar; it is logged as a warning (with the
+        traceback) once per session."""
         if self._tags_save_blocked:
             return
         path = self._global_tags_path()
@@ -1690,6 +1692,7 @@ class MainWindow(QMainWindow):
             self._warn_tag_save(path)
 
     def _warn_tag_save(self, path: str) -> None:
+        self.statusBar().showMessage("Tag catalog NOT saved — see the log", 10000)
         if not self._tags_save_warned:
             self._tags_save_warned = True
             logging.getLogger("ferrodac").warning(
@@ -3102,10 +3105,13 @@ class MainWindow(QMainWindow):
         """Run an export_window off the GUI thread as a background Task (§21.3),
         so Stop-Recording / File▸Export / the doc /rec Export now never freeze on a
         big span. `flush` also drains the store writer's pending buffer first
-        (thread-safe). `on_ok(man)` / `on_fail(msg)` run on the GUI thread. A
-        failed hub read fails the export (on_fail); an export that finished with
-        manifest warnings (a hub coverage it could not fetch) shows them in the
-        status bar after on_ok. Returns the Task, or None when there is no runner
+        (thread-safe); when that flush fails (it raised, or left sources unwritten)
+        the export still runs, the failure is reported to the log, and the
+        returned manifest carries ``flush_failed: True`` and a warning. `on_ok(man)`
+        / `on_fail(msg)` run on the GUI thread. A failed hub read fails the export
+        (on_fail); an export that finished with manifest warnings (a hub coverage
+        it could not fetch, a failed flush) shows them in the status bar after
+        on_ok. Returns the Task, or None when there is no runner
         or resolver or an export with the same `exclusive` key is still running
         (rejected; neither callback runs)."""
         if self._tasks is None or self.resolver is None:
@@ -3118,13 +3124,21 @@ class MainWindow(QMainWindow):
         root = self._project_root()          # media_root: clips+photos into the bundle
 
         def work(ctx):
+            unflushed = None                         # None: flushed (or no flush asked)
             if writer is not None:
                 try:
-                    writer.flush_all()               # a clean stop loses nothing
-                except Exception:                    # noqa: BLE001
-                    pass
-            return export_window(dest, sources, resolver, t0, t1, tags=tags,
-                                 store=store, media_root=root)
+                    unflushed = writer.flush_all() or None   # a clean stop loses nothing
+                except Exception:                    # noqa: BLE001 — export anyway, flagged
+                    report(logging.getLogger("ferrodac"), "export pre-flush", path=dest)
+                    unflushed = ["(flush raised; see the log)"]
+            man = export_window(dest, sources, resolver, t0, t1, tags=tags,
+                                store=store, media_root=root)
+            if unflushed and isinstance(man, dict):
+                man["flush_failed"] = True
+                man.setdefault("warnings", []).append(
+                    "the store writer could not flush before the export, so its "
+                    "newest samples may be missing: " + ", ".join(unflushed))
+            return man
 
         def fail(msg):
             if on_fail is not None:
@@ -3568,17 +3582,24 @@ class MainWindow(QMainWindow):
         return self._project_mgr.active.working_path
 
     def _do_autosave(self):
+        """Write the working layout (and the open named layout, pushed live for a
+        hub project). A failure is reported to the log (rate-limited) and shown in
+        the status bar; the next autosave tries again."""
+        path = None                                 # the layout being written
         try:
-            self._write_session(self._working_path(), working=True)
+            path = self._working_path()
+            self._write_session(path, working=True)
             # a named layout open → it tracks live edits too (layouts autosave)
             if self._active_layout_path:
-                self._write_session(self._active_layout_path)
+                path = self._active_layout_path
+                self._write_session(path)
                 # …and if it's a HUB project, push the layout live (the named layout
                 # IS in the shared record; the working layout stays local). Inherits
                 # the autosave debounce, so this is ~one push per edit-burst.
                 self._republish_active_if_hub()
-        except Exception:
-            pass
+        except Exception:                           # noqa: BLE001 — reported + shown
+            report(logging.getLogger("ferrodac"), "layout autosave", path=path)
+            self.statusBar().showMessage("Layout NOT autosaved — see the log", 10000)
 
     def _init_session_persistence(self):
         if os.path.exists(self._working_path()):

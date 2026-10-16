@@ -12,6 +12,7 @@ all keep this same file-as-truth contract (the live layer materialises to the fi
 from __future__ import annotations
 
 import json
+import logging
 import ntpath
 import os
 from dataclasses import dataclass, field
@@ -43,7 +44,10 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from ..core.errors import report
 from ._common import app_settings
+
+log = logging.getLogger(__name__)
 
 _DIST = os.path.join(os.path.dirname(__file__), "web", "dist")
 _INDEX = os.path.join(_DIST, "index.html")      # the ONLY page the preview may show
@@ -316,6 +320,7 @@ class DocView(QWidget):
         self._collab_on = False          # currently in a live session?
         self._js_ready = False           # has the JS bridge handshake completed?
         self._pending_collab = False     # asked to collaborate before the JS was ready
+        self._save_failed = False        # the last in-app save failed (header shows it)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -428,6 +433,7 @@ class DocView(QWidget):
             self._watcher.removePath(w)
         self._path = os.path.abspath(path)
         self._dir = os.path.dirname(self._path)
+        self._save_failed = False
         self._title.setText(os.path.basename(self._path))
         if os.path.exists(self._path):
             self._watcher.addPath(self._path)
@@ -460,7 +466,11 @@ class DocView(QWidget):
     def _write(self, text: str) -> None:
         """Persist the in-app editor's text (the file stays truth). Records our own
         mtime so the watcher doesn't treat our save as an external change — and the
-        JS ignores the echoed text anyway (it equals what it just sent)."""
+        JS ignores the echoed text anyway (it equals what it just sent).
+
+        A failed save is reported to the log (rate-limited, per path) and shown in
+        the header, which reads "⚠ <name> — NOT saved" until a save succeeds. A
+        failing post-save hook (``services.saved``) is reported; the save stands."""
         if not self._path:
             return
         try:
@@ -477,10 +487,17 @@ class DocView(QWidget):
             if self.services.saved is not None:        # e.g. schedule a debounced git commit
                 try:
                     self.services.saved()
-                except Exception:                # noqa: BLE001
-                    pass
-        except Exception:                        # noqa: BLE001
-            pass
+                except Exception:                # noqa: BLE001 — the save itself stands
+                    report(log, "post-save hook", key=self._path)
+        except Exception:                        # noqa: BLE001 — reported + shown in the header
+            report(log, "document save", key=self._path)
+            self._save_failed = True
+            self._title.setText(f"⚠ {os.path.basename(self._path)} — NOT saved "
+                                "(see the log)")
+            return
+        if self._save_failed:                    # saved again: clear the header warning
+            self._save_failed = False
+            self._title.setText(os.path.basename(self._path))
 
     def _open_picker(self) -> None:
         start = self._dir or os.getcwd()

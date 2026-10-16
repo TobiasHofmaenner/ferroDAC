@@ -147,7 +147,10 @@ jobs:
     # tools/baselines/, and zero-tolerance codes (undefined names, redefinitions,
     # syntax errors) fail at any count. pyright resolves imports against the
     # locked environment, hence the full sync; its pip wrapper fetches the pinned
-    # pyright npm package on first run. Every check runs even if an earlier one fails.
+    # pyright npm package on first run. tools/check_excepts.py adds the exception
+    # policy's R1 (ferrodac/core/errors.py): no new silent broad `except` in its
+    # scope past tools/baselines/silent_excepts.json. Every check runs even if an
+    # earlier one fails.
     name: lint ratchet (ruff, pyright, excepts)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -167,6 +170,9 @@ jobs:
       - name: broad-except ratchet
         if: ${{ !cancelled() }}
         run: uv run --no-sync python tools/lint_ratchet.py excepts
+      - name: silent-except check (exception policy R1)
+        if: ${{ !cancelled() }}
+        run: uv run --no-sync python tools/check_excepts.py
 
   web-bundle:
     # The in-app doc-view bundle (ferrodac/ui/web/dist) is committed and shipped

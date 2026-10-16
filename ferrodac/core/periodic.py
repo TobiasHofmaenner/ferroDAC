@@ -24,9 +24,10 @@ Contract:
   ``stop()`` join timed out (``fn`` still busy) finishes that pass and exits —
   a later ``start()`` never revives it. Two loops may then briefly overlap;
   ``fn`` asks ``stop_requested()`` (its own run's token) to bail out early.
-* An exception escaping ``fn`` is caught + logged (one line, traceback at
-  debug) and NEVER kills the loop — a periodic service survives a bad pass and
-  retries next tick. A loop that wants its own per-pass error reporting (the
+* An exception escaping ``fn`` is caught and reported (``errors.report``: a
+  WARNING with the traceback, the first 3 and every 100th per worker name) and
+  NEVER kills the loop — a periodic service survives a bad pass and retries
+  next tick. A loop that wants its own per-pass error reporting (the
   sync runners' status callbacks) simply catches inside ``fn``.
 * ``run_immediately=True`` runs the first pass at start; otherwise the first
   pass happens after one interval (or the first ``wake()``).
@@ -43,6 +44,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
+
+from .errors import report
 
 log = logging.getLogger("ferrodac.periodic")
 
@@ -141,8 +144,7 @@ class PeriodicWorker:
                 try:
                     self._fn()
                 except Exception:         # noqa: BLE001 — a bad pass never kills the loop
-                    log.debug("%s: periodic pass failed", self.name,
-                              exc_info=True)
+                    report(log, "periodic pass", key=self.name)
                 if not self._sleep(token):
                     break
         finally:

@@ -21,6 +21,7 @@ import threading
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
+from ..core.errors import report
 from . import convert
 from .session import ReconnectingClient
 
@@ -68,8 +69,8 @@ class HubTagSync(ReconnectingClient):
                     origin_id=pb_tag.origin_id))
             else:
                 await stub.PublishTag(pb.PublishTagRequest(tag=pb_tag))
-        except Exception:                      # transient — replayed on reconnect
-            pass
+        except Exception:                      # noqa: BLE001 — replayed on reconnect
+            report(log, "tag publish", key=pb_tag.id)
 
     async def _run_session(self, ch) -> None:
         self._stub = rpc.TagsStub(ch)
@@ -91,7 +92,8 @@ class HubTagSync(ReconnectingClient):
         for pb_tag in pending:                 # uniform replay (tombstones too)
             try:
                 await self._stub.PublishTag(pb.PublishTagRequest(tag=pb_tag))
-            except Exception:
+            except Exception:                  # noqa: BLE001 — the next reconnect replays
+                report(log, "tag replay", key=pb_tag.id)
                 return
 
     async def _watch(self) -> None:

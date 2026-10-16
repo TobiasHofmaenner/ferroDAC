@@ -17,6 +17,7 @@ import uuid as _uuid
 
 import grpc
 
+from ferrodac.core.errors import report
 from ferrodac.core.videostore import DISK_FLOOR_GB, seg_key
 from ferrodac.core.wirecheck import check_remote_url, is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
@@ -529,13 +530,14 @@ class StoreServicer(rpc.StoreServicer):
         return await self._run(work)
 
     async def _read(self, rpc_name, request, context, work):
-        """Run a read ``work`` in the executor. A failure is logged with its
-        traceback and aborts INTERNAL: an empty success would tell the reader
-        "no data here", which an export or a cache then records as the truth."""
+        """Run a read ``work`` in the executor. A failure is logged as an ERROR
+        with its traceback (rate-limited per RPC and source, ``errors.report``)
+        and aborts INTERNAL: an empty success would tell the reader "no data
+        here", which an export or a cache then records as the truth."""
         try:
             return await self._run(work)
         except Exception as exc:                    # noqa: BLE001 — becomes a status
-            log.exception("store: %s(%r) failed", rpc_name, request.source)
+            report(log, f"store {rpc_name}", key=request.source, level=logging.ERROR)
             await context.abort(grpc.StatusCode.INTERNAL,
                                 f"{rpc_name} {request.source!r}: "
                                 f"{type(exc).__name__}: {exc}")
