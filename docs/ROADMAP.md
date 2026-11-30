@@ -8,6 +8,13 @@ the decisions still open. This file is expected to churn; DESIGN.md is stable.
 
 ## The v1.0 milestone (defined 2026-07-09)
 
+> **Status 2026-11-30** (after the code-only audit landed as v1.0.0-rc5 and the
+> Modbus RTU temperature driver as v1.0.0-rc6): items 1, 3 and 4 below are done
+> (3: the backup now mirrors doc edits too, see this PR); item 5 is this repo's
+> `QUICKSTART.md`; item 2 (retention) is the one feature still open, plus a new
+> item 6 (discovery latency on Windows). The decisions taken that day are listed
+> under "v1 decisions" after the list.
+
 **v1 = the complete, trustworthy single-station instrument.** Everything a bench
 user needs to acquire, see, record, replay, annotate, and export — with data they
 can defend in a thesis. Multi-user platform concerns (auth, web viewer, sample
@@ -23,24 +30,47 @@ Already true (verified, not aspirational):
   reproducible multi-platform release binaries, GPL-2.0-only.
 
 Remaining for v1 (in suggested order):
-1. **Media plane, staged per §9**: (a) camera **snapshots** into the project's
+1. **Media plane, staged per §9** — DONE (the log.md reference became a media tag): (a) camera **snapshots** into the project's
    `media/` on the run clock — manual button, optional on-Record capture, and a
    timestamped reference into `log.md`; (b) **image tile panel** + photos as
    timeline markers (scrub surfaces time-correlated shots); (c) **recorded
    clips** per Record span (QMediaRecorder → `media/*.mp4`, timestamped).
    Live WebRTC / phone upload need the web client → v2.
-2. **Retention & disk honesty**: the store currently grows forever ("for now" —
-   §7.4). v1 needs at least a disk-space guard + visible usage + a prune tool
-   honoring pinned (recorded) spans; full time/size rollover policy may follow.
-3. **Trust/safety flags from the 2026-07 audit** (small, real): Gitea admin
+2. **Retention & disk honesty** — OPEN: the store currently grows forever ("for
+   now" — §7.4). v1 needs at least a disk-space guard + visible usage + a prune
+   tool honoring pinned (recorded) spans; full time/size rollover policy may
+   follow. Decided 2026-11-30: a free-space floor that pauses the writer with a
+   visible red status, a usage view per source, and a MANUAL prune-older-than
+   tool that skips recorded spans (like the video cleanup dialog); automatic
+   rollover is v1.1.
+3. **Trust/safety flags from the 2026-07 audit** — DONE (small, real): Gitea admin
    token out of clone URLs/backups; doc-room compaction actually invoked;
    backup dirty-tracking sees doc edits; QMS filament-off shows PENDING while
    queued behind a sweep (safety-relevant control must not look done).
-4. **Driver velocity kit** (the reason this tool exists — request #4 must be
+4. **Driver velocity kit** — DONE (`docs/writing-a-driver.md`, `examples/ferrodac-ext-example`; the Modbus driver took a day) (the reason this tool exists — request #4 must be
    cheap): a documented driver template + "driver in a day" guide against the
    published SDK, with the sim drivers as reference implementations.
 5. **User quickstart** for colleagues (install → first device → first record →
-   export), separate from the dev docs.
+   export), separate from the dev docs. → `docs/QUICKSTART.md`.
+6. **Discovery latency on Windows** (added 2026-11-30, user report: "super slow").
+   The discovery worker runs every driver in sequence and publishes only after the
+   whole pass; six serial drivers each enumerate the COM ports every 2 s pass; on
+   the first pass every port that is not a given driver's instrument costs that
+   driver its full probe (two baud rates × retries × a 0.6–1.5 s timeout, ~20 s per
+   unknown port over all drivers), and Windows' Bluetooth COM ports never answer
+   and can block for seconds on open. Plan: publish the cumulative list after each
+   driver; one port enumeration per pass shared through the serial arbiter; skip
+   Bluetooth ports; a timing line per driver per pass; then, if still slow,
+   probe ports in parallel.
+
+**v1 decisions (2026-11-30):** retention = manual prune + floor (above); the store
+write-amplification work (M7: 418× at 10 Hz) takes only the cheap levers now
+(cache the source group, grow arrays per chunk), the tail-log redesign is NOT v1;
+the PySide6 pin bump (needs `tools/qt_paint_bench.py` on both lab boxes) is moved
+to later; security/auth stays v2; legacy epochs holding NaN values or backward
+timestamps stay local-only with a sync warning, no repair tool; Modbus discovery
+stays slave 1 only; a parked timeline starving the cameras (one NaN gap per
+detector after 2 s) is accepted as designed, noted for later.
 
 Explicitly **v2**: auth/roles, web components (viewer, phone capture), sample
 tracking, UI rework, live video (WebRTC), waveform/block plane, multi-station

@@ -11,7 +11,12 @@ library, local-first with a networked hub planned.
 It grew out of two single-purpose tools — a Pfeiffer **TPG-256A** vacuum-gauge
 monitor and a **Modbus RTU temperature** monitor — generalised into one platform.
 
-## Status — v0.14 (early, but usable for real experiments)
+## Status — 1.0 release candidates (in daily lab use)
+
+Colleagues: start with [docs/QUICKSTART.md](docs/QUICKSTART.md) — it takes the
+release zip from [GitHub Releases](https://github.com/TobiasHofmaenner/ferroDAC/releases)
+to a first device, a first recording and a CSV export. The rest of this file is
+for developers.
 
 ```bash
 # one-time: install uv (https://docs.astral.sh/uv/) — curl -LsSf https://astral.sh/uv/install.sh | sh
