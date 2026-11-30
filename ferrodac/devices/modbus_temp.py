@@ -48,7 +48,7 @@ from ..core.device import (
     RateMode,
     Source,
 )
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
 from .uncertainty_specs import MODBUS_TEMP
 
 try:
@@ -361,7 +361,7 @@ class ModbusTempDevice(BaseDevice):
     def discover(cls) -> list["Device"]:
         if not HAVE_SERIAL:
             return []
-        ports = serial.tools.list_ports.comports()
+        ports = discovery_ports()
         serials = {p.device: (p.serial_number or "") for p in ports}
         ifaces = {p.device: _usb_interface(getattr(p, "location", None)) for p in ports}
         present = set(serials)

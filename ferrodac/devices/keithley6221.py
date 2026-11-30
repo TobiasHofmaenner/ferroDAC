@@ -35,7 +35,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..core.base import BaseDevice
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
 from ..core.serial_connect import TruncatedLine, read_line
 from .uncertainty_specs import keithley_current_uncertainty
 from ..core.device import (
@@ -322,7 +322,7 @@ class Keithley6221Device(BaseDevice):
         if not HAVE_SERIAL:
             return []
         usb_serials = {p.device: (p.serial_number or "")
-                       for p in serial.tools.list_ports.comports()}
+                       for p in discovery_ports()}
         present = set(usb_serials)
         with cls._cls_lock:
             for p in [p for p in cls._cache if p not in present]:

@@ -41,7 +41,7 @@ import numpy as np
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from ..core.base import BaseDevice
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
 from ..core.serial_connect import TruncatedLine, read_line
 from ..core.reading import Reading
 from ..core.device import (
@@ -479,7 +479,7 @@ class QMS200Device(BaseDevice):
     def discover(cls):
         if not HAVE_SERIAL:
             return []
-        ports = serial.tools.list_ports.comports()
+        ports = discovery_ports()
         serials = {p.device: (p.serial_number or "") for p in ports}
         ifaces = {p.device: _usb_interface(getattr(p, "location", None)) for p in ports}
         present = set(serials)
