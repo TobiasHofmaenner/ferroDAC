@@ -651,9 +651,16 @@ class Hub:
             Project(folder).apply_record(rec)
         except Exception as exc:                     # noqa: BLE001
             log.warning("could not write project folder %s: %s", project.id, exc)
-        if self._backup is not None:                 # queue an incremental backup
+        self._queue_backup(project.id)
+
+    def _queue_backup(self, project_id: str) -> None:
+        """Queue ``project_id`` for the next incremental backup mirror. Called for
+        every write the hub makes under a project folder: the project record, a
+        doc's compacted baseline blob, a doc's materialised .md — the mirror must
+        see doc edits, not only record changes (roadmap v1 item 3)."""
+        if self._backup is not None:
             with self._backup_lock:
-                self._backup_dirty.add(project.id)
+                self._backup_dirty.add(project_id)
 
     def flush_backups(self) -> None:
         """Mirror any projects queued since the last flush — blocking file I/O, so the
@@ -950,6 +957,7 @@ class Hub:
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(text)
             os.replace(tmp, room.md_path)        # atomic
+            self._queue_backup(room.doc_id.split("::", 1)[0])
         except Exception as exc:                 # noqa: BLE001
             log.warning("could not materialise doc %s: %s", doc_id, exc)
 
@@ -992,5 +1000,6 @@ class Hub:
             with open(tmp, "wb") as fh:
                 fh.write(room.baseline)
             os.replace(tmp, room.blob_path)
+            self._queue_backup(room.doc_id.split("::", 1)[0])
         except Exception as exc:                 # noqa: BLE001
             log.warning("could not persist doc baseline %s: %s", room.doc_id, exc)
