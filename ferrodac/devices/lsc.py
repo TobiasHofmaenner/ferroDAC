@@ -46,7 +46,7 @@ from typing import Callable, Optional
 from ..core.base import BaseDevice
 from ..core.interaction import (
     ACKNOWLEDGE, CHOICE, CONFIRM, KINDS, SEVERITIES, STAY, Prompt)
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
 from ..core.serial_connect import open_and_identify
 from ..core.tag import ORIGIN_DEVICE, Marker, color_for
 from ..core.device import (
@@ -779,7 +779,7 @@ class LSCDevice(BaseDevice):
     def discover(cls):
         if not HAVE_SERIAL:
             return []
-        present = {p.device for p in serial.tools.list_ports.comports()}
+        present = {p.device for p in discovery_ports()}
         now = time.monotonic()
         with cls._cls_lock:
             for p in [p for p in cls._cache if p not in present]:
