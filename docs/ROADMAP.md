@@ -10,9 +10,10 @@ the decisions still open. This file is expected to churn; DESIGN.md is stable.
 
 > **Status 2026-11-30** (after the code-only audit landed as v1.0.0-rc5 and the
 > Modbus RTU temperature driver as v1.0.0-rc6): items 1, 3 and 4 below are done
-> (3: the backup now mirrors doc edits too, see this PR); item 5 is this repo's
-> `QUICKSTART.md`; item 2 (retention) is the one feature still open, plus a new
-> item 6 (discovery latency on Windows). The decisions taken that day are listed
+> (3: the backup mirrors doc edits since PR #29); item 5 is `docs/QUICKSTART.md`;
+> item 2 (retention) landed in PR #31 and item 6 (discovery latency on Windows) in
+> PR #30, the M7 cheap levers in PR #32. Left before 1.0.0: the lab verification
+> listed in PRs #22, #28, #30 and #31, then the tag. The decisions taken that day are listed
 > under "v1 decisions" after the list.
 
 **v1 = the complete, trustworthy single-station instrument.** Everything a bench
@@ -36,8 +37,10 @@ Remaining for v1 (in suggested order):
    timeline markers (scrub surfaces time-correlated shots); (c) **recorded
    clips** per Record span (QMediaRecorder → `media/*.mp4`, timestamped).
    Live WebRTC / phone upload need the web client → v2.
-2. **Retention & disk honesty** — OPEN: the store currently grows forever ("for
-   now" — §7.4). v1 needs at least a disk-space guard + visible usage + a prune
+2. **Retention & disk honesty** — DONE (PR #31, 2026-11-30: free-space floor that
+   pauses the writer with a red status label, `File → Manage data storage…` with
+   per-source usage and a manual prune that never touches a recorded span). Was: the
+   store grows forever ("for now" — §7.4). v1 needs at least a disk-space guard + visible usage + a prune
    tool honoring pinned (recorded) spans; full time/size rollover policy may
    follow. Decided 2026-11-30: a free-space floor that pauses the writer with a
    visible red status, a usage view per source, and a MANUAL prune-older-than
@@ -52,7 +55,8 @@ Remaining for v1 (in suggested order):
    published SDK, with the sim drivers as reference implementations.
 5. **User quickstart** for colleagues (install → first device → first record →
    export), separate from the dev docs. → `docs/QUICKSTART.md`.
-6. **Discovery latency on Windows** (added 2026-11-30, user report: "super slow").
+6. **Discovery latency on Windows** — code DONE (PR #30), the Windows timing lines
+   still to be collected (added 2026-11-30, user report: "super slow").
    The discovery worker runs every driver in sequence and publishes only after the
    whole pass; six serial drivers each enumerate the COM ports every 2 s pass; on
    the first pass every port that is not a given driver's instrument costs that
