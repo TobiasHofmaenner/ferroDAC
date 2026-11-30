@@ -22,8 +22,8 @@ _BASE_DRIVER_IDS = {None, "device", "base"}
 # Windows binary). packaging/ferrodac.spec bundles exactly this list; a test pins it to
 # the actual package contents (tests/test_registry.py).
 _BUILTIN_DEVICE_MODULES = ("camera", "fake", "keithley6221", "lsa31", "lsc",
-                           "python_device", "qms200", "shelly_cloud", "tpg256a",
-                           "uncertainty_specs")
+                           "modbus_temp", "python_device", "qms200", "shelly_cloud",
+                           "tpg256a", "uncertainty_specs")
 
 
 def _all_subclasses(cls) -> set[type]:

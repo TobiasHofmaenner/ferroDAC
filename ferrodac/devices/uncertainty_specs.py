@@ -10,6 +10,7 @@ Sources:
 - Keithley 6221: Reference Manual 622x-901-01 (Jun 2005), "SOURCE SPECIFICATIONS".
 - Pfeiffer compact gauges (TPG 256 A): manufacturer typical "% of reading" for N2.
 - Shelly H&T: Shelly publishes no accuracy → typical SHT3x-class sensor figures.
+- Modbus RTU temperature modules: no published figure → the DS18B20 probe's ±0.5 °C.
 """
 import math
 
@@ -87,3 +88,11 @@ def keithley_current_uncertainty(amps: float) -> Spec:
 # TODO(verify): typical SHT3x-class consumer-grade figures, as bounds → 1σ.
 SHELLY_TEMP = Spec(systematic=Abs(0.5 / K_RECT))         # ±0.5 °C
 SHELLY_HUMIDITY = Spec(systematic=Abs(5.0 / K_RECT))     # ±5 %RH
+
+
+# --------------------------------------------------------------------------- #
+#  Modbus RTU temperature modules (a DS18B20 / PT100 probe behind a cheap RS-485 slave)
+# --------------------------------------------------------------------------- #
+# TODO(verify): the boards publish no figure; a DS18B20 probe is ±0.5 °C over −10…85 °C
+# and the register resolution is 0.1 °C. Bound → 1σ.
+MODBUS_TEMP = Spec(systematic=Abs(0.5 / K_RECT))         # ±0.5 °C

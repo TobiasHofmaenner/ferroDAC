@@ -592,7 +592,7 @@ class BaseDevice(Device):
             except Exception:                            # noqa: BLE001
                 pass
 
-    def _link_healthy(self):
+    def _link_healthy(self) -> Optional[bool]:
         """A ``reconnectable`` driver's verdict on its link for the supervisor: ``False`` = it
         is DOWN (a transport failure — an exception / a hard link-down flag, NOT a value),
         ``True`` = alive, ``None`` = no opinion (the default; the device is never
