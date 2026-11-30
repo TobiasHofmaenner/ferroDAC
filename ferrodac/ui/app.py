@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -237,6 +238,19 @@ class MainWindow(QMainWindow):
                 "Data is recorded into memory only and is lost when the app closes.\n"
                 f"{self.store_error}")
             self.statusBar().addPermanentWidget(self._store_disabled_label)
+
+        # §7.4 disk honesty: while the writer sits below its free-space floor (store/
+        # retention.py) a red label says so; polled every 2 s from the writer's stats.
+        self._store_low_label = QLabel("⚠ Store paused — disk low")
+        self._store_low_label.setStyleSheet(
+            "color: #ff5c5c; font-weight: bold; padding: 0 6px;")
+        self._store_low_label.hide()
+        self.statusBar().addPermanentWidget(self._store_low_label)
+        self._store_health_timer = QTimer(self)
+        self._store_health_timer.setInterval(2000)
+        self._store_health_timer.timeout.connect(self._refresh_store_health)
+        if self.store_writer is not None:
+            self._store_health_timer.start()
 
         # the single owner of chart curve-buffer writes (DESIGN §22 I-6, step 1):
         # every store-query draw goes through it. Accessors late-bind because the
@@ -577,6 +591,7 @@ class MainWindow(QMainWindow):
         filemenu.addAction("Set hub backup folder…", self._set_hub_backup_folder)
         filemenu.addSeparator()
         filemenu.addAction("Manage video storage…", self._open_video_cleanup)
+        filemenu.addAction("Manage data storage…", self._open_store_cleanup)
         filemenu.addAction("Download project copy…", self._download_project_copy)
 
         projmenu = self.menuBar().addMenu("&Project")
@@ -1101,6 +1116,56 @@ class MainWindow(QMainWindow):
         from .videocleanup import VideoCleanupDialog
         VideoCleanupDialog(self._video_store, self.dashboard.source_names(),
                            self).exec()
+
+    def _open_store_cleanup(self) -> None:
+        """§7.4 manual retention: per-source usage + delete-older-than, never a
+        recorded span or an epoch still being written (the deliberate alternative
+        to silent rollover, roadmap v1 item 2)."""
+        if self.store_writer is None:
+            self.statusBar().showMessage("The durable store is unavailable", 4000)
+            return
+        from .storecleanup import StoreCleanupDialog
+        StoreCleanupDialog(self.store_writer.store, self.store_writer,
+                           self.dashboard.source_names(), self._protected_spans,
+                           self).exec()
+
+    def _protected_spans(self) -> list:
+        """The (t0, t1) spans a prune must keep: every recording marker on this
+        machine (an open one to +inf) and every recording bundle of every known
+        project (a marker may have been deleted; the bundle's manifest still says
+        what was recorded)."""
+        spans = []
+        for m in self.dashboard.markers.all():
+            if m.kind == RECORDING:
+                end = float(m.t_end) if m.t_end is not None else math.inf
+                spans.append((float(m.t), end))
+        mgr = getattr(self, "_project_mgr", None)
+        for p in (mgr.projects() if mgr is not None else []):
+            try:
+                recs = p.recordings()
+            except Exception:  # noqa: BLE001 — a hub-only project has no folder here
+                recs = []
+            for r in recs:
+                if r.get("t0") is not None and r.get("t1") is not None:
+                    spans.append((float(r["t0"]), float(r["t1"])))
+        return spans
+
+    def _refresh_store_health(self) -> None:
+        """The 2 s poll behind the red 'Store paused' label."""
+        w = self.store_writer
+        if w is None:
+            return
+        st = w.stats()
+        low = bool(st.get("low_disk"))
+        if low:
+            from ..store.retention import fmt_bytes
+            self._store_low_label.setToolTip(
+                f"The store's disk has {fmt_bytes(st.get('free_bytes') or 0)} free, below "
+                f"the {fmt_bytes(st.get('floor_bytes') or 0)} floor: new data is NOT being "
+                "written (it waits, then the oldest is dropped).\nFree space — File → "
+                "Manage data storage… — and writing resumes on its own.")
+        if low != self._store_low_label.isVisible():
+            self._store_low_label.setVisible(low)
 
     def _open_media_tag(self, mid: str) -> None:
         """Events dock 🖼: open the photo in the system viewer."""
