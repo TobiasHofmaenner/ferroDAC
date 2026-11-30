@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..core.base import BaseDevice
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
 from ..core.serial_connect import (
     TruncatedLine,
     open_and_identify,
@@ -343,7 +343,7 @@ class LSA31Device(BaseDevice):
     def discover(cls):
         if not HAVE_SERIAL:
             return []
-        present = {p.device for p in serial.tools.list_ports.comports()}
+        present = {p.device for p in discovery_ports()}
         with cls._cls_lock:
             for p in [p for p in cls._cache if p not in present]:
                 del cls._cache[p]

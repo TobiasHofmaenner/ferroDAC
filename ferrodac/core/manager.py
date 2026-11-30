@@ -18,6 +18,7 @@ from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QObject, QThread, Signal
 
 from .device import Device, DeviceDescriptor, SinkKind, sink_schema_errors
+from .serial_arbiter import port_scan
 from .devicelane import (FAILED, MERGE_NONE, MERGE_SETPOINT, MERGE_TAIL, DeviceLane,
                          LaneOp)
 from .identity import DeviceRegistry, Fingerprint
@@ -91,6 +92,57 @@ class _ConfigOp(LaneOp):
     instance_id: Optional[str] = None
 
 
+# A driver whose discover() takes at least this long is logged at INFO — on the first
+# pass each serial driver probes every port that is not its instrument, with a read
+# timeout per try (roadmap v1 item 6: discovery latency on Windows).
+_SLOW_DISCOVER_S = 1.0
+_SLOW_PASS_S = 3.0
+
+
+def _discovery_pass(drivers, previous: dict, stop, emit, failed,
+                    clock=time.monotonic) -> dict:
+    """One discovery pass over ``drivers``, publishing as it goes.
+
+    After EACH driver, ``emit`` gets the cumulative list: this pass's devices for the
+    drivers scanned so far plus the PREVIOUS pass's for those not yet scanned. The
+    cheap drivers (sims, cameras) thus show up at once instead of after the slowest
+    serial probe, and a device a slow driver found last pass never drops out of the
+    list while that driver is still probing. An emit is skipped when the instance
+    ids are unchanged since the last one — except the pass's final emit, which
+    always happens: the manager relies on one merge per pass (a device the user
+    removed returns to Available through it). ``stop`` set between drivers ends the
+    pass with what was emitted so far; a driver that raises keeps its previous
+    devices and is reported through ``failed``. Returns this pass's per-driver
+    results, to be passed back in as ``previous``. Qt-free; _DiscoveryWorker is the
+    QThread around it."""
+    results: dict = {}
+    if not drivers:
+        emit([])
+        return results
+    last_ids = None
+    for i, drv in enumerate(drivers):
+        if stop.is_set():
+            return previous
+        t0 = clock()
+        try:
+            results[drv] = list(drv.discover())
+        except Exception:  # noqa: BLE001  # silent-ok: failed() is _DiscoveryWorker._discover_failed, a rate-limited WARNING with exc_info
+            failed(drv)
+            results[drv] = list(previous.get(drv, ()))
+        dt = clock() - t0
+        name = getattr(drv, "__name__", repr(drv))
+        if dt >= _SLOW_DISCOVER_S:
+            log.info("discovery: %s took %.1f s", name, dt)
+        else:
+            log.debug("discovery: %s took %.2f s", name, dt)
+        found = [d for d2 in drivers for d in results.get(d2, previous.get(d2, ()))]
+        ids = tuple(d.instance_id for d in found)
+        if (ids != last_ids or i == len(drivers) - 1) and not stop.is_set():
+            emit(found)
+            last_ids = ids
+    return results
+
+
 class _DiscoveryWorker(QThread):
     """The background discovery loop: scan every driver, emit what was found, sleep
     ``interval`` seconds, repeat until stopped.
@@ -119,17 +171,17 @@ class _DiscoveryWorker(QThread):
 
     def run(self) -> None:
         stop = self._stop_evt
+        previous: dict = {}
         while not stop.is_set():
-            found: list[Device] = []
-            for drv in self._drivers:
-                if stop.is_set():
-                    return                  # stopped mid-scan: drop the partial result
-                try:
-                    found.extend(drv.discover())
-                except Exception:           # noqa: BLE001 — one bad driver must not end the scan
-                    self._discover_failed(drv)
-            if not stop.is_set():
-                self.found.emit(found)
+            t0 = time.monotonic()
+            with port_scan():               # one serial-port enumeration per pass
+                previous = _discovery_pass(self._drivers, previous, stop,
+                                           self.found.emit, self._discover_failed)
+            if stop.is_set():
+                return
+            dt = time.monotonic() - t0
+            if dt >= _SLOW_PASS_S:          # the first pass on a box with many ports
+                log.info("discovery pass took %.1f s", dt)
             stop.wait(self._interval)       # wakes at once on stop()
 
     def _discover_failed(self, drv) -> None:

@@ -61,16 +61,16 @@
  },
  "ferrodac/devices/keithley6221.py": {
   "reportIncompatibleMethodOverride": 1,
-  "reportOptionalMemberAccess": 5
+  "reportOptionalMemberAccess": 4
  },
  "ferrodac/devices/lsa31.py": {
   "reportIncompatibleMethodOverride": 1,
-  "reportOptionalMemberAccess": 12
+  "reportOptionalMemberAccess": 11
  },
  "ferrodac/devices/lsc.py": {
   "reportArgumentType": 14,
   "reportIncompatibleMethodOverride": 1,
-  "reportOptionalMemberAccess": 8
+  "reportOptionalMemberAccess": 7
  },
  "ferrodac/devices/python_device.py": {
   "reportArgumentType": 4,
@@ -80,7 +80,7 @@
  "ferrodac/devices/qms200.py": {
   "reportArgumentType": 10,
   "reportIncompatibleMethodOverride": 1,
-  "reportOptionalMemberAccess": 21,
+  "reportOptionalMemberAccess": 20,
   "reportOptionalSubscript": 1
  },
  "ferrodac/devices/shelly_cloud.py": {
@@ -89,7 +89,7 @@
  },
  "ferrodac/devices/tpg256a.py": {
   "reportIncompatibleMethodOverride": 1,
-  "reportOptionalMemberAccess": 8
+  "reportOptionalMemberAccess": 7
  },
  "ferrodac/diagnostics.py": {
   "reportArgumentType": 1,

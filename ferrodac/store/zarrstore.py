@@ -56,6 +56,7 @@ from __future__ import annotations
 import functools
 import logging
 import math
+import os
 from typing import cast
 import re
 import threading
@@ -108,6 +109,7 @@ from .intervals import gap_threshold as _gap_threshold
 from .intervals import split_intervals as _split_intervals
 from .intervals import split_raw as _split_raw
 from .intervals import widen as _widen
+from . import retention
 
 log = logging.getLogger(__name__)
 
@@ -310,6 +312,92 @@ class ZarrStore:
                 self._key_cache[n] = k
             out.append(k)
         return out
+
+    # -- retention: usage, free space, epoch spans, deletion (store/retention.py) ----
+    @property
+    def path(self) -> str:
+        """The store's directory on disk ('' for a non-local backing store)."""
+        root = getattr(self.root.store, "root", None)
+        return str(root) if root is not None else ""
+
+    def usage(self, uuid=None) -> int:
+        """Bytes on disk for one source (``uuid``) or the whole store. A directory
+        walk over many small chunk files: on demand only (the storage dialog)."""
+        if not self.path:
+            return 0
+        if uuid is None:
+            return retention.dir_bytes(self.path)
+        return retention.dir_bytes(os.path.join(self.path, self._gname(uuid)))
+
+    def free_bytes(self) -> int:
+        """Free bytes on the disk holding the store (0 for a non-local store)."""
+        return retention.free_bytes(self.path) if self.path else 0
+
+    @_locked
+    def epoch_spans(self, uuid) -> list:
+        """Every committed epoch of ``uuid`` as a retention.EpochSpan (epoch, t0, t1,
+        n, bytes on disk), in listed order; [] for a source the store does not hold.
+        Served from the epoch index; the sizes are one directory walk per epoch."""
+        try:
+            idx = self._epoch_index(uuid)
+        except KeyError:
+            return []
+        gdir = os.path.join(self.path, self._gname(uuid)) if self.path else ""
+        out = []
+        for ep, meta in idx.items():
+            n = self._committed_n(meta)
+            if n <= 0 or meta.get("t0") is None or meta.get("t1") is None:
+                continue                         # listed but never committed
+            size = retention.dir_bytes(os.path.join(gdir, ep)) if gdir else 0
+            out.append(retention.EpochSpan(ep, float(meta["t0"]), float(meta["t1"]),
+                                           int(n), size))
+        return out
+
+    @_locked
+    def delete_epochs(self, uuid, epochs) -> int:
+        """Delete the listed epochs of ``uuid`` from disk and from the source's epoch
+        list; returns the bytes they held. WHAT may go is the caller's decision
+        (retention.prunable: never a recorded span, never an epoch the writer is
+        appending to); this only does it safely: under the lock every per-epoch
+        cache (writer handle, chunk-index mirror, coverage memo, incremental tail,
+        length, origin) is dropped first, the group is removed, and the 'epochs'
+        attr is rewritten LAST, so a crash in between leaves at worst a dangling
+        name, which every reader already skips. Unlisted names are ignored."""
+        want = {str(e) for e in epochs}
+        if not want:
+            return 0
+        try:
+            g = self._source(uuid)
+        except KeyError:
+            return 0
+        gname = self._gname(uuid)
+        listed = [str(ep) for ep in cast(list, g.attrs.get("epochs", []))]
+        gone = [ep for ep in listed if ep in want]
+        if not gone:
+            return 0
+        gdir = os.path.join(self.path, gname) if self.path else ""
+        freed = 0
+        for ep in gone:
+            if gdir:
+                freed += retention.dir_bytes(os.path.join(gdir, ep))
+            self._handles.pop((gname, ep), None)
+            self._cidx.pop((gname, ep), None)
+            self._ivtail.pop((gname, ep), None)
+            if self._epoch_n is not None:
+                self._epoch_n.pop((uuid, ep), None)
+            self._epoch_origin.pop((uuid, ep), None)
+            self._nonmono_warned.discard((gname, ep))
+            try:
+                del g[ep]  # pyright: ignore[reportIndexIssue] — zarr 3 Group has __delitem__
+            except (KeyError, FileNotFoundError):
+                pass                             # a dangling name: nothing on disk
+        self._cov_cache.pop(uuid, None)
+        idx = self._emeta.get(gname)
+        if idx is not None:
+            for ep in gone:
+                idx.pop(ep, None)
+        g.attrs["epochs"] = [ep for ep in listed if ep not in want]
+        return freed
 
     def source_dtype(self, uuid) -> str:
         """The stored datatype tag of a source ("scalar" | "trace" | "bool" | …,

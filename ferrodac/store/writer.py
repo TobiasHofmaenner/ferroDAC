@@ -69,6 +69,7 @@ import numpy as np
 from ..core.errors import report
 from ..core.reading import scalar_value
 from ..core.trace import Trace
+from . import retention
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +80,7 @@ _INTERVAL = 2.0         # …or once its oldest unflushed sample is this many se
 #                         accepts writes a crash loses at most about this window
 #                         (the durable store is the sole crash-safe write path)
 _ROLLUP_EVERY = 50_000  # rebuild an epoch's rollup pyramid every N new samples
+_DISK_CHECK_S = 2.0     # how often (writer clock) the free-space floor is checked
 _MAX_PENDING = 500_000  # unflushed scalar samples kept per source (store failing)
 _MAX_PENDING_SCANS = 256  # unflushed trace scans kept per source (store failing)
 _BACKOFF_MAX = 30.0     # seconds: cap of the per-source retry backoff (1, 2, 4 … s)
@@ -97,8 +99,17 @@ class StoreWriter:
     def __init__(self, store, chunk=_CHUNK, flush_interval=_INTERVAL,
                  rollup_every=_ROLLUP_EVERY, *, clock=time.monotonic,
                  max_pending=_MAX_PENDING, max_pending_scans=_MAX_PENDING_SCANS,
-                 max_rolls=_MAX_ROLLS):
+                 max_rolls=_MAX_ROLLS, disk_floor_bytes=None):
         self.store = store
+        # The free-space floor (store/retention.py): below it no append runs. A store
+        # without a disk path (an in-memory fake) is never paused.
+        self._floor = retention.FLOOR_BYTES if disk_floor_bytes is None else int(disk_floor_bytes)
+        self._resume_at = self._floor + retention.RESUME_MARGIN_BYTES
+        self._store_path = getattr(store, "path", "") or ""
+        self._low_disk = False
+        self._disk_free = None          # last free-bytes reading (None before the first)
+        self._disk_next = float("-inf")  # writer-clock time of the next check
+        self._live: set = set()         # (key, epoch) appended to in this process
         self._chunk = chunk
         self._interval = flush_interval
         self._rollup_every = rollup_every
@@ -476,6 +487,8 @@ class StoreWriter:
         dq = self._pend.get(key)
         if not dq:
             return True
+        if self._disk_paused(now):               # the free-space floor: nothing is written
+            return False
         if not force and self._backing_off(key, now):
             return False
         while dq:
@@ -501,6 +514,8 @@ class StoreWriter:
         dq = self._tpend.get(key)
         if not dq:
             return True
+        if self._disk_paused(now):               # the free-space floor: nothing is written
+            return False
         if not force and self._backing_off(key, now):
             return False
         while dq:
@@ -513,6 +528,7 @@ class StoreWriter:
                 self._failed(key, now, "scan append")
                 return False
             dq.popleft()
+            self._live.add((key, ep))
         self._recovered(key)
         return True
 
@@ -559,6 +575,7 @@ class StoreWriter:
         """Rollup bookkeeping after ``n`` samples landed in scalar epoch ``ep``."""
         bk = (key, ep)
         self._written.add(bk)
+        self._live.add(bk)
         c = self._since_rollup.get(bk, 0) + n
         if c >= self._rollup_every:
             c = 0
@@ -643,4 +660,47 @@ class StoreWriter:
                 "clock_steps": self.clock_steps,
                 "ooo_dropped": self.ooo_dropped,
                 "rollup_errors": self.rollup_errors,
+                "low_disk": self._low_disk,
+                "free_bytes": self._disk_free,
+                "floor_bytes": self._floor,
             }
+
+    # -- retention: the free-space floor + the epochs a prune must leave alone -----
+    def _disk_paused(self, now) -> bool:
+        """True while the store's disk is below the free-space floor: no append runs
+        (pending data waits; past the pending cap the oldest is dropped and counted,
+        as for a failing store), ``stats()['low_disk']`` is set for the app's red
+        label, and the flag clears only above floor + margin. The disk is asked at
+        most every _DISK_CHECK_S of the writer's clock; a check that fails keeps the
+        previous verdict."""
+        if not self._store_path or self._floor <= 0:
+            return False
+        if now >= self._disk_next:
+            self._disk_next = now + _DISK_CHECK_S
+            try:
+                free = retention.free_bytes(self._store_path)
+            except OSError:
+                report(log, "store disk check", key=self._store_path)
+            else:
+                self._disk_free = free
+                if not self._low_disk and free < self._floor:
+                    self._low_disk = True
+                    log.warning("store writer PAUSED: %s free on %s, below the %s floor; "
+                                "nothing is written until %s is free (File > Manage data "
+                                "storage)", retention.fmt_bytes(free), self._store_path,
+                                retention.fmt_bytes(self._floor),
+                                retention.fmt_bytes(self._resume_at))
+                elif self._low_disk and free >= self._resume_at:
+                    self._low_disk = False
+                    log.info("store writer resumed: %s free on %s",
+                             retention.fmt_bytes(free), self._store_path)
+        return self._low_disk
+
+    def live_epochs(self) -> set:
+        """(key, epoch) pairs a prune must not delete: every epoch this writer has
+        appended to in this process, plus the ones its pending data is headed for."""
+        with self._buflock:
+            live = set(self._live)
+            live |= {(k, seg[0]) for k, dq in self._pend.items() for seg in dq}
+            live |= {(k, sc[0]) for k, dq in self._tpend.items() for sc in dq}
+        return live
