@@ -49,6 +49,8 @@ def contained(base: str, *parts: str) -> "str | None":
     ``realpath(base)``, else None. None also for a path that cannot be resolved or
     compared (an embedded NUL, a different drive on Windows). The returned path is
     the resolved one, so callers act on exactly what was checked."""
+    if any("\x00" in p for p in (base, *parts)):
+        return None             # POSIX realpath raises on a NUL; Windows' swallows it
     try:
         root = os.path.realpath(base)
         path = os.path.realpath(os.path.join(base, *parts))
