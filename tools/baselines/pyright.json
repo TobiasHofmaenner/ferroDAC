@@ -69,7 +69,7 @@
  },
  "ferrodac/devices/lsc.py": {
   "reportArgumentType": 14,
-  "reportIncompatibleMethodOverride": 2,
+  "reportIncompatibleMethodOverride": 1,
   "reportOptionalMemberAccess": 8
  },
  "ferrodac/devices/python_device.py": {
