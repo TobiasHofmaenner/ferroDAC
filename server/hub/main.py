@@ -15,6 +15,7 @@ import grpc
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
 from .core import HUB_VERSION, Hub
+from .rollups import RollupScheduler
 from .service import (
     BackupServicer,
     DocsServicer,
@@ -29,23 +30,37 @@ from .service import (
 log = logging.getLogger("hub")
 
 
+def _optional(flag: str) -> bool:
+    """Is the escape hatch `flag` (HUB_STORE_OPTIONAL / HUB_VIDEO_OPTIONAL) set
+    to 1?"""
+    return os.environ.get(flag, "").strip() == "1"
+
+
 def _open_store(store_dir):
-    """The hub's durable Zarr store (same engine as the app). None disables the
-    Store service's persistence (it then reports empty / accepts nothing)."""
+    """The hub's durable Zarr store (same engine as the app). With store_dir unset
+    it returns None: a live-only hub, whose Store reads answer empty and whose
+    sync RPCs abort FAILED_PRECONDITION. A store_dir that is set but fails to open
+    stops the hub (SystemExit) instead of silently running without its store,
+    unless HUB_STORE_OPTIONAL=1, which logs the error and returns None."""
     if not store_dir:
         return None
     try:
         from ferrodac.store import ZarrStore
         return ZarrStore(store_dir)
     except Exception as exc:                          # noqa: BLE001
-        log.warning("hub store disabled (%s): %s", store_dir, exc)
-        return None
+        log.error("hub store %s failed to open: %s", store_dir, exc)
+        if _optional("HUB_STORE_OPTIONAL"):
+            log.error("HUB_STORE_OPTIONAL=1: running live-only, sync refused")
+            return None
+        raise SystemExit(f"hub store {store_dir} failed to open: {exc} "
+                         f"(set HUB_STORE_OPTIONAL=1 to run live-only)") from exc
 
 
 def _video_dir():
     """Where the hub keeps synced ambient-video segments (§9.3 phase 3):
     HUB_VIDEO_DIR, else a `video/` sibling of the Zarr store (mirroring the app's
-    <app_dir>/video next to store.zarr). None disables the VideoStore service."""
+    <app_dir>/video next to store.zarr). None: no video store (see
+    _open_video_store)."""
     v = os.environ.get("HUB_VIDEO_DIR")
     if v:
         return v
@@ -57,16 +72,28 @@ def _video_dir():
 
 
 def _open_video_store(video_dir):
-    """The hub's ambient-video segment store: sync target + backfill source. None
-    disables the VideoStore service (it reports empty / accepts nothing)."""
+    """The hub's ambient-video segment store: sync target + backfill source. With
+    video_dir unset it returns None: VideoStore reads answer empty and its sync
+    RPCs abort FAILED_PRECONDITION. Opening creates the directory and checks it is
+    writable (VideoStore itself touches no disk until the first segment), so a
+    bad path stops the hub (SystemExit) unless HUB_VIDEO_OPTIONAL=1, which logs
+    the error and returns None."""
     if not video_dir:
         return None
     try:
         from ferrodac.core.videostore import VideoStore
+        os.makedirs(video_dir, exist_ok=True)
+        if not os.access(video_dir, os.W_OK | os.X_OK):
+            raise PermissionError(f"{video_dir} is not writable")
         return VideoStore(video_dir)
     except Exception as exc:                          # noqa: BLE001
-        log.warning("hub video store disabled (%s): %s", video_dir, exc)
-        return None
+        log.error("hub video store %s failed to open: %s", video_dir, exc)
+        if _optional("HUB_VIDEO_OPTIONAL"):
+            log.error("HUB_VIDEO_OPTIONAL=1: running without a video store, "
+                      "video sync refused")
+            return None
+        raise SystemExit(f"hub video store {video_dir} failed to open: {exc} "
+                         f"(set HUB_VIDEO_OPTIONAL=1 to run without it)") from exc
 
 
 def build_server(hub: "Hub | None" = None, store=None, video_store=None
@@ -74,8 +101,14 @@ def build_server(hub: "Hub | None" = None, store=None, video_store=None
     """Wire a gRPC server around a Hub (shared by main and the e2e test). `store`
     is the hub's durable ZarrStore (sync target + read tier); `video_store` is the
     ambient-video segment store (§9.3 phase 3 sync target + backfill); both may be
-    None."""
+    None (reads then answer empty and that service's sync RPCs abort
+    FAILED_PRECONDITION).
+
+    With a store, ``hub.rollups`` is the RollupScheduler that finalizes synced
+    epochs (None without one). It is built here but NOT started: serve() starts
+    it, so a test drives ``hub.rollups.run_once()`` deterministically."""
     hub = hub or Hub()
+    hub.rollups = RollupScheduler(store) if store is not None else None
     # Match the clients' lifted message cap (ferrodac.net.GRPC_CHANNEL_OPTIONS): the
     # default 4 MiB is too small for a backlogged store-sync chunk or a full-res
     # ReadRawTrace response. (Clients also split sync pushes to stay well under it.)
@@ -98,7 +131,7 @@ def build_server(hub: "Hub | None" = None, store=None, video_store=None
     rpc.add_TagsServicer_to_server(TagsServicer(hub), server)
     rpc.add_ProjectsServicer_to_server(ProjectsServicer(hub), server)
     rpc.add_DocsServicer_to_server(DocsServicer(hub), server)
-    rpc.add_StoreServicer_to_server(StoreServicer(store), server)
+    rpc.add_StoreServicer_to_server(StoreServicer(store, rollups=hub.rollups), server)
     rpc.add_VideoStoreServicer_to_server(VideoStoreServicer(video_store), server)
     rpc.add_BackupServicer_to_server(BackupServicer(hub), server)
     return server, hub
@@ -168,6 +201,8 @@ async def serve() -> None:
     server.add_insecure_port(addr)
     await server.start()
     log.info("ferroDAC hub %s listening on %s (gRPC, insecure)", HUB_VERSION, addr)
+    if hub.rollups is not None:
+        hub.rollups.start()                          # finalizes synced epochs
     backup_task = asyncio.create_task(_backup_loop(hub)) if _backup_dir() else None
 
     stop = asyncio.Event()
@@ -183,6 +218,8 @@ async def serve() -> None:
         backup_task.cancel()
         hub.flush_backups()                          # final backup before we go
     await server.stop(grace=2.0)
+    if hub.rollups is not None:
+        hub.rollups.stop()                           # no pushes left to note
 
 
 def main() -> None:

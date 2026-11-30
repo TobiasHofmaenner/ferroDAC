@@ -59,11 +59,13 @@ class PlayerBar(QtWidgets.QWidget):
         self._sync()
 
     # -- controls (drive the shared head) ------------------------------------
+    # Step = half the slide width; shift_to translates the window (keeps its
+    # width — in grow mode the anchor moves too) and clamps the front to now.
     def _back(self):
-        self.tc.park(self.tc.head - self.tc.width / 2)
+        self.tc.shift_to(self.tc.head - self.tc.width / 2)
 
     def _fwd(self):
-        self.tc.park(self.tc.head + self.tc.width / 2)    # park clamps to now
+        self.tc.shift_to(self.tc.head + self.tc.width / 2)
 
     def _toggle_play(self):
         self.tc.pause() if self.tc.moving else self.tc.play()

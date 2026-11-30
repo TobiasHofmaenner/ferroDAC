@@ -16,7 +16,7 @@ import numpy as np
 import pyqtgraph as pg
 from qtpy import QtCore, QtGui, QtWidgets
 
-from ._common import color_for
+from ._common import app_settings, color_for
 
 _BG = "#161620"
 _PANEL = "#1e1e2a"
@@ -223,13 +223,15 @@ class Ribbon(pg.PlotWidget):
         self.getAxis("left").setWidth(60)
         self._names = names or {}
         self._labels = []
-        self._bars = []
+        self._bars = {}                      # source key -> its ONE BarGraphItem
+        self._bar_state = {}                 # source key -> (y, intervals) last drawn
         self._region_ref = (t0, t1)          # last-set region (for edge detection)
         self._rows = list(sources)
         # video lanes (cameras) live in a band at NEGATIVE y below the scalar rows
         self._video_rows = list(cameras or [])
         self._video_cover = dict(video_cover or {})
-        self._video_bars = []
+        self._video_bars = {}                # camera -> its ONE BarGraphItem
+        self._video_bar_state = {}           # camera -> (y, intervals) last drawn
         self._video_labels = []
         for i, key in enumerate(self._rows):
             y = len(self._rows) - 1 - i
@@ -266,21 +268,46 @@ class Ribbon(pg.PlotWidget):
         self.getPlotItem().getViewBox().sigXRangeChanged.connect(self._reflow)
         self._reflow()
 
-    def _draw_bars(self, cover):
-        """(Re)draw the per-source coverage bars — called on open and whenever
-        live data extends coverage, so the tracks grow with the data."""
-        for b in self._bars:
-            self.removeItem(b)
-        self._bars = []
-        n = len(self._rows)
-        for i, key in enumerate(self._rows):
-            y = n - 1 - i
-            brush = color_for(key)                            # track in its source colour
-            for (a, b) in cover.get(key, []):
-                item = pg.BarGraphItem(x0=a, width=max(b - a, 1.0), y0=y + 0.15,
-                                       height=0.5, brush=brush, pen=None)
+    def _sync_bar_rows(self, rows, cover, items, state, y_of, style) -> None:
+        """Bring one BarGraphItem per row in line with `cover` (row -> [(a, b)]).
+        Each row's intervals live in ONE item as arrays, never one item per
+        interval (20 rows x 1000 intervals rebuilt as 20k items took about a
+        minute per change). Rows that left `rows` lose their item; a row whose
+        (y, intervals) is unchanged is skipped; otherwise its item is created
+        once (`style(row)` gives its brush/pen) or updated in place via setOpts.
+        A row with no intervals keeps a hidden item: an empty BarGraphItem has a
+        (0,0) bounding rect."""
+        keep = set(rows)
+        for gone in [k for k in items if k not in keep]:
+            self.removeItem(items.pop(gone))
+            state.pop(gone, None)
+        for i, row in enumerate(rows):
+            y = y_of(i)
+            ivs = tuple((float(a), float(b)) for a, b in cover.get(row, ()))
+            if row in items and state.get(row) == (y, ivs):
+                continue
+            arr = np.asarray(ivs, dtype=float).reshape(-1, 2)
+            opts = dict(x0=arr[:, 0], width=np.maximum(arr[:, 1] - arr[:, 0], 1.0),
+                        y0=np.full(len(ivs), y + 0.15), height=0.5)
+            item = items.get(row)
+            if item is None:
+                item = pg.BarGraphItem(**opts, **style(row))
                 self.addItem(item)
-                self._bars.append(item)
+                items[row] = item
+            else:
+                item.setOpts(**opts)
+            item.setVisible(bool(ivs))
+            state[row] = (y, ivs)
+
+    def _draw_bars(self, cover):
+        """Sync the per-source coverage bars (one item per source row) — called
+        on open, whenever live data extends coverage (so the tracks grow with
+        the data) and when the rows change."""
+        n = len(self._rows)
+        self._sync_bar_rows(self._rows, cover, self._bars, self._bar_state,
+                            lambda i: n - 1 - i,
+                            lambda key: {"brush": color_for(key),  # its source colour
+                                         "pen": None})
 
     def set_coverage(self, cover):
         self._draw_bars(cover)
@@ -312,18 +339,12 @@ class Ribbon(pg.PlotWidget):
         self._draw_video_bars()
 
     def _draw_video_bars(self) -> None:
-        for b in self._video_bars:
-            self.removeItem(b)
-        self._video_bars = []
+        """Sync the video lanes' bars — one item per camera, like the scalar rows."""
         r, g, b = self._VIDEO_HUE
-        for j, cam in enumerate(self._video_rows):
-            y = self._video_y(j)
-            for (a, b2) in self._video_cover.get(cam, []):
-                item = pg.BarGraphItem(x0=a, width=max(b2 - a, 1.0), y0=y + 0.15,
-                                       height=0.5, brush=(r, g, b, 130),
-                                       pen=pg.mkPen(r, g, b, 220))
-                self.addItem(item)
-                self._video_bars.append(item)
+        self._sync_bar_rows(self._video_rows, self._video_cover, self._video_bars,
+                            self._video_bar_state, self._video_y,
+                            lambda _cam: {"brush": (r, g, b, 130),
+                                          "pen": pg.mkPen(r, g, b, 220)})
 
     def set_video_coverage(self, cover: dict) -> None:
         """Refresh the video lanes' bars (async delivery — the window guards
@@ -467,7 +488,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._video_backfill = None          # hub pull engine (§9.3 ph3), set by app
         self._pin_fn = None                  # (t0,t1) -> pin the window to local (§12.1)
         self._reads = reads                  # async resolver facade (§21.3); the
-        #                                      coverage tick + preview queries go
+        #                                      coverage reads, the store's catalog
+        #                                      listing and preview queries go
         #                                      through it so they never block paint.
         #                                      None → synchronous (headless/tests).
         self._names = dict(names or {})      # key -> human display name (accumulated)
@@ -497,46 +519,46 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._charts: dict = {}
         self._syncing = False                           # guard tc⇄ribbon feedback
 
+        # The durable store's catalog, as last listed. Listing it is store I/O, so
+        # it runs on the read pool (_sync_sources) and lands here; until the first
+        # listing arrives the rows are the in-memory (live) names only. Headless
+        # (no ReadService) lists it synchronously, here and on every sync.
+        self._store_keys: list = ([] if reads is not None
+                                  else list(store.sources() or []))
+        self._listed = False                 # the catalog has landed once (rows
+        #                                      complete, saved checks re-applied)
+        self._saved_checks: set = set()
         self._sources, self._names = self._available()
-        # Seed coverage from LOCAL tiers only — this runs on the GUI thread at
-        # open, and the full resolver walks the hub tier's GetCoverage gRPC per
-        # source (a cold cache on a hub project = N round-trips = a multi-second
-        # freeze, watchdog 2026-07-10). The async refresh scheduled below fills
-        # in hub coverage through ReadService moments after the window is up.
-        self._cover = {k: resolver.coverage(k, local_only=True)
-                       for k in self._sources}
-        # video coverage seed — LOCAL disk (json/os), the video analog of the
-        # local_only scalar seed; the periodic refresh runs off the paint thread
+        # No coverage I/O at open: this runs on the GUI thread, and a scan per
+        # source (a hub GetCoverage gRPC each, or a full-history zarr walk) froze
+        # it for seconds on a big or hub-backed project. Seed from whatever the
+        # ReadService already caches (empty rows otherwise); the async refresh
+        # scheduled below fills the bars moments after the window is up. Headless
+        # (no ReadService): a synchronous seed from the LOCAL tiers.
+        self._cover = self._seed_coverage(self._sources)
+        # video coverage seed — LOCAL disk (json/os) read inline, no network; the
+        # periodic refresh runs off the paint thread
         if self._video_store is not None:
             try:
                 self._video_cover = {c: self._video_store.coverage(c)
                                      for c in self._video_store.cameras()}
             except Exception:                # noqa: BLE001 — video optional
                 self._video_cover = {}
-        now = time.time()
-        lo = min((c[0][0] for c in self._cover.values() if c), default=now - 600)
-        self.now = now
+        self.now = time.time()
         if self.tc.following:
-            # opened LIVE → follow now with a sane live tail (capped to the session
-            # if it's short), and frame the ribbon at ~3× the window so you land
-            # zoomed in on recent history (not spanning the whole multi-day session,
-            # which made the window a tiny unusable sliver). Scroll/Fit reaches back.
-            self.tc.set_width(max(60.0, min(600.0, now - lo)))
-            self.tc.follow_now()
-            self.t0, self.t1 = self.tc.window
-            w = max(60.0, self.t1 - self.t0)
-            self._view0 = max(lo - 0.04 * w, now - 3.0 * w)   # 3× window, clamped to data
-            self._view1 = now + 0.02 * w
-        else:
-            # opened while PARKED (e.g. after Zoom-to-recording) → keep that exact
-            # window and frame the ribbon around it, so the Timeline lands where you
-            # already are instead of snapping back to the live edge.
-            self.t0, self.t1 = self.tc.window
-            pad = max(1.0, (self.t1 - self.t0) * 0.1)
-            self._view0, self._view1 = self.t0 - pad, self.t1 + pad
+            self.tc.follow_now()             # opened LIVE: snap the head to now
+        lo = self._cover_start()
+        self._frame_initial(self.now - 600 if lo is None else lo)
+        # The seed may know little or nothing of the data's extent (cold cache),
+        # so an open LIVE is framed again once real coverage arrives — unless the
+        # user moved the ribbon or the live window first (_maybe_reframe).
+        self._frame_lo = lo
+        self._frame_width = self.tc.width
+        self._frame_pending = bool(self.tc.following)
+        self._manual_range = False           # the user panned/zoomed or dragged
 
         self._build_ui()
-        self._restore_state()                  # reopen as it was left (checked + speed)
+        self._restore_state()                  # speed now; checked sources with the catalog
         self._refresh()
 
         self._cov_ticks = 0
@@ -547,8 +569,6 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._live_timer = QtCore.QTimer(self, interval=500)
         self._live_timer.timeout.connect(self._live_tick)
         self._live_timer.start()
-        # hub coverage arrives async (the init seed above was local-only)
-        QtCore.QTimer.singleShot(0, self._refresh_coverage)
         self._marker_unsub = None
         if self._markers is not None:
             self._markers.changed.connect(self._sync_media_marks)
@@ -567,6 +587,11 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._refresh_timer.timeout.connect(self._refresh)
         self._cov_timer = QtCore.QTimer(self, interval=500, singleShot=True)
         self._cov_timer.timeout.connect(self._refresh_coverage)
+        # the store's catalog (rows + the checked restore) and the coverage bars
+        # both arrive async — the seed above did no I/O. Last, so a synchronous
+        # (headless) delivery finds every timer and handler in place.
+        self._sync_sources()
+        QtCore.QTimer.singleShot(0, self._refresh_coverage)
 
     def _sync_media_marks(self) -> None:
         """Media tags (kind="media") as thin photo marks on the ribbon, so a
@@ -597,17 +622,83 @@ class TimelineWindow(QtWidgets.QMainWindow):
     def _name(self, key):
         return self._names.get(key) or _label(key)
 
+    # -- opening frame (no coverage I/O on the GUI thread) --------------------
+    def _seed_coverage(self, keys) -> dict:
+        """Coverage to draw before any read lands: the ReadService cache's last
+        answer per source, else [] — no I/O. Headless (no ReadService): read the
+        LOCAL tiers inline (never the hub tier's per-source gRPC)."""
+        if self._reads is not None:
+            return {k: self._reads.cached_coverage(k) or [] for k in keys}
+        return {k: self.resolver.coverage(k, local_only=True) for k in keys}
+
+    def _cover_start(self):
+        """Earliest covered instant across the shown sources, or None if none."""
+        return min((c[0][0] for c in self._cover.values() if c), default=None)
+
+    def _frame_initial(self, lo) -> None:
+        """Frame the opening view from the data's start `lo` (sets t0/t1 and the
+        ribbon's _view0/_view1)."""
+        now = self.now
+        if self.tc.following:
+            # opened LIVE → a sane live tail (capped to the session if it's short),
+            # and the ribbon framed at ~3× the window so you land zoomed in on
+            # recent history (not spanning the whole multi-day session, which made
+            # the window a tiny unusable sliver). Scroll/Fit reaches back.
+            self.tc.set_width(max(60.0, min(600.0, now - lo)))
+            self.t0, self.t1 = self.tc.window
+            w = max(60.0, self.t1 - self.t0)
+            self._view0 = max(lo - 0.04 * w, now - 3.0 * w)   # 3× window, clamped to data
+            self._view1 = now + 0.02 * w
+        else:
+            # opened while PARKED (e.g. after Zoom-to-recording) → keep that exact
+            # window and frame the ribbon around it, so the Timeline lands where you
+            # already are instead of snapping back to the live edge.
+            self.t0, self.t1 = self.tc.window
+            pad = max(1.0, (self.t1 - self.t0) * 0.1)
+            self._view0, self._view1 = self.t0 - pad, self.t1 + pad
+
+    def _note_manual_range(self, *_):
+        """The user panned/zoomed the ribbon or dragged its window: the opening
+        re-frame must not override them."""
+        self._manual_range = True
+
+    def _maybe_reframe(self, complete: bool) -> None:
+        """On the first coverage delivery after a LIVE open that answers for the
+        complete rows (`complete`: the catalog has landed and the request covered
+        every current row), frame again from the data's real start — the open
+        framed from the cache seed, which may have known nothing. Skipped if the
+        user moved the ribbon, the head is no longer live, or the live width was
+        changed meanwhile; runs at most once."""
+        if not self._frame_pending or not complete:
+            return
+        self._frame_pending = False
+        if self._manual_range or not self.tc.following:
+            return
+        if self.tc.width != self._frame_width:   # resized elsewhere meanwhile
+            return
+        lo = self._cover_start()
+        if lo is None or lo == self._frame_lo:   # no data yet, or nothing new
+            return
+        self.now = time.time()
+        self._frame_initial(lo)
+        vb = self.ribbon.getPlotItem().getViewBox()
+        vb.setLimits(xMax=None)                   # set_now re-clamps for the new view
+        self.ribbon.setXRange(self._view0, self._view1, padding=0.02)
+        self.ribbon.set_now(self.now)
+        self.ribbon.set_window(self.t0, self.t1)
+
     def _available(self):
-        """The current source set + names: the durable store's sources unioned
-        with the live ones (a viewer's hub devices may have no stored history yet).
-        Names accumulate so a late-resolving label is never lost."""
+        """The current source set + names: the durable store's sources (as last
+        listed, `_store_keys`; no store I/O here) unioned with the live ones (a
+        viewer's hub devices may have no stored history yet). Names accumulate so
+        a late-resolving label is never lost."""
         names = dict(self._names)
         if self._sources_fn is not None:
             try:
                 names.update(self._sources_fn() or {})
             except Exception:                 # a flaky provider must not break the view
                 pass
-        keys = list(dict.fromkeys(list(self.store.sources()) + list(names)))
+        keys = list(dict.fromkeys(list(self._store_keys) + list(names)))
         return self._lensed(keys), names
 
     def _lensed(self, keys):
@@ -628,21 +719,45 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._rebuild_sources()               # re-filter the list, ribbon and charts
 
     def _sync_sources(self):
-        """Pick up sources that appeared since the last tick (e.g. a device joined
+        """Pick up sources that appeared since the last sync (e.g. a device joined
         the hub) and fold them into the list, ribbon tracks and coverage — so the
-        open Timeline updates without a close/reopen."""
-        keys, names = self._available()          # once — this walks the catalog
+        open Timeline updates without a close/reopen. Listing the store is I/O,
+        so it runs on the read pool and lands in _apply_store_sources; a newer
+        sync supersedes one still in flight. Headless: synchronous."""
+        if self._reads is None:
+            self._apply_store_sources(self.store.sources())
+            return
+        self._reads.call(self.store.sources, key="tl-sources",
+                         on_result=self._apply_store_sources)
+
+    def _apply_store_sources(self, store_keys):
+        """A store listing landed (GUI thread): union it with the in-memory live
+        names, apply the lens, and rebuild only if the shown set changed. The
+        first listing also re-applies the saved checked sources, which may live
+        only in the store."""
+        if not _alive(self.ribbon):              # delivered after teardown → drop
+            return
+        first, self._listed = not self._listed, True
+        self._store_keys = list(store_keys or [])
+        keys, names = self._available()
         if set(keys) != set(self._sources):
-            self._rebuild_sources()
+            self._rebuild_sources(keys, names)   # refreshes coverage for the rows
         else:
             self._names = names                  # names may have resolved late
+            if first:                            # the opening re-frame waits for an
+                self._refresh_coverage()         # answer on the complete rows
+        if first:
+            self._restore_checks()
 
-    def _rebuild_sources(self):
-        """Rebuild the source list + ribbon from the (lens-filtered) current set,
-        preserving which sources are checked. Handles both ADD (a source joined)
-        and REMOVE (the lens narrowed) — dropping the preview chart of any source
-        that's no longer shown."""
-        keys, names = self._available()
+    def _rebuild_sources(self, keys=None, names=None):
+        """Rebuild the source list + ribbon from the (lens-filtered) current set
+        (`keys`/`names`, else _available()), preserving which sources are checked.
+        Handles both ADD (a source joined) and REMOVE (the lens narrowed) —
+        dropping the preview chart of any source that's no longer shown. No
+        coverage I/O here: surviving rows keep their bars, new rows start empty,
+        and _refresh_coverage fills them (async; headless, local tiers inline)."""
+        if keys is None:
+            keys, names = self._available()
         keyset = set(keys)
         checked = {self._src_list.item(i).data(QtCore.Qt.UserRole)
                    for i in range(self._src_list.count())
@@ -664,8 +779,9 @@ class TimelineWindow(QtWidgets.QMainWindow):
                 w.hide()                      # before the reparent — a visible widget
                 w.setParent(None)             # reparented to None re-shows as a
                 w.deleteLater()               # transient top-level window (popup)
-        self._cover = {k: self.resolver.coverage(k) for k in keys}
+        self._cover = {k: self._cover.get(k, []) for k in keys}
         self.ribbon.set_sources(self._sources, self._cover, self._names)
+        self._refresh_coverage()
 
     # -- layout --
     def _build_ui(self):
@@ -716,6 +832,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
                              cameras=list(self._video_cover),
                              video_cover=self._video_cover)
         self.ribbon.setMinimumHeight(130)
+        self.ribbon.getPlotItem().getViewBox().sigRangeChangedManually.connect(
+            self._note_manual_range)                         # mouse pan/zoom
         self.ribbon.windowPreview.connect(self._on_preview)  # dragging → live preview
         self.ribbon.windowChanged.connect(self._on_window)   # release → commit (heavy)
         self.ribbon.recenter.connect(self._recenter)
@@ -817,6 +935,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         if self._syncing:
             return
         self._dragging = True
+        self._manual_range = True
         self.t0, self.t1 = a, b
         self._preview_win = (a, b)
         self._preview_timer.start()
@@ -843,6 +962,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._dragging = False
         if self._syncing:
             return
+        self._manual_range = True
         if mode == "move":
             self.tc.park_window(a, b)         # translate: pin BOTH edges to [a,b]
             #                                   (park alone would keep the old anchor
@@ -854,38 +974,44 @@ class TimelineWindow(QtWidgets.QMainWindow):
             self.tc.park(b)                   # head jump → full-res re-stream
 
     def _live_tick(self):
-        """500 ms VIEW refresh: move the live marker and grow the ribbon coverage
-        bars as data lands. (The CLOCK heartbeat that ticks tc lives in the app,
+        """500 ms VIEW refresh: move the live marker; every 2 s, fold in sources
+        that joined and grow the ribbon coverage bars as data lands (both read
+        off the GUI thread). (The CLOCK heartbeat that ticks tc lives in the app,
         so the head advances even with the Timeline closed and the two views
         never double-drive it.)"""
         self.now = time.time()
         self.ribbon.set_now(self.now)
-        self._sync_sources()                          # fold in sources that joined live
         self._cov_ticks += 1
-        if self._cov_ticks % 4 == 0:                  # coverage changes slowly (~2s)
+        if self._cov_ticks % 4 == 0:                  # sources/coverage change slowly
+            self._sync_sources()                      # fold in sources that joined live
             self._refresh_coverage()
             self._refresh_video_coverage()
             self._sync_video_cameras()
 
     def _refresh_coverage(self) -> None:
         """Repull coverage for the ribbon bars. Off the GUI thread via the async
-        facade when present (a big store's per-tick coverage scan is O(epochs));
-        synchronous fallback keeps headless/tests unchanged."""
+        facade when present (a big store's coverage scan is O(epochs), a hub
+        tier's is a gRPC per source); headless (no facade) reads the LOCAL tiers
+        synchronously. The first delivery after a live open may re-frame it."""
         srcs = list(self._sources)
 
         def apply(cov):
             if not _alive(self.ribbon):              # delivered after teardown → drop
                 return
-            cov = {k: cov[k] for k in srcs if k in cov}
+            # onto the CURRENT rows (they may have changed since the request): a
+            # row this answer doesn't cover keeps what it had
+            cov = {k: cov[k] if k in cov else self._cover.get(k, [])
+                   for k in self._sources}
             if cov != self._cover:                    # redraw bars only when changed
                 self._cover = cov
                 self.ribbon.set_coverage(cov)
+            self._maybe_reframe(self._listed and set(srcs) >= set(self._sources))
 
         if self._reads is not None:
             self._reads.coverage_many(srcs, ttl=2.0, key="tl-coverage",
                                       on_result=apply)
         else:
-            apply({k: self.resolver.coverage(k) for k in srcs})
+            apply({k: self.resolver.coverage(k, local_only=True) for k in srcs})
 
     def _refresh_video_coverage(self) -> None:
         """Repull ambient-video coverage for the ribbon's video lanes — OFF the
@@ -919,18 +1045,20 @@ class TimelineWindow(QtWidgets.QMainWindow):
         # (not park): in GROW mode park() only moves the head, leaving the anchor at
         # launch — so parking into the PAST made window = (min(anchor, head), head)
         # collapse to (head, head), a zero-width line. park_window sets the back edge
-        # (the anchor when growing) so the window keeps its width.
-        half = max(0.5, self.tc.width / 2)
+        # (the anchor when growing) so the window keeps its width. The width is the
+        # current WINDOW's (tc.width is only the slide width; a stale value in grow
+        # mode) — window_width falls back to tc.width if the window has collapsed.
+        half = max(0.5, self.tc.window_width / 2)
         self.tc.park_window(t - half, t + half)
 
     def _fit_to_view(self):
-        """Snap the window/head to whatever the ribbon currently shows — navigate
-        the finder (drag=pan, scroll=zoom) to frame a region, then Fit."""
+        """Snap the window to exactly what the ribbon currently shows (front
+        clamped to now) — navigate the finder (drag=pan, scroll=zoom) to frame a
+        region, then Fit. park_window sets BOTH edges (the anchor in grow mode)."""
         x0, x1 = self.ribbon.getPlotItem().getViewBox().viewRange()[0]
         if x1 - x0 < 1e-6:
             return
-        self.tc.width = x1 - x0
-        self.tc.park(x1)
+        self.tc.park_window(x0, x1)
 
     def _frame_slice(self):
         """Reverse of Fit: zoom the finder to frame the current window (with a
@@ -938,16 +1066,18 @@ class TimelineWindow(QtWidgets.QMainWindow):
         t0, t1 = self.tc.window
         if t1 - t0 <= 0:
             return
+        self._manual_range = True
         pad = (t1 - t0) * 0.1
         self.ribbon.getPlotItem().getViewBox().setXRange(t0 - pad, t1 + pad, padding=0)
 
     def _day_densities(self):
         """{date: 0..1} fraction of each day covered by any source — for the
-        calendar tinting (GitHub-contribution style)."""
+        calendar tinting (GitHub-contribution style). From the ribbon's coverage
+        (self._cover, refreshed async), never a scan on the GUI thread."""
         import datetime as dt
         secs: dict = {}
         for k in self._sources:
-            for (a, b) in self.resolver.coverage(k):
+            for (a, b) in self._cover.get(k, ()):
                 t = a
                 while t < b:
                     day = dt.date.fromtimestamp(t)
@@ -958,14 +1088,14 @@ class TimelineWindow(QtWidgets.QMainWindow):
         return {d: min(1.0, s / 86400.0) for d, s in secs.items()}
 
     def _open_calendar(self):
-        covs = [self.resolver.coverage(k) for k in self._sources]
+        covs = [self._cover.get(k, []) for k in self._sources]   # the ribbon's, no I/O
         starts = [c[0][0] for c in covs if c]
         earliest = min(starts) if starts else time.time() - 86400
         dlg = DateJumpDialog(earliest, time.time(), self._day_densities(), self)
         if dlg.exec():
             t0, t1 = dlg.epoch_range()
-            self.tc.width = max(1.0, t1 - t0)
-            self.tc.park(t1)                  # jump the head to the selected range
+            self.tc.park_window(t0, t1)       # the window becomes the picked range
+            #                                   (front clamped to now; both edges set)
 
     def _jump(self, a, b):
         self.t0, self.t1 = a, b
@@ -1043,37 +1173,48 @@ class TimelineWindow(QtWidgets.QMainWindow):
 
     # -- persistence (reopen as left) ----------------------------------------
     def _restore_state(self) -> None:
-        """Reopen the Timeline the way it was left — which sources are shown +
-        the playback speed. (The data window, slide/grow and head live on the
-        shared TimeContext, so they already persist across open/close.)"""
+        """Reopen the Timeline the way it was left — the playback speed now, and
+        which sources are shown once the store's catalog is listed
+        (_restore_checks: a saved source may exist only in the store). (The data
+        window, slide/grow and head live on the shared TimeContext, so they
+        already persist across open/close.)"""
         import json
-        raw = QtCore.QSettings("ferroDAC", "ferroDAC").value("timeline/state", "")
+        raw = app_settings().value("timeline/state", "")
         st = {}
         if raw:
             try:
                 st = json.loads(raw)
             except Exception:
                 st = {}
-        checked = set(st.get("checked", []))
+        self._saved_checks = set(st.get("checked", []))
+        sp = st.get("speed")
+        if sp and self._speed.findText(f"{int(sp)}×") >= 0:
+            self._speed.setCurrentText(f"{int(sp)}×")    # fires → sets tc.speed
+
+    def _restore_checks(self) -> None:
+        """Check the saved sources, else the first three — once, on the first
+        store listing (every row is known by then)."""
         restored = 0
         for i in range(self._src_list.count()):
             it = self._src_list.item(i)
-            if it.data(QtCore.Qt.UserRole) in checked:
+            if it.checkState() == QtCore.Qt.Checked:     # checked by the user meanwhile
+                restored += 1
+            elif it.data(QtCore.Qt.UserRole) in self._saved_checks:
                 it.setCheckState(QtCore.Qt.Checked)      # fires _toggle → builds chart
                 restored += 1
         if restored == 0:                                # nothing saved/present → defaults
             for i in range(min(3, self._src_list.count())):
                 self._src_list.item(i).setCheckState(QtCore.Qt.Checked)
-        sp = st.get("speed")
-        if sp and self._speed.findText(f"{int(sp)}×") >= 0:
-            self._speed.setCurrentText(f"{int(sp)}×")    # fires → sets tc.speed
 
     def _save_state(self) -> None:
         import json
         checked = [self._src_list.item(i).data(QtCore.Qt.UserRole)
                    for i in range(self._src_list.count())
                    if self._src_list.item(i).checkState() == QtCore.Qt.Checked]
-        QtCore.QSettings("ferroDAC", "ferroDAC").setValue(
+        if not self._listed:                 # closed before the catalog landed:
+            checked += [k for k in sorted(self._saved_checks)   # keep the saved set
+                        if k not in checked]
+        app_settings().setValue(
             "timeline/state", json.dumps({"checked": checked, "speed": self.tc.speed}))
 
     def set_pin_handler(self, fn) -> None:

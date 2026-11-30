@@ -21,6 +21,8 @@ import os
 import shutil
 import threading
 
+from ferrodac.core.wirecheck import contained, is_safe_id
+
 log = logging.getLogger("hub.backup")
 
 MARKER = "ferrodac-project.json"          # self-identifying; survives the strict mirror
@@ -32,7 +34,12 @@ class ProjectBackup:
     The per-project backend SUBFOLDER is chosen by the client (Phase 2) and recorded by
     a ``ferrodac-project.json`` marker in that folder — so the ``id -> folder`` map is
     rebuilt by SCANNING markers, never a separate state file. Unmapped projects default
-    to ``backup_dir/<id>/`` (Phase 1)."""
+    to ``backup_dir/<id>/`` (Phase 1).
+
+    Project ids come off the wire: every per-project entry point refuses an id that
+    fails ``is_safe_id``, and the folders an id names (the source under
+    ``projects_dir``, the default destination under ``backup_dir``) are resolved with
+    ``contained()`` so they can never land outside their root."""
 
     def __init__(self, projects_dir: str, backup_dir: str) -> None:
         self.projects_dir = projects_dir
@@ -76,13 +83,21 @@ class ProjectBackup:
         f = self._mapped(pid)
         return "" if f == pid else f
 
-    def dest_for(self, pid: str) -> str:
-        rel = self._mapped(pid) or pid          # mapped folder, else default <id>
-        return self._fs(rel)
+    def dest_for(self, pid: str) -> "str | None":
+        """The project's backend folder: its mapped folder, else the default <id>
+        (contained in the backup root). None for an unsafe id."""
+        if not is_safe_id(pid):
+            return None
+        rel = self._mapped(pid)
+        return self._fs(rel) if rel else contained(self.backup_dir, pid)
 
     def last_backup(self, pid: str) -> str:
-        """ISO-8601 UTC mtime of the project's marker (when it last mirrored), '' if never."""
-        marker = os.path.join(self.dest_for(pid), MARKER)
+        """ISO-8601 UTC mtime of the project's marker (when it last mirrored), '' if
+        never or for an unsafe id."""
+        dest = self.dest_for(pid)
+        if dest is None:
+            return ""
+        marker = os.path.join(dest, MARKER)
         try:
             ts = os.path.getmtime(marker)
         except OSError:
@@ -135,7 +150,11 @@ class ProjectBackup:
     def set_folder(self, pid: str, name: str, folder: str) -> dict:
         """Point project `pid`'s backup at `folder` (relative to the root). Empty/new →
         assign; an existing marker for THIS project → claim (re-attach); a marker for a
-        DIFFERENT project → reject (never clobber). Returns {ok, claimed, detail, folder}."""
+        DIFFERENT project → reject (never clobber); an unsafe `pid` → reject.
+        Returns {ok, claimed, detail, folder}."""
+        if not is_safe_id(pid):
+            return {"ok": False, "claimed": False, "folder": "",
+                    "detail": "Unknown project."}
         rel = self._norm_rel(folder)
         if rel is None or rel == "":
             return {"ok": False, "claimed": False, "folder": "",
@@ -166,9 +185,9 @@ class ProjectBackup:
 
     def make_zip(self, pid: str, dest: str):
         """Generate a self-contained download zip of a project (files + history.bundle)
-        from the hub's project folder. Returns dest, or None if unknown."""
-        src = os.path.join(self.projects_dir, pid)
-        if not os.path.isdir(src):
+        from the hub's project folder. Returns dest, or None if unknown or unsafe."""
+        src = contained(self.projects_dir, pid) if is_safe_id(pid) else None
+        if src is None or not os.path.isdir(src):
             return None
         import types
         from ferrodac.core.archive import archive_project
@@ -176,12 +195,15 @@ class ProjectBackup:
 
     def mirror(self, pid: str, name: str = "") -> bool:
         """Incrementally mirror project `pid` to the backend. Returns True if anything
-        changed. Never raises."""
-        src = os.path.join(self.projects_dir, pid)
-        if not os.path.isdir(src):
+        changed; False also for an unsafe id or a folder outside its root. Never raises."""
+        src = contained(self.projects_dir, pid) if is_safe_id(pid) else None
+        if src is None or not os.path.isdir(src):
             return False
-        rel = self._mapped(pid) or pid              # the LOGICAL folder (forward-slash, or the id)
-        dst = self._fs(rel)
+        mapped = self._mapped(pid)
+        rel = mapped or pid                         # the LOGICAL folder (forward-slash, or the id)
+        dst = self._fs(mapped) if mapped else contained(self.backup_dir, pid)
+        if dst is None:
+            return False
         try:
             with self._plock(pid):
                 os.makedirs(dst, exist_ok=True)

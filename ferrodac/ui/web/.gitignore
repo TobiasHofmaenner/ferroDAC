@@ -1,2 +1,3 @@
 node_modules/
-package-lock.json
+# package-lock.json is deliberately TRACKED: dist/ is committed, and CI's web-bundle
+# job rebuilds it from the lockfile (npm ci) and fails if the result differs.

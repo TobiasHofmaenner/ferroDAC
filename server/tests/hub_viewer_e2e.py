@@ -76,7 +76,7 @@ def main() -> int:
     dash = Dashboard(WorkspaceArea(), eng, DeviceManager([]))
     cpid = dash.add_panel("chart")
     hub = HubController(dash, eng, DeviceManager([]))
-    hub.connect(addr, as_agent=False, as_viewer=True)
+    hub.connect_to_hub(addr, as_agent=False, as_viewer=True)
 
     # a separate agent publishes a device + a reading
     agent = HubAgent(addr, agent_id="bench")

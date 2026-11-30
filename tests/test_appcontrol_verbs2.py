@@ -147,6 +147,7 @@ def test_device_config_set_applies_one_option(control_surface):
 def test_device_rename_sets_friendly_name(control_surface):
     w, s = control_surface
     dev = _cfg_device()
+    dev.set_uuid(w.manager.registry.register(dev.fingerprint, friendly=dev.name))
     w.manager._active[dev.instance_id] = dev
 
     out = assert_json_able(
@@ -154,6 +155,7 @@ def test_device_rename_sets_friendly_name(control_surface):
                    scope="control"))
     assert out == {"ok": True, "instance_id": "sim:cfg:1", "name": "Bench A"}
     assert w.manager.descriptor("sim:cfg:1").name == "Bench A"
+    assert w.manager.registry.user_friendly(dev.uuid) == "Bench A"   # kept per machine
 
     with pytest.raises(ControlError):
         s.dispatch("device.rename", {"instance_id": "gone:0", "name": "x"},
@@ -541,6 +543,31 @@ def test_step(control_surface):
     assert abs(tc.head - (h1 + 300.0)) < 1.0
     with pytest.raises(ControlError):
         surface.dispatch("time.step", {"dir": "sideways"}, scope="control")
+
+
+@pytest.mark.ui
+def test_step_in_grow_mode_keeps_window_width(control_surface):
+    """Grow mode: seek and step translate the window (the anchor moves with the
+    head) instead of collapsing it onto the head (UC-5)."""
+    window, surface = control_surface
+    tc = window.time_context
+    surface.dispatch("time.set_grow", {"on": False}, scope="control")
+    surface.dispatch("time.set_width", {"seconds": 600}, scope="control")
+    surface.dispatch("time.set_grow", {"on": True}, scope="control")   # anchor = head-600
+    w0 = tc.window[1] - tc.window[0]
+    assert w0 >= 600.0
+
+    r = assert_json_able(
+        surface.dispatch("time.seek", {"t": time.time() - 7200.0}, scope="control"))
+    t0, t1 = r["window"]
+    assert abs((t1 - t0) - w0) < 1e-3                 # translated, not collapsed
+    h0 = tc.head
+
+    r = assert_json_able(surface.dispatch("time.step", {"dir": "back"}, scope="control"))
+    t0, t1 = r["window"]
+    assert abs((t1 - t0) - w0) < 1e-3                 # width unchanged
+    assert abs(tc.head - (h0 - 300.0)) < 1e-3         # step = tc.width / 2
+    assert r["grow"] is True
 
 
 @pytest.mark.ui

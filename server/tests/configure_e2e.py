@@ -60,7 +60,7 @@ async def main() -> int:
     dev = _make_dev()
     dev.set_uuid(UUID)
 
-    def on_configure(uuid, action, *args):
+    def on_configure(uuid, action, *args, ttl=None):
         if uuid != dev.uuid:
             return False, "unknown device"
         try:

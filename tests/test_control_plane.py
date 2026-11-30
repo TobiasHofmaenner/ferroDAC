@@ -102,6 +102,37 @@ def test_remote_control_dialog_live_refreshes_on_reannounce(qapp):
     dlg.close()
 
 
+
+@pytest.mark.parametrize("text", ["nan", "inf", "-inf", "1e999", "abc", ""])
+def test_remote_dialog_rejects_non_finite_setpoint(qapp, text):
+    """A remote SETPOINT edit only sends a finite number. 'nan'/'inf'/'1e999' parse as
+    floats and used to go out over the wire; garbage was dropped silently. Both now
+    send nothing and flag the edit (CG-3); a valid entry sends and clears the flag."""
+    from ferrodac.core.device import Param, Sink
+    from ferrodac.ui.docks import RemoteControlDialog
+
+    sent = []
+    dlg = RemoteControlDialog(
+        "u", "PSU", [Sink(id="v", name="V", kind=SinkKind.SETPOINT,
+                          params=(Param("v", unit="V"),), value=1.0)],
+        [], send_command=lambda *a: sent.append(a), send_config=lambda *a, **k: None)
+    try:
+        edit = dlg._setpoint_edits["v"]
+        assert "v" not in dlg._sink_widgets          # _apply_state stays toggle/combo-only
+        edit.setText(text)
+        edit.returnPressed.emit()
+        assert sent == []
+        assert edit.property("invalid") is True
+        assert edit.toolTip()
+
+        edit.setText("12.5")
+        edit.returnPressed.emit()
+        assert sent == [("u", "v", 12.5)]
+        assert edit.property("invalid") is False
+        assert edit.toolTip() == ""
+    finally:
+        dlg.close()
+
 def test_devices_panel_lists_remote_available_and_add_routes(qapp):
     """The Devices window shows other clients' available devices grouped by client,
     and Add routes to that client (request_add_remote); the share toggle reflects/sets."""
@@ -297,3 +328,29 @@ def test_remote_sink_becomes_a_writable_port_routed_over_the_hub(qapp):
     dash.remove_remote_device("psu-uuid")
     assert "psu-uuid#voltage" not in dash._sinks
     assert dash.remote_sinks("psu-uuid") == []
+
+
+def test_hub_agent_command_passes_through_the_sink_contract(qapp):
+    """An agent applying a hub command (viewer -> hub -> this client) writes through the
+    same sink-value contract as a local write: the string 'false' is a real False (an
+    older viewer put strings on the wire), and a NaN setpoint is refused in the Ack."""
+    from types import SimpleNamespace
+
+    from ferrodac.core.engine import Engine
+    from ferrodac.core.manager import DeviceManager
+    from ferrodac.devices.fake import FakePowerSupply
+    from ferrodac.ui.hubclient import HubController
+
+    mgr = DeviceManager([], engine=Engine(), registry=None)
+    dev = FakePowerSupply.discover()[0]
+    dev.set_uuid("u-psu")
+    mgr._active[dev.instance_id] = dev
+    host = SimpleNamespace(manager=mgr)
+
+    dev._sink_values["enable"] = True
+    assert HubController._on_agent_command(host, "u-psu", "enable", "false") == (True, "")
+    assert dev._sink_values["enable"] is False
+
+    ok, detail = HubController._on_agent_command(host, "u-psu", "voltage", float("nan"))
+    assert ok is False and "finite" in detail
+    assert dev._sink_values["voltage"] == 5.0

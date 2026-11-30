@@ -7,15 +7,20 @@
 [project]
 name = "ferrodac"
 version = "0.0.0+dev"          # display version is stamped from the git tag by CI
-requires-python = ">=3.12"
+# <3.14: the pinned PySide6 6.9.x publishes no 3.14 support (Requires-Python <3.14);
+# lift the cap together with the PySide6 pin below.
+requires-python = ">=3.12,<3.14"
 description = "Local-first lab data-acquisition, control & documentation platform"
 license = "GPL-2.0-only"
 license-files = ["LICENSE"]
 dependencies = [
     # 6.10 color-management regression: QColorTrcLut rebuilds per paint ->
     # minute-long GUI freezes (diagnosed live 2026-07-09, Kali Qt 6.10.2/6.10.3;
-    # 6.9.3 verified green). NB: PySide 6.8 breaks on HubController.connect
-    # name-shadowing; stay on 6.9.x until both are resolved.
+    # 6.9.3 verified green). Stay on 6.9.x until a newer line passes
+    # tools/qt_paint_bench.py: the target is the latest 6.x LTS, accepted when its
+    # p95 paint time is within 1.2x of 6.9.3 on both lab boxes (STQ-21). The other
+    # old blocker, HubController.connect shadowing QObject.connect (PySide 6.8
+    # broke on it), is gone: the method is connect_to_hub.
     "PySide6>=6.9,<6.10",
     "qtpy>=2.4",
     "pyqtgraph>=0.13",
@@ -35,10 +40,12 @@ dependencies = [
     "psutil>=5.9",
     # Hub networking — publish to / consume from a ferroDAC hub (agent + viewer).
     # Optional at runtime (the app degrades via net.GRPC_AVAILABLE), but bundled so
-    # the feature works in the packaged client. The protobuf floor satisfies the
-    # generated contract stubs (gencode requires runtime >= 6.33.5).
-    "grpcio>=1.82.1",   # floor set by the generated stubs (see server/proto/gen.sh)
-    "protobuf>=6.33.5",
+    # the feature works in the packaged client. Both bounds are set by the generated
+    # contract stubs (server/proto/gen.sh): the protobuf runtime must be >= gencode
+    # 7.35.0, same major; grpcio must be >= the grpcio-tools that generated them.
+    # tests/test_contract_stubs.py pins these to the committed stubs.
+    "grpcio>=1.82.1,<2",
+    "protobuf>=7.35.0,<8",
     # Computer-vision sources (camera OCR).
     "opencv-python-headless>=4.8",
     # The "General" OCR engine — a DNN (PP-OCR via ONNX Runtime). Optional: the
@@ -52,13 +59,23 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "coverage[toml]>=7.10",
     "httpx>=0.28.1",
     "pytest>=8",
     "pytest-benchmark>=4",
 ]
 package = [
-    # Windows one-file exe (CI + local Windows builds): uv sync --group package
+    # The one-dir release build (packaging/ferrodac.spec; CI + local builds): uv sync
+    # --group package
     "pyinstaller>=6",
+]
+lint = [
+    # The lint ratchet (tools/lint_ratchet.py, `make lint`, the CI lint job): uv sync
+    # --group lint. EXACT pins: the committed baselines are finding counts, and a
+    # different ruff/pyright version reports different counts. Bump a pin together
+    # with re-recorded baselines (make lint-baseline).
+    "ruff==0.16.10",
+    "pyright==1.1.414",
 ]
 
 [tool.uv]
@@ -77,11 +94,55 @@ override-dependencies = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# a test running longer than this dumps every thread's stack to stderr (it does not
+# fail the test): a hang in CI then names the stuck test instead of a blank log
+faulthandler_timeout = 300
 markers = [
     "integration: real-gRPC end-to-end against an in-process hub (needs grpcio)",
     "ui: needs PySide6 / offscreen Qt",
 ]
-# the in-process gRPC servers emit teardown noise at GC — not a test failure
+# the in-process gRPC servers emit teardown noise at GC — not a test failure; an
+# exception escaping a background thread IS one (it would otherwise pass as a warning)
 filterwarnings = [
     "ignore::RuntimeWarning:asyncio",
+    "error::pytest.PytestUnhandledThreadExceptionWarning",
 ]
+
+[tool.ruff]
+# Lint gate: tools/lint_ratchet.py fails CI when a (file, rule) count grows past the
+# committed baseline in tools/baselines/, or on any zero-tolerance finding.
+target-version = "py312"
+extend-exclude = [
+    "web",           # any dir named web: ferrodac/ui/web, the doc-view JS bundle
+    "server/gen",    # generated gRPC contract stubs
+    "prototypes",
+    "build",
+    "dist",
+]
+
+[tool.ruff.lint]
+# F: pyflakes (undefined/unused names); E9: syntax/IO errors; B: bugbear;
+# BLE001/S110/S112: broad and silent exception handlers (ratcheted separately,
+# `lint_ratchet.py excepts`).
+select = ["F", "E9", "B", "BLE001", "S110", "S112"]
+
+[tool.pyright]
+include = ["ferrodac", "server/hub"]
+# the hub imports its generated stubs as `ferrodac_contract` (server/gen) and its
+# own package as `hub` (server/)
+extraPaths = ["server/gen", "server"]
+pythonVersion = "3.12"
+typeCheckingMode = "standard"
+
+[tool.coverage.run]
+# CI runs the data-plane (-m "not ui") and UI suites as separate `coverage run`
+# jobs and combines their data (parallel + relative paths make that portable).
+source = ["ferrodac", "server/hub"]
+omit = [
+    "*selftest.py",              # ad-hoc self-test scripts (store/*selftest.py)
+    "*/ferrodac/bench.py",       # the benchmark harness CLI
+    "*/node_modules/*",
+]
+parallel = true
+relative_files = true
+concurrency = ["thread"]

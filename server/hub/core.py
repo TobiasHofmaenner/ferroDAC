@@ -9,20 +9,50 @@ on viewers, §6.1). Everything here is pure asyncio, single event loop.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import os
+import posixpath
 import threading
+import time
 import uuid as _uuid
+from concurrent.futures import ThreadPoolExecutor
 
 from google.protobuf import json_format
 
+from ferrodac.core.wirecheck import contained, is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 
 log = logging.getLogger("hub")
 
 CONTRACT_VERSION = 1   # wire contract version; MIRRORED in ferrodac/net/__init__.py + the .proto — keep equal
 HUB_VERSION = "0.1.0"
+
+# How long the hub waits for an agent's Ack to a Command / Configure / AddDevice /
+# RemoveDevice. Sent down as the message's ttl_ms: the agent drops one it could not
+# start in time ('NOT applied') instead of applying it after the hub gave up on it.
+_ACK_TIMEOUT_S = 10.0
+
+
+# How long a PublishProject RPC waits for Gitea to provision the project's repo. Past
+# it the record is published without a remote, and the URL is attached when Gitea
+# answers (Hub._late_git_remote). A provision is ≤ 3 HTTP requests of ≤ 5 s each.
+PROVISION_DEADLINE_S = 8.0
+
+
+def _ttl_ms() -> int:
+    """The Ack timeout as the down-messages' ttl_ms."""
+    return round(_ACK_TIMEOUT_S * 1000)
+
+
+def _no_ack(rid: str) -> "pb.Ack":
+    """The Ack reported when the agent did not acknowledge in time. Not a failure of
+    the operation: one already running on the agent (a slow device write) may still
+    complete, and its effect then shows on the device's readback."""
+    return pb.Ack(request_id=rid, ok=False,
+                  detail=f"agent did not acknowledge within {_ACK_TIMEOUT_S:g} s — it "
+                         "may still complete; check the device readback")
 
 
 def _offer(q: "asyncio.Queue", item) -> None:
@@ -39,6 +69,33 @@ def _offer(q: "asyncio.Queue", item) -> None:
         try:
             q.put_nowait(item)
         except asyncio.QueueFull:
+            pass
+
+
+# Cap on a RELIABLE watcher queue (tags / projects / prompts). These channels must not
+# drop an event silently (a missed delete or close would desync the viewer for good), but
+# a viewer that stops reading must not grow the hub's memory without bound either.
+RELIABLE_WATCH_MAX = 10_000
+
+
+def _offer_reliable(q: "asyncio.Queue", item) -> None:
+    """Non-blocking enqueue onto a RELIABLE watcher queue; never raises. On overflow
+    the whole backlog is discarded and the ``None`` sentinel enqueued instead: the
+    watch stream that meets it ends with RESOURCE_EXHAUSTED, and the client reconnects
+    and re-receives the full snapshot (tags/projects include tombstones; the prompt
+    snapshot holds only OPEN prompts, so a close lost here is not repaired — see
+    WatchPrompts). Unlike `_offer`, nothing is ever dropped silently."""
+    try:
+        q.put_nowait(item)
+    except asyncio.QueueFull:
+        while True:
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        try:
+            q.put_nowait(None)
+        except asyncio.QueueFull:                # unreachable: the queue was just drained
             pass
 
 
@@ -72,11 +129,14 @@ class DocMember:
 class DocRoom:
     """A live collaborative-editing room for one document. The hub never parses the
     Yjs bytes — it keeps a compacted `baseline` (the seed/last compaction) plus a
-    `log` of incrementals since, and replays baseline+log to each joiner. `leader`
-    (lowest seq) is the SOLE writer of the materialised `.md`."""
+    `log` of incrementals since, and replays baseline+log to each joiner. `log_meta`
+    runs parallel to `log` — (monotonic arrival time, author) per entry — so a
+    compaction can keep the peers' updates its full state may not contain yet.
+    `leader` (lowest seq) is the SOLE writer of the materialised `.md`, and its
+    periodic compactions are the room's durable checkpoints."""
 
     __slots__ = ("doc_id", "members", "seeded", "seeder", "baseline", "log",
-                 "leader", "_seq", "md_path", "blob_path")
+                 "log_meta", "leader", "_seq", "md_path", "blob_path")
 
     def __init__(self, doc_id: str, md_path: str, blob_path: str):
         self.doc_id = doc_id
@@ -85,22 +145,31 @@ class DocRoom:
         self.seeder: "DocMember | None" = None    # who builds the doc from text
         self.baseline: bytes = b""                # compacted full-state Yjs update
         self.log: list[bytes] = []                # incrementals since the baseline
+        self.log_meta: "list[tuple[float, DocMember]]" = []   # (monotonic t, author)
         self.leader: "DocMember | None" = None    # sole .md materialiser
         self._seq = 0
         self.md_path = md_path                    # materialised text on the server
         self.blob_path = blob_path                # the .ycrdt baseline blob
 
 
+# A room's update log is normally trimmed by its leader's periodic compaction; one
+# that grows this long means no compaction is arriving (e.g. an old client leads).
+_DOC_LOG_WARN = 5000
+
+
 class Hub:
     def __init__(self, tags_path: "str | None" = None,
                  projects_dir: "str | None" = None, gitea=None,
-                 backup_dir: "str | None" = None) -> None:
+                 backup_dir: "str | None" = None,
+                 doc_log_grace_s: float = 10.0) -> None:
         self.gitea = gitea                          # transparent dial: auto-provision repos
+        self._gitea_pool: "ThreadPoolExecutor | None" = None   # lazy; see attach_git_remote
         self._devices: dict[str, pb.DeviceDescriptor] = {}
         self._subs: set[Subscriber] = set()
         self._frame_subs: set[Subscriber] = set()   # WatchFrames watchers (§9)
         self._frame_demand: dict = {}               # (uuid, source) -> watcher count
-        self._agent_outq: dict = {}                 # device uuid -> Ingest out-queue
+        self._agent_outq: dict = {}                 # device uuid -> Ingest out-queue;
+        #   the latest announcer owns the route (release_device is fenced on it)
         self._agent_conns: dict = {}                # agent_id -> Ingest out-queue (Hello);
         #   routes to a client with NO active device (remote-add targets the agent)
         self._pending_cmds: dict = {}               # request_id -> Future[Ack] (control §5.3)
@@ -143,9 +212,13 @@ class Hub:
             log.info("project backup → %s", backup_dir)
         # Docs (DESIGN §10.x): live collaborative-editing rooms keyed by doc_id.
         # The hub is a DUMB relay of opaque Yjs bytes — it never parses them. Rooms
-        # live in RAM (fan-out cache); durability is the .ycrdt baseline + the
-        # materialised .md, both inside the hub project's docs/ folder.
+        # live in RAM (fan-out cache); durability is the .ycrdt baseline (the seed,
+        # then the leader's periodic compactions) + the materialised .md, both inside
+        # the hub project's docs/ folder. A room with no members and nothing outside
+        # its baseline is evicted. A compaction keeps the peers' log entries younger
+        # than `doc_log_grace_s` (they may be missing from the leader's full state).
         self._rooms: dict[str, DocRoom] = {}
+        self._doc_log_grace_s = doc_log_grace_s
 
     # -- catalog -------------------------------------------------------------
     def snapshot(self) -> list:
@@ -249,19 +322,31 @@ class Hub:
         fut = asyncio.get_running_loop().create_future()
         self._pending_cmds[rid] = (fut, outq)
         _offer(outq, pb.HubMessage(add_device=pb.AddDevice(
-            request_id=rid, instance_id=req.instance_id)))
+            request_id=rid, instance_id=req.instance_id, ttl_ms=_ttl_ms())))
         try:
-            return await asyncio.wait_for(fut, timeout=10.0)
+            return await asyncio.wait_for(fut, timeout=_ACK_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return pb.Ack(request_id=rid, ok=False, detail="the client did not respond")
+            return _no_ack(rid)
         finally:
             self._pending_cmds.pop(rid, None)
 
-    def unregister_agent(self, uuid: str) -> None:
-        # per-DEVICE retire only — must NOT fail pending commands (a device retiring
-        # mid-session, e.g. an available device going active on add, would clobber the
-        # add's own Ack). Session teardown fails pending in unregister_agent_session.
+    def release_device(self, uuid: str, outq) -> bool:
+        """An Ingest session lets go of a device it announced (its explicit retire, or
+        its teardown) → retire it from the catalog and drop its route, but ONLY if that
+        session still owns the route. A reconnected session that re-announced the
+        device owns it now; the dead session's late teardown must not remove the live
+        owner's device (the agent never re-announces an unchanged descriptor). With no
+        route at all the device is still retired. Returns False (nothing changed) when
+        another session owns it.
+        Per-DEVICE only — must NOT fail pending commands (a device retiring
+        mid-session, e.g. an available device going active on add, would clobber the
+        add's own Ack). Session teardown fails pending in unregister_agent_session."""
+        owner = self._agent_outq.get(uuid)
+        if owner is not None and owner is not outq:
+            return False
         self._agent_outq.pop(uuid, None)
+        self.retire(uuid)
+        return True
 
     # -- control plane (DESIGN §5.3 / §7.5): route a command to the owning agent -
     async def send_command(self, req) -> "pb.Ack":
@@ -275,7 +360,7 @@ class Hub:
             return pb.Ack(ok=False, detail="no agent owns this device")
         rid = _uuid.uuid4().hex
         cmd = pb.Command(request_id=rid, device_uuid=req.device_uuid,
-                         sink_id=req.sink_id)
+                         sink_id=req.sink_id, ttl_ms=_ttl_ms())
         which = req.WhichOneof("value")             # copy the value arm the viewer set
         if which == "scalar":
             cmd.scalar = req.scalar
@@ -289,9 +374,9 @@ class Hub:
         self._pending_cmds[rid] = (fut, outq)
         _offer(outq, pb.HubMessage(command=cmd))
         try:
-            return await asyncio.wait_for(fut, timeout=10.0)
+            return await asyncio.wait_for(fut, timeout=_ACK_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return pb.Ack(request_id=rid, ok=False, detail="agent did not respond")
+            return _no_ack(rid)
         finally:
             self._pending_cmds.pop(rid, None)
 
@@ -303,7 +388,8 @@ class Hub:
         if outq is None:
             return pb.Ack(ok=False, detail="no agent owns this device")
         rid = _uuid.uuid4().hex
-        cfg = pb.Configure(request_id=rid, device_uuid=req.device_uuid)
+        cfg = pb.Configure(request_id=rid, device_uuid=req.device_uuid,
+                           ttl_ms=_ttl_ms())
         which = req.WhichOneof("action")
         if which == "option":
             cfg.option.CopyFrom(req.option)
@@ -315,9 +401,9 @@ class Hub:
         self._pending_cmds[rid] = (fut, outq)
         _offer(outq, pb.HubMessage(configure=cfg))
         try:
-            return await asyncio.wait_for(fut, timeout=10.0)
+            return await asyncio.wait_for(fut, timeout=_ACK_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return pb.Ack(request_id=rid, ok=False, detail="agent did not respond")
+            return _no_ack(rid)
         finally:
             self._pending_cmds.pop(rid, None)
 
@@ -334,11 +420,11 @@ class Hub:
         fut = asyncio.get_running_loop().create_future()
         self._pending_cmds[rid] = (fut, outq)
         _offer(outq, pb.HubMessage(remove_device=pb.RemoveDevice(
-            request_id=rid, instance_id=desc.instance_id)))
+            request_id=rid, instance_id=desc.instance_id, ttl_ms=_ttl_ms())))
         try:
-            return await asyncio.wait_for(fut, timeout=10.0)
+            return await asyncio.wait_for(fut, timeout=_ACK_TIMEOUT_S)
         except asyncio.TimeoutError:
-            return pb.Ack(request_id=rid, ok=False, detail="agent did not respond")
+            return _no_ack(rid)
         finally:
             self._pending_cmds.pop(rid, None)
 
@@ -440,10 +526,9 @@ class Hub:
 
     def _emit_prompt(self, event) -> None:
         for q in list(self._prompt_watchers):
-            try:
-                q.put_nowait(event)
-            except asyncio.QueueFull:              # a slow viewer drops — its reconnect snapshot heals
-                pass
+            # bounded; an overflow discards the backlog (queued closes too) and ends the
+            # stream, and the reconnect snapshot carries no tombstones — see WatchPrompts
+            _offer_reliable(q, event)
 
     def prompt_opened(self, wire, agent_outq) -> None:
         """An owning agent raised a prompt → register it (with its owner route) + fan out to
@@ -526,7 +611,7 @@ class Hub:
 
     def _emit_tag(self, event: pb.TagEvent) -> None:
         for q in self._tag_watchers:
-            q.put_nowait(event)                  # unbounded queue — tags are reliable
+            _offer_reliable(q, event)            # bounded; overflow → resync, never a drop
 
     # -- project storage (FOLDERS, via ferrodac.core.projects — mountable) ---
     def _load_projects(self) -> None:
@@ -543,8 +628,10 @@ class Hub:
                 continue
             try:
                 rec = json_format.ParseDict(Project(d).to_record(), pb.Project())
-                if rec.id:
+                if is_safe_id(rec.id):               # an id is later joined into paths
                     self._projects[rec.id] = rec
+                elif rec.id:
+                    log.warning("skipping project %s: unsafe id %r", d, rec.id)
             except Exception as exc:                 # noqa: BLE001
                 log.warning("could not load project %s: %s", d, exc)
         log.info("loaded %d hub project(s) from %s",
@@ -553,10 +640,15 @@ class Hub:
     def _write_project_folder(self, project: pb.Project) -> None:
         if not self._projects_dir:
             return
+        folder = contained(self._projects_dir, project.id)
+        if folder is None:                           # would land outside projects_dir
+            log.warning("refusing project folder outside %s: %r",
+                        self._projects_dir, project.id)
+            return                                   # … and queue no backup for it
         try:
             from ferrodac.core.projects import Project
             rec = json_format.MessageToDict(project, preserving_proto_field_name=True)
-            Project(os.path.join(self._projects_dir, project.id)).apply_record(rec)
+            Project(folder).apply_record(rec)
         except Exception as exc:                     # noqa: BLE001
             log.warning("could not write project folder %s: %s", project.id, exc)
         if self._backup is not None:                 # queue an incremental backup
@@ -577,9 +669,14 @@ class Hub:
     def _remove_project_folder(self, project_id: str) -> None:
         if not self._projects_dir:
             return
+        folder = contained(self._projects_dir, project_id)
+        if folder is None:                           # would rmtree outside projects_dir
+            log.warning("refusing to remove a folder outside %s: %r",
+                        self._projects_dir, project_id)
+            return
         import shutil
         try:
-            shutil.rmtree(os.path.join(self._projects_dir, project_id))
+            shutil.rmtree(folder)
         except FileNotFoundError:
             pass
         except Exception as exc:                     # noqa: BLE001
@@ -600,22 +697,19 @@ class Hub:
 
     def publish_project(self, project: pb.Project) -> bool:
         """Merge a project, last-write-wins on version, persisting it as a real
-        project FOLDER. Returns True if it changed our state (and was fanned out)."""
+        project FOLDER. Returns True if it changed our state (and was fanned out);
+        False if stale/duplicate or if the id is not a safe path segment (refused
+        before anything is stored or fanned out). Pure merge/persist: it never talks
+        to Gitea — the RPC attaches a git remote first (`attach_git_remote`)."""
+        if not is_safe_id(project.id):
+            log.warning("refusing project with unsafe id %r", project.id)
+            return False
         cur = self._projects.get(project.id)
         if cur is not None and project.version < cur.version:
             return False                         # stale
         if cur is not None and project.version == cur.version \
                 and not project.deleted and not cur.deleted:
             return False                         # idempotent same-version upsert
-        # transparent dial: the first time we see a project with no remote, provision a
-        # git repo in the bundled Gitea and carry its URL into the stored + fanned-out
-        # record, so every member gets a clone URL without setting up git themselves.
-        if (not project.deleted and self.gitea is not None and not project.git_remote):
-            url = self.gitea.provision(project.id)
-            if url:
-                project.git_remote = url
-                log.info("transparent git: provisioned repo %s/%s for project %r",
-                         getattr(self.gitea, "org", "?"), project.id, project.name)
         self._projects[project.id] = project
         if project.deleted:
             self._remove_project_folder(project.id)
@@ -625,6 +719,70 @@ class Hub:
             etype = pb.ProjectEvent.ADDED if cur is None else pb.ProjectEvent.UPDATED
         self._emit_project(pb.ProjectEvent(type=etype, project=project))
         return True
+
+    async def attach_git_remote(self, project: pb.Project) -> None:
+        """Transparent dial (DESIGN §8.2): give a live project with no remote a git repo
+        in the bundled Gitea, carrying its credential-free URL into `project` before it
+        is merged, so every member gets a clone URL without setting up git.
+
+        No-op if the project is deleted, Gitea is off, or a remote is already set. A
+        live stored record's remote is inherited (a client replaying its record before
+        the URL reached it) instead of provisioning again. Otherwise the blocking
+        provision runs on the hub's own Gitea pool — never on the event loop, nor on
+        the default executor the Store servicer uses — and is awaited for at most
+        PROVISION_DEADLINE_S. Past that the project goes out without a remote and the
+        URL is attached when Gitea answers (`_late_git_remote`). A failure leaves the
+        remote unset."""
+        if project.deleted or self.gitea is None or project.git_remote:
+            return
+        cur = self._projects.get(project.id)
+        if cur is not None and not cur.deleted and cur.git_remote:
+            project.git_remote = cur.git_remote
+            return
+        if self._gitea_pool is None:
+            self._gitea_pool = ThreadPoolExecutor(max_workers=2,
+                                                  thread_name_prefix="hub-gitea")
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(self._gitea_pool, self.gitea.provision, project.id)
+        try:
+            url = await asyncio.wait_for(asyncio.shield(fut), PROVISION_DEADLINE_S)
+        except TimeoutError:
+            log.warning("transparent git: Gitea is slow to provision %s — publishing "
+                        "it without a remote; the URL follows if Gitea provisions it",
+                        project.id)
+            fut.add_done_callback(functools.partial(self._late_git_remote, project.id))
+            return
+        except Exception as exc:                     # noqa: BLE001 — never drop the record
+            log.warning("transparent git: provisioning %s failed: %s", project.id, exc)
+            return
+        if url:
+            project.git_remote = url
+            log.info("transparent git: provisioned repo %s/%s for project %r",
+                     getattr(self.gitea, "org", "?"), project.id, project.name)
+
+    def _late_git_remote(self, project_id: str, fut: "asyncio.Future") -> None:
+        """Done-callback (on the event loop) of a provision that outlived
+        PROVISION_DEADLINE_S. If it produced a URL and the stored record is live with
+        no remote, set the remote, persist the folder and fan the record out as
+        UPDATED at the SAME version (clients only drop an OLDER version as stale)."""
+        if fut.cancelled():
+            return
+        exc = fut.exception()
+        if exc is not None:
+            log.warning("transparent git: provisioning %s failed: %s", project_id, exc)
+            return
+        url = fut.result()
+        cur = self._projects.get(project_id)
+        if not url or cur is None or cur.deleted or cur.git_remote:
+            return
+        project = pb.Project()
+        project.CopyFrom(cur)
+        project.git_remote = url
+        self._projects[project_id] = project
+        self._write_project_folder(project)
+        log.info("transparent git: provisioned repo %s/%s for project %r (late)",
+                 getattr(self.gitea, "org", "?"), project_id, project.name)
+        self._emit_project(pb.ProjectEvent(type=pb.ProjectEvent.UPDATED, project=project))
 
     def git_credential(self, project_id: str) -> tuple:
         """The ephemeral (url, username, password) for pushing/pulling this project's
@@ -641,7 +799,8 @@ class Hub:
 
     def delete_project(self, project_id: str, version: int, origin_id: str = "") -> bool:
         """Tombstone a project (removes its folder). The tombstone's version must
-        beat the live one to win LWW; bump it if the caller's is too low."""
+        beat the live one to win LWW; bump it if the caller's is too low. Goes
+        through publish_project, so an unsafe id is refused (False) there."""
         cur = self._projects.get(project_id)
         if cur is not None and version <= cur.version:
             version = cur.version + 1
@@ -653,25 +812,31 @@ class Hub:
 
     def _emit_project(self, event: pb.ProjectEvent) -> None:
         for q in self._project_watchers:
-            q.put_nowait(event)                  # unbounded — projects are reliable
+            _offer_reliable(q, event)            # bounded; overflow → resync, never a drop
 
     # -- docs (live collaborative editing; opaque Yjs relay + materialised .md) --
     def _doc_paths(self, doc_id: str) -> "tuple[str | None, str | None]":
         """(md_path, blob_path) for ``doc_id = "<project_id>::<relpath>"`` — the
-        file under the hub project's docs/ folder. Returns (None, None) if there's
-        no projects dir or the path escapes it (traversal / absolute)."""
+        file under THAT project's docs/ folder (symlinks resolved). Returns
+        (None, None) if there's no projects dir, the project id is unsafe, or the
+        relpath is refused: absolute, a ``..`` escape, a backslash or NUL, any
+        segment starting with '.', or a name ending in .ycrdt/.tmp (the hub's own
+        baseline blob / atomic-write temp files), or it resolves outside docs/."""
         if not self._projects_dir or "::" not in doc_id:
             return None, None
         pid, relpath = doc_id.split("::", 1)
-        if not pid or not relpath:
+        if not is_safe_id(pid) or not relpath:
             return None, None
+        if "\\" in relpath or "\0" in relpath:
+            return None, None
+        rel = posixpath.normpath(relpath)
+        if rel.startswith("/") or any(seg.startswith(".") for seg in rel.split("/")) \
+                or rel.lower().endswith((".ycrdt", ".tmp")):
+            return None, None                    # absolute / '..' / hidden / reserved
         base = os.path.abspath(self._projects_dir)
-        md = os.path.normpath(os.path.join(base, pid, "docs", relpath))
-        try:
-            if os.path.commonpath([base, md]) != base:
-                return None, None                # escaped the projects dir — refuse
-        except ValueError:                       # different drives (Windows)
-            return None, None
+        md = contained(os.path.join(base, pid, "docs"), *rel.split("/"))
+        if md is None:
+            return None, None                    # resolved outside docs/ — refuse
         return md, md + ".ycrdt"
 
     def _read_doc_text(self, room: DocRoom) -> str:
@@ -735,15 +900,30 @@ class Hub:
         room = self._rooms.get(doc_id)
         if room is None or member not in room.members:
             return
-        if compaction:                           # leader-only: new baseline, drop the log
-            if member is room.leader or member is room.seeder:
-                room.baseline, room.log, room.seeded = update, [], True
-                self._persist_blob(room)
+        if compaction:                           # a member's full-state checkpoint
+            if member is not room.leader and member is not room.seeder:
+                return                           # not the leader's: drop, no fan-out
+            # The new baseline holds everything the leader had applied: its own
+            # updates, and peers' updates that reached it. Keep only the peers'
+            # updates recent enough that they may still have been in flight to it.
+            now = time.monotonic()
+            kept = [(u, (t, author))
+                    for u, (t, author) in zip(room.log, room.log_meta, strict=True)
+                    if author is not member and now - t < self._doc_log_grace_s]
+            room.log = [u for u, _ in kept]
+            room.log_meta = [meta for _, meta in kept]
+            room.baseline, room.seeded = update, True
+            self._persist_blob(room)
         elif member is room.seeder and not room.seeded:
             room.baseline, room.seeded = update, True   # the seeder's first update IS the baseline
             self._persist_blob(room)
         else:
             room.log.append(update)              # incremental — not persisted (compaction is)
+            room.log_meta.append((time.monotonic(), member))
+            if len(room.log) == _DOC_LOG_WARN:
+                log.warning("doc %s: %d updates since the last compaction — is its "
+                            "leader an old client that never compacts?",
+                            doc_id, len(room.log))
         msg = pb.DocServerMsg(update=pb.DocUpdate(
             doc_id=doc_id, update=update, compaction=compaction))
         for m in room.members:
@@ -787,7 +967,11 @@ class Hub:
                     doc_id=doc_id, should_seed=True, text=self._read_doc_text(room))))
         if room.leader is member:                # promote the longest-connected member
             room.leader = min(room.members, key=lambda m: m.seq) if room.members else None
-        self._emit_presence(room)                # keep the room in RAM (baseline persists)
+        if not room.members and not room.log:    # idle, all state in the .ycrdt (or
+            self._rooms.pop(doc_id, None)        # never seeded): evict; a join reloads it
+            return
+        # (an idle room still holding unpersisted log entries stays in RAM)
+        self._emit_presence(room)
 
     def _emit_presence(self, room: DocRoom) -> None:
         msg = pb.DocServerMsg(presence=pb.DocPresence(
@@ -797,8 +981,9 @@ class Hub:
 
     def _persist_blob(self, room: DocRoom) -> None:
         """Write the compacted baseline blob (.ycrdt) atomically. Only the seed
-        update and compactions change it — incrementals are not persisted (bounded
-        I/O); a clean restart replays this baseline, a crash loses <1 compaction."""
+        update and the leader's periodic compactions change it — incrementals are
+        not persisted (bounded I/O); a restart replays this baseline and loses at
+        most the edits since the last compaction."""
         if not room.blob_path or not room.baseline:
             return
         try:

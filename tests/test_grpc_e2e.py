@@ -3,11 +3,17 @@
 Wraps the server's e2e scripts (each `async def main() -> int`). They stand up a
 real grpc.aio server in-process — no Docker — covering the contract both ways:
 store-and-forward sync + the hub-as-resolver-tier read path (scalars + traces).
+
+The Qt-wired scripts (QT_E2E, a sync `main() -> int` that builds its own
+QApplication) run in a fresh interpreter each and are ui-marked.
 """
 
 import asyncio
 import importlib
+import os
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -27,6 +33,15 @@ E2E = [
     "frames_e2e",   # §9 live video: demand-driven WatchFrames, raw bit-exact round-trip
     "docs_collab_e2e",  # live collab rooms: seed/fan-out/compaction/snapshot/persist
     "docs_net_e2e",     # app collab relay (HubDocSync) round-trip, base64 at the seam
+    "tags_e2e",     # §7.3 tag channel: publish/edit/delete fan-out, LWW, late-watcher snapshot
+    "net_tags_e2e",  # app tag-sync client (HubTagSync) round-trip + convert, Qt-free
+]
+
+# Qt-wired scripts: each builds its own QApplication (one per process), so each runs
+# as a subprocess, offscreen, with the repo root + hub + stubs on PYTHONPATH.
+QT_E2E = [
+    "hub_agent_e2e",   # Engine readings → HubController(agent) → hub → viewer
+    "hub_viewer_e2e",  # hub + agent → HubController(viewer) → remote device on a Dashboard
 ]
 
 
@@ -39,3 +54,19 @@ def test_grpc_e2e(module):
     pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
     mod = importlib.import_module(module)
     assert asyncio.run(mod.main()) == 0, f"{module}.main() reported failure"
+
+
+@pytest.mark.ui
+@pytest.mark.integration
+@pytest.mark.parametrize("module", QT_E2E)
+def test_qt_e2e_script(module):
+    pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
+               PYTHONPATH=os.pathsep.join(
+                   [str(root), str(root / "server"), str(root / "server" / "gen")]))
+    proc = subprocess.run(
+        [sys.executable, str(root / "server" / "tests" / f"{module}.py")],
+        cwd=root, env=env, capture_output=True, text=True, timeout=180)
+    assert proc.returncode == 0, (
+        f"{module} exited {proc.returncode}\n{proc.stdout}\n{proc.stderr}")

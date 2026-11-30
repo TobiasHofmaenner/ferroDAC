@@ -13,7 +13,9 @@ grpcio is optional — if it's missing the menu offers a clear hint instead.
 
 from __future__ import annotations
 
+import logging
 import socket
+import threading
 
 from qtpy.QtCore import QObject, Qt, Signal
 from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
@@ -21,6 +23,9 @@ from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
 
 from .. import net
 from ..net import convert
+from ._common import app_settings
+
+log = logging.getLogger("ferrodac.hubclient")
 
 
 class HubController(QObject):
@@ -32,6 +37,8 @@ class HubController(QObject):
     _doc_update = Signal(str, str)        # doc_id, update_b64 — an incoming Yjs update
     _doc_awareness = Signal(str, str)     # doc_id, state_b64 — an incoming awareness update
     _doc_presence = Signal(str, object)   # doc_id, actors list
+    _sources_loaded = Signal(object, object)  # (tier, [(key,name,unit,dtype)]) — the
+    #                                           off-thread ListSources landed
     status = Signal(str)                  # human status line
     sync_status = Signal(str, str)        # store-sync (state, detail) — §12.1
     connection_changed = Signal(bool)     # connected ↔ disconnected (intent/mode)
@@ -64,6 +71,7 @@ class HubController(QObject):
         self._backup_client = None       # hub Backup service client (§20)
         self._gitcred_client = None      # hub git-credential client (transparent dial)
         self._hub_sources: list = []     # cached [(key,name,unit,dtype)] from the hub
+        self._hub_sources_loading = False  # the connect-time ListSources is in flight
         self._agent = None
         self._viewer = None
         self._tagsync = None
@@ -101,6 +109,7 @@ class HubController(QObject):
         self._doc_update.connect(self._on_doc_update_gui, Qt.QueuedConnection)
         self._doc_awareness.connect(self._on_doc_awareness_gui, Qt.QueuedConnection)
         self._doc_presence.connect(self._on_doc_presence_gui, Qt.QueuedConnection)
+        self._sources_loaded.connect(self._on_sources_gui, Qt.QueuedConnection)
         self._do_add.connect(self._gui_add_device, Qt.QueuedConnection)
         self._do_remove.connect(self._gui_remove_device, Qt.QueuedConnection)
 
@@ -146,12 +155,20 @@ class HubController(QObject):
 
     def hub_sources(self) -> list:
         """Cached [(key, name, unit, dtype)] the hub holds (fetched once on
-        connect) — so the historic catalog/Timeline can list hub-only sources
-        without a gRPC call per refresh tick."""
+        connect, OFF the GUI thread) — so the historic catalog/Timeline can list
+        hub-only sources without a gRPC call per refresh tick. Empty until that
+        fetch lands (see `hub_sources_loading`)."""
         return list(self._hub_sources)
 
+    @property
+    def hub_sources_loading(self) -> bool:
+        """True while the connect-time ListSources is still in flight."""
+        return self._hub_sources_loading
+
     # -- lifecycle -----------------------------------------------------------
-    def connect(self, addr: str, as_agent: bool, as_viewer: bool) -> None:
+    def connect_to_hub(self, addr: str, as_agent: bool, as_viewer: bool) -> None:
+        """Connect to the hub at `addr` in the given roles, dropping any current
+        link first. Not named `connect`: that would shadow QObject.connect."""
         from ..net.agent import HubAgent
         from ..net.tags import HubTagSync
         from ..net.viewer import HubViewer
@@ -162,9 +179,7 @@ class HubController(QObject):
         self._update_local()
         aid = f"ferrodac@{socket.gethostname()}"
         self._aid = aid
-        from qtpy.QtCore import QSettings
-        name = (QSettings("ferroDAC", "ferroDAC").value(
-            "collab/name", "", type=str) or "").strip()
+        name = (app_settings().value("collab/name", "", type=str) or "").strip()
         self._collab_actor = name or aid          # presence/cursor label
         if as_agent:
             self._agent = HubAgent(addr, agent_id=aid,
@@ -238,7 +253,7 @@ class HubController(QObject):
                 tier = HubReadTier(self._read_chan, reads=self._reads)
                 self._resolver.set_remote(tier)
                 self._read_tier = tier                # exposed for the playback prefetcher
-                self._hub_sources = tier.sources()    # one ListSources for the catalog
+                self._load_hub_sources(tier)          # one ListSources, off the GUI thread
             # video read side: an engine that pulls the hub's segment covering a
             # scrubbed instant the local store lacks (§9.3 phase 3 backfill).
             if self._video_store is not None:
@@ -274,8 +289,50 @@ class HubController(QObject):
             on_presence=lambda d, a: self._doc_presence.emit(d, a),
             on_state=self._state_cb("docs"))
         self._docsync.start()
-        self.status.emit(f"ferroDAC Cloud: connecting to {addr} …")
+        self.status.emit(f"ferroDAC Cloud: connecting to {addr} — loading hub sources …"
+                         if self._hub_sources_loading
+                         else f"ferroDAC Cloud: connecting to {addr} …")
         self.connection_changed.emit(True)
+
+    def _load_hub_sources(self, tier) -> None:
+        """Fetch the hub's source catalog (one ListSources) for the historic
+        catalog WITHOUT blocking the GUI thread: the RPC has a 4 s timeout and ran
+        inline on every connect, launch autoconnect included. Rides the ReadService
+        (§21.4; a reconnect supersedes an in-flight fetch by key); without one
+        (headless / tests) a daemon thread is the fallback. Either way the result
+        is marshalled to the GUI thread by the queued `_sources_loaded` signal, and
+        `_on_sources_gui` drops it if this tier was torn down meanwhile. The fetch
+        also warms the tier's dtype cache (source_dtype)."""
+        self._hub_sources_loading = True
+
+        def landed(srcs):
+            self._sources_loaded.emit(tier, srcs)
+
+        def failed(exc):                    # sources() swallows RPC errors; belt+braces
+            log.debug("hub ListSources failed: %s", exc)
+            self._sources_loaded.emit(tier, [])
+
+        if self._reads is not None:
+            self._reads.call(tier.sources, key="hub-sources",
+                             on_result=landed, on_error=failed)
+        else:
+            threading.Thread(target=lambda: landed(tier.sources()),
+                             name="hub-sources", daemon=True).start()
+
+    def _on_sources_gui(self, tier, srcs) -> None:
+        """The hub's catalog landed (GUI thread). A result for a tier that was
+        disconnected or replaced meanwhile is stale → dropped."""
+        if tier is not self._read_tier:
+            return
+        self._hub_sources_loading = False
+        self._hub_sources = list(srcs or [])
+        n = len(self._hub_sources)
+        if n:
+            self.dashboard.refresh_ports()  # surface the hub's historic catalog as ports
+            self.status.emit(f"ferroDAC Cloud: {n} hub source{'s' if n != 1 else ''} loaded")
+        else:
+            self.status.emit("ferroDAC Cloud: no hub sources listed "
+                             "(none recorded, or the hub did not answer)")
 
     @property
     def video_backfill(self):
@@ -306,6 +363,7 @@ class HubController(QObject):
             self._read_chan.close()
             self._read_chan = None
         self._hub_sources = []
+        self._hub_sources_loading = False      # an in-flight fetch lands stale → dropped
         self._video_backfill = None
         self._read_tier = None
         if self._sync is not None:
@@ -314,24 +372,19 @@ class HubController(QObject):
         if self._videosync is not None:
             self._videosync.stop()
             self._videosync = None
-        if self._agent is not None:
-            self._agent.stop()
-            self._agent = None
-        if self._viewer is not None:
-            self._viewer.stop()
-            self._viewer = None
-        if self._promptwatch is not None:
-            self._promptwatch.stop()
-            self._promptwatch = None
-        if self._tagsync is not None:
-            self._tagsync.stop()
-            self._tagsync = None
-        if self._projsync is not None:
-            self._projsync.stop()
-            self._projsync = None
-        if self._docsync is not None:
-            self._docsync.stop()
-            self._docsync = None
+        # The six hub stream clients stop in two phases: every one is asked to stop
+        # first, then all are waited for against ONE shared 2 s deadline, so this
+        # GUI-thread call is bounded at 2 s however many are slow to end (each
+        # used to get its own 3 s, one after another). One still running at the
+        # deadline is logged and left to exit on its own (a daemon thread).
+        clients = [c for c in (self._agent, self._viewer, self._promptwatch,
+                               self._tagsync, self._projsync, self._docsync)
+                   if c is not None]
+        if clients:
+            from ..net.session import stop_all
+            stop_all(clients, timeout=2.0)
+        self._agent = self._viewer = self._promptwatch = None
+        self._tagsync = self._projsync = self._docsync = None
         self._doc_bridges.clear()
         if self._project_mgr is not None:
             self._project_mgr.clear_hub()        # hub projects aren't offline
@@ -401,6 +454,15 @@ class HubController(QObject):
     # the hub, and the hub never echoes our own edits back to our other views. The
     # controller therefore keeps a list of local bridges per doc and fans edits out
     # to the local peers itself, seeding a newcomer from an existing one.
+    # Compactions (a view's periodic full-state checkpoint) go up only while the doc
+    # has ONE local view: the hub drops every log entry the compacting member authored
+    # (its full state contains them), which holds only if that member is a single Yjs
+    # doc. With two local views, one view's checkpoint can lack the other's in-flight
+    # incrementals, so the hub would trim edits it never saw. Such a compaction is
+    # dropped outright (no hub send, no local fan-out: the local peers already converge
+    # through the incrementals). While a doc is popped out it therefore gets no
+    # checkpoints and its hub log just grows, as it did before compaction existed;
+    # nothing is lost, and checkpoints resume once a single view remains.
     def doc_open(self, doc_id: str, bridge) -> None:
         lst = self._doc_bridges.setdefault(doc_id, [])
         if bridge in lst:
@@ -433,6 +495,8 @@ class HubController(QObject):
 
     def doc_send_update(self, doc_id: str, update_b64: str,
                         compaction: bool = False, sender=None) -> None:
+        if compaction and len(self._doc_bridges.get(doc_id, [])) != 1:
+            return                               # >1 local view: unsafe to trim (above)
         if self._docsync is not None:
             self._docsync.send_update(doc_id, update_b64, compaction)
         self._emit_to_bridges(                   # local fan-out (hub won't echo to us)
@@ -539,30 +603,33 @@ class HubController(QObject):
                 self.status.emit(f"⚠ configure failed: {detail}")
         self._viewer.set_config(device_uuid, on_result=on_result, **kw)
 
-    def _on_agent_configure(self, device_uuid, action, *args):
+    def _on_agent_configure(self, device_uuid, action, *args, ttl=None):
         """A hub Configure for a device THIS agent owns → apply locally (§5.3). Agent
         worker thread; returns (ok, detail) for the Ack. The re-announced descriptor
-        carries the new state back to the viewer."""
+        carries the new state back to the viewer. ``ttl`` (seconds left to start it)
+        bounds an option change's wait on the device lane, as for a command."""
         inst = self.manager.instance_for_uuid(device_uuid)
         if inst is None:
             return False, "device not on this agent"
         if action == "option":
-            return self.manager.set_option_sync(inst, args[0], args[1])
+            return self.manager.set_option_sync(inst, args[0], args[1], ttl=ttl)
         if action == "rate":
             return self.manager.set_rate_sync(inst, args[0])
         if action == "rename":
             return self.manager.rename_sync(inst, args[0])
         return False, f"unknown configure action: {action}"
 
-    def _on_agent_command(self, device_uuid, sink_id, value):
+    def _on_agent_command(self, device_uuid, sink_id, value, ttl=None):
         """A hub command for a device THIS agent owns → run the local sink write
         (§5.3). Called on the agent's worker thread (off its loop), so the blocking
-        device write is safe here; returns (ok, detail) for the Ack. The device's
-        readback source captures the actual effect (§7.5)."""
+        device write is safe here; returns (ok, detail) for the Ack. ``ttl`` is what is
+        left of the command's time to live: the device lane does not start the write
+        after it ('expired, not applied'). The device's readback source captures the
+        actual effect (§7.5)."""
         inst = self.manager.instance_for_uuid(device_uuid)
         if inst is None:
             return False, "device not on this agent"
-        return self.manager.write_sync(inst, sink_id, value)
+        return self.manager.write_sync(inst, sink_id, value, ttl=ttl)
 
     def _feed_agent(self, batch) -> None:
         if self._agent is None:
@@ -757,7 +824,8 @@ class HubController(QObject):
                 if img is None:
                     continue
                 from ..core.reading import Reading
-                r = Reading(r.device, r.source, r.t, img, r.status)
+                r = Reading(r.device, r.source, r.t, img, r.status,
+                            origin=r.origin)        # still hub data: never synced
             self.engine.publish(r)
 
     @staticmethod

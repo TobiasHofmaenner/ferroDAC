@@ -1,0 +1,52 @@
+{
+ "ferrodac/analysis/deconvolve.py": {
+  "B905": 2
+ },
+ "ferrodac/analysis/library.py": {
+  "F401": 1
+ },
+ "ferrodac/bench.py": {
+  "B023": 22
+ },
+ "ferrodac/devices/lsc.py": {
+  "B904": 1,
+  "B905": 2
+ },
+ "ferrodac/devices/uncertainty_specs.py": {
+  "B007": 3
+ },
+ "ferrodac/ui/app.py": {
+  "B006": 1,
+  "F401": 2
+ },
+ "ferrodac/ui/docks.py": {
+  "B008": 1
+ },
+ "ferrodac/ui/interactions.py": {
+  "F401": 1
+ },
+ "ferrodac/ui/panels.py": {
+  "B007": 1,
+  "B905": 2
+ },
+ "tests/test_deconvolve_sigma.py": {
+  "B007": 1
+ },
+ "tests/test_export.py": {
+  "F841": 2
+ },
+ "tests/test_export_roundtrip.py": {
+  "B905": 4,
+  "F401": 1
+ },
+ "tests/test_media.py": {
+  "F401": 3,
+  "F841": 10
+ },
+ "tests/test_videostore_concurrency.py": {
+  "F401": 1
+ },
+ "tools/render.py": {
+  "F841": 1
+ }
+}

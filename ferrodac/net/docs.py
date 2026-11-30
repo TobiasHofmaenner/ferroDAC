@@ -6,7 +6,10 @@ doc room this client joined. The CRDT lives in the editor (JS); this layer is a
 DUMB pipe and never parses the bytes — it only base64-codes them at the Qt/JS seam
 (gRPC carries raw bytes; QWebChannel carries strings). Role-independent like tags/
 projects. Re-joins every open doc on (re)connect so the hub replays state and the
-session self-heals. grpc.aio in its own daemon thread; Qt-free.
+session self-heals. Each session has its own out-queue: messages queued while
+offline are dropped, superseded by the full state the editor re-sends when the
+re-join's DocSeed arrives (main.js enterCollab). grpc.aio in its own daemon
+thread; Qt-free.
 
 Callbacks fire on the WORKER thread (like HubAgent's on_state) — the Qt glue
 (hubclient.HubController) marshals them to the GUI thread via forced
@@ -47,12 +50,13 @@ class HubDocSync(ReconnectingClient):
         self._joined: dict = {}              # doc_id -> (actor, color), replayed on reconnect
 
     def _on_loop_created(self, loop) -> None:
-        self._outq = asyncio.Queue()         # so _send has a queue before session 1
+        self._outq = asyncio.Queue()         # a queue for _send/_do_stop before session 1
+        #                                      (each session swaps in its own)
 
     def _do_stop(self) -> None:
         super()._do_stop()                   # set the stop event…
         if self._outq is not None:
-            self._outq.put_nowait(None)      # …and unblock the out generator
+            self._outq.put_nowait(None)      # …and unblock the live session's generator
 
     # -- public API (any thread) — base64 in/out at the Qt/JS seam ----------
     def join(self, doc_id: str, actor: str = "", color: str = "") -> None:
@@ -106,11 +110,27 @@ class HubDocSync(ReconnectingClient):
             log.exception("doc callback failed")
 
     async def _run_session(self, ch) -> None:
-        call = rpc.DocsStub(ch).Session(self._outgen())
+        # A FRESH out-queue per session, pinned to its generator: the previous
+        # session's generator can outlive its dead call, parked on its queue, and
+        # with one shared queue it took the new session's first message (lost) and
+        # could take stop()'s sentinel. None ends that stale generator; whatever
+        # was still queued for the old session is dropped: the re-join replays
+        # every room, and the editor answers its DocSeed with its full state.
+        old, self._outq = self._outq, asyncio.Queue()
+        if old is not None:
+            old.put_nowait(None)
+        call = rpc.DocsStub(ch).Session(self._outgen(self._outq))
+        # raced against stop: a call blocked on an unresponsive hub is cancelled at
+        # once instead of holding stop() (and the GUI's disconnect) up
+        await self._pump_until_stopped(call, self._pump(call))
+
+    async def _pump(self, call) -> None:
         async for msg in call:
             self._dispatch(msg)
 
-    async def _outgen(self):
+    async def _outgen(self, outq: "asyncio.Queue"):
+        """One session's requests: hello, the re-joins, then ``outq`` (this
+        session's own queue — never a successor's) until None or stop."""
         yield pb.DocClientMsg(hello=pb.Hello(
             agent_id=self._agent_id, contract_version=CONTRACT_VERSION))
         with self._lock:
@@ -120,7 +140,7 @@ class HubDocSync(ReconnectingClient):
                 doc_id=doc_id, actor=actor, color=color))
         self._notify(True, f"doc sync connected to {self._addr}")
         while True:
-            msg = await self._outq.get()
+            msg = await outq.get()
             if msg is None or self._stop.is_set():
                 break
             yield msg

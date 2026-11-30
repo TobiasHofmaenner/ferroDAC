@@ -8,8 +8,10 @@ seed of the §22.2 step-6 selftest harness.
 """
 import os
 import tempfile
+import types
 
 import numpy as np
+import pytest
 
 from ferrodac.store import Mode, Resolver, TimeContext, ZarrStore
 from ferrodac.ui.chartfeed import ChartFeed
@@ -42,7 +44,7 @@ class _FakePanel:
             self.cleared.append(k)
         self._query_owned = new
 
-    def set_window_curve(self, key, x, y):
+    def set_window_curve(self, key, x, y, keep_newer=False):
         self.drawn[key] = len(x)
         self.drawn_y[key] = np.asarray(y, dtype="f8")
 
@@ -167,7 +169,10 @@ class _FeedPanel(_FakePanel):
         self.fed.extend(batch)
 
 
-def _stream_rig():
+def _stream_rig(reads=None, panel=None, wrap=lambda resolver: resolver):
+    """The real store + TimeContext + ReplayController behind a ChartFeed. `reads`
+    is the ReadService stand-in (None = headless/synchronous), `panel` the feed
+    target, `wrap` decorates the resolver (a thread spy)."""
     from ferrodac.core.bus import Bus
     from ferrodac.core.reading import Reading
     from ferrodac.store import ReplayController
@@ -179,9 +184,10 @@ def _stream_rig():
     engine_bus = Bus()
     tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
     ctl = ReplayController(engine_bus, st, tc, sources=lambda: ["dev/a"])
-    panel = _FeedPanel()
-    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
-                   reads=lambda: None, time_context=lambda: tc,
+    panel = panel if panel is not None else _FeedPanel()
+    resolver = wrap(Resolver([st]))
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
                    replay=lambda: ctl)
     cf.attach(engine_bus, ctl.bus)
     return engine_bus, tc, ctl, panel, cf, Reading
@@ -326,14 +332,35 @@ def test_backfill_draws_the_envelope_not_a_halved_midline():
 # -- §22 step 6: the full transition matrix + zoom supersession ------------------
 
 class _FakeReads:
-    """Mimics ReadService.query's signature: async, coalesced by ticket key —
+    """Mimics ReadService.query/.call signatures: async, coalesced by ticket key —
     the test fires results by hand to model in-flight/stale deliveries."""
 
     def __init__(self):
         self.pending = []                       # (series, t0, t1, mp, on_result)
+        self.errors = []                        # the matching on_error callbacks
+        self.calls = []                         # call(): (fn, on_result, on_error, key)
+        self.keys = []                          # the matching supersession keys
 
-    def query(self, series, t0, t1, mp, key=None, on_result=None):
+    def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
         self.pending.append((series, t0, t1, mp, on_result))
+        self.errors.append(on_error)
+        self.keys.append(key)
+
+    def call(self, fn, *, key, on_result=None, on_error=None):
+        self.calls.append((fn, on_result, on_error, key))
+
+    def run(self, i):
+        """Run call #i's work fn (here, on the test thread) and deliver its result
+        or error — what the pool + the GUI marshal do in the app."""
+        fn, on_result, on_error, _ = self.calls[i]
+        try:
+            res = fn()
+        except Exception as exc:                # noqa: BLE001 — routed like the service
+            if on_error is not None:
+                on_error(exc)
+            return
+        if on_result is not None:
+            on_result(res)
 
 
 def test_zoom_requeries_owned_curves_and_discards_stale_results():
@@ -410,3 +437,516 @@ def test_full_transition_matrix_invariants():
     check("caught-up-to-live", Mode.LIVE)                           # 1303e36
     tc.park(BASE + 80);        check("park-again", Mode.PARKED)
     tc.follow_now();           check("go-live", Mode.LIVE)          # 0dd6072
+
+
+# -- I-11: the async delivery invariant (ui-charts-4) ------------------------------
+
+def test_superseded_window_result_dropped_at_delivery():
+    """I-11 (1): a window result applies only if it is the NEWEST request issued for
+    its (panel, key), checked at delivery on the GUI thread. Two reconciles race; the
+    newer result lands first, then the older one arrives late and must be dropped."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    st.append("dev/a", BASE + np.arange(3000) * 0.1, np.ones(3000), epoch="e0")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FakePanel()
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)
+    cf.reconcile(force=True)                    # a second navigation before delivery
+    assert [p[0] for p in reads.pending] == ["dev/a", "dev/a"]
+    (_, o0, o1, _, older), (_, n0, n1, _, newer) = reads.pending
+    newer((np.linspace(n0, n1, 7), np.ones(7)))
+    assert panel.drawn["dev/a"] == 7
+    older((np.linspace(o0, o1, 3), np.ones(3)))  # the stale one lands last
+    assert panel.drawn["dev/a"] == 7            # …and is dropped, not painted
+
+
+def _ui_rig():
+    """A REAL ChartPanel (linear Y) over a 300 s / 10 Hz store of ones, a hand-fired
+    FakeReads, and a TimeContext whose clock the test advances (now[0])."""
+    from ferrodac.ui.panels import ChartPanel
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    t = BASE + np.arange(3000) * 0.1            # history BASE..BASE+300
+    st.append("dev/a", t, np.ones_like(t), epoch="e0")
+    st.finalize_rollups("dev/a")
+    now = [BASE + 300.0]
+    tc = TimeContext(width=100.0, now_fn=lambda: now[0])
+    panel = ChartPanel()
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    panel.apply_config({"logy": False})
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    return st, tc, now, panel, reads, cf
+
+
+@pytest.mark.ui
+def test_unowned_envelope_keeps_tail_that_arrived_in_flight(qapp):
+    """I-11 (2), the t_livehole repro: the go-live reset submits the window envelope
+    UN-OWNED; 3 s of live tail (a 5.0 'spike') lands while it is in flight. The late
+    envelope used to clear the buffer — the last x went 303.0 → 299.9, the spike was
+    lost, and the feed's monotonic guard then left a permanent hole. It must replace
+    only samples up to its own last sample and keep the newer tail."""
+    from ferrodac.core.reading import Reading
+    st, tc, now, panel, reads, cf = _ui_rig()
+    tc.follow_now()
+    panel.clear_history()
+    cf.reconcile(force=True)                    # go-live reset: async envelope submitted
+    assert len(reads.pending) == 1
+    for _ in range(30):                         # live tail arrives while in flight
+        now[0] += 0.1
+        panel.feed([Reading("dev", "a", now[0], 5.0)])
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(Resolver([st]).query(series, q0, q1, mp))   # the envelope lands late
+    b = panel._buf["dev/a"]
+    assert b.x[-1] == now[0]                    # the live tail end survived
+    assert int((b.y == 5.0).sum()) == 30        # …with every spike sample
+    assert b.x[0] < q1                          # and the history is drawn under it
+    assert np.all(np.diff(b.x) > 0)             # time order kept across the seam
+
+
+@pytest.mark.ui
+def test_play_slices_survive_late_backdrop(qapp):
+    """I-11 (2), PLAYING: Play submits the window backdrop un-owned; advance()
+    appends the play slices past t1 while it is in flight. The late backdrop must
+    land UNDER those slices, not erase them."""
+    st, tc, now, panel, reads, cf = _ui_rig()
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)                    # PARKED: owned request (left in flight)
+    tc.play()
+    cf.reconcile()                              # PARKED→PLAYING: un-owned backdrop
+    assert tc.mode is Mode.PLAYING and panel._query_owned == set()
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    cf.advance(q1, q1 + 2.0)                    # the playhead walks on: slices > t1
+    reads.run(0)                                # …and its (async) slice read lands
+    b = panel._buf["dev/a"]
+    played = b.x[b.x > q1].copy()
+    assert len(played) >= 15                    # 10 Hz → ~20 samples appended
+    deliver(Resolver([st]).query(series, q0, q1, mp))
+    b = panel._buf["dev/a"]
+    assert np.isin(played, b.x).all()           # every play slice survived
+    assert b.x[0] < q1                          # the backdrop is drawn under them
+    assert np.all(np.diff(b.x) > 0)
+
+
+@pytest.mark.ui
+def test_owned_envelope_still_replaces_whole_curve(qapp):
+    """I-11 (3): a PARKED (owned) result replaces the WHOLE curve — whatever the
+    buffer held (here a live tail newer than the parked window) is gone."""
+    from ferrodac.core.reading import Reading
+    st, tc, now, panel, reads, cf = _ui_rig()
+    panel.feed([Reading("dev", "a", BASE + 290.0 + i * 0.1, 5.0) for i in range(30)])
+    assert len(panel._buf["dev/a"]) == 30
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)                    # owned: the feed is gated off
+    assert panel._query_owned == {"dev/a"}
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    env_x, env_y = Resolver([st]).query(series, q0, q1, mp)
+    deliver((env_x, env_y))
+    b = panel._buf["dev/a"]
+    assert not (b.y == 5.0).any()               # the pre-existing points are replaced
+    assert b.x[-1] <= q1
+    assert len(b) == int(np.isfinite(np.asarray(env_x, dtype="f8")).sum())
+
+
+def test_draws_pending_tracks_inflight_and_errors():
+    """ui-charts-2: draws_pending() counts the window/zoom draws still in flight, so a
+    recording plot export can wait for them. A submit opens one per (panel, key); the
+    CURRENT result closes it (a superseded one does not, its newer request is still
+    open); a failed read closes it too, so an error never leaves the export waiting."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    st.append("dev/a", BASE + np.arange(3000) * 0.1, np.ones(3000), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FakePanel()
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    assert cf.draws_pending() == 0
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)                    # parked: one stored curve → one query
+    assert cf.draws_pending() == 1
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(Resolver([st]).query(series, q0, q1, mp))
+    assert cf.draws_pending() == 0              # the current result closes it
+
+    cf.reconcile(force=True)                    # two navigations before delivery
+    cf.reconcile(force=True)
+    assert cf.draws_pending() == 1              # one open draw per (panel, key)
+    (_, o0, o1, _, older), (_, n0, n1, _, newer) = reads.pending[-2:]
+    older((np.linspace(o0, o1, 3), np.ones(3)))
+    assert cf.draws_pending() == 1              # superseded: the newer one is open
+    newer((np.linspace(n0, n1, 7), np.ones(7)))
+    assert cf.draws_pending() == 0
+
+    cf.reconcile(force=True)
+    assert cf.draws_pending() == 1
+    reads.errors[-1](RuntimeError("store read failed"))
+    assert cf.draws_pending() == 0              # an error closes it as well
+
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)   # a zoom re-query counts too
+    assert cf.draws_pending() == 1
+    reads.errors[-1](RuntimeError("store read failed"))
+    assert cf.draws_pending() == 0
+
+
+def test_inflight_draws_do_not_keep_their_panel_alive():
+    """A window/zoom draw's callbacks hold the panel WEAKLY. A read worker drops
+    them, and a panel whose last reference went with them would be finalised on
+    that worker thread; Qt objects destroyed there crash Qt later (the recording
+    plot export's off-screen copies hit this). A panel gone before delivery is
+    simply not drawn, and the draw still settles."""
+    import gc
+    import weakref
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    st.append("dev/a", BASE + np.arange(3000) * 0.1, np.ones(3000), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panels = [_FakePanel()]
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: panels, resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)                    # a window draw in flight
+    cf.on_chart_zoom(panels[0], BASE + 100, BASE + 110)   # and a zoom re-query
+    assert len(reads.pending) == 2
+    ref = weakref.ref(panels[0])
+    panels.clear()
+    gc.collect()
+    assert ref() is None                        # the callbacks did not keep it alive
+    for series, q0, q1, mp, deliver in reads.pending:
+        deliver(Resolver([st]).query(series, q0, q1, mp))   # lands on nothing
+    assert cf.draws_pending() == 0
+# -- UC-11: advance() is an async single-flight pump (ui-charts-11) -----------------
+
+class _GuardedFeedPanel(_FeedPanel):
+    """Records every fed reading (`fed`) and, per key, what ChartPanel.feed's
+    monotonic guard keeps (`kept`: a sample at or before the curve's last x is
+    dropped) — the contract the pump's inclusive, contiguous slices rely on."""
+
+    def __init__(self):
+        super().__init__()
+        self.kept = {}
+
+    def feed(self, batch):
+        super().feed(batch)
+        for r in batch:
+            k = self.kept.setdefault(r.key, [])
+            if not k or r.t > k[-1]:
+                k.append(r.t)
+
+
+def test_advance_async_single_flight_coalesces_in_order():
+    """With a ReadService, advance() never reads on the GUI thread: ONE slice read
+    is in flight, the slices the playhead walks meanwhile coalesce into the next
+    read, and the tail lands in time order with no gap at either seam. Regression:
+    the per-tick resolver reads ran inline (35-259 ms per tick for 4 curves)."""
+    reads = _FakeReads()
+    _, tc, ctl, panel, cf, _ = _stream_rig(reads, panel=_GuardedFeedPanel())
+    cf.advance(BASE + 10, BASE + 12)
+    cf.advance(BASE + 12, BASE + 14)
+    cf.advance(BASE + 14, BASE + 16)
+    assert len(reads.calls) == 1                # single flight: 12..16 waits, coalesced
+    assert panel.fed == []                      # nothing was read inline
+    reads.run(0)                                # 10..12 lands → the pending range goes
+    assert len(reads.calls) == 2
+    reads.run(1)
+    assert len(reads.calls) == 2                # nothing left to pump
+    raw = [r.t for r in panel.fed]
+    assert raw == sorted(raw)                   # delivered in time order
+    kept = np.array(panel.kept["dev/a"])
+    assert np.all(np.diff(kept) > 0)            # strictly increasing
+    assert kept[0] == pytest.approx(BASE + 10) and kept[-1] == pytest.approx(BASE + 16)
+    assert np.diff(kept).max() < 0.1 + 1e-6     # 10 Hz: no hole at either seam
+    assert len(kept) == 61                      # every sample of [10, 16], once
+
+
+def test_advance_results_dropped_after_navigation():
+    """A slice read in flight when navigation resets the display (reconcile(force))
+    is dropped at delivery; the new play session pumps at once and a stale delivery
+    does not release ITS single-flight slot."""
+    reads = _FakeReads()
+    _, tc, ctl, panel, cf, _ = _stream_rig(reads)
+    cf.advance(BASE + 10, BASE + 12)
+    cf.reconcile(force=True)                    # navigation: a new session (gen)
+    cf.advance(BASE + 20, BASE + 22)            # submits at once — not stuck behind
+    assert len(reads.calls) == 2                # the stale read
+    reads.run(0)                                # the stale slice lands late…
+    assert panel.fed == []                      # …and is dropped, never fed
+    cf.advance(BASE + 22, BASE + 24)            # the new read is still in flight →
+    assert len(reads.calls) == 2                # coalesced, not a second flight
+    reads.run(1)
+    assert len(reads.calls) == 3                # 22..24 submitted on delivery
+    reads.run(2)
+    ts = [r.t for r in panel.fed]
+    assert ts and min(ts) >= BASE + 20 and max(ts) <= BASE + 24
+
+
+def test_advance_read_error_keeps_the_pump_running():
+    """A failed slice read delivers nothing but frees the slot: what accumulated
+    meanwhile is submitted, and the pump keeps advancing."""
+    reads = _FakeReads()
+    _, tc, ctl, panel, cf, _ = _stream_rig(reads)
+    cf.advance(BASE + 10, BASE + 12)
+    cf.advance(BASE + 12, BASE + 14)
+    _, _, on_error, _ = reads.calls[0]
+    on_error(RuntimeError("store hiccup"))
+    assert panel.fed == []
+    assert len(reads.calls) == 2                # the accumulated range was submitted
+    reads.run(1)
+    ts = [r.t for r in panel.fed]
+    assert ts and min(ts) >= BASE + 12 and max(ts) <= BASE + 14
+
+
+def test_advance_reads_off_gui_thread():
+    """The slice read runs on the ReadService pool; the panel is fed only when the
+    delivery runs on the consumer (GUI) thread."""
+    import threading
+    import time
+
+    from ferrodac.store.asyncread import ReadService
+
+    class _Spy:
+        def __init__(self, inner):
+            self.inner, self.threads = inner, []
+
+        def knows(self, *a, **kw):
+            return self.inner.knows(*a, **kw)
+
+        def read_raw(self, *a, **kw):
+            self.threads.append(threading.current_thread())
+            return self.inner.read_raw(*a, **kw)
+
+    queued = []                                 # the deferred GUI marshal
+    spies = []
+    reads = ReadService(None, deliver=queued.append)
+    try:
+        _, tc, ctl, panel, cf, _ = _stream_rig(
+            reads, wrap=lambda r: spies.append(_Spy(r)) or spies[-1])
+        spy = spies[0]
+        cf.advance(BASE + 10, BASE + 12)
+        deadline = time.monotonic() + 10.0
+        while not queued and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert queued, "the slice read never completed"
+        assert panel.fed == []                  # not fed from the worker
+        assert spy.threads
+        assert all(t is not threading.main_thread() for t in spy.threads)
+        assert all(t.name.startswith("fd-read") for t in spy.threads)
+        queued.pop(0)()                         # the GUI thread runs the delivery
+        got = [r for r in panel.fed if BASE + 10 <= r.t <= BASE + 12]
+        assert 15 <= len(got) <= 25             # 10 Hz data → ~20 samples
+    finally:
+        reads.shutdown()
+
+
+
+
+# -- ui-charts-9: the route backfill rides ReadService, never the GUI thread -------
+
+class _SpyResolver:
+    """Raises on ANY use: the route backfill's data reads must not run on the
+    calling (GUI) thread — the hub tier's blocking RPC lives behind them. (The
+    trace/scalar dtype probe goes through replay.playback, faked here.)"""
+
+    def __getattr__(self, name):
+        raise AssertionError(f"resolver.{name} called on the calling thread")
+
+
+class _ValuePanel:
+    """A feed-only value display (7-seg / bars): no set_window_curve."""
+
+    def __init__(self):
+        self.fed = []
+
+    def feed(self, batch):
+        self.fed.extend(batch)
+
+
+@pytest.mark.parametrize("parked", [False, True])
+def test_backfill_is_async(parked):
+    """Routing a source onto a display used to run a synchronous, hub-capable
+    resolver.query on the GUI thread (64-608 ms per route, a 4 s RPC timeout on a
+    stalled hub). The chart backfill is now one ReadService request under the SAME
+    key the parked window draw uses; ownership is still assigned synchronously
+    (PARKED → owned). A value display submits its own request."""
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    if parked:
+        tc.park(BASE + 150)
+    panel = _FeedPanel()
+    vpanel = _ValuePanel()
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel, vpanel], resolver=lambda: _SpyResolver(),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    cf.backfill_route("dev/a", panel)
+    assert reads.keys == [("chart-win", id(panel), "dev/a")]
+    assert panel.drawn == {} and panel.fed == []         # nothing drawn until delivery
+    assert panel._query_owned == ({"dev/a"} if parked else set())
+    cf.backfill_route("dev/a", vpanel)
+    assert reads.keys[-1] == ("backfill-val", id(vpanel), "dev/a")
+    assert vpanel.fed == []
+
+
+@pytest.mark.ui
+def test_backfill_parked_derived_key_stays_on_the_feed_path(qapp):
+    """PARKED ownership is decided BEFORE the async read, so the old "no stored data →
+    not owned" check is replaced by the derived-key rule: a stored key routed while
+    parked is query-owned at once, a DERIVED key (processor output, never stored) is
+    not — else feed() would gate off the only path its readings take (the playback
+    bus) and the routed curve would stay blank while parked."""
+    from ferrodac.core.bus import Bus
+    from ferrodac.core.reading import Reading
+    st, tc, now, panel, reads, cf = _ui_rig()
+    panel.add_source("proc/out", types.SimpleNamespace(unit="", name="out", label="out"))
+    engine_bus, playback = Bus(), Bus()
+    cf.attach(engine_bus, playback, is_derived=lambda k: k == "proc/out")
+    tc.park(BASE + 150)
+    assert tc.mode is Mode.PARKED
+    cf.backfill_route("dev/a", panel)
+    cf.backfill_route("proc/out", panel)
+    assert "dev/a" in panel._query_owned                 # stored → the query owns it
+    assert "proc/out" not in panel._query_owned          # derived → the feed does
+    assert [k[2] for k in reads.keys] == ["dev/a", "proc/out"]
+    playback.publish(Reading("proc", "out", BASE + 120.0, 1.5))
+    playback.drain()                                     # the re-run processor emits
+    b = panel._buf["proc/out"]
+    assert len(b) == 1 and b.y[-1] == 1.5                # …and it reached the curve
+    deliver = reads.pending[-1][4]
+    deliver((np.array([]), np.array([])))                # nothing stored for it
+    assert len(panel._buf["proc/out"]) == 1              # the fed sample survives
+
+
+@pytest.mark.ui
+def test_backfill_live_tail_survives_late_delivery(qapp):
+    """LIVE: the backfill envelope lands after live points were fed onto the chart;
+    it is un-owned (I-11 (2)), so it goes UNDER the tail instead of erasing it."""
+    from ferrodac.core.reading import Reading
+    st, tc, now, panel, reads, cf = _ui_rig()
+    assert tc.mode is Mode.LIVE
+    cf.backfill_route("dev/a", panel)                    # submitted, not yet drawn
+    assert len(reads.pending) == 1 and len(panel._buf["dev/a"]) == 0
+    for _ in range(30):                                  # live tail while in flight
+        now[0] += 0.1
+        panel.feed([Reading("dev", "a", now[0], 5.0)])
+    series, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(Resolver([st]).query(series, q0, q1, mp))    # the backfill lands late
+    b = panel._buf["dev/a"]
+    assert int((b.y == 5.0).sum()) == 30                 # every live point survived
+    assert b.x[-1] == now[0]
+    assert b.x[0] < q1                                   # history drawn under the tail
+    assert np.all(np.diff(b.x) > 0)
+
+
+def test_backfill_parked_superseded_by_reconcile():
+    """PARKED: a navigation (reconcile(force)) after the backfill was submitted
+    issues a newer request for the same (panel, key); the backfill result arriving
+    after it is dropped (I-11 (1)) rather than painting the old window."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    st.append("dev/a", BASE + np.arange(3000) * 0.1, np.ones(3000), epoch="e0")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FeedPanel()
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park(BASE + 150)
+    cf.backfill_route("dev/a", panel)
+    assert panel._query_owned == {"dev/a"}
+    cf.reconcile(force=True)                             # navigation before delivery
+    assert reads.keys == [("chart-win", id(panel), "dev/a")] * 2
+    (_, o0, o1, _, old), (_, n0, n1, _, new) = reads.pending
+    new((np.linspace(n0, n1, 7), np.ones(7)))
+    assert panel.drawn["dev/a"] == 7
+    old((np.linspace(o0, o1, 3), np.ones(3)))            # the backfill lands last
+    assert panel.drawn["dev/a"] == 7                     # …and is dropped
+
+
+@pytest.mark.ui
+def test_value_display_backfill_never_overwrites_newer_live(qapp):
+    """A value display's backfill feeds only the window's last sample, and the
+    panel's per-key time guard keeps a newer live value: the late backfill (t older,
+    value 3) must not replace the live 7."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui.panels import NumericPanel
+    st, tc, now, _chart, reads, _cf = _ui_rig()
+    panel = NumericPanel()
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    cf.backfill_route("dev/a", panel)
+    assert reads.keys[-1] == ("backfill-val", id(panel), "dev/a")
+    now[0] += 1.0
+    panel.feed([Reading("dev", "a", now[0], 7.0)])       # live lands first
+    _, q0, q1, mp, deliver = reads.pending[-1]
+    deliver((np.array([q1 - 2.0, q1 - 1.0]), np.array([1.0, 3.0])))
+    assert panel._readouts["dev/a"].lcd.value() == 7.0
+
+
+@pytest.mark.ui
+def test_value_display_backfill_shows_last_bucket_mid(qapp):
+    """Positive path: with no live value yet, a value display's backfill shows the
+    window's LAST bucket — the mid of its (min, max) pair, at that pair's t — skipping
+    the trailing NaN gap marker; not the NaN, the first sample, the last raw sample
+    or a whole-window value."""
+    from ferrodac.ui.panels import BarsPanel, NumericPanel
+    st, tc, now, _chart, reads, _cf = _ui_rig()
+    num, bars = NumericPanel(), BarsPanel()
+    for p in (num, bars):
+        p.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    cf = ChartFeed(panels=lambda: [num, bars], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    for p in (num, bars):
+        cf.backfill_route("dev/a", p)
+        assert reads.keys[-1] == ("backfill-val", id(p), "dev/a")
+        _, q0, q1, mp, deliver = reads.pending[-1]
+        deliver((np.array([q0 + 1.0, q1 - 1.0, q1 - 1.0, np.nan]),
+                 np.array([1.0, 4.0, 6.0, np.nan])))
+        assert p._last_t.get("dev/a") == q1 - 1.0
+    assert num._readouts["dev/a"].lcd.value() == 5.0
+    assert bars._vals["dev/a"] == 5.0
+
+
+@pytest.mark.ui
+def test_value_display_time_guard_resets(qapp):
+    """The NumericPanel/BarsPanel time guard drops an older sample (a same-t re-emit,
+    e.g. a processor re-run, still updates), and is reset by clear_history (the head
+    jumped to a new slice) and by re-adding the source."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui.panels import BarsPanel, NumericPanel
+    src = types.SimpleNamespace(unit="", name="a", label="a")
+    num, bars = NumericPanel(), BarsPanel()
+
+    def shown():
+        return num._readouts["dev/a"].lcd.value(), bars._vals["dev/a"]
+
+    for p in (num, bars):
+        p.add_source("dev/a", src)
+        p.feed([Reading("dev", "a", BASE + 10, 7.0)])
+        p.feed([Reading("dev", "a", BASE + 5, 3.0)])     # older: dropped
+    assert shown() == (7.0, 7.0)
+    for p in (num, bars):
+        p.feed([Reading("dev", "a", BASE + 10, 8.0)])    # same t: updates
+    assert shown() == (8.0, 8.0)
+    for p in (num, bars):
+        p.clear_history()                                # head jumped: new slice
+        p.feed([Reading("dev", "a", BASE + 5, 3.0)])
+    assert shown() == (3.0, 3.0)
+    for p in (num, bars):
+        p.remove_source("dev/a")
+        p.add_source("dev/a", src)
+        p.feed([Reading("dev", "a", BASE + 1, 2.0)])
+    assert shown() == (2.0, 2.0)

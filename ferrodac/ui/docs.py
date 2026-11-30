@@ -12,6 +12,8 @@ all keep this same file-as-truth contract (the live layer materialises to the fi
 from __future__ import annotations
 
 import json
+import logging
+import ntpath
 import os
 from dataclasses import dataclass, field
 from typing import Callable
@@ -25,7 +27,9 @@ if getattr(os, "geteuid", lambda: 1)() == 0:
     os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
 from qtpy.QtCore import QFileSystemWatcher, QObject, Qt, QUrl, Signal, Slot
+from qtpy.QtGui import QDesktopServices
 from qtpy.QtWebChannel import QWebChannel
+from qtpy.QtWebEngineCore import QWebEnginePage
 from qtpy.QtWebEngineWidgets import QWebEngineView
 try:                                                 # Qt6: settings live in QtWebEngineCore
     from qtpy.QtWebEngineCore import QWebEngineSettings
@@ -40,7 +44,14 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from ..core.errors import report
+from ._common import app_settings
+
+log = logging.getLogger(__name__)
+
 _DIST = os.path.join(os.path.dirname(__file__), "web", "dist")
+_INDEX = os.path.join(_DIST, "index.html")      # the ONLY page the preview may show
+_DOC_EXTS = (".md", ".markdown", ".txt")        # a relative link to one opens in-view
 
 
 def editor_command_args(command: str, path: str) -> list:
@@ -60,10 +71,8 @@ def launch_external_editor(path: str) -> str:
     """Open `path` in the user's CONFIGURED editor command (QSettings
     ``editor/command``), else the OS default handler. Returns '' on success or an
     error string. The built-in default behind a DocView's ``↗ Open externally``."""
-    from qtpy.QtCore import QSettings
     from qtpy.QtGui import QDesktopServices
-    cmd = (QSettings("ferroDAC", "ferroDAC").value(
-        "editor/command", "", type=str) or "").strip()
+    cmd = (app_settings().value("editor/command", "", type=str) or "").strip()
     if cmd:
         import subprocess
         try:
@@ -78,9 +87,8 @@ def launch_external_editor(path: str) -> str:
 def configure_editor_command(parent=None) -> None:
     """Prompt for the external-editor command and store it (QSettings). The built-in
     behind a DocView's ``⚙``."""
-    from qtpy.QtCore import QSettings
     from qtpy.QtWidgets import QInputDialog
-    s = QSettings("ferroDAC", "ferroDAC")
+    s = app_settings()
     cur = s.value("editor/command", "", type=str) or ""
     text, ok = QInputDialog.getText(
         parent, "External editor command",
@@ -152,6 +160,11 @@ class DocBridge(QObject):
     pdfRequested = Signal()              # JS → Qt
     pdfExported = Signal(str)            # Qt → JS (a status message; "" clears)
 
+    # Preview links: the page never navigates itself. JS hands a clicked link's raw
+    # href to Qt, which applies the link policy (DocView._open_link) and may report.
+    linkRequested = Signal(str)          # (href) JS → Qt
+    linkStatus = Signal(str)             # Qt → JS (a status message about that link)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._relpath = ""
@@ -218,6 +231,10 @@ class DocBridge(QObject):
     def requestPdf(self) -> None:
         self.pdfRequested.emit()
 
+    @Slot(str)
+    def openLink(self, href: str) -> None:
+        self.linkRequested.emit(href)
+
     # -- collaboration: JS → Qt (thin re-emit; DocView forwards to the hub) --
     @Slot()
     def collabJoin(self) -> None:
@@ -249,7 +266,8 @@ class DocServices:
     configure: Callable = field(default=lambda *a: None)
     saved: Callable = field(default=lambda *a: None)             # after an in-app save
     list_recordings: Callable = field(default=lambda: [])        # -> [{id,label,t0,t1}]
-    export_recording: Callable = field(default=lambda *a: [])    # (rec_id) -> [{name,abspath,kind}]
+    # (rec_id, done) -> None; asynchronous: calls done([{name,abspath,kind}]) once finished
+    export_recording: Callable = field(default=lambda rid, done: done([]))
     list_recording_exports: Callable = field(default=lambda *a: [])  # (rec_id) -> existing
     list_processors: Callable = field(default=lambda: [])        # -> [{kind,label}]
     processor_source: Callable = field(default=lambda *a: "")    # (kind) -> source
@@ -258,6 +276,30 @@ class DocServices:
     list_cameras: Callable = field(default=lambda: [])           # -> [{key,label}] (§9 /cam)
     camera_shot: Callable = field(default=lambda *a: None)       # (key) -> {name,abspath}|{error}
     list_media: Callable = field(default=lambda: [])             # -> [{name,abspath,kind}] (§9 /cam)
+
+
+class _DocPage(QWebEnginePage):
+    """The preview page. It hosts the privileged ``bridge``, so it may only ever show
+    the bundled renderer (``_INDEX``, plus its own #anchors); a sub-frame may only be
+    blank. Every other navigation (a scripted ``location.href = …``, a link the JS
+    did not intercept, e.g. via the context menu) is refused, and a refused link
+    click is handed on as ``linkClicked`` to the view's link policy instead."""
+
+    linkClicked = Signal(str)            # (url) a link click this page refused to follow
+
+    def acceptNavigationRequest(self, url, nav_type, is_main_frame):  # noqa: N802
+        if is_main_frame:
+            if url.isLocalFile() and _same_path(url.toLocalFile(), _INDEX):
+                return True
+        elif url.scheme() == "about" and url.path() in ("blank", "srcdoc"):
+            return True
+        if nav_type == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
+            self.linkClicked.emit(url.toString())
+        return False
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 class DocView(QWidget):
@@ -278,6 +320,7 @@ class DocView(QWidget):
         self._collab_on = False          # currently in a live session?
         self._js_ready = False           # has the JS bridge handshake completed?
         self._pending_collab = False     # asked to collaborate before the JS was ready
+        self._save_failed = False        # the last in-app save failed (header shows it)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -319,6 +362,12 @@ class DocView(QWidget):
         root.addLayout(head)
 
         self.view = QWebEngineView()
+        # The page hosts the privileged bridge, so it never navigates away from the
+        # renderer: a clicked link goes to the link policy (_open_link) instead.
+        # Installed FIRST — the settings below, the channel and the load are the page's.
+        self._page = _DocPage(self.view)
+        self._page.linkClicked.connect(self._open_link)
+        self.view.setPage(self._page)
         # The preview page is served from dist/ (a file:// URL); let it load the
         # doc's LOCAL images (relative srcs are rewritten to file:// in the JS). This
         # is usually the default, but set it explicitly so embedded plots/figures load.
@@ -348,6 +397,7 @@ class DocView(QWidget):
         self.bridge.deviceTableRequested.connect(self._send_device_table)
         self.bridge.runMetaRequested.connect(self._send_run_meta)
         self.bridge.pdfRequested.connect(self._export_pdf)
+        self.bridge.linkRequested.connect(self._open_link)
         self._channel = QWebChannel(self)
         self._channel.registerObject("bridge", self.bridge)
         self.view.page().setWebChannel(self._channel)
@@ -355,7 +405,7 @@ class DocView(QWidget):
             self.view.page().pdfPrintingFinished.connect(self._on_pdf_finished)
         except Exception:                                 # noqa: BLE001 — binding variance
             pass
-        self.view.load(QUrl.fromLocalFile(os.path.join(_DIST, "index.html")))
+        self.view.load(QUrl.fromLocalFile(_INDEX))
         root.addWidget(self.view, 1)
 
         self._watcher = QFileSystemWatcher(self)
@@ -364,6 +414,11 @@ class DocView(QWidget):
         # the file's inode, which silently kills a file-only watch — a directory
         # watch still fires on the rename, so live reload survives any editor.
         self._watcher.directoryChanged.connect(self._on_dir_changed)
+
+    @property
+    def path(self) -> "str | None":
+        """Absolute path of the open doc (None before the first open)."""
+        return self._path
 
     @staticmethod
     def _file_mtime(path):
@@ -378,6 +433,7 @@ class DocView(QWidget):
             self._watcher.removePath(w)
         self._path = os.path.abspath(path)
         self._dir = os.path.dirname(self._path)
+        self._save_failed = False
         self._title.setText(os.path.basename(self._path))
         if os.path.exists(self._path):
             self._watcher.addPath(self._path)
@@ -410,7 +466,11 @@ class DocView(QWidget):
     def _write(self, text: str) -> None:
         """Persist the in-app editor's text (the file stays truth). Records our own
         mtime so the watcher doesn't treat our save as an external change — and the
-        JS ignores the echoed text anyway (it equals what it just sent)."""
+        JS ignores the echoed text anyway (it equals what it just sent).
+
+        A failed save is reported to the log (rate-limited, per path) and shown in
+        the header, which reads "⚠ <name> — NOT saved" until a save succeeds. A
+        failing post-save hook (``services.saved``) is reported; the save stands."""
         if not self._path:
             return
         try:
@@ -427,10 +487,17 @@ class DocView(QWidget):
             if self.services.saved is not None:        # e.g. schedule a debounced git commit
                 try:
                     self.services.saved()
-                except Exception:                # noqa: BLE001
-                    pass
-        except Exception:                        # noqa: BLE001
-            pass
+                except Exception:                # noqa: BLE001 — the save itself stands
+                    report(log, "post-save hook", key=self._path)
+        except Exception:                        # noqa: BLE001 — reported + shown in the header
+            report(log, "document save", key=self._path)
+            self._save_failed = True
+            self._title.setText(f"⚠ {os.path.basename(self._path)} — NOT saved "
+                                "(see the log)")
+            return
+        if self._save_failed:                    # saved again: clear the header warning
+            self._save_failed = False
+            self._title.setText(os.path.basename(self._path))
 
     def _open_picker(self) -> None:
         start = self._dir or os.getcwd()
@@ -439,6 +506,52 @@ class DocView(QWidget):
             "Markdown (*.md *.markdown *.txt);;All files (*)")
         if path:
             self.open(path)
+
+    def _open_link(self, href: str) -> None:
+        """Follow a link clicked in the preview (the page itself never navigates):
+        http/https/mailto open in the system handler; a RELATIVE link to an existing
+        .md/.markdown/.txt (percent-decoded, resolved against the doc's folder) opens
+        in THIS view; any other existing local target — a relative non-document, or
+        an absolute local path ('/…' or '\\…', even to a .md) — only has its folder
+        revealed: it is never opened in the view, nor executed. Every other scheme
+        (javascript:, data:, vbscript:, file:, …), a host, a decoded path with a
+        drive or UNC prefix in either slash style ('c:/…', '\\\\host\\share',
+        '//host/share', '\\\\?\\…'; judged with ntpath, so the rule is the same on
+        every platform), or a missing target is ignored, with a status line. The
+        drive/UNC refusal comes BEFORE any filesystem call: on Windows even probing
+        a UNC path contacts that host (an NTLM leak), and following it would open,
+        or autosave to, a share.
+
+        While collaborating, a document link is NOT followed in place: switching
+        docs ends the session, and the editor's final save of the session text
+        reaches Qt only after ``open`` has moved ``_path`` — it would overwrite the
+        linked file. (The JS saves pending solo edits before it asks.)"""
+        url = QUrl(href)
+        scheme = url.scheme().lower()
+        if scheme in ("http", "https", "mailto"):
+            QDesktopServices.openUrl(url)
+            return
+        path = url.path(QUrl.ComponentFormattingOption.FullyDecoded)
+        if not (scheme or url.host() or path):
+            return                                   # a bare #anchor / ?query
+        if scheme or url.host() or not self._dir or ntpath.splitdrive(path)[0]:
+            self.bridge.linkStatus.emit(f"link not opened: {href}")
+            return                                   # no filesystem probe at all
+        relative = not path.startswith(("/", "\\"))
+        target = os.path.normpath(os.path.join(self._dir, path))
+        if (relative and os.path.isfile(target)
+                and target.lower().endswith(_DOC_EXTS)):
+            if self._collab_on:
+                self.bridge.linkStatus.emit(
+                    f"stop collaborating to open {path} here")
+            else:
+                self.open(target)
+        elif os.path.exists(target):
+            folder = target if os.path.isdir(target) else os.path.dirname(target)
+            QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+            self.bridge.linkStatus.emit(f"showing the folder of {path}")
+        else:
+            self.bridge.linkStatus.emit(f"link target not found: {path}")
 
     def _pop_out(self) -> None:
         """Open this document in its OWN top-level window — a standalone DocView on
@@ -700,14 +813,28 @@ class DocView(QWidget):
         self._emit_files(self.bridge.recordingExports, rec_id, raw)
 
     def _export_recording(self, rec_id: str) -> None:
-        """Render a FRESH export now (the macro's Export-now option)."""
-        raw = []
-        if self.services.export_recording is not None:
+        """Render a FRESH export now (the macro's Export-now option). The service
+        renders asynchronously and calls `done(files)` when finished; only then is
+        recordingExported emitted (the JS awaits it). A service that is missing or
+        raises answers with no files, so the JS never waits forever."""
+        answered = []
+
+        def done(files, rid=rec_id):
+            if answered:                      # once per request
+                return
+            answered.append(True)
             try:
-                raw = self.services.export_recording(rec_id) or []
-            except Exception:                 # noqa: BLE001
-                raw = []
-        self._emit_files(self.bridge.recordingExported, rec_id, raw)
+                self._emit_files(self.bridge.recordingExported, rid, files or [])
+            except RuntimeError:              # the view was closed before it finished
+                pass
+
+        if self.services.export_recording is None:
+            done([])
+            return
+        try:
+            self.services.export_recording(rec_id, done)
+        except Exception:                     # noqa: BLE001
+            done([])
 
     def start_collab(self) -> None:
         """Join the collab session — DEFERRING until the JS bridge handshake completes

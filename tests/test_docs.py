@@ -226,7 +226,7 @@ def test_macro_bridge_recordings_and_export(qapp):
     recs = [{"id": "rec1", "label": "Bakeout", "t0": 1.0, "t1": 2.0}]
     exp = [{"name": "Pressure", "abspath": png, "kind": "plot"}]
     dv = DocView(DocServices(list_recordings=lambda: recs,
-                 export_recording=lambda rid: exp if rid == "rec1" else [],
+                 export_recording=lambda rid, done: done(exp if rid == "rec1" else []),
                  list_recording_exports=lambda rid: exp if rid == "rec1" else []))
     dv.resize(640, 420)
     try:
@@ -260,6 +260,54 @@ def test_macro_bridge_recordings_and_export(qapp):
 
 
 @pytest.mark.ui
+def test_export_recording_async_contract(qapp):
+    """ui-charts-2: the recording export renders asynchronously, so the service is
+    (rec_id, done) and calls done(files) when finished. recordingExported (which the
+    JS awaits) is emitted then, with paths relative to the open doc. A service that
+    raises still answers, with no files, so the JS never waits forever."""
+    import json
+    from qtpy.QtCore import QTimer
+    from ferrodac.ui.docs import DocServices, DocView
+    d = tempfile.mkdtemp()
+    doc = os.path.join(d, "R.md")
+    with open(doc, "w", encoding="utf-8") as fh:
+        fh.write("# d\n")
+    run = os.path.join(d, "reports", "run1", "plots")
+    os.makedirs(run, exist_ok=True)
+    png = os.path.join(run, "chart-1.png")
+    with open(png, "wb") as fh:
+        fh.write(b"\x89PNG\r\n")
+    exp = [{"name": "Pressure", "abspath": png, "kind": "plot"}]
+    asked = []
+
+    def export(rid, done):
+        asked.append(rid)
+        QTimer.singleShot(50, lambda: done(exp))     # finishes later, not in the call
+
+    dv = DocView(DocServices(export_recording=export))
+    dv.resize(640, 420)
+    try:
+        dv.open(doc)
+        _wait_html(qapp, dv.view, "<h1")
+        out = []
+        dv.bridge.recordingExported.connect(lambda rid, j: out.append((rid, j)))
+        dv.bridge.requestRecordingExport("rec1")
+        assert asked == ["rec1"] and out == []        # nothing emitted until done()
+        assert _pump(qapp, lambda: bool(out))
+        rid, j = out[-1]
+        assert rid == "rec1"
+        assert json.loads(j)[0]["relpath"] == "reports/run1/plots/chart-1.png"
+
+        def broken(rid, done):
+            raise RuntimeError("render failed")
+        dv.services.export_recording = broken
+        dv.bridge.requestRecordingExport("rec2")
+        assert _pump(qapp, lambda: len(out) == 2)
+        assert out[-1] == ("rec2", "[]")
+    finally:
+        dv.deleteLater()
+
+@pytest.mark.ui
 def test_slash_macro_lists_and_inserts(qapp):
     """End-to-end /rec macro: recordings reach the editor; picking one drives the
     on-demand export and inserts relative markdown the preview renders as file://."""
@@ -276,7 +324,7 @@ def test_slash_macro_lists_and_inserts(qapp):
     recs = [{"id": "rec1", "label": "Bakeout", "t0": 1.0, "t1": 2.0}]
     exp = [{"name": "Pressure", "abspath": png, "kind": "plot"}]
     dv = DocView(DocServices(list_recordings=lambda: recs,
-                 export_recording=lambda rid: exp if rid == "rec1" else []))
+                 export_recording=lambda rid, done: done(exp if rid == "rec1" else [])))
     dv.resize(640, 420)
     try:
         dv.open(doc)
@@ -511,7 +559,7 @@ def test_slash_macro_lists_existing_and_export_now(qapp):
     recs = [{"id": "rec1", "label": "Bakeout", "t0": 1.0, "t1": 2.0}]
     existing = [{"name": "Pressure", "abspath": png, "kind": "plot"}]
     dv = DocView(DocServices(list_recordings=lambda: recs,
-                 export_recording=lambda rid: [],
+                 export_recording=lambda rid, done: done([]),
                  list_recording_exports=lambda rid: existing if rid == "rec1" else []))
     dv.resize(640, 420)
     try:
@@ -649,6 +697,217 @@ def test_collab_edits_rerender_preview(qapp):
 
 
 @pytest.mark.ui
+def test_collab_periodic_compaction_sends_full_state(qapp):
+    """A collaborating view checkpoints its doc (HY-10): the periodic compaction —
+    forced here via __doc.compactNow() instead of waiting 30 s / 200 updates — sends
+    the FULL Yjs state flagged compaction=True; plain edits stay incrementals."""
+    import base64
+
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "C.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("# checkpoint\n")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        _wait_html(qapp, dv.view, "checkpoint")
+        sent = []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.collabSeed.emit(True, "", "a")         # seed from the local text
+        assert _pump(qapp, lambda: bool(sent)), "seeder emitted no Yjs update"
+        dv.view.page().runJavaScript("window.__doc.insert(' more')")
+        assert _pump(qapp, lambda: len(sent) >= 2), "the edit emitted no update"
+        assert not any(c for _, c in sent), "an incremental was flagged a compaction"
+
+        dv.view.page().runJavaScript("window.__doc.compactNow()")
+        assert _pump(qapp, lambda: any(c for _, c in sent)), "no compaction was sent"
+        full = [base64.b64decode(u) for u, c in sent if c]
+        assert len(full) == 1
+        assert b"checkpoint" in full[0] and b" more" in full[0], \
+            "the compaction is not the full doc state (seed + edit)"
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_collab_checkpoints_on_its_own_after_200_updates(qapp):
+    """No test hook: the client's own 5 s check (the setInterval started in
+    enterCollab) sends a compaction once 200 updates have accumulated (HY-10) — and,
+    once the session stops (collabStopped clears it), sends none."""
+    import base64
+
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "C.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("# checkpoint\n")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        _wait_html(qapp, dv.view, "checkpoint")
+        sent = []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.collabSeed.emit(True, "", "a")         # seed from the local text
+        assert _pump(qapp, lambda: bool(sent)), "seeder emitted no Yjs update"
+
+        dv.view.page().runJavaScript(
+            "for (let i = 0; i < 200; i++) window.__doc.insert('x')")
+        assert _pump(qapp, lambda: any(c for _, c in sent), 8.0), \
+            "200 updates did not trigger a compaction within one 5 s check"
+        full = [base64.b64decode(u) for u, c in sent if c]
+        assert b"checkpoint" in full[0], "the compaction is not the full doc state"
+
+        n = len(full)
+        dv.bridge.collabStopped.emit()                   # leave → the check stops
+        _pump(qapp, lambda: False, 0.5)
+        dv.view.page().runJavaScript(
+            "for (let i = 0; i < 200; i++) window.__doc.insert('y')")
+        _pump(qapp, lambda: False, 5.5)                  # > one check period
+        assert sum(1 for _, c in sent if c) == n, "a compaction after collabStopped"
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_collab_reseed_while_active_resends_full_state(qapp):
+    """A re-join while collaborating (HY-11): after a reconnect the hub answers every
+    re-join with a DocSeed, and an active view must push its FULL state back: as the
+    baseline (compaction=True) when the hub picked it to seed (a restarted hub with no
+    baseline), else as a healing update (compaction=False). It used to ignore the
+    seed, so a restarted hub took the seeder's next keystroke for the baseline. The
+    live session itself is kept (no reset of the editor or the Yjs doc)."""
+    import base64
+
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "R.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("# rejoin\n")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        _wait_html(qapp, dv.view, "rejoin")
+        sent, snaps = [], []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.snapshotRequested.connect(snaps.append)
+        dv.bridge.collabSeed.emit(True, "", "a")         # first join: seed
+        assert _pump(qapp, lambda: bool(sent)), "seeder emitted no Yjs update"
+        dv.view.page().runJavaScript("window.__doc.insert(' more')")
+        assert _pump(qapp, lambda: len(sent) >= 2), "the edit emitted no update"
+        _pump(qapp, lambda: False, 1.5)                  # the edits' snapshot settles
+
+        for should_seed in (True, False):                # re-join: seeder, then warm
+            n, k = len(sent), len(snaps)
+            dv.bridge.collabSeed.emit(should_seed, "server text", "a")
+            assert _pump(qapp, lambda n=n: len(sent) > n), \
+                f"re-join (should_seed={should_seed}) re-sent nothing"
+            assert len(sent) == n + 1
+            u, c = sent[n]
+            assert c is should_seed, f"compaction={c} for should_seed={should_seed}"
+            full = base64.b64decode(u)
+            assert b"rejoin" in full and b" more" in full, \
+                "the re-sent update is not the full doc state"
+            # what the relay dropped offline includes the .md snapshot: re-sent
+            assert _pump(qapp, lambda k=k: len(snaps) > k, 5.0), \
+                "the re-join did not re-materialise the .md snapshot"
+            assert snaps[-1] == "# rejoin\n more"
+        text = _js(qapp, dv.view, "window.__doc.text()")
+        assert text == "# rejoin\n more", f"the re-join reset the live doc: {text!r}"
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("local, seeded", [
+    ("", "# server text\n"),        # an empty local view: the server's text seeds
+    ("# local\n", "# local\n"),     # local-first, like a fresh seeder
+])
+def test_collab_reseed_while_awaiting_state_seeds_first(qapp, local, seeded):
+    """A view that joined as a non-seeder and still awaits its initial state, then
+    is picked to seed (the hub re-designates it after the seeder left the room cold,
+    or a restarted hub has no baseline blob): it must build the doc first, like a
+    fresh seeder (local text over the server's), and only then push its full state
+    as the baseline. It used to push its EMPTY Yjs doc (b'\\x00\\x00') with
+    compaction=True, which the hub persisted as the room's baseline."""
+    import base64
+
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "S.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write(local)
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        assert _pump(qapp, lambda: dv._js_ready), "the page never became ready"
+        if local:
+            _wait_html(qapp, dv.view, local.strip("# \n"))
+        sent, snaps = [], []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.snapshotRequested.connect(snaps.append)
+        dv.bridge.collabSeed.emit(False, "", "b")        # join: wait for a peer's state
+        _pump(qapp, lambda: False, 0.5)
+        assert sent == [], "a waiting non-seeder sent an update"
+
+        dv.bridge.collabSeed.emit(True, "# server text\n", "b")   # now picked to seed
+        assert _pump(qapp, lambda: bool(sent)), "the re-designated seeder sent nothing"
+        _pump(qapp, lambda: False, 1.5)        # the materialise (800 ms) settles too
+        assert len(sent) == 1, f"expected exactly one update, got {len(sent)}"
+        u, c = sent[0]
+        assert c is True, "the seed did not go up as the baseline (compaction)"
+        full = base64.b64decode(u)
+        assert full != b"\x00\x00", "the baseline is an empty Yjs doc"
+        assert seeded.encode() in full, \
+            f"the baseline does not hold the seeded text {seeded!r}"
+        assert _js(qapp, dv.view, "window.__doc.text()") == seeded
+        assert _pump(qapp, lambda: bool(snaps), 5.0), "no .md snapshot was materialised"
+        assert snaps[-1] == seeded
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("first, again, actor", [
+    (False, True, "b"),     # awaiting state, then picked to seed: nothing to seed
+    (True, True, "a"),      # an empty seeder re-joins as the seeder
+    (False, False, "b"),    # awaiting state, re-joins still awaiting
+])
+def test_collab_rejoin_with_empty_doc_sends_nothing(qapp, first, again, actor):
+    """An EMPTY doc (empty .md, empty seed text) has no Yjs history, so a re-join
+    must push nothing: its full state would be b'\\x00\\x00'. As a compaction the
+    hub persisted that as the room's baseline and then counted the room seeded for
+    good (later joiners never became ready, the room never re-seeded from the .md);
+    as an incremental it landed in the room log and blocked cold re-seeding and
+    eviction. With nothing sent, an empty seeder stays the hub's pending seeder and
+    its first real edit becomes the baseline."""
+    from ferrodac.ui.docs import DocView
+    d = tempfile.mkdtemp()
+    p = os.path.join(d, "E.md")
+    with open(p, "w", encoding="utf-8") as fh:
+        fh.write("")
+    dv = DocView()
+    dv.resize(640, 420)
+    try:
+        dv.open(p)
+        assert _pump(qapp, lambda: dv._js_ready), "the page never became ready"
+        sent = []
+        dv.bridge.updateRequested.connect(lambda u, c: sent.append((u, c)))
+        dv.bridge.collabSeed.emit(first, "", actor)      # join with an empty doc
+        _pump(qapp, lambda: False, 0.5)
+        dv.bridge.collabSeed.emit(again, "", actor)      # re-join, still empty
+        _pump(qapp, lambda: False, 1.5)
+        assert sent == [], f"an empty doc pushed {len(sent)} update(s): {sent!r}"
+        assert _js(qapp, dv.view, "window.__doc.text()") == ""
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
 def test_collab_local_fanout_and_seed(qapp):
     """Two local views sharing one controller (docked + popped-out window of the same
     doc): the hub treats the app as ONE member, so the controller must (a) seed a 2nd
@@ -681,6 +940,57 @@ def test_collab_local_fanout_and_seed(qapp):
         assert "D" in hc._doc_bridges and b1 in hc._doc_bridges["D"]
         hc.doc_close("D", b1)            # last view → room gone
         assert "D" not in hc._doc_bridges
+    finally:
+        b1.deleteLater()
+        b2.deleteLater()
+
+
+@pytest.mark.ui
+def test_collab_compaction_dropped_while_two_local_views(qapp):
+    """The hub drops every log entry the compacting MEMBER authored, and this app is
+    ONE member however many local views it has (HY-10). So while a doc is open in two
+    local views, one view's compaction must not go up (it would trim the other view's
+    in-flight incrementals it may not contain yet) nor fan out locally (the peers
+    already converge through the incrementals). With one view it goes up again."""
+    from ferrodac.ui.hubclient import HubController
+    from ferrodac.ui.docs import DocBridge
+
+    class _FakeDocSync:
+        def __init__(self):
+            self.sent = []
+
+        def join(self, doc_id, actor="", color=""):
+            pass
+
+        def leave(self, doc_id):
+            pass
+
+        def send_update(self, doc_id, update_b64, compaction=False):
+            self.sent.append((doc_id, update_b64, compaction))
+
+    hc = HubController(None, None, None)
+    hc._aid = hc._collab_actor = "me"
+    hc._docsync = fake = _FakeDocSync()
+    b1, b2 = DocBridge(), DocBridge()
+    up2 = []
+    b2.collabUpdate.connect(lambda u: up2.append(u))
+    try:
+        hc.doc_open("D", b1)
+        hc.doc_open("D", b2)             # e.g. the popped-out window
+        qapp.processEvents()
+
+        hc.doc_send_update("D", "C", compaction=True, sender=b1)
+        qapp.processEvents()
+        assert fake.sent == [], "a compaction went up while two local views are open"
+        assert up2 == [], "a compaction was fanned out to the peer local view"
+
+        hc.doc_send_update("D", "U", compaction=False, sender=b1)   # incrementals flow
+        qapp.processEvents()
+        assert fake.sent == [("D", "U", False)] and up2 == ["U"]
+
+        hc.doc_close("D", b2)            # back to one view → checkpoints resume
+        hc.doc_send_update("D", "C", compaction=True, sender=b1)
+        assert fake.sent[-1] == ("D", "C", True)
     finally:
         b1.deleteLater()
         b2.deleteLater()
@@ -908,5 +1218,359 @@ def test_slash_cam_offers_existing_media(qapp):
         assert any("take photo" in t for t in labels), labels       # the new-photo option
         assert "📷 Bench cam|insert existing" in labels, labels      # existing photo
         assert "🎬 Bench cam|insert existing" in labels, labels      # existing clip
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_docview_path_is_the_open_file(qapp, tmp_path):
+    """`DocView.path` (read-only) is the absolute path of the open doc — what the
+    app maps to a per-document collaboration room (HY-9)."""
+    from ferrodac.ui.docs import DocView
+    doc = tmp_path / "notes.md"
+    doc.write_text("# n\n", encoding="utf-8")
+    dv = DocView()
+    try:
+        assert dv.path is None
+        dv.open(str(doc))
+        assert dv.path == os.path.abspath(str(doc))
+        with pytest.raises(AttributeError):
+            dv.path = "elsewhere.md"                        # read-only
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_refresh_doc_collab_targets_the_open_document(qapp, tmp_path):
+    """Collaborate joins the room of the doc that's OPEN, not always the README's
+    (HY-9): the DocView materialises room text into its own file, so a README room
+    on docs/notes.md would overwrite notes.md with the README."""
+    from types import SimpleNamespace
+
+    from ferrodac.core.projects import Project
+    from ferrodac.ui.app import MainWindow
+
+    p = Project.create(str(tmp_path / "exp"), "Exp")
+    other = Project.create(str(tmp_path / "other"), "Other")
+    notes = os.path.join(p.docs_dir, "notes.md")
+    open(notes, "w").write("# notes")
+    calls = []
+    view = SimpleNamespace(path=None,
+                           set_collab_target=lambda c, d: calls.append((c, d)))
+    hub = SimpleNamespace(connected=True)
+    mgr = SimpleNamespace(active=p, is_on_hub=lambda pid: True)
+    win = SimpleNamespace(_docs_view=view, _project_mgr=mgr, hub=hub)
+
+    def target(path):
+        view.path = path
+        MainWindow._refresh_doc_collab(win)
+        return calls[-1]
+
+    assert target(notes) == (hub, f"{p.id}::notes.md")             # its own room
+    assert target(p.ensure_readme()) == (hub, f"{p.id}::README.md")  # unchanged id
+    assert target(str(tmp_path / "outside.md")) == (None, None)     # not a project doc
+    # the active project switched while another project's doc is still open (e.g. a
+    # hub reconnect refresh) → no room, never the new project's README room
+    assert target(os.path.join(other.docs_dir, "x.md")) == (None, None)
+    # no hub link → nothing to collaborate on
+    hub.connected = False
+    assert target(notes) == (None, None)
+
+
+# -- preview links (HY-12): a link never runs script or navigates the page away --
+
+def _open_links_doc(tmp_path, body, name="links.md"):
+    from ferrodac.ui.docs import DocView
+    p = tmp_path / name
+    p.write_text(body, encoding="utf-8")
+    dv = DocView()
+    dv.resize(640, 420)
+    dv.open(str(p))
+    return dv
+
+
+def _record_open_url(monkeypatch):
+    """Record QDesktopServices.openUrl calls (as strings) instead of launching a
+    browser / file manager."""
+    from qtpy.QtGui import QDesktopServices
+    opened = []
+    monkeypatch.setattr(QDesktopServices, "openUrl",
+                        lambda url: opened.append(url.toString()) or True)
+    return opened
+
+
+def _on_home_page(dv):
+    return dv.view.url().toString().endswith("/dist/index.html")
+
+
+def _js_once(qapp, webview, expr, timeout=5.0):
+    """Run a side-effecting JS snippet exactly ONCE (``_js`` re-evaluates until it
+    gets a result, which would click twice) and return its result."""
+    out = {}
+    webview.page().runJavaScript(expr, lambda r: out.__setitem__("v", r))
+    _pump(qapp, lambda: "v" in out, timeout)
+    return out.get("v")
+
+
+@pytest.mark.ui
+def test_javascript_links_are_inert(qapp, tmp_path, monkeypatch):
+    """Regression (HY-12): a `javascript:` link ran script in the page that hosts the
+    privileged Qt `bridge` (it could call bridge.save). Every spelling of an unsafe
+    scheme loses its href, and clicking the links changes nothing."""
+    _record_open_url(monkeypatch)
+    dv = _open_links_doc(tmp_path, (
+        "# links\n\n"
+        "[plain](javascript:void(document.title='pwned'))\n\n"
+        "[upper](JAVASCRIPT:void(document.title='pwned'))\n\n"
+        "[tab](<java\tscript:void(document.title='pwned')>)\n\n"
+        "<javascript:void(document.title='pwned')>\n\n"
+        "[data](data:text/html,hi) [vb](vbscript:x) [file](file:///etc/hosts)\n"))
+    try:
+        html = _wait_html(qapp, dv.view, ">file</a>")
+        assert ">file</a>" in html, html[:300]
+        title = _js(qapp, dv.view, "document.title")
+        assert title
+        assert _js_once(qapp, dv.view,
+                        "for (const a of document.querySelectorAll('#doc a'))"
+                        " a.click(); true") is True
+        _pump(qapp, lambda: False, 1.0)
+        assert _on_home_page(dv), dv.view.url().toString()
+        assert _js(qapp, dv.view, "document.title") == title, "a link ran script"
+        low = _js(qapp, dv.view, "document.getElementById('doc').innerHTML").lower()
+        for bad in ('href="javascript', 'href="vbscript', 'href="data:',
+                    'href="file:'):
+            assert bad not in low, (bad, low[:400])
+        assert low.count("blocked-link") == 6, low[:400]
+        # markdown percent-encodes a tab inside a link, so feed a RAW tab-split /
+        # space-led href to the page's sanitiser directly (the URL parser
+        # normalises both to javascript:)
+        out = _js(qapp, dv.view,
+                  "window.__doc.postProcess('<a href=\"java\\tscript:x\">t</a>"
+                  "<a href=\" javascript:x\">s</a><a href=\"#sec\">h</a>"
+                  "<a href=\"notes.md\">r</a><a href=\"https://e.x/\">w</a>"
+                  "<a href=\"mailto:a@b.c\">m</a>')")
+        assert out is not None
+        assert "script:" not in out and out.count("blocked-link") == 2, out
+        for kept in ('href="#sec"', 'href="notes.md"', 'href="https://e.x/"',
+                     'href="mailto:a@b.c"'):
+            assert kept in out, (kept, out)
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_http_link_opens_externally_not_in_view(qapp, tmp_path, monkeypatch):
+    """Regression (HY-12): an http(s) link navigated the preview itself (replacing
+    the editor). It now opens in the system browser and the view stays put."""
+    opened = _record_open_url(monkeypatch)
+    dv = _open_links_doc(tmp_path, "# l\n\n[site](https://example.com/x)\n")
+    try:
+        _wait_html(qapp, dv.view, "site</a>")
+        assert _js_once(qapp, dv.view,
+                        "document.querySelector('#doc a').click(); true") is True
+        assert _pump(qapp, lambda: bool(opened), 10.0), "openUrl was not called"
+        assert opened == ["https://example.com/x"]
+        _pump(qapp, lambda: False, 0.5)
+        assert _on_home_page(dv), dv.view.url().toString()
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_page_refuses_navigation_away(qapp, tmp_path):
+    """Regression (HY-12): the page that hosts the bridge could be navigated
+    anywhere. Only the bundled renderer may load; a scripted navigation is refused
+    and the editor survives."""
+    dv = _open_links_doc(tmp_path, "# stay\n")
+    try:
+        _wait_html(qapp, dv.view, "stay")
+        home = dv.view.url()
+        assert _on_home_page(dv), home.toString()
+        dv.view.page().runJavaScript("location.href = 'file:///etc/hosts'")
+        _pump(qapp, lambda: False, 1.5)
+        assert dv.view.url() == home, dv.view.url().toString()
+        assert _js(qapp, dv.view, "!!document.getElementById('doc')") is True
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_relative_md_link_opens_in_view(qapp, tmp_path, monkeypatch):
+    """Regression (HY-12): a relative link to a sibling .md navigated the preview to
+    a file under dist/ and destroyed the editor. It now opens that doc in this
+    view (resolved against the doc's folder; the #fragment is dropped)."""
+    _record_open_url(monkeypatch)
+    other = tmp_path / "other.md"
+    other.write_text("# the other doc\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# first\n\n[next](other.md#intro)\n")
+    try:
+        _wait_html(qapp, dv.view, "next</a>")
+        assert _js_once(qapp, dv.view,
+                        "document.querySelector('#doc a').click(); true") is True
+        assert _pump(qapp, lambda: dv.path == str(other), 10.0), dv.path
+        assert "the other doc" in _wait_html(qapp, dv.view, "the other doc")
+        assert _on_home_page(dv), dv.view.url().toString()
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_link_policy_reveals_folders_and_ignores_the_rest(qapp, tmp_path,
+                                                          monkeypatch):
+    """The decision behind a clicked preview link (HY-12): http/https/mailto → the
+    system handler; a relative .md/.markdown/.txt → this view; any other existing
+    local target (an absolute path included) → only its FOLDER is revealed (the
+    file is never opened, so never executed); every other scheme, a drive/UNC path
+    or a missing target → ignored, with a status."""
+    from qtpy.QtCore import QUrl
+    opened = _record_open_url(monkeypatch)
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "run.sh").write_text("echo hi\n", encoding="utf-8")
+    (tmp_path / "my notes.txt").write_text("notes\n", encoding="utf-8")
+    (tmp_path / "abs").mkdir()
+    (tmp_path / "abs" / "other.md").write_text("# other\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# a\n", name="a.md")
+    statuses = []
+    dv.bridge.linkStatus.connect(statuses.append)
+    folder = QUrl.fromLocalFile(str(tmp_path / "data")).toString()
+    try:
+        dv._open_link("mailto:a@b.c")
+        dv._open_link("HTTPS://example.com/")
+        dv._open_link("data/run.sh")                 # a script: reveal, never run
+        dv._open_link("data")                        # a folder: reveal it
+        assert opened == ["mailto:a@b.c", "https://example.com/", folder, folder]
+        doc = dv.path
+        for href in ("javascript:alert(1)", "data:text/html,hi", "vbscript:x",
+                     "file:///etc/hosts", "//evil.example/x", "missing.md",
+                     "java%09script:x", "#sec"):
+            statuses.clear()
+            dv._open_link(href)
+            assert len(opened) == 4, (href, opened)
+            assert dv.path == doc, href
+            if href != "#sec":                      # an in-page anchor is no-op
+                assert statuses and statuses[-1], href
+        # A drive or UNC prefix, in either slash style, is refused BEFORE any
+        # filesystem probe (on Windows a probe of \\host\share contacts the host).
+        probes = []
+        for name in ("isfile", "exists", "isdir"):
+            real = getattr(os.path, name)
+            monkeypatch.setattr(
+                f"ferrodac.ui.docs.os.path.{name}",
+                lambda p, _n=name, _r=real: probes.append((_n, p)) or _r(p))
+        for href in ("%5C%5Cevil%5Cshare%5Cx.md", "%2F%2Fevil%2Fshare%2Fx.md",
+                     "c%3A/x.md", "/%5Cevil%5Cshare%5Cx.md",
+                     "%5C%5C%3F%5CC:%5Cx.md"):
+            statuses.clear()
+            probes.clear()
+            dv._open_link(href)
+            seen = probes[:]                        # (pytest itself may probe later)
+            assert seen == [], (href, seen)
+            assert len(opened) == 4, (href, opened)
+            assert dv.path == doc, href
+            assert statuses and statuses[-1], href
+        # An absolute local path never opens in the view: only its folder is shown.
+        dv._open_link(str(tmp_path / "abs" / "other.md"))
+        assert dv.path == doc
+        assert opened[4:] == [QUrl.fromLocalFile(str(tmp_path / "abs")).toString()]
+        dv._open_link("my%20notes.txt")              # percent-decoded, relative
+        assert dv.path == str(tmp_path / "my notes.txt")
+        assert len(opened) == 5
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_doc_link_saves_pending_edits_to_their_own_file(qapp, tmp_path,
+                                                        monkeypatch):
+    """Following a .md link swaps the document under the editor (HY-12). Edits still
+    waiting on the 600 ms autosave debounce are saved FIRST, into the doc they were
+    made in — not, after the switch, over the linked file."""
+    _record_open_url(monkeypatch)
+    other = tmp_path / "b.md"
+    other.write_text("# doc B\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# doc A\n\n[to b](b.md)\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "to b</a>")
+        assert _js_once(qapp, dv.view, "document.querySelector("
+                        "'#toolbar [data-mode=split]').click(); true") is True
+        assert _pump(qapp, lambda: _js(
+            qapp, dv.view, "!!document.querySelector('.cm-editor')") is True)
+        # type, then click the link at once (inside the autosave debounce)
+        assert _js_once(qapp, dv.view, "window.__doc.insert('typed in A');"
+                        " document.querySelector('#doc a').click(); true") is True
+        assert _pump(qapp, lambda: dv.path == str(other), 10.0), dv.path
+        # past the debounce (a hidden page's timers can fire up to ~1 s late)
+        _pump(qapp, lambda: False, 2.5)
+        assert other.read_text(encoding="utf-8") == "# doc B\n", \
+            "doc A's edits were saved over the linked file"
+        assert (tmp_path / "a.md").read_text(encoding="utf-8").endswith("typed in A")
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_doc_link_not_followed_while_collaborating(qapp, tmp_path, monkeypatch):
+    """Switching docs ends a live session, and the editor's final save of the
+    session text reaches Qt after the switch — so while collaborating, a .md link
+    is not followed in place (it would overwrite the linked file); a status line
+    says why."""
+    from types import SimpleNamespace
+    _record_open_url(monkeypatch)
+    other = tmp_path / "b.md"
+    other.write_text("# doc B\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    statuses = []
+    dv.bridge.linkStatus.connect(statuses.append)
+    noop = lambda *a, **k: None                       # noqa: E731
+    ctl = SimpleNamespace(doc_open=noop, doc_close=noop, doc_send_update=noop,
+                          doc_send_awareness=noop, doc_send_snapshot=noop)
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        dv.set_collab_target(ctl, "p::a.md")
+        dv.start_collab()
+        assert _pump(qapp, lambda: dv._collab_on)
+        dv.bridge.collabSeed.emit(True, "", "alice")
+        _pump(qapp, lambda: False, 0.5)
+        dv._open_link("b.md")
+        _pump(qapp, lambda: False, 1.0)
+        assert dv.path == str(tmp_path / "a.md")
+        assert dv._collab_on
+        assert statuses and "b.md" in statuses[-1], statuses
+        assert other.read_text(encoding="utf-8") == "# doc B\n"
+    finally:
+        dv._stop_collab()
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_failed_save_is_reported_and_shown(qapp, tmp_path, caplog):
+    """A save that cannot be written is reported (WARNING with the traceback, R1)
+    and shown in the header until a save lands again; a failing post-save hook is
+    reported while the save itself stands (exception policy, quality-F11)."""
+    import logging
+    from ferrodac.ui.docs import DocServices, DocView
+
+    def hook():
+        raise RuntimeError("commit hook broke")
+
+    p = tmp_path / "README.md"
+    p.write_text("# original\n", encoding="utf-8")
+    dv = DocView(DocServices(saved=hook))
+    try:
+        dv.open(str(p))
+        (tmp_path / "README.md.tmp").mkdir()       # the temp file cannot be created
+        with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"):
+            dv._write("# lost\n")
+        assert p.read_text(encoding="utf-8") == "# original\n"
+        assert "NOT saved" in dv._title.text()
+        recs = [r for r in caplog.records if "document save" in r.getMessage()]
+        assert recs and recs[0].exc_info is not None and str(p) in recs[0].getMessage()
+        (tmp_path / "README.md.tmp").rmdir()
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"):
+            dv._write("# saved\n")
+        assert p.read_text(encoding="utf-8") == "# saved\n"   # the hook failing
+        assert dv._title.text() == "README.md"                # does not undo it
+        assert any("post-save hook" in r.getMessage() for r in caplog.records)
     finally:
         dv.deleteLater()

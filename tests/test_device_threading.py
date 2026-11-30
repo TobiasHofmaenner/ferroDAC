@@ -4,10 +4,14 @@ The audit's finding: no platform-provided serialization, so each driver
 reinvented its own lock (and the Keithley forgot to). These pin the contract the
 platform now guarantees — Qt-free, so they run in the fast CI gate.
 """
+import logging
+import math
 import threading
 
+import pytest
+
 from ferrodac.core.base import BaseDevice
-from ferrodac.core.device import Interface, Sink, SinkKind, Source
+from ferrodac.core.device import Interface, Option, Sink, SinkKind, Source
 
 
 class _Dev(BaseDevice):
@@ -82,14 +86,19 @@ def test_serial_drivers_share_one_port_registry():
 def test_qms_control_write_is_lock_free_enqueue():
     """A filament/SEM toggle must enqueue WITHOUT blocking on the io lock the poll
     thread holds for a whole multi-second sweep — the 'toggle takes forever' fix.
-    The write lands on _write_q so the poll thread can cut the sweep short and send
-    it next cycle (see QMS200Device._drain_scan)."""
+    The command lands on _write_q so the poll thread can cut the sweep short and send
+    it next cycle (see QMS200Device._drain_scan). The writer (the device's lane) then
+    waits for the instrument's ACK: the sink shows the new state only once the poll
+    thread has sent it and the instrument acknowledged it."""
     import threading
     import time
 
-    from ferrodac.devices.qms200 import QMS200Device, ProbeResult
+    from pfeiffer_fake import FakePfeifferSerial, QMSResponder
+
+    from ferrodac.devices.qms200 import QMS200Device, ProbeResult, _Link
 
     dev = QMS200Device(ProbeResult(port="COM_TEST", baud=19200, analyzer=0))
+    dev._streaming = True
     holding, release = threading.Event(), threading.Event()
 
     def fake_sweep():                    # the poll thread holds the serial lock
@@ -100,15 +109,39 @@ def test_qms_control_write_is_lock_free_enqueue():
     t = threading.Thread(target=fake_sweep)
     t.start()
     assert holding.wait(1.0)
+    errors: list = []
+    returned = threading.Event()
+
+    def writer():                        # the device's lane
+        try:
+            dev.write_confirmed("filament", True)
+        except Exception as exc:         # noqa: BLE001 — checked below
+            errors.append(exc)
+        finally:
+            returned.set()
+
+    w = threading.Thread(target=writer, daemon=True)
     try:
         t0 = time.monotonic()
-        dev.write("filament", True)      # must NOT wait out the "sweep"
+        w.start()
+        while not dev._write_q and time.monotonic() - t0 < 1.0:
+            time.sleep(0.002)
         dt = time.monotonic() - t0
+        assert dt < 0.1, f"control write blocked on the sweep lock ({dt:.2f}s)"
+        assert [(c.sink_id, c.value) for c in dev._write_q] == [("filament", True)]
+        assert dev._sink_values["filament"] is False     # queued, not acknowledged
     finally:
         release.set()
         t.join()
-    assert dt < 0.1, f"control write blocked on the sweep lock ({dt:.2f}s)"
-    assert list(dev._write_q) == [("filament", True)]
+    assert not returned.is_set()                         # still waiting for the ACK
+    fake = FakePfeifferSerial(QMSResponder())
+    with dev._io_lock:                                   # the poll thread's turn
+        dev._link = _Link(fake, "COM_TEST", 19200)
+        dev._service_writes()
+    assert returned.wait(2.0)
+    w.join(2.0)
+    assert errors == []
+    assert fake.sent[0] == "FIE ,1"
     assert dev._sink_values["filament"] is True
 
 
@@ -122,3 +155,175 @@ def test_qms_software_sink_writes_stay_off_the_wire():
     dev.write("ref_pressure", 1e-6)
     assert dev._avg_n == 8 and dev._ref_pressure == 1e-6
     assert len(dev._write_q) == 0        # nothing queued for the serial line
+
+
+def test_sink_cache_cannot_go_stale_after_guard_release():
+    """The sink-value cache is updated INSIDE the io guard. Updated after the guard
+    is released, a writer descheduled right there (A) lets a later writer (B) take
+    the lock, write and cache its value, and then overwrites that cache with its own
+    older value: describe() would report 1.0 while the hardware holds 2.0."""
+    dev = _Dev()
+    a_inside, go, b_done = threading.Event(), threading.Event(), threading.Event()
+    who: dict = {}
+
+    class _Guard:                         # the platform lock, plus a pause on A's exit
+        def __enter__(self):
+            dev._io_lock.acquire()
+
+        def __exit__(self, *exc):
+            dev._io_lock.release()
+            if threading.get_ident() == who.get("a"):
+                b_done.wait(3)            # A stalls here while B writes in full
+            return False
+
+    dev._guard = lambda: _Guard()
+
+    def _write(sink, value):
+        if value == 1.0:
+            a_inside.set()
+            go.wait(3)                    # A holds the lock until B is waiting on it
+    dev._write = _write
+
+    def writer_a():
+        who["a"] = threading.get_ident()
+        dev.write("sp", 1.0)
+
+    def writer_b():
+        dev.write("sp", 2.0)
+        b_done.set()
+
+    ta = threading.Thread(target=writer_a, daemon=True)
+    ta.start()
+    assert a_inside.wait(2)
+    tb = threading.Thread(target=writer_b, daemon=True)
+    tb.start()                            # blocks on the io lock A holds
+    go.set()
+    ta.join(5)
+    tb.join(5)
+    assert not ta.is_alive() and not tb.is_alive()
+    assert dev._sink_values["sp"] == 2.0  # the last write to complete wins
+
+
+def test_set_option_rolls_back_on_failure():
+    """set_option stores the value before _on_option runs (drivers read it there), and
+    puts the previous value back when _on_option raises."""
+    seen: list = []
+    dev = _Dev(options=[Option("mode", "Mode", kind="text", value="a")])
+
+    def _on_option(key, value):
+        seen.append(dev._option_values[key])
+        if value == "bad":
+            raise RuntimeError("refused")
+    dev._on_option = _on_option
+
+    dev.set_option("mode", "b")
+    assert dev._option_values["mode"] == "b"
+    with pytest.raises(RuntimeError, match="refused"):
+        dev.set_option("mode", "bad")
+    assert dev._option_values["mode"] == "b"           # rolled back to the old value
+    assert seen == ["b", "bad"]                         # the new value, during _on_option
+
+
+def test_poll_sleep_wakes_for_pending_work():
+    """The poll loop's inter-cycle sleep ends early once the driver reports pending
+    work (_poll_wake): at a slow rate (0.02 Hz, a 50 s cycle) a queued control must
+    not wait out the whole interval."""
+    import time
+
+    dev = _Dev()
+    reads: list = []
+    second = threading.Event()
+    wake = threading.Event()
+
+    def _read(src):
+        reads.append(time.monotonic())
+        if len(reads) >= 2:
+            second.set()
+        return 1.0, 0
+    dev._read = _read
+    dev._poll_wake = wake.is_set
+    dev._rate_hz = 0.02
+    dev.start(lambda r: None)
+    try:
+        deadline = time.monotonic() + 2.0
+        while not reads and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert reads, "the first read never ran"
+        assert not second.wait(0.2)              # asleep: the cycle is 50 s
+        t0 = time.monotonic()
+        wake.set()                               # work arrives
+        assert second.wait(0.5), "the sleep did not end for pending work"
+        assert time.monotonic() - t0 < 0.5
+    finally:
+        wake.clear()
+        dev.stop()
+
+
+class _FailingReadDev(BaseDevice):
+    driver = "pollfailtest"
+
+    def __init__(self):
+        super().__init__("pollfail:1", "PF", Interface(kind="sim"),
+                         sources=[Source(id="ch", name="ch")])
+
+    def _read(self, src):
+        raise OSError("gauge unplugged")
+
+
+def test_poll_read_failure_is_reported_rate_limited(caplog):
+    """A failing _read still yields a NaN / status-1 reading per cycle, but is no
+    longer invisible: reported (rate-limited, errors.report) and named in
+    last_error (exception policy R3/R4)."""
+    dev = _FailingReadDev()
+    got = []
+
+    def emit(r):
+        got.append(r)
+        if len(got) >= 10:
+            dev._streaming = False               # ends _poll_loop after this cycle
+
+    dev._emit, dev._streaming, dev._rate_hz = emit, True, 1000.0
+    with caplog.at_level(logging.WARNING, logger="ferrodac.core.base"):
+        dev._poll_loop()                         # runs on this thread until stopped
+    assert len(got) == 10
+    assert all(math.isnan(r.value) and r.status == 1 for r in got)
+    warns = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warns) == 3
+    assert "pollfail:1/ch" in warns[0].getMessage() and warns[0].exc_info is not None
+    assert "OSError" in dev._last_error and "gauge unplugged" in dev._last_error
+    assert "OSError" in (dev.describe().last_error or "")
+
+
+def _poll_cycles(dev, n):
+    """Run dev._poll_loop on this thread for ``n`` readings; return them."""
+    got = []
+
+    def emit(r):
+        got.append(r)
+        if len(got) >= n:
+            dev._streaming = False
+
+    dev._emit, dev._streaming, dev._rate_hz = emit, True, 1000.0
+    dev._poll_loop()
+    return got
+
+
+def test_poll_read_error_clears_on_recovery_and_never_replaces_another_error():
+    dev = _FailingReadDev()
+    calls = []
+
+    def flaky(src):
+        calls.append(src.id)
+        if len(calls) <= 2:
+            raise OSError("glitch")
+        return 1.0, 0
+
+    dev._read = flaky
+    got = _poll_cycles(dev, 3)
+    assert [r.status for r in got] == [1, 1, 0]
+    assert dev._last_error is None                   # the source reads again: cleared
+
+    dev2 = _FailingReadDev()
+    dev2._last_error = "link lost — auto-reconnecting"    # set elsewhere (supervisor)
+    _poll_cycles(dev2, 2)
+    assert dev2._last_error == "link lost — auto-reconnecting"

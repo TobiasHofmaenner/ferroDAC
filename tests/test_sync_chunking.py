@@ -31,7 +31,7 @@ class _RecordingTransport:
     def state(self):
         return {}                 # remote has nothing → upload the whole epoch
 
-    def push(self, source, epoch, chunk):
+    def push(self, source, epoch, chunk, start=None):
         arr = np.asarray(chunk["y"] if chunk["dtype"] == "trace" else chunk["v"])
         self.values.append(int(arr.size))
         self.rows += arr.shape[0]

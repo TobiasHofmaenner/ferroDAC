@@ -1,4 +1,5 @@
-"""Shared UI helpers (colours, formatting) used across panels and the shell."""
+"""Shared UI helpers (colours, formatting, the settings store) used across panels
+and the shell."""
 
 from __future__ import annotations
 
@@ -55,3 +56,18 @@ def clear_layout(layout) -> None:
             w.hide()
             w.setParent(None)
             w.deleteLater()
+
+
+def app_settings():
+    """The app's persistent settings store (user scope, ``ferroDAC``/``ferroDAC``).
+
+    Built in ``QSettings.defaultFormat()``, which is NativeFormat unless something
+    changed it, so the app reads and writes the same store a
+    ``QSettings("ferroDAC", "ferroDAC")`` opens (the registry on Windows, the plist
+    on macOS, ``~/.config/ferroDAC/ferroDAC.conf`` on Linux). Unlike that
+    constructor, it follows ``QSettings.setDefaultFormat``/``setPath``, which is how
+    the test harness redirects every setting into a throwaway INI file. Every
+    settings access goes through here."""
+    from qtpy.QtCore import QSettings
+    return QSettings(QSettings.defaultFormat(), QSettings.Scope.UserScope,
+                     "ferroDAC", "ferroDAC")

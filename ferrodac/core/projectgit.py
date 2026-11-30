@@ -6,6 +6,15 @@ folder; this versions them with git. Measurements are NOT here (they stay in the
 data plane). Commits happen at BOUNDARIES (a recording saved, a named layout, a manual
 checkpoint, settled doc edits), never per keystroke.
 
+Not everything in the folder is versioned: a managed block in the project's .gitignore
+(see ensure_ignore) keeps out new video clips (bulk media, also copied into run
+bundles), *.tmp leftovers and the per-machine working session (working.json). Clips an
+older version already committed stay tracked: the ignore block never untracks them, so
+it never makes a pull delete one. A tracked clip superseded by a re-slice is another
+matter: the app deletes it from disk, the next commit records that deletion, and
+pulling that commit removes the clip on other machines too. Backups walk the folder
+and include every clip on disk.
+
 Everything is defensive: git missing or a failure never raises into the app — a commit
 just doesn't happen.
 """
@@ -16,10 +25,69 @@ import logging
 import os
 import re
 import subprocess
+import time
+import uuid
+
+from .proc import run_hidden
+from .wirecheck import check_remote_url
 
 log = logging.getLogger(__name__)
 
 _FMT = "%H%x1f%an%x1f%at%x1f%s"          # sha, author, unix-time, subject (US-separated)
+
+# .git entries that mean a merge / cherry-pick / revert / rebase is unfinished
+_IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
+                "rebase-apply")
+
+# an index.lock this old is a crashed/killed git's leftover, not a live one's
+_LOCK_STALE_S = 900
+
+_UNRESOLVED = "unresolved merge — resolve it with git first"
+
+# The ferroDAC-managed block of a project's .gitignore: everything between these marker
+# lines is rewritten by ensure_ignore (the user's own lines around it are kept).
+_IGNORE_BEGIN = "# >>> ferroDAC managed (edits inside this block are overwritten) >>>"
+_IGNORE_BEGIN_PREFIX = "# >>> ferroDAC managed"
+_IGNORE_END = "# <<< ferroDAC managed <<<"
+_IGNORE_PATTERNS = (
+    "*.tmp",                                     # half-written atomic-save leftovers
+    "media/*.mp4", "media/*.mov", "media/*.webm", "media/*.mkv",   # new video clips
+    "reports/*/media/*.mp4", "reports/*/media/*.mov",   # their run-bundle copies
+    "/working.json",                             # the per-machine working session
+)
+# Of those, the patterns whose already-tracked files are also dropped from the index
+# (kept on disk). Media is ignore-only: untracking a clip would make every pull delete
+# a collaborator's copy.
+_UNTRACK = ("/working.json", "*.tmp")
+
+
+def _with_managed_block(text: str) -> str:
+    """`text` (a .gitignore) with the managed block current: an existing block is
+    replaced in place, else the block is appended. The block is found by pairing
+    the markers in file order: the first end marker that has a begin line before
+    it, with the last begin line above that end marker. An end marker with no begin
+    before it (a hand-deleted begin line, a stray copy) is not a block, and a begin
+    line with no end after it is left alone with the user lines below it — either
+    way the appended block pairs up on the next call, so the result is stable.
+    Every other line is kept, in the file's own (LF or CRLF) line-ending style."""
+    nl = "\r\n" if "\r\n" in text else "\n"
+    lines = text.splitlines()
+    block = [_IGNORE_BEGIN, *_IGNORE_PATTERNS, _IGNORE_END]
+    begin = end = last_begin = None
+    for i, ln in enumerate(lines):
+        if ln.startswith(_IGNORE_BEGIN_PREFIX):
+            last_begin = i
+        elif ln.strip() == _IGNORE_END and last_begin is not None:
+            begin, end = last_begin, i
+            break
+    if begin is not None:
+        lines[begin:end + 1] = block
+    else:
+        if lines and lines[-1].strip():
+            lines.append("")                     # a blank line before the block
+        lines += block
+    return nl.join(lines) + nl
+
 
 # userinfo (user[:pass]@) in an http(s) URL — a credential baked into a remote URL
 _USERINFO = re.compile(r"^(https?://)[^/@]*@", re.IGNORECASE)
@@ -53,15 +121,26 @@ class ProjectRepo:
 
     def __init__(self, path: str):
         self.path = path
+        # why the last commit() returned None because it FAILED or REFUSED (None after
+        # a commit or a clean no-op); reset at the start of every commit()
+        self.last_error = None
 
     # -- low-level -----------------------------------------------------------
-    def _git(self, *args, check=True, timeout=30, extra_env=None):
+    def _git(self, *args, check=True, timeout=30, extra_env=None, encoding=None,
+             errors=None):
         # GIT_TERMINAL_PROMPT=0 → never block on a credential prompt (fail fast instead);
         # a default 30 s ceiling so a local op (add/status/commit) can't hang the caller
-        # forever (a locked/huge repo). Network ops (push) pass a larger explicit timeout.
+        # forever (a huge repo, a slow disk). Network ops (push/pull) pass a larger
+        # explicit timeout. A timed-out git is killed and leaves .git/index.lock behind;
+        # commit() removes that lock (see _drop_own_lock).
+        # Output is decoded with the locale encoding unless `encoding`/`errors` say
+        # otherwise (the ANSI code page in the Windows build, which runs without UTF-8
+        # mode); a caller that hands paths git printed back to git passes UTF-8.
+        # run_hidden: no console window flashes up per git in the windowed build.
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
-        return subprocess.run(["git", "-C", self.path, *args], check=check,
-                              capture_output=True, text=True, env=env, timeout=timeout)
+        return run_hidden(["git", "-C", self.path, *args], check=check,
+                          capture_output=True, text=True, encoding=encoding,
+                          errors=errors, env=env, timeout=timeout)
 
     def is_repo(self) -> bool:
         return os.path.isdir(os.path.join(self.path, ".git"))
@@ -77,7 +156,62 @@ class ProjectRepo:
             self._git("config", "user.name", user)
             self._git("config", "user.email", f"{user}@ferrodac.local")
 
+    def _index_lock(self) -> str:
+        return os.path.join(self.path, ".git", "index.lock")
+
+    def _clear_stale_lock(self) -> None:
+        """Remove .git/index.lock if it is older than _LOCK_STALE_S (a git that crashed
+        or was killed), so one dead process can't fail every later commit. A fresh
+        lock may belong to a live git (a terminal, another tool) and is never touched."""
+        lock = self._index_lock()
+        try:
+            age = time.time() - os.path.getmtime(lock)
+        except OSError:
+            return                                  # no lock — the normal case
+        if age <= _LOCK_STALE_S:
+            return
+        try:
+            os.remove(lock)
+            log.warning("removed a stale git index.lock (%.0f s old) in %s", age, self.path)
+        except OSError as exc:
+            log.warning("could not remove stale git index.lock in %s: %s", self.path, exc)
+
+    def _drop_own_lock(self, t0) -> None:
+        """After a git we started at `t0` timed out (and was killed): remove the
+        index.lock it left, recognised by an mtime at/after t0 (1 s slack for coarse
+        filesystem timestamps). An older lock is not ours and stays."""
+        lock = self._index_lock()
+        try:
+            if t0 is not None and os.path.getmtime(lock) >= t0 - 1:
+                os.remove(lock)
+                log.warning("removed the index.lock left by a timed-out git in %s",
+                            self.path)
+        except OSError:
+            pass                                    # no lock / already gone
+
     # -- high-level ----------------------------------------------------------
+    def in_conflict(self) -> bool:
+        """True while a merge, cherry-pick, revert or rebase is unfinished, or the
+        index holds unmerged entries — the state in which `add -A` would commit
+        conflict markers. False when there is no repo (or git can't tell)."""
+        if not self.is_repo():
+            return False
+        gitdir = os.path.join(self.path, ".git")
+        if any(os.path.exists(os.path.join(gitdir, n)) for n in _IN_PROGRESS):
+            return True
+        try:
+            return bool(self._git("ls-files", "-u", check=False).stdout.strip())
+        except Exception:                       # noqa: BLE001 — git missing / timed out
+            return False
+
+    def conflicted_files(self) -> list:
+        """Paths with unresolved merge conflicts (empty when none, or on failure)."""
+        try:
+            out = self._git("diff", "--name-only", "--diff-filter=U", check=False).stdout
+        except Exception:                       # noqa: BLE001
+            return []
+        return [ln for ln in out.splitlines() if ln.strip()]
+
     def is_dirty(self) -> bool:
         """True if there are uncommitted changes (or nothing committed yet)."""
         if not self.is_repo():
@@ -87,17 +221,87 @@ class ProjectRepo:
         except Exception:                       # noqa: BLE001
             return False
 
+    def ensure_ignore(self) -> bool:
+        """Make the project's .gitignore carry the current ferroDAC-managed block
+        (user lines kept; written atomically, and only when it changes), then drop
+        already-tracked per-machine files (_UNTRACK: the root working.json, *.tmp)
+        from the index, forced so a stale staged version can't block it — the files
+        stay on disk, content untouched. Returns True if it changed the .gitignore or
+        the index. Git failures raise (callers handle them)."""
+        changed = False
+        path = os.path.join(self.path, ".gitignore")
+        try:
+            with open(path, "rb") as fh:
+                old = fh.read()
+        except FileNotFoundError:
+            old = b""
+        new = _with_managed_block(old.decode("utf-8", errors="surrogateescape")
+                                  ).encode("utf-8", errors="surrogateescape")
+        if new != old:
+            # a unique sibling (*.tmp, so never committed), created with the usual
+            # umask-derived mode, then atomically renamed over .gitignore
+            tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+            try:
+                with open(tmp, "xb") as fh:
+                    fh.write(new)
+                os.replace(tmp, path)
+            except BaseException:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                raise
+            changed = True
+        if self.is_repo():
+            files = set()
+            for pat in _UNTRACK:
+                # git prints index paths as their stored bytes (always UTF-8 in Git for
+                # Windows, normally UTF-8 on POSIX). Decode them as UTF-8, never with the
+                # locale: the Windows ANSI code page garbles a non-ASCII name (the rm
+                # below then misses it) or raises on an undefined byte, and either way
+                # every later commit/pull fails. surrogateescape keeps any non-UTF-8
+                # byte, so each name reaches git again exactly: as UTF-16 on Windows,
+                # and via os.fsencode on POSIX.
+                out = self._git("ls-files", "-c", "-i", "-z", "-x", pat,
+                                encoding="utf-8", errors="surrogateescape").stdout
+                files.update(f for f in out.split("\0") if f)
+            if files:
+                # forced: a commit stopped after `add -A` (timeout, hook failure, a
+                # killed app) plus a later autosave leaves a staged version matching
+                # neither HEAD nor the file, which an unforced `rm --cached` refuses
+                # forever. --cached only drops the index entry; the file stays.
+                self._git("--literal-pathspecs", "rm", "-q", "--cached", "-f", "--",
+                          *sorted(files))
+                changed = True
+        return changed
+
     def commit(self, message: str, author=None):
-        """Stage everything and commit if there's anything to commit. `author` is an
-        optional (name, email) attributing the commit to the real user (else the repo's
-        configured identity). Returns the new sha, or None (nothing to commit / failure)."""
+        """Stage everything not ignored and commit if there's anything to commit (the
+        managed .gitignore is brought up to date first, see ensure_ignore). `author`
+        is an optional (name, email) attributing the commit to the real user (else the
+        repo's configured identity). Returns the new sha, or None (nothing to commit /
+        failure).
+
+        Refuses (None, `last_error` set, nothing staged) while a merge/rebase is
+        unresolved — `add -A` would commit the conflict markers. Removes a stale
+        index.lock first, and the lock its own git left if that git timed out."""
         from .projects import unsafe_project_dir
+        self.last_error = None
         reason = unsafe_project_dir(self.path)      # never git a system/home ROOT —
         if reason:                                  # `git add -A` would scan the whole tree
             log.warning("refusing git in unsafe project dir %s: %s", self.path, reason)
+            self.last_error = f"unsafe project folder: {reason}"
             return None
+        t0 = None
         try:
             self.init()
+            self._clear_stale_lock()
+            if self.in_conflict():
+                self.last_error = _UNRESOLVED
+                log.warning("not committing %s: %s", self.path, _UNRESOLVED)
+                return None
+            t0 = time.time()                    # a lock newer than this is our git's
+            self.ensure_ignore()
             self._git("add", "-A")
             if not self._git("status", "--porcelain").stdout.strip():
                 return None                     # clean → nothing to record
@@ -108,9 +312,19 @@ class ProjectRepo:
             return self._git("rev-parse", "HEAD").stdout.strip()
         except FileNotFoundError:
             log.warning("git not installed — project history disabled")
+            self.last_error = "git is not installed"
+            return None
+        except subprocess.TimeoutExpired as exc:
+            self._drop_own_lock(t0)
+            self.last_error = f"git timed out after {exc.timeout:g} s"
+            log.warning("project commit timed out in %s", self.path)
             return None
         except Exception as exc:                # noqa: BLE001 — never break the app
             log.warning("project commit failed in %s: %s", self.path, exc)
+            lines = [ln.strip() for ln in str(getattr(exc, "stderr", None) or "")
+                     .splitlines() if ln.strip()]   # git's own reason, minus its hints
+            failed = [ln for ln in lines if ln.startswith(("fatal:", "error:"))]
+            self.last_error = (failed or lines or [str(exc)])[0]
             return None
 
     def bundle(self, dest: str) -> bool:
@@ -136,17 +350,23 @@ class ProjectRepo:
         out = self._git("remote", "get-url", "origin", check=False)
         return out.stdout.strip() if out.returncode == 0 else ""
 
-    def set_remote(self, url: str) -> None:
+    def set_remote(self, url: str, allow_local: bool = True) -> None:
         """Point 'origin' at a git URL. Any embedded `user:token@` credential is
         STRIPPED before it touches .git/config — we never store secrets on disk; the
         hub credential is injected ephemerally at push/pull time instead. (SSH URLs
-        and bare HTTPS pass through unchanged.)"""
-        url = strip_credentials(url)
+        and bare HTTPS pass through unchanged.)
+
+        The URL is checked first (wirecheck.check_remote_url): an option-shaped or
+        `<transport>::` URL raises ValueError before any git runs or a repo is
+        created. `allow_local` (default True, for a remote the user typed) also
+        admits local paths and file://; pass False for a hub-supplied URL. The URL
+        follows `--` in git's argv, so git can never read it as an option."""
+        url = check_remote_url(strip_credentials(url), allow_local=allow_local)
         self.init()
         if self.remote_url():
-            self._git("remote", "set-url", "origin", url)
+            self._git("remote", "set-url", "--", "origin", url)
         else:
-            self._git("remote", "add", "origin", url)
+            self._git("remote", "add", "--", "origin", url)
 
     def sanitize_origin(self) -> bool:
         """Self-heal: if origin still carries an embedded credential (provisioned
@@ -155,7 +375,7 @@ class ProjectRepo:
         cur = self.remote_url()
         clean = strip_credentials(cur)
         if cur and clean != cur:
-            self._git("remote", "set-url", "origin", clean, check=False)
+            self._git("remote", "set-url", "--", "origin", clean, check=False)
             log.info("scrubbed an embedded credential from %s origin URL", self.path)
             return True
         return False
@@ -168,15 +388,64 @@ class ProjectRepo:
     def push(self, cred=None):
         """Push the current branch to origin (sets upstream). `cred` is an optional,
         ephemeral `(username, password)` injected for this one command (never stored).
+        Refused, without contacting the remote, while a merge is unresolved.
         Returns (ok, message)."""
+        if self.in_conflict():
+            return False, "Unresolved merge — resolve it with git first; nothing pushed."
         return self._remote_op("push", "-u", "origin", self.current_branch(),
                                ok_msg="Pushed.", cred=cred)
 
     def pull(self, cred=None):
-        """Pull origin/<branch> (merge, no editor). `cred` as in `push`. Returns
-        (ok, message)."""
-        return self._remote_op("pull", "--no-edit", "origin", self.current_branch(),
-                               ok_msg="Up to date.", cred=cred)
+        """Pull origin/<branch> with an explicit policy that overrides the user's
+        pull.rebase / pull.ff config: fast-forward when possible, else a merge commit
+        (no rebase, no editor). If the merge conflicts it is undone (`merge --abort`)
+        and the conflicting files are reported — the working copy is left as it was,
+        never with conflict markers. Refused while a merge is already unresolved.
+
+        Before fetching, the managed .gitignore is brought up to date (ensure_ignore)
+        and, if that changed anything, committed as 'Stop versioning per-machine files'
+        (with any other pending changes): once this side no longer tracks working.json,
+        merging a remote commit that un-versions it cannot delete the local file.
+        `cred` as in `push`. Returns (ok, message)."""
+        if self.in_conflict():
+            return False, "Unresolved merge — resolve it with git first; nothing pulled."
+        if self.remote_url():                   # (no remote → _remote_op says so)
+            try:
+                if self.ensure_ignore() and self.commit(
+                        "Stop versioning per-machine files") is None \
+                        and self.last_error:
+                    return False, f"Not pulled: {self.last_error}"
+            except FileNotFoundError:
+                return False, "git is not installed"
+            except subprocess.TimeoutExpired:
+                return False, "Not pulled: git timed out updating .gitignore."
+            except Exception as exc:            # noqa: BLE001 — never break the app
+                log.warning("pull prep failed in %s: %s", self.path, exc)
+                why = [ln.strip() for ln in str(getattr(exc, "stderr", None) or exc)
+                       .splitlines() if ln.strip()]
+                return False, ("Not pulled: could not update .gitignore"
+                               + (f" ({why[0]})" if why else "") + ".")
+        ok, msg = self._remote_op("pull", "--no-rebase", "--ff", "--no-edit", "origin",
+                                  self.current_branch(), ok_msg="Up to date.", cred=cred)
+        if ok or not self.in_conflict():
+            return ok, msg
+        files = self.conflicted_files()
+        try:
+            self._git("merge", "--abort", check=False)
+        except Exception as exc:                # noqa: BLE001 — reported just below
+            log.warning("merge --abort failed in %s: %s", self.path, exc)
+        named = ", ".join(files)
+        if self.in_conflict():
+            return False, ("The pull stopped on a conflict" +
+                           (f" in {named}" if named else "") +
+                           " and it could not be undone automatically — resolve it "
+                           "with git.")
+        if named:
+            return False, (f"Not pulled: your changes and the remote's both edit "
+                           f"{named}. Nothing was changed.")
+        last = msg.splitlines()[-1] if msg else ""
+        return False, (f"Not pulled: the merge did not complete ({last}). "
+                       "Nothing was changed.")
 
     def _remote_op(self, *args, ok_msg="", cred=None):
         if not self.remote_url():
@@ -192,16 +461,21 @@ class ProjectRepo:
         return (r.returncode == 0, out or ok_msg)
 
     @staticmethod
-    def clone(url: str, dest: str, cred=None) -> str:
+    def clone(url: str, dest: str, cred=None, allow_local: bool = False) -> str:
         """Clone a git URL to dest (raises on failure). For 'check out a shared
         project'. `url` is stored credential-free in the new clone's config; `cred`
         (username, password), if given, authenticates this one clone ephemerally —
-        the token never lands in the clone's .git/config."""
-        url = strip_credentials(url)
+        the token never lands in the clone's .git/config.
+
+        The URL must pass wirecheck.check_remote_url (ValueError, and no git runs,
+        if not): by default only network forms (http(s), ssh, scp-like), as a
+        shared record's URL must be; `allow_local` also admits local paths and
+        file://. URL and dest follow `--`, so neither can be read as an option."""
+        url = check_remote_url(strip_credentials(url), allow_local=allow_local)
         cargs, cenv = _credential_helper(cred)
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **cenv}
-        r = subprocess.run(["git", *cargs, "clone", url, dest],
-                           capture_output=True, text=True, env=env, timeout=300)
+        r = run_hidden(["git", *cargs, "clone", "--", url, dest],
+                       capture_output=True, text=True, env=env, timeout=300)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or r.stdout or "clone failed").strip())
         return dest

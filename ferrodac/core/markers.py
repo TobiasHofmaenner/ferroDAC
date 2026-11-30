@@ -76,6 +76,9 @@ class MarkerModel(QObject):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._markers: dict[str, Marker] = {}
+        self._unparsed: list = []            # catalog entries from_list could not
+        #                                      read; kept verbatim so to_list() writes
+        #                                      them back (never synced to the hub)
         self._label_counter = 0
         self.default_projects: list = []     # new tags are filed under these (the
         #                                      active project) unless add() overrides
@@ -223,26 +226,58 @@ class MarkerModel(QObject):
 
     def snapshot(self) -> list[Marker]:
         """Every marker, tombstones included — what to push to a hub on connect
-        so it converges on both our live tags and our offline deletes."""
+        so it converges on both our live tags and our offline deletes. Entries
+        from_list could not read are not markers and are never included."""
         return list(self._markers.values())
 
     # -- serialization (persists tombstones so offline deletes still sync) ---
-    def to_list(self) -> list[dict]:
-        return [marker_to_dict(m)
-                for m in sorted(self._markers.values(), key=lambda m: m.t)]
+    def to_list(self, *, include_unparsed: bool = True) -> list:
+        """Every marker as a dict (tombstones included), sorted by time, followed
+        by the entries the last from_list could not read, verbatim — so saving
+        the catalog never drops an entry this version fails to parse. Consumers
+        that need well-formed marker dicts (exports) pass include_unparsed=False."""
+        out = [marker_to_dict(m)
+               for m in sorted(self._markers.values(), key=lambda m: m.t)]
+        return out + list(self._unparsed) if include_unparsed else out
 
-    def from_list(self, data: list[dict]) -> None:
-        self._markers.clear()
+    def from_list(self, data: "list | None") -> "tuple[int, list]":
+        """Replace the catalog with `data` (a list of marker dicts; None = empty).
+        Returns ``(n_loaded, bad)``: the number of tags now in the catalog and the
+        entries that could not be read (non-dicts, no id, bad field values). The
+        bad entries are kept and re-emitted by to_list(). A duplicate id keeps the
+        higher version (a tie keeps the later entry). Parses into a fresh dict and
+        swaps it in only at the end; raises ValueError, with the catalog
+        untouched, if `data` is not a list."""
+        if data is None:
+            data = []
+        if not isinstance(data, list):
+            raise ValueError(f"tag catalog must be a list, not {type(data).__name__}")
+        fresh: dict[str, Marker] = {}
+        bad: list = []
+        for d in data:
+            if not isinstance(d, dict):
+                bad.append(d)
+                continue
+            try:
+                m = marker_from_dict(d)
+                cur = None if m is None else fresh.get(m.id)   # an unhashable id raises
+            except (TypeError, ValueError, KeyError, OverflowError):
+                m = None                         # e.g. version: Infinity, a 400-digit t
+            if m is None:
+                bad.append(d)
+                continue
+            if cur is None or m.version >= cur.version:
+                fresh[m.id] = m
+        self._markers = fresh
+        self._unparsed = bad
         self._label_counter = 0
-        for d in data or []:
-            m = marker_from_dict(d)
-            if m is not None:
-                self._markers[m.id] = m
         self._notify()
+        return len(fresh), list(bad)
 
     def clear(self) -> None:
-        if self._markers:
+        if self._markers or self._unparsed:
             self._markers.clear()
+            self._unparsed = []
             self._notify()
 
 

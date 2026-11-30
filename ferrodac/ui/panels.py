@@ -46,6 +46,7 @@ from ..core.markers import MEDIA, RECORDING, is_movable
 from ..core.plotbuffer import CurveBuffer
 from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
+from ..vision.runner import FrameRef
 from ._common import color_for, fmt
 from .widget import WIDGET_TYPES, Widget
 
@@ -55,12 +56,52 @@ from .widget import WIDGET_TYPES, Widget
 # zigzag masks the visual difference; text/axis rendering stays font-antialiased.
 pg.setConfigOptions(antialias=False, background="#11151c", foreground="#c7d0db")
 
-# Draw live curves EVERY drain tick (immediate, ~20 Hz) while the total drawn point
-# count across a chart's dirty curves is at or below this; above it, coalesce to the
-# ~10 Hz flush timer (see ChartPanel.feed). Sized so a below-threshold draw stays
-# well inside the ~50 ms frame budget (measured ~0.2 ms/1k pts/curve for the
-# setData log-remap + peak-downsample); only unusually long/dense charts throttle.
+# Per-chart cap on an IMMEDIATE live draw (every drain tick, ~20 Hz): above this many
+# points summed over a chart's dirty curves, the chart coalesces to its ~10 Hz trailing
+# flush timer (see ChartPanel.feed). It equals one full CurveBuffer (_DEFAULT_CAP), so
+# it only ever throttles a chart with SEVERAL long curves; a single-curve chart stays
+# under it however long it runs. The load ACROSS charts (which this per-chart budget
+# cannot see) is the dashboard-wide LiveDrawGovernor's job.
 _LIVE_FLUSH_MAX = 120_000
+
+
+class LiveDrawGovernor:
+    """Dashboard-wide, closed-loop live redraw policy, shared by every chart.
+
+    A per-chart point budget cannot see the total: eight single-curve charts at ~110k
+    points each spent ~39 ms of every 50 ms drain on redraws. The governor watches the
+    engine's drain-timer period instead (``period_fn`` → the Engine.period_ms EWMA, ms;
+    None = no measurement): the timer firing late means the GUI thread is overloaded.
+    ``immediate()`` turns False (throttled: charts coalesce to their ~10 Hz trailing
+    timer) once the period exceeds ``enter_ms``, and True again only after it has
+    dropped below ``leave_ms`` AND the throttle has held for ``min_dwell_s``. The gap
+    between the two thresholds and the dwell keep it from flapping, since throttling
+    itself shortens the period. Entering is immediate: it is the protective direction.
+    Without a measurement the state is held. Qt-free (``now_fn`` is injectable)."""
+
+    def __init__(self, period_fn, enter_ms: float = 75.0, leave_ms: float = 60.0,
+                 min_dwell_s: float = 2.0, now_fn=time.monotonic):
+        self._period_fn = period_fn
+        self.enter_ms = float(enter_ms)
+        self.leave_ms = float(leave_ms)
+        self.min_dwell_s = float(min_dwell_s)
+        self._now = now_fn
+        self._throttled = False
+        self._since = 0.0                     # when the throttle engaged
+
+    def immediate(self) -> bool:
+        """True → draw a live batch now; False → leave it to the trailing timer."""
+        period = self._period_fn()
+        if period is None:
+            return not self._throttled
+        if not self._throttled:
+            if period > self.enter_ms:
+                self._throttled = True
+                self._since = self._now()
+        elif (period < self.leave_ms
+              and self._now() - self._since >= self.min_dwell_s):
+            self._throttled = False
+        return not self._throttled
 
 
 def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
@@ -68,7 +109,8 @@ def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
     (axis 0 = charts' X, 1 = waterfalls' Y) and capped at the `cap` most RECENT —
     every line/region (and its label TextItem) is a scene item repainted on every
     frame (bench: ~0.55-1.2 ms each; an uncapped lived-in catalog cost ~0.2-0.8 s
-    PER REPAINT). Off-window/over-budget tags reappear on zoom-in."""
+    PER REPAINT). Off-window/over-budget tags reappear on the next re-sync after the
+    view moves (a settled user gesture; while not live-following, _MarkerRewindow)."""
     current = {m.id: m for m in markers}
     try:
         vb = plot.getPlotItem().vb if hasattr(plot, "getPlotItem") else plot.getViewBox()
@@ -90,6 +132,65 @@ def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
     return current
 
 
+class _MarkerRewindow:
+    """Re-windows a PARKED/PLAYING panel's markers when its time view moves away from
+    the span they were last windowed to (_budget_markers materializes only the view
+    + a 5% pad). Without it a view moved by anything but a user gesture — the
+    autorange onto a newly parked window, zoom_time, a programmatic setXRange, a
+    sliding PLAYING window — keeps the OLD window's tags and shows none of the new.
+
+    Hooks the time axis' range signal (sigXRangeChanged on charts, sigYRangeChanged
+    on waterfalls) and re-syncs when the new range leaves the last windowed span plus
+    the same 5% pad, or zooms in to half that span or less (the item cap and the
+    label budget may then pick other tags). Throttled start-if-idle on a 150 ms
+    single-shot (not restarted per change), so a continuously sliding view still
+    re-syncs every ~150 ms while it keeps leaving the span.
+
+    LIVE is untouched: while ``panel.live_follow`` is true every change is ignored —
+    the live autorange moves the view per tick, and re-syncing per tick churned the
+    items and made the tag lines flash (a17359c). The panel calls mark() at the end
+    of each _sync_markers to record the span it windowed against."""
+
+    _PAD = 0.05          # = _budget_markers' window pad
+    _ZOOM_IN = 0.5       # a view this fraction of the windowed span (or less) re-syncs
+
+    def __init__(self, panel, vb, axis, timer=None):
+        self._panel = panel
+        self._vb = vb
+        self._axis = axis                    # 0 = X (charts), 1 = Y (waterfalls)
+        self._span = None                    # (lo, hi) last windowed; None = unknown
+        if timer is None:
+            timer = QTimer(panel)
+            timer.setSingleShot(True)
+            timer.setInterval(150)
+            timer.timeout.connect(panel._sync_markers)
+        self.timer = timer
+        sig = vb.sigXRangeChanged if axis == 0 else vb.sigYRangeChanged
+        sig.connect(self._on_range)
+
+    def mark(self):
+        """Record the view span the markers were just windowed to."""
+        try:
+            lo, hi = self._vb.viewRange()[self._axis]
+        except Exception:                    # noqa: BLE001 — no view yet
+            lo = hi = None
+        self._span = (float(lo), float(hi)) if hi is not None and hi > lo else None
+
+    def _on_range(self, _vb, rng):
+        p = self._panel
+        if p.live_follow or p.markers is None or self.timer.isActive():
+            return
+        span = self._span
+        if span is not None:
+            lo, hi = float(rng[0]), float(rng[1])
+            lo0, hi0 = span
+            pad = self._PAD * (hi0 - lo0)
+            if (lo >= lo0 - pad and hi <= hi0 + pad
+                    and hi - lo > self._ZOOM_IN * (hi0 - lo0)):
+                return                       # still inside what was windowed
+        self.timer.start()
+
+
 class Panel(Widget):
     """Base class for a BUILT-IN display panel = the public `Widget` contract plus
     any ferroDAC-internal conveniences. Built-ins subclass this; third-party widget
@@ -101,8 +202,13 @@ class Panel(Widget):
     #: view follows the live edge, marker-drawing panels keep their materialized
     #: item population SMALL (the view transform changes on every advance, and each
     #: scene item pays per-paint geometry work); parked/review views get the full
-    #: budget + labels.
+    #: budget + labels. It also gates _MarkerRewindow: only a view that is NOT
+    #: following re-windows its markers as the view moves.
     live_follow = True
+
+    def flush_pending_draws(self) -> None:
+        """Draw now whatever a throttle timer is still holding back, so an image
+        export renders the data the panel already has. Default: nothing held."""
 
 
 class PanelConfigDialog(QDialog):
@@ -357,31 +463,50 @@ class ChartPanel(Panel):
         self._k = 1.0
         # Cross-panel X (time) link: broadcast a manual pan/zoom so sibling time-charts stay
         # aligned — recovers correlation-across-charts after the one-axis-per-chart change
-        # (Option B). The Dashboard wires on_x_range and guards re-entrancy.
+        # (Option B). The Dashboard wires on_x_range and guards re-entrancy. ONLY a user
+        # gesture that moved X is broadcast (sigRangeChangedManually: wheel, drag,
+        # rubber-band), never autorange or a programmatic setXRange: those used to
+        # setXRange every sibling, which switched the sibling's own X autorange off — the
+        # first chart to autorange became the master and the others stopped scrolling with
+        # their data. A Y-only gesture (wheel/drag over the Y axis) is not broadcast either:
+        # a chart still autoranging X after the gesture never broadcasts (every gesture that
+        # moves X turns X autorange off), and an X-frozen chart skips the broadcast when X
+        # equals the last range it sent or adopted (set_x_range) (a drag's mask is always
+        # [True, True]).
         self.on_x_range = None                # callback(t0, t1) — set by the Dashboard
-        self._pi.vb.sigXRangeChanged.connect(self._emit_x_range)
+        self._last_x_broadcast = None         # last X range sent or adopted from a sibling
+        self._pi.vb.sigRangeChangedManually.connect(self._emit_manual_x_range)
+        # The 'A' (auto-range) button re-links: the Dashboard puts the linked siblings'
+        # X back on autorange too, so 'A' undoes a linked pan the way the pan spread.
+        self.on_x_autorange = None            # callback() — set by the Dashboard
+        self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the
         # tag SET changes (markers.changed, coalesced), on a mode flip (ChartFeed.
-        # reconcile), or after a USER pan/zoom settles — NEVER on live autorange.
-        # Materialized markers ride the transform cheaply (~6 ms/tick with 150 lines
-        # + 60 labels, bench); it was re-syncing per live tick — the old
+        # reconcile), after a USER pan/zoom settles, or when a PARKED/PLAYING view
+        # moves out of the span last windowed (_MarkerRewindow) — NEVER on live
+        # autorange. Materialized markers ride the transform cheaply (~6 ms/tick with
+        # 150 lines + 60 labels, bench); it was re-syncing per live tick — the old
         # sigXRangeChanged hook, ~6×/s at ~30 ms each — that churned items and made
         # them FLASH as data streamed in. A user gesture uses sigRangeChangedManually
         # (mouse only, never programmatic/autorange) → a 150 ms single-shot that
-        # fires on settle, so a drag re-syncs once at the end, not per frame.
+        # fires on settle, so a drag re-syncs once at the end, not per frame (each
+        # step restarts the timer the re-window hook may have started).
         self._marker_win_timer = QTimer(self)
         self._marker_win_timer.setSingleShot(True)
         self._marker_win_timer.setInterval(150)
         self._marker_win_timer.timeout.connect(self._sync_markers)
         self._pi.vb.sigRangeChangedManually.connect(
             lambda *_a: self._marker_win_timer.start())
-        # Live curve redraws are THROTTLED (leading + trailing edge, ~10 Hz): every
-        # 50 ms drain used to setData the FULL buffer per touched curve — log remap +
-        # isfinite + peak downsample over up to 120k points per curve per tick
-        # (~108 ms/tick across 4 field charts, bench-measured). Appends stay at drain
-        # rate (cheap); only the setData/redraw coalesces.
+        self._rewindow = _MarkerRewindow(self, self._pi.vb, axis=0,
+                                         timer=self._marker_win_timer)
+        # Live curve redraws: appends always happen at drain rate (cheap), but each
+        # redraw setData's the FULL buffer per touched curve (log remap + isfinite +
+        # peak downsample over up to 120k points). feed() draws at once (per value)
+        # unless the chart is over _LIVE_FLUSH_MAX or the dashboard's LiveDrawGovernor
+        # reports the GUI thread overloaded; then the redraw coalesces to this ~10 Hz
+        # trailing single-shot. governor=None (a bare chart) → only the point cap.
         self._dirty_curves: set = set()
-        self._last_curve_flush = 0.0
+        self.governor = None                  # LiveDrawGovernor — set by the Dashboard
         self._flush_timer = QTimer(self)
         self._flush_timer.setSingleShot(True)
         self._flush_timer.setInterval(100)
@@ -478,7 +603,8 @@ class ChartPanel(Panel):
             return
         # window + cap the materialized items (shared _budget_markers policy — see
         # its docstring). This runs on tag changes / mode flips / a settled user
-        # gesture, NOT per live tick, so labels are affordable while streaming.
+        # gesture / a parked view leaving the windowed span, NOT per live tick, so
+        # labels are affordable while streaming.
         current = _budget_markers(self.markers.visible(), self.plot, axis=0, cap=150)
         labeled = set(sorted(current, key=lambda mid: current[mid].t)
                       [-self._LABEL_BUDGET:])
@@ -501,6 +627,7 @@ class ChartPanel(Panel):
                 self._sync_region(mid, m, entry)
             else:
                 self._sync_line(mid, m, entry, wl)
+        self._rewindow.mark()                     # the span these were windowed to
 
     def _sync_line(self, mid, m, entry, want_label=True):
         x = self._x(m.t)
@@ -908,20 +1035,27 @@ class ChartPanel(Panel):
             buf.append(tx, ty, (tlo, thi))
             self._dirty_curves.add(key)
         if self._dirty_curves:
-            # ADAPTIVE: draw immediately (live, every drain tick) while it's cheap —
-            # each setData re-runs pyqtgraph's log-remap + peak downsample over the
-            # WHOLE buffer, ~0.2 ms/1k points/curve. Only once the drawn total is
-            # large enough that per-tick draws would eat the frame budget do we
-            # coalesce to the ~10 Hz timer. So normal sessions feel live (every value
-            # the instant it arrives); only very long/dense charts throttle.
+            # Draw immediately (live, every drain tick, every value the instant it
+            # arrives) unless this chart's dirty curves together exceed
+            # _LIVE_FLUSH_MAX points or the dashboard-wide governor says the GUI
+            # thread is overloaded (drain-timer period too long); then coalesce to
+            # the ~10 Hz trailing timer. Each setData re-runs pyqtgraph's log-remap +
+            # peak downsample over the WHOLE buffer, ~0.2 ms/1k points/curve.
             pts = sum(len(self._buf[k]) for k in self._dirty_curves if k in self._buf)
-            if pts <= _LIVE_FLUSH_MAX:
+            if pts <= _LIVE_FLUSH_MAX and (self.governor is None
+                                           or self.governor.immediate()):
                 self._flush_dirty_curves()
-            elif not self._flush_timer.isActive():   # heavy → trailing-edge coalesce
+            elif not self._flush_timer.isActive():   # heavy or throttled → trailing-edge coalesce
                 self._flush_timer.start()
 
+    def flush_pending_draws(self) -> None:
+        """A trailing-edge curve redraw is pending (a heavy chart, or every chart
+        while the governor throttles, coalesces to the ~10 Hz timer) → draw it now."""
+        if self._flush_timer.isActive():
+            self._flush_timer.stop()
+            self._flush_dirty_curves()
+
     def _flush_dirty_curves(self):
-        self._last_curve_flush = time.monotonic()
         for key in self._dirty_curves:
             if key in self._buf:                     # not removed while pending
                 self._set_curve_data(key)
@@ -953,7 +1087,7 @@ class ChartPanel(Panel):
                 self._curves[key].setData([], [])
         self._query_owned = new
 
-    def set_window_curve(self, key, x, y):
+    def set_window_curve(self, key, x, y, keep_newer=False):
         """Draw a curve from a pre-reduced store-query envelope (min/max polyline, pixel-budgeted).
         Called ONLY by ChartFeed (DESIGN §22 I-6) — never wire another writer to this.
         Fed through the (now non-decimating) buffer so conversion, the σ band, and the coverage
@@ -962,18 +1096,34 @@ class ChartPanel(Panel):
         re-inserts breaks from live coverage.
 
         Draws only — ownership is assigned separately by set_query_owned. A PARKED chart
-        owns its stored curves (feed skips them); the grow-mode extended-back-while-LIVE
-        envelope is drawn with the key simply NOT in the owned set, so feed() keeps
-        appending the live tail — the feed monotonicity guard drops the redundant older
-        re-stream (≤ the envelope's last time) and keeps the forward live points."""
+        owns its stored curves (feed skips them): the envelope replaces the WHOLE curve
+        (``keep_newer=False``). An UN-OWNED envelope (LIVE reset, PLAYING backdrop,
+        LIVE/PLAYING backfill) is drawn with the key simply NOT in the owned set and
+        ``keep_newer=True`` (chartfeed I-11 (2)): it replaces only the buffered samples up
+        to its own last time and keeps the newer ones — the live tail or advance() slices
+        that landed while the query was in flight — then feed() keeps appending, its
+        monotonicity guard dropping the redundant older re-stream (≤ the curve's last time)."""
         buf = self._buf.get(key)
         if buf is None:
             return
         x = np.asarray(x, dtype="f8")
         y = np.asarray(y, dtype="f8")
         finite = np.isfinite(x)                    # drop resolver gap markers (gap_split re-adds)
+        ex, ey = x[finite], y[finite]
+        tail = None
+        if keep_newer and len(buf):
+            cut = float(ex[-1]) if len(ex) else float("-inf")
+            i = int(np.searchsorted(buf.x, cut, side="right"))
+            if i < len(buf):
+                # COPY: the lane properties are views over the backing arrays that the
+                # clear() + append() below overwrite.
+                tail = (buf.x[i:].copy(), buf.y[i:].copy(),
+                        buf.sigma_lo[i:].copy(), buf.sigma_hi[i:].copy())
         buf.clear()
-        buf.append(x[finite], y[finite])
+        buf.append(ex, ey)
+        if tail is not None:
+            tx, ty, tlo, thi = tail
+            buf.append(tx, ty, (tlo, thi))
         self._set_curve_data(key)
 
     def clear_history(self):
@@ -994,17 +1144,51 @@ class ChartPanel(Panel):
         self.plot.enableAutoRange()           # a freshly-loaded slice auto-fits once;
         #                                       then the user's zoom/pan is respected
 
-    def _emit_x_range(self, _vb, rng):
-        """The X (time) range changed (a pan/zoom) → tell the Dashboard so it aligns the
-        sibling time-charts. Re-entrancy is guarded on the Dashboard side."""
-        if self.on_x_range is not None and rng is not None:
-            self.on_x_range(float(rng[0]), float(rng[1]))
+    def _emit_manual_x_range(self, _mask=None):
+        """A USER pan/zoom (pyqtgraph's sigRangeChangedManually, emitted after the range is
+        applied) → tell the Dashboard so it aligns the sibling time-charts. Only a gesture
+        that moved X is broadcast; the mask is not trusted (a drag always reports
+        [True, True]). Every pyqtgraph gesture that moves X goes through
+        setRange(disableAutoRange=True), so a chart still autoranging X after the gesture
+        was touched on Y only (wheel/drag over the Y axis) → no broadcast, else a live
+        chart's scrolling X would freeze every sibling. An X-frozen chart skips the
+        broadcast when X equals the last range it sent or adopted (set_x_range), so a
+        follower's Y-only gesture does not re-broadcast its sibling's range. Re-entrancy
+        is guarded on the Dashboard side."""
+        if self.on_x_range is None:
+            return
+        if self._pi.vb.autoRangeEnabled()[0]:
+            return                            # X still autoranging → the gesture was Y-only
+        (t0, t1), _ = self._pi.vb.viewRange()
+        last = self._last_x_broadcast
+        if (last is not None and abs(t0 - last[0]) < 1e-9
+                and abs(t1 - last[1]) < 1e-9):
+            return
+        self._last_x_broadcast = (float(t0), float(t1))
+        self.on_x_range(float(t0), float(t1))
+
+    def _emit_x_autorange(self, *_):
+        """The 'A' button was clicked (pyqtgraph has already re-enabled this chart's
+        autorange) → tell the Dashboard so the linked siblings autorange their X too."""
+        if self.on_x_autorange is not None:
+            self.on_x_autorange()
 
     def set_x_range(self, t0, t1):
-        """Adopt a sibling chart's X (time) range (cross-panel link) — exact, no padding."""
+        """Adopt a sibling chart's X (time) range (cross-panel link) — exact, no padding.
+        Switches this chart's X autorange off, as any manual pan does; the source chart's
+        'A' button turns it back on (set_x_autorange)."""
         self.plot.setXRange(t0, t1, padding=0)
         self._last_zoom_x = (float(t0), float(t1))    # stamp so a later Y-only zoom on THIS
         #                                               panel is still recognised as X-unchanged
+        self._last_x_broadcast = (float(t0), float(t1))  # and a Y-only gesture on this
+        #                                               follower does not re-broadcast the
+        #                                               adopted range (it would freeze any
+        #                                               sibling still autoranging onto it)
+
+    def set_x_autorange(self):
+        """Put this chart's X back on autorange (a linked sibling's 'A' button) — it then
+        fits its OWN data; there is no common window across the linked charts."""
+        self.plot.enableAutoRange(x=True)
 
     def zoom_time(self, t0, t1):
         self.plot.setXRange(t0, t1, padding=0.05)     # time is the X axis here
@@ -1058,6 +1242,7 @@ class NumericPanel(Panel):
         self._outer.setContentsMargins(6, 6, 6, 6)
         self._outer.setSpacing(6)
         self._readouts: dict = {}
+        self._last_t: dict = {}          # key -> t of the sample shown (time guard)
         self._placeholder = QLabel("Route sources here.")
         self._placeholder.setStyleSheet("color:#7f8a99;")
         self._outer.addWidget(self._placeholder)
@@ -1072,6 +1257,7 @@ class NumericPanel(Panel):
         self._placeholder.setVisible(False)
 
     def remove_source(self, key):
+        self._last_t.pop(key, None)
         ro = self._readouts.pop(key, None)
         if ro is not None:
             ro.hide()                    # before the reparent — else the visible readout
@@ -1080,10 +1266,17 @@ class NumericPanel(Panel):
         self._placeholder.setVisible(not self._readouts)
 
     def feed(self, batch):
+        # Per-key time guard: a sample OLDER than the one shown is dropped, so a
+        # route backfill landing late (ChartFeed, async) never replaces a newer live
+        # value. clear_history resets it for the new slice.
         for r in batch:
             ro = self._readouts.get(r.key)
-            if ro is not None:
+            if ro is not None and not r.t < self._last_t.get(r.key, float("-inf")):
+                self._last_t[r.key] = r.t
                 ro.set_value(r.value, r.status)
+
+    def clear_history(self):
+        self._last_t.clear()             # the head jumped: the next slice may be older
 
 
 # --------------------------------------------------------------------------- #
@@ -1348,6 +1541,9 @@ class WaterfallPanel(Panel):
         self._x0, self._x1 = 0.0, 1.0
         self.markers = None
         self._marker_lines: dict = {}
+        # re-window the markers when a parked view leaves their span (see
+        # _MarkerRewindow; own timer — ChartFeed.reconcile syncs waterfalls directly)
+        self._rewindow = _MarkerRewindow(self, self.plot.getViewBox(), axis=1)
 
     def config_fields(self):
         return super().config_fields() + [
@@ -1441,6 +1637,13 @@ class WaterfallPanel(Panel):
     def _do_render(self):
         self._last_render = self._time_mod.monotonic()
         self._render()
+
+    def flush_pending_draws(self) -> None:
+        """A coalesced (trailing-edge) re-bin is pending → render it now."""
+        t = getattr(self, "_render_timer", None)
+        if t is not None and t.isActive():
+            t.stop()
+            self._do_render()
 
     def feed(self, batch):
         # EVERY complete scan in the batch (a replay batch carries many) — not
@@ -1542,6 +1745,7 @@ class WaterfallPanel(Panel):
                     item.blockSignals(True)
                     item.setPos(m.t)
                     item.blockSignals(False)
+        self._rewindow.mark()                     # the span these were windowed to
 
     def _on_marker_drag(self, mid):
         item = self._marker_lines.get(mid)
@@ -1631,6 +1835,9 @@ class SpectrumWaterfallPanel(Panel):
         self._x0, self._x1, self._xr = 0.0, 1.0, None
         self.markers = None
         self._marker_lines: dict = {}
+        # re-window the markers when a parked view leaves their span (see
+        # _MarkerRewindow; own timer — ChartFeed.reconcile syncs waterfalls directly)
+        self._rewindow = _MarkerRewindow(self, self.p_wf.getViewBox(), axis=1)
 
     # -- configuration -------------------------------------------------------
     def config_fields(self):
@@ -1747,6 +1954,13 @@ class SpectrumWaterfallPanel(Panel):
         self._last_render = self._time_mod.monotonic()
         self._render_wf()
 
+    def flush_pending_draws(self) -> None:
+        """A coalesced (trailing-edge) waterfall re-bin is pending → render it now."""
+        t = getattr(self, "_render_timer", None)
+        if t is not None and t.isActive():
+            t.stop()
+            self._do_render_wf()
+
     def feed(self, batch):
         show = None
         completes = []
@@ -1862,6 +2076,7 @@ class SpectrumWaterfallPanel(Panel):
                     item.blockSignals(True)
                     item.setPos(m.t)
                     item.blockSignals(False)
+        self._rewindow.mark()                     # the span these were windowed to
 
     def _on_marker_drag(self, mid):
         item = self._marker_lines.get(mid)
@@ -2095,7 +2310,12 @@ class ImagePanel(Panel):
         self.view = VideoView()
         lay.addWidget(self.view)
         self._src_key = None
-        self._last_img = None
+        self._last_img = None              # the frame shown (the detector dialog)
+        # the CV runner's view of it: FrameRef(img, t, seq, mono, interval), one
+        # attribute store per new frame so the runner thread never sees it torn
+        self._last_frame = None
+        self._frame_seq = 0                # frames fed so far (never reset)
+        self._frame_iv = None              # smoothed frame interval (s); None: unknown
         self.on_snapshot = None            # fn(source_key) — the Dashboard wires
         #                                    the app's snapshot service (§9)
         self._snap_btn = QToolButton(self.view)
@@ -2125,16 +2345,29 @@ class ImagePanel(Panel):
         if key == self._src_key:
             self._src_key = None
             self._last_img = None
+            self._last_frame = None        # the CV runner sees the camera gone
+            self._frame_iv = None          # the next camera's rate is its own
             self.view.set_image(None)
             self._snap_btn.setVisible(False)
 
     def feed(self, batch):
-        img = None
+        """Show the batch's newest frame of the bound source. A non-image value
+        (an offline camera's NaN gap) is not a frame: the last one stays, and its
+        age is what the CV runner judges staleness by."""
+        img = t = None
         for r in batch:
             if r.key == self._src_key and isinstance(r.value, QImage):
-                img = r.value
+                img, t = r.value, r.t
         if img is not None:
+            mono = time.monotonic()
+            prev = self._last_frame
+            if prev is not None:
+                dt = mono - prev.mono
+                self._frame_iv = (dt if self._frame_iv is None
+                                  else 0.8 * self._frame_iv + 0.2 * dt)
+            self._frame_seq += 1
             self._last_img = img
+            self._last_frame = FrameRef(img, t, self._frame_seq, mono, self._frame_iv)
             self.view.set_image(img)
 
 
@@ -2252,7 +2485,9 @@ class SliderPanel(InputPanel):
 
     def set_state(self, state):
         # Restore silently: emitting here would push a value computed with the
-        # not-yet-set range into the data plane. The route re-sync propagates it.
+        # not-yet-set range into the data plane. The route re-sync does not
+        # propagate it either: a restore never writes a routed device sink; the
+        # next user change does.
         self._min = float(state.get("min", self._min))
         self._max = float(state.get("max", self._max))
         self._step = float(state.get("step", self._step)) or self._step
@@ -2582,6 +2817,7 @@ class BarsPanel(Panel):
         lay.addWidget(self._view)
         self._labels: dict = {}              # key -> bar label
         self._vals: dict = {}                # key -> latest value
+        self._last_t: dict = {}              # key -> t of that value (time guard)
         self._order: list = []               # routed keys, in routing order
 
     def add_source(self, key, source):
@@ -2595,18 +2831,26 @@ class BarsPanel(Panel):
     def remove_source(self, key):
         self._labels.pop(key, None)
         self._vals.pop(key, None)
+        self._last_t.pop(key, None)
         if key in self._order:
             self._order.remove(key)
         self._redraw()
 
     def feed(self, batch):
+        # Per-key time guard (as NumericPanel): a late route backfill never
+        # replaces a newer live value; clear_history resets it.
         changed = False
         for r in batch:
-            if r.key in self._vals and isinstance(r.value, (int, float, bool)):
+            if (r.key in self._vals and isinstance(r.value, (int, float, bool))
+                    and not r.t < self._last_t.get(r.key, float("-inf"))):
+                self._last_t[r.key] = r.t
                 self._vals[r.key] = float(r.value)
                 changed = True
         if changed:
             self._redraw()
+
+    def clear_history(self):
+        self._last_t.clear()                 # the head jumped: the next slice may be older
 
     def _redraw(self):
         labels = [self._labels[k] for k in self._order]

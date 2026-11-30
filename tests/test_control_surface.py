@@ -105,6 +105,74 @@ def test_build_control_surface_registers_the_cheap_tier():
     assert by["hub.connect"]["params"]["addr"]["required"]    # self-describing params
 
 
+@pytest.mark.ui
+def test_gui_verb_stalled_past_timeout_errors_and_never_runs_late(qapp):
+    """Regression: a gui()-wrapped command whose GUI thread is stalled past the
+    post_and_wait timeout used to return None (200 null) and then execute LATE, so a
+    client retry doubled it. Now dispatch raises a ControlError marked
+    may_yet_apply=False and the late execution is skipped (cancel token)."""
+    import threading
+    import time
+    import types
+
+    from ferrodac.ui.appcontrol import build_control_surface
+    from ferrodac.ui.tasks import GuiBridge
+
+    bridge = GuiBridge()
+    calls = []
+    app = types.SimpleNamespace(
+        # the real bridge, with a short timeout so the test needn't stall for 5 s
+        _gui_bridge=types.SimpleNamespace(
+            post_and_wait=lambda fn, **kw: bridge.post_and_wait(fn, **{**kw, "timeout": 0.2})),
+        hub=types.SimpleNamespace(disconnect=lambda: calls.append("disconnect")))
+    s = build_control_surface(app)
+    out = {}
+
+    def connector():
+        try:
+            out["v"] = s.dispatch("hub.disconnect", {}, scope="control")
+        except Exception as exc:                       # noqa: BLE001
+            out["exc"] = exc
+
+    th = threading.Thread(target=connector)
+    th.start()
+    th.join(5.0)                       # the GUI thread (this one) is stalled meanwhile
+    assert not th.is_alive()
+    exc = out.get("exc")
+    assert isinstance(exc, ControlError), f"stalled verb did not error: {out}"
+    assert exc.may_yet_apply is False
+    deadline = time.monotonic() + 0.3  # the GUI recovers and drains its queue
+    while time.monotonic() < deadline:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert calls == [], "the timed-out verb still executed late"
+
+
+def test_set_sink_lookup_timeout_is_not_applied_and_writes_nothing():
+    """sink.set / device.set_sink resolves the sink on the GUI thread first. If that
+    read-only lookup times out — even after it started — nothing has been written, so
+    the error must say may_yet_apply=False (a retry is safe) and the verb must stop
+    there (it used to fall through to a direct manager write on a None lookup)."""
+    import types
+
+    from ferrodac.ui.appcontrol import build_control_surface
+    from ferrodac.ui.tasks import GuiTimeout
+
+    def stalled(fn, **kw):
+        raise GuiTimeout("GUI stalled", may_yet_apply=True)
+
+    writes = []
+    app = types.SimpleNamespace(
+        _gui_bridge=types.SimpleNamespace(post_and_wait=stalled),
+        manager=types.SimpleNamespace(
+            write_sync=lambda *a: writes.append(a) or (True, "")))
+    s = build_control_surface(app)
+    with pytest.raises(ControlError) as ei:
+        s.dispatch("device.set_sink", {"instance_id": "dev", "sink_id": "v", "value": 1.0})
+    assert ei.value.may_yet_apply is False
+    assert writes == []
+
+
 # -- ConnectorRegistry (pairing + auth) --------------------------------------
 def _registry(tmp):
     return ConnectorRegistry(path=os.path.join(tmp, "connectors.json"))

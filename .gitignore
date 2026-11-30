@@ -14,6 +14,15 @@ dist/
 /scratch/
 /projects/
 
+# test / benchmark / ad-hoc run output (never committed)
+.coverage
+.coverage.*
+htmlcov/
+.benchmarks/
+/benchmark.json
+/composition-*.png
+/testexp/
+
 # the in-app doc-view web bundle is a committed, shipped artifact (like the proto
 # stubs) — re-include it despite the global dist/ ignore above.
 !ferrodac/ui/web/dist/

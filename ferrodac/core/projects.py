@@ -20,6 +20,9 @@ import re
 import uuid
 from datetime import datetime, timezone
 
+from .errors import report
+from .wirecheck import contained, is_safe_id
+
 PROJECT_VERSION = 1
 _META = "project.json"
 _SUBDIRS = ("layouts", "docs", "reports")
@@ -229,6 +232,43 @@ class Project:
             except Exception:                        # noqa: BLE001
                 pass
         return path if os.path.exists(path) else None
+
+    def doc_room_relpath(self, path: str) -> str | None:
+        """The collaboration room relpath for the doc at `path` — the part after
+        ``"<project_id>::"`` in its hub doc_id — or None if it has no room.
+
+        Every doc gets its OWN room (the doc view writes the room's text into the
+        file it has open, so a shared room would overwrite one doc with another):
+        - the root README → ``"README.md"`` (the historic id; hubs keep its
+          baseline under ``docs/README.md``);
+        - a .md/.markdown/.txt file under ``docs/`` → its path relative to docs/,
+          '/'-separated (``"sub/x.md"``).
+        None for ``docs/README.md`` (the hub stores the root README's room there,
+        so it would share it — any letter case, for case-insensitive hubs), files
+        outside this project's docs/, other extensions, and paths the hub refuses
+        (a segment starting with '.', or a backslash in a name)."""
+        if not path:
+            return None
+        real = os.path.realpath(path)
+        key = os.path.normcase(real)
+        if key == os.path.normcase(os.path.realpath(self.readme_path)):
+            return "README.md"
+        if os.path.splitext(real)[1].lower() not in (".md", ".markdown", ".txt"):
+            return None
+        docs = os.path.realpath(os.path.join(self.path, "docs"))   # don't create on a read
+        dkey = os.path.normcase(docs)
+        try:
+            if key == dkey or os.path.commonpath([dkey, key]) != dkey:
+                return None
+        except ValueError:                           # different drives (Windows)
+            return None
+        # rel from the NON-normcased path, so a Windows client sends the same case
+        # as a Linux one (normcase lowercases on Windows)
+        rel = os.path.relpath(real, docs).replace(os.sep, "/")
+        if rel.lower() == "readme.md" or any(
+                s.startswith(".") or "\\" in s for s in rel.split("/")):
+            return None
+        return rel
 
     # -- curated source selection (a LENS over the catalog, not new data) ----
     @property
@@ -549,8 +589,9 @@ class ProjectManager:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(reg, fh, indent=2)
             os.replace(tmp, self.registry_path)      # atomic
-        except Exception:
-            pass
+        except Exception:                            # noqa: BLE001 — kept in memory
+            report(logging.getLogger("ferrodac"), "project registry save",
+                   key=self.registry_path)
 
     reload = _load_registry                          # re-read the registry from disk
 
@@ -596,9 +637,15 @@ class ProjectManager:
     def apply_hub_record(self, rec: dict):
         """Materialise/update a hub project from a wire record (LWW by version),
         rendered into the local cache folder. Returns the HubProject, or None if it
-        was a tombstone (dropped). The caller refreshes the UI."""
+        was a tombstone (dropped) or its id is unsafe (ignored with a warning: the
+        id names the cache folder, so it must not leave the hub cache). The caller
+        refreshes the UI."""
         pid = rec.get("id")
         if not pid:
+            return None
+        if not is_safe_id(pid):
+            logging.getLogger("ferrodac").warning(
+                "ignoring hub project with unsafe id %r", pid)
             return None
         if rec.get("deleted"):
             self.drop_hub(pid)
@@ -606,7 +653,14 @@ class ProjectManager:
         cur = self._hub_by_id.get(pid)
         if cur is not None and int(rec.get("version") or 1) < cur.version:
             return cur                               # stale — keep what we have
-        p = cur or HubProject(os.path.join(self._hub_cache, pid))
+        p = cur
+        if p is None:
+            folder = contained(self._hub_cache, pid)
+            if folder is None:                       # e.g. a symlink out of the cache
+                logging.getLogger("ferrodac").warning(
+                    "ignoring hub project %r: cache folder outside %s", pid, self._hub_cache)
+                return None
+            p = HubProject(folder)
         p.apply_record(rec)
         self._hub_by_id[pid] = p
         return p

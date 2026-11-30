@@ -14,24 +14,35 @@ third-party author wouldn't know to do):
     holds around each call). A driver never needs its own I/O lock — one device,
     one thread of hardware access at a time. Set ``serialize_io = False`` only if
     a driver deliberately manages its own concurrency.
-  * These run on acquisition / config worker threads, **never the GUI thread** —
-    so they must be Qt-free (never touch a QObject).
+  * These run on worker threads (the acquisition poll thread; the device's lane,
+    core.devicelane, on which the manager runs that device's writes, connect and
+    disconnect one at a time, in order), **never the GUI thread** — so they must
+    be Qt-free (never touch a QObject).
   * ``_throttle(key, interval)`` is the platform's reconnect/back-off helper: it
     returns True at most once per ``interval`` seconds for a given key, so a
     driver's link-reopen (or any retry) is rate-limited without a hand-rolled
     timestamp per driver.
   * Serial drivers additionally share ONE cross-driver port registry
     (core.serial_arbiter) so two drivers can't grab the same physical port.
+
+A ``_read`` that raises never ends the poll loop: that source's reading for the
+cycle is NaN with status 1, and the failure is reported to the log (rate-limited
+per source, ``errors.report``). It is also named in ``last_error`` until that
+source reads again, unless ``last_error`` already holds an error set elsewhere
+(a connect or link error, a driver's own message), which it never replaces.
 """
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import replace
 from typing import Optional, Sequence
 
+from .errors import report
 from .reading import Reading
+from .sinkvalue import coerce_sink_value
 from .identity import Fingerprint
 from .device import (
     CheckResult,
@@ -46,6 +57,8 @@ from .device import (
     Source,
     Status,
 )
+
+log = logging.getLogger(__name__)
 
 
 class _NullGuard:
@@ -68,6 +81,9 @@ class BaseDevice(Device):
     #                         reopen a physical link with no destructive side effects — never
     #                         sims / cloud / software / camera / drivers that self-heal.
     reconnect_backoff = 2.0   # seconds between throttled auto-reconnect attempts (§21.1)
+    legacy_hardware_ids: tuple = ()   # hardware ids an older version of the driver built
+    #                         for this instrument; the manager hands them to
+    #                         DeviceRegistry.register so an old record keeps its uuid
 
     def __init__(
         self,
@@ -96,7 +112,7 @@ class BaseDevice(Device):
         self._uncertainty = {s.id: s.uncertainty for s in self._sources
                              if getattr(s, "uncertainty", None) is not None}
         self._provenance_dirty = False   # set when a model changes → app re-pushes
-        self._sink_dirty = False         # set when a poll reads back a changed control state
+        self._sink_dirty = False         # set when the poll thread changes a sink value
         self._sinks = list(sinks)
         self._options = list(options)
         self._option_values = {o.key: o.value for o in self._options}
@@ -114,7 +130,13 @@ class BaseDevice(Device):
         self._firmware: Optional[str] = None
         self._status = Status.DISCOVERED
         self._last_error: Optional[str] = None
+        # Failed writes/option changes the manager noted (note_op_error), keyed
+        # 'sink:<id>' / 'option:<key>', oldest first; folded into last_error.
+        self._op_errors: dict[str, str] = {}
         self._uuid: Optional[str] = None       # data-plane identity (set at onboarding)
+        # The fingerprint the manager onboarded this device under when its own was
+        # already held by another active device (see fingerprint); None otherwise.
+        self._fingerprint_override: Optional[Fingerprint] = None
 
         self._sink_values = {
             s.id: s.value for s in self._sinks if s.kind != SinkKind.ACTION
@@ -122,6 +144,9 @@ class BaseDevice(Device):
         self._rate_hz = rate.default_hz if rate else None
 
         self._streaming = False
+        # Set by stop(), cleared by start(): the reconnect supervisor stays off while
+        # set (a dedicated flag: the supervisor also runs on never-started devices).
+        self._stop_requested = False
         self._thread: Optional[threading.Thread] = None
         self._emit = None
         self._tag_sink = None            # platform-injected device→tag channel (§7.3)
@@ -152,6 +177,12 @@ class BaseDevice(Device):
 
     @property
     def fingerprint(self) -> Fingerprint:
+        """``(driver, hardware_id or instance_id)``, unless the manager set
+        ``_fingerprint_override``: an instrument whose hardware id another active
+        device already holds is onboarded under a port-scoped fingerprint
+        (``<hardware_id>#<instance_id>``, DeviceManager), and that is returned."""
+        if self._fingerprint_override is not None:
+            return self._fingerprint_override
         return Fingerprint(self.driver, self._hardware_id or self._instance_id)
 
     @property
@@ -195,13 +226,46 @@ class BaseDevice(Device):
             rate=self._rate,
             rate_hz=self._rate_hz,
             primary_source=self._primary_source,
-            last_error=self._last_error,
+            # a transport/connect error wins over a failed write or option change
+            last_error=self._last_error or self._op_error_summary(),
         )
+
+    # -- op errors (failed writes / option changes) ---------------------------
+    def note_op_error(self, key: str, error: Optional[str]) -> None:
+        """Record (``error``) or clear (None) the failure of the last write or option
+        change for ``key`` ('sink:<id>' or 'option:<key>'). The DeviceManager calls it
+        after each such op, on the device's lane or on the worker thread of a *_sync
+        verb; a recorded error moves to the end, so the newest is last. describe()
+        folds them into ``last_error`` when there is no transport error; connect() and
+        mark_connecting() clear them all."""
+        self._op_errors.pop(key, None)
+        if error is not None:
+            self._op_errors[key] = error
+
+    def _op_error_summary(self) -> Optional[str]:
+        """The newest op error as text ('<Sink name> write failed: <msg>' or 'option
+        <key> failed: <msg>'), plus ' (+N more)' for the others; None when there are
+        none. Reads a snapshot: note_op_error runs on other threads."""
+        items = list(self._op_errors.items())
+        if not items:
+            return None
+        key, msg = items[-1]
+        kind, _, ident = key.partition(":")
+        if kind == "sink":
+            schema = self._sink_schema(ident)
+            text = f"{schema.name if schema else ident} write failed: {msg}"
+        elif kind == "option":
+            text = f"option {ident} failed: {msg}"
+        else:
+            text = f"{key} failed: {msg}"
+        more = len(items) - 1
+        return f"{text} (+{more} more)" if more else text
 
     # -- lifecycle ------------------------------------------------------------
     def mark_connecting(self) -> None:
         self._status = Status.CONNECTING
         self._last_error = None
+        self._op_errors.clear()
 
     def _guard(self):
         """Context manager serializing hardware access per device (or a no-op when
@@ -222,6 +286,7 @@ class BaseDevice(Device):
     def connect(self) -> None:
         self._status = Status.CONNECTING
         self._last_error = None
+        self._op_errors.clear()
         try:
             with self._guard():
                 self._connect()
@@ -266,9 +331,11 @@ class BaseDevice(Device):
         return dirty
 
     def _mark_sink_dirty(self) -> None:
-        """A driver calls this when a POLL reads back a control state that changed
-        outside our writes (e.g. HV toggled on the front panel), so the app re-announces
-        the descriptor and the config UIs (local + remote) reflect the real state."""
+        """A driver calls this when its poll thread changes a sink value: a control
+        state read back that changed outside our writes (e.g. HV toggled on the front
+        panel), or a queued write the instrument has now acknowledged (QMS 200). The app
+        then re-announces the descriptor and the config UIs (local + remote) reflect
+        the real state."""
         self._sink_dirty = True
 
     def take_sink_dirty(self) -> bool:
@@ -286,8 +353,20 @@ class BaseDevice(Device):
             value = self._coerce(schema, value)
         with self._guard():                  # serialized with _read/_connect
             self._write(schema, value)
-        if schema.kind != SinkKind.ACTION:
-            self._sink_values[sink_id] = value
+            # cached INSIDE the guard: a writer descheduled after releasing it could
+            # otherwise overwrite a later write's value with its older one
+            if schema.kind != SinkKind.ACTION:
+                self._sink_values[sink_id] = value
+
+    def write_confirmed(self, sink_id: str, value=None) -> None:
+        """Write ``sink_id`` and return only once the value has been applied; raise
+        when it was not. The DeviceManager runs its sink writes (UI, routed, remote,
+        saved outputs) through this on the device's lane, so the lane op completes, and
+        a failure is reported, on the device's answer. Default: ``write()``, which
+        hands the value to ``_write`` before returning. A driver whose ``write()`` only
+        queues the change for its poll thread (QMS 200) overrides this to wait for the
+        instrument's acknowledgement."""
+        self.write(sink_id, value)
 
     def set_rate_hz(self, hz: float) -> None:
         if self._rate is None or self._rate.mode != RateMode.SETTABLE:
@@ -298,16 +377,29 @@ class BaseDevice(Device):
 
     # -- configuration --------------------------------------------------------
     def set_option(self, key: str, value) -> None:
+        """Set option ``key`` (an unknown key, or a value outside its choices, is
+        ignored). The value is stored BEFORE ``_on_option`` runs, since drivers read
+        it there; if ``_on_option`` raises, the previous value is put back and the
+        exception propagates. Only the stored value is rolled back, not any state
+        the driver derived from it before raising."""
         for o in self._options:
             if o.key == key:
                 if o.choices and value not in [c[0] for c in o.choices]:
                     return
+                old = self._option_values.get(key, o.value)
                 self._option_values[key] = value
-                self._on_option(key, value)
+                try:
+                    self._on_option(key, value)
+                except Exception:
+                    self._option_values[key] = old
+                    raise
                 return
 
     def _on_option(self, key: str, value) -> None:
-        """Hook: react to an option change (e.g. reconfigure hardware)."""
+        """Hook: react to an option change (e.g. reconfigure hardware). The manager
+        never calls set_option on the GUI thread (a UI change or a restore runs on the
+        device's lane). Raise to refuse the change: set_option then restores the
+        previous value."""
 
     def check(self) -> CheckResult:
         """Connect (if needed) and report the source count — a generic "is it
@@ -321,6 +413,11 @@ class BaseDevice(Device):
         n = len(self._sources)
         return CheckResult(True, f"Connected · {n} source{'' if n == 1 else 's'}.", n)
 
+    def sink_schema(self, sink_id: str) -> Optional[Sink]:
+        """The declared Sink for ``sink_id``, or None. The DeviceManager reads its
+        kind to decide how a pending write to it may merge (core.devicelane)."""
+        return self._sink_schema(sink_id)
+
     def _sink_schema(self, sink_id: str) -> Optional[Sink]:
         for s in self._sinks:
             if s.id == sink_id:
@@ -329,28 +426,18 @@ class BaseDevice(Device):
 
     @staticmethod
     def _coerce(schema: Sink, value):
-        if schema.kind == SinkKind.TOGGLE:
-            return bool(value)
-        if schema.kind == SinkKind.ENUM:
-            options = schema.params[0].options if schema.params else ()
-            if options and value not in options:
-                raise ValueError(f"{value!r} not in {options}")
-            return value
-        if schema.kind == SinkKind.SETPOINT:
-            v = float(value)
-            p = schema.params[0] if schema.params else None
-            if p is not None:
-                if p.minimum is not None:
-                    v = max(p.minimum, v)
-                if p.maximum is not None:
-                    v = min(p.maximum, v)
-            return v
-        return value
+        """The canonical value for ``schema`` under the core sink-value contract
+        (core.sinkvalue): strict TOGGLE spellings, a finite clamped SETPOINT, one of
+        an ENUM's options. Raises SinkValueError (a ValueError) for anything else, so
+        ``write`` never hands a rejected value to ``_write`` or stores it. Kept as
+        a staticmethod hook: drivers (QMS) and plugins call or override it."""
+        return coerce_sink_value(schema, value)
 
     # -- data plane (push) ----------------------------------------------------
     def start(self, emit) -> None:
         if self._streaming:
             return
+        self._stop_requested = False        # supervised again (see _supervise)
         self._emit = emit
         self._streaming = True
         self._thread = threading.Thread(
@@ -359,6 +446,9 @@ class BaseDevice(Device):
         self._thread.start()
 
     def stop(self) -> None:
+        """End streaming and the reconnect supervisor (until the next start()); the
+        poll thread is joined for at most 2 s."""
+        self._stop_requested = True         # first: a late poll cycle never reconnects
         self._streaming = False
         thread, self._thread = self._thread, None
         if thread is not None and thread.is_alive():
@@ -429,6 +519,7 @@ class BaseDevice(Device):
                 pass
 
     def _poll_loop(self) -> None:
+        read_errors: dict = {}                  # source id -> its failed read's message
         while self._streaming:
             cycle = time.monotonic()
             now = time.time()
@@ -437,17 +528,36 @@ class BaseDevice(Device):
                 try:
                     with self._guard():         # serialized with writes/reconnect
                         value, status = self._read(src)
-                except Exception:
+                except Exception as exc:        # noqa: BLE001 — a NaN reading, reported
                     value, status = float("nan"), 1
+                    report(log, "poll read", key=f"{self._instance_id}/{src.id}")
+                    msg = f"read {src.id}: {type(exc).__name__}: {exc}"
+                    if self._last_error is None or self._last_error in read_errors.values():
+                        self._last_error = msg  # never over an error set elsewhere
+                    read_errors[src.id] = msg
+                else:
+                    err = read_errors.pop(src.id, None)
+                    if err is not None and self._last_error == err:   # it reads again
+                        self._last_error = next(iter(read_errors.values()), None)
                 if emit is not None:
                     emit(Reading(self.data_id, src.id, now, value, status))
             self._supervise()                   # auto-reconnect a dropped link (opt-in, §21.1)
             interval = 1.0 / (self._rate_hz or 1.0)
             remaining = interval - (time.monotonic() - cycle)
-            while self._streaming and remaining > 0:
+            # the sleep ends early when the driver has work pending (_poll_wake)
+            while self._streaming and remaining > 0 and not self._poll_wake():
                 chunk = min(remaining, 0.05)
                 time.sleep(chunk)
                 remaining -= chunk
+
+    def _poll_wake(self) -> bool:
+        """Hook: True when the driver has work pending that its poll cycle does (a
+        queued control write, a reprogram), so the poll loop ends its inter-cycle
+        sleep at once instead of waiting out the interval (50 s at 0.02 Hz). Checked
+        on the poll thread every 50 ms of that sleep: keep it cheap and lock-free, and
+        return True only while the next cycle can actually do the work, or the loop
+        spins. Default False."""
+        return False
 
     # -- reconnect supervisor (DESIGN §21.1) ---------------------------------- #
     def _supervise(self) -> None:
@@ -457,8 +567,10 @@ class BaseDevice(Device):
         verdict — a transport FAILURE, never a value — so a channel that legitimately reads
         NaN can't trip it. On a confirmed dead link: status → ERROR, run the low-level
         ``_disconnect`` (frees the port lock + arbiter), then reconnect on a throttled backoff
-        while the port is present, and resume on success. Runs on the poll thread."""
-        if not self.reconnectable:
+        while the port is present, and resume on success. Runs on the poll thread. Never
+        after stop() (until the next start()): a poll thread that outlives stop()'s bounded
+        join must not reopen a link that disconnect() has closed."""
+        if not self.reconnectable or self._stop_requested:
             return
         if self._status == Status.ERROR:                 # -- reconnect phase --
             if self._port_present() and self._throttle("reconnect", self.reconnect_backoff):

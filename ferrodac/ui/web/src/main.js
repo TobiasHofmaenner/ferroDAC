@@ -91,6 +91,16 @@ let awareness = null;
 let actorName = "";
 let pendingDiskText = null;  // external .md edit awaiting an explicit "reload from disk"
 let matTimer = null;      // debounce: materialise the text → local .md + server snapshot
+// Periodic checkpoint: while collaborating, every 5 s check whether the doc changed
+// and 30 s passed since the last checkpoint or 200 updates accumulated; if so send
+// the FULL Yjs state as a compaction. The hub keeps only the room leader's or seeder's
+// (others' are dropped): it becomes the persisted baseline and trims the hub's update
+// log. The Qt controller drops it while the doc is open in more than one local view.
+const COMPACT_AFTER_MS = 30000;
+const COMPACT_AFTER_UPDATES = 200;
+let compactTimer = null;  // setInterval while collaborating
+let updatesSinceCompact = 0;
+let lastCompactAt = 0;
 
 // base64 ↔ Uint8Array — Yjs updates are binary, the Qt/JS bridge carries strings.
 function b64encode(u8) {
@@ -137,7 +147,7 @@ async function renderPreview() {
     html = `<pre class="render-error">render error: ${String(e)}</pre>`;
   }
   if (seq !== renderSeq) return;                    // only the latest render wins
-  html = resolveLocalImages(html);
+  html = postProcess(html);
   const doc = $("doc");
   const top = doc.scrollTop;                        // replacing innerHTML resets scroll
   doc.innerHTML = html;
@@ -145,22 +155,65 @@ async function renderPreview() {
   await renderMermaid(doc, seq);
 }
 
-// The preview page is served from dist/, so a relative ![](plots/x.png) would resolve
-// against the BUNDLE, not the .md. Rewrite relative image srcs to an absolute file://
-// under the doc's folder. A <template> parses inertly (no image fetch), so each img
-// loads exactly once, with the right URL.
-function resolveLocalImages(html) {
-  if (!docDir) return html;
+// Fix up the rendered HTML before it goes live. A <template> parses inertly (no image
+// fetch, no script), so each img loads exactly once, with the right URL.
+//  * Images: the preview page is served from dist/, so a relative ![](plots/x.png)
+//    would resolve against the BUNDLE, not the .md. Rewrite relative image srcs to
+//    an absolute file:// under the doc's folder.
+//  * Links: this page hosts the privileged Qt `bridge`, so a link must never run
+//    script here. Only in-page anchors, http(s)/mailto and relative links keep
+//    their href; every other scheme (javascript:, data:, vbscript:, file:, …) loses
+//    it. Clicks never navigate this page either: see onDocLinkClick.
+function postProcess(html) {
   const tmpl = document.createElement("template");
   tmpl.innerHTML = html;
-  for (const img of tmpl.content.querySelectorAll("img[src]")) {
-    const src = img.getAttribute("src");
-    if (!src || /^(https?:|data:|file:|blob:|\/\/)/i.test(src)) continue;
-    try {
-      img.setAttribute("src", new URL(src, "file://" + docDir + "/").href);
-    } catch (e) { /* leave the original src */ }
+  if (docDir) {
+    for (const img of tmpl.content.querySelectorAll("img[src]")) {
+      const src = img.getAttribute("src");
+      if (!src || /^(https?:|data:|file:|blob:|\/\/)/i.test(src)) continue;
+      try {
+        img.setAttribute("src", new URL(src, "file://" + docDir + "/").href);
+      } catch (e) { /* leave the original src */ }
+    }
+  }
+  for (const a of tmpl.content.querySelectorAll("a[href]")) {
+    if (linkAllowed(a.getAttribute("href"))) continue;
+    a.removeAttribute("href");
+    a.classList.add("blocked-link");
+    a.title = "Link disabled: only web, mail and relative links open from a document";
   }
   return tmpl.innerHTML;
+}
+
+// Judge the href the way the browser would: the URL parser normalises what a string
+// test misses (`java\tscript:`, leading spaces, upper case). A relative link resolves
+// against the http: base, so it passes like an absolute http(s) one.
+const LINK_BASE = "http://x.invalid/";
+function linkAllowed(href) {
+  if (href.startsWith("#")) return true;            // in-page anchor (e.g. a footnote)
+  let url;
+  try { url = new URL(href, LINK_BASE); } catch (e) { return false; }
+  return url.protocol === "http:" || url.protocol === "https:"
+    || url.protocol === "mailto:";
+}
+
+// A clicked (or middle-clicked) preview link never navigates this page: Qt decides
+// what it opens (system browser, this view, the target's folder, or nothing), so the
+// raw href goes over the bridge, where a relative one resolves against the doc.
+// In-page anchors keep the browser's default (scroll to the target).
+function onDocLinkClick(e) {
+  const a = e.target && e.target.closest ? e.target.closest("a") : null;
+  if (!a) return;
+  if (e.type === "auxclick" && e.button !== 1) return;   // right button → context menu
+  const href = a.getAttribute("href");
+  if (href === null || href.startsWith("#")) return;      // blocked (inert) / anchor
+  e.preventDefault();
+  if (!bridge) return;
+  // The link may swap the document under the editor: save the edits still waiting
+  // on the autosave debounce FIRST, so they land in this doc's file, not the next
+  // one's (the bridge delivers the two calls in order).
+  if (!collabActive) saveNow();
+  bridge.openLink(href);
 }
 
 // Turn ```mermaid fences into rendered SVG. Mermaid is async, so honour the render
@@ -204,14 +257,17 @@ function text() {
 
 function scheduleSave() {                       // SOLO only
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    const t = text();
-    if (t !== lastSynced && bridge) {
-      lastSynced = t;
-      bridge.save(t);               // → Qt writes the .md (file stays truth)
-      status("saved");
-    }
-  }, 600);
+  saveTimer = setTimeout(saveNow, 600);
+}
+
+function saveNow() {                            // SOLO only: land pending edits now
+  clearTimeout(saveTimer);
+  const t = text();
+  if (t !== lastSynced && bridge) {
+    lastSynced = t;
+    bridge.save(t);               // → Qt writes the .md (file stays truth)
+    status("saved");
+  }
 }
 
 function status(s) {
@@ -489,6 +545,19 @@ function onIncoming(_relpath, incoming) {
 }
 
 // -- collaboration --------------------------------------------------------
+// Send a compaction (the full doc state) if there were updates since the last one
+// and 30 s have passed or 200 updates accumulated; `force` skips those thresholds.
+function maybeCompact(force) {
+  if (!collabActive || !collabReady || !ydoc || !bridge) return false;
+  if (updatesSinceCompact === 0) return false;
+  if (!force && updatesSinceCompact < COMPACT_AFTER_UPDATES
+      && Date.now() - lastCompactAt < COMPACT_AFTER_MS) return false;
+  updatesSinceCompact = 0;
+  lastCompactAt = Date.now();
+  bridge.collabSendUpdate(b64encode(Y.encodeStateAsUpdate(ydoc)), true);
+  return true;
+}
+
 function scheduleMaterialise() {
   clearTimeout(matTimer);
   matTimer = setTimeout(() => {
@@ -501,7 +570,39 @@ function scheduleMaterialise() {
 }
 
 function enterCollab(shouldSeed, seedText, actor) {
-  if (collabActive) return;
+  if (collabActive) {
+    // A re-join (the hub sends a DocSeed on every join, so after each reconnect):
+    // keep the live session and push the FULL state. As the baseline if the hub
+    // picked this view to seed (a restarted hub with no baseline, which would
+    // otherwise take our next keystroke for one), else as a healing update that
+    // carries every edit made while offline (idempotent in Yjs).
+    // A view picked to seed while it still awaits its initial state (the hub
+    // re-designated it after the seeder left the room cold, or a restarted hub has
+    // no baseline blob) has no document yet: seed it first, like a fresh seeder
+    // (this view's local text over the server's; lastSynced, as the editor was
+    // cleared on entry and nothing materialised since), so the baseline it pushes is the
+    // document and not an empty Yjs update. That seed goes up only inside the full
+    // state below ("reseed" origin: the update handler does not send it again).
+    // A doc with no Yjs history at all (an empty .md and an empty seed text, or a
+    // waiting view that received nothing yet) pushes NOTHING: its state would be
+    // the empty update b'\x00\x00', which the hub would persist as the baseline (and
+    // count the room seeded for good) or log as an incremental (blocking cold
+    // re-seeding and eviction). An empty seeder thus stays the hub's pending seeder,
+    // like a fresh seeder whose empty seed emits nothing; its first edit is the
+    // baseline.
+    // The relay drops what was queued offline, so also re-materialise: a dropped
+    // .md snapshot is re-sent (the hub honours only the leader's).
+    if (shouldSeed && !collabReady && ydoc) {
+      const ytext = ydoc.getText("md");
+      if (ytext.length === 0)
+        ydoc.transact(() => ytext.insert(0, lastSynced || seedText || ""), "reseed");
+      collabReady = true;
+    }
+    if (ydoc && bridge && ydoc.store.clients.size > 0)
+      bridge.collabSendUpdate(b64encode(Y.encodeStateAsUpdate(ydoc)), !!shouldSeed);
+    scheduleMaterialise();
+    return;
+  }
   actorName = actor || "editor";
   // The seeder establishes the shared doc. Prefer THIS view's current text (the
   // local .md the user is looking at) over the server's — on the FIRST ever
@@ -511,6 +612,8 @@ function enterCollab(shouldSeed, seedText, actor) {
   ydoc = new Y.Doc();
   const ytext = ydoc.getText("md");
   ydoc.on("update", (u, origin) => {
+    updatesSinceCompact++;                             // local AND remote → checkpoint
+    if (origin === "reseed") return;                   // sent as the full state instead
     if (origin !== "remote" && bridge)
       bridge.collabSendUpdate(b64encode(u), false);   // local edit → up
     else if (origin === "remote")
@@ -531,6 +634,9 @@ function enterCollab(shouldSeed, seedText, actor) {
   if (!editor) makeEditor("");
   collabActive = true;
   collabReady = shouldSeed;                      // seeder has state now; others await it
+  updatesSinceCompact = 0;
+  lastCompactAt = Date.now();
+  compactTimer = setInterval(() => maybeCompact(false), 5000);
   // Clear the editor so it matches the EMPTY ytext before binding — otherwise
   // y-codemirror could push this view's stale file text into the shared doc
   // (the duplication trap). The seeder then fills the doc from the file text.
@@ -553,6 +659,9 @@ function leaveCollab() {
   collabActive = false;
   collabReady = false;
   clearTimeout(matTimer);
+  clearInterval(compactTimer);
+  compactTimer = null;
+  updatesSinceCompact = 0;
   lastSynced = finalText;
   if (bridge) bridge.save(finalText);            // land the final text in the local .md
   renderPresence([]);
@@ -664,6 +773,9 @@ const SAMPLE = "# ferroDAC docs\n\nEdit me — autosaves to the file.\n\n$$E = m
 
 function connect() {
   wireToolbar();
+  const docEl = $("doc");
+  docEl.addEventListener("click", onDocLinkClick);
+  docEl.addEventListener("auxclick", onDocLinkClick);
   setMode("read");
   if (!window.qt || !window.qt.webChannelTransport || typeof QWebChannel === "undefined") {
     onIncoming("", SAMPLE);                     // dev / standalone fallback
@@ -723,6 +835,7 @@ function connect() {
       insertMarkdownBlock(md);
     });
     bridge.pdfExported.connect((msg) => status(msg));      // save-PDF result
+    bridge.linkStatus.connect((msg) => status(msg));       // what a clicked link did
     bridge.collabSeed.connect(enterCollab);
     bridge.collabUpdate.connect((b64) => {
       if (ydoc) Y.applyUpdate(ydoc, b64decode(b64), "remote");
@@ -755,6 +868,9 @@ window.__doc = {
     { changes: { from: editor.state.doc.length, insert: s } }),
   html: () => $("doc").innerHTML,
   text,
+  postProcess,                                  // the image/link fix-up, on any HTML
+  // send the periodic compaction NOW (skips the 30 s / 200-update thresholds)
+  compactNow: () => maybeCompact(true),
   // /rec macro test hooks
   recordings: () => recordingsCache,
   startCompletion: () => editor && startCompletion(editor),

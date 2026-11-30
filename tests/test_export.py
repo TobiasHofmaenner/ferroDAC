@@ -4,6 +4,7 @@ Pins the bundle contract: absolute time, honest sparse-vs-forward-fill, traces i
 their own matrix file, and a self-describing manifest. Qt-free (numpy + zarr).
 """
 
+import ast
 import csv
 import json
 import os
@@ -50,7 +51,7 @@ def _sources():
 
 
 def _read(path):
-    with open(path, newline="") as fh:
+    with open(path, newline="", encoding="utf-8-sig") as fh:   # export CSVs carry a BOM
         return list(csv.reader(fh))
 
 
@@ -252,3 +253,158 @@ def test_append_media_to_bundle_patches_manifest(tmp_path):
     man2 = json.load(open(str(dest / "manifest.json")))
     assert n2 == 1 and len(man2["media"]) == 1                          # replaced, not piled
     assert man2["media"][0]["files"] == ["clip2.mp4"]
+
+
+_BOM = b"\xef\xbb\xbf"
+
+
+def test_export_non_cp1252_text_roundtrips(tmp_path):
+    """Text outside cp1252 (Ω, µ, superscripts, Δ, σ, →, a photo-tag emoji) must
+    round-trip: every CSV is explicit UTF-8 with a BOM (utf-8-sig, so Excel opens it
+    right), the manifest is plain UTF-8 with NO BOM (RFC 8259) and records both
+    encodings. Before the fix these opens used the locale codepage — cp1252 on
+    Windows raised UnicodeEncodeError after data.csv, leaving a bundle with no
+    manifest.json."""
+    st = ZarrStore(os.path.join(str(tmp_path), "s.zarr"))
+    gt = BASE + np.arange(5) * 1.0
+    st.add_source("dev:probe/x", name="Ω-probe", unit="µm⁻¹")
+    st.append("dev:probe/x", gt, 2.5 + 0 * gt, epoch="e0")
+    ax = np.linspace(1, 10, 8)
+    st.add_source("rga/spec", name="Spectrum", unit="µm⁻¹", dtype="trace")
+    for i in range(2):
+        st.append_trace("rga/spec", BASE + i, ax, 1.0 + 0 * ax, epoch="t0")
+    sources = {
+        "dev:probe/x": {"name": "Ω-probe", "unit": "µm⁻¹", "dtype": "float"},
+        "rga/spec": {"name": "Spectrum", "unit": "µm⁻¹", "dtype": "trace"},
+    }
+    label = "📷 Δp → σ"
+    tags = [{"id": "p1", "t": BASE + 1, "label": label, "kind": "tag",
+             "comment": "Ω µ ⁻¹"}]
+    dest = str(tmp_path / "out")
+    man = export_window(dest, sources, st, BASE - 1, BASE + 10, tags=tags)
+
+    tf = next(s["file"] for s in man["sources"] if s["dtype"] == "trace")
+    for fname in ("data.csv", "tags.csv", tf):
+        with open(os.path.join(dest, fname), "rb") as fh:
+            assert fh.read(3) == _BOM, f"{fname} must start with a UTF-8 BOM"
+
+    rows = _read(os.path.join(dest, "data.csv"))
+    assert rows[0][:2] == ["time_iso", "time_epoch_s"]       # BOM not in the first cell
+    assert "Ω-probe [µm⁻¹]" in rows[0]
+    trows = _read(os.path.join(dest, "tags.csv"))
+    tag = next(r for r in trows[1:] if r[3] == label)
+    assert tag[7] == "Ω µ ⁻¹"
+    assert _read(os.path.join(dest, tf))[0][0] == "time_epoch_s"
+
+    with open(os.path.join(dest, "manifest.json"), "rb") as fh:
+        raw = fh.read()
+    assert not raw.startswith(_BOM), "manifest.json must not carry a BOM (RFC 8259)"
+    with open(os.path.join(dest, "manifest.json"), encoding="utf-8") as fh:
+        saved = json.load(fh)
+    assert saved["encoding"] == {"csv": "utf-8-sig", "json": "utf-8"}
+    src = next(s for s in saved["sources"] if s["key"] == "dev:probe/x")
+    assert src["name"] == "Ω-probe" and src["column"] == "Ω-probe [µm⁻¹]"
+
+
+def test_export_opens_declare_encoding():
+    """Deterministic guard for the Windows default codepage, without needing
+    Windows: every text-mode open() in the export module — every write ('w'/'a'/
+    'x') and every read — passes an explicit encoding= keyword."""
+    import ferrodac.store.export as export_mod
+    with open(export_mod.__file__, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read())
+    writes, missing = [], []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id == "open"):
+            continue
+        mode = node.args[1] if len(node.args) > 1 else next(
+            (k.value for k in node.keywords if k.arg == "mode"), None)
+        mode_s = mode.value if isinstance(mode, ast.Constant) else "r"
+        if "b" in mode_s:
+            continue                                         # binary: no encoding
+        if any(c in mode_s for c in "wax"):
+            writes.append(node.lineno)
+        if not any(k.arg == "encoding" for k in node.keywords):
+            missing.append(node.lineno)
+    assert writes, "guard found no write-mode open() — the AST walk is stale"
+    assert not missing, f"open() without encoding= at export.py lines {missing}"
+
+
+# -- a hub read that fails must not export as "no data" (SY-4) -------------------
+class _FakeHubTier:
+    """Mimics HubReadTier: the display reads swallow a failure to empty (as the
+    hub tier's do), the strict ones raise; coverage_strict answers or raises."""
+
+    def __init__(self, cov, *, coverage_fails=False):
+        self.cov = list(cov)
+        self.coverage_fails = coverage_fails
+        self.bulk_reads = []
+
+    def coverage(self, series):
+        return [] if self.coverage_fails else list(self.cov)
+
+    def coverage_strict(self, series):
+        if self.coverage_fails:
+            raise ConnectionError("hub unreachable")
+        return list(self.cov)
+
+    def cached_coverage(self, series):
+        return []
+
+    def query(self, series, t0, t1, max_points=2000):
+        return np.array([]), np.array([])
+
+    def read_raw(self, series, t0, t1):              # display path: error → empty
+        return np.array([]), np.array([])
+
+    def read_raw_trace(self, series, t0, t1):
+        return []
+
+    def read_raw_bulk(self, series, t0, t1):
+        self.bulk_reads.append((series, t0, t1))
+        raise ConnectionError("ReadRaw: DEADLINE_EXCEEDED")
+
+    def read_raw_trace_bulk(self, series, t0, t1):
+        raise ConnectionError("ReadRawTrace: DEADLINE_EXCEEDED")
+
+
+def test_export_fails_loudly_when_hub_read_fails(tmp_path):
+    """A span the hub claims (coverage_strict) whose read fails aborts the export:
+    it used to come back empty from the hub tier and the export silently left
+    those samples out (6M samples exported as 0)."""
+    empty = ZarrStore(str(tmp_path / "client.zarr"))
+    res = Resolver([RamTier(HistoryBuffer()), empty])
+    hub = _FakeHubTier([(BASE, BASE + 100.0)])
+    res.set_remote(hub)
+    dest = str(tmp_path / "out")
+    sources = {"dev:psu/voltage": {"name": "Voltage", "unit": "V", "dtype": "float"}}
+    with pytest.raises(ConnectionError, match="DEADLINE_EXCEEDED"):
+        export_window(dest, sources, res, BASE, BASE + 100.0)
+    assert hub.bulk_reads == [("dev:psu/voltage", BASE, BASE + 100.0)]
+    assert not os.path.exists(os.path.join(dest, "data.csv"))
+    assert not os.path.exists(os.path.join(dest, "manifest.json"))
+
+
+def test_export_warns_when_hub_coverage_unavailable(tmp_path):
+    """Decision: when the hub's coverage cannot be fetched the export completes
+    from the local data, and manifest['warnings'] says what is missing."""
+    d, st = _store_with_data()
+    res = Resolver([RamTier(HistoryBuffer()), st])
+    res.set_remote(_FakeHubTier([(BASE - 500.0, BASE + 500.0)], coverage_fails=True))
+    dest = str(tmp_path / "out")
+    man = export_window(dest, _sources(), res, BASE, BASE + 10.0)
+    rows = _read(os.path.join(dest, "data.csv"))
+    assert len(rows) > 1                                    # the local rows are there
+    assert man["warnings"] and all("hub coverage unavailable" in w
+                                   for w in man["warnings"])
+    assert any("dev:psu/voltage" in w for w in man["warnings"])
+    with open(os.path.join(dest, "manifest.json"), encoding="utf-8") as fh:
+        assert json.load(fh)["warnings"] == man["warnings"]
+
+
+def test_export_without_hub_has_no_warnings():
+    d, st = _store_with_data()
+    res = Resolver([RamTier(HistoryBuffer()), st])
+    man = export_window(os.path.join(d, "ok"), _sources(), res, BASE, BASE + 10.0)
+    assert "warnings" not in man and man["sources"]

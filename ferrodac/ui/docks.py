@@ -8,8 +8,10 @@ callbacks), so they stay independently testable."""
 
 from __future__ import annotations
 
+import math
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -48,8 +50,10 @@ from qtpy.QtWidgets import (
 
 from ..core.manager import DeviceManager
 from ..core.device import DeviceDescriptor, RateMode, SinkKind
-from ..vision.detector import FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector
-from ..vision.ocr import available_engines, get_engine, ocr_backend, qimage_to_rgb
+from ..vision.detector import (
+    DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
+)
+from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
 from ._common import STATUS_COLORS, clear_layout, color_for, fmt
 from .workspace import Dashboard
 
@@ -250,6 +254,50 @@ class DeviceCard(QFrame):
 # --------------------------------------------------------------------------- #
 #  Configuration dialog (generated from the descriptor)
 # --------------------------------------------------------------------------- #
+def sink_value_text(value, unit: str = "") -> str:
+    """A sink value for display: on/off for a toggle, a number with its unit, the
+    text of an enum, "—" for None."""
+    if value is None:
+        return "—"
+    if isinstance(value, bool):
+        return "on" if value else "off"
+    if isinstance(value, (int, float)):
+        return f"{value:g} {unit}".rstrip()
+    return str(value)
+
+
+def sink_units(desc) -> dict:
+    """sink_id -> unit (from the sink's first param), for sink_value_text."""
+    if desc is None:
+        return {}
+    return {s.id: (getattr(s.params[0], "unit", "") or "") if s.params else ""
+            for s in desc.sinks}
+
+
+_SETPOINT_HINT = "Enter a finite number (e.g. 12.5)"
+
+
+def _parse_setpoint_text(text: str) -> float | None:
+    """The number typed into a setpoint edit, or None when it is not one: garbage,
+    an empty field, and also 'nan', 'inf' and overflowing input such as '1e999',
+    which float() accepts but no instrument should be sent. Plain float() rather
+    than a QDoubleValidator, which follows the locale (a comma decimal separator
+    under de/CH). No range check: the core clamps to the sink's limits."""
+    try:
+        val = float(text.strip())
+    except (ValueError, OverflowError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _flag_input(edit: QLineEdit, msg: str) -> None:
+    """Mark ``edit`` invalid with ``msg`` as its tooltip and a red border, or clear
+    the mark when ``msg`` is empty. The ``invalid`` property mirrors the state."""
+    edit.setProperty("invalid", bool(msg))
+    edit.setToolTip(msg)
+    edit.setStyleSheet("border:1px solid #f85149;" if msg else "")
+
+
 class ConfigDialog(QDialog):
     def __init__(self, manager: DeviceManager, instance_id: str, parent=None):
         super().__init__(parent)
@@ -258,7 +306,10 @@ class ConfigDialog(QDialog):
         self.setWindowTitle("Configure device")
         self.setMinimumWidth(440)
         self._setpoint_labels: dict[str, tuple] = {}
-        self._sink_widgets: dict[str, QWidget] = {}
+        self._setpoint_edits: dict[str, QLineEdit] = {}   # sink_id -> SETPOINT entry
+        self._sink_widgets: dict[str, QWidget] = {}       # TOGGLE/ENUM widgets only
+        self._saved_card = None            # "Saved outputs (not applied)", if any pending
+        self._saved_names: dict[str, str] = {}   # sink_id -> name of the last apply
         self._info = QLabel()
         self._info.setStyleSheet("color:#8b95a4; font-size:11px;")
         self._info.setWordWrap(True)
@@ -358,6 +409,9 @@ class ConfigDialog(QDialog):
                 grid.addWidget(self._sink_widget(s), r, 1)
             root.addWidget(card)
 
+        if self.manager.saved_outputs(self.instance_id):
+            root.addWidget(self._build_saved_card())
+
         self._driver_panel = None
         if panel_cls is not None:
             sep = QFrame()
@@ -417,13 +471,15 @@ class ConfigDialog(QDialog):
         cur = QLabel()
         cur.setStyleSheet("color:#8b95a4; font-size:11px;")
         self._setpoint_labels[s.id] = (cur, unit)
+        self._setpoint_edits[s.id] = edit
         self._set_current_label(cur, s.value, unit)
 
         def _apply(_=False, sid=s.id, e=edit):
-            try:
-                val = float(e.text())
-            except ValueError:
+            val = _parse_setpoint_text(e.text())
+            if val is None:                    # not written: flag the entry instead
+                _flag_input(e, _SETPOINT_HINT)
                 return
+            _flag_input(e, "")
             self.manager.write(iid, sid, val)
 
         apply.clicked.connect(_apply)
@@ -437,6 +493,108 @@ class ConfigDialog(QDialog):
         cell.addWidget(cur)
         cell.addStretch(1)
         return host
+
+    # -- saved outputs: a restore remembers sink values, only the operator writes them --
+    def _build_saved_card(self) -> QFrame:
+        card = QFrame()
+        card.setObjectName("SavedOutputsCard")
+        card.setStyleSheet(
+            "#SavedOutputsCard { background:#221d12; border:1px solid #5a4a1f;"
+            " border-radius:8px; }"
+        )
+        lay = QVBoxLayout(card)
+        lay.setContentsMargins(10, 8, 10, 8)
+        lay.setSpacing(6)
+        hdr = QLabel("Saved outputs (not applied)")
+        hdr.setStyleSheet("font-weight:700; color:#e3b341;")
+        hdr.setToolTip("Values saved with the session. Restoring a session never "
+                       "writes them to the instrument; apply them here.")
+        lay.addWidget(hdr)
+        self._saved_list = QLabel()
+        self._saved_list.setTextFormat(Qt.PlainText)
+        self._saved_list.setWordWrap(True)
+        lay.addWidget(self._saved_list)
+        self._saved_status = QLabel()
+        self._saved_status.setWordWrap(True)
+        self._saved_status.setStyleSheet("color:#f85149; font-size:11px;")
+        self._saved_status.hide()
+        lay.addWidget(self._saved_status)
+        row = QHBoxLayout()
+        self._saved_apply = QPushButton("Apply saved outputs…")
+        self._saved_apply.setToolTip("Write the saved values: setpoints and selections "
+                                     "first, toggles last")
+        self._saved_apply.clicked.connect(self._apply_saved_outputs)
+        row.addWidget(self._saved_apply)
+        discard = QPushButton("Discard")
+        discard.setToolTip("Forget the saved values without writing them")
+        discard.clicked.connect(self._discard_saved_outputs)
+        row.addWidget(discard)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self._saved_card = card
+        self._refresh_saved_card()
+        return card
+
+    def _saved_lines(self, items) -> list[str]:
+        units = sink_units(self.manager.descriptor(self.instance_id))
+        return [f"{name}: {sink_value_text(cur, units.get(sid, ''))} → "
+                f"{sink_value_text(saved, units.get(sid, ''))}"
+                for sid, name, saved, cur in items]
+
+    def _refresh_saved_card(self) -> None:
+        """Re-list the saved outputs that still differ; hide the card when none do."""
+        if self._saved_card is None:
+            return
+        items = self.manager.saved_outputs(self.instance_id)
+        if not items:
+            self._saved_card.hide()
+            return
+        self._saved_list.setText("\n".join(self._saved_lines(items)))
+        self._saved_card.show()
+
+    def _apply_saved_outputs(self) -> None:
+        items = self.manager.saved_outputs(self.instance_id)
+        if not items:
+            self._refresh_saved_card()
+            return
+        lines = "\n".join(f"  {ln}" for ln in self._saved_lines(items))
+        if QMessageBox.question(
+                self, "Apply saved outputs",
+                f"Write these saved values to the instrument, in this order?\n\n"
+                f"{lines}\n\nSetpoints and selections are written first, toggles last.",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        self._saved_names = {sid: name for sid, name, *_ in items}
+        self._saved_apply.setEnabled(False)
+        self._saved_status.hide()
+        win = self.parent()                 # captured now: the dialog may close meanwhile
+        self.manager.apply_saved_outputs(
+            self.instance_id, sink_ids=[sid for sid, *_ in items],
+            on_result=lambda results, win=win: self._on_saved_applied(results, win))
+
+    def _on_saved_applied(self, results, win=None) -> None:
+        """apply_saved_outputs finished (GUI thread): show the failures in red, in the
+        status bar of ``win`` and, while the dialog is still open, in the card."""
+        failed = [(self._saved_names.get(sid, sid), msg)
+                  for sid, ok, msg in results if not ok]
+        msg = ("Saved outputs: write failed — "
+               + "; ".join(f"{name}: {m}" for name, m in failed)) if failed else ""
+        if failed and win is not None and hasattr(win, "statusBar"):
+            try:
+                win.statusBar().showMessage(f"⚠ {msg}", 10000)
+            except RuntimeError:            # the window is gone (shutdown)
+                pass
+        try:
+            self._saved_apply.setEnabled(True)
+            self._saved_status.setText(msg)
+            self._saved_status.setVisible(bool(failed))
+            self._refresh_saved_card()
+        except RuntimeError:                # the dialog was closed (deleted) meanwhile
+            pass
+
+    def _discard_saved_outputs(self) -> None:
+        self.manager.discard_saved_outputs(self.instance_id)
+        self._refresh_saved_card()
 
     @staticmethod
     def _set_current_label(label: QLabel, value, unit: str) -> None:
@@ -454,6 +612,8 @@ class ConfigDialog(QDialog):
         if desc.firmware:
             bits.append(f"fw {desc.firmware}")
         bits.append(f"status: {desc.status.value}")
+        if desc.last_error:
+            bits.append(f"⚠ {desc.last_error}")
         self._info.setText("   ·   ".join(bits))
 
     def _refresh(self) -> None:
@@ -464,6 +624,7 @@ class ConfigDialog(QDialog):
         if desc is None:
             return
         self._update_info(desc)
+        self._refresh_saved_card()
         if getattr(self, "_driver_panel", None) is not None:
             self._driver_panel.refresh(desc)
         for s in desc.sinks:
@@ -503,7 +664,8 @@ class RemoteControlDialog(QDialog):
         self._send = send_command
         self._config = send_config
         self._dashboard = dashboard        # for LIVE refresh on a re-announce
-        self._sink_widgets: dict = {}      # sink_id -> widget (to reflect new state)
+        self._sink_widgets: dict = {}      # sink_id -> TOGGLE/ENUM widget (live state)
+        self._setpoint_edits: dict = {}    # sink_id -> SETPOINT entry (never refreshed)
         self._option_widgets: dict = {}    # option key -> widget
         self.setWindowTitle(f"Config · {name}")
         lay = QVBoxLayout(self)
@@ -671,12 +833,14 @@ class RemoteControlDialog(QDialog):
         edit = QLineEdit("" if s.value is None else f"{s.value:g}")
         edit.setFixedWidth(110)
         apply = QPushButton("Apply")
+        self._setpoint_edits[s.id] = edit
 
         def _apply(_=False, sid=s.id, e=edit):
-            try:
-                val = float(e.text())
-            except ValueError:
+            val = _parse_setpoint_text(e.text())
+            if val is None:                    # not sent: flag the entry instead
+                _flag_input(e, _SETPOINT_HINT)
                 return
+            _flag_input(e, "")
             self._write(sid, val)
 
         apply.clicked.connect(_apply)
@@ -1061,6 +1225,19 @@ class CollapsibleGroup(QWidget):
     def add(self, widget):
         self._bl.addWidget(widget)
 
+    def set_count(self, count):
+        """Update the count shown in the header."""
+        self._btn.setText(f"{self._title}  ({count})")
+
+    def set_widgets(self, widgets):
+        """Lay the body out as exactly `widgets`, in this order (new ones are
+        re-parented into the body). A widget left out is only taken out of the
+        layout: it stays a child of the body, so the caller disposes of it."""
+        while self._bl.count():
+            self._bl.takeAt(0)
+        for w in widgets:
+            self._bl.addWidget(w)
+
     def _toggle(self):
         vis = not self._body.isVisible()
         self._body.setVisible(vis)
@@ -1440,8 +1617,31 @@ class _MarkerDialog(QDialog):
         return self._label.text().strip(), self._comment.text().strip()
 
 
+def _dispose_widget(w) -> None:
+    """Take one widget down the way clear_layout does: hide() BEFORE the reparent
+    (a visible widget reparented to None shows as a top-level window until its
+    deleteLater lands), then schedule the delete."""
+    w.hide()
+    w.setParent(None)
+    w.deleteLater()
+
+
+def _same_widgets(a, b) -> bool:
+    """Do the two widget lists hold the same widgets in the same order?"""
+    return (b is not None and len(a) == len(b)
+            and all(x is y for x, y in zip(a, b, strict=True)))
+
+
 class EventsPanel(QWidget):
-    """Lists session markers (tags + record bookmarks); edit/remove."""
+    """Lists session markers (tags + record bookmarks); edit/remove.
+
+    Updated incrementally: one card per shown marker, kept with the signature of
+    what it renders (_signature). On a markers change, a card whose signature
+    still matches is reused, a new or changed marker gets a new card, and the
+    cards of vanished markers are disposed. While hidden the panel only marks
+    itself dirty and catches up in showEvent. Each section shows its most recent
+    ``_cap`` markers and ends with a 'Show N older…' button (+``_cap`` per click).
+    """
 
     def __init__(self, markers, clock, on_zoom=None, on_export_csv=None,
                  on_export_plots=None, on_lens=None, projects_provider=None,
@@ -1460,6 +1660,17 @@ class EventsPanel(QWidget):
         self._on_lens = on_lens
         self._projects_provider = projects_provider     # () -> [(id, name)]
         self._collapsed: set = set()                    # folded sections
+        self._cap = 300                                 # cards per section before
+        #                                                 'Show older', and its step
+        self._limit: dict = {}                          # section -> cards it shows
+        self._cards: dict = {}                          # mid -> (card, signature)
+        self._groups: dict = {}                         # section -> CollapsibleGroup
+        self._order: dict = {}                          # section -> its laid-out widgets
+        self._more: dict = {}                           # section -> 'Show older' button
+        self._placeholder = None                        # the 'No events' hint, if shown
+        self._top = None                                # widgets laid out in the host
+        self._built = False                             # synced at least once
+        self._dirty = False                             # a change arrived while hidden
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
@@ -1483,57 +1694,162 @@ class EventsPanel(QWidget):
         self._layout.addStretch(1)
         scroll.setWidget(host)
         root.addWidget(scroll, 1)
-        markers.changed.connect(self._rebuild)
-        self._rebuild()
+        markers.changed.connect(self._refresh)          # coalesced per loop turn
+        self._refresh()
 
-    def _rebuild(self):
-        clear_layout(self._layout)
-        ms = self.markers.visible()                 # the active project lens
+    def _refresh(self):
+        """Sync the cards with the markers; while hidden (after the first sync),
+        only mark the panel dirty: showEvent catches up."""
+        if self._built and not self.isVisible():
+            self._dirty = True
+            return
+        self._sync()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._dirty:                             # changed while hidden: catch up
+            self._sync()
+
+    def _sync(self):
+        self._built = True
+        self._dirty = False
+        ms = self.markers.visible()                 # the active project lens, by time
         # split by shape: a RECORDING is a slice (a span over the data), a TAG is
         # a point in time. Show them as two distinct sections, not one flat list.
         recs = [m for m in ms if m.is_region]
         tags = [m for m in ms if not m.is_region]
+        old, self._cards = self._cards, {}
+        live, top = [], []
+        for title, section in (("Recordings", recs), ("Tags", tags)):   # slices, points
+            if section:
+                live.append(title)
+                top.append(self._sync_section(title, section, old))
+        for card, _sig in old.values():             # deleted, out of the lens, or
+            _dispose_widget(card)                   # past the section's cap
+        for title in [t for t in self._groups if t not in live]:
+            self._drop_more(title)                  # the section emptied
+            self._order.pop(title, None)
+            _dispose_widget(self._groups.pop(title))
         if not ms:
-            hint = ("No events here.\nUntick “All projects” to widen the lens."
-                    if self.markers.lens is not None
-                    else "No events.\nDrop a tag with “＋ Tag”, or hit ● Record.")
-            ph = QLabel(hint)
-            ph.setStyleSheet("color:#7f8a99;")
-            ph.setWordWrap(True)
-            self._layout.addWidget(ph)
-        else:
-            if recs:
-                self._add_section("Recordings", recs)   # slices
-            if tags:
-                self._add_section("Tags", tags)         # points
-        self._layout.addStretch(1)
+            if self._placeholder is None:
+                self._placeholder = QLabel()
+                self._placeholder.setStyleSheet("color:#7f8a99;")
+                self._placeholder.setWordWrap(True)
+            self._placeholder.setText(
+                "No events here.\nUntick “All projects” to widen the lens."
+                if self.markers.lens is not None
+                else "No events.\nDrop a tag with “＋ Tag”, or hit ● Record.")
+            top = [self._placeholder]
+        elif self._placeholder is not None:
+            _dispose_widget(self._placeholder)
+            self._placeholder = None
+        if not _same_widgets(top, self._top):
+            while self._layout.count():             # widgets stay parented (reused)
+                self._layout.takeAt(0)
+            for w in top:
+                self._layout.addWidget(w)
+            self._layout.addStretch(1)
+            self._top = top
         total = len(self.markers.all())
         self._label.setText(f"Events  ({len(ms)}/{total})" if len(ms) != total
                             else f"Events  ({len(ms)})")
 
-    def _add_section(self, title, markers):
-        grp = CollapsibleGroup(title, len(markers), title in self._collapsed,
-                               self._on_group_toggle)
-        for m in markers:
-            grp.add(self._row(m))
-        self._layout.addWidget(grp)
+    def _sync_section(self, title, section, old):
+        """Sync one section (its time-sorted markers) and return its group: the
+        most recent markers up to the section's limit, each reusing its card from
+        `old` (mid -> (card, signature), popped) while the signature matches, then a
+        'Show N older…' button when markers are left out."""
+        shown = section[-self._limit.get(title, self._cap):]
+        widgets = []
+        for m in shown:
+            sig = self._signature(m)
+            prev = old.pop(m.id, None)
+            if prev is not None and prev[1] == sig:
+                card = prev[0]
+            else:
+                if prev is not None:
+                    _dispose_widget(prev[0])
+                card = self._row(m)
+            self._cards[m.id] = (card, sig)
+            widgets.append(card)
+        hidden = len(section) - len(shown)
+        if hidden:
+            widgets.append(self._more_button(title, hidden))
+        else:
+            self._drop_more(title)
+        grp = self._groups.get(title)
+        if grp is None:
+            grp = self._groups[title] = CollapsibleGroup(
+                title, len(section), title in self._collapsed, self._on_group_toggle)
+        else:
+            grp.set_count(len(section))
+        if not _same_widgets(widgets, self._order.get(title)):   # reorder on change only
+            grp.set_widgets(widgets)
+            self._order[title] = widgets
+        return grp
+
+    def _more_button(self, title, hidden):
+        b = self._more.get(title)
+        if b is None:
+            b = self._more[title] = QToolButton()
+            b.setCursor(Qt.PointingHandCursor)
+            b.setStyleSheet(
+                "QToolButton { color:#8b95a4; font-size:11px; border:none;"
+                " padding:3px 4px; } QToolButton:hover { color:#c7d0db; }")
+            b.clicked.connect(lambda _=False, t=title: self._show_older(t))
+        b.setText(f"Show {hidden} older…")
+        return b
+
+    def _drop_more(self, title):
+        b = self._more.pop(title, None)
+        if b is not None:
+            _dispose_widget(b)
+
+    def _show_older(self, title):
+        """'Show N older…': this section shows another _cap cards."""
+        self._limit[title] = self._limit.get(title, self._cap) + self._cap
+        self._sync()
+
+    def _signature(self, m):
+        """What _row renders from the marker. A card is reused while this is
+        unchanged, so every marker field _row shows must be in here."""
+        return (m.label, m.color, m.t, m.t_end, m.comment, m.kind, m.is_region,
+                self._info_text(m), self._thumb_path(m))
+
+    def _info_text(self, m):
+        if m.is_region:
+            return (f"{self.clock.rel(m.t):.0f}–{self.clock.rel(m.t_end):.0f}s "
+                    f"· {m.duration:.0f}s")
+        return f"t={self.clock.rel(m.t):.1f}s"
 
     def _on_group_toggle(self, title, collapsed):
         (self._collapsed.add if collapsed else self._collapsed.discard)(title)
 
-    def _media_thumb(self, m):
-        """A 44 px-high thumbnail for a media tag whose file is on this machine
-        (None otherwise — the 🖼 button then reports 'file on another box').
-        Cached per path: _rebuild redraws every row on each markers change, and
-        re-reading every photo from disk each time would not scale."""
+    def _media_path(self, m):
+        """A media tag's file path per media_resolver, or None."""
         if m.kind != "media" or self._media_resolver is None:
             return None
         try:
-            path = self._media_resolver(m)
+            return self._media_resolver(m) or None
         except Exception:                                # noqa: BLE001
             return None
-        if not path:
-            return None
+
+    def _thumb_path(self, m):
+        """The path of the thumbnail _row shows for m, or None when it shows none.
+        In the signature, so a photo that becomes loadable gets a new card."""
+        path = self._media_path(m)
+        return path if path is not None and self._load_thumb(path) is not None else None
+
+    def _media_thumb(self, m):
+        """A 44 px-high thumbnail for a media tag whose file is on this machine
+        (None otherwise — the 🖼 button then reports 'file on another box')."""
+        path = self._media_path(m)
+        return None if path is None else self._load_thumb(path)
+
+    def _load_thumb(self, path):
+        """Cached per path: every sync asks for the shown media tags' thumbnails
+        (the card signature carries the path), and re-reading every photo from disk
+        each time would not scale. A file that does not load is not cached."""
         pm = self._thumbs.get(path)
         if pm is None:
             src = QPixmap(path)
@@ -1560,11 +1876,7 @@ class EventsPanel(QWidget):
         dot.setStyleSheet(f"background:{m.color}; border-radius:5px;")
         name = QLabel(("◧ " if is_rec else "") + m.label)
         name.setStyleSheet("font-weight:700;")
-        if is_rec:
-            info = QLabel(f"{self.clock.rel(m.t):.0f}–{self.clock.rel(m.t_end):.0f}s "
-                          f"· {m.duration:.0f}s")
-        else:
-            info = QLabel(f"t={self.clock.rel(m.t):.1f}s")
+        info = QLabel(self._info_text(m))
         info.setStyleSheet("color:#7f8a99; font-size:10px;")
         top.addWidget(dot)
         top.addWidget(name)
@@ -1784,7 +2096,13 @@ class _ROIEditor(QWidget):
 
 
 class ImageConfigDialog(QDialog):
-    """Add/edit OCR text-detection sources on one image (camera) display sink."""
+    """Add/edit OCR text-detection sources on one image (camera) display sink.
+
+    Its preview (Test read, the Live tick, a redrawn ROI) reads off the GUI thread:
+    the ROI is cropped on the GUI thread and read by the preview detector in the
+    dialog's own one-thread pool, at most one read in flight. A request while one
+    runs marks the preview dirty; ``_refresh_frame`` shows a finished read and then
+    requests the dirty one."""
 
     def __init__(self, dashboard: Dashboard, sink_key: str, parent=None):
         super().__init__(parent)
@@ -1808,10 +2126,21 @@ class ImageConfigDialog(QDialog):
         root.addLayout(self._build_form(), 2)
 
         self._selected_did = None
+        # the preview's OCR (1-2 s a read, plus the model's first load) runs here
+        self._preview_pool = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="fd-ocr-preview")
+        self._preview_fut = None           # the read in flight (None: idle)
+        self._preview_det = None           # the detector it reads with
+        self._preview_dirty = False        # asked again while it ran
+        # a drawn ROI previews once it settles, not on every redraw
+        self._roi_debounce = QTimer(self)
+        self._roi_debounce.setSingleShot(True)
+        self._roi_debounce.setInterval(250)
+        self._roi_debounce.timeout.connect(self._request_preview)
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._refresh_frame)
         self._timer.start(150)
-        self.editor.roi_changed.connect(lambda: self._test_read())
+        self.editor.roi_changed.connect(lambda: self._roi_debounce.start())
         self._reload_list()
 
     # -- form ----------------------------------------------------------------
@@ -1851,6 +2180,15 @@ class ImageConfigDialog(QDialog):
         form.addRow("Type", self._pair(self._type, self._fail, 1, 1))
         self._whitelist = QLineEdit(WHITELIST_PRESETS["float"])
         form.addRow("Whitelist", self._whitelist)
+        self._decimal = QComboBox()               # numeric types only (_on_type)
+        for val, label in DECIMAL_LABELS:
+            self._decimal.addItem(label, val)
+        form.addRow("Decimal", self._decimal)
+        self._min_conf = self._spin(0.0, 1.0, 0.7, step=0.05, decimals=2)
+        self._min_conf.setToolTip(
+            "Refuse a read the engine scores below this (status 1). Tesseract "
+            "reports no score, so it is not applied there.")
+        form.addRow("Min confidence", self._min_conf)
 
         # preprocessing
         self._invert = QCheckBox("Invert")
@@ -1920,7 +2258,7 @@ class ImageConfigDialog(QDialog):
 
         row = QHBoxLayout()
         test = QPushButton("Test read")
-        test.clicked.connect(lambda: self._test_read())
+        test.clicked.connect(lambda: self._request_preview())
         self._add_btn = QPushButton("Add detection")
         self._add_btn.clicked.connect(self._add)
         row.addWidget(test)
@@ -1958,18 +2296,21 @@ class ImageConfigDialog(QDialog):
 
     # -- behaviour -----------------------------------------------------------
     def _on_type(self):
-        preset = WHITELIST_PRESETS.get(self._type.currentData(), "")
-        self._whitelist.setText(preset)
+        kind = self._type.currentData()
+        self._whitelist.setText(WHITELIST_PRESETS.get(kind, ""))
+        self._decimal.setEnabled(kind in ("float", "int"))
 
     def _refresh_frame(self):
         if self.panel is not None:
             self.editor.set_frame(getattr(self.panel, "_last_img", None))
-        # live preview: re-OCR every ~3rd tick (~450 ms) so the value tracks
+        self._collect_preview()
+        # live preview: request a read every ~3rd tick (~450 ms) so the value
+        # tracks; with a read still running this only marks the preview dirty
         self._preview_tick = getattr(self, "_preview_tick", 0) + 1
         if (getattr(self, "_live", None) is not None and self._live.isChecked()
                 and self.editor.current_roi() is not None
                 and self._preview_tick % 3 == 0):
-            self._test_read()
+            self._request_preview()
 
     @staticmethod
     def _opt_float(le):
@@ -1987,6 +2328,8 @@ class ImageConfigDialog(QDialog):
             parse_as=self._type.currentData(),
             on_fail=self._fail.currentData(),
             whitelist=self._whitelist.text(),
+            decimal=self._decimal.currentData(),
+            min_conf=self._min_conf.value(),
             invert=self._invert.isChecked(),
             threshold=self._thresh.isChecked(),
             adaptive=self._adaptive.isChecked(),
@@ -2006,25 +2349,61 @@ class ImageConfigDialog(QDialog):
         return Detector(id="_preview", sink_key=self.sink_key,
                         roi=self.editor.current_roi() or (0, 0, 1, 1), **cfg)
 
-    def _test_read(self):
+    def _request_preview(self):
+        """Start a preview read of the ROI on the current frame, off the GUI thread
+        (the Test button, the Live tick and a settled ROI all come here). With a
+        read in flight it only marks the preview dirty. The ROI is cropped here
+        (the frame is the GUI's) and read whole by the detector's own read path,
+        the runner's."""
         roi = self.editor.current_roi()
         img = getattr(self.panel, "_last_img", None)
         if roi is None or img is None or img.isNull():
             self._result.setText("draw a box over a live frame first")
             return
+        if self._preview_fut is not None:
+            self._preview_dirty = True
+            return
+        rect = QRect(*(int(v) for v in roi)).intersected(img.rect())
+        if rect.isEmpty():
+            self._result.setText("draw a box over a live frame first")
+            return
         det = self._current_detector()
-        rgb = qimage_to_rgb(img)
-        text, dbg = get_engine(det.engine).read(det.crop(rgb), det)
-        det.last_text = text
-        value, status = det._finalize(*det._parse_raw(text))
+        det.roi = (0, 0, rect.width(), rect.height())
+        crop = qimage_to_rgb(img.copy(rect))
+        self._preview_det = det
+        self._preview_fut = self._preview_pool.submit(det.read, crop)
+
+    def _collect_preview(self):
+        """Show the preview read once it has finished (a failed read as 'preview
+        failed'), then request the next one if it was asked for meanwhile."""
+        fut = self._preview_fut
+        if fut is None or not fut.done():
+            return
+        det, self._preview_fut, self._preview_det = self._preview_det, None, None
+        try:
+            value, text, status = fut.result()
+        except Exception as e:
+            self._result.setText(f"preview failed: {str(e) or type(e).__name__}")
+        else:
+            self._show_preview(det, value, text, status)
+        if self._preview_dirty:
+            self._preview_dirty = False
+            self._request_preview()
+
+    def _show_preview(self, det, value, text, status):
+        dbg = det.last_debug
         if dbg is not None and dbg.ndim == 2:        # show what the engine sees
             h, w = dbg.shape
             qimg = QImage(dbg.tobytes(), w, h, w, QImage.Format.Format_Grayscale8)
             self._preview.setPixmap(QPixmap.fromImage(qimg).scaled(
                 self._preview.width(), self._preview.height(),
                 Qt.KeepAspectRatio, Qt.SmoothTransformation))
-        self._result.setText(
-            f"“{text}”  →  {value}" + ("  (parse failed)" if status else ""))
+        conf = "" if det.last_conf is None else f"  conf {det.last_conf:.2f}"
+        if det.last_reason:
+            note = f"  (refused: {det.last_reason})"
+        else:
+            note = "  (outside accept range)" if status else ""
+        self._result.setText(f"“{text}”{conf}  →  {value}" + note)
 
     def _add(self):
         roi = self.editor.current_roi()
@@ -2050,6 +2429,8 @@ class ImageConfigDialog(QDialog):
         self._type.setCurrentIndex(max(0, self._type.findData(det.parse_as)))
         self._fail.setCurrentIndex(max(0, self._fail.findData(det.on_fail)))
         self._whitelist.setText(det.whitelist)
+        self._decimal.setCurrentIndex(max(0, self._decimal.findData(det.decimal)))
+        self._min_conf.setValue(det.min_conf)
         self._invert.setChecked(det.invert)
         self._thresh.setChecked(det.threshold)
         self._adaptive.setChecked(det.adaptive)
@@ -2106,6 +2487,9 @@ class ImageConfigDialog(QDialog):
 
     def closeEvent(self, event):  # noqa: N802
         self._timer.stop()
+        self._roi_debounce.stop()
+        # a read in flight finishes on its own; nothing waits for it or shows it
+        self._preview_pool.shutdown(wait=False, cancel_futures=True)
         super().closeEvent(event)
 
 

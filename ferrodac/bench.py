@@ -6,6 +6,9 @@ runs (`resolver.query`/`read_raw`/`read_raw_trace`, `PlaybackSource.read_window`
 measured, not guessed. Reused by the in-app Benchmark dialog (faithful, in-process)
 and a pytest-benchmark suite (regression tracking, no GUI noise). Qt-free.
 
+`flush_cost` measures what one StoreWriter flush of one source costs the store:
+its wall time, and the bytes it writes to disk against the bytes it stores.
+
 A benchmark != a profile: this says HOW LONG a path takes at size N; when one is
 slow, py-spy/scalene say WHERE the time goes inside it.
 """
@@ -23,6 +26,7 @@ from .core.bus import Bus
 from .core.history import HistoryBuffer
 from .store import (PlaybackSource, RamTier, Resolver, ZarrStore,  # noqa: F401
                     export_window)
+from .store import zarrstore as _zarrstore
 
 SCALAR_SIZES = (10_000, 100_000, 1_000_000)     # samples PER source
 TRACE_SIZES = (200, 1_000, 5_000)               # scans
@@ -172,6 +176,101 @@ def write_scenarios(tmp, rounds=3, on_progress=None, cancel=None) -> list:
         if _tick(on_progress, out, cancel):
             return out
     return out
+
+
+def _files(root) -> dict:
+    """{relative path: (inode, size, mtime_ns)} of every file under ``root``."""
+    out = {}
+    for d, _, names in os.walk(root):
+        for nm in names:
+            p = os.path.join(d, nm)
+            try:
+                s = os.stat(p)
+            except FileNotFoundError:            # removed between listing and stat
+                continue
+            out[os.path.relpath(p, root)] = (s.st_ino, s.st_size, s.st_mtime_ns)
+    return out
+
+
+def _written(before, after) -> tuple:
+    """(bytes, files) written between two _files snapshots. A file that is new
+    or REPLACED (another inode: zarr's local store writes a temp file and
+    renames it over the old one) counts its whole size; a file changed in place
+    (same inode) counts only its growth, i.e. an append. So a file rewritten
+    twice between the snapshots counts once, and an in-place rewrite that keeps
+    the size counts 0 bytes: take snapshots around ONE flush."""
+    nbytes = nfiles = 0
+    for p, (ino, size, mt) in after.items():
+        old = before.get(p)
+        if old is None or old[0] != ino:
+            nbytes += size
+            nfiles += 1
+        elif old[1:] != (size, mt):
+            nbytes += max(0, size - old[1])
+            nfiles += 1
+    return nbytes, nfiles
+
+
+def flush_cost(path, rate_hz=10.0, interval=2.0, flushes=None, seed=0) -> dict:
+    """What ONE scalar source costs the store per StoreWriter flush, measured.
+
+    Creates a NEW store at ``path`` and appends ``flushes`` batches of
+    rate_hz*interval samples (the batch a source flushes every ``interval``
+    seconds) to one growing epoch, as the writer does. Default ``flushes``: one
+    raw-chunk cycle, so the averages cover the tail chunk from empty to full.
+    The first flush (it creates the groups and arrays) is excluded. Returns the
+    inputs (rate_hz, interval_s, samples_per_flush, flushes) and:
+
+    flush_ms_median/p90/mean   wall time of one ZarrStore.append
+    written_b_per_flush        bytes written to disk per flush (_written)
+    files_per_flush            files (re)written per flush
+    written_b_per_sample       written_b_per_flush / samples_per_flush
+    stored_b_per_sample        growth of the store on disk per sample
+    amplification              bytes written / bytes the store grew by
+    max_sources                interval / mean flush time: at most how many
+                               such sources one writer thread can keep flushed
+
+    Bytes are read off the store directory between flushes (untimed), so the
+    numbers hold for any write path that keeps the store a directory of files.
+    Needs a filesystem with inode numbers (ext4, tmpfs, APFS, NTFS)."""
+    per = max(1, int(round(rate_hz * interval)))
+    flushes = -(-_zarrstore._CHUNK // per) if flushes is None else int(flushes)
+    if flushes < 1:
+        raise ValueError(f"flush_cost needs flushes >= 1, got {flushes}")
+    st = ZarrStore(path)
+    src = "dev/a"
+    st.add_source(src, name=src, unit="mbar")
+    rng = np.random.default_rng(seed)
+    total = per * (flushes + 1)
+    t = _T0 + np.arange(total) * (interval / per)
+    v = (100.0 + np.cumsum(rng.standard_normal(total)) * 0.01).astype("f8")
+    st.append(src, t[:per], v[:per])             # creates the epoch: not measured
+    snap = _files(path)
+    first = sum(s[1] for s in snap.values())
+    ms, nbytes, nfiles = [], [], []
+    for i in range(1, flushes + 1):
+        a = time.perf_counter()
+        st.append(src, t[i * per:(i + 1) * per], v[i * per:(i + 1) * per])
+        ms.append((time.perf_counter() - a) * 1000.0)
+        after = _files(path)
+        b, f = _written(snap, after)
+        nbytes.append(b)
+        nfiles.append(f)
+        snap = after
+    grown = sum(s[1] for s in snap.values()) - first
+    wpf = statistics.mean(nbytes)
+    mean_ms = statistics.mean(ms)
+    return {"rate_hz": float(rate_hz), "interval_s": float(interval),
+            "samples_per_flush": per, "flushes": len(ms),
+            "flush_ms_median": statistics.median(ms),
+            "flush_ms_p90": float(np.percentile(ms, 90)),
+            "flush_ms_mean": mean_ms,
+            "written_b_per_flush": wpf,
+            "files_per_flush": statistics.mean(nfiles),
+            "written_b_per_sample": wpf / per,
+            "stored_b_per_sample": grown / (per * len(ms)),
+            "amplification": sum(nbytes) / grown if grown > 0 else float("inf"),
+            "max_sources": (interval * 1000.0 / mean_ms) if mean_ms > 0 else float("inf")}
 
 
 def _tick(on_progress, out, cancel=None) -> bool:

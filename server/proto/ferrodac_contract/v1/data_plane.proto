@@ -238,6 +238,10 @@ message Command {
     string text = 6;
     bool trigger = 7;            // for ACTION sinks
   }
+  // How long the hub waits for this command's Ack (ms). The agent drops a command it
+  // could not start in time (Ack ok=false, "NOT applied") rather than apply it after
+  // the hub has given up on it. 0 (an older hub) = the agent's default.
+  uint32 ttl_ms = 8;
 }
 
 message OptionSet {
@@ -256,6 +260,7 @@ message Configure {
     double rate_hz = 4;
     string rename = 5;
   }
+  uint32 ttl_ms = 6;             // the hub's Ack timeout (ms) — as Command.ttl_ms
 }
 
 // Remote device addition: hub -> agent, "onboard this available device of yours".
@@ -264,6 +269,7 @@ message Configure {
 message AddDevice {
   string request_id = 1;
   string instance_id = 2;
+  uint32 ttl_ms = 3;             // the hub's Ack timeout (ms) — as Command.ttl_ms
 }
 
 // Remote device removal: hub -> agent, "retire this active device of yours". The reverse
@@ -273,6 +279,7 @@ message AddDevice {
 message RemoveDevice {
   string request_id = 1;
   string instance_id = 2;
+  uint32 ttl_ms = 3;             // the hub's Ack timeout (ms) — as Command.ttl_ms
 }
 
 // Up the Session stream (agent -> hub).
@@ -688,7 +695,10 @@ message DocLeave { string doc_id = 1; }
 message DocUpdate {
   string doc_id = 1;
   bytes update = 2;              // opaque Yjs update — the hub never parses it
-  bool compaction = 3;          // leader-only: replace the baseline, clear the log
+  // A full-state checkpoint. From the room's leader or seeder it becomes the persisted
+  // baseline and trims the log to the peers' recent updates (the compacting member's
+  // own entries are dropped); any other member's compaction is dropped.
+  bool compaction = 3;
 }
 
 message DocAwareness {
@@ -749,6 +759,9 @@ service Docs {
 //        truth); PushChunk = append an epoch's unsynced tail.
 //    * READ (client -> hub): the hub as a resolver TIER — GetCoverage / Query
 //        (decimated, display) / ReadRaw (full-res, replay & analysis).
+//        A store failure in any of them aborts INTERNAL (never an empty success,
+//        which a reader would take for "no data"); an unknown source, or a hub
+//        without a store, answers empty.
 // --------------------------------------------------------------------------- //
 
 // -- sync (write) --
@@ -766,6 +779,11 @@ message Chunk {
   repeated double x = 7;         // trace: swept axis (length m)
   int32 m = 8;                   // trace bins (0 = scalar)
   string token = 9;
+  // Row offset the chunk was read from. Set: the hub appends it only when its
+  // epoch holds exactly `start` rows, else ABORTED (detail "... epoch holds N").
+  // Unset (an old client): the chunk must start strictly after the epoch's last
+  // time, else INVALID_ARGUMENT. A refused chunk is never appended.
+  optional int64 start = 10;
 }
 message ChunkAck { int64 n = 1; } // the epoch's new length on the hub
 
@@ -778,16 +796,34 @@ message QueryRequest {
   string token = 5;
 }
 message Series { repeated double x = 1; repeated double y = 2; }  // decimated envelope
-message RawRequest { string source = 1; double t0 = 2; double t1 = 3; string token = 4; }
-message RawScalar { repeated double t = 1; repeated double v = 2; }
+// Full-res reads are BOUNDED: the hub counts the window first and never builds a
+// response over a cap. Both bounds [t0, t1] are inclusive.
+message RawRequest {
+  string source = 1; double t0 = 2; double t1 = 3; string token = 4;
+  // The most values the caller accepts in one response (a scalar read: samples;
+  // a trace read: scans x bins). > 0 (a paging client): a window holding more
+  // comes back with NO data and total_values set, and the caller splits it.
+  // 0 (an old client): the hub's own cap applies, and a window over it aborts
+  // RESOURCE_EXHAUSTED before anything is read.
+  int64 max_values = 5;
+}
+message RawScalar {
+  repeated double t = 1; repeated double v = 2;
+  int64 total_values = 3;        // samples in the window (see RawRequest.max_values)
+}
 // full-res TRACE read: per-epoch blocks (the swept axis differs per epoch)
 message TraceBlock {
   repeated double t = 1;         // scan timestamps (length k)
   repeated double y = 2;         // flattened [k x m] row-major intensities
   repeated double x = 3;         // swept axis for this block (length m)
   int32 m = 4;                   // bins per scan
+  string epoch = 5;              // the hub epoch the scans come from ("" = an old hub):
+  //                                a paging client re-joins one epoch's pages by it
 }
-message RawTrace { repeated TraceBlock blocks = 1; }
+message RawTrace {
+  repeated TraceBlock blocks = 1;
+  int64 total_values = 2;        // scans x bins in the window (see RawRequest.max_values)
+}
 
 message SourcesRequest { string token = 1; }
 message SourceInfo { string key = 1; string name = 2; string unit = 3; string dtype = 4; }

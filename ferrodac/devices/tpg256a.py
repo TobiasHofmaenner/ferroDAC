@@ -27,6 +27,7 @@ from typing import Optional, Sequence
 
 from ..core.base import BaseDevice
 from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_connect import TruncatedLine, read_line
 from .uncertainty_specs import gauge_uncertainty
 from ..core.device import (
     Interface,
@@ -91,7 +92,10 @@ class ProbeResult:
     unit: str = "mbar"
     firmware: str = ""
     states: list = field(default_factory=list)   # on/off per channel (0/1/2)
-    serial: str = ""       # USB serial number (port-independent identity)
+    serial: str = ""       # USB serial number (port-independent identity; every port
+    #                        of a multi-port adapter reports the adapter's)
+    usb_interface: str = ""  # USB interface of the port ('' when unknown): tells
+    #                          the ports of a multi-port adapter apart (_hardware_ident)
 
 
 # --------------------------------------------------------------------------- #
@@ -112,8 +116,12 @@ class _Link:
             pass
         self.ser.write(mnemonic.encode("ascii") + CR + LF)
         self.ser.flush()
+        try:
+            resp = read_line(self.ser, LF)
+        except TruncatedLine as exc:       # cut by the read timeout: no complete ACK/NAK
+            raise ProtocolError(f"truncated reply to {mnemonic!r}: {exc.fragment!r}") from exc
         # strip stray CR/LF/NUL the line may carry from a prior partial exchange
-        resp = self.ser.read_until(expected=LF).lstrip(b"\r\n\x00")
+        resp = resp.lstrip(b"\r\n\x00")
         if not resp:
             raise ProtocolError(f"no response to {mnemonic!r}")
         if resp[:1] == ACK:
@@ -125,7 +133,10 @@ class _Link:
     def _enquire(self) -> str:
         self.ser.write(ENQ)
         self.ser.flush()
-        line = self.ser.read_until(expected=LF)
+        try:
+            line = read_line(self.ser, LF)
+        except TruncatedLine as exc:       # '0,1.2345E-0' must never parse as a reading
+            raise ProtocolError(f"truncated data line after ENQ: {exc.fragment!r}") from exc
         if not line:
             raise ProtocolError("no data after ENQ")
         return line.decode("ascii", "replace").strip("\r\n \t")
@@ -135,7 +146,8 @@ class _Link:
         return self._enquire()
 
     def read_pressure(self, channel: int, attempts: int = 3) -> tuple[int, float]:
-        """Read one channel, retrying transient serial-framing glitches."""
+        """Read one channel, retrying transient serial-framing glitches (a NAK, silence, a
+        truncated line, an unparseable reply); ``ProtocolError`` once all attempts fail."""
         last = None
         for _ in range(attempts):
             try:
@@ -207,6 +219,26 @@ def _gauges_from_idents(idents: Sequence[str]) -> list:
             switch = any(norm.upper().startswith(s) for s in SWITCHABLE)
             gauges.append(GaugeInfo(i, norm, True, label, switch))
     return gauges
+
+
+def _usb_interface(location) -> str:
+    """The USB interface number in a pyserial port location ('1-1.2:1.1' on Linux,
+    '1-1.2:x.1' on Windows: '1'); '' when the location names none."""
+    if not location or ":" not in location:
+        return ""
+    return location.rsplit(":", 1)[1].split(".")[-1]
+
+
+def _hardware_ident(probe: ProbeResult) -> str:
+    """The instrument part of the hardware id: the USB serial, else the port. Every
+    port of a multi-port adapter (FT2232/FT4232 on Linux) reports the adapter's
+    serial, so a port on a non-zero USB interface adds ':if<n>'; interface 0 and a
+    port without one keep the plain serial, the id earlier versions built."""
+    if not probe.serial:
+        return probe.port
+    if probe.usb_interface in ("", "0"):
+        return probe.serial
+    return f"{probe.serial}:if{probe.usb_interface}"
 
 
 def list_ports() -> list[str]:
@@ -296,7 +328,7 @@ class TPG256ADevice(BaseDevice):
             rate=RateControl(mode=RateMode.SETTABLE, native_hz=2.0,
                              default_hz=1.0, min_hz=0.1, max_hz=5.0),
             primary_source=sources[0].id if sources else None,
-            hardware_id=f"TPG256A:{probe.serial or probe.port}",
+            hardware_id=f"TPG256A:{_hardware_ident(probe)}",
             model="Pfeiffer MaxiGauge TPG 256 A",
         )
         self._unit = probe.unit
@@ -309,8 +341,9 @@ class TPG256ADevice(BaseDevice):
     def discover(cls):
         if not HAVE_SERIAL:
             return []
-        serials = {p.device: (p.serial_number or "")
-                   for p in serial.tools.list_ports.comports()}
+        ports = serial.tools.list_ports.comports()
+        serials = {p.device: (p.serial_number or "") for p in ports}
+        ifaces = {p.device: _usb_interface(getattr(p, "location", None)) for p in ports}
         present = set(serials)
         with cls._cls_lock:
             for p in [p for p in cls._cache if p not in present]:
@@ -321,6 +354,7 @@ class TPG256ADevice(BaseDevice):
             res = probe_port(p)                 # slow work outside the lock
             if res is not None:
                 res.serial = serials.get(p, "")
+                res.usb_interface = ifaces.get(p, "")
             with cls._cls_lock:
                 if p not in cls._active_ports:
                     cls._cache[p] = res

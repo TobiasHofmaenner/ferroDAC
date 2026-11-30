@@ -14,6 +14,8 @@ from __future__ import annotations
 import enum
 import time as _time
 
+import numpy as np
+
 from ..core.bus import Bus
 from ..core.reading import Reading
 from ..core.trace import Trace
@@ -56,6 +58,15 @@ class TimeContext:
         return (self.head - self.width, self.head)   # fixed-width sliding
 
     @property
+    def window_width(self) -> float:
+        """Width of the current `window` (back..front). In grow mode that is the
+        anchored span, not `width`; a collapsed window (<= 1e-3, e.g. the grow
+        anchor sitting at the head) falls back to `width`."""
+        t0, t1 = self.window
+        w = t1 - t0
+        return w if w > 1e-3 else self.width
+
+    @property
     def mode(self) -> Mode:
         """The named display state (DESIGN §22 I-8). The one derivation."""
         if self.following:
@@ -81,13 +92,29 @@ class TimeContext:
         self._notify()
 
     def park(self, head: float):
-        # a head jump (scrub/step/calendar) is discontinuous navigation: stop
-        # live-follow AND playback so the controller reloads cleanly at the new
-        # spot. The head can never be in the future — clamp to now.
+        # a head-only jump is discontinuous navigation: stop live-follow AND
+        # playback so the controller reloads cleanly at the new spot. The head can
+        # never be in the future — clamp to now. In grow mode this moves only the
+        # FRONT edge (the anchor stays): right for a front-edge drag, wrong for a
+        # step/seek — those use `shift_to`, which translates the whole window.
         self.following = self.playing = False
         self.head = min(float(head), self._now())
         self.nav += 1
         self._notify()
+
+    def shift_to(self, head: float):
+        """Translate the window so its front lands on `head`, keeping its current
+        width (`window_width`) — the step/seek jump. The front is clamped to now
+        first, so the width survives the clamp. In slide mode this is exactly
+        `park(head)`; in grow mode the anchor moves with the head, so jumping into
+        the past no longer collapses the window onto the old anchor. Navigation
+        like `park` (stops motion, bumps nav)."""
+        h = min(float(head), self._now())
+        if not self.grow:
+            self.park(h)
+            return
+        w = self.window_width
+        self.park_window(h - w, h)
 
     def park_window(self, t0: float, t1: float):
         """Jump the window to cover exactly [t0, t1] (back..front) and stop motion.
@@ -190,25 +217,61 @@ class TimeContext:
             self._notify()
 
 
+class _Run:
+    """One time-ordered run of a source's full-res raw, held as the store's compact
+    arrays until the merge turns a slice of it into Readings: a scalar read (t, v),
+    or ONE trace block (times, Y, x) — a trace source contributes a run per block,
+    since its blocks may overlap in time. A run whose times are not already
+    ascending is put in order once (stable, so equal times keep their position)."""
+
+    __slots__ = ("dev", "src", "t", "v", "Y", "x", "perm", "pos")
+
+    def __init__(self, dev, src, t, v=None, Y=None, x=None):
+        t = np.asarray(t, dtype="f8")
+        perm = None
+        if len(t) > 1 and not np.all(t[1:] >= t[:-1]):
+            perm = np.argsort(t, kind="stable")
+            t = t[perm]
+        self.dev, self.src = dev, src
+        self.t, self.Y, self.x = t, Y, x
+        self.v = None if v is None else np.asarray(v)
+        self.perm = perm                             # sorted position -> stored row
+        self.pos = 0                                 # next sorted position to merge
+
+    def readings(self, lo: int, hi: int) -> list:
+        """The Readings of sorted positions [lo, hi)."""
+        ts = self.t[lo:hi].tolist()
+        rows = range(lo, hi) if self.perm is None else self.perm[lo:hi]
+        if self.Y is not None:                       # 2-D scans → Trace readings
+            dev, src, x, Y = self.dev, self.src, self.x, self.Y
+            return [Reading(dev, src, t, Trace(x=x, y=Y[j]))
+                    for t, j in zip(ts, rows, strict=True)]
+        vs = np.asarray(self.v[lo:hi] if self.perm is None else self.v[rows],
+                        dtype="f8").tolist()
+        dev, src = self.dev, self.src
+        return [Reading(dev, src, t, v) for t, v in zip(ts, vs, strict=True)]
+
+
 class PlaybackSource:
     """Streams the full-resolution raw of a window through a Bus, in time order
-    and in chunks, so subscribed processors/sinks re-experience it."""
+    and in chunks, so subscribed processors/sinks re-experience it. The read keeps
+    each source's samples as the store's arrays; a lazy k-way merge builds the
+    Readings one chunk at a time, so a long window never exists as one Python
+    object per sample."""
 
     def __init__(self, store, bus, chunk: int = 20000):
         self.store = store
         self.bus = bus
         self.chunk = chunk
 
-    def read_window(self, sources, t0, t1, on_progress=None, should_stop=None,
-                    local_only=False) -> list:
-        """Read full-res raw for `sources` over [t0,t1] and return the Readings in
-        global time order — the READ half of `stream`, with no emit. Also used to
-        backfill a freshly-routed source into one panel (Dashboard route) without
-        touching the shared bus. `on_progress` covers the read as its first half.
-        `local_only` forwards to the store so a GUI-thread per-tick caller never
-        waits on the hub socket (§21.2)."""
+    def _read_runs(self, sources, t0, t1, on_progress=None, should_stop=None,
+                   local_only=False) -> list:
+        """The READ half: full-res raw for `sources` over [t0,t1] as time-ordered
+        `_Run`s in source order (a trace source's blocks in their order), or []
+        when `should_stop()` turns true between sources. `on_progress` covers the
+        read as the first half of the load."""
         srcs = list(sources)
-        rows: list = []
+        runs: list = []
         for i, sid in enumerate(srcs):
             if should_stop is not None and should_stop():
                 return []
@@ -216,26 +279,66 @@ class PlaybackSource:
             if self._is_trace(sid):                  # 2-D scans → Trace readings
                 for times, Y, x in self.store.read_raw_trace(sid, t0, t1,
                                                              local_only=local_only):
-                    rows.extend(
-                        (float(times[j]),
-                         Reading(dev, src, float(times[j]), Trace(x=x, y=Y[j])))
-                        for j in range(len(times)))
+                    if len(times):
+                        runs.append(_Run(dev, src, times, Y=Y, x=x))
             else:
                 t, v = self.store.read_raw(sid, t0, t1, local_only=local_only)  # scalars
                 if len(t):
-                    rows.extend((float(t[j]), Reading(dev, src, float(t[j]), float(v[j])))
-                                for j in range(len(t)))
+                    runs.append(_Run(dev, src, t, v=v))
             if on_progress:
                 on_progress(0.5 * (i + 1) / max(1, len(srcs)))   # read = first half
-        rows.sort(key=lambda r: r[0])                # global time order
-        return [rd for _, rd in rows]
+        return runs
+
+    def _merge(self, runs):
+        """Yield the runs' Readings in GLOBAL time order, lazily: one round of about
+        `chunk` samples at a time. Each round cuts at the chunk-th earliest pending
+        time among the runs' next `chunk` samples and takes every sample at or
+        before the cut from every run — so all that remains is later, and the
+        Readings in flight stay ~one chunk however long the window. Equal times
+        come out in run order (source order, then a trace's block order), then by
+        position: exactly the order one stable sort of the whole window gave."""
+        size = max(1, int(self.chunk))
+        live = [r for r in runs if len(r.t)]
+        while live:
+            heads = [r.t[r.pos:r.pos + size] for r in live]
+            pending = np.concatenate(heads) if len(heads) > 1 else heads[0]
+            k = min(size, len(pending))
+            cut = np.partition(pending, k - 1)[k - 1]
+            parts = []
+            for r in live:
+                hi = r.pos + int(np.searchsorted(r.t[r.pos:], cut, side="right"))
+                if hi > r.pos:
+                    parts.append((r, r.pos, hi))
+                    r.pos = hi
+            live = [r for r in live if r.pos < len(r.t)]
+            if len(parts) == 1:
+                r, lo, hi = parts[0]
+                yield from r.readings(lo, hi)
+                continue
+            built = [rd for r, lo, hi in parts for rd in r.readings(lo, hi)]
+            order = np.argsort(np.concatenate([r.t[lo:hi] for r, lo, hi in parts]),
+                               kind="stable")       # ties: run order, then position
+            for i in order.tolist():
+                yield built[i]
+
+    def read_window(self, sources, t0, t1, on_progress=None, should_stop=None,
+                    local_only=False) -> list:
+        """Read full-res raw for `sources` over [t0,t1] and return ALL its Readings
+        in global time order — `stream`'s read + merge, materialized, with no emit.
+        For a bounded read: backfilling a freshly-routed source into one panel
+        (Dashboard route) without touching the shared bus. `on_progress` covers the
+        read as its first half. `local_only` forwards to the store so a GUI-thread
+        per-tick caller never waits on the hub socket (§21.2)."""
+        return list(self._merge(self._read_runs(sources, t0, t1, on_progress,
+                                                should_stop, local_only)))
 
     def stream(self, sources, t0, t1, on_progress=None, should_stop=None,
                pump=None, local_only=False) -> int:
         """Read full-res raw for `sources` over [t0,t1], merge by time, and emit
         through the bus in time-ordered chunks. Returns the number of readings
         emitted. `on_progress(frac)` (0..1) reports the load: the read phase is
-        the first half, the emit phase the second.
+        the first half, the emit phase the second. Readings are built a chunk at
+        a time by the lazy merge, never for the whole window up front.
 
         `should_stop()` is polled between sources and chunks so a superseded
         re-stream (park twice, or go-live mid-load) bails out promptly.
@@ -245,14 +348,15 @@ class PlaybackSource:
         run on a worker thread — DESIGN §21.3 — while panels stay GUI-only). When
         None (headless/tests/server) it falls back to the synchronous in-caller
         drain, so behaviour is byte-identical to before."""
-        rows = self.read_window(sources, t0, t1, on_progress=on_progress,
-                                should_stop=should_stop, local_only=local_only)
-        if not rows:
+        runs = self._read_runs(sources, t0, t1, on_progress=on_progress,
+                               should_stop=should_stop, local_only=local_only)
+        total = sum(len(r.t) for r in runs)
+        if not total:
             if on_progress:
                 on_progress(1.0)
             return 0
-        total, n, batch = len(rows), 0, []
-        for rd in rows:
+        n, batch = 0, []
+        for rd in self._merge(runs):
             batch.append(rd)
             if len(batch) >= self.chunk:
                 if should_stop is not None and should_stop():
@@ -292,12 +396,17 @@ class ReplayController:
 
     Source selection is a callable (the routed sources, from the Dashboard).
     Qt-free; the engine it subscribes to may be the Qt Engine — only `subscribe`
-    is used. Replay runs synchronously on park for now (off-thread is a later
-    optimisation, signalled by the realtime-rate readout)."""
+    is used. With a `runner` the load runs off-thread (see `_load`); without one
+    it runs synchronously on park.
+
+    A second controller on a PRIVATE TimeContext and its own bus re-streams a
+    window without touching the shared one (the recording plot export); it passes
+    its own `exclusive` task key so its load and the shared one never supersede
+    each other."""
 
     def __init__(self, engine, store, time_context, sources=None, on_reset=None,
                  on_progress=None, reader=None, runner=None, gui_pump=None,
-                 on_advance=None):
+                 on_advance=None, exclusive="replay"):
         self.store = store
         self.tc = time_context
         self.bus = Bus()                             # what the dashboard subscribes to
@@ -321,7 +430,10 @@ class ReplayController:
         # go-live so a superseded worker can't smear stale readings into a new view.
         self._runner = runner
         self._gui_pump = gui_pump
+        self._exclusive = exclusive                  # the runner's task key
         self._generation = 0
+        self._loading_gen = None                     # gen of the off-thread load in
+        #                                              flight (None = idle) → `loading`
         self._was_following = time_context.following
         self._last_nav = time_context.nav            # to detect navigation vs transport
         self._last_window = None                     # last window we rendered (skip if same)
@@ -330,6 +442,13 @@ class ReplayController:
         # longer mirrors live batches onto the playback bus (ChartFeed forwards the
         # engine tail to panels directly). Parameter kept for call-site stability.
         self._ctx_unsub = time_context.subscribe(self._on_context)
+
+    @property
+    def loading(self) -> bool:
+        """An off-thread load is still streaming the current window (it has not
+        finished or failed). Always False on the synchronous path, which finishes
+        inside the navigation that started it."""
+        return self._loading_gen is not None
 
     def _on_context(self) -> None:
         """Correctness-first (inefficient is fine): the window's data is whatever the
@@ -431,11 +550,14 @@ class ReplayController:
             return None
 
         def finish(_res=None):
+            if self._loading_gen == gen:             # not superseded by a newer load
+                self._loading_gen = None
             if cb:
                 cb(None)                             # GUI thread: hide any indicator
 
+        self._loading_gen = gen
         self._runner.run(work, title="Loading history", why=why, cancellable=True,
-                         exclusive="replay", on_busy="supersede",
+                         exclusive=self._exclusive, on_busy="supersede",
                          on_done=finish, on_error=finish)
 
     def _drain_gui(self) -> None:

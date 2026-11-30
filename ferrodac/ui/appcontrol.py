@@ -3,7 +3,9 @@
 The app-side adapter that turns MainWindow / model methods into the self-describing
 command/query surface an external connector drives. GUI-mutating verbs are wrapped in
 `GuiBridge.post_and_wait` so they run on the GUI thread and return a result to the
-(threadpool) caller; `device.set_sink` deliberately runs OFF the GUI thread (it uses
+(threadpool) caller — or a `ControlTimeout` when the GUI is stalled past the timeout
+(never a silent null; a call that hadn't started is cancelled, not run late);
+`device.set_sink` deliberately runs OFF the GUI thread (it uses
 `manager.write_sync`, which may block on device I/O). This is the cheap-tier spike set —
 devices, layout, projects, replay, tags, hub — reusing methods that already exist.
 """
@@ -16,10 +18,12 @@ import math
 import os
 import time
 
-from ..core.control import ControlError, ControlSurface
+from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import ACKNOWLEDGE, CHOICE, CONFIRM
 from ..core.media import MediaError
+from ..core.sinkvalue import SinkValueError
 from ..core.tag import SEVERITIES, marker_to_dict
+from .tasks import GuiTimeout
 
 
 def _coerce_answer(prompt, answer):
@@ -166,11 +170,24 @@ def build_control_surface(app) -> ControlSurface:
     s = ControlSurface()
     gb = app._gui_bridge
 
+    def on_gui(fn, *, effect: bool = True):
+        """Run fn() on the GUI thread and return its result to the (threadpool) caller.
+        reraise=True (strict) so a handler's ControlError surfaces to the connector
+        instead of being swallowed by the GUI marshal (which would return a silent null),
+        and a GUI stall past the timeout raises instead of answering null and running
+        late. That timeout becomes a ControlTimeout carrying the bridge's may_yet_apply;
+        effect=False marks fn as a read-only step of its verb (nothing it does can still
+        take effect once the verb has stopped), so the verb reports may_yet_apply=False."""
+        try:
+            return gb.post_and_wait(fn, reraise=True)
+        except GuiTimeout as exc:
+            msg = str(exc) if effect else (
+                f"{exc} (a read-only step: the verb stopped there and did not take effect)")
+            raise ControlTimeout(msg, may_yet_apply=effect and exc.may_yet_apply) from exc
+
     def gui(fn):
-        """Run a GUI-thread handler and return its result to the (threadpool) caller.
-        reraise=True so a handler's ControlError surfaces to the connector instead of
-        being swallowed by the GUI marshal (which would return a silent null)."""
-        return lambda payload: gb.post_and_wait(lambda: fn(payload), reraise=True)
+        """Wrap a verb handler to run on the GUI thread (see on_gui)."""
+        return lambda payload: on_gui(lambda: fn(payload))
 
     # -- queries (read) ------------------------------------------------------
     def _device_list(_):
@@ -217,7 +234,7 @@ def build_control_surface(app) -> ControlSurface:
 
     # gui()-wrapped: MarkerModel is GUI-confined — the (threadpool) localapi caller
     # must not read it directly (same discipline as tag.add / tag.update / tag.remove).
-    s.query("tag.list", gui(lambda _: app.dashboard.markers.to_list()),
+    s.query("tag.list", gui(lambda _: app.dashboard.markers.to_list(include_unparsed=False)),
             description="All tags/markers.")
 
     def _hub_status(_):
@@ -232,8 +249,8 @@ def build_control_surface(app) -> ControlSurface:
         addr = p.get("addr")
         if not addr:
             raise ControlError("hub.connect needs 'addr'")
-        app.hub.connect(str(addr), bool(p.get("as_agent", True)),
-                        bool(p.get("as_viewer", True)))
+        app.hub.connect_to_hub(str(addr), bool(p.get("as_agent", True)),
+                               bool(p.get("as_viewer", True)))
         return {"ok": True, "addr": addr}
     s.register("hub.connect", gui(_hub_connect), description="Connect to a hub.",
                params={"addr": {"type": "string", "required": True},
@@ -277,11 +294,13 @@ def build_control_surface(app) -> ControlSurface:
 
     def _set_sink_unified(*, key=None, device_id=None, sink_id=None, value=None):
         """Write a sink through the dashboard's UNIFIED path: LOCAL via the manager
-        (synchronous, real result), REMOTE over the hub (fire-and-forget — the sink's readback
-        source is the real success signal). Resolves + issues a remote command on the GUI thread;
-        the manager write blocks so it stays off it."""
-        sink = gb.post_and_wait(
-            lambda: _find_sink(key=key, device_id=device_id, sink_id=sink_id), reraise=True)
+        (synchronous, real result; the device rejects a value its sink does not accept),
+        REMOTE over the hub (fire-and-forget — the sink's readback source is the real success
+        signal). A remote value is validated and canonicalized HERE (dashboard.send_remote)
+        before the wire, and the reply echoes the canonical value that was sent. Resolves +
+        issues a remote command on the GUI thread; the manager write blocks so it stays off it."""
+        sink = on_gui(lambda: _find_sink(key=key, device_id=device_id, sink_id=sink_id),
+                      effect=False)              # a timed-out lookup has written nothing
         if sink is None:
             if device_id and sink_id:            # a local device the dashboard hasn't caught up to
                 ok, detail = app.manager.write_sync(device_id, sink_id, value)
@@ -291,12 +310,14 @@ def build_control_surface(app) -> ControlSurface:
             raise ControlError(f"no controllable sink {key!r} — see sink.list")
         if sink.remote:
             def _send():
-                send = app.dashboard.send_command
-                if send is None:
-                    raise ControlError("not connected to a hub — can't reach the remote device")
-                send(sink.device_id, sink.sink_id, value)
-            gb.post_and_wait(_send, reraise=True)      # remote command on the GUI thread (non-blocking)
-            return {"ok": True, "key": sink.key, "value": value, "location": "remote",
+                try:
+                    return app.dashboard.send_remote(sink, value)
+                except SinkValueError as exc:    # rejected before the wire: nothing sent
+                    raise ControlError(str(exc)) from exc
+                except RuntimeError as exc:      # not connected to a hub
+                    raise ControlError(str(exc)) from exc
+            sent = on_gui(_send)           # remote command on the GUI thread (non-blocking)
+            return {"ok": True, "key": sink.key, "value": sent, "location": "remote",
                     "note": "sent over the hub to the owning client (async — confirm with "
                             "source.read on the sink's readback source)"}
         ok, detail = app.manager.write_sync(sink.device_id, sink.sink_id, value)
@@ -312,9 +333,15 @@ def build_control_surface(app) -> ControlSurface:
                                  value=p.get("value"))
     s.register("device.set_sink", _device_set_sink,
                description="Set a device control sink (setpoint/toggle/enum/action) by instance_id "
-                           "+ sink_id — works for LOCAL and REMOTE (hub) devices alike. value: "
-                           "number/bool/str, or omit for an ACTION. (sink.set {key,value} is the "
-                           "port-keyed equivalent — same effect.)",
+                           "+ sink_id — works for LOCAL and REMOTE (hub) devices alike. value by "
+                           "kind — toggle: true/false, 1/0, or the string true/false, on/off, "
+                           "yes/no, 1/0; setpoint: a finite number or numeric string (true/false "
+                           "= 1/0), clamped to the sink's min/max; enum: exactly one of its "
+                           "options; action: omit value. Anything else (null, NaN/inf, 2, "
+                           "'maybe', an unlisted option) is REJECTED and never reaches the device "
+                           "— an error either way: a remote value is checked here before it goes "
+                           "over the hub. (sink.set {key,value} is the port-keyed equivalent — "
+                           "same effect.)",
                params={"instance_id": {"type": "string", "required": True},
                        "sink_id": {"type": "string", "required": True},
                        "value": {"type": "any"}})
@@ -336,9 +363,16 @@ def build_control_surface(app) -> ControlSurface:
     s.register("sink.set", _sink_set,
                description="Set ANY device control sink by its port key (see sink.list) — the ONE "
                            "control verb: a local sink writes to the device here, a remote (hub) "
-                           "sink routes the command to the owning client. value: bool/number/option "
-                           "string; for an ACTION sink omit value (or pass true). Remote writes are "
-                           "async — confirm via the sink's readback source (source.read).",
+                           "sink routes the command to the owning client. value by kind — toggle: "
+                           "true/false, 1/0, or the string true/false, on/off, yes/no, 1/0; "
+                           "setpoint: a finite number or numeric string (true/false = 1/0), "
+                           "clamped to the sink's min/max; enum: exactly one of its options; "
+                           "ACTION: omit value (or pass true). Anything else (null, NaN/inf, 2, "
+                           "'maybe', an unlisted option) is REJECTED and never reaches the device "
+                           "— an error either way: a remote value is checked here before it goes "
+                           "over the hub, and the reply echoes the canonical value sent (a remote "
+                           "'off' echoes as false). Remote writes are async — confirm via the "
+                           "sink's readback source (source.read).",
                params={"key": {"type": "string", "required": True},
                        "value": {"type": "any"}},
                returns="{ok, key, value, location, note?}")
@@ -1057,11 +1091,15 @@ def build_control_surface(app) -> ControlSurface:
 
     def _time_seek(p):
         tc = _require_tc()
-        tc.park(float(p["t"]))             # stops live-follow + replay; clamps to now; nav+
+        tc.shift_to(float(p["t"]))         # translate the window (keeps its width; moves
+        #                                    the grow anchor too); stops motion; clamps
+        #                                    to now; nav+
         return _tc_snapshot(tc)
     s.register("time.seek", gui(_time_seek),
-               description="Jump the head to t (unix seconds), stopping live-follow. "
-                           "Clamped to now; the landed window re-streams.",
+               description="Jump the head to t (unix seconds), stopping live-follow. The "
+                           "window moves with the head and keeps its current width (in "
+                           "grow mode the start moves too). Clamped to now; the landed "
+                           "window re-streams.",
                params={"t": {"type": "number", "required": True}},
                returns="the transport snapshot")
 
@@ -1128,11 +1166,13 @@ def build_control_surface(app) -> ControlSurface:
                 raise ControlError("time.step: dir must be 'back' or 'forward'")
             forward = d == "forward"
         half = tc.width / 2.0              # half the width — matches the PlayerBar step
-        tc.park(tc.head + (half if forward else -half))   # parks the head; clamps to now
+        tc.shift_to(tc.head + (half if forward else -half))   # translate; clamps to now
         return _tc_snapshot(tc)
     s.register("time.step", gui(_time_step),
-               description="Nudge the parked head by half a window backward/forward. Give "
-                           "dir=back|forward (or forward=true/false). Parks; clamps to now.",
+               description="Nudge the head by half the window width setting backward/"
+                           "forward; the window moves with it and keeps its current "
+                           "width (in grow mode the start moves too). Give dir=back|"
+                           "forward (or forward=true/false). Parks; clamps to now.",
                params={"dir": {"type": "string", "enum": ["back", "forward"]},
                        "forward": {"type": "boolean"}},
                returns="the transport snapshot")
@@ -1141,7 +1181,9 @@ def build_control_surface(app) -> ControlSurface:
     # NOT gui()-wrapped: export_window reads via the resolver (RAM+store+hub) and can be
     # slow, so it runs OFF the GUI thread. But the source/marker/window SNAPSHOT is taken
     # ON the GUI thread first (they're GUI-owned), then handed to export_window off-thread —
-    # exactly like the app's own _export_task.
+    # exactly like the app's own _export_task. Tags go in as well-formed marker dicts only
+    # (include_unparsed=False): entries tags.json kept verbatim but could not read would
+    # break the export.
     def _export_inputs(p):
         def snap():
             tc = app.time_context
@@ -1154,11 +1196,11 @@ def build_control_surface(app) -> ControlSurface:
             sw = getattr(app, "store_writer", None)
             root = app._project_root() if hasattr(app, "_project_root") else None
             return {"sources": app.dashboard.export_sources(),
-                    "tags": app.dashboard.markers.to_list(),
+                    "tags": app.dashboard.markers.to_list(include_unparsed=False),
                     "t0": float(t0), "t1": float(t1),
                     "resolver": getattr(app, "resolver", None),
                     "store": sw.store if sw is not None else None, "root": root}
-        d = gb.post_and_wait(snap, reraise=True)
+        d = on_gui(snap, effect=False)               # a read-only snapshot
         if d["resolver"] is None:
             raise ControlError("export unavailable — the durable store/resolver isn't ready")
         if not d["sources"]:
@@ -1177,7 +1219,9 @@ def build_control_surface(app) -> ControlSurface:
             path = os.path.join(tmp, "data.csv")
             text = ""
             if os.path.isfile(path):
-                with open(path, encoding="utf-8") as fh:
+                # data.csv is written utf-8-sig (UTF-8 + BOM); read it the same way
+                # so the returned text does not start with a U+FEFF character
+                with open(path, encoding="utf-8-sig") as fh:
                     text = fh.read()
         finally:
             shutil.rmtree(tmp, ignore_errors=True)

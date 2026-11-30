@@ -198,6 +198,47 @@ def test_replay_async_load_matches_sync(qapp, tmp_path):
     engine.shutdown()
 
 
+def test_replay_loading_and_private_exclusive_key(qapp, tmp_path):
+    """ui-charts-2: `loading` is True from the park until the off-thread load has
+    finished, so the recording plot export can wait for it. A second controller on
+    a PRIVATE TimeContext (the export) loads under its own task key: the shared
+    controller's load and its load never supersede each other."""
+    import numpy as np
+    from ferrodac.core.engine import Engine
+    from ferrodac.store import ReplayController, TimeContext, ZarrStore
+    from ferrodac.ui.tasks import GuiBridge, TaskRunner
+
+    st = ZarrStore(str(tmp_path / "s.zarr"))
+    st.add_source("dev/ch", name="ch")
+    t = 1000.0 + np.arange(500) * 0.1
+    st.append("dev/ch", t, np.arange(500, dtype="f8"), epoch="e1")
+
+    engine = Engine()
+    runner = TaskRunner()
+    bridge = GuiBridge()
+    shared, private = [], []
+    rc = ReplayController(engine, st, TimeContext(), sources=lambda: ["dev/ch"],
+                          reader=st, runner=runner, gui_pump=bridge.post_and_wait)
+    pc = ReplayController(None, st, TimeContext(), sources=lambda: ["dev/ch"],
+                          reader=st, runner=runner, gui_pump=bridge.post_and_wait,
+                          exclusive="plot-render")
+    rc.bus.subscribe(lambda batch: shared.extend(r.value for r in batch))
+    pc.bus.subscribe(lambda batch: private.extend(r.value for r in batch))
+    assert not rc.loading and not pc.loading
+
+    rc.tc.park_window(1000.0, 1050.0)
+    pc.tc.park_window(1000.0, 1050.0)             # one key would cancel the first
+    assert rc.loading and pc.loading
+    assert len(runner.active()) == 2
+    assert not any(task._cancel.is_set() for task in runner.active())
+    assert _process(qapp, lambda: not rc.loading and not pc.loading, timeout=10.0)
+    assert sorted(shared) == list(range(500))     # both loads ran to the end
+    assert sorted(private) == list(range(500))
+    rc.stop()
+    pc.stop()
+    runner.shutdown()
+    engine.shutdown()
+
 def test_playback_advances_incrementally(qapp, tmp_path):
     """Pressing play must NOT re-stream (and re-clear) the whole window every frame
     — each play-step streams only the newly-entered slice. Regression: play used to
@@ -233,3 +274,91 @@ def test_playback_advances_incrementally(qapp, tmp_path):
     assert got == sorted(got)                      # forward, in time order
     rc.stop()
     engine.shutdown()
+
+
+# -- GuiBridge.post_and_wait: a timeout is an error, and the late call is cancelled ----
+def _call_from_worker(fn):
+    """Run fn() on a fresh worker thread (the GUI thread is this test's thread);
+    return (thread, out) with out['v'] / out['exc'] filled when it finishes."""
+    out = {}
+
+    def run():
+        try:
+            out["v"] = fn()
+        except Exception as exc:                    # noqa: BLE001 — record for asserts
+            out["exc"] = exc
+
+    th = threading.Thread(target=run)
+    th.start()
+    return th, out
+
+
+def test_post_and_wait_strict_returns_result_and_reraises(qapp):
+    """reraise=True, GUI responsive: fn()'s result comes back and its exception is
+    re-raised on the caller's thread (the control-surface contract)."""
+    from ferrodac.ui.tasks import GuiBridge
+    bridge = GuiBridge()
+    th, out = _call_from_worker(lambda: bridge.post_and_wait(lambda: 42, reraise=True))
+    assert _process(qapp, lambda: not th.is_alive())
+    assert out == {"v": 42}
+
+    def boom():
+        raise ValueError("handler failed")
+    th, out = _call_from_worker(lambda: bridge.post_and_wait(boom, reraise=True))
+    assert _process(qapp, lambda: not th.is_alive())
+    assert isinstance(out.get("exc"), ValueError)
+
+
+def test_post_and_wait_timeout_raises_and_late_call_is_skipped(qapp):
+    """Regression: a GUI stall past the timeout used to return None (the control
+    surface answered 200 null) and the queued verb then ran LATE anyway, so a client
+    retry doubled a sink.set / record.start. Now the caller gets a TimeoutError marked
+    may_yet_apply=False, and the cancel token makes the GUI side SKIP the late call."""
+    from ferrodac.ui.tasks import GuiBridge
+    bridge = GuiBridge()
+    ran = []
+    th, out = _call_from_worker(lambda: bridge.post_and_wait(
+        lambda: ran.append(1) or "late", timeout=0.2, reraise=True))
+    th.join(5.0)                  # the GUI thread (this one) is stalled: no event processing
+    assert not th.is_alive()
+    exc = out.get("exc")
+    assert isinstance(exc, TimeoutError), f"timeout was not an error: {out}"
+    assert exc.may_yet_apply is False
+    _process(qapp, lambda: False, timeout=0.3)      # the GUI recovers and drains its queue
+    assert ran == [], "the timed-out call still executed late"
+
+
+def test_post_and_wait_timeout_while_running_reports_may_yet_apply(qapp):
+    """If the GUI thread had already STARTED the call when the caller gave up, it can't
+    be cancelled: the caller gets may_yet_apply=True (state unknown — check before a
+    retry) and the call runs to completion rather than being interrupted."""
+    from ferrodac.ui.tasks import GuiBridge
+    bridge = GuiBridge()
+    ran = []
+
+    def slow():
+        time.sleep(1.0)               # the GUI is inside the call when the caller times out
+        ran.append(1)
+        return "done"
+    th, out = _call_from_worker(lambda: bridge.post_and_wait(slow, timeout=0.3,
+                                                             reraise=True))
+    assert _process(qapp, lambda: ran, timeout=5.0)
+    th.join(5.0)
+    exc = out.get("exc")
+    assert isinstance(exc, TimeoutError), f"timeout was not an error: {out}"
+    assert exc.may_yet_apply is True
+    assert ran == [1]
+
+
+def test_post_and_wait_pacing_mode_still_runs_late(qapp):
+    """reraise=False is the replay pump's PACING mode: a timeout returns None (the
+    worker just stops waiting) and the queued drain still runs late — cancelling it
+    could strand the final chunk in the bus. Pinned so the strict mode can't leak."""
+    from ferrodac.ui.tasks import GuiBridge
+    bridge = GuiBridge()
+    ran = []
+    th, out = _call_from_worker(lambda: bridge.post_and_wait(
+        lambda: ran.append(1), timeout=0.2))
+    th.join(5.0)                  # GUI stalled past the timeout
+    assert not th.is_alive() and out == {"v": None}
+    assert _process(qapp, lambda: ran == [1], timeout=2.0)

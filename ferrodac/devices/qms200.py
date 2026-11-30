@@ -13,11 +13,13 @@ identify ``SQA`` (4 ⇒ QMS 200); scan setup ``MMO 0``/``MFM``/``MWI``/``MSD``/
 (field[3] = samples ready) then ``MDB`` per point.
 
 Exposes the scan as a ``trace`` Source (intensity vs m/z) with scan range / speed
-/ resolution as device Options. Filament & emission control come in a later
-phase. The scan readout (MBH/MDB draining) is faithful to the protocol but the
-exact buffering is **to be validated on real hardware** — the m/z axis is
-derived from the number of points actually returned, so it is robust to the
-unknown points-per-amu mapping.
+/ resolution as device Options. The filament / SEM / detector / SEM-HV sinks are
+queued for the poll thread, which sends them between sweeps (cutting a sweep short);
+a sink shows a new state only once the instrument has ACKed the command (and it was
+read back), and ``write_confirmed`` waits for that ACK. The scan readout (MBH/MDB
+draining) is faithful to the protocol but the exact buffering is **to be validated
+on real hardware** — the m/z axis is derived from the number of points actually
+returned, so it is robust to the unknown points-per-amu mapping.
 
 NB: shares the Pfeiffer link pattern with tpg256a.py; factor a common
 ``_pfeiffer`` link once a third Pfeiffer driver lands.
@@ -28,10 +30,11 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 import time
 import warnings
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -39,6 +42,7 @@ from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from ..core.base import BaseDevice
 from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ..core.serial_connect import TruncatedLine, read_line
 from ..core.reading import Reading
 from ..core.device import (
     Interface,
@@ -99,6 +103,15 @@ _STALL_TIMEOUT = 4.0
 # sweep keeps its buffer full so this idle wait rarely triggers there.
 _POLL_IDLE = 0.3
 
+# How long write_confirmed waits for the poll thread to SEND a queued control (the
+# command is then withdrawn: never sent, not applied), and then, once it is on the
+# wire, for the instrument's ACK (after which the outcome is unknown).
+_ACK_TIMEOUT = 15.0
+_INFLIGHT_TIMEOUT = 15.0
+
+# Sinks applied in software (no serial command): written inline, never queued.
+_SOFTWARE_SINKS = ("average", "smoothing", "ref_pressure")
+
 # Within-sweep boxcar smoothing: averages the dense raw points over a window
 # (in amu). Kept well under 1 u so noise drops without blurring the peaks.
 SMOOTH_AMU = {"Off": 0.0, "0.1 u": 0.1, "0.2 u": 0.2, "0.5 u": 0.5}
@@ -154,6 +167,43 @@ class ProtocolError(Exception):
     pass
 
 
+class DataLost(ProtocolError):
+    """The data line an ENQ fetched arrived truncated (cut by the read timeout). The
+    instrument has already handed that line over, so asking again does not repeat it: for
+    MDB it returns the NEXT buffered point. The sweep drain counts it as a lost point."""
+
+
+@dataclass(eq=False)
+class _ControlCmd:
+    """One queued control write. ``state``: 'queued' (in ``_write_q``), 'sending' (the
+    poll thread has it on the wire), then 'done' (ACKed), 'failed' (``error`` says
+    why; for a command never sent it ends in '— control not sent') or 'cancelled'
+    (withdrawn unsent by a timed-out writer). ``done`` is set on 'done' / 'failed' /
+    'cancelled'. Transitions out of 'queued' happen under the device's ``_q_lock``.
+    Compared by identity (eq=False)."""
+
+    sink_id: str
+    value: object
+    state: str = "queued"
+    error: str | None = None
+    done: threading.Event = field(default_factory=threading.Event)
+
+
+def _parse_sdt(r: str) -> str:
+    return "SEM" if (r.strip() and int(r) > 0) else "Faraday"
+
+
+# sink id -> (the query that reads its state back, the parser of the reply). Read at
+# connect and after a reopen (_read_control_state), and after each ACKed control.
+_CONTROL_READBACK = {
+    "filament": ("FIE", lambda r: r.strip() == "1"),
+    # SEM reads back as 'on,actualHV' e.g. '1,1248' — the on/off is field 0.
+    "multiplier": ("SEM", lambda r: r.split(",")[0].strip() == "1"),
+    "detector": ("SDT", _parse_sdt),
+    "sem_voltage": ("SHV", lambda r: float(r.split(",")[0].strip())),
+}
+
+
 # Opt-in raw-protocol trace for hardware bring-up: run with FERRODAC_QMS_DEBUG=1
 # to dump every mnemonic + its raw reply to stderr (CRU/MBH/MDB scan draining).
 _DEBUG = bool(os.environ.get("FERRODAC_QMS_DEBUG"))
@@ -190,7 +240,11 @@ class _Link:
                 pass
         self.ser.write(mnemonic.encode("ascii") + CR)
         self.ser.flush()
-        resp = self.ser.read_until(expected=LF).lstrip(b"\r\n\x00")
+        try:
+            resp = read_line(self.ser, LF)
+        except TruncatedLine as exc:       # cut by the read timeout: no complete ACK/NAK
+            raise ProtocolError(f"truncated reply to {mnemonic!r}: {exc.fragment!r}") from exc
+        resp = resp.lstrip(b"\r\n\x00")
         if not resp:
             raise ProtocolError(f"no ACK to {mnemonic!r}")
         if resp[:1] == ACK:
@@ -202,12 +256,19 @@ class _Link:
     def _enquire(self) -> str:
         self.ser.write(ENQ)
         self.ser.flush()
-        line = self.ser.read_until(expected=LF)
+        try:
+            line = read_line(self.ser, LF)
+        except TruncatedLine as exc:       # '+1.00300E-1' of '+1.00300E-11' is no value
+            raise DataLost(f"truncated data line {exc.fragment!r}") from exc
         if not line:
             raise ProtocolError("no data after ENQ")
         return line.decode("ascii", "replace").strip("\r\n \t")
 
     def query(self, mnemonic: str, attempts: int = 3, flush: bool = True) -> str:
+        """Send ``mnemonic`` and fetch its data line, retrying a failed exchange (resync +
+        a short back-off) up to ``attempts`` times. With ``attempts=1`` the original error
+        is re-raised as is (a ``DataLost`` stays distinguishable) and the caller owns the
+        recovery; otherwise the last error is wrapped in ``ProtocolError``."""
         last = None
         for _ in range(attempts):
             try:
@@ -218,6 +279,8 @@ class _Link:
             except ProtocolError as exc:
                 last = exc
                 _dbg(f"{mnemonic!r} !! {exc}")
+                if attempts == 1:
+                    raise
                 self.resync()
                 time.sleep(0.05)
         raise ProtocolError(f"{mnemonic} failed: {last}")
@@ -248,6 +311,28 @@ class ProbeResult:
     baud: int
     analyzer: int
     serial: str = ""
+    usb_interface: str = ""   # USB interface of the port ('' when unknown): tells
+    #                           the ports of a multi-port adapter apart (_hardware_ident)
+
+
+def _usb_interface(location) -> str:
+    """The USB interface number in a pyserial port location ('1-1.2:1.1' on Linux,
+    '1-1.2:x.1' on Windows: '1'); '' when the location names none."""
+    if not location or ":" not in location:
+        return ""
+    return location.rsplit(":", 1)[1].split(".")[-1]
+
+
+def _hardware_ident(probe: ProbeResult) -> str:
+    """The instrument part of the hardware id: the USB serial, else the port. Every
+    port of a multi-port adapter (FT2232/FT4232 on Linux) reports the adapter's
+    serial, so a port on a non-zero USB interface adds ':if<n>'; interface 0 and a
+    port without one keep the plain serial, the id earlier versions built."""
+    if not probe.serial:
+        return probe.port
+    if probe.usb_interface in ("", "0"):
+        return probe.serial
+    return f"{probe.serial}:if{probe.usb_interface}"
 
 
 def list_ports() -> list:
@@ -347,17 +432,21 @@ class QMS200Device(BaseDevice):
             rate=RateControl(mode=RateMode.SETTABLE, native_hz=1.0,
                              default_hz=0.5, min_hz=0.02, max_hz=2.0),
             primary_source="spectrum",
-            hardware_id=f"QMS200:{probe.serial or probe.port}",
+            hardware_id=f"QMS200:{_hardware_ident(probe)}",
             model=f"Pfeiffer {model}",
             options=options,
         )
         self._link = None
         # _io_lock is provided by BaseDevice (re-entrant, platform-serialized)
         self._last_reopen = 0.0
-        # Control writes / option changes are queued from the GUI thread and
-        # applied by the poll thread at a safe serial boundary, so the UI never
-        # blocks waiting for a scan to finish. deque ops are atomic in CPython.
+        # Control writes (_ControlCmd) and option changes are queued by the writer (the
+        # device's lane) and applied by the poll thread at a safe serial boundary, so
+        # no writer waits on the io lock a scan holds. deque append/len are atomic in
+        # CPython, so the poll thread checks the queue lock-free mid-sweep; _q_lock
+        # guards the commands' state transitions (pop / withdraw / fail). It is never
+        # held across serial I/O and is not the io lock.
         self._write_q: deque = deque()
+        self._q_lock = threading.Lock()
         self._reconfig_pending = False
         # The actual scan parameters READ BACK from the instrument (never the
         # values we *sent* — the unit may clamp them). A completed sweep of N
@@ -380,6 +469,9 @@ class QMS200Device(BaseDevice):
         # gauge). _norm_scale carries the last scale onto live partial frames.
         self._ref_pressure = 0.0
         self._norm_scale = None
+        # MDB points the most recent _drain_scan lost to truncated data lines (DataLost):
+        # each one is a point missing from that sweep.
+        self._last_sweep_lost = 0
         self._apply_scan_params()
 
     # -- discovery -----------------------------------------------------------
@@ -387,8 +479,9 @@ class QMS200Device(BaseDevice):
     def discover(cls):
         if not HAVE_SERIAL:
             return []
-        serials = {p.device: (p.serial_number or "")
-                   for p in serial.tools.list_ports.comports()}
+        ports = serial.tools.list_ports.comports()
+        serials = {p.device: (p.serial_number or "") for p in ports}
+        ifaces = {p.device: _usb_interface(getattr(p, "location", None)) for p in ports}
         present = set(serials)
         with cls._cls_lock:
             for p in [p for p in cls._cache if p not in present]:
@@ -399,6 +492,7 @@ class QMS200Device(BaseDevice):
             res = probe_port(p)
             if res is not None:
                 res.serial = serials.get(p, "")
+                res.usb_interface = ifaces.get(p, "")
             with cls._cls_lock:
                 if p not in cls._active_ports:
                     cls._cache[p] = res
@@ -481,44 +575,101 @@ class QMS200Device(BaseDevice):
             _dbg(f"detector range read-back failed ({exc})")
 
     def _read_control_state(self) -> None:
-        """Sync the filament / detector / multiplier sinks to the instrument."""
-        for sink_id, cmd, parse in (
-            ("filament", "FIE", lambda r: r.strip() == "1"),
-            # SEM reads back as 'on,actualHV' e.g. '1,1248' — the on/off is field 0.
-            ("multiplier", "SEM", lambda r: r.split(",")[0].strip() == "1"),
-            ("detector", "SDT", lambda r: "SEM" if (r.strip() and int(r) > 0)
-             else "Faraday"),
-            ("sem_voltage", "SHV", lambda r: float(r.split(",")[0].strip())),
-        ):
-            try:
-                self._sink_values[sink_id] = parse(self._link.query(cmd))
-            except (ProtocolError, ValueError):
-                pass
+        """Sync the filament / multiplier / detector / SEM-HV sinks to the instrument
+        (_CONTROL_READBACK). Best effort: a sink whose read-back fails keeps its value."""
+        for sink_id in _CONTROL_READBACK:
+            self._readback_control(sink_id)
+
+    def _readback_control(self, sink_id: str) -> None:
+        """Read one control sink's state back from the instrument into _sink_values
+        (best effort: on a failed query or an unparseable reply the value is kept)."""
+        entry = _CONTROL_READBACK.get(sink_id)
+        if entry is None or self._link is None:
+            return
+        cmd, parse = entry
+        try:
+            self._sink_values[sink_id] = parse(self._link.query(cmd))
+        except (ProtocolError, ValueError):
+            pass
 
     # -- control sinks (filament / detector / SEM) ---------------------------
     def write(self, sink_id: str, value=None) -> None:
-        """LOCK-FREE control write (overrides BaseDevice.write, which wraps `_write`
-        in the io guard). QMS `_write` never touches the serial line — it only
-        enqueues a control change (the poll thread sends it) or updates a software
-        field. Taking the io lock the poll thread holds for a WHOLE multi-second
-        sweep would delay even the enqueue by that sweep — the 'toggle takes forever'
-        latency. Enqueuing lock-free lets the poll thread SEE the pending write
-        mid-sweep (a deque length check is atomic in CPython) and cut the sweep short
-        (see _drain_scan), so the command goes out on the very next cycle instead of
-        after the current sweep completes."""
+        """Queue a control write and return at once, without the io lock (overrides
+        BaseDevice.write, which wraps `_write` in the io guard). The poll thread holds
+        that lock for a WHOLE multi-second sweep; waiting on it would delay even the
+        enqueue by that sweep — the 'toggle takes forever' latency. Queued lock-free,
+        the command is SEEN by the poll thread mid-sweep (a deque length check is
+        atomic in CPython), which cuts the sweep short (see _drain_scan) and sends it
+        on the very next cycle. The sink's shown value changes only once the
+        instrument has ACKed the command (_service_writes); nothing reports the
+        outcome to this caller — the DeviceManager writes through write_confirmed,
+        which waits for it. Software sinks (average / smoothing / ref_pressure) are
+        applied and shown inline. The value is coerced first (BaseDevice._coerce):
+        a rejected value raises and is neither queued nor stored."""
+        self._submit(sink_id, value, require_streaming=False)
+
+    def write_confirmed(self, sink_id: str, value=None) -> None:
+        """The DeviceManager's write (on the device's lane): queue the control like
+        write() and wait for the instrument's ACK, so the lane op completes, and a
+        failure is reported, on the instrument's answer. Software sinks apply inline.
+
+        Raises RuntimeError at once when acquisition is not running (nothing would
+        send it; nothing is queued). Waits up to _ACK_TIMEOUT for the poll thread to
+        send it: if it is still unsent then, it is withdrawn (never sent) and
+        TimeoutError('… not sent … — not applied') is raised; if it is on the wire, up
+        to _INFLIGHT_TIMEOUT more for the ACK, then TimeoutError('… no acknowledgement
+        … — state unknown'). A NAK / dropped link / disconnect / stop raises
+        RuntimeError with the reason. Never retried: after a link drop the reopen
+        reads the real state back, and the operator re-issues the command."""
+        cmd = self._submit(sink_id, value, require_streaming=True)
+        if cmd is not None:
+            self._await_ack(cmd)
+
+    def _submit(self, sink_id: str, value, *, require_streaming: bool):
+        """Coerce and apply a software sink inline (None), or queue a serial control
+        (its _ControlCmd). ``require_streaming``: refuse (RuntimeError) a serial
+        control while acquisition is not running."""
         schema = self._sink_schema(sink_id)
         if schema is None:
             raise KeyError(f"no sink {sink_id!r} on {self._instance_id}")
         if schema.kind != SinkKind.ACTION:
             value = self._coerce(schema, value)
-        self._write(schema, value)           # queue-only / software: no serial, no lock
-        if schema.kind != SinkKind.ACTION:
+        if sink_id in _SOFTWARE_SINKS:
+            self._write(schema, value)       # software: no serial, no lock
             self._sink_values[sink_id] = value
+            return None
+        cmd = _ControlCmd(sink_id, value)
+        with self._q_lock:                   # atomic with _fail_pending (stop/disconnect)
+            if require_streaming and not self._streaming:
+                raise RuntimeError("QMS 200 is not acquiring — control not sent")
+            self._write_q.append(cmd)
+        return cmd
+
+    def _await_ack(self, cmd: _ControlCmd) -> None:
+        """Wait for ``cmd`` (see write_confirmed); return when it was ACKed."""
+        if not cmd.done.wait(_ACK_TIMEOUT):
+            with self._q_lock:
+                if cmd.state == "queued":         # never reached the wire: withdraw it
+                    cmd.state = "cancelled"
+                    cmd.error = (f"{cmd.sink_id}: not sent within {_ACK_TIMEOUT:g} s "
+                                 "(QMS 200 busy or link down) — not applied")
+                    try:
+                        self._write_q.remove(cmd)
+                    except ValueError:
+                        pass
+                    cmd.done.set()
+                    raise TimeoutError(cmd.error)
+            if not cmd.done.wait(_INFLIGHT_TIMEOUT):
+                raise TimeoutError(f"{cmd.sink_id}: no acknowledgement from the QMS 200 "
+                                   f"within {_INFLIGHT_TIMEOUT:g} s — state unknown")
+        if cmd.state != "done":
+            raise RuntimeError(cmd.error or f"{cmd.sink_id}: control failed")
 
     def _write(self, sink, value) -> None:
-        """Queue a control change; the poll thread applies it at the next safe
-        serial boundary (no GUI-thread blocking on the scan). Only fires when
-        the user writes the sink; the ion source is never auto-enabled."""
+        """Apply a SOFTWARE sink (average / smoothing / ref_pressure): no serial. The
+        serial controls never come here — write() queues them for the poll thread
+        (_service_writes), so they fire only when the user writes the sink; the ion
+        source is never auto-enabled."""
         if sink.id == "average":                 # software-only, no serial
             try:
                 self._avg_n = max(1, int(value))
@@ -534,7 +685,6 @@ class QMS200Device(BaseDevice):
             except (TypeError, ValueError):
                 self._ref_pressure = 0.0
             return
-        self._write_q.append((sink.id, value))
 
     def _on_option(self, key: str, value) -> None:
         # Update local scan params immediately (cheap), and flag the poll thread
@@ -566,14 +716,61 @@ class QMS200Device(BaseDevice):
             self._link.query(f"SHV ,{int(round(value))}")
 
     def _service_writes(self) -> None:
-        """Drain queued control writes onto the link. Poll thread, IO lock held."""
-        while self._write_q and self._link is not None:
-            sink_id, value = self._write_q.popleft()
+        """Send the queued controls, in order, onto the link. Poll thread, IO lock held.
+
+        A command no longer 'queued' (withdrawn by its timed-out writer) is skipped.
+        On the ACK the sink takes the value, then its read-back (best effort; the
+        instrument's answer wins), the sink is marked dirty (the app re-announces) and
+        the writer is released. The ACK makes the command done: a port error raised
+        by the read-back (OSError / SerialException) still marks the sink dirty and
+        the command done and releases the writer, then propagates to the poll loop.
+        A refused command (NAK / no reply) fails with that error, its sink keeps the
+        real state, and the link is dropped: the rest stay queued for the reopened
+        link (whose reopen reads the state back); the failed one is not retried."""
+        while self._link is not None:
+            with self._q_lock:
+                if not self._write_q:
+                    return
+                cmd = self._write_q.popleft()
+                if cmd.state != "queued":
+                    continue
+                cmd.state = "sending"
             try:
-                self._send_control(sink_id, value)
-            except ProtocolError as exc:
+                self._send_control(cmd.sink_id, cmd.value)
+            except Exception as exc:
+                cmd.error = str(exc) or type(exc).__name__
+                cmd.state = "failed"
+                cmd.done.set()
+                if not isinstance(exc, ProtocolError):
+                    raise
                 self._drop_link(str(exc))
                 break
+            self._sink_values[cmd.sink_id] = cmd.value     # ACKed
+            try:
+                self._readback_control(cmd.sink_id)
+            finally:                                      # ACKed: done even if the
+                self._mark_sink_dirty()                   # read-back dies on the port
+                cmd.state = "done"
+                cmd.done.set()
+
+    def _fail_pending(self, why: str) -> None:
+        """Fail every control still queued ('<why> — control not sent'), releasing its
+        writer; none of them is sent. A command already on the wire is left to the
+        poll thread."""
+        with self._q_lock:
+            pending = list(self._write_q)
+            self._write_q.clear()
+            for cmd in pending:
+                if cmd.state == "queued":
+                    cmd.state = "failed"
+                    cmd.error = f"{why} — control not sent"
+                    cmd.done.set()
+
+    def _poll_wake(self) -> bool:
+        """A control or a reprogram is pending and the link is up: the poll loop
+        ends its sleep so it goes out now, not one poll interval (up to 50 s) later.
+        Without a link the next cycle could not send it (and would spin)."""
+        return self._link is not None and (bool(self._write_q) or self._reconfig_pending)
 
     # -- lifecycle -----------------------------------------------------------
     def _connect(self) -> None:
@@ -590,8 +787,14 @@ class QMS200Device(BaseDevice):
             type(self)._active_ports.add(self._port)
             type(self)._cache.pop(self._port, None)
 
+    def stop(self) -> None:
+        """End acquisition (BaseDevice.stop), then fail the controls still queued:
+        no poll thread is left to send them."""
+        super().stop()
+        self._fail_pending("acquisition stopped")
+
     def _disconnect(self) -> None:
-        self._write_q.clear()
+        self._fail_pending("QMS 200 disconnected")
         with self._io_lock:
             if self._link is not None:
                 try:
@@ -614,6 +817,10 @@ class QMS200Device(BaseDevice):
         try:
             self._open_link()
             self._configure_scan()
+            # the controls may have changed while the link was down (a failed command
+            # is not retried): show the instrument's real state again
+            self._read_control_state()
+            self._mark_sink_dirty()
             return True
         except Exception as exc:
             self._last_error = str(exc)
@@ -680,11 +887,19 @@ class QMS200Device(BaseDevice):
     def _smooth(self, y: np.ndarray, ppa: float) -> np.ndarray:
         """Within-sweep boxcar: average the dense raw points over a window of
         `smooth_amu` (converted to points via the sweep density `ppa`). Reduces
-        per-point noise; kept under 1 u so the peaks aren't blurred."""
+        per-point noise; kept under 1 u so the peaks aren't blurred.
+
+        Edge-normalised: where the window runs past either end of the sweep it
+        averages only the points it covers (rather than zero padding), so the
+        first/last masses are not attenuated. `y` never holds NaN here
+        (_drain_scan keeps only _VALUE_RE matches), so no NaN handling."""
         w = int(round(self._smooth_amu * ppa))
         if w < 2 or w >= len(y):
             return y
-        return np.convolve(y, np.ones(w) / w, mode="same")
+        k = np.ones(w) / w
+        num = np.convolve(y, k, mode="same")
+        den = np.convolve(np.ones_like(y), k, mode="same")
+        return num / den
 
     def _normalize(self, trace: Trace, recompute: bool) -> Trace:
         """Scale the spectrum so its integral equals the reference pressure, so
@@ -783,9 +998,12 @@ class QMS200Device(BaseDevice):
         NOT the end — mid-sweep it momentarily empties, which the old timing
         heuristic mistook for completion and truncated the sweep. Returns
         ``(points, complete)`` and emits throttled partial frames while draining.
+        Each MDB is asked exactly once: a truncated data line (``DataLost``) is a point
+        lost, counted in ``_last_sweep_lost`` — re-asking would return the next point.
         """
         points: list = []
         dropped = emitted = resyncs = 0
+        self._last_sweep_lost = 0
         last_partial = drain_start = last_progress = time.monotonic()
         # Backstop only — normal completion is the field-[0] flag, not a timer.
         # Sized to the expected point count (per-point serial readout dominates).
@@ -806,7 +1024,9 @@ class QMS200Device(BaseDevice):
                 break                                     # end the sweep early; the
             #   partial is discarded and _read services the write at the top of the
             #   NEXT cycle (a safe between-sweeps boundary — same path reconfig uses),
-            #   so a filament/SEM toggle lands in ~one poll instead of a full sweep.
+            #   which starts at once (_poll_wake ends the poll sleep), so a
+            #   filament/SEM toggle lands in ~one MBH round-trip, not a full sweep.
+            #   The MDB loop below stops mid-batch for the same reasons.
             n0 = len(points)
             try:
                 hdr = self._link.query("MBH").split(",")
@@ -815,10 +1035,16 @@ class QMS200Device(BaseDevice):
             except (ProtocolError, ValueError, IndexError):
                 running, avail = 0, 0
             for _ in range(avail):
-                if not self._streaming:
-                    break
+                if not self._streaming or self._write_q or self._reconfig_pending:
+                    break                           # stopped / control / option change
                 try:
-                    raw = self._link.query("MDB", flush=False)
+                    raw = self._link.query("MDB", flush=False, attempts=1)
+                except DataLost as exc:
+                    # The point arrived cut and the instrument has moved past it
+                    # (read_line already dropped its tail): count it, keep draining.
+                    self._last_sweep_lost += 1
+                    _dbg(f"MDB point lost: {exc}")
+                    continue
                 except ProtocolError as exc:
                     self._link.resync()             # genuine desync → re-poll MBH
                     resyncs += 1
@@ -837,7 +1063,7 @@ class QMS200Device(BaseDevice):
                 last_progress = now
             if running == 1 and avail == 0:         # ← deterministic completion
                 _dbg(f"complete: {len(points)} pts, {emitted} partial(s), "
-                     f"{dropped} stray(s)")
+                     f"{dropped} stray(s), {self._last_sweep_lost} lost")
                 return points, True
             if avail == 0:
                 # Still measuring (running != 1) but no data. A brief gap is

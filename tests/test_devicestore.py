@@ -80,3 +80,50 @@ def test_writer_skips_record_for_non_device_sources(tmp_path):
     w.feed([Reading("ui", "slider", 100.0, 0.5)])         # not a known device
     assert "ui/slider" in st.sources()                    # data still kept
     assert st.device_ids() == []                          # but no device record
+
+
+# -- a restart diffs against the stored snapshot, not an empty one ------------
+def _session(tmp_path, rec, t):
+    """One app launch: a fresh store handle (reopened from disk) and a fresh
+    StoreWriter that flushes one reading of the device at data time t."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.store.writer import StoreWriter
+    st = _store(tmp_path)
+    w = StoreWriter(st, chunk=1, flush_interval=0.0)      # flush every sample
+    w.set_device_records({"gauge1": dict(rec)})
+    w.feed([Reading("gauge1", "ch1", t, 1.0)])
+    return st
+
+
+def _meta(st):
+    return list(st._device("gauge1").attrs["meta"])
+
+
+def test_writer_does_not_relog_unchanged_record_after_restart(tmp_path):
+    rec = {"device_id": "gauge1", "name": "Gauge", "cal_due": "2027-01-01"}
+    n = len(_meta(_session(tmp_path, rec, 100.0)))
+    assert n == 3                                         # a new device logs every field
+    st = _session(tmp_path, rec, 300.0)                   # the next launch, same record
+    assert len(_meta(st)) == n                            # nothing re-logged
+
+
+def test_writer_logs_only_changed_field_after_restart(tmp_path):
+    rec = {"device_id": "gauge1", "name": "Gauge", "cal_due": "2027-01-01"}
+    n = len(_meta(_session(tmp_path, rec, 100.0)))
+    # recalibrated between launches → only cal_due is logged, at the first flush
+    st = _session(tmp_path, dict(rec, cal_due="2028-06-01"), 300.0)
+    meta = _meta(st)
+    assert len(meta) == n + 1
+    assert meta[-1] == [300.0, "cal_due", "2028-06-01"]
+    assert st.device_record_at("gauge1", 150.0)["cal_due"] == "2027-01-01"   # before
+    assert st.device_record_at("gauge1", 350.0)["cal_due"] == "2028-06-01"   # after
+    assert st.device_record_at("gauge1", 350.0)["name"] == "Gauge"
+
+
+def test_writer_norm_handles_tuple_values(tmp_path):
+    """The store's attrs round-trip through JSON (a tuple comes back a list), so
+    a tuple-valued record still matches its stored snapshot after a restart."""
+    rec = {"device_id": "gauge1", "x": (1, 2)}
+    n = len(_meta(_session(tmp_path, rec, 100.0)))
+    st = _session(tmp_path, rec, 300.0)
+    assert len(_meta(st)) == n

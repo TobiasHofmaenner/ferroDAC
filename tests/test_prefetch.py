@@ -260,6 +260,29 @@ def test_pin_only_fetches_what_the_store_lacks_no_duplication(tmp_path):
     assert len(store.read_raw("s", 100.0, 200.0)[0]) == n
 
 
+def test_pin_epoch_names_unique_across_instances(tmp_path):
+    """The pin sequence restarts at 1 in every prefetcher (one per hub connect):
+    two pins of the same t0 from two instances used to share the epoch name, so
+    the second tail-appended into the first's epoch (store-F26)."""
+    import time
+
+    from ferrodac.store import ZarrStore
+    store = ZarrStore(str(tmp_path / "pin.zarr"))
+
+    def pf():
+        return PlaybackPrefetcher(resolver=Resolver([]), hub=_FakeHub(),
+                                  cache=PrefetchCache(), tc=_fake_tc(500.0),
+                                  sources_fn=lambda: ["s"], store=store)
+
+    assert pf().pin_sync(100.0, 110.0) == 1
+    time.sleep(0.002)                                    # a later millisecond
+    assert pf().pin_sync(100.0, 120.0) == 1              # pins only (110, 120]
+    eps = [ep for (k, ep) in store.epoch_lengths() if k == "s"]
+    assert len(eps) == 2 and len(set(eps)) == 2, eps
+    assert all(ep.startswith("pin-100-") for ep in eps)
+    assert store.syncable_epoch_lengths() == {}          # hub data: never uploaded
+
+
 # -- the tick gate -----------------------------------------------------------
 def test_tick_play_holds_at_the_buffer_watermark_then_resumes():
     tc = TimeContext(now_fn=lambda: 1_000_000.0)

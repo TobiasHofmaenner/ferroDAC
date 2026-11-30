@@ -60,7 +60,7 @@ class PlaybackPrefetcher:
         self._per_pass = int(per_pass)    # phase-2 backfill chunk budget per pass
         self._watermark: "float | None" = None
         self._wm_nav = -1                 # the tc.nav the watermark was computed for
-        self._pin_seq = 0                 # unique epoch per pin (no cross-pin tail-append)
+        self._pin_seq = 0                 # with the wall-clock ms: a unique epoch per pin
         self._pin_lock = threading.Lock()  # serialize pins (no two writers → no dup/tear)
         # the §21.4 shared loop skeleton: re-target on wake() (TimeContext
         # notifications), else a 0.25 s heartbeat; run_immediately stays False —
@@ -241,6 +241,16 @@ class PlaybackPrefetcher:
         return (getattr(self.hub, "read_raw_trace_strict", None)
                 or self.hub.read_raw_trace)(src, a, b)
 
+    def _hub_bulk_read(self, src, a, b):
+        """The pin's read: the hub's paged bulk read (long per-page timeout) when
+        it has one, else the strict read. Raises on a failure."""
+        f = getattr(self.hub, "read_raw_bulk", None)
+        return f(src, a, b) if f is not None else self._hub_read(src, a, b)
+
+    def _hub_bulk_read_trace(self, src, a, b):
+        f = getattr(self.hub, "read_raw_trace_bulk", None)
+        return f(src, a, b) if f is not None else self._hub_read_trace(src, a, b)
+
     def _dtype(self, src) -> str:
         f = getattr(self.hub, "source_dtype", None)
         try:
@@ -252,21 +262,24 @@ class PlaybackPrefetcher:
     def pin_sync(self, t0, t1, sources=None, epoch=None, progress=None,
                  should_stop=None) -> int:
         """Promote the hub's data over [t0,t1] into the local Zarr store so it
-        survives a restart (the cache is RAM-only). SYNCHRONOUS on the caller's
-        thread — the app runs it as a TaskRunner task (§21.4: a finite,
+        survives a restart (the cache is RAM-only). The pinned epochs are stamped
+        origin="hub", so the store-and-forward sync never uploads them back to
+        the hub (they stay local, readable like any other). SYNCHRONOUS on the
+        caller's thread — the app runs it as a TaskRunner task (§21.4: a finite,
         user-triggered durable job gets progress/cancel/exit-gating; the old
         fire-and-forget fd-pin daemon thread was killed MID-ZARR-WRITE at exit).
         Returns the number of sources that gained data. ``progress(frac, detail)``
         and ``should_stop()`` are optional cooperative hooks; a stop between
-        sources keeps every completed source durable."""
+        sources keeps every completed source durable. A source that fails (a hub
+        read error) is logged as a warning and skipped; the others still pin."""
         if self.store is None or self.hub is None:
             return 0
         srcs = list(sources or self.sources_fn() or [])
         self._pin_seq += 1
-        ep = epoch or f"pin-{int(t0)}-{self._pin_seq}"   # UNIQUE per pin: appends within
-        #                                                  one epoch stay monotonic, and a
-        #                                                  re-pin never tail-appends into an
-        #                                                  older epoch's array (§7.4).
+        # UNIQUE per pin: appends within one epoch stay monotonic, and a re-pin never
+        # tail-appends into an older epoch's array (§7.4). The wall-clock ms keeps it
+        # unique across prefetchers too (one per hub connect, each counting from 1).
+        ep = epoch or f"pin-{int(t0)}-{int(_time.time() * 1000)}-{self._pin_seq}"
         with self._pin_lock:                        # serialize: one durable writer
             n = 0
             for i, src in enumerate(srcs):
@@ -276,8 +289,9 @@ class PlaybackPrefetcher:
                     progress(i / max(1, len(srcs)), src)
                 try:
                     n += 1 if self._pin_source(src, float(t0), float(t1), ep) else 0
-                except Exception:                   # noqa: BLE001
-                    log.debug("pin %s failed", src, exc_info=True)
+                except Exception as exc:            # noqa: BLE001 — reported, skipped
+                    log.warning("pin %s [%.3f, %.3f] failed: %s", src, float(t0),
+                                float(t1), exc, exc_info=True)
         return n
 
     def _pin_source(self, src, t0, t1, epoch) -> bool:
@@ -303,12 +317,13 @@ class PlaybackPrefetcher:
         if dtype == "trace":
             store.add_source(src, dtype="trace")
             # each hub block is one config-epoch (its own swept axis); write each under
-            # an epoch keyed by that axis, so append_trace never drops a differing-bin
+            # an epoch keyed by that axis, so append_traces never drops a differing-bin
             # block or binds one axis's scans to another's (§7.4). gen/last_x run ACROSS
             # all need-ranges — a per-range reset would collide two axes on the same key.
+            # A block's fresh scans land in ONE append_traces write, not one per scan.
             gen, last_x = 0, None
             for a, b in need:
-                for (bt, by, bx) in self._hub_read_trace(src, a, b):
+                for (bt, by, bx) in self._hub_bulk_read_trace(src, a, b):
                     bt = np.asarray(bt, dtype="f8")
                     bx = np.asarray(bx, dtype="f8")
                     if last_x is None or last_x.shape != bx.shape \
@@ -317,17 +332,19 @@ class PlaybackPrefetcher:
                         last_x = bx
                     ep = f"{epoch}__t{gen}"
                     keep = _fresh(bt)
-                    for i in range(len(bt)):
-                        if keep[i]:
-                            store.append_trace(src, float(bt[i]), bx, by[i], epoch=ep)
-                            wrote = True
+                    if keep.any():
+                        store.append_traces(src, bt[keep], bx,
+                                            np.asarray(by, dtype="f8")[keep], epoch=ep,
+                                            origin="hub")
+                        wrote = True
             return wrote
         store.add_source(src)
         for a, b in need:
-            t, v = self._hub_read(src, a, b)
+            t, v = self._hub_bulk_read(src, a, b)
             if len(t):
                 m = _fresh(np.asarray(t, dtype="f8"))
                 if m.any():
-                    store.append(src, np.asarray(t)[m], np.asarray(v)[m], epoch=epoch)
+                    store.append(src, np.asarray(t)[m], np.asarray(v)[m], epoch=epoch,
+                                 origin="hub")
                     wrote = True
         return wrote

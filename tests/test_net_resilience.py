@@ -182,6 +182,73 @@ def test_outgen_replays_the_open_prompt_mirror():
     assert opened == ["p-1"], f"mirror replay wrong: {opened}"
 
 
+
+def test_outgen_drains_an_uplink():
+    """The out generator drains the bounded _Uplink exactly like the old queue: the
+    hello + prompt replay first, then the queued messages (control overtakes
+    readings), and it ends on the uplink's close (None)."""
+    from ferrodac_contract.v1 import data_plane_pb2 as pb
+
+    from ferrodac.net.agent import _Uplink
+
+    ag = HubAgent("127.0.0.1:1", agent_id="t")           # never started: offline
+    ag.publish_prompt(pb.WirePrompt(id="p-1", device_uuid="d", question="A?"))
+    readings = pb.AgentMessage(readings=pb.ReadingBatch(readings=[
+        pb.Reading(device_uuid="d", source_id="s", t=1.0, scalar=2.0)]))
+    ack = pb.AgentMessage(ack=pb.Ack(request_id="r1", ok=True))
+
+    async def session():
+        ag._stop = asyncio.Event()
+        ag._outq = _Uplink()
+        ag._outq.put(readings)
+        ag._outq.put(ack)
+        out = []
+        async for m in ag._outgen():
+            out.append(m)
+            if m.WhichOneof("msg") == "readings":        # the backlog is drained…
+                ag._outq.put(None)                       # …close: the generator ends
+        return out
+
+    msgs = asyncio.run(session())
+    kinds = [m.WhichOneof("msg") for m in msgs]
+    assert kinds == ["hello", "prompt", "ack", "readings"], kinds
+    assert msgs[1].prompt.opened.id == "p-1"
+    assert msgs[2] == ack and msgs[3] == readings
+
+
+def test_agent_uplink_drops_oldest_readings_under_backlog():
+    """A stalled Session stream (HTTP/2 flow control) must not grow the agent's
+    out-queue without bound (209 MB in 8 s with raw frames): past the default cap
+    (50k readings) the OLDEST live readings are dropped, control messages are never
+    dropped (they overtake the readings), and stop() still ends the generator."""
+    from ferrodac_contract.v1 import data_plane_pb2 as pb
+
+    ag = HubAgent("127.0.0.1:1", agent_id="t")           # never started: drive the hooks
+    ag._on_loop_created(None)                            # what the worker thread does
+    big = pb.AgentMessage(readings=pb.ReadingBatch(readings=[
+        pb.Reading(device_uuid="d", source_id="s", t=float(i), scalar=1.0)
+        for i in range(1000)]))
+    for _ in range(60):                                  # 60k readings queued
+        ag._safe_put(big)
+    ag._safe_put(pb.AgentMessage(ack=pb.Ack(request_id="r1", ok=True)))
+
+    async def drain():
+        out = []
+        while True:                                      # until get() would block
+            try:
+                out.append(await asyncio.wait_for(ag._outq.get(), 0.05))
+            except asyncio.TimeoutError:
+                break
+        ag._do_stop()                                    # closes the uplink…
+        assert await asyncio.wait_for(ag._outq.get(), 1.0) is None   # …→ gen ends
+        return out
+
+    msgs = asyncio.run(drain())
+    assert msgs[0].WhichOneof("msg") == "ack", "the ack queued behind 60k readings"
+    n = sum(len(m.readings.readings) for m in msgs if m.WhichOneof("msg") == "readings")
+    assert n <= 50_000, f"uplink unbounded: {n} readings retained"
+    assert n + ag._outq.dropped == 60_000
+
 def test_promptwatch_respond_reports_the_ack():
     """§7.3 answer relay: the viewer must HEAR what became of its answer — a delivered
     Ack, an authoritative hub rejection (ok=False: prompt gone), or NO Ack at all
@@ -249,3 +316,206 @@ def test_set_devices_dedups_unchanged_announces():
     ag.set_devices([_desc(uuid="u1"), _desc(uuid="u2", name="B-renamed")])
     a = announces()
     assert len(a) == 1 and a[0].announce.uuid == "u2"    # only the CHANGED one
+
+
+def test_set_devices_skips_unconvertible_descriptor(monkeypatch, caplog):
+    """One descriptor convert.descriptor_to_proto cannot serialize (a malformed sink
+    schema) must not stop the announce for every other device: it is logged and
+    skipped, and if it had been announced before, the reconcile retires it."""
+    from ferrodac.net import convert
+    real = convert.descriptor_to_proto
+
+    def flaky(d, *a, **kw):
+        if d.uuid == "bad":
+            raise AttributeError("'str' object has no attribute 'unit'")
+        return real(d, *a, **kw)
+
+    ag = HubAgent("127.0.0.1:1", agent_id="t")           # never started: offline
+    sent = []
+    ag._send = lambda msg: sent.append(msg)
+
+    def of(kind):
+        return [m for m in sent if m.WhichOneof("msg") == kind]
+
+    ag.set_devices([_desc(uuid="u1"), _desc(uuid="bad")],
+                   available=[_desc(uuid="u2", name="Avail")])
+    avail = convert.available_uuid("t", "fake-1")
+    assert {m.announce.uuid for m in of("announce")} == {"u1", "bad", avail}
+    sent.clear()
+
+    monkeypatch.setattr(convert, "descriptor_to_proto", flaky)
+    ag.set_devices([_desc(uuid="u1"), _desc(uuid="bad"), _desc(uuid="u3", name="C")],
+                   available=[_desc(uuid="u2", name="Avail")])
+    assert [m.announce.uuid for m in of("announce")] == ["u3"]   # others still go out
+    assert [m.retire.device_uuid for m in of("retire")] == ["bad"]   # now unconvertible
+    with ag._lock:
+        assert set(ag._devices) == {"u1", "u3", avail}
+    errs = [r for r in caplog.records if r.name == "hub.agent" and r.levelname == "ERROR"]
+    assert len(errs) == 1                                 # logged once…
+    ag.set_devices([_desc(uuid="u1"), _desc(uuid="bad"), _desc(uuid="u3", name="C")])
+    errs = [r for r in caplog.records if r.name == "hub.agent" and r.levelname == "ERROR"]
+    assert len(errs) == 1                                 # …per episode, not per call
+
+
+# -- docs relay across a reconnect (HY-11) -----------------------------------
+#
+# HubDocSync's out-queue used to be ONE queue for the client's whole life. After a
+# reconnect the dead session's request generator was still parked on it, so it
+# took the first message meant for the new session (lost) and could take stop()'s
+# sentinel too. Each session now owns a fresh queue its generator is pinned to.
+
+_DOC = "p1::a.md"
+
+
+def _free_addr() -> str:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return f"127.0.0.1:{port}"
+
+
+async def _until(pred, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        await asyncio.sleep(0.05)
+    return bool(pred())
+
+
+def _across_hub_restart(tmp_path, after):
+    """Alice and Bob share a doc room on an in-process hub; the hub is restarted on
+    the same port; once both have reconnected and re-joined the room on the new
+    hub, ``await after(alice, bob, bob_updates)`` runs and its result is returned.
+    Both clients and the hub are torn down afterwards."""
+    import base64
+
+    from ferrodac.net.docs import HubDocSync
+    from hub.core import Hub
+    from hub.main import build_server
+
+    addr = _free_addr()
+    (tmp_path / "p1" / "docs").mkdir(parents=True)
+    (tmp_path / "p1" / "docs" / "a.md").write_text("x", encoding="utf-8")
+    a_states, b_states, a_seeds, b_seeds, b_updates = [], [], [], [], []
+    a = HubDocSync(addr, agent_id="alice",
+                   on_seed=lambda d, s, t: a_seeds.append(s),
+                   on_state=lambda c, d: a_states.append(c))
+    b = HubDocSync(addr, agent_id="bob",
+                   on_seed=lambda d, s, t: b_seeds.append(s),
+                   on_update=lambda d, u: b_updates.append(base64.b64decode(u)),
+                   on_state=lambda c, d: b_states.append(c))
+
+    async def serve():
+        hub = Hub(projects_dir=str(tmp_path))
+        srv, _ = build_server(hub=hub)
+        srv.add_insecure_port(addr)
+        await srv.start()
+        return srv, hub
+
+    async def scenario():
+        srv, _ = await serve()
+        srv2 = None
+        try:
+            a.start()
+            b.start()
+            a.join(_DOC, actor="alice")
+            assert await _until(lambda: a_seeds, 10), "alice never got a DocSeed"
+            b.join(_DOC, actor="bob")
+            assert await _until(lambda: b_seeds, 10), "bob never got a DocSeed"
+            a.send_update(_DOC, base64.b64encode(b"PRE").decode())
+            assert await _until(lambda: b"PRE" in b_updates, 5), \
+                "no fan-out before the restart"
+
+            await srv.stop(grace=None)                  # the hub goes away …
+            assert await _until(lambda: False in a_states and False in b_states, 10), \
+                "the clients never noticed the hub going away"
+            n_a, n_b = a_states.count(True), len(b_seeds)
+            srv2, hub2 = await serve()                  # … and comes back, same port
+
+            def rejoined():
+                room = hub2._rooms.get(_DOC)
+                return (room is not None and len(room.members) == 2
+                        and a_states.count(True) > n_a and len(b_seeds) > n_b)
+            assert await _until(rejoined, 15), "the clients did not re-join the room"
+            await asyncio.sleep(0.3)                    # let bob's replay land
+            return await after(a, b, b_updates)
+        finally:
+            await asyncio.to_thread(a.stop)
+            await asyncio.to_thread(b.stop)
+            if srv2 is not None:
+                await srv2.stop(grace=None)
+
+    return asyncio.run(scenario())
+
+
+@pytest.mark.integration
+def test_docsync_first_update_after_hub_restart_is_delivered(tmp_path):
+    """The FIRST update after a reconnect must reach the peer: the dead session's
+    generator, still parked on a shared out-queue, used to swallow it (bob got
+    only POST1 and POST2)."""
+    import base64
+
+    async def after(a, b, b_updates):
+        for i in range(3):
+            a.send_update(_DOC, base64.b64encode(f"POST{i}".encode()).decode())
+
+        def posts():
+            return [u for u in b_updates if u.startswith(b"POST")]
+        await _until(lambda: len(posts()) >= 3, 5)
+        return posts()
+
+    got = _across_hub_restart(tmp_path, after)
+    assert got == [b"POST0", b"POST1", b"POST2"], f"bob received {got}"
+
+
+@pytest.mark.integration
+def test_docsync_stop_after_reconnect_is_prompt(tmp_path):
+    """stop() after a reconnect ends the LIVE session at once: its sentinel goes to
+    the live session's own queue, not to the dead session's parked generator."""
+    async def after(a, b, b_updates):
+        worker = a._thread
+        t = time.monotonic()
+        await asyncio.to_thread(a.stop)
+        elapsed = time.monotonic() - t
+        alive = worker.is_alive()
+        worker.join(timeout=10)                     # don't leak it into later tests
+        return elapsed, alive
+
+    elapsed, alive = _across_hub_restart(tmp_path, after)
+    assert elapsed < 1.0, f"stop() after a reconnect took {elapsed:.2f} s"
+    assert not alive, "stop() returned with the worker thread still running"
+
+
+def test_docsync_stop_against_silent_hub_is_prompt():
+    """A hub that accepts TCP but never speaks HTTP/2 leaves the Docs session call
+    blocked: stop() must still return at once with the worker gone."""
+    from ferrodac.net.docs import HubDocSync
+
+    in_session = threading.Event()
+
+    class DocSync(HubDocSync):
+        async def _run_session(self, ch):
+            in_session.set()
+            await super()._run_session(ch)
+
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(16)                                    # TCP handshake, then silence
+    try:
+        c = DocSync("127.0.0.1:%d" % s.getsockname()[1], agent_id="t")
+        c.start()
+        worker = c._thread
+        assert in_session.wait(5), "session never started"
+        c.join(_DOC, actor="t")
+        time.sleep(0.3)                             # …blocked on the silent hub
+        t = time.monotonic()
+        c.stop()
+        elapsed = time.monotonic() - t
+        alive = worker.is_alive()
+        worker.join(timeout=30)
+    finally:
+        s.close()
+    assert elapsed < 1.0, f"stop() took {elapsed:.2f} s against a silent hub"
+    assert not alive, "stop() returned with the worker thread still running"

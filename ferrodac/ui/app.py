@@ -17,7 +17,7 @@ import time
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
-from qtpy.QtCore import QByteArray, QSettings, Qt, QTimer, Signal
+from qtpy.QtCore import QByteArray, QStandardPaths, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QIcon, QPalette
 from qtpy.QtWidgets import (
     QApplication,
@@ -31,12 +31,13 @@ from qtpy.QtWidgets import (
 )
 
 from ..core.engine import Engine
+from ..core.errors import report
 from ..core.history import HistoryBuffer
 from ..core.manager import DeviceManager
 from ..core.markers import ORIGIN_DEVICE, RECORDING
 from ..core.projects import ProjectManager
 from ..core.registry import load_builtin_drivers
-from ._common import color_for, fmt
+from ._common import app_settings, color_for, fmt
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
@@ -67,6 +68,8 @@ from .docks import (   # noqa: F401,E501
     CursorDialog,
     ProjectActions,
     ProjectNavigator,
+    sink_units,
+    sink_value_text,
 )
 
 
@@ -84,6 +87,16 @@ def _editor_args(command: str, path: str) -> list:
     return parts + [path]
 
 
+def _extensions_root() -> str:
+    """Where installed extensions live: ``<AppConfigLocation>/extensions``, or
+    ``~/.ferrodac/extensions`` when Qt reports no config location. Shared by main()
+    (the launch-time ExtensionManager) and MainWindow._ensure_ext_manager (the
+    fallback when main() could not build one), so both use the same directory."""
+    cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
+    return (os.path.join(cfg, "extensions") if cfg else
+            os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions"))
+
+
 # The control API binds this port by default (stable address for a connector); overridable
 # via FERRODAC_CONTROL_PORT / the 'control/port' setting, or set to 0 to force ephemeral. A
 # busy default falls back to an OS-assigned port at start (still discoverable via connector.json).
@@ -99,8 +112,11 @@ class MainWindow(QMainWindow):
     _pairing_request = Signal(object)
 
     def __init__(self, manager: DeviceManager, engine: Engine, parent=None,
-                 restore_last: bool = True, extensions=None):
+                 restore_last: bool = True, extensions=None, app_dir=None):
         super().__init__(parent)
+        # the data root (store, projects, tags, session); None = <Documents>/ferroDAC.
+        # Set first: the store below is the first _app_dir() caller.
+        self._app_dir_override = os.fspath(app_dir) if app_dir is not None else None
         self.manager = manager
         self.engine = engine
         self._restore_last = restore_last
@@ -126,12 +142,19 @@ class MainWindow(QMainWindow):
         from .tasks import GuiBridge, TaskRunner, set_default_runner
         self._tasks = TaskRunner(self)
         set_default_runner(self._tasks)    # reachable by dialogs deep in the tree
+        from .gitqueue import GitOpQueue
+        self._git_ops = GitOpQueue(self._tasks)   # project git: off the GUI thread,
+        #                                           one op at a time per repo
         self._gui_bridge = GuiBridge(self)
 
         # durable store: persist EVERYTHING continuously (§7.4) so data survives a
         # restart and a span can be recorded retroactively. Degrades to the RAM
-        # ring if zarr/disk is unavailable.
+        # ring if zarr/disk is unavailable — never silently: store_error keeps the
+        # reason, a permanent red status-bar label says so from construction, and
+        # main() raises one critical dialog per launch (alert_store_disabled).
         self.store_writer = None
+        self.store_error = None          # why the durable store is disabled; None = up
+        self._store_alerted = False      # alert_store_disabled() already shown
         self._video_store = None         # §9.3 ambient video segment store
         self._video_capture = None       # the rotation service
         self.resolver = None
@@ -141,6 +164,7 @@ class MainWindow(QMainWindow):
         self._prefetch_redraw_pending = False   # coalesce prefetch-fill chart redraws
         self.time_context = None
         self.replay = None
+        self._plot_render = None           # the in-flight recording plot export (one)
         # historic-catalog resolve cache — must exist BEFORE the Dashboard is
         # constructed (its _rebuild_device_ports walks _historic_sources on a
         # store that already holds sources). A provenance edit marks it STALE
@@ -150,6 +174,9 @@ class MainWindow(QMainWindow):
         self._srcinfo_stale = False
         self._srcinfo_warming = False
         manager.provenance_changed.connect(self._mark_srcinfo_stale)
+        # a failed device op (write / option / connect …): already throttled and
+        # logged by the manager, emitted on the GUI thread → the status bar
+        manager.device_op_failed.connect(self._on_device_op_failed)
         try:
             from ..store import (RamTier, ReadService, ReplayController,
                                  Resolver, StoreWriter, TimeContext, ZarrStore)
@@ -188,8 +215,8 @@ class MainWindow(QMainWindow):
             self.time_context.anchor = self.time_context.head
             self.replay = ReplayController(
                 engine, store, self.time_context,
-                # §22 step 4: the re-stream serves ANALYSIS — all sources when
-                # processors are bound, else only traces (scalar curves are
+                # §22 step 4: the re-stream serves ANALYSIS — the bound
+                # processors' stored inputs plus traces (scalar curves are
                 # query-drawn); with neither, park/scrub re-streams nothing.
                 sources=lambda: self.dashboard.replay_source_keys(),
                 on_reset=self._replay_reset,
@@ -202,6 +229,14 @@ class MainWindow(QMainWindow):
             )
         except Exception as exc:                       # noqa: BLE001
             logging.getLogger("ferrodac").warning("durable store disabled: %s", exc)
+            self.store_error = f"{type(exc).__name__}: {exc}"
+            self._store_disabled_label = QLabel("⚠ Durable store disabled — RAM only")
+            self._store_disabled_label.setStyleSheet(
+                "color: #ff5c5c; font-weight: bold; padding: 0 6px;")
+            self._store_disabled_label.setToolTip(
+                "Data is recorded into memory only and is lost when the app closes.\n"
+                f"{self.store_error}")
+            self.statusBar().addPermanentWidget(self._store_disabled_label)
 
         # the single owner of chart curve-buffer writes (DESIGN §22 I-6, step 1):
         # every store-query draw goes through it. Accessors late-bind because the
@@ -351,6 +386,10 @@ class MainWindow(QMainWindow):
         self.manager.device_prompt_withdrawn.connect(
             self._on_device_prompt_withdrawn, Qt.QueuedConnection)
         self.manager.device_removed.connect(self._on_device_removed)
+        # a session restore REMEMBERED saved sink values (it never writes them) → tell the
+        # operator once, after the restore's own status message (see _note_saved_outputs)
+        self._saved_notice_ids: list = []
+        self.manager.saved_outputs_pending.connect(self._note_saved_outputs)
         self.interactions.added.connect(self._on_prompt_added)
         self.interactions.resolved.connect(self._on_prompt_resolved)
         self._requests_toast = RequestToast(self.interactions, self._device_name_for, self)
@@ -364,6 +403,13 @@ class MainWindow(QMainWindow):
         self._pending_share: dict = {}      # pid -> local path: push its history once the
         #                                     hub provisions a repo (git_remote arrives)
         # tags are GLOBAL — autosaved to tags.json on any change (own debounce)
+        self._tags_clean_load = False      # tags.json parsed cleanly at startup → the
+        #                                    session's first save backs it up to .bak
+        self._tags_backed_up = False       # that once-per-session .bak copy is done
+        self._tags_save_warned = False     # a failed save logs once per session
+        self._tags_save_blocked = False    # unreadable tags.json could not be moved
+        #                                    aside → never save over it this session
+        self._tags_problem = None          # the load problem reported to the user
         self._tag_save_timer = QTimer(self)
         self._tag_save_timer.setSingleShot(True)
         self._tag_save_timer.setInterval(1000)
@@ -556,14 +602,13 @@ class MainWindow(QMainWindow):
         # downsample cache. Persisted across sessions.
         self.xlink_action = view.addAction("Link time axes")
         self.xlink_action.setCheckable(True)
-        _xlink = QSettings("ferroDAC", "ferroDAC").value("view/xlink", "true") == "true"
+        _xlink = app_settings().value("view/xlink", "true") == "true"
         self.xlink_action.setChecked(_xlink)
         self.dashboard.x_link_enabled = _xlink
 
         def _set_xlink(on):
             self.dashboard.x_link_enabled = on
-            QSettings("ferroDAC", "ferroDAC").setValue("view/xlink",
-                                                       "true" if on else "false")
+            app_settings().setValue("view/xlink", "true" if on else "false")
         self.xlink_action.toggled.connect(_set_xlink)
         view.addSeparator()
         self.edit_action = view.addAction("Edit layout")
@@ -712,8 +757,7 @@ class MainWindow(QMainWindow):
         """Open `path` in the user's CONFIGURED editor command (e.g.
         ``konsole -e nvim {file}``) — run directly, no OS app-chooser. Falls back to
         the OS default when no command is set."""
-        from qtpy.QtCore import QSettings
-        cmd = QSettings("ferroDAC", "ferroDAC").value("editor/command", "", type=str) or ""
+        cmd = app_settings().value("editor/command", "", type=str) or ""
         if cmd.strip():
             import subprocess
             try:
@@ -724,8 +768,7 @@ class MainWindow(QMainWindow):
         self._reveal_path(path)                        # OS default (the .md handler)
 
     def _configure_editor(self) -> None:
-        from qtpy.QtCore import QSettings
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         cur = s.value("editor/command", "", type=str) or ""
         text, ok = QInputDialog.getText(
             self, "External editor command",
@@ -802,10 +845,13 @@ class MainWindow(QMainWindow):
             self._reveal_path(path)
 
     def _refresh_doc_collab(self) -> None:
-        """Offer the Docs view's Collaborate toggle when it's showing a HUB
-        project's doc and the hub is connected; otherwise hide it (ending any live
-        session). doc_id = "<project_id>::README.md" — the server maps it under the
-        project's docs/ folder."""
+        """Offer the Docs view's Collaborate toggle when it's showing a doc of the
+        active HUB project and the hub is connected; otherwise hide it (ending any
+        live session). doc_id = "<project_id>::<relpath>" for the OPEN doc
+        (Project.doc_room_relpath: the root README → "README.md", docs/sub/x.md →
+        "sub/x.md"); the server maps it under the project's docs/ folder. A doc
+        with no room (outside the active project's docs/, e.g. another project's
+        file after a project switch) gets no target."""
         if self._docs_view is None:
             return
         p = self._project_mgr.active
@@ -813,7 +859,11 @@ class MainWindow(QMainWindow):
         # (a clone — is_hub is False now, but it's still the same hub doc).
         on_hub = p is not None and (getattr(p, "is_hub", False)
                                     or self._project_mgr.is_on_hub(p.id))
-        doc_id = f"{p.id}::README.md" if (on_hub and self.hub.connected) else None
+        doc_id = None
+        if on_hub and self.hub.connected:
+            rel = p.doc_room_relpath(self._docs_view.path)
+            if rel is not None:
+                doc_id = f"{p.id}::{rel}"
         self._docs_view.set_collab_target(self.hub if doc_id else None, doc_id)
 
     def _lock_chrome(self, editable: bool) -> None:
@@ -842,7 +892,9 @@ class MainWindow(QMainWindow):
             self._retire_remote_prompts()       # relay gone → drop un-answerable remote cards
         if self.reads is not None:
             self.reads.invalidate()             # hub tier joined/left → coverage moved
-        # surface (or retire) the hub's historic catalog as routable ports
+        # surface (or retire) the hub's historic catalog as routable ports — on
+        # connect it is usually still loading (off-thread ListSources); the hub
+        # controller refreshes the ports again when it lands
         self.dashboard.refresh_ports()
         self._refresh_explorer()                # enable/disable the “On the hub…” item
         self._refresh_doc_collab()              # offer/retire the Collaborate toggle
@@ -944,20 +996,28 @@ class MainWindow(QMainWindow):
         if detail:
             self.hub_action.setToolTip(detail)
         if state == "connected":                # we genuinely linked → reconnect next launch
-            QSettings("ferroDAC", "ferroDAC").setValue("hub/autoconnect", True)
+            app_settings().setValue("hub/autoconnect", True)
 
     def _ensure_ext_manager(self):
+        """The injected ExtensionManager, or — when main() could not build one — a
+        fresh one over _extensions_root(), built once and kept."""
         if self._extensions is None:
             from ..extensions import ExtensionManager
-            cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
-            root = (os.path.join(cfg, "extensions") if cfg else
-                    os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions"))
-            self._extensions = ExtensionManager(root)
+            self._extensions = ExtensionManager(_extensions_root())
         return self._extensions
 
     def _open_extensions(self):
-        from .extensions_view import ExtensionsDialog
-        ExtensionsDialog(self._ensure_ext_manager(), self).exec()
+        # a menu slot: a failure building the manager/dialog becomes a warning box,
+        # never an exception escaping into the Qt event loop.
+        try:
+            from .extensions_view import ExtensionsDialog
+            dlg = ExtensionsDialog(self._ensure_ext_manager(), self)
+        except Exception as exc:                    # noqa: BLE001
+            logging.getLogger("ferrodac").warning("extensions dialog failed", exc_info=True)
+            QMessageBox.warning(self, "Extensions unavailable",
+                                f"Could not open the extensions manager:\n{exc}")
+            return
+        dlg.exec()
 
     def _open_hub(self):
         if not self.hub.available:
@@ -965,7 +1025,7 @@ class MainWindow(QMainWindow):
                 "ferroDAC Cloud needs grpcio — install it in this Python "
                 "environment (pip install grpcio).", 8000)
             return
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         agent, viewer = self.hub.roles
         dlg = ConnectHubDialog(
             addr=self.hub.addr or s.value("hub/addr", "localhost:50051"),
@@ -985,7 +1045,7 @@ class MainWindow(QMainWindow):
             s.setValue("hub/addr", addr)            # remember for next time
             s.setValue("hub/agent", as_agent)
             s.setValue("hub/viewer", as_viewer)
-            self.hub.connect(addr, as_agent, as_viewer)
+            self.hub.connect_to_hub(addr, as_agent, as_viewer)
 
     def maybe_autoconnect(self) -> None:
         """Reconnect to the last hub on launch if we were connected when we quit
@@ -993,7 +1053,7 @@ class MainWindow(QMainWindow):
         app entry point AFTER show — never in headless tests."""
         if not (self.hub.available and self._restore_last):
             return
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         if not s.value("hub/autoconnect", False, type=bool):
             return
         addr = s.value("hub/addr", "", type=str)
@@ -1002,7 +1062,7 @@ class MainWindow(QMainWindow):
         if addr and (agent or viewer):
             # still-open prompts re-publish via _on_hub_connection →
             # _republish_local_prompts (the one hook every connect path shares)
-            self.hub.connect(addr, agent, viewer)
+            self.hub.connect_to_hub(addr, agent, viewer)
 
     def _add_tag(self):
         dlg = _MarkerDialog(parent=self)
@@ -1129,7 +1189,28 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"📷 {label}: {reason}", 6000)
 
     # -- record --------------------------------------------------------------
+    def alert_store_disabled(self) -> None:
+        """The critical dialog for a disabled durable store (see store_error): shown
+        at most once per window, and only when called — main() calls it once per
+        launch, after the window is up. Never from the constructor, so a window
+        built without an event loop (the tests, the --self-check gui check) can't
+        block on a modal dialog."""
+        if self.store_error is None or self._store_alerted:
+            return
+        self._store_alerted = True
+        store = os.path.join(self._app_dir(), "store.zarr")
+        QMessageBox.critical(
+            self, "Durable store disabled",
+            "ferroDAC could not open its local data store, so this session records "
+            "into memory only: the data is lost when the app closes, and the "
+            "timeline and export are unavailable.\n\n"
+            f"{self.store_error}\n\nStore: {store}")
+
     def _app_dir(self) -> str:
+        """The data root: the ``app_dir`` this window was built with (tests isolate it
+        that way), else <Documents>/ferroDAC."""
+        if getattr(self, "_app_dir_override", None):
+            return self._app_dir_override
         from qtpy.QtCore import QStandardPaths
         docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
             or os.path.expanduser("~")
@@ -1316,10 +1397,51 @@ class MainWindow(QMainWindow):
         for pid in gone:      # AGENT: close them on the hub too, else viewers keep ghost cards
             self.hub.close_prompt(pid, by="device removed")
 
+    def _on_device_op_failed(self, instance_id, what, message) -> None:
+        """A device op failed (manager.device_op_failed): show it in the status bar
+        for 8 s, under the device's name (its id when the manager has no descriptor).
+        A failed write or option change also stays in the device's last_error until
+        that sink or option next succeeds (or the device reconnects)."""
+        desc = self.manager.descriptor(instance_id)
+        name = desc.name if desc is not None else instance_id
+        self.statusBar().showMessage(f"⚠ {name}: {what} failed — {message}", 8000)
+
+    def _note_saved_outputs(self, instance_id) -> None:
+        """A restore remembered a device's saved outputs. Collect the ids and show ONE
+        notice on the next event-loop turn (0 ms), so a restore of several devices gives
+        one message and it lands after open_session's own "Loaded …" status."""
+        if instance_id not in self._saved_notice_ids:
+            self._saved_notice_ids.append(instance_id)
+        if len(self._saved_notice_ids) == 1:
+            QTimer.singleShot(0, self._show_saved_outputs_notice)
+
+    def _show_saved_outputs_notice(self) -> None:
+        """Status message (15 s) + log line listing the saved outputs that differ from
+        the instruments' current values; nothing when none differ."""
+        ids, self._saved_notice_ids = self._saved_notice_ids, []
+        parts = []
+        for iid in ids:
+            items = self.manager.saved_outputs(iid)
+            if not items:
+                continue
+            desc = self.manager.descriptor(iid)
+            units = sink_units(desc)
+            vals = ", ".join(f"{sid}={sink_value_text(saved, units.get(sid, ''))}"
+                             for sid, _name, saved, _cur in items)
+            parts.append(f"{desc.name if desc else iid} ({vals})")
+        if not parts:
+            return
+        msg = (f"Saved outputs not applied: {'; '.join(parts)} — open the device's "
+               f"Configure… (⚙) to apply")
+        logging.getLogger("ferrodac").info(msg)
+        self.statusBar().showMessage(msg, 15000)
+
     def _on_prompt_added(self, prompt) -> None:
-        """A new request arrived → pop the non-blocking arrival toast and (for a critical
-        one) surface the Requests inbox. Never a hard modal — the operator can keep working."""
-        self._requests_toast.present(prompt)
+        """A new request arrived → offer it to the non-blocking arrival toast (which keeps a
+        visible critical banner up rather than let a routine arrival replace it; that one
+        still lands in the inbox and the status bar below) and (for a critical one) surface
+        the Requests inbox. Never a hard modal — the operator can keep working."""
+        self._requests_toast.offer(prompt)
         if prompt.is_critical:
             self.requests_dock.show()
             self.requests_dock.raise_()
@@ -1435,16 +1557,42 @@ class MainWindow(QMainWindow):
         return os.path.join(self._app_dir(), "tags.json")
 
     def _load_global_tags(self) -> None:
+        """Load tags.json into the catalog without ever losing it to a bad file.
+
+        * Unreadable (I/O error, bad JSON, not a list): the file is moved aside to
+          ``tags.json.corrupt-<stamp>``, the catalog is restored from
+          ``tags.json.bak`` when that parses, the user is told, and the legacy
+          migration is NOT run (it would save an old session's markers over it).
+        * Partly readable: the readable tags load, the unreadable entries are kept
+          verbatim for the next save, a ``tags.json.partial-<stamp>`` copy is
+          taken and the user is told.
+        * Clean: marks the load clean, so the session's first save backs the file
+          up to ``tags.json.bak``.
+        """
+        markers = self.dashboard.markers
         path = self._global_tags_path()
         if os.path.exists(path):
             try:
                 with open(path, encoding="utf-8") as fh:
-                    self.dashboard.markers.from_list(json.load(fh))
+                    n, bad = markers.from_list(json.load(fh))
+            except (OSError, ValueError, RecursionError) as exc:  # JSONDecodeError ⊂ ValueError
+                self._quarantine_global_tags(path, exc)
                 return
-            except Exception:                       # noqa: BLE001
-                pass
-        # one-time migration: lift markers embedded in a legacy session / working
-        # layout into the global tag store.
+            if bad:
+                try:
+                    copy = self._aside_path(path, "partial")
+                    shutil.copy2(path, copy)
+                    where = f"original copied to {os.path.basename(copy)}"
+                except OSError as exc:
+                    where = f"could not copy the original: {exc}"
+                self._report_tags_problem(
+                    f"Tag catalog {path}: {n} loaded, {len(bad)} unreadable kept "
+                    f"as-is ({where}).")
+            else:
+                self._tags_clean_load = True
+            return
+        # one-time migration (no tags.json yet): lift markers embedded in a legacy
+        # session / working layout into the global tag store.
         for src in (os.path.join(self._app_dir(), "session.json"),
                     self._project_mgr.active.working_path):
             if src and os.path.exists(src):
@@ -1454,24 +1602,101 @@ class MainWindow(QMainWindow):
                 except Exception:                   # noqa: BLE001
                     embedded = []
                 if embedded:
-                    self.dashboard.markers.from_list(embedded)
+                    try:
+                        markers.from_list(embedded)
+                    except ValueError:              # not a list → nothing to lift
+                        continue
                     self._save_global_tags()
                     return
+
+    @staticmethod
+    def _aside_path(path: str, kind: str) -> str:
+        """``<path>.<kind>-<YYYYmmddTHHMMSS>``, suffixed -1, -2… if it exists, so
+        an earlier set-aside copy is never overwritten."""
+        base = f"{path}.{kind}-{time.strftime('%Y%m%dT%H%M%S')}"
+        out, i = base, 1
+        while os.path.exists(out):
+            out, i = f"{base}-{i}", i + 1
+        return out
+
+    def _quarantine_global_tags(self, path: str, err: Exception) -> None:
+        """An unreadable tags.json: move it aside (so no save can overwrite it),
+        restore the catalog from tags.json.bak if that parses, and report."""
+        aside = self._aside_path(path, "corrupt")
+        try:
+            os.replace(path, aside)
+            note = f"moved aside to {os.path.basename(aside)}"
+        except OSError as exc:
+            self._tags_save_blocked = True          # it stays at `path`: never save over it
+            note = (f"could not be moved aside ({exc}); tag autosave is off for "
+                    f"this session so it is not overwritten")
+        bak = path + ".bak"
+        if os.path.exists(bak):
+            try:
+                with open(bak, encoding="utf-8") as fh:
+                    n, bad = self.dashboard.markers.from_list(json.load(fh))
+                restored = f"Restored {n} tag(s) from {os.path.basename(bak)}"
+                if bad:
+                    restored += f" ({len(bad)} unreadable kept as-is)"
+            except (OSError, ValueError, RecursionError) as exc:
+                restored = f"The backup {os.path.basename(bak)} is unreadable too ({exc})"
+        else:
+            restored = f"No {os.path.basename(bak)} to restore from"
+        self._report_tags_problem(
+            f"Tag catalog {path} is unreadable ({err}); {note}. {restored}.")
+
+    def _report_tags_problem(self, msg: str) -> None:
+        """Record a tag-catalog load problem (``_tags_problem``), log it as a
+        WARNING and show it in a non-modal box on the next event-loop turn, so
+        it never blocks startup."""
+        self._tags_problem = msg
+        logging.getLogger("ferrodac").warning("%s", msg)
+        QTimer.singleShot(0, self._show_tags_problem)
+
+    def _show_tags_problem(self) -> None:
+        box = QMessageBox(QMessageBox.Warning, "Tag catalog", self._tags_problem or "",
+                          QMessageBox.Ok, self)
+        box.setModal(False)
+        box.setAttribute(Qt.WA_DeleteOnClose, True)
+        box.show()
 
     def _schedule_tag_save(self):
         if getattr(self, "_autosave_on", False):
             self._tag_save_timer.start()
 
     def _save_global_tags(self):
+        """Write the catalog to tags.json durably: a temp file, flushed and
+        fsynced, then an atomic replace. The session's first save after a CLEAN
+        load first copies the existing tags.json to tags.json.bak. Each failure
+        is shown in the status bar; it is logged as a warning (with the
+        traceback) once per session."""
+        if self._tags_save_blocked:
+            return
         path = self._global_tags_path()
+        if self._tags_clean_load and not self._tags_backed_up:
+            self._tags_backed_up = True
+            try:
+                if os.path.exists(path):
+                    shutil.copy2(path, path + ".bak")
+            except Exception:                        # noqa: BLE001
+                self._warn_tag_save(path)
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
             tmp = path + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(self.dashboard.markers.to_list(), fh)
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, path)                    # atomic
         except Exception:                            # noqa: BLE001
-            pass
+            self._warn_tag_save(path)
+
+    def _warn_tag_save(self, path: str) -> None:
+        self.statusBar().showMessage("Tag catalog NOT saved — see the log", 10000)
+        if not self._tags_save_warned:
+            self._tags_save_warned = True
+            logging.getLogger("ferrodac").warning(
+                "could not save the tag catalog to %s", path, exc_info=True)
 
     def _migrate_legacy_session(self) -> None:
         """Carry an existing global session.json into the Default project's
@@ -1571,21 +1796,16 @@ class MainWindow(QMainWindow):
                 f"Shared “{rec.get('name')}” — provisioning its repo…", 5000)
 
         if path:
-            # Commit current content OFF the GUI thread: a chain of git subprocesses
-            # (init/config/add/status/commit) can block for an unbounded time (a slow
-            # or networked filesystem, an index lock, slow process spawn), and the
-            # watchdog caught it freezing the paint thread. Share the record whether
-            # the commit succeeds, fails, or has nothing to commit — never freeze.
-            from ..core.projectgit import ProjectRepo
-            author = self._git_identity()
+            # Commit current content OFF the GUI thread, through the per-repo git queue
+            # (after any git op already queued on this folder): a chain of git
+            # subprocesses (init/config/add/status/commit) can block for an unbounded
+            # time (a slow or networked filesystem, an index lock, slow process
+            # spawn), and the watchdog caught it freezing the paint thread. Share the
+            # record whether the commit succeeds, fails, or has nothing to commit —
+            # never freeze. (A repeated share finds the project already untracked.)
             self.statusBar().showMessage("Preparing project to share…", 4000)
-            self._tasks.run(
-                lambda ctx: ProjectRepo(path).commit("Shared to hub", author=author),
-                title="Sharing project",
-                why="Committing the project's history before sharing it to the hub",
-                exclusive=f"share:{pid}", on_busy="reject",
-                on_done=lambda _r: do_share(),
-                on_error=lambda _m: do_share())
+            self._git_ops.commit(path, "Shared to hub", author=self._git_identity(),
+                                 on_done=lambda _sha, _err: do_share())
         else:
             do_share()
 
@@ -1595,24 +1815,23 @@ class MainWindow(QMainWindow):
         real thing (not an empty repo). No-op in the native dial (no auto-provision)."""
         if not self._pending_share:
             return
-        from ..core.projectgit import ProjectRepo
         for pid, path in list(self._pending_share.items()):
             url = self._project_mgr.hub_git_remote(pid)
             if not url:
                 continue                                  # not provisioned (yet / native dial)
             self._pending_share.pop(pid, None)
 
-            def work(ctx, path=path, url=url, pid=pid):
-                repo = ProjectRepo(path)
-                repo.set_remote(url)                      # credential-free origin
+            def work(repo, url=url, pid=pid):             # worker thread, queued per repo
+                # credential-free origin; a hub-supplied URL must be a network
+                # form (ValueError → on_error below otherwise)
+                repo.set_remote(url, allow_local=False)
                 cred = self.hub.git_credential(pid)       # ephemeral (url, user, pass)
                 creds = (cred[1], cred[2]) if cred else None
                 return repo.push(creds)                   # token injected for this push only
 
-            self._tasks.run(
-                work, title="Publishing shared project",
+            self._git_ops.run(
+                path, work, title="Publishing shared project",
                 why="Uploading the project's history so collaborators can clone it",
-                exclusive=f"push:{path}", on_busy="reject",
                 on_done=lambda res: self.statusBar().showMessage(
                     "Pushed the shared project to its repo — collaborators can clone it now."
                     if res[0] else
@@ -1655,7 +1874,9 @@ class MainWindow(QMainWindow):
         def clone_work(ctx, pid=pid, url=url, dest=dest):
             cred = self.hub.git_credential(pid)           # ephemeral (url, user, pass)
             creds = (cred[1], cred[2]) if cred else None
-            return ProjectRepo.clone(url, dest, creds)    # token injected for this clone only
+            # token injected for this clone only; the record's URL must be a network
+            # form (clone's strict default) — else ValueError → "Clone failed"
+            return ProjectRepo.clone(url, dest, creds)
 
         self._tasks.run(
             clone_work,
@@ -1842,12 +2063,19 @@ class MainWindow(QMainWindow):
 
     def _switch_project(self, pid: str) -> None:
         """Make `pid` active: persist the current project's working layout, then
-        swap the dashboard to the target's (devices stay — they're global)."""
+        swap the dashboard to the target's (devices stay — they're global). The
+        target's working session wins when it has one, and the autosave target is
+        re-bound only to the named layout that was open when it was saved (its
+        "active_layout"), never to whichever layout sorts first. Without a working
+        session the first named layout (or a new "Default") is loaded and becomes
+        the live, autosaving one. A bad saved layout never makes it raise: the
+        restore is contained and any restore problems stay visible in the status
+        bar after the 'Project: …' notice."""
         mgr = self._project_mgr
         if mgr.active is None or mgr.active.id == pid or mgr.get(pid) is None:
             return
-        try:
-            self._write_session(mgr.active.working_path)   # save current
+        try:   # save current, recording which named layout (if any) is open in it
+            self._write_session(mgr.active.working_path, working=True)
         except Exception:                          # noqa: BLE001
             pass
         mgr.set_active(pid)                               # persists to the registry
@@ -1857,12 +2085,18 @@ class MainWindow(QMainWindow):
         p = mgr.active
         names = p.layouts()
         path = p.layout_path(names[0]) if names else p.layout_path("Default")
+        problems = []                              # restore problems, kept visible below
         if os.path.exists(p.working_path):
             # FULL restore — the target's live working session carries the panel ARRANGEMENT
             # and its saved DEVICES, not just the layout model. Switching a project (or
             # reopening a hub one) used to import only ["layout"], dropping both. geometry=False
-            # keeps the window chrome put across a mid-session switch.
-            self.open_session(p.working_path, geometry=False)
+            # keeps the window chrome put across a mid-session switch. open_session never
+            # raises; it logs its problems, returns them and remembers the file itself.
+            problems = self.open_session(p.working_path, geometry=False)
+            # the dashboard now holds the WORKING session, not names[0]: binding that
+            # layout would let the next autosave overwrite it. Re-bind only the layout
+            # that was open when this working session was saved.
+            self._relink_active_layout(p, self._read_session_data(p.working_path))
         elif names:                                # a named layout but no working session yet
             layout = {}
             try:
@@ -1870,20 +2104,30 @@ class MainWindow(QMainWindow):
                     layout = json.load(fh).get("layout", {})
             except Exception:                      # noqa: BLE001
                 layout = {}
-            self.dashboard.import_layout(layout)
+            # contained and reported exactly like open_session: never raises (a failed
+            # import quarantines the file first), so the layout below still goes live
+            problems = self._import_layout_contained(layout, path)
+            self._report_restore_problems(path, problems)
+            self._active_layout_path = path        # the open layout is live (autosaves to it)
+            self._remember(path)
         else:                                      # brand-new project → a default layout
             self.dashboard.import_layout({})
             if not self.dashboard.panels():
                 self.dashboard.add_panel("chart")  # a default chart to start from
             self._write_session(path)              # persist it as the project's first layout
-        self._active_layout_path = path            # the open layout is live (autosaves to it)
-        self._remember(path)
+            self._active_layout_path = path        # the open layout is live (autosaves to it)
+            self._remember(path)
         self._wire_doc_panels()                    # macro services for any doc panels
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:
             self._open_active_doc()                # follow the switch to its README
-        self.statusBar().showMessage(f"Project: {mgr.active.name}", 5000)
+        if problems:                               # don't let the switch notice hide them
+            self.statusBar().showMessage(
+                f"Project: {mgr.active.name} — {self._restore_problems_text(problems)}",
+                20000)
+        else:
+            self.statusBar().showMessage(f"Project: {mgr.active.name}", 5000)
 
     def _on_export(self):
         """File ▸ Export CSV — materialise the current TIMELINE WINDOW for ALL
@@ -1978,9 +2222,10 @@ class MainWindow(QMainWindow):
 
     def _export_plots(self, mid=None):
         """The rec-card 🖼 Plots button: render THIS recording's charts (through the
-        processors, via the shared park+ImageExporter helper) into the canonical
+        processors, via the off-screen render helper) into the canonical
         reports/<run>/plots/ — so the /rec macro finds them — and ALSO copy them to a
-        folder of your choosing. One render, two homes."""
+        folder of your choosing. One render, two homes. The render is asynchronous:
+        the rest runs when it is done."""
         m = self.dashboard.markers.get(mid) if mid else None
         if m is None or m.t_end is None:
             self.statusBar().showMessage("Select a finished recording to export.", 6000)
@@ -1989,23 +2234,27 @@ class MainWindow(QMainWindow):
         if dest is None:
             self.statusBar().showMessage("No active project — can't export plots.", 6000)
             return
-        files = self._render_recording_plots(mid, os.path.join(dest, "plots"))
-        if not files:
-            self.statusBar().showMessage("No charts to export (or the window is empty).", 6000)
-            return
-        folder = QFileDialog.getExistingDirectory(self, "Also save a copy to…")
-        extra = 0
-        if folder:
-            import shutil
-            for f in files:
-                try:
-                    shutil.copy2(f["abspath"], os.path.join(folder, os.path.basename(f["abspath"])))
-                    extra += 1
-                except Exception:              # noqa: BLE001
-                    pass
-        tail = f" (+ copy → {folder})" if extra else ""
-        self.statusBar().showMessage(
-            f"Exported {len(files)} plot(s) → project reports{tail}", 7000)
+
+        def after(files):
+            if not files:
+                self.statusBar().showMessage(
+                    "No charts to export (or the window is empty).", 6000)
+                return
+            folder = QFileDialog.getExistingDirectory(self, "Also save a copy to…")
+            extra = 0
+            if folder:
+                for f in files:
+                    try:
+                        shutil.copy2(f["abspath"],
+                                     os.path.join(folder, os.path.basename(f["abspath"])))
+                        extra += 1
+                    except Exception:              # noqa: BLE001
+                        pass
+            tail = f" (+ copy → {folder})" if extra else ""
+            self.statusBar().showMessage(
+                f"Exported {len(files)} plot(s) → project reports{tail}", 7000)
+
+        self._render_recording_plots(mid, os.path.join(dest, "plots"), on_done=after)
 
     # -- editor /proc macro: cite a processor's source (open science) --------
     def _list_processors(self) -> list:
@@ -2057,12 +2306,14 @@ class MainWindow(QMainWindow):
         """Push current merged device provenance (descriptor + user metadata) to the
         store writer, keyed by the data-plane id (uuid|instance_id) — the source-key
         prefix — so it's frozen alongside the data. Carries all three ids for later
-        reconciliation (uuid / instance_id / serial)."""
+        reconciliation (uuid / instance_id / serial), and each source's unit, so a
+        unit change is change-logged. Also pushes each source's declaration
+        (name, unit, dtype), which the writer persists with the source."""
         if getattr(self, "store_writer", None) is None:
             return
         from ..core.devicemeta import device_key, merge_device_info
         meta = self._device_meta()
-        recs = {}
+        recs, decl = {}, {}
         for d in self.manager.active_descriptors():
             did = d.uuid or d.instance_id
             if not did:
@@ -2071,14 +2322,20 @@ class MainWindow(QMainWindow):
             rec["device_id"] = did
             rec["uuid"] = d.uuid or ""
             rec["instance_id"] = d.instance_id or ""
-            # Per-source σ MODEL (DESIGN §19.0), serialised so the change-log
-            # time-resolves it (Keithley range → device_record_at at query time).
             for s in d.sources:
+                # Per-source σ MODEL (DESIGN §19.0), serialised so the change-log
+                # time-resolves it (Keithley range → device_record_at at query time).
                 u = getattr(s, "uncertainty", None)
                 if u is not None:
                     rec[f"uncertainty:{s.id}"] = u.to_dict()
+                # The unit, change-logged the same way: the export labels each
+                # sample with the unit it was taken in (store/export.py).
+                unit = s.unit or ""
+                rec[f"unit:{s.id}"] = unit
+                decl[f"{did}/{s.id}"] = {"name": s.name, "unit": unit, "dtype": s.dtype}
             recs[did] = rec
         self.store_writer.set_device_records(recs)
+        self.store_writer.set_source_meta(decl)
 
     def _retry_empty_sigma_timelines(self) -> None:
         """Evict only the σ-timeline entries that resolved EMPTY, so a model first
@@ -2169,14 +2426,12 @@ class MainWindow(QMainWindow):
 
     def _ensure_prompted_loaded(self) -> None:
         if not hasattr(self, "_prompted_meta"):
-            from qtpy.QtCore import QSettings
-            v = QSettings("ferroDAC", "ferroDAC").value(
+            v = app_settings().value(
                 "devicemeta/prompted", [], type=list)
             self._prompted_meta = set(v or [])
 
     def _persist_prompted(self) -> None:
-        from qtpy.QtCore import QSettings
-        QSettings("ferroDAC", "ferroDAC").setValue(
+        app_settings().setValue(
             "devicemeta/prompted", list(self._prompted_meta))
 
     def _device_meta(self):
@@ -2342,69 +2597,154 @@ class MainWindow(QMainWindow):
                     pass
         return dest
 
-    def _render_recording_plots(self, rec_id: str, dest_dir: str, spec=None) -> list:
-        """Render a recording's charts to PNGs via the REAL pipeline so the dataflow
-        PROCESSORS apply (charts aren't raw Zarr): park the timeline on the recording —
-        re-streaming the slice through the processor graph into the panels — then
-        ImageExporter the populated plots at the configured resolution (off-screen,
-        independent of on-screen size), and restore the prior view. A deliberate,
-        progress-pumped action. Returns [{name, abspath, kind}]."""
-        from qtpy.QtWidgets import QApplication
-        from qtpy.QtCore import Qt
-        from pyqtgraph.exporters import ImageExporter
+    def _render_recording_plots(self, rec_id: str, dest_dir: str, spec=None,
+                                on_done=None, timeout_s: float = 60.0) -> None:
+        """Render a recording's plot panels to PNGs via the REAL pipeline, so the
+        dataflow PROCESSORS apply (charts aren't raw Zarr), and call
+        `on_done([{name, abspath, kind}])` when finished. Asynchronous.
+
+        The panels are drawn OFF-SCREEN from a PRIVATE TimeContext parked on the
+        recording (ui/plotrender.py): copies of the panels and processors, fed the
+        window query and the re-stream. The shared timeline is never parked, so the
+        user's view stays as it is and processor-derived control, which pauses
+        while the timeline is not live, keeps running (cross-check A5).
+
+        It exports once the copies' window draws and the re-stream have landed
+        (two polls in a row, 50 ms apart, so queued deliveries and autoranges
+        settle). After `timeout_s` it exports what it has, says the plots may be
+        incomplete, and logs a warning. One export runs at a time: another one is
+        refused at once with on_done([]).
+
+        When it refuses (another export running, no durable store) or cannot
+        start, the reason is shown in the status bar AFTER on_done([]), so a
+        caller's own "no files" message does not hide it."""
+        done = on_done or (lambda files: None)
+
+        def refuse(message: str, ms: int) -> None:
+            try:
+                done([])
+            finally:                           # shown last: the reason, not the
+                self.statusBar().showMessage(message, ms)   # caller's "no files"
+
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None:
-            return []
+            done([])
+            return
+        if self._plot_render is not None:
+            refuse("Plot export already running", 5000)
+            return
         charts = [p for p in self.dashboard.panels()
                   if getattr(p, "export_item", None) and p.export_item() is not None]
         if not charts:
-            return []
+            done([])
+            return
+        if self.resolver is None or self.replay is None:
+            refuse("Durable store unavailable — plot export disabled", 6000)
+            return
         os.makedirs(dest_dir, exist_ok=True)
-        tc = self.time_context
-        was_following = tc.following if tc is not None else False
-        prev = tc.window if tc is not None else None
-        QApplication.setOverrideCursor(Qt.WaitCursor)
-        self.statusBar().showMessage("Rendering recording plots…")
-        out = []
+        from .plotrender import OffscreenPlotRender
+        job = None
         try:
-            for p in charts:                       # clean figures — no record overlay
-                if hasattr(p, "set_regions_visible"):
-                    p.set_regions_visible(False)
-            if tc is not None:                     # ← LOADS the slice through processors
-                tc.park_window(m.t, m.t_end)
-            self.dashboard.zoom_to(m.t, m.t_end)
-            QApplication.processEvents()           # flush the re-stream + repaint
-            for p in charts:
-                pi = p.export_item()
+            job = OffscreenPlotRender(self.dashboard, charts, m.t, m.t_end,
+                                      resolver=self.resolver, reads=self.reads,
+                                      runner=self._tasks,
+                                      gui_pump=self._gui_bridge.post_and_wait,
+                                      parent=self)
+            job.start()                        # private park: query draws + re-stream
+        except Exception:                      # noqa: BLE001 — report, never wedge
+            logging.getLogger("ferrodac").warning(
+                "recording plot export could not start", exc_info=True)
+            if job is not None:
+                job.close()
+            refuse("Plot export failed — see the log", 6000)
+            return
+        timer = QTimer(self)
+        timer.setInterval(50)
+        state = {"ready": 0, "deadline": time.monotonic() + float(timeout_s)}
+        self._plot_render = (job, timer, done)
+        self.statusBar().showMessage("Rendering recording plots…")
+
+        def finish(complete: bool) -> None:
+            timer.stop()
+            timer.deleteLater()
+            self._plot_render = None
+            out = []
+            try:
+                if not complete:
+                    logging.getLogger("ferrodac").warning(
+                        "recording plot export: data still loading after %g s — "
+                        "exporting what has landed", timeout_s)
+                out = self._export_offscreen_plots(job, dest_dir, spec)
+            finally:
+                job.close()
+            if complete:
+                self.statusBar().clearMessage()
+            try:
+                done(out)
+            finally:
+                if not complete:               # shown last: the caller's message
+                    self.statusBar().showMessage(   # must not hide it
+                        f"Recording plots: data still loading after {timeout_s:g} s "
+                        "— the plots may be incomplete", 10000)
+
+        def poll() -> None:
+            if job.ready():
+                state["ready"] += 1
+                if state["ready"] >= 2:
+                    finish(True)
+                return
+            state["ready"] = 0
+            if time.monotonic() >= state["deadline"]:
+                finish(False)
+
+        timer.timeout.connect(poll)
+        timer.start()
+
+    def _export_offscreen_plots(self, job, dest_dir: str, spec=None) -> list:
+        """ImageExporter each off-screen copy at its panel's export resolution
+        (off-screen, independent of on-screen size). Returns [{name, abspath,
+        kind}]; a panel that fails is logged and skipped."""
+        from pyqtgraph.exporters import ImageExporter
+        job.prepare_export()
+        out = []
+        for p, cp in job.copies:
+            try:
+                pi = cp.export_item()
                 if pi is None:
                     continue
                 pspec = spec or self.dashboard.export_spec_for(p)   # per-panel resolution
                 png = os.path.join(dest_dir, f"{p.panel_id}.png")
-                try:
-                    exporter = ImageExporter(pi)
-                    exporter.parameters()["width"] = int(pspec.get("width", 1600))
-                    if int(pspec.get("height", 0)) > 0:
-                        exporter.parameters()["height"] = int(pspec["height"])
-                    exporter.export(png)
-                    self._tag_png_dpi(png, int(pspec.get("dpi", 0)))
-                    if os.path.exists(png):
-                        out.append({"name": getattr(p, "title", "") or p.panel_id,
-                                    "abspath": png, "kind": "plot"})
-                except Exception:                  # noqa: BLE001 — skip a bad panel
-                    pass
-        finally:
-            for p in charts:
-                if hasattr(p, "set_regions_visible"):
-                    p.set_regions_visible(True)
-            if tc is not None:                     # put the user back where they were
-                if was_following:
-                    tc.follow_now()
-                elif prev is not None:
-                    tc.park_window(*prev)
-                    self.dashboard.zoom_to(*prev)
-            QApplication.restoreOverrideCursor()
-            self.statusBar().clearMessage()
+                scene = pi.scene()
+                if scene is not None and hasattr(scene, "prepareForPaint"):
+                    scene.prepareForPaint()         # apply a pending (Y) autorange
+                exporter = ImageExporter(pi)
+                exporter.parameters()["width"] = int(pspec.get("width", 1600))
+                if int(pspec.get("height", 0)) > 0:
+                    exporter.parameters()["height"] = int(pspec["height"])
+                exporter.export(png)
+                self._tag_png_dpi(png, int(pspec.get("dpi", 0)))
+                if os.path.exists(png):
+                    out.append({"name": getattr(p, "title", "") or p.panel_id,
+                                "abspath": png, "kind": "plot"})
+            except Exception:                      # noqa: BLE001 — skip a bad panel
+                logging.getLogger("ferrodac").warning(
+                    "plot export failed for %s", p.panel_id, exc_info=True)
         return out
+
+    def _cancel_plot_render(self) -> None:
+        """Drop an in-flight recording plot export (the window is closing): stop its
+        poll, delete its off-screen copies, and answer its caller with no files."""
+        if self._plot_render is None:
+            return
+        job, timer, done = self._plot_render
+        self._plot_render = None
+        timer.stop()
+        job.close()
+        try:
+            done([])
+        except Exception:                          # noqa: BLE001 — closing anyway
+            logging.getLogger("ferrodac").debug("plot export callback failed",
+                                                exc_info=True)
 
     @staticmethod
     def _tag_png_dpi(png: str, dpi: int) -> None:
@@ -2424,29 +2764,57 @@ class MainWindow(QMainWindow):
         except Exception:                          # noqa: BLE001
             pass
 
-    def _export_recording_for_doc(self, rec_id: str) -> list:
-        """Export-NOW for the /rec macro: render the recording's CSV + plots fresh into
-        the canonical reports/<run>/. Returns [{name, abspath, kind}]."""
+    def _export_recording_for_doc(self, rec_id: str, on_done) -> None:
+        """Export-NOW for the /rec macro: export the recording's CSV bundle and render
+        its plots fresh into the canonical reports/<run>/, then call
+        on_done([{name, abspath, kind}]). Asynchronous: the CSV export runs off the
+        GUI thread as a task (the store writer flushed first, as Stop-Recording
+        does), and the plots render once it has finished.
+
+        A failed CSV export is logged and shown in the status bar ('Export failed:
+        …', after on_done so the plot render does not clear it); the plots still
+        render and on_done gets them alone. A second Export now of the same
+        recording while one runs is refused: on_done([]) and a status message."""
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None or self.resolver is None:
-            return []
+            on_done([])
+            return
         dest = self._recording_run_dir(m)
         if dest is None:
-            return []
-        files = []
-        from ..store import export_window
-        try:
-            export_window(dest, self.dashboard.export_sources(), self.resolver,
-                          m.t, m.t_end, tags=self.dashboard.markers.to_list(),
-                          store=self.store_writer.store if self.store_writer else None,
-                          media_root=self._project_root())
+            on_done([])
+            return
+        plots_dir = os.path.join(dest, "plots")
+
+        def ok(_man):
+            files = []
             csv = os.path.join(dest, "data.csv")
             if os.path.exists(csv):
                 files.append({"name": "data.csv", "abspath": csv, "kind": "csv"})
-        except Exception:                          # noqa: BLE001
-            pass
-        files += self._render_recording_plots(rec_id, os.path.join(dest, "plots"))
-        return files
+            self._render_recording_plots(rec_id, plots_dir,
+                                         on_done=lambda plots: on_done(files + plots))
+
+        def fail(msg):
+            logging.getLogger("ferrodac").warning(
+                "recording export for document failed: %s", msg)
+
+            def plotted(plots):
+                try:
+                    on_done(plots)
+                finally:                       # shown last: the render clears the bar
+                    self.statusBar().showMessage(f"Export failed: {msg}", 10000)
+
+            self._render_recording_plots(rec_id, plots_dir, on_done=plotted)
+
+        task = self._export_task(dest, self.dashboard.export_sources(), m.t, m.t_end,
+                                 title="Exporting recording for document",
+                                 on_ok=ok, on_fail=fail, flush=True,
+                                 exclusive=f"docexport:{rec_id}")
+        if task is None:                       # this recording's export is running
+            try:
+                on_done([])
+            finally:                           # shown last, as the plot render does
+                self.statusBar().showMessage(
+                    "This recording is already being exported", 5000)
 
     def _list_recording_exports(self, rec_id: str) -> list:
         """The recording's ALREADY-exported files (the /rec macro lists these first,
@@ -2495,8 +2863,13 @@ class MainWindow(QMainWindow):
         p = self._project_mgr.active if getattr(self, "_project_mgr", None) else None
         return p.path if p is not None else None
 
-    def _clip_materializer(self):
+    def _clip_materializer(self, media_dir=None):
+        """A ClipMaterializer over the ambient video store. Its clips go to
+        `media_dir` when one is given, else to the ACTIVE project's media/ as read
+        when each clip is cut."""
         from ..core.media import ClipMaterializer
+        if media_dir is not None:
+            return ClipMaterializer(self._video_store, media_dir=lambda: media_dir)
         return ClipMaterializer(
             self._video_store,
             media_dir=lambda: (self._project_mgr.active.media_dir
@@ -2577,9 +2950,11 @@ class MainWindow(QMainWindow):
                  exclusive=f"bundle-clip:{rec_mid}")
 
     def _rematerialize_clips_for(self, mid: str) -> None:
-        """A RECORDING marker moved → re-slice its clips from ambient over the
-        new span (the §9.3 promise: the clip follows the marker). Debounced per
-        marker; ffmpeg runs off the GUI thread."""
+        """A RECORDING marker was edited → re-slice its clips from ambient over
+        the new span (the §9.3 promise: the clip follows the marker). Debounced per
+        marker; ffmpeg runs off the GUI thread. Clips whose span already matches
+        the marker are left alone (_do_rematerialize), so an edit that does not
+        move the span (a comment, the export's run_dir) re-slices nothing."""
         if self._video_store is None:
             return
         m = self.dashboard.markers.get(mid)
@@ -2595,18 +2970,43 @@ class MainWindow(QMainWindow):
         t.start(700)                                   # coalesce a drag's edits
 
     def _do_rematerialize(self, mid: str) -> None:
+        """Re-slice the recording's clips whose span differs from the marker's;
+        each re-pointed tag's superseded file is deleted once no tag (tombstones
+        included) references it, so a re-slice leaves no orphaned clip behind.
+
+        Bound to the project active when it is called: the new clips go to that
+        project's media/ and superseded files are deleted from there, even if the
+        user switches project while ffmpeg runs; a file is only deleted when this
+        re-slice's clip landed in that media/.
+
+        Re-slices can overlap (the marker moves again while ffmpeg runs; the
+        superseded task never checks its cancel flag, so it still completes). So on
+        completion the recording is re-read: if it is gone or no longer spans what
+        this batch cut, the batch is stale — no tag is re-pointed and its new clips
+        are deleted (unless something references them). Otherwise each tag's
+        superseded files are read from the tag's CURRENT payload (an overlapping
+        re-slice may already have re-pointed it), and a tag deleted meanwhile is
+        skipped, its new clip deleted the same way."""
         m = self.dashboard.markers.get(mid)
         if m is None or m.t_end is None or self._video_store is None:
             return
-        mat = self._clip_materializer()
+        proj = self._project_root()
+        if not proj:
+            return
+        media_dir = os.path.join(proj, "media")
+        media_root = os.path.join(os.path.abspath(media_dir), "")
+        a, b = m.t, m.t_end
         jobs = []
         for tag in list(self.dashboard.markers.all()):
             if tag.kind == "media" and (tag.payload or {}).get("rec_mid") == mid:
+                if (tag.t_end is not None and abs(tag.t - a) < 1e-6
+                        and abs(tag.t_end - b) < 1e-6):
+                    continue                           # span unchanged → keep the clip
                 cam = (tag.payload.get("source", "") or "").rsplit("/", 1)[0]
                 jobs.append((tag.id, cam, dict(tag.payload)))
         if not jobs:
             return
-        a, b = m.t, m.t_end
+        mat = self._clip_materializer(media_dir)
 
         def work(_ctx):
             out = []
@@ -2616,18 +3016,70 @@ class MainWindow(QMainWindow):
                 except Exception:                      # noqa: BLE001
                     res = None
                 if res is not None:
-                    out.append((tag_id, payload, res))
+                    out.append((tag_id, res))
             return out
 
         def done(out):
-            for tag_id, payload, res in out:
-                self.dashboard.markers.update(
-                    tag_id, t=a, t_end=b,
-                    payload={**payload, "file": res["file"],
-                             "files": res["files"]})
+            markers = self.dashboard.markers
+            rec = markers.get(mid)
+            stale = (rec is None or rec.t_end is None or abs(rec.t - a) >= 1e-6
+                     or abs(rec.t_end - b) >= 1e-6)   # a newer edit owns the span
+            for tag_id, res in out:
+                path = res.get("path")
+                landed = (isinstance(path, str) and path
+                          and os.path.abspath(path).startswith(media_root))
+                tag = None if stale else markers.get(tag_id)
+                if tag is None:                        # stale batch / tag deleted
+                    if landed:
+                        self._delete_unreferenced_media(proj, res["files"])
+                    continue
+                payload = dict(tag.payload or {})
+                prev = payload.get("files")
+                prev = [*(prev if isinstance(prev, (list, tuple)) else []),
+                        payload.get("file")]
+                old = {f for f in prev if isinstance(f, str) and f}
+                markers.update(tag_id, t=a, t_end=b,
+                               payload={**payload, "file": res["file"],
+                                        "files": res["files"]})
+                if landed:
+                    self._delete_unreferenced_media(proj, old - set(res["files"]))
 
         run_task(work, title="Re-slicing clips", exclusive=f"reclip:{mid}",
                  on_done=done)
+
+    def _delete_unreferenced_media(self, project_path, rels) -> list:
+        """Delete the project media files in `rels` (project-relative, e.g.
+        'media/x.mp4') that no tag references any more — tombstones included, since
+        a deleted tag can still sync or come back. Only files inside the project's
+        media/ are touched (a '..' escape or a non-media file named by a synced
+        payload is skipped). Returns the rels removed; a failed delete is logged.
+        The next boundary commit records the deletion of a clip git still tracks."""
+        if not project_path or not rels:
+            return []
+        from ..core.media import MediaService
+        referenced = set()
+        for m in self.dashboard.markers.snapshot():
+            pl = m.payload if isinstance(m.payload, dict) else {}
+            files = pl.get("files")
+            refs = list(files) if isinstance(files, (list, tuple)) else []
+            refs.append(pl.get("file"))
+            referenced.update(os.path.normpath(r) for r in refs
+                              if isinstance(r, str) and r)
+        media_root = os.path.join(os.path.abspath(project_path), "media") + os.sep
+        removed = []
+        for rel in sorted(r for r in rels if isinstance(r, str) and r):
+            if os.path.normpath(rel) in referenced:
+                continue
+            p = MediaService._contained(rel, project_path)
+            if p is None or not os.path.abspath(p).startswith(media_root):
+                continue
+            try:
+                os.remove(p)
+                removed.append(rel)
+            except OSError as exc:
+                logging.getLogger("ferrodac").warning(
+                    "could not delete superseded clip %s: %s", p, exc)
+        return removed
 
     def _run_recording_export(self, dest, sources, t0, t1, *, flush, exclusive,
                               on_ok, on_fail):
@@ -2649,28 +3101,44 @@ class MainWindow(QMainWindow):
             self._bundle_clips_into_run(mid, t0, t1, tags)
 
     def _export_task(self, dest, sources, t0, t1, *, title, on_ok,
-                     on_fail=None, flush=False, exclusive="") -> None:
-        """Run an export_window off the GUI thread as a cancellable Task (§21.3),
-        so Stop-Recording / File▸Export never freeze on a big span. `flush` also
-        drains the store writer's pending buffer first (thread-safe). `on_ok(man)`
-        / `on_fail(msg)` run on the GUI thread."""
+                     on_fail=None, flush=False, exclusive=""):
+        """Run an export_window off the GUI thread as a background Task (§21.3),
+        so Stop-Recording / File▸Export / the doc /rec Export now never freeze on a
+        big span. `flush` also drains the store writer's pending buffer first
+        (thread-safe); when that flush fails (it raised, or left sources unwritten)
+        the export still runs, the failure is reported to the log, and the
+        returned manifest carries ``flush_failed: True`` and a warning. `on_ok(man)`
+        / `on_fail(msg)` run on the GUI thread. A failed hub read fails the export
+        (on_fail); an export that finished with manifest warnings (a hub coverage
+        it could not fetch, a failed flush) shows them in the status bar after
+        on_ok. Returns the Task, or None when there is no runner
+        or resolver or an export with the same `exclusive` key is still running
+        (rejected; neither callback runs)."""
         if self._tasks is None or self.resolver is None:
-            return
+            return None
         from ..store import export_window
         resolver = self.resolver
-        tags = self.dashboard.markers.to_list()
+        tags = self.dashboard.markers.to_list(include_unparsed=False)
         writer = self.store_writer if flush else None
         store = self.store_writer.store if self.store_writer else None
         root = self._project_root()          # media_root: clips+photos into the bundle
 
         def work(ctx):
+            unflushed = None                         # None: flushed (or no flush asked)
             if writer is not None:
                 try:
-                    writer.flush_all()               # a clean stop loses nothing
-                except Exception:                    # noqa: BLE001
-                    pass
-            return export_window(dest, sources, resolver, t0, t1, tags=tags,
-                                 store=store, media_root=root)
+                    unflushed = writer.flush_all() or None   # a clean stop loses nothing
+                except Exception:                    # noqa: BLE001 — export anyway, flagged
+                    report(logging.getLogger("ferrodac"), "export pre-flush", path=dest)
+                    unflushed = ["(flush raised; see the log)"]
+            man = export_window(dest, sources, resolver, t0, t1, tags=tags,
+                                store=store, media_root=root)
+            if unflushed and isinstance(man, dict):
+                man["flush_failed"] = True
+                man.setdefault("warnings", []).append(
+                    "the store writer could not flush before the export, so its "
+                    "newest samples may be missing: " + ", ".join(unflushed))
+            return man
 
         def fail(msg):
             if on_fail is not None:
@@ -2678,13 +3146,20 @@ class MainWindow(QMainWindow):
             else:
                 self.statusBar().showMessage(f"Export failed: {msg}", 8000)
 
+        def done(man):
+            on_ok(man)
+            warnings = man.get("warnings") if isinstance(man, dict) else None
+            if warnings:
+                self.statusBar().showMessage(
+                    "⚠ Export finished with warnings: " + "; ".join(warnings), 15000)
+
         span = max(0, int(t1 - t0))
-        self._tasks.run(
+        return self._tasks.run(
             work, title=title,
             why=f"Materialising {span} s across {len(sources)} source(s) as a "
                 "reimportable CSV bundle",
             exclusive=exclusive or f"export:{dest}", on_busy="reject",
-            on_done=on_ok, on_error=fail)
+            on_done=done, on_error=fail)
 
     def _recover_open_recordings(self) -> None:
         """Finalise any recording interrupted by a crash (delegated to the
@@ -2798,7 +3273,7 @@ class MainWindow(QMainWindow):
         return self._localapi.port if self._localapi is not None else 0
 
     def _enable_control_api(self, on: bool):
-        QSettings("ferroDAC", "ferroDAC").setValue("control/enabled", bool(on))
+        app_settings().setValue("control/enabled", bool(on))
         if on and self._localapi is None and self._control_surface is not None:
             from .. import __version__
             from ..net.localapi import LocalApiServer
@@ -2832,7 +3307,7 @@ class MainWindow(QMainWindow):
         it off (persisted 'control/enabled'). Called from the entry point AFTER show() — never
         from __init__, so constructing a MainWindow (tests) never opens a port."""
         try:
-            enabled = QSettings("ferroDAC", "ferroDAC").value(
+            enabled = app_settings().value(
                 "control/enabled", True, type=bool)
         except Exception:                    # noqa: BLE001
             enabled = True
@@ -2852,7 +3327,7 @@ class MainWindow(QMainWindow):
             except ValueError:
                 pass
         try:
-            v = QSettings("ferroDAC", "ferroDAC").value("control/port", None)
+            v = app_settings().value("control/port", None)
             if v is not None and str(v).strip() != "":
                 return int(v)
         except Exception:                    # noqa: BLE001 — a bad setting → the default
@@ -3025,7 +3500,12 @@ class MainWindow(QMainWindow):
     def _b64(qba) -> str:
         return bytes(qba.toBase64().data()).decode("ascii")
 
-    def _write_session(self, path: str) -> None:
+    def _write_session(self, path: str, *, working: bool = False) -> None:
+        """Write the current session (devices, layout, dock arrangement) to `path`.
+        `working=True` marks the active project's working.json: it also records
+        "active_layout", the stem of the named layout open now (one in the active
+        project's layouts/ folder) or None, so a project switch or a restart re-binds
+        only a layout that was really open (_relink_active_layout)."""
         data = {
             "version": 1,
             "devices": self.manager.export_active(),
@@ -3036,11 +3516,55 @@ class MainWindow(QMainWindow):
                 "workspace": self._b64(self.workspace.saveState()),
             },
         }
+        if working:
+            data["active_layout"] = self._active_layout_stem()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + ".tmp"                        # atomic — this is the every-few-seconds
         with open(tmp, "w", encoding="utf-8") as fh:   # working autosave; a crash mid-write
             json.dump(data, fh, indent=2)              # must not truncate & lose the layout
         os.replace(tmp, path)
+
+    @staticmethod
+    def _norm_dir(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    def _active_layout_stem(self):
+        """The file stem of the open named layout when it lies in the active
+        project's layouts/ folder, else None (no layout open, or one opened from
+        elsewhere via File ▸ Open)."""
+        p = self._project_mgr.active
+        path = self._active_layout_path
+        if p is None or not path:
+            return None
+        if self._norm_dir(os.path.dirname(path)) != self._norm_dir(p.layouts_dir):
+            return None
+        return os.path.splitext(os.path.basename(path))[0]
+
+    def _relink_active_layout(self, project, data) -> None:
+        """Re-bind the autosave target from a parsed working session `data` of
+        `project`: its "active_layout" layout when that file still exists in the
+        project's layouts/ folder, else None. A missing key (an older working.json),
+        unreadable data (None) or a stem that resolves outside layouts/ links
+        nothing, so autosave writes only working.json."""
+        stem = data.get("active_layout") if isinstance(data, dict) else None
+        path = None
+        if project is not None and isinstance(stem, str) and stem:
+            cand = os.path.join(project.layouts_dir, stem + ".json")
+            if (self._norm_dir(os.path.dirname(cand)) == self._norm_dir(project.layouts_dir)
+                    and os.path.isfile(cand)):
+                path = cand
+        self._active_layout_path = path
+
+    @staticmethod
+    def _read_session_data(path: str):
+        """The parsed session object at `path`, or None when it cannot be read or
+        is not a JSON object. Never raises."""
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:                           # noqa: BLE001
+            return None
+        return data if isinstance(data, dict) else None
 
     def save_session(self, path: str) -> None:
         self._write_session(path)
@@ -3058,17 +3582,24 @@ class MainWindow(QMainWindow):
         return self._project_mgr.active.working_path
 
     def _do_autosave(self):
+        """Write the working layout (and the open named layout, pushed live for a
+        hub project). A failure is reported to the log (rate-limited) and shown in
+        the status bar; the next autosave tries again."""
+        path = None                                 # the layout being written
         try:
-            self._write_session(self._working_path())
+            path = self._working_path()
+            self._write_session(path, working=True)
             # a named layout open → it tracks live edits too (layouts autosave)
             if self._active_layout_path:
-                self._write_session(self._active_layout_path)
+                path = self._active_layout_path
+                self._write_session(path)
                 # …and if it's a HUB project, push the layout live (the named layout
                 # IS in the shared record; the working layout stays local). Inherits
                 # the autosave debounce, so this is ~one push per edit-burst.
                 self._republish_active_if_hub()
-        except Exception:
-            pass
+        except Exception:                           # noqa: BLE001 — reported + shown
+            report(logging.getLogger("ferrodac"), "layout autosave", path=path)
+            self.statusBar().showMessage("Layout NOT autosaved — see the log", 10000)
 
     def _init_session_persistence(self):
         if os.path.exists(self._working_path()):
@@ -3086,6 +3617,10 @@ class MainWindow(QMainWindow):
     def _restore_and_enable_autosave(self):
         try:
             self.open_session(self._working_path())
+            # a named layout open at quit keeps autosaving after the restart
+            self._relink_active_layout(self._project_mgr.active,
+                                       self._read_session_data(self._working_path()))
+            self._refresh_explorer()            # mark it (● … · autosaving)
         except Exception as exc:                # a bad layout must never freeze the window
             logging.getLogger("ferrodac").warning("session restore failed: %s", exc)
         finally:
@@ -3109,27 +3644,105 @@ class MainWindow(QMainWindow):
         except Exception:
             pass                                # sizing is cosmetic; never break startup
 
-    def open_session(self, path: str, *, geometry: bool = True) -> None:
+    def open_session(self, path: str, *, geometry: bool = True) -> list:
+        """Restore a saved session (layout model, devices, dock arrangement). A bad
+        layout entry never aborts it: _import_layout_contained imports the layout
+        (each entry contained, reported in restore_problems()) and, if anything still
+        escapes import_layout, logs it and first copies the file aside to
+        ``<path>.restore-failed-<stamp>`` (an autosave would overwrite ``path`` with
+        only what DID restore). The saved devices are requested regardless.
+        Problems show in the status bar for 20 s and are logged one WARNING each
+        (_report_restore_problems). Returns the problems, empty when the restore was
+        clean. It does not raise: an unreadable file is reported in the status bar,
+        nothing is changed, and the read error is the one problem returned."""
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
+            if not isinstance(data, dict):          # else data.get() below would raise
+                raise ValueError("not a saved session (expected a JSON object)")
         except Exception as exc:
             self.statusBar().showMessage(f"Could not open layout: {exc}", 5000)
-            return
+            return [f"could not open {os.path.basename(path)}: {exc}"]
+        log = logging.getLogger("ferrodac")
         # rebuild the model first (so docks exist), then restore Qt state
-        self.dashboard.import_layout(data.get("layout", {}))
-        self.manager.request_devices(data.get("devices", []))
-        dock = data.get("dock", {})
-        if dock.get("workspace"):                   # the panel ARRANGEMENT — always restore it
-            self.workspace.restoreState(QByteArray.fromBase64(dock["workspace"].encode()))
-        # the main-window chrome (geometry + outer dock layout) only on a full/startup restore;
-        # a mid-session project switch keeps the window put (geometry=False).
-        if geometry and dock.get("geometry"):
-            self.restoreGeometry(QByteArray.fromBase64(dock["geometry"].encode()))
-        if geometry and dock.get("window"):
-            self.restoreState(QByteArray.fromBase64(dock["window"].encode()))
+        problems = self._import_layout_contained(data.get("layout", {}), path)
+        try:
+            self.manager.request_devices(data.get("devices", []))
+        except Exception as exc:                    # noqa: BLE001
+            log.error("saved devices could not be requested", exc_info=True)
+            problems.append(f"saved devices could not be requested: {exc}")
+        try:
+            dock = data.get("dock", {})
+            if dock.get("workspace"):               # the panel ARRANGEMENT — always restore it
+                self.workspace.restoreState(
+                    QByteArray.fromBase64(dock["workspace"].encode()))
+            # the main-window chrome (geometry + outer dock layout) only on a full/startup
+            # restore; a mid-session project switch keeps the window put (geometry=False).
+            if geometry and dock.get("geometry"):
+                self.restoreGeometry(QByteArray.fromBase64(dock["geometry"].encode()))
+            if geometry and dock.get("window"):
+                self.restoreState(QByteArray.fromBase64(dock["window"].encode()))
+        except Exception as exc:                    # noqa: BLE001
+            log.error("window arrangement could not be restored", exc_info=True)
+            problems.append(f"window arrangement could not be restored: {exc}")
         self._remember(path)
-        self.statusBar().showMessage(f"Loaded {os.path.basename(path)}", 4000)
+        if problems:
+            self._report_restore_problems(path, problems)
+        else:
+            self.statusBar().showMessage(f"Loaded {os.path.basename(path)}", 4000)
+        return problems
+
+    def _import_layout_contained(self, layout, path: str) -> list:
+        """Import `layout` (read from the file `path`) into the dashboard; never
+        raises. Returns the restore problems: the dashboard's per-entry
+        restore_problems(), or, when import_layout itself raised, one problem naming
+        the copy of `path` that _quarantine_session kept before any autosave can
+        overwrite it."""
+        try:
+            self.dashboard.import_layout(layout)
+            return self.dashboard.restore_problems()
+        except Exception as exc:                    # noqa: BLE001 — never lose the file
+            logging.getLogger("ferrodac").error("layout import failed for %s", path,
+                                                exc_info=True)
+            return [f"layout import failed ({exc}); {self._quarantine_session(path)}"]
+
+    def _report_restore_problems(self, path: str, problems: list) -> None:
+        """Log one WARNING per restore problem of `path` and show them in the status
+        bar for 20 s. Nothing when `problems` is empty."""
+        if not problems:
+            return
+        log = logging.getLogger("ferrodac")
+        for problem in problems:
+            log.warning("layout restore problem (%s): %s", os.path.basename(path), problem)
+        self.statusBar().showMessage(self._restore_problems_text(problems), 20000)
+
+    @staticmethod
+    def _restore_problems_text(problems: list) -> str:
+        """The status-bar text for restore problems (the first three; the rest are
+        counted and left to the log)."""
+        shown = "; ".join(problems[:3])
+        if len(problems) > 3:
+            shown += f" (+{len(problems) - 3} more in the log)"
+        return f"⚠ Layout restored with problems: {shown}"
+
+    @staticmethod
+    def _quarantine_session(path: str) -> str:
+        """Copy a session file whose restore failed to ``<path>.restore-failed-<stamp>``
+        BEFORE any autosave can overwrite it (never replacing an earlier copy).
+        Returns a short note naming the copy, for the problem report."""
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        dest, n = f"{path}.restore-failed-{stamp}", 1
+        while os.path.exists(dest):
+            n += 1
+            dest = f"{path}.restore-failed-{stamp}-{n}"
+        try:
+            shutil.copy2(path, dest)
+        except OSError as exc:
+            logging.getLogger("ferrodac").error("could not keep a copy of %s: %s",
+                                                path, exc)
+            return f"no copy of the saved file could be kept ({exc})"
+        logging.getLogger("ferrodac").warning("kept the saved session as %s", dest)
+        return f"the saved file was kept as {os.path.basename(dest)}"
 
     def _open_layout(self, path: str) -> None:
         """Make `path` the active named layout: load it AND autosave edits back to
@@ -3147,14 +3760,14 @@ class MainWindow(QMainWindow):
     def _git_identity(self):
         """(name, email) for project commits — the user's, if set, else None (the
         repo's default identity is used)."""
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         name = (s.value("git/name", "", type=str) or "").strip()
         email = (s.value("git/email", "", type=str) or "").strip()
         return (name, email) if name and email else None
 
     def _set_git_identity(self) -> None:
         """Project ▸ Git identity… — who project-history commits are attributed to."""
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         name, ok = QInputDialog.getText(self, "Git identity",
                                         "Your name (for project history):",
                                         text=s.value("git/name", "", type=str) or "")
@@ -3170,15 +3783,22 @@ class MainWindow(QMainWindow):
 
     def _commit_project(self, message: str) -> None:
         """Commit the active project's folder at a boundary (recording, layout,
-        checkpoint). Best-effort — never blocks or raises into the UI."""
-        repo = self._project_repo()
-        if repo is None:
+        checkpoint). Best-effort — never blocks or raises into the UI: the commit
+        is queued on the project's git queue and runs on a worker (merged with
+        other commits still waiting there); the status bar reports the outcome."""
+        p = self._project_mgr.active             # the project active NOW, not when
+        if p is None:                            # the queued commit gets to run
             return
-        sha = repo.commit(message, author=self._git_identity())
-        if sha:
-            self.statusBar().showMessage(f"✔ {message}  ({sha[:8]})", 4000)
-            if getattr(self, "_history_dialog", None) is not None:
-                self._history_dialog.refresh()
+
+        def done(sha, err):
+            if sha:
+                self.statusBar().showMessage(f"✔ {message}  ({sha[:8]})", 4000)
+                if getattr(self, "_history_dialog", None) is not None:
+                    self._history_dialog.refresh()
+            elif err:
+                self.statusBar().showMessage(f"Project history not saved: {err}", 8000)
+
+        self._git_ops.commit(p.path, message, author=self._git_identity(), on_done=done)
 
     def _schedule_project_commit(self, message: str) -> None:
         """Debounced commit for churny sources (doc edits) — coalesces a burst."""
@@ -3216,7 +3836,8 @@ class MainWindow(QMainWindow):
             return (c[1], c[2]) if c else None
         self._history_dialog = HistoryDialog(repo, self._project_mgr.active.name, self,
                                              on_remote_changed=on_remote_changed,
-                                             author=self._git_identity(), cred=hub_cred)
+                                             author=self._git_identity(), cred=hub_cred,
+                                             git_ops=self._git_ops)
         self._history_dialog.finished.connect(
             lambda _=0: setattr(self, "_history_dialog", None))
         self._history_dialog.show()
@@ -3260,7 +3881,7 @@ class MainWindow(QMainWindow):
         if p is None:
             self.statusBar().showMessage("No active project to back up.", 5000)
             return
-        s = QSettings("ferroDAC", "ferroDAC")
+        s = app_settings()
         last = s.value("backup/dir", "", type=str) or self._app_dir()
         safe = (p.name or "project").replace("/", "_").replace("\\", "_")
         path, _ = QFileDialog.getSaveFileName(
@@ -3326,7 +3947,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _remember(path: str) -> None:
-        QSettings("ferroDAC", "ferroDAC").setValue("lastSession", path)
+        app_settings().setValue("lastSession", path)
 
     def _replay_progress(self, frac) -> None:
         """ReplayController load progress: frac 0..1 → show the status-bar bar;
@@ -3498,9 +4119,14 @@ class MainWindow(QMainWindow):
             self._do_autosave()
             self._save_global_tags()        # flush the global tag catalog
         self.hub.disconnect()
+        if getattr(self, "_plot_render", None) is not None:
+            self._cancel_plot_render()      # its off-screen copies + private re-stream
         if self.replay is not None:
             self.replay.stop()              # unsubscribe the playback bus (+ cancel
             #                                 any in-flight re-stream via generation)
+        if getattr(self, "_git_ops", None) is not None:
+            self._git_ops.shutdown()        # drop unstarted git ops (the next commit's
+            #                                 add -A records their changes)
         if getattr(self, "_tasks", None) is not None:
             from .tasks import set_default_runner
             self._tasks.shutdown()          # cancel background exports/loads
@@ -3567,22 +4193,46 @@ def apply_dark_theme(app: QApplication) -> None:
     )
 
 
-def _setup_logging() -> str:
+_LOG_MAX_BYTES = 20_000_000      # ferrodac.log rolls over past this size…
+_LOG_BACKUPS = 3                 # …keeping ferrodac.log.1 … .3 (≤ 4 × 20 MB on disk)
+
+
+def _setup_logging(log_dir: str | None = None) -> str:
     """File + console logging so the frozen (windowed) app is diagnosable.
-    Returns the log path. The file is rewritten each run (a fresh diagnostic)."""
+    `log_dir` defaults to <Documents>/ferroDAC. Returns the log path. Each run
+    starts a fresh ferrodac.log; the previous run's file is kept as
+    ferrodac.log.1 (.1 → .2 … up to .3), so a relaunch after a crash keeps the
+    evidence. A run that outgrows 20 MB rolls over the same way. A refused rename
+    (Windows: a second instance holds the file open) falls back to appending to
+    the existing file for the rest of the run."""
     import logging
     import os
+    from logging.handlers import RotatingFileHandler
 
-    from qtpy.QtCore import QStandardPaths
-    docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
-        or os.path.expanduser("~")
+    class _RunLogHandler(RotatingFileHandler):
+        def doRollover(self) -> None:
+            try:
+                super().doRollover()
+            except OSError:                  # rename refused → keep appending,
+                self.maxBytes = 0            # and stop retrying this run
+                if self.stream is None:
+                    self.stream = self._open()
+
+    if log_dir is None:
+        from qtpy.QtCore import QStandardPaths
+        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
+            or os.path.expanduser("~")
+        log_dir = os.path.join(docs, "ferroDAC")
     handlers = [logging.StreamHandler()]
     path = ""
     try:
-        d = os.path.join(docs, "ferroDAC")
-        os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, "ferrodac.log")
-        handlers.insert(0, logging.FileHandler(path, mode="w", encoding="utf-8"))
+        os.makedirs(log_dir, exist_ok=True)
+        path = os.path.join(log_dir, "ferrodac.log")
+        fh = _RunLogHandler(path, mode="a", maxBytes=_LOG_MAX_BYTES,
+                            backupCount=_LOG_BACKUPS, encoding="utf-8")
+        if os.path.getsize(path) > 0:
+            fh.doRollover()                  # the previous run's log → .1
+        handlers.insert(0, fh)
     except Exception:
         pass
     logging.basicConfig(
@@ -3626,6 +4276,7 @@ def main(argv=None) -> int:
     from qtpy.QtCore import QStandardPaths
     from .. import __version__
     from ..core.identity import DeviceRegistry
+    from ..core.secretstore import SecretStore
 
     logpath = _setup_logging()
     log = logging.getLogger("app")
@@ -3668,6 +4319,8 @@ def main(argv=None) -> int:
 
     cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
     registry = DeviceRegistry(os.path.join(cfg, "registry.json") if cfg else None)
+    # secret device options (auth keys): per machine, 0600, never in a session/layout
+    secrets = SecretStore(os.path.join(cfg, "device_secrets.json") if cfg else None)
 
     # Load enabled extensions BEFORE the driver scan + the dashboard build, so their
     # processors/widgets/drivers are registered in time (driver_types() then includes
@@ -3676,9 +4329,7 @@ def main(argv=None) -> int:
     ext_mgr = None
     try:
         from ..extensions import ExtensionManager
-        ext_root = os.path.join(cfg, "extensions") if cfg else \
-            os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions")
-        ext_mgr = ExtensionManager(ext_root)
+        ext_mgr = ExtensionManager(_extensions_root())
         ext_mgr.load_enabled()
     except Exception as exc:                        # noqa: BLE001
         log.warning("extension loading failed: %s", exc)
@@ -3687,9 +4338,12 @@ def main(argv=None) -> int:
     log.info("loaded %d driver(s): %s", len(drivers),
              ", ".join(getattr(d, "driver", "?") for d in drivers) or "—")
     engine = Engine()
-    manager = DeviceManager(drivers, engine=engine, registry=registry)
+    manager = DeviceManager(drivers, engine=engine, registry=registry, secrets=secrets)
     win = MainWindow(manager, engine, extensions=ext_mgr)
     win.show()
+    # a disabled durable store gets its one critical dialog per launch, once the
+    # event loop runs (the permanent status-bar label stays after it is dismissed)
+    QTimer.singleShot(0, win.alert_store_disabled)
     win._meta_prompt_on = True              # gently nudge for notes on newly-added devices
     # device_added = an EXPLICIT user add only. active_changed (the old wiring) also
     # fires on every restore/reconnect/config-apply — each pass popped a meta dialog

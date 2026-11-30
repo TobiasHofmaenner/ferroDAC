@@ -2,8 +2,12 @@
 import time
 
 from qtpy.QtWidgets import (QDialog, QDialogButtonBox, QHBoxLayout,
-                            QInputDialog, QLabel, QListWidget, QPushButton,
-                            QVBoxLayout)
+                            QInputDialog, QLabel, QListWidget, QMessageBox,
+                            QPushButton, QVBoxLayout)
+
+# shown when the exclusive "project-git-sync" lane rejects an op (one already running);
+# only without the app's git queue, which waits its turn instead of rejecting
+_BUSY = "Busy — another git operation is running."
 
 
 def _ago(ts: int) -> str:
@@ -18,13 +22,15 @@ def _ago(ts: int) -> str:
 
 class HistoryDialog(QDialog):
     def __init__(self, repo, project_name, parent=None, on_remote_changed=None,
-                 author=None, cred=None):
+                 author=None, cred=None, git_ops=None):
         super().__init__(parent)
         self.repo = repo
         self._on_remote_changed = on_remote_changed   # app: persist URL + share if on hub
         self._author = author                         # (name, email) for commits, or None
         self._cred = cred                             # () -> (user, pass)|None: ephemeral
         #                                               hub git credential for push/pull
+        self._git_ops = git_ops                       # app's GitOpQueue: push/pull/
+        #                                               checkpoint queue behind its commits
         self.setWindowTitle(f"History · {project_name}")
         self.resize(620, 480)
         root = QVBoxLayout(self)
@@ -101,16 +107,30 @@ class HistoryDialog(QDialog):
             "no secrets are stored here.", text=self.repo.remote_url())
         if ok:
             url = url.strip()
-            self.repo.set_remote(url)
+            try:
+                # a typed remote may be a local/NAS path; option-shaped and
+                # '<transport>::' URLs are refused (nothing is changed or shared)
+                self.repo.set_remote(url, allow_local=True)
+            except ValueError as exc:
+                QMessageBox.warning(self, "Invalid remote", str(exc))
+                return
             if self._on_remote_changed is not None:   # persist + share via the hub record
                 self._on_remote_changed(url)
             self.refresh()
 
     def _push(self):
-        self._sync(lambda: self.repo.push(self._git_cred()), "Pushing…")
+        self._sync(lambda repo: repo.push(self._git_cred()), "Pushing…")
 
     def _pull(self):
-        self._sync(lambda: self.repo.pull(self._git_cred()), "Pulling…")
+        def op(repo):
+            # record pending local work first, so the merge starts from a clean tree
+            # and `merge --abort` (on a conflict) can't lose uncommitted edits
+            if repo.remote_url():                    # (no remote → pull just says so)
+                repo.commit("Before pull", author=self._author)
+                if repo.last_error:
+                    return False, f"Not pulled: {repo.last_error}"
+            return repo.pull(self._git_cred())
+        self._sync(op, "Pulling…")
 
     def _git_cred(self):
         """The ephemeral hub credential for this project (a provisioned repo has no
@@ -120,10 +140,15 @@ class HistoryDialog(QDialog):
 
     def _sync(self, op, busy):
         # push/pull hit the network → off the GUI thread (no processEvents freeze).
+        # op(repo) runs on a worker: queued on the app's git queue when given (one
+        # git at a time per repo), else on the exclusive "project-git-sync" lane.
         from .tasks import run_task
         self._result.setText(busy)
 
+        finished = []                               # a callback ran (sync fallback)
+
         def show(res):
+            finished.append(True)
             ok, msg = res
             try:
                 self._result.setText(("✔ " if ok else "✕ ") + (msg or ""))
@@ -131,10 +156,21 @@ class HistoryDialog(QDialog):
             except RuntimeError:                     # dialog closed
                 pass
 
-        run_task(lambda ctx: op(), title="Syncing project",
-                 why=busy.rstrip("… "), exclusive="project-git-sync", on_busy="reject",
-                 on_done=show,
-                 on_error=lambda m: self._safe_result(f"✕ {m}"))
+        def failed(m):
+            finished.append(True)
+            self._safe_result(f"✕ {m}")
+
+        if self._git_ops is not None:
+            self._git_ops.run(self.repo.path, op, title="Syncing project",
+                              why=busy.rstrip("… "), on_done=show, on_error=failed)
+            return
+        task = run_task(lambda ctx: op(self.repo), title="Syncing project",
+                        why=busy.rstrip("… "), exclusive="project-git-sync",
+                        on_busy="reject", on_done=show, on_error=failed)
+        # run_task returns None both when the lane rejected us (busy) and after its
+        # synchronous fallback already finished — only the former is "busy"
+        if task is None and not finished:
+            self._result.setText(_BUSY)
 
     def _safe_result(self, text):
         try:
@@ -147,12 +183,34 @@ class HistoryDialog(QDialog):
                                        text="Checkpoint")
         if ok:
             from .tasks import run_task
-            run_task(
-                lambda ctx: self.repo.commit(msg.strip() or "Checkpoint",
-                                             author=self._author),
-                title="Saving checkpoint", why="Committing the project's history",
-                exclusive="project-git-sync", on_busy="reject",
-                on_done=lambda _r: self._safe_refresh())
+            finished = []
+
+            def work(repo):
+                sha = repo.commit(msg.strip() or "Checkpoint", author=self._author)
+                return sha, repo.last_error
+
+            def done(res):
+                finished.append(True)
+                _sha, err = res
+                if err:                              # refused or failed (e.g. mid-merge)
+                    self._safe_result(f"✕ Checkpoint not saved: {err}")
+                self._safe_refresh()
+
+            def failed(m):
+                finished.append(True)
+                self._safe_result(f"✕ {m}")
+
+            if self._git_ops is not None:            # queued behind the app's git ops
+                self._git_ops.run(self.repo.path, work, title="Saving checkpoint",
+                                  why="Committing the project's history",
+                                  on_done=done, on_error=failed)
+                return
+            task = run_task(lambda ctx: work(self.repo), title="Saving checkpoint",
+                            why="Committing the project's history",
+                            exclusive="project-git-sync", on_busy="reject",
+                            on_done=done, on_error=failed)
+            if task is None and not finished:        # rejected: the lane is busy
+                self._result.setText(_BUSY)
 
     def _safe_refresh(self):
         try:

@@ -9,15 +9,43 @@ UUID ↔ hardware bridge: a local JSON file now, the networked hub later.
 the **UUID is the data-plane identity** — Readings, routes and saved layouts all
 key on it, so a layout is portable across machines and resolvable to a local or
 (later) remote device.
+
+One instrument has ONE uuid per registry. A layout from another machine may name an
+instrument this machine onboarded under its own uuid; adopting it then keeps the
+local uuid and records the foreign one as an **alias** that only resolves the layout's
+device entry to the local device (:meth:`DeviceRegistry.resolve`). It is never minted
+onto the device, and the layout's own ``<uuid>/<source>`` keys are not rewritten.
+
+A device's display name is per machine too. The record's ``friendly`` is the name the
+device had when it was first onboarded (often a driver default, which may be dynamic,
+e.g. it names the host) and is never overwritten by a later onboarding. A user's
+rename is stored on the record with ``friendly_user`` set
+(:meth:`DeviceRegistry.set_friendly`); only such a name is re-applied when the device
+is added again (:meth:`DeviceRegistry.user_friendly`), and it wins over a name a
+session or layout carries. Records written before the flag existed carry no user-set
+name.
+
+One hardware id, one instrument is what the fingerprint assumes; where a driver's id
+cannot tell two instruments apart (every port of a multi-port USB adapter reporting
+the adapter's serial), the DeviceManager onboards the second one under a port-scoped
+fingerprint (``<hardware_id>#<instance_id>``) so it gets its own uuid. A driver that
+changes how it builds a hardware id names its old ids (``legacy_hardware_ids``) and
+:meth:`DeviceRegistry.register` re-keys the old record to the new id, keeping its uuid.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
+import threading
 import uuid as _uuid
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Iterable, Optional
+
+from .errors import quarantine, report
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -32,12 +60,27 @@ class Fingerprint:
 
 
 class DeviceRegistry:
-    """Persistent ``uuid ↔ fingerprint`` map. ``path=None`` keeps it in-memory."""
+    """Persistent ``uuid ↔ fingerprint`` map, plus foreign-uuid aliases (see
+    :meth:`adopt`) and per-machine device names (see :meth:`set_friendly`).
+    ``path=None`` keeps it in-memory. Mutations and saves hold a lock: a rename can
+    arrive on a control-plane worker thread (``DeviceManager.rename_sync``).
+
+    An unreadable registry file is logged as an ERROR and moved aside to
+    ``<path>.corrupt-<UTC stamp>`` (``errors.quarantine``) before the registry
+    starts empty: devices are then onboarded under new uuids, but the old mapping
+    stays there for recovery instead of being overwritten by the next save. If
+    the rename itself fails, the file stays at ``path`` and saves are off for the
+    rest of the session (the ERROR says so): the registry then lives in memory
+    only, so no save overwrites that only copy. A failed save is reported to the
+    log (rate-limited); the registry stays in memory."""
 
     def __init__(self, path: Optional[str] = None):
         self.path = path
+        self._lock = threading.RLock()
         self._by_uuid: dict[str, dict] = {}      # uuid -> record
         self._by_fp: dict[str, str] = {}         # fingerprint.key -> uuid
+        self._aliases: dict[str, str] = {}       # foreign uuid -> local uuid
+        self._save_blocked = False   # unreadable file could not be moved: never save over it
         self._load()
 
     # -- lookups -------------------------------------------------------------
@@ -51,39 +94,112 @@ class DeviceRegistry:
         return Fingerprint(rec["driver"], rec["hardware_id"])
 
     def friendly_for(self, uuid: str) -> Optional[str]:
+        """The record's name, user-set or not (see :meth:`user_friendly`)."""
         rec = self._by_uuid.get(uuid)
         return rec.get("friendly") if rec else None
 
+    def user_friendly(self, uuid: str) -> Optional[str]:
+        """The name a user gave this device on this machine (:meth:`set_friendly`),
+        else None. A first-contact or driver-default name is not one."""
+        rec = self._by_uuid.get(uuid)
+        if rec and rec.get("friendly_user"):
+            return rec.get("friendly") or None
+        return None
+
     def known(self, uuid: str) -> bool:
+        """True for a uuid this registry holds a record for (an alias is not one)."""
         return uuid in self._by_uuid
 
+    def resolve(self, uuid: str) -> Optional[str]:
+        """The local uuid a session's uuid resolves to: itself when it has a record
+        here, the local uuid it aliases when it is a foreign uuid :meth:`adopt` kept
+        as an alias, else None. For resolving a layout's device reference only — the
+        device itself always carries the local uuid."""
+        if uuid in self._by_uuid:
+            return uuid
+        return self._aliases.get(uuid)
+
     # -- mutation ------------------------------------------------------------
-    def register(self, fp: Fingerprint, friendly: str = "") -> str:
-        """Get-or-create the UUID for a fingerprint (minted at onboarding)."""
-        existing = self._by_fp.get(fp.key)
-        if existing is not None:
-            if friendly:
-                self._by_uuid[existing]["friendly"] = friendly
+    def register(self, fp: Fingerprint, friendly: str = "",
+                 aliases: Iterable[Fingerprint] = (),
+                 is_active: Optional[Callable[[str], bool]] = None) -> str:
+        """Get-or-create the UUID for a fingerprint (minted at onboarding).
+        ``friendly`` is stored only on a NEW record; a known fingerprint keeps its
+        record's name (a driver default never overwrites a user's rename).
+
+        ``aliases`` are fingerprints the same instrument was onboarded under before
+        (an older driver's hardware id, e.g. the camera's truncated one). When ``fp``
+        is unknown, the first alias with a record whose uuid is not in use
+        (``is_active(uuid)`` false, or no ``is_active``) is re-keyed to ``fp``: the
+        record, its uuid and its name are kept and the alias fingerprint no longer
+        maps to it. Otherwise a new record is minted."""
+        with self._lock:
+            existing = self._by_fp.get(fp.key)
+            if existing is not None:
+                return existing
+            for alias in aliases:
+                old = self._by_fp.get(alias.key)
+                if old is None or alias.key == fp.key:
+                    continue
+                if is_active is not None and is_active(old):
+                    continue
+                rec = self._by_uuid[old]
+                rec["driver"], rec["hardware_id"] = fp.driver, fp.hardware_id
+                del self._by_fp[alias.key]
+                self._by_fp[fp.key] = old
                 self._save()
-            return existing
-        uid = str(_uuid.uuid4())
-        self._by_uuid[uid] = {
-            "driver": fp.driver, "hardware_id": fp.hardware_id, "friendly": friendly,
-        }
-        self._by_fp[fp.key] = uid
-        self._save()
-        return uid
+                return old
+            uid = str(_uuid.uuid4())
+            self._by_uuid[uid] = {
+                "driver": fp.driver, "hardware_id": fp.hardware_id, "friendly": friendly,
+            }
+            self._by_fp[fp.key] = uid
+            self._save()
+            return uid
+
+    def set_friendly(self, uuid: str, name: str, *, user: bool = True) -> None:
+        """Store ``name`` as this device's name on this machine, flagged as user-set
+        (``user=True``) so :meth:`user_friendly` returns it and a later add re-applies
+        it. A no-op for a uuid without a record here."""
+        with self._lock:
+            rec = self._by_uuid.get(uuid)
+            if rec is None:
+                return
+            if rec.get("friendly") == name and bool(rec.get("friendly_user")) == user:
+                return
+            rec["friendly"] = name
+            rec["friendly_user"] = user
+            self._save()
 
     def adopt(self, uuid: str, fp: Fingerprint, friendly: str = "") -> None:
-        """Insert a known (uuid, fingerprint) — used when loading a session whose
-        devices this machine has never onboarded."""
-        if uuid in self._by_uuid:
-            return
-        self._by_uuid[uuid] = {
-            "driver": fp.driver, "hardware_id": fp.hardware_id, "friendly": friendly,
-        }
-        self._by_fp[fp.key] = uuid
-        self._save()
+        """Make a session's (uuid, fingerprint) resolvable here — used when loading a
+        session or layout, possibly saved on another machine.
+
+        * ``uuid`` already has a record here: nothing to do.
+        * ``fp`` was never onboarded here: insert the record, so the instrument keeps
+          the session's uuid (one identity across machines).
+        * ``fp`` is already onboarded under a different local uuid: the local uuid
+          stays the instrument's identity (re-mapping the fingerprint would split its
+          history across two uuids for good); ``uuid`` is kept only as an alias that
+          :meth:`resolve` maps to the local uuid. ``friendly`` is not applied.
+
+        An inserted record's ``friendly`` is not a user-set name here; whether the
+        session's name applies is the manager's call (``_apply_device_config``)."""
+        with self._lock:
+            if uuid in self._by_uuid:
+                return
+            local = self._by_fp.get(fp.key)
+            if local is not None:
+                if self._aliases.get(uuid) != local:
+                    self._aliases[uuid] = local
+                    self._save()
+                return
+            self._by_uuid[uuid] = {
+                "driver": fp.driver, "hardware_id": fp.hardware_id, "friendly": friendly,
+            }
+            self._by_fp[fp.key] = uuid
+            self._aliases.pop(uuid, None)        # a record now; resolve() finds it first
+            self._save()
 
     # -- persistence ---------------------------------------------------------
     def _load(self) -> None:
@@ -97,17 +213,34 @@ class DeviceRegistry:
                 Fingerprint(r["driver"], r["hardware_id"]).key: uid
                 for uid, r in self._by_uuid.items()
             }
-        except Exception:
-            self._by_uuid, self._by_fp = {}, {}
+            self._aliases = {
+                alias: local for alias, local in dict(data.get("aliases", {})).items()
+                if local in self._by_uuid
+            }
+        except Exception:                           # noqa: BLE001 — logged, quarantined
+            moved = quarantine(self.path)
+            if moved:
+                note = f"moved aside to {moved}"
+            elif os.path.exists(self.path):
+                self._save_blocked = True           # it stays at `path`: never save over it
+                note = ("it could not be moved aside; registry saves are off this "
+                        "session so it is not overwritten")
+            else:
+                note = "it no longer exists"
+            log.error("device registry %s is unreadable; %s; starting with an empty "
+                      "registry (devices get new uuids)", self.path, note, exc_info=True)
+            self._by_uuid, self._by_fp, self._aliases = {}, {}, {}
 
     def _save(self) -> None:
-        if not self.path:
+        if not self.path or self._save_blocked:
             return
-        try:
-            os.makedirs(os.path.dirname(self.path), exist_ok=True)
-            tmp = self.path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"version": 1, "devices": self._by_uuid}, fh, indent=2)
-            os.replace(tmp, self.path)
-        except Exception:
-            pass
+        with self._lock:
+            try:
+                os.makedirs(os.path.dirname(self.path), exist_ok=True)
+                tmp = self.path + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump({"version": 1, "devices": self._by_uuid,
+                               "aliases": self._aliases}, fh, indent=2)
+                os.replace(tmp, self.path)
+            except Exception:                       # noqa: BLE001 — kept in memory
+                report(log, "device registry save", key=self.path)

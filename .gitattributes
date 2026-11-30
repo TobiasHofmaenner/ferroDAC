@@ -1,0 +1,15 @@
+# Generated, committed artifacts: collapsed in GitHub diffs and language stats.
+# The minified web bundle is also kept out of textual `git diff` output (-diff);
+# CI's web-bundle job checks it by rebuilding instead.
+ferrodac/ui/web/dist/** linguist-generated -diff
+server/gen/** linguist-generated
+
+# Binary assets: never diffed, merged or line-ending converted.
+*.ttf binary
+*.woff binary
+*.woff2 binary
+*.png binary
+*.ico binary
+
+# Deliberately no `* text=auto`: line endings stay exactly as committed, so adding
+# this file renormalises nothing.

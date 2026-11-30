@@ -192,15 +192,19 @@ def test_export_csv_and_window(control_surface, tmp_path):
     if getattr(w, "resolver", None) is None:
         pytest.skip("no resolver/durable store in this build")
     w.dashboard._sources["dev/x"] = SourcePort(
-        "dev/x", "X", "float", "V", "Dev", "device")
+        "dev/x", "X", "float", "µV", "Dev", "device")
+    # one in-window sample straight into the RAM tier (deterministic: no worker pump)
+    w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
 
     # export.csv (read) -> data.csv text over a window
     out = assert_json_able(
         s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read"))
     assert out["t0"] == 1000.0 and out["t1"] == 1010.0
     assert isinstance(out["csv"], str)
-    if out["csv"]:
-        assert "time_epoch_s" in out["csv"]                # header written
+    # data.csv is written utf-8-sig; the verb reads it back without the BOM character
+    assert out["csv"] and not out["csv"].startswith("\ufeff")
+    assert out["csv"].startswith("time_iso,time_epoch_s,")  # header written
+    assert "[µV]" in out["csv"]
 
     # export.window (control) -> a self-contained bundle on disk
     dest = str(tmp_path / "bundle")
@@ -369,6 +373,54 @@ def test_unified_sink_control_local_and_remote(control_surface):
         s.dispatch("sink.set", {"key": "psu:1#enable", "value": False}, scope="read")
     with pytest.raises(ControlError):
         s.dispatch("sink.set", {"key": "nope#x", "value": 1}, scope="control")
+
+
+@pytest.mark.ui
+def test_sink_set_validates_values_local_and_remote(control_surface):
+    """The sink-value contract holds on BOTH sides of sink.set / device.set_sink: a local
+    write is coerced by the device (a rejected value never lands), and a remote one is
+    canonicalized HERE before the wire (so 'off' goes as a real false, not the string an
+    older agent would read as truthy) and echoed back canonical."""
+    from ferrodac.core.device import Param, Sink, SinkKind
+    from ferrodac.devices.fake import FakePowerSupply
+
+    w, s = control_surface
+    dev = FakePowerSupply.discover()[0]
+    w.manager._active[dev.instance_id] = dev
+    iid = dev.instance_id
+
+    def set_local(sink_id, value):
+        return s.dispatch("device.set_sink",
+                          {"instance_id": iid, "sink_id": sink_id, "value": value},
+                          scope="control")
+
+    set_local("enable", "on")
+    assert dev._sink_values["enable"] is True
+    set_local("enable", "false")
+    assert dev._sink_values["enable"] is False            # bool('false') would be True
+    with pytest.raises(ControlError):
+        set_local("enable", "maybe")
+    assert dev._sink_values["enable"] is False            # unchanged
+    with pytest.raises(ControlError):
+        set_local("voltage", "nan")
+    assert dev._sink_values["voltage"] == 5.0             # never clamped to full scale
+    set_local("voltage", "12")
+    assert dev._sink_values["voltage"] == 12.0
+
+    w.dashboard.add_remote_device(
+        "r-uuid", "Remote PSU", [("v", "V", "float", "V")],
+        [Sink(id="en", name="Enable", kind=SinkKind.TOGGLE),
+         Sink(id="sp", name="Set V", kind=SinkKind.SETPOINT,
+              params=(Param("v", unit="V", minimum=0.0, maximum=30.0),))])
+    sent = []
+    w.dashboard.send_command = lambda did, sid, val: sent.append((did, sid, val))
+    out = assert_json_able(
+        s.dispatch("sink.set", {"key": "r-uuid#en", "value": "off"}, scope="control"))
+    assert sent == [("r-uuid", "en", False)] and sent[0][2] is False
+    assert out["value"] is False and out["location"] == "remote"   # the canonical echo
+    with pytest.raises(ControlError):
+        s.dispatch("sink.set", {"key": "r-uuid#sp", "value": "nan"}, scope="control")
+    assert sent == [("r-uuid", "en", False)]               # nothing more went out
 
 
 @pytest.mark.ui
@@ -561,3 +613,30 @@ def test_docs_require_an_active_project(control_surface):
                 s.dispatch(verb, payload, scope=sc)
     finally:
         w._project_mgr = saved
+
+
+@pytest.mark.ui
+def test_hub_connect_verb_calls_connect_to_hub(control_surface):
+    """The hub.connect verb drives HubController.connect_to_hub (STQ-21: the old
+    HubController.connect shadowed QObject.connect), with the roles defaulting on."""
+    w, s = control_surface
+
+    class _FakeHub:
+        connected = False
+        roles = (False, False)
+        addr = ""
+
+        def __init__(self):
+            self.calls = []
+
+        def connect_to_hub(self, addr, as_agent, as_viewer):
+            self.calls.append((addr, as_agent, as_viewer))
+
+        def disconnect(self):
+            pass                                # MainWindow.closeEvent calls this on teardown
+
+    w.hub = _FakeHub()
+    out = s.dispatch("hub.connect", {"addr": "hub:50051"}, scope="control")
+    assert out == {"ok": True, "addr": "hub:50051"}
+    s.dispatch("hub.connect", {"addr": "hub:50051", "as_agent": False}, scope="control")
+    assert w.hub.calls == [("hub:50051", True, True), ("hub:50051", False, True)]

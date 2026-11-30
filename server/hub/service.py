@@ -12,14 +12,30 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import uuid as _uuid
 
+import grpc
+
+from ferrodac.core.errors import report
+from ferrodac.core.videostore import DISK_FLOOR_GB, seg_key
+from ferrodac.core.wirecheck import check_remote_url, is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
-from .core import CONTRACT_VERSION, HUB_VERSION, DocMember, Hub, Subscriber
+from .core import (CONTRACT_VERSION, HUB_VERSION, RELIABLE_WATCH_MAX, DocMember, Hub,
+                   Subscriber)
 
 log = logging.getLogger("hub")
+
+
+async def _end_on_overflow(context) -> None:
+    """A reliable watch queue overflowed (core._offer_reliable left its None sentinel):
+    end the stream with RESOURCE_EXHAUSTED. The client's reconnect loop dials again and
+    resyncs from the snapshot. With no context (a direct call) the caller just returns."""
+    if context is not None:
+        await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                            "watch backlog overflow — reconnect to resync")
 
 
 class IngestServicer(rpc.IngestServicer):
@@ -65,9 +81,8 @@ class IngestServicer(rpc.IngestServicer):
                                  msg.announce.name, msg.announce.uuid, agent)
                     elif which == "readings":
                         self.hub.publish(msg.readings)
-                    elif which == "retire":
-                        self.hub.retire(msg.retire.device_uuid)
-                        self.hub.unregister_agent(msg.retire.device_uuid)
+                    elif which == "retire":     # no-op if a newer session owns it
+                        self.hub.release_device(msg.retire.device_uuid, outq)
                         mine.discard(msg.retire.device_uuid)
                     elif which == "ack":
                         self.hub.deliver_ack(msg.ack)   # control: command result (§5.3)
@@ -84,26 +99,28 @@ class IngestServicer(rpc.IngestServicer):
                 done.set()
 
         task = asyncio.ensure_future(reader())
+        fin = asyncio.ensure_future(done.wait())    # once: the agent stream ended
+        get = None
         try:
             while True:
                 get = asyncio.ensure_future(outq.get())
-                fin = asyncio.ensure_future(done.wait())
                 await asyncio.wait({get, fin}, return_when=asyncio.FIRST_COMPLETED)
-                if get.done():
-                    fin.cancel()
-                    yield get.result()
-                else:
-                    get.cancel()
+                if not get.done():
                     break                       # agent stream ended
+                down, get = get.result(), None
+                yield down
         finally:
-            task.cancel()
+            # cancelled (stream gone) or ended: leave no orphaned per-session task
+            for fut in (get, fin, task):
+                if fut is not None and not fut.done():
+                    fut.cancel()
             self.hub.unregister_agent_session(agent, outq)   # drop the agent-id route
             self.hub.close_prompts_for(outq)   # its open prompts vanish (viewers withdraw)
-            for device_uuid in mine:    # session ended ⇒ its devices vanish
-                self.hub.retire(device_uuid)
-                self.hub.unregister_agent(device_uuid)
-            log.info("agent disconnected: %s (retired %d device(s))",
-                     agent, len(mine))
+            # session ended ⇒ its devices vanish, except those another session has
+            # re-announced since (a reconnect: it owns their route now)
+            released = sum(self.hub.release_device(u, outq) for u in mine)
+            log.info("agent disconnected: %s (retired %d of %d device(s))",
+                     agent, released, len(mine))
 
 
 class ViewerServicer(rpc.ViewerServicer):
@@ -139,15 +156,23 @@ class ViewerServicer(rpc.ViewerServicer):
         """Interaction §7.3: OPEN device prompts — snapshot of open, then live opens/closes.
         Register BEFORE snapshotting so nothing is missed in the gap (a dup is an
         idempotent add-by-id in the viewer's store)."""
-        # UNBOUNDED: prompts are low-volume (like tags/projects), and a dropped 'closed' would
-        # strand a resolved prompt on a viewer forever with no in-connection recovery.
-        q: asyncio.Queue = asyncio.Queue()
+        # BOUNDED, and an overflow IS lossy: _offer_reliable discards the backlog ('closed'
+        # events included) and the stream ends with RESOURCE_EXHAUSTED. The reconnect
+        # snapshot re-sends only OPEN prompts (no tombstones), and neither HubPromptWatch
+        # nor the viewer inbox withdraws a card missing from it, so a close lost this way
+        # leaves a stale card until someone answers it (the hub then replies "no such open
+        # prompt"). Known client-side gap, out of scope for HY-7.
+        q: asyncio.Queue = asyncio.Queue(maxsize=RELIABLE_WATCH_MAX)
         self.hub.add_prompt_watcher(q)
         try:
             for wire in self.hub.open_prompts():
                 yield pb.PromptEvent(opened=wire)
             while True:
-                yield await q.get()
+                event = await q.get()
+                if event is None:            # overflow sentinel → end; re-snapshot is OPEN-only
+                    await _end_on_overflow(context)
+                    return
+                yield event
         except asyncio.CancelledError:      # client/stream went away — clean end
             pass
         finally:
@@ -223,7 +248,9 @@ class TagsServicer(rpc.TagsServicer):
         return pb.TagAck(ok=True)
 
     async def WatchTags(self, request, context):  # noqa: N802
-        q: asyncio.Queue = asyncio.Queue()       # unbounded — tags are reliable
+        # bounded but never lossy — tags are reliable: an overflow ends the stream
+        # (RESOURCE_EXHAUSTED) and the client resyncs from the snapshot.
+        q: asyncio.Queue = asyncio.Queue(maxsize=RELIABLE_WATCH_MAX)
         # register BEFORE snapshotting (same as WatchCatalog): a tag caught in
         # both the snapshot and the live stream arrives twice, which the client
         # merges idempotently by id+version.
@@ -233,7 +260,11 @@ class TagsServicer(rpc.TagsServicer):
                 etype = pb.TagEvent.REMOVED if tag.deleted else pb.TagEvent.ADDED
                 yield pb.TagEvent(type=etype, tag=tag)
             while True:
-                yield await q.get()
+                event = await q.get()
+                if event is None:            # overflow sentinel → end; the client resyncs
+                    await _end_on_overflow(context)
+                    return
+                yield event
         except asyncio.CancelledError:      # client/stream went away — clean end
             pass
         finally:
@@ -250,29 +281,36 @@ class ProjectsServicer(rpc.ProjectsServicer):
 
     async def PublishProject(self, request, context):  # noqa: N802
         project = request.project
-        # Provision the git repo (blocking Gitea HTTP, up to ~45 s) OFF the event loop
-        # — otherwise one first-time share stalls every live stream on the hub. Only
-        # the FIRST publish of a project with no remote provisions; then git_remote is
-        # set and publish_project's own provision block is a no-op.
-        if (not project.deleted and self.hub.gitea is not None
-                and not project.git_remote):
-            loop = asyncio.get_running_loop()
+        if not is_safe_id(project.id):           # refuse BEFORE provisioning a repo for it
+            return pb.ProjectAck(ok=False, detail="invalid project id")
+        # A shared record may only carry a network remote (http(s), ssh, scp-like):
+        # every member clones it. Blank anything else (an option-shaped or
+        # '<transport>::' URL, a local/NAS path, git://) from any client, old ones
+        # included — with Gitea on, the blank gets the stored or a provisioned remote
+        # just below.
+        if project.git_remote:
             try:
-                url = await loop.run_in_executor(
-                    None, self.hub.gitea.provision, project.id)
-            except Exception:                        # noqa: BLE001 — never drop the record
-                url = None
-            if url:
-                project.git_remote = url
+                check_remote_url(project.git_remote)
+            except ValueError as exc:
+                log.warning("project %r: dropped its git_remote (%s)", project.id, exc)
+                project.git_remote = ""
+        # Transparent dial: inherit the stored remote or provision one (blocking Gitea
+        # HTTP on the hub's own pool, never on the event loop), waiting at most
+        # PROVISION_DEADLINE_S; a slower Gitea's URL follows as a later UPDATED.
+        await self.hub.attach_git_remote(project)
         changed = self.hub.publish_project(project)
         return pb.ProjectAck(ok=True, detail="" if changed else "stale/duplicate")
 
     async def DeleteProject(self, request, context):  # noqa: N802
+        if not is_safe_id(request.id):
+            return pb.ProjectAck(ok=False, detail="invalid project id")
         self.hub.delete_project(request.id, request.version, request.origin_id)
         return pb.ProjectAck(ok=True)
 
     async def WatchProjects(self, request, context):  # noqa: N802
-        q: asyncio.Queue = asyncio.Queue()       # unbounded — projects are reliable
+        # bounded but never lossy — projects are reliable: an overflow ends the
+        # stream (RESOURCE_EXHAUSTED) and the client resyncs from the snapshot.
+        q: asyncio.Queue = asyncio.Queue(maxsize=RELIABLE_WATCH_MAX)
         self.hub.add_project_watcher(q)          # register BEFORE snapshot (no gap)
         try:
             for project in self.hub.project_snapshot():
@@ -280,7 +318,11 @@ class ProjectsServicer(rpc.ProjectsServicer):
                          else pb.ProjectEvent.ADDED)
                 yield pb.ProjectEvent(type=etype, project=project)
             while True:
-                yield await q.get()
+                event = await q.get()
+                if event is None:            # overflow sentinel → end; the client resyncs
+                    await _end_on_overflow(context)
+                    return
+                yield event
         except asyncio.CancelledError:      # client/stream went away — clean end
             pass
         finally:
@@ -309,7 +351,10 @@ class DocsServicer(rpc.DocsServicer):
         self.hub = hub
 
     async def Session(self, request_iterator, context):  # noqa: N802
-        outq: asyncio.Queue = asyncio.Queue()      # this client's single out-stream
+        # this client's single out-stream. Deliberately UNBOUNDED (unlike the reliable
+        # watch queues): doc_join replays a room's whole update log into it, so a cap
+        # could make a large room unjoinable.
+        outq: asyncio.Queue = asyncio.Queue()
         members: dict[str, DocMember] = {}         # doc_id -> our membership
         agent = "?"
 
@@ -375,6 +420,24 @@ class DocsServicer(rpc.DocsServicer):
 # --------------------------------------------------------------------------- #
 import numpy as np
 
+# The most values one ReadRaw / ReadRawTrace builds for a client that does not page
+# (RawRequest.max_values == 0, an old app): samples for a scalar read, scans x bins
+# for a trace read. A window over it aborts RESOURCE_EXHAUSTED, counted before
+# anything is read (a whole response used to be built first: +248 MB of RSS for 2M
+# samples, then a send over the message cap).
+_LEGACY_MAX_SCALARS = 3_000_000
+_LEGACY_MAX_TRACE_VALUES = 6_000_000
+
+
+# A hub run without HUB_STORE_DIR (or whose store failed to open under
+# HUB_STORE_OPTIONAL=1) is live-only: its read RPCs answer empty, but it must not
+# pretend to take sync, or every agent reports 'synced' and re-uploads its whole
+# history each pass into nothing.
+_NO_STORE = ("hub has no durable store (HUB_STORE_DIR unset or failed to open) — "
+             "sync refused")
+_NO_VIDEO_STORE = ("hub has no video store (HUB_VIDEO_DIR / HUB_STORE_DIR unset or "
+                   "failed to open) — sync refused")
+
 
 def _chunk_from_pb(req) -> dict:
     if req.dtype == "trace":
@@ -387,14 +450,23 @@ def _chunk_from_pb(req) -> dict:
 
 
 class StoreServicer(rpc.StoreServicer):
-    """Durable historic data. Every RPC does blocking Zarr disk I/O + a Python
-    float-by-float protobuf conversion, so it runs in a THREAD-POOL executor (like
+    """Durable historic data. Every RPC does blocking Zarr disk I/O + a protobuf
+    build of the result, so it runs in a THREAD-POOL executor (like
     BackupServicer) — otherwise one slow historic Query stalls the single event
-    loop that also carries every live stream. The hub's ZarrStore serializes
-    concurrent access behind its own RLock (DESIGN §21.2)."""
+    loop that also carries every live stream. ReadRaw/ReadRawTrace count the
+    window first and hand the store's numpy arrays to the proto directly (no
+    per-sample Python floats or lists). The hub's ZarrStore serializes concurrent
+    access behind its own RLock (DESIGN §21.2).
 
-    def __init__(self, store):
+    With no store (a live-only hub) the read RPCs answer empty and the sync RPCs
+    (GetSyncState, PushChunk) abort FAILED_PRECONDITION.
+
+    ``rollups`` (a hub.rollups.RollupScheduler, or None) is told of every
+    accepted push, so the hub finalizes what it was synced."""
+
+    def __init__(self, store, rollups=None):
         self.store = store
+        self.rollups = rollups
 
     @staticmethod
     async def _run(fn):
@@ -402,7 +474,7 @@ class StoreServicer(rpc.StoreServicer):
 
     async def GetSyncState(self, request, context):  # noqa: N802
         if self.store is None:
-            return pb.SyncState()
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_STORE)
 
         def work():
             return pb.SyncState(epochs=[
@@ -411,14 +483,39 @@ class StoreServicer(rpc.StoreServicer):
         return await self._run(work)
 
     async def PushChunk(self, request, context):  # noqa: N802
+        """Append one synced chunk via apply_chunk, which validates it and, when
+        the request carries ``start``, appends it only at the epoch's committed
+        n. A stale offset aborts ABORTED (the detail names the n the epoch
+        holds); a malformed or refused chunk aborts INVALID_ARGUMENT. Nothing
+        is appended in either case. A hub without a store aborts
+        FAILED_PRECONDITION. An accepted chunk is noted with the rollup
+        scheduler, which finalizes the epoch later (hub.rollups)."""
         if self.store is None:
-            return pb.ChunkAck(n=0)
-        chunk = _chunk_from_pb(request)
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_STORE)
+        # Imported here, not at module level: only a hub with a store needs the
+        # store engine (main._open_store imports it the same way).
+        from ferrodac.store import ChunkRejected, OffsetMismatch
+        try:
+            chunk = _chunk_from_pb(request)
+        except ValueError as exc:                     # y not k x m, ...
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                                f"malformed chunk: {exc}")
+        start = request.start if request.HasField("start") else None
 
         def work():
-            return pb.ChunkAck(n=self.store.apply_chunk(
-                request.source, request.epoch, chunk))
-        return await self._run(work)
+            return self.store.apply_chunk(request.source, request.epoch, chunk,
+                                          expect_start=start)
+        try:
+            n = await self._run(work)
+        except OffsetMismatch as exc:
+            await context.abort(grpc.StatusCode.ABORTED, str(exc))
+        except ChunkRejected as exc:
+            log.warning("sync: refused a chunk for %s/%s: %s", request.source,
+                        request.epoch, exc)
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(exc))
+        if self.rollups is not None:
+            self.rollups.note_push(request.source, request.epoch)
+        return pb.ChunkAck(n=n)
 
     async def ListSources(self, request, context):  # noqa: N802
         if self.store is None:
@@ -432,63 +529,103 @@ class StoreServicer(rpc.StoreServicer):
             return pb.Sources(sources=out)
         return await self._run(work)
 
+    async def _read(self, rpc_name, request, context, work):
+        """Run a read ``work`` in the executor. A failure is logged as an ERROR
+        with its traceback (rate-limited per RPC and source, ``errors.report``)
+        and aborts INTERNAL: an empty success would tell the reader "no data
+        here", which an export or a cache then records as the truth."""
+        try:
+            return await self._run(work)
+        except Exception as exc:                    # noqa: BLE001 — becomes a status
+            report(log, f"store {rpc_name}", key=request.source, level=logging.ERROR)
+            await context.abort(grpc.StatusCode.INTERNAL,
+                                f"{rpc_name} {request.source!r}: "
+                                f"{type(exc).__name__}: {exc}")
+
     async def GetCoverage(self, request, context):  # noqa: N802
         if self.store is None:
             return pb.Coverage()
 
-        def work():
-            try:
-                return pb.Coverage(intervals=[
-                    pb.Interval(t0=a, t1=b)
-                    for (a, b) in self.store.coverage(request.source)])
-            except Exception:                       # noqa: BLE001  unknown source
-                return pb.Coverage()
-        return await self._run(work)
+        def work():                                 # an unknown source covers []
+            return pb.Coverage(intervals=[
+                pb.Interval(t0=a, t1=b)
+                for (a, b) in self.store.coverage(request.source)])
+        return await self._read("GetCoverage", request, context, work)
 
     async def Query(self, request, context):  # noqa: N802
         if self.store is None:
             return pb.Series()
 
         def work():
-            try:
-                qx, qy = self.store.query(request.source, request.t0, request.t1,
-                                          request.max_points or 2000)
-                return pb.Series(x=[float(v) for v in qx], y=[float(v) for v in qy])
-            except Exception:                       # noqa: BLE001
-                return pb.Series()
-        return await self._run(work)
+            qx, qy = self.store.query(request.source, request.t0, request.t1,
+                                      request.max_points or 2000)
+            return pb.Series(x=[float(v) for v in qx], y=[float(v) for v in qy])
+        return await self._read("Query", request, context, work)
 
     async def ReadRaw(self, request, context):  # noqa: N802
+        """Full-res samples in [t0, t1], COUNTED first (store.count_raw) so no
+        response over the cap is ever built. The cap is the request's max_values,
+        else _LEGACY_MAX_SCALARS. Over it: a paging client (max_values > 0) gets
+        an empty RawScalar whose total_values is the count, and splits the
+        window; an old client gets RESOURCE_EXHAUSTED. A store failure aborts
+        INTERNAL (see _read)."""
         if self.store is None:
             return pb.RawScalar()
+        paging = request.max_values > 0
+        cap = request.max_values if paging else _LEGACY_MAX_SCALARS
 
         def work():
-            try:
-                rt, rv = self.store.read_raw(request.source, request.t0, request.t1)
-                return pb.RawScalar(t=[float(x) for x in rt], v=[float(x) for x in rv])
-            except Exception:                       # noqa: BLE001
-                return pb.RawScalar()
-        return await self._run(work)
+            n = self.store.count_raw(request.source, request.t0, request.t1)
+            if n > cap:
+                return n, None
+            rt, rv = self.store.read_raw(request.source, request.t0, request.t1)
+            # numpy-direct: no per-sample Python floats or lists (HY-6)
+            return n, pb.RawScalar(t=np.asarray(rt, dtype="f8"),
+                                   v=np.asarray(rv, dtype="f8"),
+                                   total_values=len(rt))
+        n, resp = await self._read("ReadRaw", request, context, work)
+        if resp is not None:
+            return resp
+        if paging:
+            return pb.RawScalar(total_values=n)
+        await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                            f"ReadRaw {request.source!r}: {n} samples in the window, "
+                            f"over the {cap} a non-paging read may return")
 
     async def ReadRawTrace(self, request, context):  # noqa: N802
+        """Full-res trace scans in [t0, t1] as per-epoch blocks, each naming its
+        epoch. Bounded like ReadRaw: the window's scans x bins
+        (store.count_raw_trace) against max_values, else
+        _LEGACY_MAX_TRACE_VALUES."""
         if self.store is None:
             return pb.RawTrace()
+        paging = request.max_values > 0
+        cap = request.max_values if paging else _LEGACY_MAX_TRACE_VALUES
 
         def work():
-            blocks = []
-            try:
-                for times, Y, x in self.store.read_raw_trace(
-                        request.source, request.t0, request.t1):
-                    Y = np.asarray(Y)
-                    m = int(Y.shape[1]) if Y.ndim == 2 else 0
-                    blocks.append(pb.TraceBlock(
-                        t=[float(v) for v in times],
-                        y=[float(v) for v in Y.reshape(-1)],
-                        x=[float(v) for v in np.asarray(x)], m=m))
-            except Exception:                       # noqa: BLE001
-                pass
-            return pb.RawTrace(blocks=blocks)
-        return await self._run(work)
+            n = self.store.count_raw_trace(request.source, request.t0, request.t1)
+            if n > cap:
+                return n, None
+            out, total = pb.RawTrace(), 0
+            for key, times, Y, x in self.store.read_raw_trace_blocks(
+                    request.source, request.t0, request.t1):
+                Y = np.asarray(Y, dtype="f8")
+                m = int(Y.shape[1]) if Y.ndim == 2 else 0
+                total += Y.size
+                # numpy-direct and built in place: RawTrace(blocks=[...]) would
+                # copy each finished block through a serialized bytes object (HY-6)
+                out.blocks.add(t=np.asarray(times, dtype="f8"), y=Y.reshape(-1),
+                               x=np.asarray(x, dtype="f8"), m=m, epoch=str(key))
+            out.total_values = total
+            return n, out
+        n, resp = await self._read("ReadRawTrace", request, context, work)
+        if resp is not None:
+            return resp
+        if paging:
+            return pb.RawTrace(total_values=n)
+        await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                            f"ReadRawTrace {request.source!r}: {n} values in the "
+                            f"window, over the {cap} a non-paging read may return")
 
 
 class BackupServicer(rpc.BackupServicer):
@@ -519,8 +656,10 @@ class BackupServicer(rpc.BackupServicer):
         if b is None:
             return pb.BackupInfo(ok=False, detail="Backup is not configured on this hub.")
         pid = request.project_id
-        rec = self.hub._projects.get(pid)
-        name = rec.name if rec is not None else ""
+        rec = self.hub._projects.get(pid) if is_safe_id(pid) else None
+        if rec is None or rec.deleted:          # only a LIVE project gets a backup folder
+            return pb.BackupInfo(ok=False, detail="Unknown project.")
+        name = rec.name
         loop = asyncio.get_running_loop()
         res = await loop.run_in_executor(None, b.set_folder, pid, name, request.folder)
         if res["ok"]:
@@ -533,6 +672,8 @@ class BackupServicer(rpc.BackupServicer):
         if b is None:
             return pb.BackupInfo(ok=False, detail="Backup is not configured on this hub.")
         pid = request.project_id
+        if not is_safe_id(pid):
+            return pb.BackupInfo(ok=False, detail="Unknown project.")
         return pb.BackupInfo(ok=True, folder=b.folder_of(pid), last_backup=b.last_backup(pid))
 
     async def DownloadProject(self, request, context):  # noqa: N802
@@ -544,6 +685,8 @@ class BackupServicer(rpc.BackupServicer):
         b = self._backup()
         if b is None:
             await context.abort(grpc.StatusCode.UNAVAILABLE, "Backup not configured")
+        if not is_safe_id(request.project_id):   # before any temp dir is made
+            await context.abort(grpc.StatusCode.NOT_FOUND, "Unknown project")
         work = tempfile.mkdtemp(prefix="ferrodac-dl-")
         loop = asyncio.get_running_loop()
         try:
@@ -562,6 +705,30 @@ class BackupServicer(rpc.BackupServicer):
 
 
 _VIDEO_SLICE = 1 << 20        # 1 MiB per streamed segment message (matches Backup)
+_DEFAULT_MAX_SEGMENT_BYTES = 1 << 30
+
+
+def _max_segment_bytes() -> int:
+    """The PushSegment upload cap: env HUB_MAX_SEGMENT_BYTES (a positive integer),
+    else 1 GiB. A malformed or non-positive value logs a warning and keeps the
+    default rather than stopping the hub at import."""
+    raw = os.environ.get("HUB_MAX_SEGMENT_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_MAX_SEGMENT_BYTES
+    try:
+        n = int(raw)
+    except ValueError:
+        n = 0
+    if n <= 0:
+        log.warning("HUB_MAX_SEGMENT_BYTES=%r is not a positive integer; using %d",
+                    raw, _DEFAULT_MAX_SEGMENT_BYTES)
+        return _DEFAULT_MAX_SEGMENT_BYTES
+    return n
+
+
+# A pushed segment is buffered whole in memory before import: past this many bytes
+# the upload aborts RESOURCE_EXHAUSTED instead of growing the buffer without bound.
+MAX_SEGMENT_BYTES = _max_segment_bytes()
 
 
 class VideoStoreServicer(rpc.VideoStoreServicer):
@@ -569,7 +736,10 @@ class VideoStoreServicer(rpc.VideoStoreServicer):
     backfill, a thin wrapper over the hub's VideoStore. Blocking file I/O runs in
     the thread-pool executor (like StoreServicer) so a multi-MB segment transfer
     never stalls the single event loop that also carries every live stream. Auth
-    is the reserved token seam (allow-all)."""
+    is the reserved token seam (allow-all).
+
+    With no video store the read RPCs answer empty and the sync RPCs
+    (GetVideoState, PushSegment) abort FAILED_PRECONDITION."""
 
     def __init__(self, video_store):
         self.store = video_store
@@ -580,7 +750,7 @@ class VideoStoreServicer(rpc.VideoStoreServicer):
 
     async def GetVideoState(self, request, context):  # noqa: N802
         if self.store is None:
-            return pb.VideoState()
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_VIDEO_STORE)
 
         def work():
             return pb.VideoState(have=[
@@ -589,17 +759,51 @@ class VideoStoreServicer(rpc.VideoStoreServicer):
         return await self._run(work)
 
     async def PushSegment(self, request_iterator, context):  # noqa: N802
+        """Store one streamed segment (header on the first message); acks the
+        bytes written, or 0 when the hub already held a segment at that t0. A
+        hub without a video store aborts FAILED_PRECONDITION before reading the
+        stream; an upload past MAX_SEGMENT_BYTES aborts RESOURCE_EXHAUSTED as
+        soon as it crosses the cap; a stream with no message aborts
+        INVALID_ARGUMENT; a hub video disk below DISK_FLOOR_GB free refuses the
+        import RESOURCE_EXHAUSTED ('hub disk low'); and a segment the hub does
+        not end up holding (the file never landed, no data) aborts INTERNAL, so
+        the client never marks it synced. No refusal writes anything; the
+        agent's sync pass fails and runs again on its next tick."""
+        if self.store is None:
+            await context.abort(grpc.StatusCode.FAILED_PRECONDITION, _NO_VIDEO_STORE)
+        cap = MAX_SEGMENT_BYTES
         cam = None
         t0 = t1 = 0.0
         buf = bytearray()
         async for msg in request_iterator:               # header on the first message
             if cam is None:
                 cam, t0, t1 = msg.cam, msg.t0, msg.t1
+            if len(buf) + len(msg.data) > cap:
+                await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                                    f"segment exceeds the hub's {cap}-byte upload cap")
             buf += msg.data
-        if self.store is None or cam is None or not buf:
-            return pb.VideoSegmentAck(bytes=0)
+        if cam is None:
+            await context.abort(grpc.StatusCode.INVALID_ARGUMENT,
+                                "empty PushSegment stream")
+        free = await self._run(self.store.free_gb)
+        if free < DISK_FLOOR_GB:
+            log.warning("video: refused a segment for %s: hub disk low (%.1f GB free, "
+                        "floor %.1f GB)", cam, free, DISK_FLOOR_GB)
+            await context.abort(grpc.StatusCode.RESOURCE_EXHAUSTED,
+                                f"hub disk low ({free:.1f} GB free, floor "
+                                f"{DISK_FLOOR_GB:.1f} GB)")
         data = bytes(buf)
-        n = await self._run(lambda: self.store.import_segment(cam, t0, t1, data))
+
+        def work():
+            n = self.store.import_segment(cam, t0, t1, data)
+            if n == 0:                                   # 'already held' or not stored
+                key = seg_key(t0)
+                if not any(seg_key(e["t0"]) == key for e in self.store.segments(cam)):
+                    return None
+            return n
+        n = await self._run(work)
+        if n is None:
+            await context.abort(grpc.StatusCode.INTERNAL, "segment not stored")
         return pb.VideoSegmentAck(bytes=n)
 
     async def ListVideoCameras(self, request, context):  # noqa: N802

@@ -648,6 +648,31 @@ def test_reader_hard_resyncs_after_timeout(fake):
         lsc.close()
 
 
+def test_stale_fragment_dropped_on_reader_restart(fake):
+    """A read that timed out mid-line leaves its fragment in _rx_partial. The hard resync
+    flushes the host buffer, so that fragment's tail is gone; the fragment must go too, or
+    it is stitched onto the NEXT reply ('=1.23,4.' + '=ERR,4,...' reads as a value) and a
+    refused write looks accepted (devices-F13)."""
+    dev = _device(fake)
+    dev._lsc._rx_partial = b"=1.23,4."                   # a cut reply from before the timeout
+    dev._lsc._resync_needed = True                       # → the next command restarts the reader
+    fake.refuse = True
+    with pytest.raises(LSCError, match="error 4"):
+        dev.write("vent", True)
+    assert fake.sink_state["vent"] == 0
+
+
+def test_stale_fragment_dropped_on_synchronous_resync(fake):
+    """The synchronous-mode resync (a desynced _send) drops the fragment too (devices-F13)."""
+    with LSC("/dev/ttyUSB0") as lsc:
+        lsc.describe()
+        lsc._rx_partial = b"=1.23,4."
+        lsc._desynced = True
+        fake.refuse = True
+        with pytest.raises(LSCError, match="error 4"):
+            lsc.command("vent", "ON")
+
+
 def test_disconnect_releases_port_even_if_close_raises(fake, monkeypatch):
     """A corrupted port that errors on close() must STILL be released from the shared
     arbiter — else the device stays 'in use' and becomes undiscoverable until restart (#6)."""
@@ -882,6 +907,136 @@ def test_reannounced_ask_reuses_the_same_prompt(fake):
     fake.inject("?ASK,3,confirm,warn,0,2,Yes,No,Retract?")   # PROMPTS?/reconnect re-emit
     assert _spin(lambda: len(prompts) == 2)                  # ask() fired again…
     assert prompts[1][0] is prompts[0][0]                    # …with the SAME Prompt (uuid)
+
+
+# -- recycled firmware ids + the reconnect sweep (a fw_id is only a SLOT, not an identity) --
+
+def _capture_withdrawals(dev):
+    withdrawn = []
+    dev.set_prompt_withdraw_sink(withdrawn.append)
+    return withdrawn
+
+
+def test_recycled_prompt_id_with_new_content_raises_new_prompt(fake):
+    """The firmware recycles its small prompt ids: a ?ASK on an OPEN fw_id whose content
+    (kind/options/question) differs is a NEW question, not a re-announce. It must raise a NEW
+    Prompt (fresh uuid, the new options) and withdraw the stale one — never re-show the old
+    question under the new slot."""
+    dev = _device(fake)
+    prompts = _capture_prompts(dev)
+    withdrawn = _capture_withdrawals(dev)
+    fake.inject("?ASK,1,confirm,warn,0,2,No,Yes,Retract the arm?")
+    assert _spin(lambda: len(prompts) == 1)
+    fake.inject("?ASK,1,choice,info,0,3,Open gate,Vent,Abort,What now?")   # same id, new question
+    assert _spin(lambda: len(prompts) == 2)
+    old, new = prompts[0][0], prompts[1][0]
+    assert old.kind == CONFIRM
+    assert new.id != old.id                                  # a NEW request, not the stale one
+    assert new.kind == CHOICE
+    assert list(new.options) == ["Open gate", "Vent", "Abort"]
+    assert new.question == "What now?"
+    assert withdrawn == [old.id]                             # the stale prompt left the inbox
+    #                                                          (withdrawn BEFORE the new ask)
+
+
+def test_answer_to_superseded_prompt_is_dropped(fake):
+    """An answer to the SUPERSEDED prompt (its on_response is still reachable from a stale
+    surface) must not RESPOND: it would land on the recycled fw_id and answer the NEW question
+    with the old answer's index ('Yes' → index 1 → 'Vent'). Only the current prompt answers."""
+    dev = _device(fake)
+    prompts = _capture_prompts(dev)
+    fake.inject("?ASK,1,confirm,warn,0,2,No,Yes,Retract the arm?")
+    assert _spin(lambda: len(prompts) == 1)
+    fake.inject("?ASK,1,choice,info,0,3,Open gate,Vent,Abort,What now?")
+    assert _spin(lambda: len(prompts) == 2)
+    old_cb, new_cb = prompts[0][1], prompts[1][1]
+    old_cb(True)                                             # a late 'Yes' to the OLD question
+    with dev._prompt_lock:
+        workers = list(dev._answer_threads)
+    assert workers == []                                     # no RESPOND worker spawned…
+    assert fake.responded == []                              # …so nothing reached the wire
+    assert 1 in dev._open_prompts                            # the NEW prompt is still answerable
+    new_cb("Vent")
+    assert _spin(lambda: fake.responded == ["RESPOND 1 1"])  # "Vent" → index 1 of the new options
+
+
+def test_reannounce_with_changed_timeout_reuses_prompt(fake):
+    """A re-announce whose kind/options/question match is the SAME request even when the
+    timeout (a countdown) or severity changed — it re-uses the same Prompt (no duplicate,
+    no withdraw)."""
+    dev = _device(fake)
+    prompts = _capture_prompts(dev)
+    withdrawn = _capture_withdrawals(dev)
+    fake.inject("?ASK,3,confirm,warn,5000,2,No,Yes,Retract?")
+    assert _spin(lambda: len(prompts) == 1)
+    fake.inject("?ASK,3,confirm,critical,2000,2,No,Yes,Retract?")
+    assert _spin(lambda: len(prompts) == 2)
+    assert prompts[1][0] is prompts[0][0]                    # same Prompt object (uuid)
+    assert withdrawn == []
+
+
+def test_reconnect_withdraws_prompts_not_reannounced(fake):
+    """_open_prompts outlives a reconnect; a prompt the device dropped meanwhile (resolved on
+    the panel while the link was down, so no ?DONE reached us) is NOT re-announced by
+    PROMPTS?. Once the post-connect grace passes, the sweep withdraws it; a prompt that WAS
+    re-announced is kept."""
+    dev = _device(fake)
+    prompts = _capture_prompts(dev)
+    withdrawn = _capture_withdrawals(dev)
+    fake.inject("?ASK,3,confirm,warn,0,2,No,Yes,Retract?")
+    assert _spin(lambda: len(prompts) == 1)
+    stale = prompts[0][0]
+    dev._disconnect()
+    fake.reannounce = []                                     # the device no longer has id 3 open
+    dev._connect()
+    dev._sweep_unconfirmed_prompts(time.monotonic())         # inside the grace → not yet due
+    assert withdrawn == []
+    dev._sweep_unconfirmed_prompts(time.monotonic() + 5)     # grace over → swept
+    assert withdrawn == [stale.id]
+    assert 3 not in dev._open_prompts
+
+    fake.inject("?ASK,4,confirm,warn,0,2,No,Yes,Vent?")
+    assert _spin(lambda: len(prompts) == 2)
+    dev._disconnect()
+    fake.reannounce = ["?ASK,4,confirm,warn,0,2,No,Yes,Vent?"]   # still open → re-announced
+    dev._connect()
+    assert _spin(lambda: len(prompts) == 3)                  # the reader delivered the re-announce
+    assert prompts[2][0] is prompts[1][0]
+    dev._sweep_unconfirmed_prompts(time.monotonic() + 5)
+    assert withdrawn == [stale.id]                           # the re-announced prompt is kept
+    assert 4 in dev._open_prompts
+
+
+def test_no_sweep_without_prompts_verb(fake):
+    """Firmware without PROMPTS? can't re-announce, so a missing re-announce proves nothing:
+    a reconnect on such firmware withdraws NOTHING (even though the first connect, where the
+    verb worked, had scheduled a sweep)."""
+    dev = _device(fake)
+    prompts = _capture_prompts(dev)
+    withdrawn = _capture_withdrawals(dev)
+    fake.inject("?ASK,3,confirm,warn,0,2,No,Yes,Retract?")
+    assert _spin(lambda: len(prompts) == 1)
+    dev._disconnect()
+    fake.no_prompts = True
+    dev._connect()
+    dev._sweep_unconfirmed_prompts(time.monotonic() + 5)
+    assert withdrawn == []
+    assert 3 in dev._open_prompts
+
+
+def test_poll_read_runs_the_due_reconnect_sweep(fake):
+    """The sweep is driven from the poll path (_read), so no extra timer thread is needed."""
+    dev = _device(fake)
+    prompts = _capture_prompts(dev)
+    withdrawn = _capture_withdrawals(dev)
+    fake.inject("?ASK,3,confirm,warn,0,2,No,Yes,Retract?")
+    assert _spin(lambda: len(prompts) == 1)
+    dev._disconnect()
+    fake.reannounce = []
+    dev._connect()
+    dev._prompt_sweep_at = time.monotonic()                  # fast-forward the grace window
+    _read(dev, "p_loadlock")
+    assert withdrawn == [prompts[0][0].id]
 
 
 def test_prompts_query_sent_on_connect(fake):

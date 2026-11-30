@@ -4,6 +4,19 @@ Runs grpc.aio in its own thread (the app owns the Qt loop); the public methods
 are called from the GUI thread and marshal onto the agent loop. Reconnects with
 backoff and re-announces its devices on every (re)connect, so the hub's view
 self-heals. The agent dials *out* — egress only.
+
+The out-stream is fed through a bounded ``_Uplink``: when the Session stream
+stalls (HTTP/2 flow control on a slow link), the oldest live readings are dropped
+instead of piling up in RAM, while control messages are never dropped.
+
+Remote operations from the hub (Command, Configure, AddDevice, RemoveDevice) run in
+lanes, not inline in the Session reader: one lane per device for commands and
+configures, one shared lane for device additions/removals. A slow write therefore
+holds up only later operations on the same device (which stay in order); other
+devices, frame demand and prompt answers go on. Each message carries the hub's Ack
+timeout (``ttl_ms``): one still queued when it can no longer be acked in time is
+acked 'NOT applied' and never run, and the time it has left goes with a command or
+configure into the device's own lane (the ``ttl`` its callback receives).
 """
 
 from __future__ import annotations
@@ -11,6 +24,8 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+import time
+from collections import deque
 
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
@@ -20,6 +35,96 @@ from .session import ReconnectingClient
 
 log = logging.getLogger("hub.agent")
 
+# A remote operation's time to live when the hub sent none (ttl_ms = 0: an older hub);
+# the hub's own Ack timeout.
+_DEFAULT_TTL_S = 10.0
+# Kept back from the TTL for the Ack's trip to the hub: an operation not started
+# within TTL - margin of its arrival is dropped, so its 'NOT applied' Ack still
+# reaches the hub before the hub gives up on it.
+_ACK_MARGIN_S = 1.5
+# The lane of the device lifecycle operations (AddDevice / RemoveDevice); no device
+# uuid can collide with it.
+_LIFECYCLE_LANE = "\0lifecycle"
+# The Ack detail of an operation dropped because its deadline passed in the lane.
+_EXPIRED_DETAIL = ("expired on the agent before it could run (queued behind a slow "
+                   "operation on this device) — NOT applied")
+
+
+class _Uplink:
+    """The agent's bounded out-queue to the hub (loop-confined: ``put`` and ``get``
+    both run on the agent's asyncio loop — ``_safe_put`` is reached via
+    call_soon_threadsafe — so it needs no lock).
+
+    Mirrors the bus conflate lane (bus.py) that feeds it, which this queue used to
+    undo by being unbounded (209 MB in 8 s with raw frames when the stream stalled):
+
+    - Control messages (announce, retire, ack, prompt, …) go to their own FIFO and
+      are NEVER dropped; ``get`` serves them first, so they overtake queued readings.
+    - ``readings`` messages are kept in order and, while the backlog exceeds
+      ``max_readings`` readings or ``max_bytes`` serialized bytes, the OLDEST batch
+      is dropped (counted in ``dropped``). The newest batch always survives, even if
+      it alone exceeds a cap. Only the live view loses samples: durability is not
+      this stream's job (recorded data reaches the hub through the store sync).
+    - ``put(None)`` closes it: once the control FIFO is drained ``get`` returns None
+      (the out generator's end), dropping any readings still queued.
+    """
+
+    def __init__(self, max_readings: int = 50_000, max_bytes: int = 32 << 20):
+        self._max_readings = max_readings
+        self._max_bytes = max_bytes
+        self._ctrl: deque = deque()            # control messages, never dropped
+        self._data: deque = deque()            # (msg, n_readings, n_bytes), oldest first
+        self._readings = 0                     # readings queued in _data
+        self._bytes = 0                        # serialized bytes queued in _data
+        self.dropped = 0                       # readings dropped (oldest-first)
+        self._closed = False
+        self._warned = False                   # drop-warning latch (once per episode)
+        self._wake = asyncio.Event()
+
+    def put(self, msg) -> None:
+        if msg is None:
+            self._closed = True
+        elif msg.WhichOneof("msg") == "readings":
+            n, nbytes = len(msg.readings.readings), msg.ByteSize()
+            self._data.append((msg, n, nbytes))
+            self._readings += n
+            self._bytes += nbytes
+            while len(self._data) > 1 and (self._readings > self._max_readings
+                                           or self._bytes > self._max_bytes):
+                _, n, nbytes = self._data.popleft()
+                self._readings -= n
+                self._bytes -= nbytes
+                self.dropped += n
+                if not self._warned:
+                    self._warned = True
+                    log.warning("hub uplink backlog: dropping the oldest live readings "
+                                "(%d readings / %d bytes queued) — the link cannot "
+                                "keep up (live view only; recorded data syncs "
+                                "separately)",
+                                self._readings, self._bytes)
+        else:
+            self._ctrl.append(msg)
+        self._wake.set()
+
+    async def get(self):
+        while True:
+            if self._ctrl:
+                return self._ctrl.popleft()
+            if self._closed:
+                return None
+            if self._data:
+                msg, n, nbytes = self._data.popleft()
+                self._readings -= n
+                self._bytes -= nbytes
+                if (self._warned and self._readings < self._max_readings // 2
+                        and self._bytes < self._max_bytes // 2):
+                    self._warned = False
+                    log.info("hub uplink backlog cleared (%d live readings dropped "
+                             "so far)", self.dropped)
+                return msg
+            self._wake.clear()
+            await self._wake.wait()
+
 
 class HubAgent(ReconnectingClient):
     _thread_name = "hub-agent"
@@ -27,10 +132,17 @@ class HubAgent(ReconnectingClient):
 
     def __init__(self, addr: str, agent_id: str = "ferrodac", on_state=None,
                  on_frame_demand=None, on_command=None, on_configure=None,
-                 on_add_device=None, on_remove_device=None, on_prompt_response=None):
+                 on_add_device=None, on_remove_device=None, on_prompt_response=None,
+                 clock=time.monotonic):
         super().__init__(addr, on_state)       # thread / loop / stop / reconnect FSM
         self._agent_id = agent_id
-        self._outq: "asyncio.Queue | None" = None
+        self._clock = clock                    # deadlines of the queued operations
+        # The current session's operation lanes (loop-confined): lane key (a device
+        # uuid, or _LIFECYCLE_LANE) -> asyncio.Queue of (kind, msg, deadline), and the
+        # task draining it. A lane and its task exist only while it has work.
+        self._lanes: dict = {}
+        self._lane_tasks: dict = {}
+        self._outq: "_Uplink | None" = None
         self._lock = threading.Lock()
         self._devices: dict = {}               # uuid -> pb.DeviceDescriptor
         self._id2uuid: dict = {}               # device-id (instance_id OR data_id) -> uuid
@@ -44,11 +156,13 @@ class HubAgent(ReconnectingClient):
         # (uuid, source_id, active) — viewers started/stopped watching a camera
         # (§9). Called on the AGENT's asyncio thread; the wirer marshals.
         self._on_frame_demand = on_frame_demand
-        # control (§5.3): (device_uuid, sink_id, value) -> (ok: bool, detail: str).
+        # control (§5.3): (device_uuid, sink_id, value, *, ttl) -> (ok: bool, detail).
         # Runs the local device write; called off the agent loop (may block on I/O).
+        # ttl: seconds left to START the write (the device lane drops it after that).
         self._on_command = on_command
-        # configure (§5.3): (device_uuid, action, *args) -> (ok, detail), where action
-        # is "option"/(key,value), "rate"/(hz,) or "rename"/(name,). Off-loop too.
+        # configure (§5.3): (device_uuid, action, *args, ttl) -> (ok, detail), where
+        # action is "option"/(key,value), "rate"/(hz,) or "rename"/(name,); ttl as for
+        # on_command (a keyword argument). Off-loop too.
         self._on_configure = on_configure
         # remote device addition: (instance_id) -> (ok, detail). Onboards a local
         # available device on request from another client. Off the agent loop.
@@ -61,14 +175,16 @@ class HubAgent(ReconnectingClient):
         # driver's on_response → RESPOND to the device). first-responder-wins in the store.
         self._on_prompt_response = on_prompt_response
         self.demanded_frames: set = set()      # {(uuid, source_id)} currently watched
+        # instance_ids set_devices could not convert last time (logged once per episode)
+        self._unconvertible: set = set()
 
     def _on_loop_created(self, loop) -> None:
-        self._outq = asyncio.Queue()           # so _send has a queue before session 1
+        self._outq = _Uplink()                 # so _send has an uplink before session 1
 
     def _do_stop(self) -> None:
         super()._do_stop()                     # set the stop event…
         if self._outq is not None:
-            self._outq.put_nowait(None)        # …and unblock the out generator
+            self._outq.put(None)               # …and unblock the out generator
 
     # -- public API (any thread) --------------------------------------------
     def announce(self, descriptor) -> None:
@@ -98,14 +214,26 @@ class HubAgent(ReconnectingClient):
         """Reconcile the published set. ACTIVE devices announce as-is; AVAILABLE
         devices (advertised for remote addition) are tagged `available` + `agent_id`
         with a synthetic uuid, so another client can see and onboard them. Announce
-        new, retire vanished — one call carries the whole current picture."""
+        new, retire vanished — one call carries the whole current picture. A
+        descriptor that cannot be converted (e.g. a malformed sink schema) is logged
+        once per episode and skipped, so the others still announce; one announced
+        earlier is then retired like a vanished device."""
         wanted = {}
-        for d in descriptors:
-            pd = convert.descriptor_to_proto(d, available=False, agent_id=self._agent_id)
-            wanted[pd.uuid] = pd
-        for d in available:
-            pd = convert.descriptor_to_proto(d, available=True, agent_id=self._agent_id)
-            wanted[pd.uuid] = pd
+        failed = set()
+        for avail, group in ((False, descriptors), (True, available)):
+            for d in group:
+                try:
+                    pd = convert.descriptor_to_proto(d, available=avail,
+                                                     agent_id=self._agent_id)
+                except Exception:              # noqa: BLE001 — isolate the bad device
+                    iid = getattr(d, "instance_id", "?")
+                    failed.add(iid)
+                    if iid not in self._unconvertible:
+                        log.exception("cannot announce device %s to the hub; "
+                                      "skipping it", iid)
+                    continue
+                wanted[pd.uuid] = pd
+        self._unconvertible = failed
         with self._lock:
             current = dict(self._devices)
         for uuid in set(current) - set(wanted):
@@ -133,63 +261,126 @@ class HubAgent(ReconnectingClient):
 
     def _safe_put(self, msg) -> None:
         try:
-            self._outq.put_nowait(msg)
+            self._outq.put(msg)
         except Exception:
             pass
 
     async def _run_session(self, ch) -> None:
-        # A FRESH queue per session: readings that piled up while offline die with
-        # the old queue (they're the live view only — durability is the store sync),
+        # A FRESH uplink per session: readings that piled up while offline die with
+        # the old one (they're the live view only — durability is the store sync),
         # and a half-cancelled previous generator can never steal from the new one.
-        self._outq = asyncio.Queue()
+        self._outq = _Uplink()
         # report the REAL link from the channel state, not from the outgoing
         # generator running (which fires even when the hub is down)
         watcher = asyncio.ensure_future(
             watch_connectivity(ch, self._addr, self._notify))
         try:
             call = rpc.IngestStub(ch).Session(self._outgen())
-            async for hub_msg in call:
-                which = hub_msg.WhichOneof("msg")
-                if which == "frame_demand":
-                    fd = hub_msg.frame_demand
-                    ref = (fd.device_uuid, fd.source_id)
-                    if fd.active:
-                        self.demanded_frames.add(ref)
-                    else:
-                        self.demanded_frames.discard(ref)
-                    if self._on_frame_demand is not None:
-                        try:
-                            self._on_frame_demand(fd.device_uuid, fd.source_id,
-                                                  fd.active)
-                        except Exception:      # noqa: BLE001 — a bad callback
-                            log.debug("frame-demand callback failed",
-                                      exc_info=True)
-                elif which == "command":
-                    await self._handle_command(hub_msg.command)
-                elif which == "configure":
-                    await self._handle_configure(hub_msg.configure)
-                elif which == "add_device":
-                    await self._handle_add_device(hub_msg.add_device)
-                elif which == "remove_device":
-                    await self._handle_remove_device(hub_msg.remove_device)
-                elif which == "prompt_response":
-                    self._handle_prompt_response(hub_msg.prompt_response)
-                # welcome: nothing to do
+            # raced against stop: a call blocked on an unresponsive hub is cancelled
+            # at once instead of holding stop() (and the GUI's disconnect) up
+            await self._pump_until_stopped(call, self._pump(call))
         finally:
             self.demanded_frames.clear()       # a reconnect re-sends active demand
+            # This session's queued and running operations die with it (a stop
+            # cancels one in flight too): the hub fails their pending requests
+            # ('client disconnected') when the session drops.
+            for task in self._lane_tasks.values():
+                task.cancel()
+            self._lane_tasks.clear()
+            self._lanes.clear()
             watcher.cancel()
 
-    async def _handle_command(self, cmd) -> None:
+    async def _pump(self, call) -> None:
+        """Dispatch the hub's messages on one Session call until it ends."""
+        async for hub_msg in call:
+            which = hub_msg.WhichOneof("msg")
+            if which == "frame_demand":
+                fd = hub_msg.frame_demand
+                ref = (fd.device_uuid, fd.source_id)
+                if fd.active:
+                    self.demanded_frames.add(ref)
+                else:
+                    self.demanded_frames.discard(ref)
+                if self._on_frame_demand is not None:
+                    try:
+                        self._on_frame_demand(fd.device_uuid, fd.source_id,
+                                              fd.active)
+                    except Exception:          # noqa: BLE001 — a bad callback
+                        log.debug("frame-demand callback failed",
+                                  exc_info=True)
+            elif which in ("command", "configure"):
+                msg = getattr(hub_msg, which)        # its device's lane: ordered there,
+                self._enqueue(msg.device_uuid, which, msg)   # never blocks the rest
+            elif which in ("add_device", "remove_device"):
+                self._enqueue(_LIFECYCLE_LANE, which, getattr(hub_msg, which))
+            elif which == "prompt_response":
+                self._handle_prompt_response(hub_msg.prompt_response)
+            # welcome: nothing to do
+
+    # -- operation lanes (loop-confined: only ever touched on the agent loop) -
+    def _enqueue(self, lane: str, kind: str, msg) -> None:
+        """Queue a hub operation on its lane with its deadline: its TTL (the hub's
+        ttl_ms, or _DEFAULT_TTL_S from an older hub) less _ACK_MARGIN_S, from now.
+        Starts the lane's task unless one is already draining it."""
+        ttl = msg.ttl_ms / 1000 or _DEFAULT_TTL_S
+        deadline = self._clock() + max(0.0, ttl - _ACK_MARGIN_S)
+        q = self._lanes.get(lane)
+        if q is None:
+            q = self._lanes[lane] = asyncio.Queue()
+        q.put_nowait((kind, msg, deadline))
+        task = self._lane_tasks.get(lane)
+        if task is None or task.done():
+            self._lane_tasks[lane] = asyncio.ensure_future(self._run_lane(lane, q))
+
+    async def _run_lane(self, lane: str, q: "asyncio.Queue") -> None:
+        """Run one lane's operations in arrival order until it is empty, then forget
+        the lane (no await between the empty check and that, so an _enqueue cannot
+        slip in between). One whose deadline has passed is acked 'NOT applied' and
+        not run: the hub is about to report it unacknowledged, so it must not apply."""
+        while True:
+            try:
+                kind, msg, deadline = q.get_nowait()
+            except asyncio.QueueEmpty:
+                if self._lanes.get(lane) is q:
+                    del self._lanes[lane]
+                    self._lane_tasks.pop(lane, None)
+                return
+            if self._clock() > deadline:
+                log.warning("hub %s %s expired before it could run — not applied",
+                            kind, msg.request_id)
+                self._send(pb.AgentMessage(ack=pb.Ack(
+                    request_id=msg.request_id, ok=False, detail=_EXPIRED_DETAIL)))
+                continue
+            try:
+                if kind == "command":
+                    await self._handle_command(msg, deadline)
+                elif kind == "configure":
+                    await self._handle_configure(msg, deadline)
+                elif kind == "add_device":
+                    await self._handle_add_device(msg)
+                else:
+                    await self._handle_remove_device(msg)
+            except Exception:                  # noqa: BLE001 — keep the lane going
+                log.exception("hub %s %s failed", kind, msg.request_id)
+
+    def _ttl_left(self, deadline: float) -> float:
+        """Seconds left until ``deadline`` (the ttl handed to the device lane)."""
+        return max(0.0, deadline - self._clock())
+
+    async def _handle_command(self, cmd, deadline: float) -> None:
         """Execute a hub command on the local device and Ack the result (§5.3). The
         write may BLOCK on device I/O, so it runs off the agent loop (a physicist's
-        control must never stall the session). The actual effect is captured by the
-        sink's readback source (§7.5), not this Ack — the Ack reports acceptance."""
+        control must never stall the session). on_command gets ``ttl``, the time left
+        until ``deadline``: the device lane does not start the write after that. The
+        actual effect is captured by the sink's readback source (§7.5), not this Ack —
+        the Ack reports acceptance."""
         value = self._command_value(cmd)
         ok, detail = False, "no command handler on this agent"
         if self._on_command is not None:
             try:
                 ok, detail = await asyncio.to_thread(
-                    self._on_command, cmd.device_uuid, cmd.sink_id, value)
+                    self._on_command, cmd.device_uuid, cmd.sink_id, value,
+                    ttl=self._ttl_left(deadline))
             except Exception as exc:           # noqa: BLE001 — surface it in the Ack
                 ok, detail = False, str(exc)
         self._send(pb.AgentMessage(ack=pb.Ack(
@@ -246,9 +437,10 @@ class HubAgent(ReconnectingClient):
             return cmd.text
         return None                            # trigger (ACTION) or unset
 
-    async def _handle_configure(self, cfg) -> None:
+    async def _handle_configure(self, cfg, deadline: float) -> None:
         """Apply a hub Configure (option/rate/rename) to the local device and Ack
-        (§5.3). The new state returns to the viewer on the re-announced descriptor."""
+        (§5.3); on_configure gets ``ttl`` like on_command. The new state returns to the
+        viewer on the re-announced descriptor."""
         action, args = self._configure_action(cfg)
         ok, detail = False, "no configure handler on this agent"
         if action is None:
@@ -256,7 +448,8 @@ class HubAgent(ReconnectingClient):
         elif self._on_configure is not None:
             try:
                 ok, detail = await asyncio.to_thread(
-                    self._on_configure, cfg.device_uuid, action, *args)
+                    self._on_configure, cfg.device_uuid, action, *args,
+                    ttl=self._ttl_left(deadline))
             except Exception as exc:           # noqa: BLE001 — surface it in the Ack
                 ok, detail = False, str(exc)
         self._send(pb.AgentMessage(ack=pb.Ack(

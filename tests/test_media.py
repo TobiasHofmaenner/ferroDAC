@@ -126,11 +126,10 @@ def test_resolve_stays_inside_the_project(tmp_path):
 
 # -- §9 stage b: the photo tile + forward-compat layout guard --------------------
 
-def test_photo_tile_follows_the_time_window(tmp_path, qapp=None):
+def test_photo_tile_follows_the_time_window(tmp_path, qapp, monkeypatch):
     """The tile shows the newest media snapshot AT OR BEFORE the shared window's
     head — scrubbing surfaces the time-correlated photo; live shows the latest."""
-    from qtpy.QtWidgets import QApplication
-    app = QApplication.instance() or QApplication([])
+    import ferrodac.core.media as media_mod
     from ferrodac.core.markers import SessionClock
     from ferrodac.core.media import MediaService
     from ferrodac.ui.panels import PhotoTilePanel
@@ -142,14 +141,11 @@ def test_photo_tile_follows_the_time_window(tmp_path, qapp=None):
         readings["cam/frame"] = _reading("cam/frame", _frame(color=color),
                                          t0 - 30 + i * 10)     # t0-30, -20, -10
         svc._latest = lambda r=dict(readings): r
-        # bypass staleness for the two older frames (they were live "back then")
-        import ferrodac.core.media as media_mod
-        real_time = media_mod.time.time
-        media_mod.time.time = lambda: t0 - 30 + i * 10 + 0.1
-        try:
+        # bypass staleness for the two older frames (they were live "back then"):
+        # move the service's clock, not the process-wide time.time
+        with monkeypatch.context() as mp:
+            mp.setattr(media_mod, "_now", lambda now=t0 - 30 + i * 10 + 0.1: now)
             svc.snapshot("cam/frame")
-        finally:
-            media_mod.time.time = real_time
     tags = sorted((m for m in markers.visible()), key=lambda m: m.t)
     assert len(tags) == 3
 
@@ -283,6 +279,33 @@ def test_camera_panel_snapshot_button():
     assert not p._snap_btn.isVisibleTo(p)
     p._snap_btn.click()                                  # unrouted → no shot
     assert shots == ["cam/frame"]
+
+
+def test_image_panel_records_frame_ref(qapp):
+    """AVD-6: the camera view keeps the frame the CV runner reads as one FrameRef
+    (image, the Reading's time, a sequence number, its monotonic arrival time and
+    the smoothed frame interval); a NaN offline gap is not a frame; unrouting the
+    camera clears it."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui.panels import ImagePanel
+    p = ImagePanel()
+    p.add_source("cam/frame", types.SimpleNamespace(unit="", name="Cam"))
+    img1 = _frame()
+    p.feed([Reading("cam", "frame", 42.0, img1)])
+    fr1 = p._last_frame
+    assert fr1.img is img1 and p._last_img is img1
+    assert (fr1.t, fr1.seq, fr1.interval) == (42.0, 1, None)
+    img2 = _frame(color="#a05030")
+    p.feed([Reading("cam", "other", 50.0, _frame()),       # not this panel's
+            Reading("cam", "frame", 43.0, img2)])
+    fr2 = p._last_frame
+    assert fr2.img is img2 and (fr2.t, fr2.seq) == (43.0, 2)
+    assert fr2.mono >= fr1.mono
+    assert fr2.interval == pytest.approx(fr2.mono - fr1.mono)
+    p.feed([Reading("cam", "frame", 44.0, float("nan"), 1)])   # offline gap
+    assert p._last_frame is fr2
+    p.remove_source("cam/frame")
+    assert p._last_frame is None and p._last_img is None
 
 
 def test_events_dock_shows_media_thumbnails(tmp_path):
@@ -658,6 +681,78 @@ def test_video_sync_backfills_a_wiped_hub(tmp_path):
     assert n == 1 and hub2.have() == local.have()
 
 
+def test_video_push_failure_is_not_marked_synced(tmp_path):
+    """A push the hub refused or did not store raises (SY-5): nothing is marked
+    hub-confirmed, so the 'prune only synced' retention never drops that footage,
+    and the next pass uploads it again."""
+    from ferrodac.core.videostore import VideoStore
+    from ferrodac.core.videosync import VideoSyncEngine
+    local = VideoStore(str(tmp_path / "local"))
+    base = 1_700_000_000.0
+    for i in range(2):
+        _write_seg(local, "camA", base + i * 120, base + (i + 1) * 120)
+
+    class _Refusing:                                   # a hub that stores nothing
+        pushes = 0
+
+        def have(self):
+            return set()
+
+        def push_segment(self, cam, t0, t1, data):
+            self.pushes += 1
+            raise RuntimeError("segment not stored")
+
+    tx = _Refusing()
+    with pytest.raises(RuntimeError):
+        VideoSyncEngine(local, tx).sync_once()
+    assert tx.pushes == 1
+    assert not any(e["synced"] for e in local.segments("camA"))
+
+
+def test_empty_local_segment_is_skipped_not_blocking(tmp_path, caplog):
+    """A local segment truncated to 0 bytes after commit is skipped like a
+    vanished file and left unmarked. Pushing it would fail every pass ('segment
+    not stored') and block every later segment and camera forever."""
+    import logging
+
+    from ferrodac.core.videostore import VideoStore, seg_key
+    from ferrodac.core.videosync import LocalVideoTransport, VideoSyncEngine
+    local = VideoStore(str(tmp_path / "local"))
+    hub = VideoStore(str(tmp_path / "hub"))
+    base = 1_700_000_000.0
+    paths = [_write_seg(local, "camA", base + i * 120, base + (i + 1) * 120)
+             for i in range(3)]
+    open(paths[0], "wb").close()                       # truncate the first to 0 bytes
+    eng = VideoSyncEngine(local, LocalVideoTransport(hub))
+
+    with caplog.at_level(logging.INFO, logger="ferrodac.core.videosync"):
+        assert eng.sync_once() == 2                     # segments 2 and 3 uploaded
+        assert eng.sync_once() == 0                     # nothing left that can go
+    assert hub.have() == {("camA", seg_key(base + 120)), ("camA", seg_key(base + 240))}
+    assert [e["synced"] for e in local.segments("camA")] == [False, True, True]
+    assert len([r for r in caplog.records if "empty" in r.getMessage()]) == 1
+
+
+def test_local_video_transport_raises_when_the_target_did_not_store(tmp_path, monkeypatch):
+    """The in-process transport keeps the hub's contract: a push the target does
+    not end up holding raises; one it already held returns 0 (marked synced)."""
+    from ferrodac.core.videostore import VideoStore
+    from ferrodac.core.videosync import LocalVideoTransport, VideoSyncEngine
+    local = VideoStore(str(tmp_path / "local"))
+    hub = VideoStore(str(tmp_path / "hub"))
+    base = 1_700_000_000.0
+    _write_seg(local, "camA", base, base + 120)
+    tx = LocalVideoTransport(hub)
+    monkeypatch.setattr(hub, "commit", lambda *a, **k: False)   # the file never lands
+    with pytest.raises(RuntimeError, match="not stored"):
+        VideoSyncEngine(local, tx).sync_once()
+    assert not local.segments("camA")[0]["synced"]
+    monkeypatch.undo()
+    data = local.read_segment_bytes("camA", base)
+    assert tx.push_segment("camA", base, base + 120, data) == len(data)
+    assert tx.push_segment("camA", base, base + 120, data) == 0     # already held
+
+
 def test_video_backfill_pulls_a_missing_segment_on_demand(tmp_path):
     from ferrodac.core.videostore import VideoStore
     from ferrodac.core.videosync import LocalVideoTransport, VideoSyncEngine
@@ -673,6 +768,23 @@ def test_video_backfill_pulls_a_missing_segment_on_demand(tmp_path):
     assert local.read_segment_bytes("camA", base) == b"HUBSEG" * 100  # byte-exact import
     assert eng.backfill_at("camA", base + 9999) is None               # gap the hub lacks too
     assert eng.backfill_at("camA", base + 30)["t0"] == base           # already-local: cheap
+
+
+def test_videostore_dot_camera_stays_inside_root(tmp_path):
+    """A camera id is a wire value (PushSegment): one made only of dots must not
+    resolve to the store root's parent (HY-1) — `_safe('..')` used to be '..'."""
+    from ferrodac.core.videostore import VideoStore
+    root = str(tmp_path / "store" / "video")
+    st = VideoStore(root)
+    base = 1_700_000_000.0
+    for cam in ("..", ".", "...", "../.."):
+        d = st.cam_dir(cam)
+        assert os.path.commonpath([root, os.path.abspath(d)]) == root and \
+            os.path.abspath(d) != root, (cam, d)
+        assert st.import_segment(cam, base, base + 120, b"X" * 10) == 10
+    assert sorted(os.listdir(tmp_path)) == ["store"]
+    assert sorted(os.listdir(tmp_path / "store")) == ["video"]  # nothing beside the root
+    assert st.segments("..") and st.read_segment_bytes("..", base) == b"X" * 10
 
 
 def test_import_segment_is_idempotent(tmp_path):

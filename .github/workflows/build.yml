@@ -1,12 +1,29 @@
 name: Build Release Binaries
 
-# Builds the one-file binaries — a Windows x86-64 .exe (PyInstaller cannot
-# cross-compile, hence one job per OS) and a Linux x86-64 binary — and
-# publishes both as GitHub Release assets. Both install the SAME locked
-# environment (uv sync ← pyproject + uv.lock), so a release ships exactly the
-# dependency set the test suite ran against.
-# Triggers on tag pushes like v1.0.0 (a -rc suffix marks the release as a
-# prerelease); also runnable manually.
+# Builds the app for Windows x86-64 and Linux x86-64 (PyInstaller cannot
+# cross-compile, hence one job per OS) as one-dir folders — the launcher plus its
+# _internal/ tree, started in place with no per-launch extraction (packaging/
+# ferrodac.spec) — and, for a tag, publishes each folder as a zip GitHub Release
+# asset.
+# Gate: the `tests` job runs the WHOLE test workflow (tests.yml, via workflow_call)
+# on this commit first, and neither build starts unless every one of its jobs
+# passed — on a tag push and on a manual run alike.
+# Both builds install the SAME locked environment as the tests (uv sync --locked ←
+# pyproject + uv.lock; --locked fails on a stale lockfile instead of re-resolving),
+# so a release ships exactly the dependency set the test suite ran against.
+# Each build job unpacks its zip into a fresh directory and runs the frozen app's
+# own --self-check (ferrodac/selfcheck.py) from there before the zip is uploaded as
+# a workflow artifact: a failed required check fails the build (and so the
+# release), and selfcheck.json is uploaded either way. The same step reports the
+# cold start in a ::notice:: annotation (the self-check's wall time, the part of it
+# its checks took, and the rest: launch + exit), so releases can be compared.
+# Publishing happens once, in the `release` job: only for a v* tag, only after both
+# builds passed, from their uploaded artifacts (a -rc suffix marks the release as a
+# prerelease). It is the only job with a write token; everything else runs with
+# contents: read. A manual run on a branch tests and builds but publishes nothing.
+# Triggers on tag pushes like v1.0.0; also runnable manually.
+# Every action is pinned to a commit SHA (tag in the trailing comment; Dependabot
+# bumps both, see .github/dependabot.yml) and setup-uv pins the uv version too.
 
 on:
   push:
@@ -14,23 +31,30 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write        # needed to create the Release and upload the assets
+  contents: read         # the release job alone raises this to write
 
 env:
   # Run the JS actions on Node 24 instead of the deprecated Node 20 runtime.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 jobs:
+  tests:
+    # The whole test workflow on this very commit (a tag push never triggers
+    # tests.yml by itself). A failure in ANY of its jobs blocks both builds.
+    uses: ./.github/workflows/tests.yml
+
   build-windows:
+    needs: tests
     # Pinned (not windows-latest) for reproducibility; latest is migrating here.
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0       # full history + tags → git describe works for manual builds
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
         with:
+          version: "0.11.24"
           enable-cache: true
 
       # The git tag is the single source of truth for the version: stamp it into
@@ -50,34 +74,82 @@ jobs:
           echo "VERSION=$V" >> "$GITHUB_ENV"
 
       - name: Install locked environment (+ PyInstaller)
-        run: uv sync --group package
+        run: uv sync --locked --group package
 
-      - name: Build EXE
+      - name: Build the app folder and its zip
+        # dist/ferroDAC/ (ferroDAC.exe + _internal/) → dist/ferroDAC-<v>-windows-x64/,
+        # zipped with that folder as the zip's single top-level entry.
         shell: bash
         run: |
           uv run pyinstaller packaging/ferrodac.spec
-          mv dist/ferroDAC.exe "dist/ferroDAC-${VERSION}-windows-x64.exe"
+          mv dist/ferroDAC "dist/ferroDAC-${VERSION}-windows-x64"
+          uv run python -m zipfile -c "dist/ferroDAC-${VERSION}-windows-x64.zip" \
+            "dist/ferroDAC-${VERSION}-windows-x64"
+
+      - name: Unpack the zip that ships
+        shell: bash
+        run: uv run python -m zipfile -e "dist/ferroDAC-${VERSION}-windows-x64.zip" "$RUNNER_TEMP/unpacked"
+
+      - name: Self-check the frozen app + cold-start timing
+        # Run the exe from the unpacked zip: its --self-check (ferrodac/selfcheck.py)
+        # imports what PyInstaller tends to miss, round-trips the store, checks units,
+        # the hub contract, drivers and bundled assets, and builds a hidden MainWindow.
+        # The exe is windowed (no console), so it is started with Start-Process and
+        # judged by its exit code; selfcheck.json carries the detail. Fails on a
+        # non-zero exit or after 240 s; a failed optional check (OCR) is a ::warning::
+        # annotation, and the cold-start timing a ::notice::.
+        shell: pwsh
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP "unpacked/ferroDAC-$env:VERSION-windows-x64/ferroDAC.exe"
+          $out = Join-Path $PWD 'selfcheck.json'
+          $sw = [Diagnostics.Stopwatch]::StartNew()
+          $p = Start-Process -FilePath $exe -ArgumentList '--self-check', '--self-check-out', "`"$out`"" -PassThru
+          $null = $p.Handle    # hold the handle, or ExitCode reads back empty after exit
+          if (-not $p.WaitForExit(240000)) {
+            & taskkill /PID $p.Id /T /F | Out-Null    # its child processes too
+            Write-Host "::error::self-check did not finish within 240 s"
+            exit 1
+          }
+          $wall = $sw.Elapsed.TotalSeconds
+          if (Test-Path $out) {
+            Get-Content $out
+            $report = Get-Content $out -Raw | ConvertFrom-Json
+            foreach ($c in $report.checks) {
+              if (-not $c.ok -and -not $c.required) {
+                Write-Host "::warning::self-check $($c.name): $($c.detail)"
+              }
+            }
+            $checks = ($report.checks | Measure-Object -Property seconds -Sum).Sum
+            Write-Host ("::notice::cold start (windows-x64): self-check exited after {0:N1} s; its checks took {1:N1} s, launch + exit {2:N1} s" -f $wall, $checks, ($wall - $checks))
+          } else { Write-Host "no selfcheck.json written" }
+          if ($p.ExitCode -ne 0) {
+            Write-Host "::error::self-check failed (exit code $($p.ExitCode))"
+            exit 1
+          }
+
+      - name: Upload self-check report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: selfcheck-windows-x64
+          path: selfcheck.json
+          if-no-files-found: warn
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: ferroDAC-${{ env.VERSION }}-windows-x64
-          path: dist/ferroDAC-*.exe
-
-      - name: Publish to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/ferroDAC-*.exe
-          generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-rc') }}
+          path: dist/ferroDAC-*-windows-x64.zip
 
   build-linux:
+    needs: tests
     # Built on the OLDEST supported LTS: a PyInstaller binary inherits the
     # builder's glibc floor, so 22.04 keeps it runnable on 22.04-and-newer.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
         with:
           fetch-depth: 0
 
@@ -94,8 +166,9 @@ jobs:
                                   libxcb-shape0 libxcb-sync1 libxcb-xfixes0 \
                                   libxcb-xkb1 libxcb-xinerama0
 
-      - uses: astral-sh/setup-uv@v5
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86  # v5.4.2
         with:
+          version: "0.11.24"
           enable-cache: true
 
       - name: Stamp version from the git tag
@@ -111,41 +184,101 @@ jobs:
           echo "VERSION=$V" >> "$GITHUB_ENV"
 
       - name: Install locked environment (+ PyInstaller)
-        run: uv sync --group package
+        run: uv sync --locked --group package
 
-      - name: Build binary
+      - name: Build the app folder and its zip
+        # dist/ferroDAC/ (ferroDAC + _internal/) → dist/ferroDAC-<v>-linux-x64/,
+        # zipped with that folder as the zip's single top-level entry. -y keeps the
+        # symlinks PyInstaller lays out in _internal/ as symlinks (zip also keeps the
+        # executable bit; unzip restores both).
         env:
           QT_QPA_PLATFORM: offscreen   # analysis children import Qt-touching modules
         run: |
           uv run pyinstaller packaging/ferrodac.spec
           mv dist/ferroDAC "dist/ferroDAC-${VERSION}-linux-x64"
+          (cd dist && zip -qry "ferroDAC-${VERSION}-linux-x64.zip" "ferroDAC-${VERSION}-linux-x64")
 
-      - name: Smoke-run the frozen binary (real xcb under Xvfb)
+      - name: Unpack the zip that ships
+        run: unzip -q "dist/ferroDAC-${VERSION}-linux-x64.zip" -d "$RUNNER_TEMP/unpacked"
+
+      - name: Self-check the frozen app (under Xvfb) + cold-start timing
+        # The same --self-check the Windows job runs (ferrodac/selfcheck.py), from the
+        # unpacked zip: exit 0 iff every required check passes; selfcheck.json carries
+        # the detail, a failed optional check (OCR) is a ::warning:: annotation, and
+        # the cold-start timing a ::notice::.
+        run: |
+          export QTWEBENGINE_DISABLE_SANDBOX=1
+          t0=$EPOCHREALTIME
+          timeout 240 xvfb-run -a env HOME=/tmp/fd-selfcheck \
+            "$RUNNER_TEMP/unpacked/ferroDAC-${VERSION}-linux-x64/ferroDAC" \
+            --self-check --self-check-out selfcheck.json
+          t1=$EPOCHREALTIME
+          jq -r '.checks[] | select((.ok or .required) | not)
+                 | "::warning::self-check \(.name): \(.detail)"' selfcheck.json
+          jq -r --arg t0 "$t0" --arg t1 "$t1" '
+            (($t1 | tonumber) - ($t0 | tonumber)) as $wall
+            | ([.checks[].seconds] | add) as $checks
+            | "::notice::cold start (linux-x64): self-check exited after \($wall * 10 | round / 10) s;"
+              + " its checks took \($checks * 10 | round / 10) s,"
+              + " launch + exit \(($wall - $checks) * 10 | round / 10) s"' selfcheck.json
+
+      - name: Upload self-check report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: selfcheck-linux-x64
+          path: selfcheck.json
+          if-no-files-found: warn
+
+      - name: Smoke-run the frozen app (real xcb under Xvfb)
         # the whole point: catch a missing bundled lib/driver before it ships —
-        # boot on a REAL X server (offscreen never touches GLX and missed the
-        # bundled-graphics-stack abort), require it still alive after 25 s
-        # (one-file unpack + full startup), then shut it down. This smoke caught
+        # boot the unpacked zip on a REAL X server (offscreen never touches GLX and
+        # missed the bundled-graphics-stack abort), require it still alive after
+        # 25 s (full startup), then shut it down. This smoke caught
         # shelly_cloud missing from the frozen driver list on 2026-07-09.
         # NB: builder-vs-target lib mismatches only reproduce on a DIFFERENT
         # distro than the builder — final validation is running the artifact on
         # a lab machine.
         run: |
           export QTWEBENGINE_DISABLE_SANDBOX=1
-          xvfb-run -a env HOME=/tmp/fd-smoke ./dist/ferroDAC-*-linux-x64 &
+          xvfb-run -a env HOME=/tmp/fd-smoke \
+            "$RUNNER_TEMP/unpacked/ferroDAC-${VERSION}-linux-x64/ferroDAC" &
           APP=$!
           sleep 25
           kill -0 "$APP"
           kill "$APP"
 
       - name: Upload build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
           name: ferroDAC-${{ env.VERSION }}-linux-x64
-          path: dist/ferroDAC-*-linux-x64
+          path: dist/ferroDAC-*-linux-x64.zip
 
-      - name: Publish to Release
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+  release:
+    # The only writer: creates the Release once and attaches both zips, as
+    # built and self-checked above. Runs for a v* tag only (the version stamp uses
+    # the tag name only for refs/tags/v*, so a release never ships a git-describe
+    # version), and only after both builds, and so the tests, passed.
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write      # create the Release and upload its assets
+    steps:
+      - name: Download the built binaries
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
         with:
-          files: dist/ferroDAC-*-linux-x64
+          pattern: ferroDAC-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish the Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65  # v2.6.2
+        with:
+          files: |
+            dist/ferroDAC-*-windows-x64.zip
+            dist/ferroDAC-*-linux-x64.zip
+          fail_on_unmatched_files: true
+          generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-rc') }}

@@ -173,19 +173,22 @@ def test_bus_imports_qt_free():
 
 def test_zarrstore_concurrent_append_and_read(tmp_path):
     """The RLock model: a writer thread appending while a reader hammers
-    query/coverage/read_raw — no exception, and the reader converges on every
-    appended sample (the happens-before pin)."""
+    query/coverage/read_raw — no exception, and once the writer has joined a
+    read converges on every appended sample, exactly once and in order (the
+    happens-before pin)."""
     from ferrodac.store import ZarrStore
     st = ZarrStore(str(tmp_path / "s.zarr"))
     st.add_source("a/b", name="b")
     stop = threading.Event()
     errors = []
+    written = []                                # every timestamp the writer appended
 
     def write():
         i = 0
         while not stop.is_set():
-            st.append("a/b", [float(i), float(i) + 0.5],
-                      [1.0, 2.0], epoch="e1")
+            ts = [float(i), float(i) + 0.5]
+            st.append("a/b", ts, [1.0, 2.0], epoch="e1")
+            written.extend(ts)                  # only after append() returned
             if i % 200 == 0:
                 st.finalize_rollups("a/b", "e1")
             i += 2
@@ -209,9 +212,12 @@ def test_zarrstore_concurrent_append_and_read(tmp_path):
     stop.set()
     w.join(10)
     r.join(10)
+    assert not w.is_alive() and not r.is_alive()
     assert not errors, errors
+    assert written, "test rig: the writer must actually have appended"
     t, v = st.read_raw("a/b", 0, 1e9)
-    assert len(t) == len(v) and len(t) > 0
+    assert len(t) == len(v) == len(written)
+    assert list(t) == written                   # every sample, none twice, in order
 
 
 def test_history_buffer_concurrent_feed_and_slice():

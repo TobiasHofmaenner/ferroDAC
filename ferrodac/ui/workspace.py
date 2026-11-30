@@ -11,7 +11,19 @@ passthrough (transforms come with the scripting layer).
 
 Data flow is uniform: every source emits Readings into the engine; display sinks
 subscribe and render their routed sources; the router (an engine sink) writes
-routed source values to device sinks.
+routed source values to device sinks. Only a reading fit to drive a control (good
+status, not None, finite) is written; an invalid one leaves the routed sinks holding
+their last value (_write_routed). A remote (hub) sink gets the canonical value for its
+kind before anything goes on the wire (send_remote).
+
+Derived (processor) control is LIVE-ONLY. A processor output drives its routed device
+sinks only when the processor's input came from the live engine (or from a derived
+reading that did, down a chain) and the timeline still follows live when the result
+is applied on the GUI thread. A parked or playing replay, a scrub and the go-live
+re-stream all feed processors recorded history through the playback bus: their
+outputs are published for display and analysis but never written to hardware, so the
+routed sinks hold their last value (_apply_derived, logged once per pause). Raw and
+manual routes are not affected.
 """
 
 from __future__ import annotations
@@ -29,13 +41,15 @@ from qtpy.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import QDockWidget, QMainWindow, QToolButton, QWidget
 
 from ..core import units
-from ..core.device import SinkKind
+from ..core.device import Sink, SinkKind
 from ..core.markers import MarkerModel, SessionClock
 from ..core.reading import Reading
+from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
 from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
 from ..vision.detector import CONFIG_FIELDS
-from .panels import PANEL_TYPES, ExportConfigDialog, Panel, PanelConfigDialog
+from .panels import (PANEL_TYPES, ExportConfigDialog, LiveDrawGovernor, Panel,
+                     PanelConfigDialog)
 
 _SINK_DTYPE = {
     SinkKind.SETPOINT: "float",
@@ -43,8 +57,18 @@ _SINK_DTYPE = {
     SinkKind.ENUM: "enum",
     SinkKind.ACTION: "action",
 }
+# the inverse, for a remote sink whose app Sink schema is unknown (send_remote)
+_KIND_FOR_DTYPE = {dt: kind for kind, dt in _SINK_DTYPE.items()}
 
 log = logging.getLogger("ferrodac.workspace")
+
+
+@dataclass(frozen=True)
+class _LiveDerivedReading(Reading):
+    """A processor output computed from LIVE input. It rides the playback bus like
+    any derived reading; the marker type carries the live origin to a chained
+    processor fed from that bus (_feed_processors), so the chain's output may drive
+    control too. No new fields."""
 
 
 # --------------------------------------------------------------------------- #
@@ -223,7 +247,8 @@ EXPORT_DEFAULT = {"width": 1600, "height": 0, "dpi": 96}
 class Dashboard(QObject):
     ports_changed = Signal()     # ports or routes changed (docks refresh)
     remote_added = Signal(str)   # a NEW hub device was injected (uuid) → auto-curate it
-    _derived = Signal(str, float, object)   # proc_id, t, out-dict — worker → GUI
+    # proc_id, t, out-dict, live_origin — worker → GUI
+    _derived = Signal(str, float, object, bool)
 
     def __init__(self, area: WorkspaceArea, engine, manager, parent=None,
                  data_bus=None, historic_sources=None, is_live=None, on_display=None):
@@ -260,6 +285,10 @@ class Dashboard(QObject):
         self.data_bus = data_bus if data_bus is not None else engine
         self.manager = manager
         self._panels: dict = {}                 # panel_id -> Panel
+        # ONE live redraw governor for every chart (closed loop on the engine's
+        # drain-timer period): the redraw load is dashboard-wide, so is the throttle.
+        self._draw_governor = LiveDrawGovernor(
+            lambda: getattr(self.engine, "period_ms", None))
         self.clock = SessionClock()             # one shared time origin
         self.markers = MarkerModel(self)        # tags + record bookmarks
         # ports_changed is COALESCED: every mutation calls _emit_ports(), and the
@@ -300,17 +329,34 @@ class Dashboard(QObject):
         # analyzer next) that consume a source and publish derived sources.
         self._processors: dict = {}
         self._proc_counters: dict = {}
+        # layout entries the last import_layout could NOT bring to life (an unknown
+        # kind from a newer build / a missing plugin, or one that raised): kept
+        # verbatim and re-exported so the next autosave doesn't drop them, plus one
+        # human-readable line per problem (restore_problems())
+        self._foreign_panels: list = []
+        self._foreign_processors: list = []
+        self._foreign_detectors: list = []
+        self._restore_problems: list = []
         self._remote_names: dict = {}            # uuid -> name (hub-viewer devices)
         self._remote_sinks: dict = {}            # uuid -> [app Sink] (for the control dialog)
         self._remote_options: dict = {}          # uuid -> [app Option] (for the config dialog)
+        # the reading guard (_write_routed): routed source keys whose latest reading
+        # could not drive a control (warned once per episode), and remote sink keys
+        # whose last routed value the sink contract rejected (warned once per episode)
+        self._invalid_sources: set = set()
+        self._remote_rejects: set = set()
+        # device instance_ids whose descriptor the last port rebuild could not build
+        # (logged once per episode; see _rebuild_device_ports)
+        self._port_build_failed: set = set()
         # off-GUI processor execution (§21.3): a worker pool runs process(), with
         # at-most-one-in-flight PER processor (conflate — the latest input wins so a
         # slow analysis can't back up), and results marshal to the GUI via _derived.
         self._proc_pool = ThreadPoolExecutor(max_workers=2,
                                              thread_name_prefix="fd-proc")
         self._proc_lock = threading.Lock()
-        self._proc_latest: dict = {}             # proc_id -> (t, value)
+        self._proc_latest: dict = {}             # proc_id -> (t, value, proc, live_origin)
         self._proc_busy: set = set()             # proc_ids with a worker running
+        self._control_paused: set = set()        # derived keys whose pause was logged
         self._derived.connect(self._on_derived, Qt.QueuedConnection)
 
         self.area.on_configure = self._configure_panel
@@ -321,7 +367,7 @@ class Dashboard(QObject):
         engine.subscribe(self._on_live_data_batch)
         if self.data_bus is not self.engine:
             self.data_bus.subscribe(self._on_data_batch)
-        engine.subscribe(self._on_control_batch)       # control: always live
+        engine.subscribe(self._on_control_batch)       # raw/manual control: always live
         manager.active_changed.connect(self._schedule_device_ports_rebuild)
         self._rebuild_device_ports()
 
@@ -361,21 +407,25 @@ class Dashboard(QObject):
 
     def replay_source_keys(self) -> list:
         """The sources the parked/playing re-stream must re-drive (§22 step 4 —
-        replay serves ANALYSIS, not pixels): all of them when any processor is
-        bound (the pipeline re-experiences history), else only TRACE sources
-        (waterfall/spectrum displays consume replayed scans). Scalar curves are
-        drawn from the store query by ChartFeed, so with no processors bound,
-        re-materializing millions of scalar Readings would serve nobody — skipping
-        them is what removes the park/scrub freeze."""
-        if self._processors:
-            return list(self._sources)
+        replay serves ANALYSIS, not pixels): the TRACE sources (waterfall/spectrum
+        displays consume replayed scans) plus the stored input of every BOUND
+        processor (the pipeline re-experiences its history), in source order.
+        Scalar curves are drawn from the store query by ChartFeed and only a
+        processor consumes a raw historic scalar, so any other scalar re-streamed
+        at full resolution would serve nobody — skipping them is what removes the
+        park/scrub freeze. A processor chained onto another's DERIVED output needs
+        no read of its own (derived keys are never stored): the upstream
+        processor's re-streamed input regenerates it."""
+        inputs = {p.input_key for p in self._processors.values() if p.input_key}
         return [k for k, p in self._sources.items()
-                if getattr(p, "dtype", "") == "trace"]
+                if getattr(p, "dtype", "") == "trace"
+                or (k in inputs and not getattr(p, "proc_id", ""))]
 
     def is_derived_key(self, key: str) -> bool:
         """True for a processor OUTPUT source — transient readings that ride the
-        playback bus (never the engine, never the store). ChartFeed's playback
-        forward delivers only these (+ traces) to panels."""
+        playback bus (the engine only in degraded mode, where the data bus IS the
+        engine; never the store). ChartFeed's playback forward delivers only these
+        (+ traces) to panels."""
         p = self._sources.get(key)
         return bool(p is not None and getattr(p, "proc_id", ""))
 
@@ -454,14 +504,20 @@ class Dashboard(QObject):
             # routing menu (compatible_sinks) greys out dimensionally-incompatible sources.
             if hasattr(panel, "on_dim_changed"):
                 panel.on_dim_changed = lambda u, pid=pid: self._on_chart_dim(pid, u)
-            # Cross-panel X (time) link: a manual pan/zoom on one chart aligns the others.
+            # Cross-panel X (time) link: a manual pan/zoom on one chart aligns the others,
+            # and its 'A' button puts them back on X autorange.
             if hasattr(panel, "on_x_range"):
                 panel.on_x_range = lambda t0, t1, p=panel: self._broadcast_x_range(p, t0, t1)
+            if hasattr(panel, "on_x_autorange"):
+                panel.on_x_autorange = lambda p=panel: self._broadcast_x_autorange(p)
             # Zoom re-resolves detail: a manual pan/zoom re-queries the visible sub-window
             # at pixel resolution (the app owns the store read). The X-link moves the
             # siblings to the same range, so the app re-queries every time-chart for it.
             if hasattr(panel, "on_zoom"):
                 panel.on_zoom = lambda t0, t1, p=panel: self._chart_zoomed(p, t0, t1)
+            # Live redraws: every chart consults the one dashboard-wide governor.
+            if hasattr(panel, "governor"):
+                panel.governor = self._draw_governor
             if self.default_sink_id is None and kind == "chart":
                 self.default_sink_id = pid
 
@@ -573,6 +629,35 @@ class Dashboard(QObject):
                 self.default_sink_id = charts[0] if charts else None
         self.area.remove_panel(panel)
         self._emit_ports()
+
+    def offscreen_copy(self, panel, procs: dict):
+        """A detached copy of a display panel for an off-screen render (the recording
+        plot export): same class, name, settings and routed sources (in the
+        original's order), the same σ / gap / media providers and markers. It is not
+        docked, not a sink and not fed by the app's ChartFeed. Its processor host
+        answers from `procs` (processor_copies()), so it never creates, removes or
+        reads a live processor. The caller owns the copy and deletes it."""
+        cp = type(panel)()
+        cp.panel_id = panel.panel_id
+        cp.set_display_name(panel.title)
+        cp.set_processor_host(
+            None, None, procs.get,
+            lambda key, kind=None: [p for p in procs.values() if p.input_key == key
+                                    and (kind is None or p.kind == kind)])
+        st = panel.state()
+        if st:
+            cp.set_state(st)
+        cp.set_sigma_provider(getattr(self, "_sigma_provider", None))
+        cp.set_gap_provider(getattr(self, "_gap_provider", None))
+        cp.set_media_provider(getattr(self, "_media_provider", None))
+        cp.attach_session(self.clock, self.markers)
+        keys = (panel.curve_keys() if hasattr(panel, "curve_keys")
+                else [k for k, tg in self._routes.items() if panel.panel_id in tg])
+        for key in keys:
+            src = self._sources.get(key)
+            if src is not None:
+                cp.add_source(key, src)
+        return cp
 
     # -- CV detectors (virtual sources reading an image sink's ROI) ----------
     def add_detector(self, sink_key: str, name: str, roi: tuple,
@@ -719,6 +804,21 @@ class Dashboard(QObject):
         return [p for p in self._processors.values()
                 if p.input_key == input_key and (kind is None or p.kind == kind)]
 
+    def processor_copies(self) -> dict:
+        """{pid: a fresh, private instance of each processor}: same kind, id, input
+        and settings, built the way a layout restores one (cls(id, input,
+        **state())). An off-screen re-stream (the recording plot export) runs these,
+        so the live processors' state is never touched. A processor that cannot be
+        rebuilt is left out (logged)."""
+        out = {}
+        for pid, proc in self._processors.items():
+            try:
+                out[pid] = type(proc)(pid, proc.input_key, **(proc.state() or {}))
+            except Exception:                        # noqa: BLE001 — per processor
+                log.warning("processor %r could not be copied for an off-screen "
+                            "render", pid, exc_info=True)
+        return out
+
     # -- trend cursors: thin wrappers over the processor machinery -----------
     def add_cursor(self, source_key: str, mz: float, name: str = None,
                    mode: str = "peak", width: float = 1.0, cid: str = None) -> str:
@@ -783,8 +883,10 @@ class Dashboard(QObject):
         # NOTE: markers/tags are NOT in the layout — they're GLOBAL (one catalog,
         # persisted to tags.json, filtered by the active project lens). A layout is
         # just the dashboard view; switching projects must not swap the tags.
-        panels += list(getattr(self, "_foreign_panels", ()))   # round-trip unknown
-        #                                                         kinds untouched
+        # round-trip entries the last import could not restore, untouched
+        panels += list(self._foreign_panels)
+        detectors += list(self._foreign_detectors)
+        processors += list(self._foreign_processors)
         out = {"panels": panels, "detectors": detectors, "processors": processors,
                "routes": routes, "default_sink": self.default_sink_id}
         if self.export_default:
@@ -816,6 +918,12 @@ class Dashboard(QObject):
             self._import_layout_inner(data)
 
     def _import_layout_inner(self, data: dict) -> None:
+        """Rebuild the dashboard from a layout. Each entry is restored on its own: an
+        entry of an unknown kind, or one whose restore raises, is logged, recorded in
+        restore_problems() and (when it was not created) kept verbatim for
+        export_layout, and every later entry still restores. One bad entry used to
+        abort the whole import after clear_layout, and the next autosave then saved
+        the truncated layout."""
         self.clear_layout()
         # markers are GLOBAL now (one catalog in tags.json) — a layout no longer
         # carries them, so importing a layout / switching projects leaves the tag
@@ -823,37 +931,99 @@ class Dashboard(QObject):
         # the app at startup, not here.)
         self.export_default = data.get("export_default") or None
         self._foreign_panels = []
+        self._foreign_processors = []
+        self._foreign_detectors = []
+        self._restore_problems = []
+        problem = self._restore_problems.append
         for p in data.get("panels", []):
-            if p.get("kind") not in PANEL_TYPES:
-                # a layout from a NEWER build (or a missing plugin): skipping used
-                # to hard-abort the whole restore (KeyError) and the entry was
-                # lost on the next autosave — preserve it verbatim instead
-                log.warning("unknown panel kind %r — preserved, not shown",
-                            p.get("kind"))
+            kind, pid = p.get("kind"), p.get("id")
+            if kind not in PANEL_TYPES:
+                # a layout from a NEWER build (or a missing plugin): preserve the
+                # entry verbatim (export_layout re-emits it) instead of dropping it
+                log.warning("unknown panel kind %r — preserved, not shown", kind)
                 self._foreign_panels.append(p)
+                problem(f"panel {pid!r} needs {kind!r} (not installed) — "
+                        "kept in the layout, inactive")
                 continue
-            pid = self.add_panel(p["kind"], pid=p["id"], title=p.get("title"))
-            panel = self._panels.get(pid)
-            if panel is not None and p.get("state") and hasattr(panel, "set_state"):
-                panel.set_state(p["state"])
-            if panel is not None and p.get("export_spec"):
-                panel.export_spec = p["export_spec"]
+            try:
+                pid = self.add_panel(kind, pid=p["id"], title=p.get("title"))
+                panel = self._panels.get(pid)
+                if panel is not None and p.get("state") and hasattr(panel, "set_state"):
+                    panel.set_state(p["state"])
+                if panel is not None and p.get("export_spec"):
+                    panel.export_spec = p["export_spec"]
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                log.warning("panel %r (%s) could not be restored", pid, kind,
+                            exc_info=True)
+                if pid not in self._panels:
+                    self._foreign_panels.append(p)
+                problem(f"panel {pid!r} ({kind}) could not be restored: {exc}")
         if data.get("default_sink"):
             self.default_sink_id = data["default_sink"]
         for d in data.get("detectors", []):
-            cfg = {f: d[f] for f in CONFIG_FIELDS if f in d}
-            self.add_detector(d["sink"], name=d.get("name", "Reading"),
-                              roi=tuple(d["roi"]), did=d["id"], **cfg)
+            try:
+                cfg = {f: d[f] for f in CONFIG_FIELDS if f in d}
+                self.add_detector(d["sink"], name=d.get("name", "Reading"),
+                                  roi=tuple(d["roi"]), did=d["id"], **cfg)
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                did = d.get("id")
+                log.warning("detector %r could not be restored", did, exc_info=True)
+                with self._det_lock:
+                    created = did in self._detectors
+                if not created:
+                    self._foreign_detectors.append(d)
+                problem(f"detector {did!r} could not be restored: {exc}")
         for p in data.get("processors", []):
-            self.add_processor(p["kind"], p["input"], pid=p["id"], **p.get("state", {}))
+            kind, pid = p.get("kind"), p.get("id")
+            if kind not in PROCESSOR_TYPES:
+                log.warning("unknown processor kind %r (%r) — preserved, inactive",
+                            kind, pid)
+                self._foreign_processors.append(p)
+                problem(f"processor {pid!r} needs {kind!r} (not installed) — "
+                        "kept in the layout, inactive")
+                continue
+            try:
+                self.add_processor(kind, p.get("input"), pid=pid,
+                                   **(p.get("state") or {}))
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                log.warning("processor %r (%s) could not be restored", pid, kind,
+                            exc_info=True)
+                if pid not in self._processors:
+                    self._foreign_processors.append(p)
+                problem(f"processor {pid!r} ({kind}) could not be restored: {exc} — "
+                        "kept in the layout, inactive")
         for c in data.get("cursors", []):         # legacy sessions (pre-processors)
-            self.add_cursor(c["source"], c["mz"], name=c.get("name"),
-                            mode=c.get("mode", "peak"), width=c.get("width", 1.0),
-                            cid=c["id"])
+            try:
+                self.add_cursor(c["source"], c["mz"], name=c.get("name"),
+                                mode=c.get("mode", "peak"), width=c.get("width", 1.0),
+                                cid=c["id"])
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                cid = c.get("id")
+                log.warning("legacy cursor %r could not be restored", cid,
+                            exc_info=True)
+                if cid not in self._processors:   # kept in its processor form (the
+                    self._foreign_processors.append({    # legacy key isn't exported)
+                        "kind": "cursor", "id": cid, "input": c.get("source"),
+                        "state": {k: c[k] for k in ("mz", "name", "mode", "width")
+                                  if k in c}})
+                problem(f"cursor {cid!r} could not be restored: {exc} — "
+                        "kept in the layout, inactive")
         for src, sinks in data.get("routes", {}).items():
             for sink in sinks:
-                self.set_route(src, sink, True)
+                try:
+                    # restore never actuates; a route whose _apply_route raises
+                    # stays recorded as intent (set_route records it first)
+                    self.set_route(src, sink, True, push=False)
+                except Exception as exc:                 # noqa: BLE001 — per entry
+                    log.warning("route %s -> %s could not be applied", src, sink,
+                                exc_info=True)
+                    problem(f"route {src} -> {sink} could not be applied: {exc}")
         self._emit_ports()
+
+    def restore_problems(self) -> list:
+        """What the last import_layout could not restore, one human-readable line per
+        entry (empty when everything restored). A copy; the app surfaces it."""
+        return list(self._restore_problems)
 
     # -- device ports --------------------------------------------------------
     def refresh_ports(self, *_):
@@ -863,23 +1033,40 @@ class Dashboard(QObject):
 
     def _rebuild_device_ports(self):
         new_src, new_snk = {}, {}
+        failed = set()
         for d in self.manager.active_descriptors():
-            did = d.uuid or d.instance_id     # data-plane identity (portable)
-            for s in d.sources:
-                key = f"{did}/{s.id}"
-                new_src[key] = SourcePort(key, s.name, getattr(s, "dtype", "float"),
+            # Each device's ports are built on their own and merged only when the
+            # whole device succeeds: a malformed descriptor (e.g. a sink whose params
+            # are not Param) is skipped, logged once per episode, instead of aborting
+            # the rebuild and leaving EVERY device's ports stale.
+            try:
+                did = d.uuid or d.instance_id     # data-plane identity (portable)
+                src, snk = {}, {}
+                for s in d.sources:
+                    key = f"{did}/{s.id}"
+                    src[key] = SourcePort(key, s.name, getattr(s, "dtype", "float"),
                                           s.unit, d.name, "device")
-            for sk in d.sinks:
-                key = f"{did}#{sk.id}"
-                dt = _SINK_DTYPE.get(sk.kind, "float")
-                p = sk.params[0] if sk.params else None
-                new_snk[key] = SinkPort(
-                    key, sk.name, dt, p.unit if p else "", d.name, "device",
-                    accepts=frozenset({dt}), single_bind=True,
-                    device_id=d.instance_id, sink_id=sk.id,
-                    smin=(p.minimum if p and p.minimum is not None else 0.0),
-                    smax=(p.maximum if p and p.maximum is not None else 1.0),
-                )
+                for sk in d.sinks:
+                    key = f"{did}#{sk.id}"
+                    dt = _SINK_DTYPE.get(sk.kind, "float")
+                    p = sk.params[0] if sk.params else None
+                    snk[key] = SinkPort(
+                        key, sk.name, dt, p.unit if p else "", d.name, "device",
+                        accepts=frozenset({dt}), single_bind=True,
+                        device_id=d.instance_id, sink_id=sk.id,
+                        smin=(p.minimum if p and p.minimum is not None else 0.0),
+                        smax=(p.maximum if p and p.maximum is not None else 1.0),
+                    )
+            except Exception:                 # noqa: BLE001 — isolate the bad device
+                iid = getattr(d, "instance_id", "?")
+                failed.add(iid)
+                if iid not in self._port_build_failed:
+                    log.exception("could not build the ports of device %s; skipping it",
+                                  iid)
+                continue
+            new_src.update(src)
+            new_snk.update(snk)
+        self._port_build_failed = failed
 
         # SOURCES: a device source that's gone but still routed survives as an
         # offline placeholder (desired routing != binding status); unreferenced
@@ -939,7 +1126,9 @@ class Dashboard(QObject):
             self._sinks[key] = port
 
         # auto-rebind: re-apply the side-effects of existing routes that touch a
-        # port which just came (back) online. A chart may now REFUSE a source whose real
+        # port which just came (back) online — without writing an input's value to a
+        # returning device sink (no push: a device appearing never actuates it).
+        # A chart may now REFUSE a source whose real
         # unit (arrived on reconnect) is a different dimension than the chart already holds
         # → drop that route + migrate (one axis per chart, Option B).
         refused = []
@@ -1040,8 +1229,8 @@ class Dashboard(QObject):
         for key in [k for k, p in self._sinks.items()      # + its remote control ports
                     if p.remote and p.device_id == uuid]:
             del self._sinks[key]
-            for src in list(self._routes):                 # unbind any routes to them
-                self._routes[src] = [s for s in self._routes[src] if s != key]
+            for targets in self._routes.values():          # unbind any routes to them
+                targets.discard(key)
         self._remote_names.pop(uuid, None)
         self._remote_sinks.pop(uuid, None)
         self._remote_options.pop(uuid, None)
@@ -1158,10 +1347,15 @@ class Dashboard(QObject):
         return names[0] if names else None
 
     # -- routing -------------------------------------------------------------
-    def set_route(self, source_key: str, sink_key: str, on: bool) -> None:
+    def set_route(self, source_key: str, sink_key: str, on: bool, *,
+                  push: bool = True) -> None:
         """Record the *desired* route. Side-effects are applied only while both
         endpoints exist; an absent endpoint keeps the route as intent (it binds
-        when the device appears) — never drops it."""
+        when the device appears) — never drops it.
+
+        `push`: binding an input panel (slider/toggle) to a present device sink
+        writes the input's current value — an operator routing it. A restore
+        (import_layout) passes False: it restores the widget, never actuates."""
         targets = self._routes.setdefault(source_key, set())
         sink = self._sinks.get(sink_key)
         if on:
@@ -1172,7 +1366,7 @@ class Dashboard(QObject):
                         if sink.kind == "display" and sink.panel is not None:
                             sink.panel.remove_source(skey)
             targets.add(sink_key)
-            if self._apply_route(source_key, sink_key) is False:
+            if self._apply_route(source_key, sink_key, push=push) is False:
                 # a chart REFUSED the source (a different physical dimension than the one it
                 # already shows — one axis per chart, Option B). Drop the route and let the
                 # app migrate it (spawn a sibling chart for that dimension / surface a notice).
@@ -1192,10 +1386,15 @@ class Dashboard(QObject):
                     proc.bind_input(None)               # unroute → unbind the processor
         self._emit_ports()
 
-    def _apply_route(self, source_key: str, sink_key: str):
+    def _apply_route(self, source_key: str, sink_key: str, *, push: bool = False):
         """Live side-effects of a route. Returns False iff a display panel REFUSED the source
         (dimensional gate); True/None otherwise (a no-op when a port is absent is not a refusal —
-        the route stays intent and binds when the port appears)."""
+        the route stays intent and binds when the port appears).
+
+        Into a device sink, an input panel adopts the sink's range; its current value is
+        written only when `push` (an operator's set_route) and only when it can drive a
+        control (is_control_value: not None, finite). A restore or a device (re)appearing
+        re-binds without writing — restore never actuates (SP-2); the next change writes."""
         sink = self._sinks.get(sink_key)
         src = self._sources.get(source_key)
         if sink is None or src is None:
@@ -1207,10 +1406,19 @@ class Dashboard(QObject):
             if proc is not None:
                 proc.bind_input(source_key)             # route a source in → feed the processor
         elif sink.kind == "device":
-            if src.kind == "virtual" and sink.dtype == "float":
-                src.panel.set_range(sink.smin, sink.smax, sink.unit)   # no-op if not a setpoint
-            if src.kind == "virtual" and src.dtype in ("float", "bool"):
-                self._write_to_device(sink, src.panel.current_value())
+            # Only an input panel has a value at bind time. Processor outputs and CV
+            # detectors are virtual with no panel, and device sources have none either:
+            # they write on their next reading (_write_routed; a processor output only
+            # on its next live one, _apply_derived).
+            panel = src.panel if src.kind == "virtual" else None
+            if panel is None:
+                return None
+            if sink.dtype == "float":
+                panel.set_range(sink.smin, sink.smax, sink.unit)   # no-op if not a setpoint
+            if push and src.dtype in ("float", "bool"):
+                value = panel.current_value()
+                if is_control_value(value):
+                    self._write_to_device(sink, value)
 
     def _on_chart_dim(self, pid: str, unit: str) -> None:
         """A chart adopted (or cleared) its dimension → mirror the unit onto its SinkPort so
@@ -1221,13 +1429,17 @@ class Dashboard(QObject):
             self._emit_ports()
 
     def _broadcast_x_range(self, source_panel, t0: float, t1: float) -> None:
-        """A chart's X (time) range changed → align every other time-chart to it, so a
-        pan/zoom on one moves them together (Option B correlation aid). Guarded so the
-        cascade of setXRange calls doesn't loop. Only panels with set_x_range (time charts)
-        participate — a spectrum's X is m/z, not time. User-toggleable (View ▸ Link
-        time axes): unlinked, each chart pans/zooms alone — resizing every chart at
-        once was 'kind of brutal' UX-wise, and each broadcast also invalidates every
-        sibling's downsample cache (a real per-frame cost with many charts)."""
+        """A USER pan/zoom on a chart's X (time) axis → align every other time-chart to it,
+        so a pan/zoom on one moves them together (Option B correlation aid). Only manual
+        gestures arrive here: a chart never broadcasts its autorange or a programmatic
+        setXRange, which would switch every sibling's X autorange off (the first chart
+        became the master and the others stopped scrolling). A follower's set_x_range
+        does not re-broadcast; the guard still stops any cascade from looping. Only
+        panels with set_x_range (time charts) participate — a spectrum's X is m/z, not
+        time. User-toggleable (View ▸ Link time axes): unlinked, each chart pans/zooms
+        alone — resizing every chart at once was 'kind of brutal' UX-wise, and each
+        broadcast also invalidates every sibling's downsample cache (a real per-frame cost
+        with many charts)."""
         if self._x_linking or not getattr(self, "x_link_enabled", True):
             return
         self._x_linking = True
@@ -1237,6 +1449,16 @@ class Dashboard(QObject):
                     panel.set_x_range(t0, t1)
         finally:
             self._x_linking = False
+
+    def _broadcast_x_autorange(self, source_panel) -> None:
+        """The 'A' (auto-range) button on a linked chart → put every other time-chart's X
+        back on autorange, so 'A' undoes a linked pan for the whole group just as the pan
+        spread to it. Each chart then fits its OWN data (no common window)."""
+        if self._x_linking or not getattr(self, "x_link_enabled", True):
+            return
+        for panel in self._panels.values():
+            if panel is not source_panel and hasattr(panel, "set_x_autorange"):
+                panel.set_x_autorange()
 
     def _chart_zoomed(self, panel, t0: float, t1: float) -> None:
         """A manual pan/zoom settled on a chart → hand the visible range to the app so it can
@@ -1261,47 +1483,97 @@ class Dashboard(QObject):
     def _on_live_data_batch(self, batch):
         """Engine sink: live raw drives processors only while FOLLOWING — while
         parked/playing, the analysis pipeline re-experiences the historic slice
-        (playback bus) and live data must not pollute it (§22 step 4)."""
+        (playback bus) and live data must not pollute it (§22 step 4). These are
+        the only inputs whose derived outputs may drive control."""
         if self._is_live():
-            self._on_data_batch(batch)
+            self._feed_processors(batch, True)
 
     def _on_data_batch(self, batch):
-        """Playback-bus sink (replayable): feed each complete reading to any
-        processor bound to it — the re-streamed historic slice, and derived
-        readings for processor CHAINS. Scalars/bools dispatch too (a float/bool
-        processor is a first-class plugin) — routing already gates datatypes."""
+        """Playback-bus sink (replayable): the re-streamed historic slice, and
+        derived readings for processor CHAINS. History never drives control; a
+        derived reading keeps the live origin of the input it was computed from."""
+        self._feed_processors(batch, False)
+
+    def _feed_processors(self, batch, live: bool) -> None:
+        """Feed each complete reading to any processor bound to it. `live`: the
+        batch came from the live engine. A _LiveDerivedReading (a processor output
+        computed from live input) is live-origin on either bus. Scalars/bools
+        dispatch too (a float/bool processor is a first-class plugin) — routing
+        already gates datatypes."""
         for r in batch:
             if not getattr(r, "partial", False):     # skip trace preview frames
-                self._run_processors(r)
+                self._run_processors(r, live or isinstance(r, _LiveDerivedReading))
 
-    def _write_routed(self, key, value):
-        """Write a source value to every device control sink it's routed to."""
-        for sink_key in self._routes.get(key, ()):
+    def _write_routed(self, key, value, status=0):
+        """Write a source value to every device control sink it's routed to: the one
+        routed-control choke point (raw, manual and derived readings all come here).
+
+        A reading that cannot drive a control (a bad status, None, NaN/±inf; see
+        is_control_value) writes NOTHING: the routed sinks HOLD their last applied
+        value. A failed device read, an offline gap and a CV detector's
+        on_fail='nan' failure all arrive that way. One WARNING marks the source
+        turning invalid and one INFO its recovery (_note_route_validity). A CV
+        detector's on_fail='zero' / 'hold' substitute arrives with status 0 by the
+        user's choice, so it still actuates."""
+        targets = self._routes.get(key)
+        if not targets:
+            return
+        ok = None
+        for sink_key in targets:
             sp = self._sinks.get(sink_key)
-            if sp is not None and sp.kind == "device":
-                self._write_to_device(sp, value)
+            if sp is None or sp.kind != "device":
+                continue
+            if ok is None:                    # judged once, at the first device target
+                ok = is_control_value(value, status)
+                self._note_route_validity(key, ok, value, status)
+                if not ok:
+                    return
+            self._write_to_device(sp, value)
+
+    def _note_route_validity(self, key, ok, value=None, status=0) -> None:
+        """Log a routed source's control validity once per episode: a WARNING when
+        it turns invalid (its sinks now hold), an INFO when it is valid again."""
+        if ok:
+            if key in self._invalid_sources:
+                self._invalid_sources.discard(key)
+                log.info("control route %s: valid readings again; its device sinks "
+                         "follow it", key)
+        elif key not in self._invalid_sources:
+            self._invalid_sources.add(key)
+            log.warning("control route %s: reading cannot drive a control (value=%r, "
+                        "status=%r); its device sinks hold their last value", key,
+                        value, status)
 
     def _on_control_batch(self, batch):
         """Engine sink: route RAW + manual source values to device control sinks.
         On the live engine so manual/raw control is always live (even during a
-        replay). Derived (processor) control is routed in _run_processors."""
+        replay). Derived (processor) readings are skipped: their control is
+        _apply_derived's alone (live-only). In degraded mode (no playback bus) they
+        ride the engine too; skipping them here keeps them from being written twice.
+        The reading's status goes along, so a failed read never actuates."""
         for r in batch:
-            self._write_routed(r.key, r.value)
+            if not self._routes.get(r.key):
+                continue                             # unrouted: nothing to write
+            if self.is_derived_key(r.key):
+                continue                             # derived: _apply_derived owns it
+            self._write_routed(r.key, r.value, r.status)
 
-    def _run_processors(self, r):
+    def _run_processors(self, r, live_origin: bool):
         """Feed a reading to every processor bound to its source. process() runs
         on a worker thread while LIVE (so a slow analysis never freezes the GUI);
         inline during a parked re-stream (complete/ordered replay) or when the
         processor declares requires_gui. Derived outputs go onto the PIPELINE bus
-        (transient — never persisted) and their control routing is re-applied."""
+        (transient — never persisted); `live_origin` (the input came from live
+        acquisition) travels with the result and gates their control routing."""
         live = self._is_live()
         for proc in list(self._processors.values()):
             if proc.input_key != r.key:
                 continue
             if live and not getattr(proc, "requires_gui", False):
-                self._offload_processor(proc, r.t, r.value)
+                self._offload_processor(proc, r.t, r.value, live_origin)
             else:
-                self._apply_derived(proc, r.t, self._compute(proc, r.value))
+                self._apply_derived(proc, r.t, self._compute(proc, r.value),
+                                    live_origin)
 
     def _compute(self, proc, value) -> dict:
         try:
@@ -1310,13 +1582,14 @@ class Dashboard(QObject):
             log.exception("processor %s failed", getattr(proc, "id", "?"))
             return {}
 
-    def _offload_processor(self, proc, t, value) -> None:
+    def _offload_processor(self, proc, t, value, live_origin: bool) -> None:
         """Submit process() to the pool, conflating: if a run is already in flight
-        for this processor, just record the latest input — the running worker picks
-        it up when it finishes, so a slow processor never queues up work."""
+        for this processor, just record the latest input (with its live origin) —
+        the running worker picks it up when it finishes, so a slow processor never
+        queues up work."""
         pid = proc.id
         with self._proc_lock:
-            self._proc_latest[pid] = (t, value, proc)
+            self._proc_latest[pid] = (t, value, proc, live_origin)
             if pid in self._proc_busy:
                 return
             self._proc_busy.add(pid)
@@ -1329,20 +1602,32 @@ class Dashboard(QObject):
                 if item is None:
                     self._proc_busy.discard(pid)
                     return
-            t, value, proc = item
+            t, value, proc, live_origin = item
             out = self._compute(proc, value)
-            self._derived.emit(pid, float(t), out)   # → GUI (QueuedConnection)
+            self._derived.emit(pid, float(t), out,   # → GUI (QueuedConnection)
+                               bool(live_origin))
 
-    def _on_derived(self, pid, t, out) -> None:
+    def _on_derived(self, pid, t, out, live_origin) -> None:
         proc = self._processors.get(pid)
         if proc is not None:
-            self._apply_derived(proc, t, out)
+            self._apply_derived(proc, t, out, live_origin)
 
-    def _apply_derived(self, proc, t, out) -> None:
-        """GUI thread: publish a processor's derived outputs onto the pipeline bus
-        and re-apply their control routing (manager.write creates QThreads → must
-        be the GUI thread, so this is never called off it)."""
+    def _apply_derived(self, proc, t, out, live_origin: bool = False) -> None:
+        """GUI thread (never called off it): publish a processor's derived outputs
+        onto the pipeline bus and, if they may drive control, write them to their
+        routed device sinks (manager.write only queues each on the device's ordered
+        lane, core.devicelane, and returns at once).
+
+        Control is live-only: written only when the input was live (`live_origin`)
+        AND the timeline still follows live NOW. Judged here, at apply time, so a
+        worker result landing after the operator parked does not write either.
+        Otherwise the routed sinks hold their last value; the outputs are still
+        published (as a _LiveDerivedReading when live-origin, so a chained
+        processor keeps the origin)."""
         published = False
+        live_now = self._is_live()
+        control = live_origin and live_now
+        cls = _LiveDerivedReading if live_origin else Reading
         sigmas = out.get("_sigma") or {}             # optional inline σ per output key
         for port in proc.outputs():
             sp = self._sources.get(port.key)
@@ -1351,11 +1636,28 @@ class Dashboard(QObject):
             if port.key in out:
                 dev, _, src = port.key.partition("/")
                 self.data_bus.publish(
-                    Reading(dev, src, t, out[port.key], sigma=sigmas.get(port.key)))
-                self._write_routed(port.key, out[port.key])   # derived → control
+                    cls(dev, src, t, out[port.key], sigma=sigmas.get(port.key)))
+                if control:
+                    self._write_routed(port.key, out[port.key])   # derived → control
+                self._note_control_paused(port.key, paused=not live_now)
                 published = True
         if published:
             self._schedule_bus_flush()               # deliver to panels (see below)
+
+    def _note_control_paused(self, key, paused: bool) -> None:
+        """Log once per pause that a derived source routed to a device sink is not
+        driving it while the timeline is parked/playing; going live re-arms it."""
+        if not paused:
+            self._control_paused.discard(key)
+            return
+        if key in self._control_paused:
+            return
+        if not any(sp is not None and sp.kind == "device"
+                   for sp in map(self._sinks.get, self._routes.get(key, ()))):
+            return
+        self._control_paused.add(key)
+        log.info("derived control %s paused while the timeline is not live: its "
+                 "values are not written; its device sinks hold their last value", key)
 
     def _schedule_bus_flush(self) -> None:
         """A derived reading needs draining so panels (via ChartFeed's forward) render
@@ -1375,10 +1677,10 @@ class Dashboard(QObject):
         src = self._sources.get(source_key)
         if src is None:
             return
-        if src.dtype == "action":         # button: trigger routed device action sinks
+        if src.dtype == "action":         # button: trigger routed device ACTION sinks only
             for sink_key in self._routes.get(source_key, ()):
                 sp = self._sinks.get(sink_key)
-                if sp is not None and sp.kind == "device":
+                if sp is not None and sp.kind == "device" and sp.dtype == "action":
                     self._write_to_device(sp, None)   # local or remote (via SendCommand)
             return
         # slider/toggle: publish as a reading so displays show it; the control
@@ -1387,10 +1689,44 @@ class Dashboard(QObject):
             Reading("ui", source_key.split("/", 1)[1], time.time(), float(value))
         )
 
+    def remote_sink_schema(self, device_id: str, sink_id: str):
+        """The app `Sink` a hub device announced for `sink_id`, or None if unknown."""
+        for sk in self._remote_sinks.get(device_id, ()):
+            if sk.id == sink_id:
+                return sk
+        return None
+
+    def send_remote(self, sink: SinkPort, value):
+        """Send `value` to a REMOTE (hub) device sink as the canonical value for its
+        kind, and return what was sent. GUI thread. The schema is the Sink the device
+        announced; failing that, a param-less Sink of the port's kind (so no made-up
+        0..1 clamp). An ACTION sends None. Raises SinkValueError for a value the sink
+        does not accept (nothing is sent) and RuntimeError when not connected."""
+        schema = self.remote_sink_schema(sink.device_id, sink.sink_id)
+        if schema is None:
+            schema = Sink(sink.sink_id, sink.name,
+                          kind=_KIND_FOR_DTYPE.get(sink.dtype, SinkKind.SETPOINT))
+        if schema.kind == SinkKind.ACTION:
+            canonical = None
+        else:
+            canonical = coerce_sink_value(schema, value)
+        if self.send_command is None:
+            raise RuntimeError("not connected to a hub — can't reach the remote device")
+        self.send_command(sink.device_id, sink.sink_id, canonical)
+        return canonical
+
     def _write_to_device(self, sink: SinkPort, value) -> None:
         if sink.remote:                       # a hub device → command over the wire (§5.3)
-            if self.send_command is not None:
-                self.send_command(sink.device_id, sink.sink_id, value)
+            if self.send_command is None:
+                return
+            try:
+                self.send_remote(sink, value)
+            except SinkValueError as exc:     # never on the wire; warn once per episode
+                if sink.key not in self._remote_rejects:
+                    self._remote_rejects.add(sink.key)
+                    log.warning("remote sink %s rejected %r: %s", sink.key, value, exc)
+                return
+            self._remote_rejects.discard(sink.key)
             return
         self.manager.write(sink.device_id, sink.sink_id, value, silent=True)
 

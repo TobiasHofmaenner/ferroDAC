@@ -36,6 +36,13 @@ class MediaError(Exception):
     """Snapshot refused — the .reason is UI-presentable."""
 
 
+def _now() -> float:
+    """Wall-clock now (epoch seconds) for the staleness check and a photo's default
+    time — the service's one clock, so a test moves it without patching the
+    process-wide ``time.time``."""
+    return time.time()
+
+
 def _safe(name: str) -> str:
     return re.sub(r"[^\w.-]+", "-", str(name)).strip("-") or "camera"
 
@@ -84,7 +91,7 @@ class MediaService:
         if not hasattr(img, "save") or not hasattr(img, "isNull") or img.isNull():
             raise MediaError("source did not deliver an image frame")
         t = float(reading.t)
-        age = time.time() - t
+        age = _now() - t
         if not math.isfinite(t) or age > STALE_S:
             raise MediaError(f"camera stalled — newest frame is {age:.0f} s old")
 
@@ -138,7 +145,7 @@ class MediaService:
             raise MediaError("no active project to store media in")
         os.makedirs(mdir, exist_ok=True)          # the service owns its directory
         ext = _clean_ext(ext)
-        t = time.time() if t is None else float(t)
+        t = _now() if t is None else float(t)
         stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(t))
         base = f"{stamp}.{int((t % 1) * 1000):03d}_{_safe(label or category or source)}"
         relpath, path = self.unique_path(mdir, base, ext=ext)
@@ -295,13 +302,14 @@ def _ffmpeg_concat(parts: list, out_path: str) -> bool:
     success. Best-effort: any failure returns False for the caller's fallback."""
     import subprocess
     import tempfile
+    from .proc import run_hidden
     listf = None
     try:
         with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as fh:
             listf = fh.name
             for pth in parts:
                 fh.write(f"file '{os.path.abspath(pth)}'\n")
-        r = subprocess.run(
+        r = run_hidden(
             ["ffmpeg", "-nostdin", "-y", "-f", "concat", "-safe", "0",
              "-i", listf, "-c", "copy", out_path],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)

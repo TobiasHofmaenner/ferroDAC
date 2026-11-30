@@ -4,9 +4,10 @@ Spins up a real hub in-process and drives the Docs service the way several edito
 would (DESIGN §10.x). The hub is a DUMB relay of opaque Yjs bytes, so this test
 uses SYNTHETIC byte payloads — no Yjs, no Qt, no browser. Asserts the seeding rule
 (first joiner of a cold room seeds; later joiners start empty and replay), live
-fan-out (no self-echo), leader-only compaction (a fresh joiner gets only the new
-baseline), .md materialisation from a Snapshot, persistence of the baseline across
-a hub restart, and seeder re-designation when the seeder drops before seeding.
+fan-out (no self-echo), leader-only compaction (a fresh joiner gets the new
+baseline plus only the peers' updates recent enough to be missing from it), .md
+materialisation from a Snapshot, persistence of the baseline across a hub restart,
+and seeder re-designation when the seeder drops before seeding.
 
     docker compose run --rm hub python tests/docs_collab_e2e.py
 """
@@ -125,6 +126,21 @@ async def main() -> int:
     assert got == [b"BASE"], f"expected only the compacted baseline, got {got}"
     print("✓ leader compaction: a fresh joiner replays only the new baseline")
 
+    # -- 4b. a peer's RECENT update survives the leader's next compaction ---------
+    # (the leader's full state may not have folded it in yet; the hub keeps peers'
+    # updates younger than its grace window, and drops the leader's own)
+    await b.update(b"U3")
+    await settle()
+    await a.update(b"BASE2", compaction=True)
+    await settle()
+    eve = Client(grpc.aio.insecure_channel(addr))
+    await eve.join(actor="eve")
+    await settle()
+    got = [u.update for u in eve.updates]
+    assert got == [b"BASE2", b"U3"], f"expected the new baseline + bob's U3, got {got}"
+    await eve.close()
+    print("✓ leader compaction keeps a peer's recent update for later joiners")
+
     # -- 5. snapshot materialises the human-readable .md (leader only) ------------
     await a.snapshot("# collaborated\n")
     await settle()
@@ -147,8 +163,8 @@ async def main() -> int:
     await d.join(actor="dave")
     await settle()
     assert d.seeds and not d.seeds[0].should_seed, d.seeds
-    assert [u.update for u in d.updates] == [b"BASE"], d.updates
-    print("✓ persistence: a cold restart replays the .ycrdt baseline")
+    assert [u.update for u in d.updates] == [b"BASE2"], d.updates
+    print("✓ persistence: a cold restart replays the last persisted checkpoint")
     await d.close()
 
     # -- 7. seeder drops BEFORE seeding → the next member is re-designated --------
