@@ -288,7 +288,7 @@ def test_failed_flush_retry_has_no_zeros_or_duplicates(monkeypatch, tmp_path):
     t, v = _rows(store, "d/a")
     assert t == (T0 + ts).tolist() and v == vs.tolist()
     eg = zarr_epoch(tmp_path / "store.zarr", "d/a", w._epoch)
-    assert int(eg.attrs["n"]) == 15 and eg["v"].shape[0] == 15
+    assert int(eg.attrs["n"]) == 15 and eg["v"].shape[0] >= 15   # shape is a capacity
 
 
 def test_backoff_limits_retry_rate(tmp_path):

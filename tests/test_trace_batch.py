@@ -131,7 +131,8 @@ def test_append_traces_width_mismatch_is_skipped(tmp_path, caplog):
     assert any("width" in r.getMessage() for r in caplog.records)
     eg = st.root[st._gname(KEY)]["e"]
     assert eg.attrs["n"] == 4
-    assert eg["t"].shape == (4,) and eg["y"].shape == (4, M)
+    assert eg["t"].shape == (zarrstore._capacity(4, eg["t"].chunks[0]),)   # capacities
+    assert eg["y"].shape == (zarrstore._capacity(4, eg["y"].chunks[0]), M)
     assert st.epoch_lengths() == {(KEY, "e"): 4}
     (rt, rY, _rx), = st.read_raw_trace(KEY, 0.0, 1e12)
     np.testing.assert_array_equal(rt, t[:4])

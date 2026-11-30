@@ -18,7 +18,11 @@ arrays before listing the epoch name, grows and writes the arrays from the
 committed ``n`` (never from the array shape), and commits ``n`` together with t1,
 cidx, ... in ONE attrs write, last. A crash or a failed write in between leaves
 rows past ``n`` that no reader sees (every read is bounded by ``n``) and the next
-append overwrites, so retrying the same samples is idempotent.
+append overwrites, so retrying the same samples is idempotent. The arrays are
+grown to the END of their tail chunk (``_capacity``), not to ``n``, so an array's
+shape is a capacity, never a row count: the rows between ``n`` and the shape are
+unwritten (or torn) and invisible, and the per-array metadata is rewritten once
+per chunk instead of once per flush.
 
 t0/t1 are the MIN/MAX of the committed times. Timestamps are expected to be
 non-decreasing, but an epoch whose times go backwards (a clock step, a late
@@ -66,11 +70,28 @@ _TOP = 512           # build levels until the top tier has <= this many buckets
 # Raw array chunk (DESIGN §21 Tier-1). 16k samples ≈ 128 KB: a 2-s tail append
 # rewrites ONE small chunk per array, not an 8 MB one (the old 1<<20 forced a
 # growing read-modify-write every flush — audit mechanism #2). It still rewrites
-# the tail chunk of t and of v whole, plus the t, v and epoch zarr.json, however
-# few samples it adds: bench.flush_cost measures what that costs per flush (M7).
+# the tail chunk of t and of v whole, plus the epoch zarr.json, however few samples
+# it adds; the t and v zarr.json are rewritten only when the tail crosses into a
+# new chunk (arrays are grown to _capacity, not to n — M7 lever). bench.flush_cost
+# measures what a flush costs.
 # Chunk size is fixed at array creation, so this applies to new epochs; existing
 # stores keep theirs.
 _CHUNK = 1 << 14     # raw array chunk (~16k samples)
+
+
+def _arr(node) -> "zarr.Array":
+    """An epoch's array handle: ``group["t"]`` is typed Array | Group, the store only
+    ever puts arrays there."""
+    return cast(zarr.Array, node)
+
+
+def _capacity(n: int, chunk: int) -> int:
+    """The array length an epoch holding ``n`` committed rows is grown to: the end
+    of its tail chunk (at least one chunk). Growing per chunk instead of per append
+    turns the two array-metadata rewrites (one zarr.json per array per flush, ~20 %
+    of a flush — M7) into one pair per chunk. Rows between n and the capacity are
+    never read: every reader is bounded by the committed n (module docstring)."""
+    return max(1, -(-int(n) // int(chunk))) * int(chunk)
 # Trace epoch time-array chunk (scans per t chunk): sizes the trace 't' array, the
 # per-chunk time index ('cidx') and the windowed trace read — all three must agree.
 _TCHUNK = 4096
@@ -208,6 +229,7 @@ class ZarrStore:
         #   windowed read opens only the epochs it overlaps (it used to open every
         #   epoch group ever listed to test its t0/t1: O(epochs) metadata reads
         #   per read, ~0.5 s per narrow query on a 300-epoch source).
+        self._sgroups: dict = {}         # gname -> the source group handle (_source)
         self._nonmono_warned: set = set()   # (gname, epoch) already warned about
         #   (one warning per epoch per process, also on a read-only store, where
         #   the flag cannot be written and detection repeats)
@@ -633,7 +655,19 @@ class ZarrStore:
             return 0
 
     def _source(self, uuid):
-        return self.root[self._gname(uuid)]
+        """The source's group handle, cached per group name: opening it cost one
+        metadata round trip per append (~7 % of a flush — M7). Coherent because
+        every attrs write to a source group goes through this handle (this object
+        is the store's only mutator in the process, the same assumption as
+        _handles / _emeta); readers that open groups afresh see the disk, which
+        every attrs write reaches at once. KeyError for a source the store does
+        not hold (not cached: it may be added later)."""
+        gname = self._gname(uuid)
+        g = self._sgroups.get(gname)
+        if g is None:
+            g = self.root[gname]
+            self._sgroups[gname] = g
+        return g
 
     def _epoch_tail(self, uuid, epoch):
         """(n, t1, m) of one epoch from its committed attrs (the writer's cached
@@ -829,23 +863,27 @@ class ZarrStore:
         return _EpochReads(self.root, f"{gname}/{key}", arrays)
 
     def _repair_uncommitted(self, uuid, key, n0, arrays) -> int:
-        """First open of an epoch in this process: cut its arrays back to the
-        committed n0 when their shapes disagree with it, and return the base the
-        next write starts at. Rows past n0 are what a torn or failed append left;
-        no reader sees them and the next write would overwrite them anyway. An
-        array SHORTER than n0 should be impossible (n is committed last); the base
-        then drops to the rows really on disk."""
+        """First open of an epoch in this process: return the base the next write
+        starts at, cutting the arrays back to the committed n0 when their shapes
+        disagree with it. A shape between n0 and the end of n0's tail chunk is the
+        capacity an append grows to (_capacity) — or a tear inside that chunk — and
+        is left alone: no reader sees those rows and the next write overwrites
+        them. A shape BEYOND the tail chunk is a torn or failed append that crossed
+        into new chunks; it is cut back (one warning). An array SHORTER than n0
+        should be impossible (n is committed last); the base then drops to the rows
+        really on disk."""
         shapes = [a.shape[0] for a in arrays]
-        if all(s == n0 for s in shapes):
-            return n0
+        caps = [_capacity(n0, a.chunks[0]) for a in arrays]
+        if all(n0 <= sh <= cap for sh, cap in zip(shapes, caps, strict=True)):
+            return n0                        # committed rows + capacity to the chunk end
         if min(shapes) < n0:
             log.error("store: epoch %s/%s commits n=%d but holds only %s rows; "
                       "continuing from %d", uuid, key, n0, shapes, min(shapes))
             n0 = min(shapes)
         else:
             log.warning("store: epoch %s/%s: discarding %d uncommitted row(s) past "
-                        "n=%d (a torn or failed append)", uuid, key,
-                        max(shapes) - n0, n0)
+                        "n=%d beyond its tail chunk (a torn or failed append)", uuid,
+                        key, max(shapes) - n0, n0)
         for a in arrays:
             a.resize((n0,) + tuple(a.shape[1:]))
         return n0
@@ -943,9 +981,9 @@ class ZarrStore:
         h = self._handles.get(hk)
         if h is None:
             eg = g.require_group(key)
-            ta = eg["t"] if "t" in eg else eg.create_array(
+            ta = _arr(eg["t"]) if "t" in eg else eg.create_array(
                 "t", shape=(0,), chunks=(_CHUNK,), dtype="f8")
-            va = eg["v"] if "v" in eg else eg.create_array(
+            va = _arr(eg["v"]) if "v" in eg else eg.create_array(
                 "v", shape=(0,), chunks=(_CHUNK,), dtype="f8")
         else:
             eg, ta, va = h
@@ -958,8 +996,13 @@ class ZarrStore:
         if h is None:
             n0 = self._repair_uncommitted(uuid, key, n0, (ta, va))
         n = n0 + len(t)
-        ta.resize((n,)); ta[n0:n] = t
-        va.resize((n,)); va[n0:n] = v
+        cap = _capacity(n, _CHUNK)
+        if ta.shape[0] < cap:                        # once per chunk, not per flush
+            ta.resize((cap,))
+        ta[n0:n] = t
+        if va.shape[0] < cap:
+            va.resize((cap,))
+        va[n0:n] = v
         # ONE metadata write for all epoch attrs (each attrs assignment rewrites the
         # whole epoch zarr.json — three separate rewrites per flush measured; t0/t1
         # come from the new data and the committed attrs, so chunk 0 is never
@@ -1472,9 +1515,9 @@ class ZarrStore:
         h = self._handles.get(hk)
         if h is None:
             eg = g.require_group(epoch)
-            ta = eg["t"] if "t" in eg else eg.create_array(
+            ta = _arr(eg["t"]) if "t" in eg else eg.create_array(
                 "t", shape=(0,), chunks=(_TCHUNK,), dtype="f8")
-            ya = eg["y"] if "y" in eg else eg.create_array(
+            ya = _arr(eg["y"]) if "y" in eg else eg.create_array(
                 "y", shape=(0, m), chunks=(256, m), dtype="f8")
         else:
             eg, ta, ya = h
@@ -1494,8 +1537,14 @@ class ZarrStore:
         if n0 == 0:                                  # the axis rides the first COMMITTED
             self._put(eg, "x", x)                    # scan (rewritten if one failed)
         n = n0 + k
-        ta.resize((n,)); ta[n0:n] = t
-        ya.resize((n, m)); ya[n0:n] = Y
+        cap_t = _capacity(n, ta.chunks[0])
+        if ta.shape[0] < cap_t:                      # once per chunk, not per scan batch
+            ta.resize((cap_t,))
+        ta[n0:n] = t
+        cap_y = _capacity(n, ya.chunks[0])
+        if ya.shape[0] < cap_y:
+            ya.resize((cap_y, m))
+        ya[n0:n] = Y
         # ONE metadata write per batch. t0/t1 come from the batch and the committed
         # attrs, so ta[0] is never re-read (no chunk-0 decompress — the scalar
         # path's mech-#2 fix).
