@@ -190,8 +190,8 @@
   "reportAttributeAccessIssue": 8
  },
  "ferrodac/store/zarrstore.py": {
-  "reportArgumentType": 69,
-  "reportAttributeAccessIssue": 130,
+  "reportArgumentType": 65,
+  "reportAttributeAccessIssue": 124,
   "reportCallIssue": 14,
   "reportGeneralTypeIssues": 21,
   "reportIndexIssue": 41,

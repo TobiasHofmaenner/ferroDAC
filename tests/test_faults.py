@@ -12,6 +12,8 @@ import time
 import types
 
 import numpy as np
+
+from ferrodac.store import zarrstore
 import pytest
 import zarr
 from faults import (
@@ -103,7 +105,7 @@ def test_zarr_epoch_opens_the_store_layout(tmp_path):
 
     eg = zarr_epoch(tmp_path / "s", KEY, "s1")
     assert int(eg.attrs["n"]) == 5
-    assert eg["t"][:].tolist() == [100.0, 101.0, 102.0, 103.0, 104.0]
+    assert eg["t"][:5].tolist() == [100.0, 101.0, 102.0, 103.0, 104.0]   # shape is a capacity
 
 
 def test_tear_epoch_grows_arrays_without_committing(tmp_path):
@@ -113,15 +115,16 @@ def test_tear_epoch_grows_arrays_without_committing(tmp_path):
     st.append(KEY, np.arange(10.0), np.ones(10), epoch="e0")
     del st
 
+    cap = zarrstore._capacity(10, zarrstore._CHUNK)  # arrays are grown to the chunk end
     tear_epoch(path, KEY, "e0", 5, arrays=("t",), fill=9e9)
     eg = zarr_epoch(path, KEY, "e0")                 # fresh handle: it is on disk
-    assert eg["t"].shape == (15,) and eg["v"].shape == (10,)
-    assert eg["t"][10:].tolist() == [9e9] * 5
+    assert eg["t"].shape == (cap + 5,) and eg["v"].shape == (cap,)
+    assert eg["t"][cap:].tolist() == [9e9] * 5
     assert int(eg.attrs["n"]) == 10                  # n not committed
 
     eg = tear_epoch(path, KEY, "e0", 2, fill={"t": [7.0, 8.0], "v": [3.0, 4.0]})
-    assert eg["t"].shape == (17,) and eg["v"].shape == (12,)
-    assert eg["t"][15:].tolist() == [7.0, 8.0] and eg["v"][10:].tolist() == [3.0, 4.0]
+    assert eg["t"].shape == (cap + 7,) and eg["v"].shape == (cap + 2,)
+    assert eg["t"][cap + 5:].tolist() == [7.0, 8.0] and eg["v"][cap:].tolist() == [3.0, 4.0]
     assert int(eg.attrs["n"]) == 10
 
 
@@ -134,7 +137,9 @@ def test_tear_epoch_trace_keeps_row_width(tmp_path):
         st.append_trace("rga/scan", float(i), x, np.full(8, float(i)), epoch="e0__t0")
 
     eg = tear_epoch(path, "rga/scan", "e0__t0", 4, arrays=("t", "y"))
-    assert eg["t"].shape == (7,) and eg["y"].shape == (7, 8)
+    tcap = zarrstore._capacity(3, zarrstore._TCHUNK)
+    ycap = zarrstore._capacity(3, 256)
+    assert eg["t"].shape == (tcap + 4,) and eg["y"].shape == (ycap + 4, 8)
     assert int(eg.attrs["n"]) == 3
 
 

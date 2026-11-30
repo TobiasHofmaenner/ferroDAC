@@ -97,7 +97,7 @@ def test_append_after_torn_resize_overwrites_garbage(tmp_path, caplog, restart):
         st.append(KEY, t2, v2, epoch="s1")
 
     ns_t, ns_v, n = _shapes(path)
-    assert n == 1010 and ns_t == 1010 and ns_v == 1010
+    assert n == 1010 and ns_t >= 1010 and ns_v >= 1010   # shapes are capacities
     eg = zarr_epoch(path, KEY, "s1")
     tt, vv = eg["t"][:n], eg["v"][:n]
     assert np.all(np.diff(tt) > 0)
@@ -134,7 +134,7 @@ def _feed_with_one_failure(monkeypatch, tmp_path, suffix, when):
     eg = zarr_epoch(path, KEY, w._epoch)
     n = int(eg.attrs["n"])
     assert n == 15
-    assert eg["t"].shape[0] == 15 and eg["v"].shape[0] == 15
+    assert eg["t"].shape[0] == eg["v"].shape[0] == zarrstore._CHUNK   # capacity, not n
     np.testing.assert_array_equal(eg["t"][:n], t)        # no duplicates
     np.testing.assert_array_equal(eg["v"][:n], v)        # no zeros
     rt, rv = st.read_raw(KEY, 0.0, 1e12)
@@ -175,7 +175,8 @@ def test_trace_failed_write_retry_is_idempotent(monkeypatch, tmp_path, fail_at):
     eg = zarr_epoch(path, "rga/scan", "e__t0")
     n = int(eg.attrs["n"])
     assert n == 10
-    assert eg["t"].shape[0] == 10 and eg["y"].shape[0] == 10
+    assert eg["t"].shape[0] == zarrstore._capacity(n, eg["t"].chunks[0])   # capacities,
+    assert eg["y"].shape[0] == zarrstore._capacity(n, eg["y"].chunks[0])   # not n
     tt = eg["t"][:n]
     assert np.all(np.diff(tt) > 0)
     np.testing.assert_array_equal(tt, ts)
@@ -366,7 +367,7 @@ def test_append_rejects_length_mismatch(tmp_path):
     st, t, v = _filled(path, rows=100)
     with pytest.raises(ValueError):
         st.append(KEY, t[-1] + np.arange(1, 11, dtype="f8"), np.ones(9), epoch="s1")
-    assert _shapes(path) == (100, 100, 100)
+    assert _shapes(path) == (zarrstore._CHUNK, zarrstore._CHUNK, 100)   # untouched
     with pytest.raises(ValueError):                # nor is a new epoch created
         st.append(KEY, [1.0, 2.0], [1.0], epoch="s2")
     assert ZarrStore(path).epoch_lengths() == {(KEY, "s1"): 100}
@@ -398,7 +399,8 @@ def test_hub_torn_apply_chunk_resync_matches_local(tmp_path, restart):
     np.testing.assert_array_equal(ht, lt)
     np.testing.assert_array_equal(hv, lv)
     assert hub.epoch_lengths() == local.epoch_lengths() == {(KEY, "s1"): 200}
-    assert _shapes(tmp_path / "hub") == (200, 200, 200)
+    ns_t, ns_v, n = _shapes(tmp_path / "hub")
+    assert n == 200 and ns_t >= 200 and ns_v >= 200          # shapes are capacities
     assert hub.coverage(KEY) == local.coverage(KEY)
 
 
@@ -909,7 +911,7 @@ def test_scan_nonmonotonic_flags_legacy_epochs(tmp_path):
     ts = BASE + np.arange(6, dtype="f8")
     st.append_traces("rga/scan", ts, np.arange(3.0), np.ones((6, 3)), epoch="e__t0")
     tr = zarr_epoch(path, "rga/scan", "e__t0")
-    tr["t"][:] = ts[[0, 1, 2, 5, 3, 4]]             # a legacy scan written late
+    tr["t"][:6] = ts[[0, 1, 2, 5, 3, 4]]            # a legacy scan written late
     tr.update_attributes({"t1": float(ts[4])})
 
     st = ZarrStore(path)
@@ -1004,7 +1006,7 @@ def test_hub_refuses_nonmonotonic_chunk_and_sync_continues(tmp_path, chunk):
     local.append(KEY, t2, v2, epoch="s2")
     bad = t1.copy()
     bad[60:] -= 30.0                                 # clock stepped back 30 s at row 60
-    zarr_epoch(lp, KEY, "s1")["t"][:] = bad          # n, t0/t1 untouched, no flag
+    zarr_epoch(lp, KEY, "s1")["t"][:len(bad)] = bad  # n, t0/t1 untouched, no flag
 
     local = ZarrStore(lp)
     hub = ZarrStore(tmp_path / "hub")
