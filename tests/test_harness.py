@@ -96,6 +96,7 @@ def test_strict_skip_reason_matcher(request):
     # the optional (unlocked) module is not
     assert match("could not import 'xarray': No module named 'xarray'") is None
     assert match("Skipped: could not import 'xarray.core': boom") is None
+    assert match("could not import 'scipy.optimize': No module named 'scipy'") is None
     # nor are skips that are not import failures: the Windows docs_* e2e skip, a
     # platform skip, a version skip
     assert match("Skipped: the collab relay e2e leaks non-daemon asyncio executor "

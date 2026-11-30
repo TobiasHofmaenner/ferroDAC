@@ -301,7 +301,10 @@ def pytest_unconfigure(config):
 # importorskip targets that are NOT locked dependencies (absent from uv.lock), so
 # skipping on them is expected even under FERRODAC_STRICT_SKIPS. Every other module
 # a "could not import" skip names is treated as locked.
-_OPTIONAL_IMPORTS = frozenset({"xarray"})          # test_plugin_sdk's dataset export
+_OPTIONAL_IMPORTS = frozenset({
+    "xarray",                                      # test_plugin_sdk's dataset export
+    "scipy",                                       # test_nnls's dev-box cross-check
+})
 # pytest.importorskip's reason: "could not import 'mod': <error>" (the report text
 # carries pytest's "Skipped: " prefix).
 _IMPORT_SKIP = re.compile(r"(?:Skipped: )?could not import (['\"])(?P<mod>.+?)\1")
