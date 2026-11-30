@@ -30,6 +30,9 @@ env:
   # conftest.py: a test skipped because a LOCKED dependency could not be imported
   # (pytest.importorskip) fails the run instead of passing as a silent skip.
   FERRODAC_STRICT_SKIPS: "1"
+  # pytest's progress reaches the log as it happens (a pipe is block-buffered
+  # otherwise), so a cancelled job shows where the run really was
+  PYTHONUNBUFFERED: "1"
 
 jobs:
   dataplane:

@@ -94,6 +94,9 @@ override-dependencies = [
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"
+# a test running longer than this dumps every thread's stack to stderr (it does not
+# fail the test): a hang in CI then names the stuck test instead of a blank log
+faulthandler_timeout = 300
 markers = [
     "integration: real-gRPC end-to-end against an in-process hub (needs grpcio)",
     "ui: needs PySide6 / offscreen Qt",

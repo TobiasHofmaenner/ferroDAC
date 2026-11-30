@@ -28,7 +28,7 @@ import time
 
 import grpc
 
-from . import GRPC_CHANNEL_OPTIONS, _drain, call_soon_safe
+from . import GRPC_CHANNEL_OPTIONS, _drain, call_soon_safe, retire_loop
 
 log = logging.getLogger("hub.session")
 
@@ -114,7 +114,7 @@ class ReconnectingClient:
             loop.run_until_complete(self._loop_forever())
         finally:
             _drain(loop)
-            loop.close()
+            retire_loop(loop)          # closed later: grpc.aio may still deliver to it
 
     def _on_loop_created(self, loop) -> None:
         """Hook: create per-loop state (e.g. the out-queue) before the loop runs."""

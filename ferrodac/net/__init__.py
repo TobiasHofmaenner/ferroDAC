@@ -26,6 +26,7 @@ import importlib
 import logging
 import os
 import sys
+import threading
 
 # Make the generated contract stubs importable from the monorepo without an
 # install (the dev host keeps Python locked down; the stubs live in server/gen).
@@ -117,6 +118,43 @@ def _drain(loop) -> None:
         loop.run_until_complete(loop.shutdown_default_executor())
     except Exception:                       # pragma: no cover — old loop / no executor
         pass
+
+
+# How long a retired worker loop stays open before it is closed (see retire_loop).
+_LOOP_CLOSE_GRACE_S = 30.0
+
+
+def retire_loop(loop, grace=None) -> threading.Timer:
+    """Close a worker's event loop LATER (after ``grace`` s, default
+    _LOOP_CLOSE_GRACE_S), never on the spot. Returns the daemon Timer that closes it.
+
+    grpc.aio binds every loop that ever ran one of its channels to its single
+    process-wide completion queue. On Windows the Proactor loop has no add_reader,
+    so grpc's poller thread delivers each completion itself with
+    ``loop.call_soon_threadsafe()``; on a CLOSED loop that raises
+    RuntimeError('Event loop is closed') inside the poller thread, which dies, and
+    from then on no grpc.aio call in the process completes or cancels: every stop
+    runs to its deadline, workers are left behind, and when the last channel is
+    collected grpc's finalizer spins forever joining the dead thread (a 49-minute
+    stall of an unrelated test on the Windows runner). The completions for the
+    channel a worker just closed can still be in flight when _run returns, so the
+    loop must outlive them. They arrive within milliseconds; the grace is generous.
+    The Timer holds the loop until then, so it is neither garbage-collected nor
+    'unclosed event loop'-warned early. POSIX delivers through the loop's own
+    add_reader socket and a closed loop is harmless there; the same path is used
+    everywhere for one behaviour."""
+    if grace is None:
+        grace = _LOOP_CLOSE_GRACE_S
+    t = threading.Timer(grace, _close_retired_loop, args=(loop,))
+    t.daemon = True
+    t.name = "loop-retire"
+    t.start()
+    return t
+
+
+def _close_retired_loop(loop) -> None:
+    if not loop.is_closed():
+        loop.close()
 
 
 async def watch_connectivity(ch, addr, notify) -> None:

@@ -188,3 +188,49 @@ def test_stop_requested_before_the_loop_exists_is_not_lost(silent_hub):
         c.request_stop()
         worker.join(timeout=5)
     assert stopped, "a stop requested before the loop existed was lost"
+
+
+# -- a worker's loop is retired, not closed (grpc.aio's poller may still deliver) ----
+#
+# On Windows grpc.aio's poller thread delivers completions straight into the owning
+# loop with call_soon_threadsafe(); a loop closed the moment the worker returned makes
+# that raise inside the poller thread, which dies and takes every later grpc.aio call
+# in the process with it (stops run to their deadline, the last channel's collection
+# spins forever). So a worker's loop keeps accepting threadsafe calls after the worker
+# exited and is closed only after the retire grace.
+
+def test_retire_loop_keeps_the_loop_open_for_late_deliveries_then_closes_it():
+    from ferrodac import net
+    loop = asyncio.new_event_loop()
+    try:
+        timer = net.retire_loop(loop, grace=0.2)
+        assert not loop.is_closed()
+        loop.call_soon_threadsafe(lambda: None)     # what grpc's poller does on Windows
+        timer.join(timeout=5)
+        assert loop.is_closed(), "retired loop was not closed after the grace"
+    finally:
+        if not loop.is_closed():
+            loop.close()
+
+
+def test_stopped_worker_leaves_its_loop_open_until_the_grace(monkeypatch):
+    from ferrodac import net
+    from ferrodac.net import GRPC_AVAILABLE
+    if not GRPC_AVAILABLE:
+        pytest.skip("grpcio unavailable")
+    from ferrodac.net.agent import HubAgent
+    monkeypatch.setattr(net, "_LOOP_CLOSE_GRACE_S", 0.3)
+    ag = HubAgent("127.0.0.1:1", agent_id="t")       # port 1 → nothing listening
+    ag.start()
+    _wait_loop(ag)
+    loop = ag._loop
+    worker = ag._thread
+    ag.stop()
+    assert not worker.is_alive(), "stop() did not join the worker"
+    # the worker returned, its loop is still open: a late completion delivered by
+    # grpc's poller thread must not raise
+    loop.call_soon_threadsafe(lambda: None)
+    t = time.monotonic()
+    while not loop.is_closed() and time.monotonic() - t < 5:
+        time.sleep(0.02)
+    assert loop.is_closed(), "retired worker loop never closed"
