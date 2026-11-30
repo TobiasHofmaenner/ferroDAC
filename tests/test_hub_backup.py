@@ -79,6 +79,34 @@ def test_hub_flushes_queued_backups(tmp_path):
     assert hub.flush_backups() is None and not (backup / "p1.tmp").exists()
 
 
+def test_doc_edits_queue_the_project_for_the_mirror(tmp_path):
+    """A doc's seed/compaction blob and its materialised .md are writes under the
+    project folder: each queues the project, so the next flush mirrors them (before,
+    only a project-record change did, and doc edits waited for one)."""
+    import asyncio
+    from hub.core import DocMember, Hub
+    projects, backup = tmp_path / "projects", tmp_path / "backup"
+    _mk_project(str(projects), "p1")
+    hub = Hub(projects_dir=str(projects), backup_dir=str(backup))
+    hub.flush_backups()                                   # the startup mirror
+    assert not (backup / "p1" / "docs" / "notes.md").exists()
+
+    alice = DocMember(asyncio.Queue(), "alice")
+    assert hub.doc_join("p1::notes.md", alice)
+    hub.doc_update("p1::notes.md", alice, b"SEED")        # the seeder's baseline → blob
+    assert (projects / "p1" / "docs" / "notes.md.ycrdt").read_bytes() == b"SEED"
+    hub.flush_backups()
+    assert (backup / "p1" / "docs" / "notes.md.ycrdt").read_bytes() == b"SEED"
+
+    hub.doc_snapshot("p1::notes.md", alice, "# notes\n")  # the leader's .md
+    hub.flush_backups()
+    assert (backup / "p1" / "docs" / "notes.md").read_text() == "# notes\n"
+
+    hub.doc_update("p1::notes.md", alice, b"C2", compaction=True)
+    hub.flush_backups()
+    assert (backup / "p1" / "docs" / "notes.md.ycrdt").read_bytes() == b"C2"
+
+
 # -- Phase 2: per-project folder pick + claim + download -----------------------
 def test_set_folder_assigns_claims_and_maps(tmp_path):
     projects, backup = tmp_path / "projects", tmp_path / "backup"

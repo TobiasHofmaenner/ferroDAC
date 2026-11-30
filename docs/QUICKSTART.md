@@ -1,0 +1,108 @@
+# ferroDAC quickstart
+
+From the release zip to a first device, a first recording and a CSV export, in
+about ten minutes. Nothing here needs a lab instrument: the app ships with
+simulated devices, so you can try every step at your desk first.
+
+## 1. Install
+
+1. Download the zip for your system from the
+   [Releases page](https://github.com/TobiasHofmaenner/ferroDAC/releases):
+   `ferroDAC-<version>-windows-x64.zip` or `ferroDAC-<version>-linux-x64.zip`.
+2. Unzip it anywhere you like. The folder holds the program and everything it
+   needs; nothing is installed system-wide.
+3. Start it:
+   - Windows: double-click `ferroDAC.exe` in the unzipped folder. Windows may show
+     an "unknown publisher" warning the first time; choose *More info* →
+     *Run anyway*.
+   - Linux: run `./ferroDAC` in the unzipped folder.
+
+Your data (the always-on store, projects, tags, the saved session) lives in
+`Documents/ferroDAC`. Deleting the unzipped folder never touches it, so
+upgrading is: unzip the new version, start it.
+
+## 2. Add a device
+
+Click **🔌 Devices** in the toolbar. The Devices window has two lists:
+
+- **Available**: everything found on this computer — instruments on serial ports
+  (found automatically, give it a few seconds; the first scan on Windows can take
+  a while) and the simulated devices *Sim Gauge Ctrl*, *Sim Thermometer*,
+  *Sim Power Supply* and *Sim RGA*.
+- **Active**: the devices you are using.
+
+Click **Add** next to a device. It moves to *Active* and starts streaming. Pick
+*Sim Gauge Ctrl* and *Sim Thermometer* for a dry run.
+
+Each active device has **Configure…** for its options (a camera's format, a
+Modbus module's slave address, a gauge's unit) and **Test read** to check it
+answers.
+
+Instruments are found at their factory line settings: a TPG 256 A at 9600 or
+19200 baud, a Modbus RTU temperature module at 9600 8N1 and slave address 1.
+A device that is plugged in but missing from *Available* is usually on a port
+another program holds open.
+
+## 3. Put a signal on a chart
+
+1. In the **Add** menu choose **Add Chart** (there are also *7-seg display*,
+   *Bars*, *Spectrum*, *Waterfall*, *Gas composition*, *Camera view*, *Photo
+   tile* and *Document* panels, plus *Slider*, *Button* and *Toggle* for
+   sending values to a device).
+2. On the new panel click **Route ▾** and tick the sources you want on it. A
+   source can be on several panels at once.
+3. Arrange panels by dragging their title bars; **Edit layout** in the toolbar
+   locks and unlocks that so you do not move things while working.
+
+The chart shows live data immediately. The whole session (devices, panels,
+routes) is restored when you start the app again.
+
+## 4. Create a project
+
+In the **Project** menu choose **＋ Project** and pick a folder. The project
+folder collects what belongs to an experiment: its recordings, notes, photos and
+tags. You can record without a project; a project is what you archive and share.
+
+## 5. Record
+
+- **● Record** in the toolbar starts a recording; the same button becomes
+  **■ Stop**.
+- While recording, **＋ Tag** adds a timestamped note that shows up as a marker
+  on every chart, and **📷 Photo** takes a still from a camera source into the
+  project's `media/` folder, also as a marker.
+
+Data is written continuously whether you record or not; a recording marks the
+span that matters and keeps it from ever being pruned.
+
+## 6. Look back and export
+
+**🕑 Timeline** opens the timeline window. Every recording is a region on the
+ribbon; markers and photos sit at their time. From a recording's menu you can
+zoom the charts to it or **export it as CSV**: choose a folder and you get CSV
+files with the raw samples and their uncertainty columns, plus a manifest that
+names what was exported.
+
+**File → Export CSV…** does the same for whatever time window the charts show
+right now, recording or not.
+
+## 7. Notes
+
+**📄 Docs** opens the project's Markdown notes. Plots of a recording can be
+exported straight into a document, so the lab book and the data stay together.
+
+## Connecting to the lab hub
+
+If your lab runs a ferroDAC hub, **Cloud → ferroDAC Cloud…** connects this
+computer to it: devices on other machines appear under *Available on other
+clients*, and tags, projects and documents are shared live. Ask whoever runs the
+hub for its address.
+
+## If something is off
+
+- *A device shows NaN or an error badge*: open 🔌 Devices; the device's row
+  shows the last error. Serial instruments reconnect on their own when the cable
+  comes back.
+- *The first device scan on Windows is slow*: known, and being worked on. The
+  simulated devices and cameras appear at once; serial instruments follow.
+- *Something crashed*: the app writes a crash log next to its data in
+  `Documents/ferroDAC`; attach it to your report.
