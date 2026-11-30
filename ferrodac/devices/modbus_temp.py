@@ -259,7 +259,7 @@ def probe_port(port: str, baud: int = DEFAULT_BAUD, parity: str = DEFAULT_PARITY
     nothing speaking this protocol answers."""
     try:
         ser = _open_serial(port, baud, parity)
-    except Exception:                       # noqa: BLE001 — cannot open: not ours
+    except Exception:  # noqa: BLE001  # silent-ok: a port that will not open is not ours; discovery tries every port
         return None
     link = _RtuLink(ser, port, baud, parity)
     try:
@@ -272,7 +272,7 @@ def probe_port(port: str, baud: int = DEFAULT_BAUD, parity: str = DEFAULT_PARITY
                 return ModuleInfo(port, baud, parity, slave)   # a slave answered
             except ProtocolError:
                 time.sleep(RETRY_PAUSE_S)
-    except Exception:                       # noqa: BLE001 — a port error: not ours
+    except Exception:  # noqa: BLE001  # silent-ok: a port error mid-probe means no module answers here
         return None
     finally:
         link.close()
@@ -401,7 +401,10 @@ class ModbusTempDevice(BaseDevice):
             type(self)._active_ports.discard(self._port)
 
     def _drop_link(self, msg: str) -> None:
+        """Close the link after a transport failure (the supervisor reopens it). Logged
+        once per drop: the next read returns at once while the link is down."""
         self._last_error = msg
+        log.warning("%s: link dropped — %s", self._instance_id, msg)
         if self._link is not None:
             self._link.close()
             self._link = None
@@ -417,7 +420,7 @@ class ModbusTempDevice(BaseDevice):
             return False
         try:
             return self._port in {p.device for p in serial.tools.list_ports.comports()}
-        except Exception:                 # noqa: BLE001 — enumeration hiccup: assume present
+        except Exception:  # noqa: BLE001  # silent-ok: an enumeration hiccup must not stall the reconnect; assume present
             return True
 
     # -- configuration -------------------------------------------------------
