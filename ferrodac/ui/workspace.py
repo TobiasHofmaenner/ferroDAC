@@ -32,13 +32,15 @@ import logging
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import Any
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from concurrent.futures import ThreadPoolExecutor
 
-from qtpy.QtCore import QEvent, QObject, Qt, QTimer, Signal
-from qtpy.QtWidgets import QDockWidget, QMainWindow, QToolButton, QWidget
+from qtpy.QtCore import QByteArray, QEvent, QObject, Qt, QTimer, Signal
+from qtpy.QtWidgets import (QDockWidget, QFrame, QLabel, QMainWindow, QToolButton,
+                            QVBoxLayout, QWidget)
 
 from ..core import units
 from ..core.device import Sink, SinkKind
@@ -48,6 +50,7 @@ from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
 from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
 from ..vision.detector import CONFIG_FIELDS
+from .widget import register_widget
 from .panels import (PANEL_TYPES, ExportConfigDialog, LiveDrawGovernor, Panel,
                      PanelConfigDialog)
 
@@ -180,7 +183,7 @@ class WorkspaceArea(QMainWindow):
         self._docks: dict = {}
         self._gears: dict = {}
         self._edit = False              # start locked (presentation) mode
-        self.on_configure = None        # set by the Dashboard: fn(panel)
+        self.on_configure: Any = None   # set by the Dashboard: fn(panel)
 
     def add_panel(self, panel: Panel, title: str) -> PanelDock:
         dock = PanelDock(title, panel, self)
@@ -206,6 +209,30 @@ class WorkspaceArea(QMainWindow):
             self.removeDockWidget(dock)
             dock.setParent(None)
             dock.deleteLater()
+
+    def detach_panel(self, panel: Panel):
+        """Take a panel's dock out of this area WITHOUT deleting it: it moves to
+        another area (Dashboard.move_panel). Returns the dock, or None."""
+        gear = self._gears.pop(panel, None)
+        if gear is not None:
+            gear.hide()
+            gear.setParent(None)
+            gear.deleteLater()
+        dock = self._docks.pop(panel, None)
+        if dock is not None:
+            self.removeDockWidget(dock)          # keep saveState in sync (see remove_panel)
+            dock.setParent(None)
+        return dock
+
+    def adopt_dock(self, dock: PanelDock, panel: Panel) -> None:
+        """Home a dock detached from another area here."""
+        self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, dock)
+        self._docks[panel] = dock
+        gear = _GearButton(panel, self)
+        gear.setVisible(self._edit)
+        self._gears[panel] = gear
+        self._apply(dock)
+        dock.show()                              # removeDockWidget had hidden it
 
     def set_panel_title(self, panel: Panel, title: str) -> None:
         dock = self._docks.get(panel)
@@ -234,6 +261,55 @@ class WorkspaceArea(QMainWindow):
             bar = QWidget()
             bar.setFixedHeight(0)
             dock.setTitleBarWidget(bar)
+
+
+@register_widget("Group box")
+class GroupPanel(Panel):
+    """A group box: a nested workspace area, so the panels placed in it move, float
+    and resize as one with the group (user request 2026-12-01). It carries no data
+    port. Its children are ordinary Dashboard panels homed in ``self.area``
+    (Dashboard.add_panel(group=) / move_panel); groups do not nest."""
+
+    kind = "group"
+    label = "Group box"
+    routable = False
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        frame = QFrame()
+        frame.setObjectName("GroupBox")
+        frame.setStyleSheet("#GroupBox { border:1px solid #2c333d; border-radius:8px; }")
+        lay = QVBoxLayout(frame)
+        lay.setContentsMargins(6, 4, 6, 6)
+        lay.setSpacing(2)
+        self._head = QLabel("")                  # the title in locked mode (dock
+        self._head.setStyleSheet(                # title bars are hidden then)
+            "color:#8b95a3; font-size:11px; font-weight:700; letter-spacing:0.5px;")
+        self.area = WorkspaceArea(frame)
+        self.area.setWindowFlags(Qt.WindowType.Widget)   # a QMainWindow as a child
+        lay.addWidget(self._head)
+        lay.addWidget(self.area, 1)
+        outer.addWidget(frame)
+
+    def set_display_name(self, name):
+        super().set_display_name(name)
+        self._head.setText((name or "").upper())
+
+    def set_edit_mode(self, on: bool) -> None:
+        """Edit mode shows the native dock titles (this group's too), so the head
+        label steps back; the inner area follows the outer one."""
+        self._head.setVisible(not on)
+        self.area.set_edit_mode(on)
+
+    def state(self):
+        return {"dock": bytes(self.area.saveState().toBase64().data()).decode("ascii")}
+
+    def set_state(self, state):
+        blob = (state or {}).get("dock")
+        if blob:
+            self.area.restoreState(QByteArray.fromBase64(str(blob).encode("ascii")))
 
 
 # --------------------------------------------------------------------------- #
@@ -285,6 +361,8 @@ class Dashboard(QObject):
         self.data_bus = data_bus if data_bus is not None else engine
         self.manager = manager
         self._panels: dict = {}                 # panel_id -> Panel
+        self._group_of: dict = {}               # panel_id -> id of the GroupPanel it is in
+        self._edit = False                      # edit mode (mirrored into group areas)
         # ONE live redraw governor for every chart (closed loop on the engine's
         # drain-timer period): the redraw load is dashboard-wide, so is the throttle.
         self._draw_governor = LiveDrawGovernor(
@@ -470,8 +548,18 @@ class Dashboard(QObject):
         return self._panels.get(pid)
 
     # -- panels --------------------------------------------------------------
-    def add_panel(self, kind: str, pid: str = None, title: str = None) -> str:
+    def _area_for(self, pid: str) -> WorkspaceArea:
+        """The workspace area a panel's dock lives in: a group's, or the top level."""
+        host = self._panels.get(self._group_of.get(pid, ""))
+        return host.area if isinstance(host, GroupPanel) else self.area
+
+    def add_panel(self, kind: str, pid: str = None, title: str = None,
+                  group: "str | None" = None) -> str:
+        """Create a panel; ``group`` homes it in that group box (its panel id)."""
         label, cls = PANEL_TYPES[kind]
+        host = self._panels.get(group) if group else None
+        if group and (not isinstance(host, GroupPanel) or cls is GroupPanel):
+            raise ValueError(f"cannot place {kind!r} in group {group!r}")
         if pid is None:
             self._counter += 1
             pid = f"{kind}-{self._counter}"
@@ -532,10 +620,43 @@ class Dashboard(QObject):
         if hasattr(panel, "on_snapshot"):
             panel.on_snapshot = getattr(self, "_snapshot_handler", None)
 
-        dock = self.area.add_panel(panel, panel.title)
+        if isinstance(panel, GroupPanel):
+            panel.area.on_configure = self._configure_panel
+            panel.set_edit_mode(self._edit)
+        area = host.area if isinstance(host, GroupPanel) else self.area
+        if isinstance(host, GroupPanel):
+            self._group_of[pid] = group
+        dock = area.add_panel(panel, panel.title)
         dock.closed.connect(lambda _p, pid=pid: self.remove_panel(pid))
         self._emit_ports()
         return pid
+
+    def move_panel(self, pid: str, group: "str | None") -> bool:
+        """Re-home a panel into a group box (``group`` = its id) or back to the top
+        level (None). Groups do not nest. Returns True when the panel moved."""
+        panel = self._panels.get(pid)
+        if panel is None or (group and isinstance(panel, GroupPanel)):
+            return False
+        host = self._panels.get(group) if group else None
+        if group and not isinstance(host, GroupPanel):
+            return False
+        old = self._area_for(pid)
+        new = host.area if isinstance(host, GroupPanel) else self.area
+        if old is new:
+            return False
+        dock = old.detach_panel(panel)
+        if dock is None:
+            return False
+        new.adopt_dock(dock, panel)
+        if isinstance(host, GroupPanel):
+            self._group_of[pid] = group
+        else:
+            self._group_of.pop(pid, None)
+        return True
+
+    def group_of(self, pid: str):
+        """The id of the group box a panel is in, or None."""
+        return self._group_of.get(pid)
 
     def _bump_counter(self, pid: str) -> None:
         """Keep the auto-id counter ahead of any restored panel id."""
@@ -548,15 +669,26 @@ class Dashboard(QObject):
         the result, propagating any new display name to the dock + patch-bay."""
         exportable = (hasattr(panel, "export_item")
                       and panel.export_item() is not None)
+        fields = panel.config_fields()
+        groups = [(gid, g.title) for gid, g in self._panels.items()
+                  if isinstance(g, GroupPanel)]
+        if groups and not isinstance(panel, GroupPanel):   # where the panel lives
+            fields = fields + [("__group", "Place in", "choice",
+                                self._group_of.get(panel.panel_id, ""),
+                                {"options": [("", "(top level)")] + groups})]
         dlg = PanelConfigDialog(
-            panel.title, panel.config_fields(), self.area,
+            panel.title, fields, self.area,
             on_export=(lambda: self._configure_export(panel)) if exportable else None)
         if not dlg.exec():
             return
-        panel.apply_config(dlg.values())
-        # the display name doubles as the dock title and the port label
-        self.area.set_panel_title(panel, panel.title)
+        values = dlg.values()
+        target = values.pop("__group", None)
+        panel.apply_config(values)
         pid = panel.panel_id
+        if target is not None:
+            self.move_panel(pid, target or None)
+        # the display name doubles as the dock title and the port label
+        self._area_for(pid).set_panel_title(panel, panel.title)
         if getattr(panel, "is_input", False):
             port = self._sources.get(f"ui/{pid}")
         else:
@@ -609,11 +741,18 @@ class Dashboard(QObject):
             self.export_default = dlg.result_spec()
 
     def remove_panel(self, pid: str) -> None:
-        panel = self._panels.pop(pid, None)
+        panel = self._panels.get(pid)
         if panel is None:
             return
-        if hasattr(panel, "cleanup"):            # drop any hosted processor
-            panel.cleanup()
+        if isinstance(panel, GroupPanel):        # its children survive at the top level
+            for child in [c for c, g in self._group_of.items() if g == pid]:
+                self.move_panel(child, None)
+        area = self._area_for(pid)
+        self._panels.pop(pid, None)
+        self._group_of.pop(pid, None)
+        cleanup = getattr(panel, "cleanup", None)
+        if cleanup is not None:                  # drop any hosted processor
+            cleanup()
         if getattr(panel, "is_input", False):
             key = f"ui/{pid}"
             self._sources.pop(key, None)
@@ -627,7 +766,7 @@ class Dashboard(QObject):
             if self.default_sink_id == pid:
                 charts = [k for k, sp in self._sinks.items() if sp.kind == "display"]
                 self.default_sink_id = charts[0] if charts else None
-        self.area.remove_panel(panel)
+        area.remove_panel(panel)
         self._emit_ports()
 
     def offscreen_copy(self, panel, procs: dict):
@@ -865,6 +1004,8 @@ class Dashboard(QObject):
         panels = []
         for pid, panel in self._panels.items():
             entry = {"id": pid, "kind": panel.kind, "title": panel.title}
+            if pid in self._group_of:
+                entry["group"] = self._group_of[pid]
             st = panel.state() if hasattr(panel, "state") else {}
             if st:
                 entry["state"] = st
@@ -905,7 +1046,8 @@ class Dashboard(QObject):
 
     def clear_layout(self) -> None:
         with self.freeze_ports():              # one notification for the whole clear
-            for pid in list(self._panels):
+            for pid in sorted(self._panels,     # children first: no re-homing churn
+                              key=lambda k: isinstance(self._panels[k], GroupPanel)):
                 self.remove_panel(pid)
             for pid in list(self._processors):
                 self.remove_processor(pid)
@@ -935,7 +1077,13 @@ class Dashboard(QObject):
         self._foreign_detectors = []
         self._restore_problems = []
         problem = self._restore_problems.append
-        for p in data.get("panels", []):
+        entries = data.get("panels", [])
+        # groups and free panels first, then the grouped ones (their group must
+        # exist); a group's inner dock arrangement is restored once its children do
+        ordered = ([p for p in entries if not p.get("group")]
+                   + [p for p in entries if p.get("group")])
+        deferred_groups = []
+        for p in ordered:
             kind, pid = p.get("kind"), p.get("id")
             if kind not in PANEL_TYPES:
                 # a layout from a NEWER build (or a missing plugin): preserve the
@@ -945,11 +1093,19 @@ class Dashboard(QObject):
                 problem(f"panel {pid!r} needs {kind!r} (not installed) — "
                         "kept in the layout, inactive")
                 continue
+            group = p.get("group")
+            if group and not isinstance(self._panels.get(group), GroupPanel):
+                problem(f"panel {pid!r} was in group {group!r}, which did not restore "
+                        "— placed at the top level")
+                group = None
             try:
-                pid = self.add_panel(kind, pid=p["id"], title=p.get("title"))
+                pid = self.add_panel(kind, pid=p["id"], title=p.get("title"), group=group)
                 panel = self._panels.get(pid)
                 if panel is not None and p.get("state") and hasattr(panel, "set_state"):
-                    panel.set_state(p["state"])
+                    if isinstance(panel, GroupPanel):
+                        deferred_groups.append((panel, p["state"]))
+                    else:
+                        panel.set_state(p["state"])
                 if panel is not None and p.get("export_spec"):
                     panel.export_spec = p["export_spec"]
             except Exception as exc:                     # noqa: BLE001 — per entry
@@ -958,6 +1114,13 @@ class Dashboard(QObject):
                 if pid not in self._panels:
                     self._foreign_panels.append(p)
                 problem(f"panel {pid!r} ({kind}) could not be restored: {exc}")
+        for panel, st in deferred_groups:
+            try:
+                panel.set_state(st)
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                log.warning("group %r arrangement not restored", panel.panel_id,
+                            exc_info=True)
+                problem(f"group {panel.panel_id!r}: arrangement not restored: {exc}")
         if data.get("default_sink"):
             self.default_sink_id = data["default_sink"]
         for d in data.get("detectors", []):
@@ -1732,4 +1895,8 @@ class Dashboard(QObject):
 
     # -- edit mode -----------------------------------------------------------
     def set_edit_mode(self, on: bool) -> None:
+        self._edit = on
         self.area.set_edit_mode(on)
+        for p in self._panels.values():
+            if isinstance(p, GroupPanel):
+                p.set_edit_mode(on)
