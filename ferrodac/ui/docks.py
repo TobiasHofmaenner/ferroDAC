@@ -21,6 +21,7 @@ from qtpy.QtCore import QRect, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QIcon, QImage, QPainter, QPen, QPixmap
 from qtpy.QtWidgets import (
     QCheckBox,
+    QColorDialog,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -56,6 +57,9 @@ from ..vision.detector import (
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
 from ._common import STATUS_COLORS, clear_layout, color_for, fmt
 from .workspace import Dashboard
+from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
+                        group_key, group_keys)
+from ..core.tag import color_for as tag_color
 
 
 # --------------------------------------------------------------------------- #
@@ -1593,15 +1597,58 @@ class _SourceCurateDialog(QDialog):
 
 
 class _MarkerDialog(QDialog):
-    def __init__(self, label="", comment="", parent=None):
+    """Create or edit a tag: label, comment, type, severity, colour.
+
+    The type is an open vocabulary (`kinds` lists the ones in use, after the usual
+    suggestions) and the Events list filters by it. A recording's or a photo's type
+    is fixed: it decides how the tag is drawn. The colour follows type and severity
+    until the user picks one; "Auto" makes it follow again."""
+
+    def __init__(self, label="", comment="", parent=None, *, kind=TAG,
+                 severity="info", color=None, kinds=(), lock_kind=False):
         super().__init__(parent)
         self.setWindowTitle("Tag")
-        self.setMinimumWidth(360)
+        self.setMinimumWidth(380)
         form = QFormLayout(self)
         self._label = QLineEdit(label)
         self._comment = QLineEdit(comment)
         form.addRow("Label", self._label)
         form.addRow("Comment", self._comment)
+        self._kind = QComboBox()
+        self._kind.setEditable(not lock_kind)
+        self._kind.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        opts = []
+        for k in (*SUGGESTED_KINDS, *kinds, kind):
+            if k and k not in opts and (lock_kind or k not in (RECORDING, MEDIA)):
+                opts.append(k)
+        self._kind.addItems(opts)
+        self._kind.setCurrentText(kind)
+        self._kind.setEnabled(not lock_kind)
+        self._kind.setToolTip("Event type: pick one or type a new one.\n"
+                              "The Events list can filter by type.")
+        form.addRow("Type", self._kind)
+        self._sev = QComboBox()
+        self._sev.addItems(list(SEVERITIES))
+        self._sev.setCurrentText(severity if severity in SEVERITIES else "info")
+        form.addRow("Severity", self._sev)
+        derived = tag_color(kind, severity)
+        self._color = color or derived
+        self._custom = bool(color) and color != derived
+        self._swatch = QPushButton()
+        self._swatch.setFixedWidth(84)
+        self._swatch.setToolTip("Pick a colour")
+        self._swatch.clicked.connect(self._pick_color)
+        self._auto = QPushButton("Auto")
+        self._auto.setToolTip("Colour from type and severity again")
+        self._auto.clicked.connect(self._auto_color)
+        crow = QHBoxLayout()
+        crow.addWidget(self._swatch)
+        crow.addWidget(self._auto)
+        crow.addStretch(1)
+        form.addRow("Colour", crow)
+        self._kind.currentTextChanged.connect(self._derive)
+        self._sev.currentTextChanged.connect(self._derive)
+        self._paint()
         row = QHBoxLayout()
         row.addStretch(1)
         cancel = QPushButton("Cancel")
@@ -1613,8 +1660,46 @@ class _MarkerDialog(QDialog):
         row.addWidget(ok)
         form.addRow(row)
 
+    def _paint(self):
+        self._swatch.setText(self._color)
+        self._swatch.setStyleSheet(
+            f"QPushButton {{ background:{self._color}; color:#10141a; border:1px solid #444;"
+            " border-radius:4px; padding:3px; font-family:monospace; }")
+        self._auto.setVisible(self._custom)
+
+    def _derive(self, *_):
+        if not self._custom:
+            self._color = tag_color(self.kind(), self.severity())
+            self._paint()
+
+    def _auto_color(self):
+        self._custom = False
+        self._derive()
+
+    def _pick_color(self):
+        c = QColorDialog.getColor(QColor(self._color), self, "Tag colour")
+        if c.isValid():
+            self.set_color(c.name())
+
+    def set_color(self, color: str) -> None:
+        """Choose a colour without the picker."""
+        self._color = color
+        self._custom = True
+        self._paint()
+
+    def kind(self) -> str:
+        return self._kind.currentText().strip() or TAG
+
+    def severity(self) -> str:
+        return self._sev.currentText()
+
     def values(self):
         return self._label.text().strip(), self._comment.text().strip()
+
+    def fields(self) -> dict:
+        label, comment = self.values()
+        return {"label": label, "comment": comment, "kind": self.kind(),
+                "severity": self.severity(), "color": self._color}
 
 
 def _dispose_widget(w) -> None:
@@ -1632,6 +1717,48 @@ def _same_widgets(a, b) -> bool:
             and all(x is y for x, y in zip(a, b, strict=True)))
 
 
+_SMALL_BTN_QSS = ("QToolButton { color:#8b95a4; font-size:11px; border:none;"
+                  " padding:3px 4px; } QToolButton:hover { color:#c7d0db; }")
+
+
+def _clock_text(t: float, ref: "float | None" = None) -> str:
+    """A wall-clock stamp: the time of day when `t` is on `ref`'s day (default:
+    today), day and month earlier in that year, the full date otherwise."""
+    lt = time.localtime(t)
+    now = time.localtime(time.time() if ref is None else ref)
+    if lt[:3] == now[:3]:
+        return time.strftime("%H:%M:%S", lt)
+    if lt[0] == now[0]:
+        return time.strftime("%d.%m. %H:%M:%S", lt)
+    return time.strftime("%Y-%m-%d %H:%M:%S", lt)
+
+
+def _duration_text(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.0f} s"
+    if seconds < 3600:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+class _EventCard(QFrame):
+    """One tag/recording card. Pointer enter/leave reports the tag id, so every
+    chart can thicken that tag's line while the pointer rests on its card."""
+
+    def __init__(self, mid: str, on_hover, parent=None):
+        super().__init__(parent)
+        self._mid = mid
+        self._on_hover = on_hover
+
+    def enterEvent(self, event):                                     # noqa: N802
+        super().enterEvent(event)
+        self._on_hover(self._mid)
+
+    def leaveEvent(self, event):                                     # noqa: N802
+        super().leaveEvent(event)
+        self._on_hover("")
+
+
 class EventsPanel(QWidget):
     """Lists session markers (tags + record bookmarks); edit/remove.
 
@@ -1646,10 +1773,18 @@ class EventsPanel(QWidget):
     def __init__(self, markers, clock, on_zoom=None, on_export_csv=None,
                  on_export_plots=None, on_lens=None, projects_provider=None,
                  on_jump=None, on_open_media=None, media_resolver=None,
-                 parent=None):
+                 names_provider=None, parent=None):
         super().__init__(parent)
         self.markers = markers
         self.clock = clock
+        self._names_provider = names_provider           # () -> {origin_id: device name}
+        self._filters = None                            # the Filters group, built on demand
+        self._filter_axis = "label"                     # the GROUP_AXES key it lists
+        self._filter_sig = None                         # what its rows render
+        self._filter_rows: dict = {}                    # value -> its QCheckBox
+        self._axis_box = QComboBox()                    # the axis chooser (in Filters)
+        self._filter_list = QVBoxLayout()               # the checkbox rows
+        self._unhide_btn = QToolButton()                # 'Unhide N tags hidden one by one'
         self._on_zoom = on_zoom
         self._on_jump = on_jump                          # jump the timeline to a tag
         self._on_open_media = on_open_media              # open a media tag's photo
@@ -1659,7 +1794,7 @@ class EventsPanel(QWidget):
         self._on_export_plots = on_export_plots
         self._on_lens = on_lens
         self._projects_provider = projects_provider     # () -> [(id, name)]
-        self._collapsed: set = set()                    # folded sections
+        self._collapsed: set = {"Filters"}              # folded sections
         self._cap = 300                                 # cards per section before
         #                                                 'Show older', and its step
         self._limit: dict = {}                          # section -> cards it shows
@@ -1679,11 +1814,28 @@ class EventsPanel(QWidget):
         self._label.setStyleSheet("font-size:12px; font-weight:700; color:#c7d0db;")
         head.addWidget(self._label)
         head.addStretch(1)
+        self._hidden_btn = QToolButton()            # "Hidden (N)": list them too, greyed
+        self._hidden_btn.setCheckable(True)
+        self._hidden_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._hidden_btn.setToolTip("List the hidden tags too (greyed), to unhide them")
+        self._hidden_btn.setStyleSheet(_SMALL_BTN_QSS)
+        self._hidden_btn.toggled.connect(lambda _on: self._refresh())
+        self._hidden_btn.setVisible(False)
+        head.addWidget(self._hidden_btn)
         self._all = QCheckBox("All projects")       # off = active project lens
         self._all.setToolTip("Show tags from every project, not just the active one")
         self._all.toggled.connect(lambda on: self._on_lens and self._on_lens(on))
         head.addWidget(self._all)
         root.addLayout(head)
+        self._search = QLineEdit()                  # narrows the LIST, not the charts
+        self._search.setPlaceholderText("Search tags: label, comment, type, device")
+        self._search.setClearButtonEnabled(True)
+        self._search_timer = QTimer(self)           # let typing settle before a re-sync
+        self._search_timer.setSingleShot(True)
+        self._search_timer.setInterval(150)
+        self._search_timer.timeout.connect(self._refresh)
+        self._search.textChanged.connect(lambda _t: self._search_timer.start())
+        root.addWidget(self._search)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -1713,33 +1865,55 @@ class EventsPanel(QWidget):
     def _sync(self):
         self._built = True
         self._dirty = False
-        ms = self.markers.visible()                 # the active project lens, by time
+        in_lens = self.markers.visible(include_hidden=True)     # the lens, by time
+        show_hidden = self._hidden_btn.isChecked()
+        names = self._names()
+        q = self._search.text().strip().lower()
+        ms = [m for m in in_lens
+              if (show_hidden or self.markers.hidden_reason(m) is None)
+              and (not q or self._matches(m, q, names))]
+        hl = self.markers.highlight
+        if hl and all(m.id != hl for m in ms):          # the hovered card goes away
+            self.markers.set_highlight("")
         # split by shape: a RECORDING is a slice (a span over the data), a TAG is
         # a point in time. Show them as two distinct sections, not one flat list.
         recs = [m for m in ms if m.is_region]
         tags = [m for m in ms if not m.is_region]
         old, self._cards = self._cards, {}
         live, top = [], []
+        if in_lens:                                     # nothing to filter otherwise
+            top.append(self._sync_filters(in_lens, names))
+        elif self._filters is not None:
+            self._filters.setVisible(False)
         for title, section in (("Recordings", recs), ("Tags", tags)):   # slices, points
             if section:
                 live.append(title)
                 top.append(self._sync_section(title, section, old))
-        for card, _sig in old.values():             # deleted, out of the lens, or
-            _dispose_widget(card)                   # past the section's cap
+        for card, _sig in old.values():             # deleted, out of the lens, hidden,
+            _dispose_widget(card)                   # or past the section's cap
         for title in [t for t in self._groups if t not in live]:
             self._drop_more(title)                  # the section emptied
             self._order.pop(title, None)
             _dispose_widget(self._groups.pop(title))
+        n_hidden = self.markers.hidden_count()
+        self._hidden_btn.setText(f"Hidden ({n_hidden})")
+        self._hidden_btn.setVisible(n_hidden > 0 or show_hidden)
         if not ms:
             if self._placeholder is None:
                 self._placeholder = QLabel()
                 self._placeholder.setStyleSheet("color:#7f8a99;")
                 self._placeholder.setWordWrap(True)
-            self._placeholder.setText(
-                "No events here.\nUntick “All projects” to widen the lens."
-                if self.markers.lens is not None
-                else "No events.\nDrop a tag with “＋ Tag”, or hit ● Record.")
-            top = [self._placeholder]
+            if q:
+                text = f"No tags match “{self._search.text().strip()}”."
+            elif in_lens:
+                text = ("Every tag here is hidden.\nOpen Filters, or list them with "
+                        f"“Hidden ({n_hidden})”.")
+            elif self.markers.lens is not None:
+                text = "No events here.\nUntick “All projects” to widen the lens."
+            else:
+                text = "No events.\nDrop a tag with “＋ Tag”, or hit ● Record."
+            self._placeholder.setText(text)
+            top.append(self._placeholder)
         elif self._placeholder is not None:
             _dispose_widget(self._placeholder)
             self._placeholder = None
@@ -1750,9 +1924,133 @@ class EventsPanel(QWidget):
                 self._layout.addWidget(w)
             self._layout.addStretch(1)
             self._top = top
+        if self._filters is not None and in_lens and self._filters.isHidden():
+            self._filters.setVisible(True)          # laid out again after an empty lens
         total = len(self.markers.all())
         self._label.setText(f"Events  ({len(ms)}/{total})" if len(ms) != total
                             else f"Events  ({len(ms)})")
+
+    # -- the Filters section ---------------------------------------------------
+    def _names(self) -> dict:
+        return self._names_provider() if self._names_provider is not None else {}
+
+    @staticmethod
+    def _matches(m, q: str, names: dict) -> bool:
+        """Every word of the (lower-cased) query occurs in the tag's label, comment,
+        type, severity or emitting device."""
+        hay = " ".join((m.label, m.comment, m.kind, m.severity,
+                        names.get(m.origin_id, m.origin_id or ""))).lower()
+        return all(w in hay for w in q.split())
+
+    @staticmethod
+    def _group_title(axis: str, value: str, names: dict) -> str:
+        if axis == "device":
+            return names.get(value) or value or "(unknown device)"
+        if axis == "label" and not value:
+            return "(no label)"
+        return value
+
+    def _sync_filters(self, in_lens, names):
+        """The Filters section: a group axis, one checkbox per value in the lens
+        (ticked = shown, with its count), All / None for that axis, and an
+        'Unhide N tags' for the ones hidden one by one. The rows are rebuilt only
+        when the axis or the values change; a hide or show just re-ticks them."""
+        grp = self._filters
+        if grp is None:
+            grp = self._filters = CollapsibleGroup(
+                "Filters", 0, "Filters" in self._collapsed, self._on_group_toggle,
+                action=("Reset", self.markers.unhide_all))
+            host = QWidget()
+            fl = QVBoxLayout(host)
+            fl.setContentsMargins(0, 0, 0, 0)
+            fl.setSpacing(4)
+            axis_row = QHBoxLayout()
+            axis_row.setSpacing(6)
+            lbl = QLabel("Group by")
+            lbl.setStyleSheet("color:#8b95a4; font-size:11px;")
+            for key, title in GROUP_AXES:
+                self._axis_box.addItem(title, key)
+            self._axis_box.currentIndexChanged.connect(self._on_axis)
+            axis_row.addWidget(lbl)
+            axis_row.addWidget(self._axis_box, 1)
+            for text, hide, tip in (("All", False, "Show every group on this axis"),
+                                    ("None", True, "Hide every group on this axis")):
+                b = QToolButton()
+                b.setText(text)
+                b.setToolTip(tip)
+                b.setCursor(Qt.CursorShape.PointingHandCursor)
+                b.setStyleSheet(_SMALL_BTN_QSS)
+                b.clicked.connect(lambda _=False, h=hide: self._set_axis_hidden(h))
+                axis_row.addWidget(b)
+            fl.addLayout(axis_row)
+            self._filter_list.setContentsMargins(0, 0, 0, 0)
+            self._filter_list.setSpacing(2)
+            fl.addLayout(self._filter_list)
+            self._unhide_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            self._unhide_btn.setStyleSheet(_SMALL_BTN_QSS)
+            self._unhide_btn.clicked.connect(self._unhide_tags)
+            fl.addWidget(self._unhide_btn, 0, Qt.AlignmentFlag.AlignLeft)
+            grp.set_widgets([host])
+        axis = self._filter_axis
+        counts = self.markers.group_counts(axis, in_lens)
+        rows = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
+        sig = (axis, tuple(rows),
+               tuple(sorted(names.items())) if axis == "device" else ())
+        if sig != self._filter_sig:
+            self._filter_sig = sig
+            while self._filter_list.count():
+                item = self._filter_list.takeAt(0)
+                w = item.widget() if item is not None else None
+                if w is not None:
+                    _dispose_widget(w)
+            self._filter_rows = {}
+            for value, n in rows:
+                cb = QCheckBox(f"{self._group_title(axis, value, names)}  ({n})")
+                cb.setStyleSheet("QCheckBox { font-size:11px; color:#c7d0db; }")
+                cb.setToolTip(f"{n} tag{'s' if n != 1 else ''} in this group: "
+                              "untick to hide them all, list and charts")
+                key = group_key(axis, value)
+                cb.toggled.connect(lambda on, k=key: self.markers.set_group_hidden(k, not on))
+                self._filter_list.addWidget(cb)
+                self._filter_rows[value] = cb
+        for value, cb in self._filter_rows.items():
+            want = not self.markers.is_group_hidden(group_key(axis, value))
+            if cb.isChecked() != want:
+                cb.blockSignals(True)
+                cb.setChecked(want)
+                cb.blockSignals(False)
+        n_single = sum(1 for m in in_lens if self.markers.is_hidden(m.id))
+        self._unhide_btn.setText(
+            f"Unhide {n_single} tag{'s' if n_single != 1 else ''} hidden with 👁")
+        self._unhide_btn.setVisible(n_single > 0)
+        grp.set_count(len(self.markers.hidden_groups))
+        return grp
+
+    def _on_axis(self, idx):
+        self._filter_axis = self._axis_box.itemData(idx) or "label"
+        self._sync()
+
+    def _set_axis_hidden(self, hide: bool):
+        for value in list(self._filter_rows):
+            self.markers.set_group_hidden(group_key(self._filter_axis, value), hide)
+
+    def _unhide_tags(self):
+        for m in self.markers.visible(include_hidden=True):
+            if self.markers.is_hidden(m.id):
+                self.markers.set_hidden(m.id, False)
+
+    def set_show_all(self, on: bool) -> None:
+        """Reflect a restored 'All projects' lens without re-announcing it."""
+        self._all.blockSignals(True)
+        self._all.setChecked(bool(on))
+        self._all.blockSignals(False)
+
+    def _on_card_hover(self, mid: str) -> None:
+        self.markers.set_highlight(mid)
+
+    def _kinds(self) -> list:
+        """The tag types in use (for the dialog's Type list)."""
+        return sorted({m.kind for m in self.markers.all()} - {RECORDING, MEDIA})
 
     def _sync_section(self, title, section, old):
         """Sync one section (its time-sorted markers) and return its group: the
@@ -1813,14 +2111,31 @@ class EventsPanel(QWidget):
     def _signature(self, m):
         """What _row renders from the marker. A card is reused while this is
         unchanged, so every marker field _row shows must be in here."""
-        return (m.label, m.color, m.t, m.t_end, m.comment, m.kind, m.is_region,
-                self._info_text(m), self._thumb_path(m))
+        return (m.label, m.color, m.t, m.t_end, m.comment, m.kind, m.severity,
+                m.is_region, self._time_text(m), self._thumb_path(m),
+                self.markers.hidden_reason(m))
 
     def _info_text(self, m):
+        """The session-clock reading (the card's tooltip)."""
         if m.is_region:
             return (f"{self.clock.rel(m.t):.0f}–{self.clock.rel(m.t_end):.0f}s "
                     f"· {m.duration:.0f}s")
         return f"t={self.clock.rel(m.t):.1f}s"
+
+    def _time_text(self, m):
+        """The card's right side: the wall-clock time (a recording: its span and
+        length), prefixed by the type when it is not a plain tag and by the
+        severity when it is not info."""
+        if m.is_region:
+            txt = (f"{_clock_text(m.t)} – {_clock_text(m.t_end, ref=m.t)} · "
+                   f"{_duration_text(m.duration)}")
+        else:
+            txt = _clock_text(m.t)
+        if m.kind not in (TAG, RECORDING, MEDIA):
+            txt = f"{m.kind} · {txt}"
+        if m.severity in ("warn", "error", "critical"):
+            txt = f"⚠ {m.severity} · {txt}"
+        return txt
 
     def _on_group_toggle(self, title, collapsed):
         (self._collapsed.add if collapsed else self._collapsed.discard)(title)
@@ -1860,11 +2175,17 @@ class EventsPanel(QWidget):
         return pm
 
     def _row(self, m):
-        card = QFrame()
+        hidden = self.markers.hidden_reason(m)           # None, "tag" or a group key
+        card = _EventCard(m.id, self._on_card_hover)
         card.setObjectName("EventCard")
         card.setStyleSheet(
+            "#EventCard { background:#121620; border:1px dashed #2a3242;"
+            " border-radius:8px; }" if hidden else
             "#EventCard { background:#171c26; border:1px solid #232a38;"
             " border-radius:8px; }")
+        card.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        card.customContextMenuRequested.connect(
+            lambda pos, mid=m.id, c=card: self._card_menu(mid, c.mapToGlobal(pos)))
         lay = QVBoxLayout(card)
         lay.setContentsMargins(10, 6, 10, 6)
         lay.setSpacing(4)
@@ -1875,9 +2196,10 @@ class EventsPanel(QWidget):
         dot.setFixedSize(10, 10)
         dot.setStyleSheet(f"background:{m.color}; border-radius:5px;")
         name = QLabel(("◧ " if is_rec else "") + m.label)
-        name.setStyleSheet("font-weight:700;")
-        info = QLabel(self._info_text(m))
+        name.setStyleSheet("font-weight:700;" + (" color:#6b7382;" if hidden else ""))
+        info = QLabel(self._time_text(m))
         info.setStyleSheet("color:#7f8a99; font-size:10px;")
+        info.setToolTip(f"{self._info_text(m)} on the session clock")
         top.addWidget(dot)
         top.addWidget(name)
         top.addStretch(1)
@@ -1913,12 +2235,35 @@ class EventsPanel(QWidget):
                 pic.clicked.connect(
                     lambda _=False, mid=m.id: self._on_open_media(mid))
             lay.addWidget(pic, 0, Qt.AlignLeft)
+        eye = QToolButton()
+        if hidden is None:
+            eye.setText("👁")
+            eye.setToolTip("Hide this tag from the list and the charts.\n"
+                           "Right-click the card to hide its whole group.")
+            eye.clicked.connect(
+                lambda _=False, mid=m.id: self.markers.set_hidden(mid, True))
+        elif hidden == "tag":
+            eye.setText("⊘")
+            eye.setToolTip("Hidden with 👁. Click to show this tag again.")
+            eye.clicked.connect(
+                lambda _=False, mid=m.id: self.markers.set_hidden(mid, False))
+        else:
+            axis, _, value = hidden.partition(":")
+            axis_title = (dict(GROUP_AXES).get(axis) or axis).lower()
+            eye.setText("⊘")
+            eye.setToolTip(f"Hidden with the {axis_title} group "
+                           f"“{self._group_title(axis, value, self._names())}”."
+                           "\nClick to show that group again.")
+            eye.clicked.connect(
+                lambda _=False, k=hidden: self.markers.set_group_hidden(k, False))
         edit = QToolButton()
         edit.setText("✎")
+        edit.setToolTip("Edit label, comment, type, severity, colour")
         edit.clicked.connect(lambda _=False, mid=m.id: self._edit(mid))
         rm = QToolButton()
         rm.setText("✕")
         rm.clicked.connect(lambda _=False, mid=m.id: self.markers.remove(mid))
+        top.addWidget(eye)
         top.addWidget(edit)
         top.addWidget(rm)
         lay.addLayout(top)
@@ -1971,10 +2316,47 @@ class EventsPanel(QWidget):
         m = self.markers.get(mid)
         if m is None:
             return
-        dlg = _MarkerDialog(m.label, m.comment, self)
+        dlg = _MarkerDialog(m.label, m.comment, self, kind=m.kind,
+                            severity=m.severity, color=m.color, kinds=self._kinds(),
+                            lock_kind=m.kind in (RECORDING, MEDIA))
         if dlg.exec():
-            label, comment = dlg.values()
-            self.markers.update(mid, label=label or m.label, comment=comment)
+            f = dlg.fields()
+            self.markers.update(mid, label=f["label"] or m.label, comment=f["comment"],
+                                kind=f["kind"], severity=f["severity"], color=f["color"])
+
+    def _card_menu(self, mid, gpos):
+        menu = self._group_menu(mid)
+        if menu is not None:
+            menu.exec(gpos)
+
+    def _group_menu(self, mid):
+        """Right-click on a card: hide (or show) every tag that shares this one's
+        label, device, type, severity or origin, with the count, plus Edit."""
+        m = self.markers.get(mid)
+        if m is None:
+            return None
+        names = self._names()
+        in_lens = self.markers.visible(include_hidden=True)
+        keys = group_keys(m)
+        menu = QMenu(self)
+        for axis, title in GROUP_AXES:
+            key = next((k for k in keys if k.startswith(axis + ":")), None)
+            if key is None:
+                continue
+            value = key[len(axis) + 1:]
+            n = sum(1 for x in in_lens if key in group_keys(x))
+            hidden = self.markers.is_group_hidden(key)
+            act = menu.addAction(
+                f"{'Show' if hidden else 'Hide'} all with {title.lower()} "
+                f"“{self._group_title(axis, value, names)}”  ({n})")
+            if act is not None:
+                act.triggered.connect(
+                    lambda _=False, k=key, h=hidden: self.markers.set_group_hidden(k, not h))
+        menu.addSeparator()
+        edit = menu.addAction("Edit…")
+        if edit is not None:
+            edit.triggered.connect(lambda _=False: self._edit(mid))
+        return menu
 
 
 # --------------------------------------------------------------------------- #

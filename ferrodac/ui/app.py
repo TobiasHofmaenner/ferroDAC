@@ -429,6 +429,13 @@ class MainWindow(QMainWindow):
         self._tag_save_timer.setInterval(1000)
         self._tag_save_timer.timeout.connect(self._save_global_tags)
         self.dashboard.markers.changed.connect(self._schedule_tag_save)
+        # the tag VIEW (hidden tags and groups, the 'All projects' lens) is a per-
+        # machine preference: tag_view.json, debounced like the catalog, never synced
+        self._tag_view_timer = QTimer(self)
+        self._tag_view_timer.setSingleShot(True)
+        self._tag_view_timer.setInterval(1000)
+        self._tag_view_timer.timeout.connect(self._save_tag_view)
+        self.dashboard.markers.view_changed.connect(self._tag_view_timer.start)
 
         self._sources_show_all = False
         self.sources_panel = SourcesPanel(manager, self.dashboard,
@@ -455,7 +462,7 @@ class MainWindow(QMainWindow):
             on_zoom=self._zoom_recording, on_export_csv=self._export_recording_csv,
             on_export_plots=self._export_plots, on_lens=self._set_tag_lens_all,
             on_jump=self._jump_to_tag, on_open_media=self._open_media_tag,
-            media_resolver=self._resolve_media,
+            media_resolver=self._resolve_media, names_provider=self._tag_device_names,
             projects_provider=lambda: [(p.id, p.name)
                                        for p in self._project_mgr.projects()]
             if getattr(self, "_project_mgr", None) else [])
@@ -1080,10 +1087,12 @@ class MainWindow(QMainWindow):
             self.hub.connect_to_hub(addr, agent, viewer)
 
     def _add_tag(self):
-        dlg = _MarkerDialog(parent=self)
+        dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds())
         if dlg.exec():
-            label, comment = dlg.values()
-            self.dashboard.markers.add(time.time(), label=label, comment=comment)
+            f = dlg.fields()
+            self.dashboard.markers.add(time.time(), label=f["label"], comment=f["comment"],
+                                       kind=f["kind"], severity=f["severity"],
+                                       color=f["color"])
             self.events_dock.raise_()
 
     # -- media (DESIGN §9: snapshots) ------------------------------------------
@@ -1304,6 +1313,7 @@ class MainWindow(QMainWindow):
         self._apply_tag_lens()
         self._apply_source_lens()                         # the project's channel lens
         self._load_global_tags()
+        self._load_tag_view()
         self._update_project_title()
 
     def _apply_tag_lens(self) -> None:
@@ -1315,6 +1325,7 @@ class MainWindow(QMainWindow):
     def _set_tag_lens_all(self, show_all: bool) -> None:
         self._tags_show_all = bool(show_all)
         self._apply_tag_lens()
+        self._tag_view_timer.start()
 
     # -- source lens (the project's curated channels) ------------------------
     def _curated_source_keys(self) -> set:
@@ -1755,6 +1766,46 @@ class MainWindow(QMainWindow):
             os.replace(tmp, path)                    # atomic
         except Exception:                            # noqa: BLE001
             self._warn_tag_save(path)
+
+    # -- the tag view: hidden tags / groups + the 'All projects' lens ----------
+    def _tag_view_path(self) -> str:
+        return os.path.join(self._app_dir(), "tag_view.json")
+
+    def _tag_device_names(self) -> dict:
+        """origin_id → device name, for the Events list's device filter and search."""
+        return {d.data_id: d.name for d in self.manager.active_devices()}
+
+    def _load_tag_view(self) -> None:
+        """Restore the per-machine tag view. A preference, never synced; a bad file
+        is logged and ignored (the next change overwrites it)."""
+        path = self._tag_view_path()
+        if not os.path.exists(path):
+            return
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError) as exc:
+            logging.getLogger("ferrodac").warning("tag view %s not read: %s", path, exc)
+            return
+        if not isinstance(data, dict):
+            return
+        self.dashboard.markers.load_view_state(data)
+        if "show_all" in data and getattr(self, "events_panel", None) is not None:
+            self._tags_show_all = bool(data["show_all"])
+            self.events_panel.set_show_all(self._tags_show_all)
+            self._apply_tag_lens()
+
+    def _save_tag_view(self) -> None:
+        data = dict(self.dashboard.markers.view_state(), show_all=self._tags_show_all)
+        path = self._tag_view_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, indent=1)
+            os.replace(tmp, path)                    # atomic, like tags.json
+        except OSError as exc:
+            logging.getLogger("ferrodac").warning("tag view %s not saved: %s", path, exc)
 
     def _warn_tag_save(self, path: str) -> None:
         self.statusBar().showMessage("Tag catalog NOT saved — see the log", 10000)
@@ -2633,9 +2684,9 @@ class MainWindow(QMainWindow):
         Events list and Timeline), so a doc only offers its own experiment's
         recordings, not every recording on the machine."""
         out = []
-        for m in self.dashboard.markers.visible():
-            if m.kind != RECORDING or m.t_end is None:
-                continue
+        for m in self.dashboard.markers.visible(include_hidden=True):   # hidden = a view
+            if m.kind != RECORDING or m.t_end is None:                    # choice, not
+                continue                                                  # curation
             out.append({"id": m.id, "label": m.label or "recording",
                         "t0": float(m.t), "t1": float(m.t_end)})
         return out
