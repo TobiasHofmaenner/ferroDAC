@@ -34,8 +34,11 @@ What works today:
   camera view) sit on the same graph as device ports.
 - **Devices.** Hardware-free **simulated** gauge / thermometer / bench power
   supply; a host **camera** (Qt Multimedia, with format/resolution selection);
-  and the **Pfeiffer TPG-256A** vacuum gauge controller over serial
-  (auto-discovery, per-gauge pressures, gauge on/off, hardened framing).
+  the **Pfeiffer TPG-256A** vacuum gauge controller over serial
+  (auto-discovery, per-gauge pressures, gauge on/off, hardened framing); and the
+  **Edwards nEXT** turbo pump over its micro-USB port (read-only: speed, power,
+  temperatures, status, faults as timeline tags; see
+  [docs/edwards-next-driver.md](docs/edwards-next-driver.md)).
 - **Computer-vision sources.** Point a camera at a gauge or LCD, draw a box over
   the value, and OCR (Tesseract) turns it into a routable number — a *soft
   sensor* for instruments with no digital output.
@@ -103,6 +106,7 @@ ferrodac/
     fake.py       hardware-free simulated instruments
     camera.py     host webcam via Qt Multimedia (image source)
     tpg256a.py    Pfeiffer TPG-256A vacuum gauge controller (serial)
+    edwards_next.py  Edwards nEXT turbo pump (USB Modbus RTU, read-only)
   vision/
     detector.py   OCR text-detection source (ROI -> parsed value)
     ocr.py        Tesseract backend + OpenCV preprocessing

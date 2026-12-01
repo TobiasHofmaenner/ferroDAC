@@ -27,6 +27,11 @@ dependencies = [
     "numpy>=1.24",
     # Real device drivers (TPG-256A serial, …):
     "pyserial>=3.5",
+    # Raw USB for instruments whose USB-serial bridge has no OS serial driver (the
+    # Edwards nEXT turbo: an FTDI chip under Edwards' own VID, so Linux/macOS show no
+    # tty). Pure Python over the system libusb; the driver degrades to its serial
+    # path when either is missing (Windows uses the vendor's COM-port driver).
+    "pyusb>=1.2.1",
     # Local data store — chunked arrays on disk (DESIGN §7.4). Same format the hub
     # uses on S3, so the local/remote tiers share read code and sync is a chunk copy.
     "zarr>=3.0",
