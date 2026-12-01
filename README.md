@@ -11,7 +11,7 @@ library, local-first with a networked hub planned.
 It grew out of two single-purpose tools — a Pfeiffer **TPG-256A** vacuum-gauge
 monitor and a **Modbus RTU temperature** monitor — generalised into one platform.
 
-## Status — 1.0 release candidates (in daily lab use)
+## Status — 1.0 (in daily lab use)
 
 Colleagues: start with [docs/QUICKSTART.md](docs/QUICKSTART.md) — it takes the
 release zip from [GitHub Releases](https://github.com/TobiasHofmaenner/ferroDAC/releases)
