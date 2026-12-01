@@ -12,9 +12,10 @@ the decisions still open. This file is expected to churn; DESIGN.md is stable.
 > Modbus RTU temperature driver as v1.0.0-rc6): items 1, 3 and 4 below are done
 > (3: the backup mirrors doc edits since PR #29); item 5 is `docs/QUICKSTART.md`;
 > item 2 (retention) landed in PR #31 and item 6 (discovery latency on Windows) in
-> PR #30, the M7 cheap levers in PR #32. Left before 1.0.0: the lab verification
-> listed in PRs #22, #28, #30 and #31, then the tag. The decisions taken that day are listed
-> under "v1 decisions" after the list.
+> PR #30, the M7 cheap levers in PR #32. **v1.0.0 was tagged on 2026-12-01** from that
+> state (decided: tag first, verify on the release); the lab verification listed in
+> PRs #22, #28, #30 and #31 runs on v1.0.0 and feeds 1.0.x. The decisions taken on
+> 2026-11-30 are listed under "v1 decisions" after the list.
 
 **v1 = the complete, trustworthy single-station instrument.** Everything a bench
 user needs to acquire, see, record, replay, annotate, and export — with data they
