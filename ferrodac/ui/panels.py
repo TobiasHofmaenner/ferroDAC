@@ -132,6 +132,29 @@ def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
     return current
 
 
+def _recolor_line(line, color) -> bool:
+    """Bring a materialized tag line (and its label) to the tag's current colour.
+    The items are reused across re-syncs, so an edit of the colour must restyle
+    them in place; returns True when something changed."""
+    want = QColor(color)
+    if line.pen.color() == want:
+        return False
+    line.setPen(pg.mkPen(color, width=1.2, style=Qt.PenStyle.DashLine))
+    label = getattr(line, "label", None)
+    if label is not None:
+        label.setColor(color)
+    return True
+
+
+def _recolor_region(reg, color) -> None:
+    """A recording region's boundary lines follow the tag's colour (the fill stays
+    the kind's tint)."""
+    want = QColor(color)
+    for ln in getattr(reg, "lines", ()):
+        if ln.pen.color() != want:
+            ln.setPen(pg.mkPen(color, width=1, style=Qt.PenStyle.DashLine))
+
+
 class _MarkerRewindow:
     """Re-windows a PARKED/PLAYING panel's markers when its time view moves away from
     the span they were last windowed to (_budget_markers materializes only the view
@@ -693,6 +716,16 @@ class ChartPanel(Panel):
                     line.label.setFormat(m.label)  # TextItem even when unchanged —
             except Exception:                      # per item, per re-sync (watchdog:
                 pass                               # 2.5 s across ~150 items × charts)
+            if mid in self._hl_base:               # hovered: restyle the base, keep the
+                base_pen, base_z = self._hl_base[mid]     # highlight on top
+                if base_pen.color() != QColor(m.color):
+                    self._hl_base[mid] = (pg.mkPen(m.color, width=1.2,
+                                                   style=Qt.PenStyle.DashLine), base_z)
+                    if line.label is not None:
+                        line.label.setColor(m.color)
+                    self._style_marker(mid, True)
+            else:
+                _recolor_line(line, m.color)
 
     def _sync_region(self, mid, m, entry):
         x0, x1 = self._x(m.t), self._x(m.t_end)
@@ -715,6 +748,7 @@ class ChartPanel(Panel):
                 reg.blockSignals(True)
                 reg.setRegion([x0, x1])
                 reg.blockSignals(False)
+            _recolor_region(reg, m.color)
 
     def set_regions_visible(self, visible: bool) -> None:
         """Hide/show recording-region overlays (used to keep them out of exports)."""
@@ -1783,6 +1817,7 @@ class WaterfallPanel(Panel):
                     item.blockSignals(True)
                     item.setPos(m.t)
                     item.blockSignals(False)
+                _recolor_line(item, m.color)      # an edited colour lands in place
         self._rewindow.mark()                     # the span these were windowed to
 
     def _on_marker_drag(self, mid):
@@ -2114,6 +2149,7 @@ class SpectrumWaterfallPanel(Panel):
                     item.blockSignals(True)
                     item.setPos(m.t)
                     item.blockSignals(False)
+                _recolor_line(item, m.color)      # an edited colour lands in place
         self._rewindow.mark()                     # the span these were windowed to
 
     def _on_marker_drag(self, mid):
