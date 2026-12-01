@@ -24,7 +24,8 @@ from qtpy.QtCore import QObject, QTimer, Signal
 from .tag import (  # noqa: F401
     TAG, RECORDING, MEDIA, REC_START, REC_STOP,
     ORIGIN_USER, ORIGIN_DEVICE, ORIGIN_PROCESSOR, ORIGIN_SYSTEM,
-    SEVERITIES, Marker, Tag, color_for, is_movable, marker_from_dict, marker_to_dict,
+    SEVERITIES, GROUP_AXES, SUGGESTED_KINDS, Marker, Tag, color_for, group_key,
+    group_keys, is_movable, marker_from_dict, marker_to_dict,
     _KIND_LABEL, _SEVERITY_COLOR, _KIND_COLOR)
 
 
@@ -53,11 +54,17 @@ class MarkerModel(QObject):
                            publishes it. NOT fired for remote ``upsert`` (so the
                            sync never echoes a tag back to the hub).
       * ``tag_removed``  — a *local* delete, by id → glue issues a DeleteTag.
+      * ``view_changed`` — the hide state (tags / groups) changed → persist it.
+                           A VIEW preference: per machine, never synced.
+      * ``highlight_changed(mid)`` — the tag under the pointer in the Events
+                           list ("" = none); charts thicken that tag's line.
     """
 
     changed = Signal()
     tag_changed = Signal(str)
     tag_removed = Signal(str)
+    view_changed = Signal()
+    highlight_changed = Signal(str)
 
     def _notify(self) -> None:
         """Coalesced ``changed``: one real emission per event-loop turn. The hub
@@ -84,6 +91,9 @@ class MarkerModel(QObject):
         #                                      active project) unless add() overrides
         self._lens: "set | None" = None      # project-id filter for the views;
         #                                      None = show all (no lens)
+        self._hidden: set = set()            # tag ids hidden one by one
+        self._hidden_groups: set = set()     # "axis:value" keys (tag.group_keys)
+        self._highlight = ""                 # the hovered tag id ("" = none)
 
     # -- local mutations (user/recorder; bump version + announce locally) ----
     def add(self, t: float, label: str = "", comment: str = "", kind: str = TAG,
@@ -208,13 +218,108 @@ class MarkerModel(QObject):
     def lens(self):
         return None if self._lens is None else set(self._lens)
 
-    def visible(self) -> list[Marker]:
-        """Tags the active lens shows: everything when no lens; else those in the
-        lens — plus UNFILED tags (no project), which are global/uncategorised."""
+    def visible(self, include_hidden: bool = False) -> list[Marker]:
+        """Tags the views render, by time: the active lens (everything when there
+        is none; else the lens's projects plus UNFILED tags, which are global)
+        minus the hidden tags and hidden groups. ``include_hidden`` keeps the
+        hidden ones (the Events list's 'Hidden' mode, the editor's /rec macro)."""
         ms = self.all()
-        if self._lens is None:
+        if self._lens is not None:
+            ms = [m for m in ms if not m.projects or (set(m.projects) & self._lens)]
+        if include_hidden or not (self._hidden or self._hidden_groups):
             return ms
-        return [m for m in ms if not m.projects or (set(m.projects) & self._lens)]
+        return [m for m in ms if self.hidden_reason(m) is None]
+
+    # -- show / hide (a view preference: per machine, never synced) ----------
+    def set_hidden(self, mid: str, hidden: bool = True) -> None:
+        """Hide one tag from every view (list, charts, timeline), or show it again."""
+        if (mid in self._hidden) != bool(hidden):
+            (self._hidden.add if hidden else self._hidden.discard)(mid)
+            self._view_changed()
+
+    def is_hidden(self, mid: str) -> bool:
+        return mid in self._hidden
+
+    def set_group_hidden(self, key: str, hidden: bool = True) -> None:
+        """Hide every tag in a group (an "axis:value" key, see tag.group_keys)."""
+        if (key in self._hidden_groups) != bool(hidden):
+            (self._hidden_groups.add if hidden else self._hidden_groups.discard)(key)
+            self._view_changed()
+
+    def is_group_hidden(self, key: str) -> bool:
+        return key in self._hidden_groups
+
+    @property
+    def hidden_groups(self) -> set:
+        return set(self._hidden_groups)
+
+    def hidden_reason(self, m) -> "str | None":
+        """Why `m` is hidden: "tag" when hidden by itself, else the first hidden
+        group it belongs to, else None (shown)."""
+        if m.id in self._hidden:
+            return "tag"
+        if self._hidden_groups:
+            for key in group_keys(m):
+                if key in self._hidden_groups:
+                    return key
+        return None
+
+    def hidden_count(self) -> int:
+        """Tags in the lens that the hide state keeps off the views."""
+        if not (self._hidden or self._hidden_groups):
+            return 0
+        return sum(1 for m in self.visible(include_hidden=True)
+                   if self.hidden_reason(m) is not None)
+
+    def unhide_all(self) -> None:
+        if self._hidden or self._hidden_groups:
+            self._hidden.clear()
+            self._hidden_groups.clear()
+            self._view_changed()
+
+    def group_counts(self, axis: str, markers=None) -> dict:
+        """value → how many of `markers` (default: the lens, hidden included) are
+        in that group on `axis` — what the filter list shows next to each value."""
+        pre = axis + ":"
+        counts: dict = {}
+        for m in (self.visible(include_hidden=True) if markers is None else markers):
+            for key in group_keys(m):
+                if key.startswith(pre):
+                    counts[key[len(pre):]] = counts.get(key[len(pre):], 0) + 1
+        return counts
+
+    def view_state(self) -> dict:
+        """The hide state to persist: hidden tag ids (minus tombstoned ones) and
+        hidden group keys."""
+        live = sorted(mid for mid in self._hidden
+                      if not (mid in self._markers and self._markers[mid].deleted))
+        return {"hidden": live, "hidden_groups": sorted(self._hidden_groups)}
+
+    def load_view_state(self, data) -> None:
+        """Restore view_state(). Not an edit: re-renders, no ``view_changed``."""
+        if not isinstance(data, dict):
+            return
+        hidden, groups = data.get("hidden"), data.get("hidden_groups")
+        self._hidden = {x for x in (hidden if isinstance(hidden, list) else [])
+                        if isinstance(x, str)}
+        self._hidden_groups = {x for x in (groups if isinstance(groups, list) else [])
+                               if isinstance(x, str)}
+        self._notify()
+
+    def _view_changed(self) -> None:
+        self._notify()
+        self.view_changed.emit()
+
+    # -- hover highlight (Events list card ↔ the tag's line in every chart) ----
+    def set_highlight(self, mid: "str | None") -> None:
+        mid = mid or ""
+        if mid != self._highlight:
+            self._highlight = mid
+            self.highlight_changed.emit(mid)
+
+    @property
+    def highlight(self) -> str:
+        return self._highlight
 
     def of_kind(self, kind: str) -> list[Marker]:
         return [m for m in self.all() if m.kind == kind]

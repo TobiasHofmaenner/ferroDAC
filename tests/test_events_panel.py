@@ -170,7 +170,7 @@ def test_recording_moves_between_sections(qapp):
         assert len(_section(panel, "Tags")) == 3
         tops = [panel._layout.itemAt(i).widget() for i in range(panel._layout.count())]
         groups = [w for w in tops if isinstance(w, CollapsibleGroup)]
-        assert groups == [panel._groups["Recordings"], panel._groups["Tags"]]
+        assert groups == [panel._filters, panel._groups["Recordings"], panel._groups["Tags"]]
     finally:
         _dispose(qapp, panel)
 

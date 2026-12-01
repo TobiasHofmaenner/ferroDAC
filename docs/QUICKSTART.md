@@ -85,6 +85,16 @@ names what was exported.
 **File → Export CSV…** does the same for whatever time window the charts show
 right now, recording or not.
 
+**Too many tags on the charts?** The **Events** dock (next to Sources) is the
+place to thin them out. The eye on a card hides that one tag from the list and
+every chart; right-click a card to hide everything with the same label, from the
+same device, or of the same type in one go; **Filters** at the top lists those
+groups with counts and lets you tick them on and off, **Reset** brings everything
+back, and **Hidden (N)** lists what is hidden so you can unhide it. The search box
+narrows the list only. Hiding is a view setting on this computer: the tags stay in
+the catalog and on the hub. Hovering a card thickens that tag's line in the
+charts, and the pencil edits a tag's label, comment, type, severity and colour.
+
 ## 7. Notes
 
 **📄 Docs** opens the project's Markdown notes. Plots of a recording can be

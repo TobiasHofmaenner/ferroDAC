@@ -585,6 +585,10 @@ class ChartPanel(Panel):
         self.clock = clock
         self.markers = markers
         markers.changed.connect(self._sync_markers)
+        self._hl_mid = ""                              # the hovered tag ("" = none)
+        self._hl_base: dict = {}                       # mid -> (pen, z) under highlight
+        if hasattr(markers, "highlight_changed"):      # the Events list's hover
+            markers.highlight_changed.connect(self._set_marker_highlight)
         self._sync_markers()
 
     def _x(self, t):
@@ -627,7 +631,41 @@ class ChartPanel(Panel):
                 self._sync_region(mid, m, entry)
             else:
                 self._sync_line(mid, m, entry, wl)
+        hl = getattr(self, "_hl_mid", "")
+        if hl in current:                         # the hovered tag was (re)materialized
+            self._style_marker(hl, True)
         self._rewindow.mark()                     # the span these were windowed to
+
+    # -- hover highlight: the Events list card under the pointer ---------------
+    _HL_WIDTH = 3.0
+
+    def _set_marker_highlight(self, mid: str) -> None:
+        """Thicken the hovered tag's line (solid, on top) and restore the previous
+        one. Only a materialized item can be styled; an off-window tag stays as is."""
+        prev = getattr(self, "_hl_mid", "")
+        if prev and prev != mid:
+            self._style_marker(prev, False)
+        self._hl_mid = mid or ""
+        if self._hl_mid:
+            self._style_marker(self._hl_mid, True)
+
+    def _style_marker(self, mid: str, on: bool) -> None:
+        entry = self._marker_lines.get(mid)
+        if entry is None:
+            return
+        item, kind = entry
+        if kind == "line":
+            base = self._hl_base.setdefault(mid, (item.pen, item.zValue()))
+            if on:
+                item.setPen(pg.mkPen(base[0].color(), width=self._HL_WIDTH,
+                                     style=Qt.PenStyle.SolidLine))
+                item.setZValue(1000)
+            else:
+                item.setPen(base[0])
+                item.setZValue(base[1])
+                self._hl_base.pop(mid, None)
+        else:
+            item.setBrush(pg.mkBrush(255, 107, 107, 90 if on else 38))
 
     def _sync_line(self, mid, m, entry, want_label=True):
         x = self._x(m.t)

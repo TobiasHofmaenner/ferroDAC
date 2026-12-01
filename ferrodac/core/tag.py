@@ -96,6 +96,33 @@ def is_movable(m) -> bool:
     return True
 
 
+# -- view groups (the clutter controls) ---------------------------------------
+# A tag belongs to one group per axis; hiding a group hides every tag in it. Keys
+# are plain "axis:value" strings, so a persisted filter survives restarts without
+# a schema. `label` is the axis that matters in a lived-in session (one device
+# event repeated hundreds of times); `device` is the emitting device of a
+# device-origin tag (user tags have none).
+GROUP_AXES = (("label", "Label"), ("device", "Device"), ("kind", "Type"),
+              ("severity", "Severity"), ("origin", "Origin"))
+
+# types offered when a user creates or edits a tag — an open vocabulary (any string
+# is a valid kind; device events bring their own slugs), these are just the usual ones
+SUGGESTED_KINDS = (TAG, "note", "alarm", "calibration", "maintenance", "sample")
+
+
+def group_key(axis: str, value: str) -> str:
+    return f"{axis}:{value}"
+
+
+def group_keys(m) -> tuple:
+    """The filter groups `m` belongs to (see GROUP_AXES)."""
+    keys = [group_key("label", m.label), group_key("kind", m.kind),
+            group_key("severity", m.severity), group_key("origin", m.origin_kind)]
+    if m.origin_kind == ORIGIN_DEVICE and m.origin_id:
+        keys.append(group_key("device", m.origin_id))
+    return tuple(keys)
+
+
 def color_for(kind: str, severity: str = "info") -> str:
     """The render colour: severity tint wins, else the kind's colour, else gold."""
     return _SEVERITY_COLOR.get(severity) or _KIND_COLOR.get(kind, "#ffd54f")
