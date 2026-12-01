@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
-from qtpy.QtCore import QRect, QRectF, Qt, QTimer
-from qtpy.QtGui import QColor, QImage, QPainter, QPalette, QPen, QPixmap
+from qtpy.QtCore import QPointF, QRect, QRectF, QTimer, Qt
+from qtpy.QtGui import QColor, QFont, QImage, QPainter, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient
 from qtpy.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -22,20 +22,22 @@ from qtpy.QtWidgets import (
     QFormLayout,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QLCDNumber,
+    QLabel,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMessageBox,
     QPushButton,
+    QSizePolicy,
     QSlider,
-    QToolButton,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+import math
 import time
 
 import numpy as np
@@ -3187,6 +3189,266 @@ class PhotoTilePanel(Widget):
 
 # Built-ins register into the shared WIDGET_TYPES registry; PANEL_TYPES is that same
 # dict, so plugin widgets (which call register_widget) appear in the Add menu too.
+# --------------------------------------------------------------------------- #
+#  Gauge — an analogue dial for one scalar source (user request 2026-12-01). The
+#  face is a port of the EdwardsTurbo monitor's dial (tools/pump_gui.py, same
+#  author): a 270° scale with coloured zones, a limit marker, a needle, the value.
+# --------------------------------------------------------------------------- #
+_DIAL_FG, _DIAL_MUTED, _DIAL_EDGE = "#dde3ea", "#8b95a3", "#2c333d"
+_DIAL_NEEDLE, _DIAL_HUB = "#ff5a36", "#cfd6df"
+ZONE_COLORS = {"green": "#3ecf6e", "amber": "#f0b429", "red": "#ef4444",
+               "blue": "#4f8cff", "grey": "#5b6470"}
+
+
+def _parse_range(span: str):
+    """'lo..hi' (preferred) or 'lo-hi' when that splits unambiguously → (lo, hi)."""
+    if ".." in span:
+        a, _, b = span.partition("..")
+        cands = [(a, b)]
+    else:
+        cands = [(span[:i], span[i + 1:]) for i in range(1, len(span))
+                 if span[i] == "-" and span[i - 1] not in "eE"]
+    for a, b in cands:
+        try:
+            return float(a), float(b)
+        except ValueError:
+            continue
+    return None
+
+
+def parse_zones(text: str) -> list:
+    """'0..1200:blue, 1200..1500:green' → [(0.0, 1200.0, '#4f8cff'), …]. A range is
+    ``lo..hi`` (``lo-hi`` also works when unambiguous); the colour is a palette name
+    (green, amber, red, blue, grey) or #rrggbb. A malformed piece is skipped."""
+    out = []
+    for piece in (text or "").split(","):
+        span, _, color = piece.strip().rpartition(":")
+        color = ZONE_COLORS.get(color.strip().lower(), color.strip())
+        rng = _parse_range(span.strip()) if span.strip() and color else None
+        if rng is None or not QColor(color).isValid():
+            continue
+        lo, hi = rng
+        out.append((min(lo, hi), max(lo, hi), QColor(color).name()))
+    return out
+
+
+def format_zones(zones) -> str:
+    """The inverse of parse_zones, with palette names where they apply."""
+    names = {v: k for k, v in ZONE_COLORS.items()}
+    return ", ".join(f"{lo:g}..{hi:g}:{names.get(c, c)}" for lo, hi, c in zones)
+
+
+class _DialFace(QWidget):
+    """The painted dial. Drawn in a 230-unit square scaled to the widget."""
+
+    START, SPAN = 225.0, 270.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.title = ""
+        self.unit = ""
+        self.vmin, self.vmax = 0.0, 100.0
+        self.step = 0.0                  # major tick step; 0 = auto (six divisions)
+        self.minor = 5                   # minor ticks per major division
+        self.zones: list = []            # (lo, hi, "#rrggbb")
+        self.marker: float | None = None # a limit line on the scale, or None
+        self.decimals = 1
+        self.value: float | None = None  # the needle, or None = no data
+        self.stale = False               # the last reading was flagged (status != 0)
+        self.setMinimumSize(140, 140)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+
+    def _angle(self, v: float) -> float:
+        span = (self.vmax - self.vmin) or 1.0
+        f = (min(max(v, self.vmin), self.vmax) - self.vmin) / span
+        return self.START - self.SPAN * f
+
+    @staticmethod
+    def _pt(angle: float, r: float) -> QPointF:
+        a = math.radians(angle)
+        return QPointF(r * math.cos(a), -r * math.sin(a))
+
+    def major_step(self) -> float:
+        """The configured major tick step, or an automatic 1-2-5 step giving four to
+        eight divisions (so 0..100 reads 0, 20, 40 … and not 16.6667, 33.3333)."""
+        if self.step > 0:
+            return self.step
+        span = abs(self.vmax - self.vmin) or 1.0
+        raw = span / 6
+        mag = 10 ** math.floor(math.log10(raw))
+        return min((m * mag for m in (1, 2, 5, 10)), key=lambda c: abs(c - raw))
+
+    def paintEvent(self, event):                                     # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        side = min(self.width(), self.height())
+        p.translate(self.width() / 2, self.height() / 2)
+        p.scale(side / 230.0, side / 230.0)
+        center = Qt.AlignmentFlag.AlignCenter
+        face = QRadialGradient(0, -30, 150)
+        face.setColorAt(0, QColor("#2a313b"))
+        face.setColorAt(1, QColor("#0f1215"))
+        p.setPen(QPen(QColor(_DIAL_EDGE), 3))
+        p.setBrush(face)
+        p.drawEllipse(QPointF(0, 0), 110, 110)
+        ring = QRectF(-93, -93, 186, 186)
+        for lo, hi, c in self.zones:
+            pen = QPen(QColor(c), 8)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            p.setPen(pen)
+            a0, a1 = self._angle(lo), self._angle(hi)
+            p.drawArc(ring, int(a0 * 16), int((a1 - a0) * 16))
+        font = QFont(self.font())
+        font.setPointSizeF(8.5)
+        p.setFont(font)
+        step = self.major_step()
+        n_major = max(1, min(60, round((self.vmax - self.vmin) / step)))
+        minor = max(1, int(self.minor))
+        for i in range(n_major * minor + 1):
+            v = self.vmin + i * step / minor
+            ang = self._angle(v)
+            major = i % minor == 0
+            p.setPen(QPen(QColor(_DIAL_FG if major else _DIAL_MUTED), 2.2 if major else 1.1))
+            p.drawLine(self._pt(ang, 87), self._pt(ang, 75 if major else 81))
+            if major:
+                c = self._pt(ang, 62)
+                p.setPen(QColor(_DIAL_FG))
+                p.drawText(QRectF(c.x() - 24, c.y() - 9, 48, 18), center, f"{v:g}")
+        if self.marker is not None:
+            ang = self._angle(self.marker)
+            p.setPen(QPen(QColor("#ffffff"), 3))
+            p.drawLine(self._pt(ang, 100), self._pt(ang, 84))
+        font.setPointSizeF(10)
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor(_DIAL_FG))
+        p.drawText(QRectF(-90, 56, 180, 20), center, self.title)
+        font.setPointSizeF(12)
+        p.setFont(font)
+        if self.value is None:
+            p.setPen(QColor(_DIAL_MUTED))
+            text = "no data"
+        else:
+            p.setPen(QColor(_DIAL_MUTED if self.stale else _DIAL_FG))
+            text = f"{self.value:.{self.decimals}f} {self.unit}".strip()
+        p.drawText(QRectF(-100, 76, 200, 22), center, text)
+        if self.value is not None:
+            ang = math.radians(self._angle(self.value))
+            d = QPointF(math.cos(ang), -math.sin(ang))
+            n = QPointF(-d.y(), d.x())
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor(_DIAL_NEEDLE))
+            p.drawPolygon(QPolygonF([d * 82, n * 4.5, d * -16, n * -4.5]))
+        p.setPen(QPen(QColor(_DIAL_EDGE), 1))
+        p.setBrush(QColor(_DIAL_HUB))
+        p.drawEllipse(QPointF(0, 0), 8, 8)
+        p.end()
+
+
+class GaugePanel(Panel):
+    """One scalar source on an analogue dial. Range, tick step, decimals, coloured
+    zones and a limit marker are configured per panel (and persist in the layout);
+    the unit comes from the routed source, the title is the display name."""
+
+    kind = "gauge"
+    accepts = frozenset({"float", "bool"})
+    single_bind = True
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(4, 4, 4, 4)
+        self._face = _DialFace()
+        lay.addWidget(self._face, 1)
+        self._key = None
+        self._last_t = float("-inf")     # time guard, as NumericPanel
+
+    @property
+    def face(self) -> _DialFace:
+        return self._face
+
+    def set_display_name(self, name):
+        super().set_display_name(name)
+        self._face.title = name or ""
+        self._face.update()
+
+    def add_source(self, key, source):
+        self._key = key
+        self._face.unit = getattr(source, "unit", "") or ""
+        self._face.setToolTip(getattr(source, "label", None)
+                              or getattr(source, "name", None) or key)
+        self._face.update()
+
+    def remove_source(self, key):
+        if key == self._key:
+            self._key = None
+            self._last_t = float("-inf")
+            self._face.value, self._face.unit = None, ""
+            self._face.setToolTip("")
+            self._face.update()
+
+    def feed(self, batch):
+        if self._key is None:
+            return
+        changed = False
+        for r in batch:
+            if r.key != self._key or r.t < self._last_t:
+                continue                 # another source, or older than what is shown
+            self._last_t = r.t
+            v = r.value
+            if isinstance(v, (bool, int, float)) and math.isfinite(float(v)):
+                self._face.value = float(v)
+                self._face.stale = bool(getattr(r, "status", 0))
+            else:
+                self._face.value = None
+            changed = True
+        if changed:
+            self._face.update()
+
+    def clear_history(self):
+        self._last_t = float("-inf")     # the head jumped: the next slice may be older
+
+    def config_fields(self):
+        f = self._face
+        return super().config_fields() + [
+            ("min", "Minimum", "float", f.vmin, {"decimals": 3, "step": 1.0}),
+            ("max", "Maximum", "float", f.vmax, {"decimals": 3, "step": 1.0}),
+            ("step", "Major tick step (0 = auto)", "float", f.step,
+             {"min": 0.0, "decimals": 3, "step": 1.0}),
+            ("decimals", "Decimals", "int", f.decimals, {"min": 0, "max": 6}),
+            ("zones", "Zones (lo..hi:colour, …)", "text", format_zones(f.zones), {}),
+            ("marker", "Limit marker (blank = none)", "text",
+             "" if f.marker is None else f"{f.marker:g}", {}),
+        ]
+
+    def apply_config(self, values):
+        super().apply_config(values)
+        f = self._face
+        f.vmin = float(values.get("min", f.vmin))
+        f.vmax = float(values.get("max", f.vmax))
+        if f.vmax <= f.vmin:
+            f.vmax = f.vmin + 1.0
+        f.step = max(0.0, float(values.get("step", f.step)))
+        f.decimals = max(0, int(values.get("decimals", f.decimals)))
+        if "zones" in values:
+            f.zones = parse_zones(str(values["zones"]))
+        if "marker" in values:
+            txt = str(values["marker"] if values["marker"] is not None else "").strip()
+            try:
+                f.marker = float(txt) if txt else None
+            except ValueError:
+                f.marker = None
+        f.update()
+
+    def state(self):
+        f = self._face
+        return {"min": f.vmin, "max": f.vmax, "step": f.step, "decimals": f.decimals,
+                "zones": format_zones(f.zones), "marker": f.marker}
+
+    def set_state(self, state):
+        self.apply_config({k: v for k, v in dict(state or {}).items() if k != "name"})
+
+
 WIDGET_TYPES.update({
     "chart": ("Chart", ChartPanel),
     "numeric": ("7-seg display", NumericPanel),
@@ -3194,6 +3456,7 @@ WIDGET_TYPES.update({
     "waterfall": ("Waterfall", WaterfallPanel),
     "specwf": ("Spectrum + waterfall", SpectrumWaterfallPanel),
     "bars": ("Bars", BarsPanel),
+    "gauge": ("Gauge", GaugePanel),
     "composition": ("Gas composition", CompositionPanel),
     "image": ("Camera view", ImagePanel),
     "slider": ("Slider", SliderPanel),
