@@ -26,7 +26,7 @@ answer on USB at any baud rate or parity.
 
 | OS | How the driver reaches it |
 |---|---|
-| Windows | The FTDI VCP driver (installed by Windows Update for Edwards' ids, as nST2 expects) makes it a **COM port**; pyserial finds it by `vid == 0x25CD` or `VID_25CD` in the hardware id (`FTDIBUS\VID_25CD+PID_0010…`). |
+| Windows | Edwards' FTDI-based driver (published on Windows Update; see *Windows: no driver bound* below) makes it a **COM port**; pyserial finds it by `vid == 0x25CD` or `VID_25CD` in the hardware id (`FTDIBUS\VID_25CD+PID_0010…`). |
 | Linux | No tty appears (the custom vendor id is unknown to `ftdi_sio`), so the driver talks to it as **raw USB** via pyusb/libusb and strips the two FTDI modem-status bytes at the head of every bulk-IN packet. It needs access to the device: root, or a udev rule `SUBSYSTEM=="usb", ATTR{idVendor}=="25cd", MODE="0666"`. Binding `ftdi_sio` (`echo 25cd 0010 > /sys/bus/usb-serial/drivers/ftdi_sio/new_id`) gives a tty, which is then used instead. |
 | macOS | As Linux: raw USB through libusb. |
 
@@ -50,6 +50,38 @@ answer on USB at any baud rate or parity.
    30 s (warned once, with the udev hint) and *busy* (nST2 or another monitor holds it)
    after 10 s. A pump that is powered up, or whose permissions are fixed, therefore
    appears without a restart.
+
+## Windows: no driver bound
+
+Symptom: the pump shows up in Device Manager (under *Other devices*, or as
+*Edwards nEXT Turbo Pump* with a warning sign), no *USB Serial Port (COMn)* appears,
+and ferroDAC never lists the pump. The bridge carries Edwards' own vendor id, so the
+stock FTDI driver does not claim it; Windows needs Edwards' signed driver package,
+which Edwards publishes through Windows Update only (nST2's setup guide, step 7:
+"additional serial/USB device drivers to access pumps should be automatically
+installed by Windows update as required"). A box that cannot fetch drivers from
+Windows Update (offline lab network, group policy) therefore ends up driverless.
+
+To fix it:
+
+1. Device Manager → right-click the device → *Update driver* → *Search automatically
+   for drivers*. Works when the box may reach Windows Update.
+2. Otherwise, on any connected PC open the Microsoft Update Catalog
+   (`catalog.update.microsoft.com`), search for **Edwards nEXT Turbo Pump**, download
+   *Edwards Ltd - Other hardware - Edwards nEXT Turbo Pump* (Windows 10 and later)
+   and, from the same search, *Edwards Ltd - Other hardware - Edwards USB Serial
+   Interface*. Extract each `.cab` into a folder (`expand -F:* file.cab folder`),
+   then *Update driver* → *Browse my computer for drivers* → that folder. Install the
+   Turbo Pump package first (the USB bus half); a new *USB Serial Port* device then
+   appears and takes the USB Serial Interface package.
+3. A *USB Serial Port (COMn)* appears; ferroDAC finds the pump on its next discovery
+   pass (no restart needed).
+
+Since 1.0.2 the driver checks for this on Windows every 30 s during discovery
+(`check_windows_drivers`: SetupAPI + CfgMgr32 via ctypes, Edwards' vendor id only)
+and logs one WARNING per affected device with the steps above (problem code 28 =
+no driver installed), and an INFO line once it is resolved. The raw-USB path stays
+off on Windows: the COM port is the supported way in there.
 
 ## Hazards encoded in the driver
 

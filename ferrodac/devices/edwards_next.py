@@ -170,6 +170,27 @@ EXCEPTION_TEXT = {1: "illegal function", 2: "illegal data address",
 UDEV_HINT = ('give your user access to the pump\'s USB bridge, e.g. a udev rule '
              'SUBSYSTEM=="usb", ATTR{idVendor}=="25cd", MODE="0666"')
 
+# --- Windows: an attached Edwards device with no driver bound --------------------- #
+# Without the vendor's driver Windows shows the pump in Device Manager with a problem
+# code and no COM port appears, so discovery would stay silent forever. Edwards
+# publishes the driver on Windows Update (Microsoft Update Catalog: "Edwards Ltd -
+# Other hardware - Edwards nEXT Turbo Pump" + "Edwards USB Serial Interface"); a box
+# that cannot fetch drivers from Windows Update needs it installed by hand.
+PNP_CHECK_S = 30.0             # how often discovery asks Windows about driverless devices
+DRIVER_HINT = (
+    "Windows has no working driver for it, so no COM port appears and the pump cannot "
+    "be reached. Edwards publishes the driver on Windows Update: in Device Manager "
+    "right-click the device > Update driver > 'Search automatically' (needs internet "
+    "access), or download 'Edwards Ltd - Other hardware - Edwards nEXT Turbo Pump' and "
+    "'Edwards USB Serial Interface' from catalog.update.microsoft.com, extract the .cab "
+    "and point Update driver > 'Browse my computer' at that folder. A 'USB Serial Port "
+    "(COMn)' then appears and ferroDAC finds the pump on its next discovery pass.")
+PNP_PROBLEMS = {1: "not configured", 10: "device cannot start", 22: "disabled",
+                28: "no driver installed", 43: "reported a problem (code 43)",
+                52: "driver not signed / blocked"}
+_pnp_next = 0.0                # monotonic time of the next driver check
+_pnp_warned: set = set()       # instance ids already reported
+
 
 # =================================================================================== #
 #  Controller layer: no ferroDAC, no Qt. The wire protocol lives here.
@@ -640,6 +661,95 @@ def usb_candidates(skip_paths=()) -> list[Candidate]:
     return out
 
 
+def windows_driverless_devices() -> list:
+    """Present USB devices of Edwards' vendor id that Windows reports with a problem
+    code, as ``(instance id, code)`` — 28 is "no driver installed". Windows only
+    (SetupAPI + CfgMgr32 via ctypes); ``[]`` elsewhere or when the API is missing."""
+    if sys.platform != "win32":
+        return []
+    return _setupapi_problems(VID_EDWARDS)
+
+
+def _setupapi_problems(vid: int) -> list:
+    import ctypes
+    from ctypes import wintypes
+    windll = getattr(ctypes, "windll", None)
+    if windll is None:                                     # not a Windows interpreter
+        return []
+    setupapi, cfgmgr = windll.setupapi, windll.cfgmgr32
+
+    class DevInfo(ctypes.Structure):                       # SP_DEVINFO_DATA
+        _fields_ = [("cbSize", wintypes.DWORD), ("ClassGuid", ctypes.c_byte * 16),
+                    ("DevInst", wintypes.DWORD), ("Reserved", ctypes.c_void_p)]
+
+    setupapi.SetupDiGetClassDevsW.restype = ctypes.c_void_p
+    setupapi.SetupDiGetClassDevsW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR,
+                                              ctypes.c_void_p, wintypes.DWORD]
+    setupapi.SetupDiEnumDeviceInfo.argtypes = [ctypes.c_void_p, wintypes.DWORD,
+                                               ctypes.c_void_p]
+    setupapi.SetupDiGetDeviceInstanceIdW.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                                     wintypes.LPWSTR, wintypes.DWORD,
+                                                     ctypes.c_void_p]
+    setupapi.SetupDiDestroyDeviceInfoList.argtypes = [ctypes.c_void_p]
+    cfgmgr.CM_Get_DevNode_Status.argtypes = [ctypes.c_void_p, ctypes.c_void_p,
+                                             wintypes.DWORD, wintypes.ULONG]
+    digcf_present, digcf_allclasses = 0x2, 0x4
+    hdev = setupapi.SetupDiGetClassDevsW(None, "USB", None, digcf_present | digcf_allclasses)
+    if not hdev or hdev == ctypes.c_void_p(-1).value:
+        return []
+    out = []
+    try:
+        info = DevInfo()
+        info.cbSize = ctypes.sizeof(DevInfo)
+        buf = ctypes.create_unicode_buffer(512)
+        want = f"VID_{vid:04X}"
+        i = 0
+        while setupapi.SetupDiEnumDeviceInfo(hdev, i, ctypes.byref(info)):
+            i += 1
+            if not setupapi.SetupDiGetDeviceInstanceIdW(hdev, ctypes.byref(info), buf,
+                                                         512, None):
+                continue
+            iid = buf.value
+            if want not in iid.upper():
+                continue
+            status, problem = wintypes.ULONG(0), wintypes.ULONG(0)
+            if cfgmgr.CM_Get_DevNode_Status(ctypes.byref(status), ctypes.byref(problem),
+                                            info.DevInst, 0) == 0 and problem.value:
+                out.append((iid, int(problem.value)))
+    finally:
+        setupapi.SetupDiDestroyDeviceInfoList(hdev)
+    return out
+
+
+def check_windows_drivers(now: "float | None" = None) -> list:
+    """Windows: every PNP_CHECK_S, report (once per device) an attached Edwards USB
+    device that has no working driver, with what to install; and once when it is
+    resolved or unplugged. Returns the devices currently in that state."""
+    global _pnp_next
+    if sys.platform != "win32":
+        return []
+    now = time.monotonic() if now is None else now
+    if now < _pnp_next:
+        return [(iid, 0) for iid in sorted(_pnp_warned)]
+    _pnp_next = now + PNP_CHECK_S
+    try:
+        problems = windows_driverless_devices()
+    except Exception as exc:  # noqa: BLE001  # silent-ok: a diagnostic must never break discovery; it is retried every PNP_CHECK_S and logged at debug
+        log.debug("edwards_next: Windows driver check failed: %s", exc)
+        return []
+    current = {iid for iid, _code in problems}
+    for iid, code in problems:
+        if iid not in _pnp_warned:
+            _pnp_warned.add(iid)
+            log.warning("edwards_next: %s is attached but %s (Windows problem code %d: %s). %s",
+                        iid, "has no working driver", code,
+                        PNP_PROBLEMS.get(code, "see Device Manager"), DRIVER_HINT)
+    for iid in [i for i in _pnp_warned if i not in current]:
+        _pnp_warned.discard(iid)
+        log.info("edwards_next: %s now has a driver, or was unplugged", iid)
+    return list(problems)
+
+
 def probe(cand: Candidate) -> _Verdict:
     """Identify the pump at ``cand``: open, find the slave (1-3) answering a nEXT type
     string, read its identity, *close*. Never holds the port past the call."""
@@ -764,6 +874,7 @@ class EdwardsNextDevice(BaseDevice):
     # -- discovery -----------------------------------------------------------------
     @classmethod
     def discover(cls) -> list[Device]:
+        check_windows_drivers()                           # a driverless pump: say why
         ports = discovery_ports() if HAVE_SERIAL else []
         cands = serial_candidates(ports)
         tty_paths = {_location_path(getattr(p, "location", None)) for p in ports

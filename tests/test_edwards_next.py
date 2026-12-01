@@ -930,3 +930,85 @@ def test_driver_registers_and_exposes_no_sinks():
                                          PumpIdentity("nEXT-P1", serial=SERIAL_NO)))
     assert dev.describe().sinks == []
     assert {s.dtype for s in dev.describe().sources} == {"float", "bool"}
+
+
+# -- Windows: a pump attached without a driver (user report on 1.0.1) -------------------
+
+WIN_IID = "USB\\VID_25CD&PID_0010\\FT7K2L9Q"
+
+
+@pytest.fixture
+def win(env, monkeypatch):
+    """Windows, with a fake PnP enumerator: ``win["list"]`` is what it returns (or an
+    exception to raise), ``win["calls"]`` how often discovery consulted it."""
+    monkeypatch.setattr(mod, "sys", SimpleNamespace(platform="win32"))
+    monkeypatch.setattr(mod, "_pnp_next", 0.0)
+    monkeypatch.setattr(mod, "_pnp_warned", set())
+    state = {"list": [], "calls": 0}
+
+    def fake():
+        state["calls"] += 1
+        if isinstance(state["list"], Exception):
+            raise state["list"]
+        return list(state["list"])
+
+    monkeypatch.setattr(mod, "windows_driverless_devices", fake)
+    return state
+
+
+def test_a_driverless_pump_on_windows_is_reported_once_with_the_fix(win, env, caplog):
+    win["list"] = [(WIN_IID, 28)]
+    with caplog.at_level(logging.INFO, logger="devices.edwards_next"):
+        assert discover(env) == []                      # no COM port: nothing to probe
+        assert win["calls"] == 1
+        warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warns) == 1
+        assert WIN_IID in warns[0] and "no driver installed" in warns[0]
+        assert "catalog.update.microsoft.com" in warns[0]
+        assert "Edwards nEXT Turbo Pump" in warns[0] and "Update driver" in warns[0]
+        discover(env)                                   # inside the 30 s window: not asked
+        assert win["calls"] == 1
+        env.clock.advance(mod.PNP_CHECK_S + 1)
+        discover(env)                                   # asked again, not warned again
+        assert win["calls"] == 2
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 1
+        win["list"] = []                                # the driver got installed
+        env.clock.advance(mod.PNP_CHECK_S + 1)
+        assert discover(env) == []
+        infos = [r.getMessage() for r in caplog.records
+                 if r.levelno == logging.INFO and WIN_IID in r.getMessage()]
+        assert infos and "now has a driver" in infos[-1]
+        env.clock.advance(mod.PNP_CHECK_S + 1)
+        win["list"] = [(WIN_IID, 28)]                   # unplugged and back: warned again
+        discover(env)
+        assert len([r for r in caplog.records if r.levelno == logging.WARNING]) == 2
+
+
+def test_the_driver_check_is_off_elsewhere_and_a_failure_never_blocks_discovery(
+        env, monkeypatch, caplog):
+    calls = []
+    monkeypatch.setattr(mod, "_pnp_next", 0.0)
+    monkeypatch.setattr(mod, "_pnp_warned", set())
+    monkeypatch.setattr(mod, "windows_driverless_devices", lambda: calls.append(1) or [])
+    serial_pump(env, "COM5")
+    assert len(discover(env)) == 1
+    assert calls == []                                  # Linux: never consulted
+    monkeypatch.setattr(mod, "sys", SimpleNamespace(platform="win32"))
+
+    def boom():
+        raise OSError("SetupAPI unavailable")
+
+    monkeypatch.setattr(mod, "windows_driverless_devices", boom)
+    with caplog.at_level(logging.DEBUG, logger="devices.edwards_next"):
+        env.clock.advance(3600)
+        assert len(discover(env)) == 1                  # a pump with a driver still shows
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("driver check failed" in r.getMessage() for r in caplog.records)
+
+
+def test_windows_driverless_devices_is_inert_without_setupapi(monkeypatch):
+    monkeypatch.setattr(mod, "sys", SimpleNamespace(platform="win32"))
+    assert mod.windows_driverless_devices() == []       # no ctypes.windll here
+    monkeypatch.setattr(mod, "sys", SimpleNamespace(platform="linux"))
+    assert mod.windows_driverless_devices() == []
+    assert mod.check_windows_drivers() == []
