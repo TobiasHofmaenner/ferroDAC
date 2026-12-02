@@ -124,3 +124,58 @@ def test_campaign_dialog_offers_only_times_set_span_accepts(qapp):
         assert dlg.values() == (T0, T1)
     finally:
         dlg.deleteLater()
+
+
+def _hub_project(w, pid="hubB", version=4):
+    """A ☁ hub project B (not active) as the hub sync would materialise it."""
+    rec = {"id": pid, "name": "B on the hub", "version": version,
+           "span_t0": T0, "span_t1": 0.0}
+    return w._project_mgr.apply_hub_record(rec)
+
+
+def test_editing_a_non_active_hub_projects_span_publishes_that_project(
+        control_surface, monkeypatch):
+    """The edit goes up as B's own record (version bumped), so the next hub
+    snapshot does not revert it; the unrelated active project is not bumped."""
+    w, s = control_surface
+    b = _hub_project(w)
+    active = w._project_mgr.active
+    assert active.id != b.id
+    v_active = active.version
+    sent = []
+    monkeypatch.setattr(w.hub, "publish_project", sent.append)
+    s.dispatch("project.set_span", {"id": b.id, "t0": T0, "t1": T1})
+    assert [r["id"] for r in sent] == [b.id]
+    assert (sent[0]["span_t0"], sent[0]["span_t1"]) == (T0, T1)
+    assert sent[0]["version"] == 5 and active.version == v_active
+    # the hub echoes B at that version: the edit survives
+    w._project_mgr.apply_hub_record(dict(sent[0]))
+    assert w._project_mgr.get(b.id).span == (T0, T1)
+
+
+def test_campaign_dialog_and_rename_publish_a_non_active_hub_project(
+        qapp, make_window, monkeypatch):
+    from ferrodac.ui import app as app_mod
+    from ferrodac.ui import campaign
+    w = make_window()
+    b = _hub_project(w)
+    sent = []
+    monkeypatch.setattr(w.hub, "publish_project", sent.append)
+
+    class _Dlg:
+        def __init__(self, *a, **kw):
+            pass
+
+        def exec(self):
+            return True
+
+        def values(self):
+            return (T0, T1)
+    monkeypatch.setattr(campaign, "CampaignDialog", _Dlg)
+    w._navigator_edit("edit_span", {"id": b.id})
+    assert [r["id"] for r in sent] == [b.id] and sent[0]["span_t1"] == T1
+    monkeypatch.setattr(app_mod.QInputDialog, "getText",
+                        staticmethod(lambda *a, **kw: ("B renamed", True)))
+    w._navigator_edit("rename_project", {"id": b.id})
+    assert [r["id"] for r in sent] == [b.id, b.id] and sent[1]["name"] == "B renamed"
+    assert sent[1]["version"] > sent[0]["version"]

@@ -1980,8 +1980,8 @@ class MainWindow(QMainWindow):
         if not p.set_span(t0, t1):
             return
         self._update_project_title()               # title + navigator + ribbon band
+        self._republish_if_hub(p)                  # THIS project, active or not
         if mgr.active is not None and mgr.active.id == p.id:
-            self._republish_active_if_hub()
             self._land_on_campaign(p)
 
     def _add_project(self) -> None:
@@ -2113,6 +2113,14 @@ class MainWindow(QMainWindow):
         """A local edit to a hub project — bump its version and push the record up."""
         p = self._project_mgr.active
         if getattr(p, "is_hub", False):
+            self.hub.publish_project(p.bump())
+
+    def _republish_if_hub(self, p) -> None:
+        """A local edit to project ``p`` (active or not): when it is a hub project,
+        bump its version and push THAT record up. Without it an edit to a
+        non-active hub project stays in its hub_cache folder and the next hub
+        snapshot (same version) silently reverts it."""
+        if p is not None and getattr(p, "is_hub", False):
             self.hub.publish_project(p.bump())
 
     def _clone_hub_project(self, pid: str) -> None:
@@ -2331,7 +2339,7 @@ class MainWindow(QMainWindow):
                                             text=proj.name)
             if ok and proj.rename(name):
                 self._update_project_title()           # title + refresh
-                self._republish_active_if_hub()
+                self._republish_if_hub(proj)           # the renamed one, active or not
             return
         if verb == "edit_span":
             self._edit_campaign(pay.get("id"))

@@ -1230,7 +1230,7 @@ def build_control_surface(app) -> ControlSurface:
         if not proj.set_span(t0, t1):
             raise ControlError("project.set_span: not a time")
         app._update_project_title()               # title + navigator show the span
-        app._republish_active_if_hub()
+        app._republish_if_hub(proj)               # THIS project (not the active one)
         return _project_dict(proj)
     s.register("project.set_span", gui(_project_set_span),
                description="Set a project's campaign span — WHEN its measurements "
