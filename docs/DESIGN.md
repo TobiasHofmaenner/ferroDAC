@@ -1335,7 +1335,13 @@ four-lens review):**
   covers its time — equal to the current sample for live tags, and right for tags and
   procedure results placed in the past. Fixing a forgotten switch means dragging one
   span edge. One stamping function serves `add()` and device-emitted tags (which keep
-  their project-less filing). A deleted sample clears the chooser.
+  their project-less filing). A deleted sample clears the chooser. **The current
+  sample is per machine** (two setups on one hub mount different samples): a span
+  tag carries its machine's `origin_id` (`ferrodac@<hostname>`, the SampleStore's
+  id), and the chooser, the stamping resolver and `close_current` read and edit only
+  that machine's spans (a span without an origin, from before the rule, counts as
+  this machine's). A peer's spans stay in the catalog as data. A deleted sample
+  closes only this machine's own span, so every span has one writer.
 - **Typed membership refs on tags**, stored in exactly one place each: `Marker.projects`
   stays authoritative for the project dimension (old peers edit it); `Marker.refs`
   holds only non-project refs and never contains `project:`; on disk and on the wire

@@ -1762,7 +1762,8 @@ def _register_sample_verbs(s: ControlSurface, app, gui) -> None:
         sid = app.current_sample()
         return {"id": sid, "name": store.name_of(sid) if sid else None}
     s.query("sample.current", gui(_current),
-            description="The sample mounted now (from the 'sample' span tags).",
+            description="The sample mounted now on THIS machine (from its 'sample' "
+                        "span tags; each setup on a hub mounts its own).",
             returns="{id|null, name|null}")
 
     def _set_current(p):

@@ -11,7 +11,10 @@ Data is pinned to a sample by a ``sample:<id>`` ref on tags, never by re-keying 
 store. **Membership is a time span**: choosing sample X as the current sample opens
 a region tag of kind ``sample`` carrying ``sample:X`` (and closes the previous one);
 :func:`current_sample_at` answers "which sample was mounted at t" from those spans,
-which is what ``MarkerModel.stamp_membership`` stamps new tags with. Deleting a
+which is what ``MarkerModel.stamp_membership`` stamps new tags with. The current
+sample is per machine: a span tag carries its machine's ``origin_id`` and the
+span helpers take an ``origin`` so one setup's chooser never closes another's
+span. Deleting a
 sample never rewrites the tags that reference it: :meth:`SampleStore.name_of` shows
 such a ref as "(deleted sample)".
 
@@ -365,42 +368,70 @@ def _sample_of(m) -> "str | None":
     return None
 
 
-def sample_spans(markers) -> list:
-    """The live ``sample`` region tags that carry a sample ref, by start time."""
+def _of_origin(m, origin: "str | None") -> bool:
+    """Whether span tag ``m`` belongs to machine ``origin`` (None = any machine).
+    A span with no origin_id (made before spans carried one) counts as this
+    machine's, so a span opened by an older build still closes and still stamps."""
+    if origin is None:
+        return True
+    mo = getattr(m, "origin_id", "") or ""
+    return mo == origin or mo == ""
+
+
+def sample_spans(markers, origin: "str | None" = None) -> list:
+    """The live ``sample`` region tags that carry a sample ref, by start time.
+    ``origin`` keeps only one machine's spans (see :func:`_of_origin`); None
+    lists every machine's (the lab-wide record, for display and filtering)."""
     return sorted((m for m in _markers_of(markers)
-                   if m.kind == SAMPLE_KIND and not m.deleted and _sample_of(m)),
+                   if m.kind == SAMPLE_KIND and not m.deleted and _sample_of(m)
+                   and _of_origin(m, origin)),
                   key=lambda m: m.t)
 
 
-def current_sample_at(markers, t: float) -> "str | None":
-    """The sample mounted at ``t``: the sample ref of the ``sample`` region tag
-    whose ``[t, t_end]`` covers ``t`` (an open end = still mounted). Where spans
-    overlap (a switch instant, or a span edited to overlap) the one that started
-    LAST wins. None when no span covers ``t``."""
+def current_span_at(markers, t: float, origin: "str | None" = None) -> Any:
+    """The ``sample`` region tag of machine ``origin`` whose ``[t, t_end]`` covers
+    ``t`` (an open end = still mounted), or None. Where spans overlap (a switch
+    instant, or a span edited to overlap) the one that started LAST wins."""
     best = None
-    for m in sample_spans(markers):
+    for m in sample_spans(markers, origin):
         if m.t <= t and (m.t_end is None or t <= m.t_end):
             if best is None or m.t >= best.t:
                 best = m
+    return best
+
+
+def current_sample_at(markers, t: float, origin: "str | None" = None) -> "str | None":
+    """The sample mounted at ``t`` on machine ``origin``: the sample ref of
+    :func:`current_span_at`. None when no span covers ``t``.
+
+    The current sample is PER MACHINE (each setup mounts its own sample; the span
+    tags sync through the hub as data): the app passes its own origin id
+    (``ferrodac@<hostname>``, the SampleStore's ``origin_id``) so a peer's
+    mounted sample never becomes this machine's, nor stamps its tags."""
+    best = current_span_at(markers, t, origin)
     return _sample_of(best) if best is not None else None
 
 
-def close_current(markers, t: float) -> list:
-    """Close every OPEN sample span that started at or before ``t`` by setting its
-    end to ``t`` (a local edit through ``markers.update``). Returns their ids."""
+def close_current(markers, t: float, origin: str = "") -> list:
+    """Close every OPEN sample span of machine ``origin`` that started at or before
+    ``t`` by setting its end to ``t`` (a local edit through ``markers.update``).
+    Never touches another machine's span (with the default ``origin`` "" only
+    spans without an origin qualify). Returns their ids."""
     closed = []
-    for m in sample_spans(markers):
+    for m in sample_spans(markers, origin):
         if m.t_end is None and m.t <= t:
             markers.update(m.id, t_end=float(t))
             closed.append(m.id)
     return closed
 
 
-def open_current(markers, sample_id: str, t: float, *, name: str = "") -> str:
-    """Make ``sample_id`` the current sample from ``t``: close the open span(s)
-    (:func:`close_current`), then add an open region tag of kind ``sample``,
-    labelled with the sample's ``name``, carrying ``sample:<id>``. Returns the new
-    tag's id. ``markers`` is the MarkerModel (``add``/``update``/``all``)."""
-    close_current(markers, t)
+def open_current(markers, sample_id: str, t: float, *, name: str = "",
+                 origin: str = "") -> str:
+    """Make ``sample_id`` machine ``origin``'s current sample from ``t``: close its
+    open span(s) (:func:`close_current`), then add an open region tag of kind
+    ``sample``, labelled with the sample's ``name``, carrying ``sample:<id>`` and
+    ``origin_id=origin``. Returns the new tag's id. ``markers`` is the
+    MarkerModel (``add``/``update``/``all``)."""
+    close_current(markers, t, origin)
     return markers.add(float(t), name or f"sample {sample_id[:8]}", kind=SAMPLE_KIND,
-                       refs=[make_ref(REF_SAMPLE, sample_id)])
+                       refs=[make_ref(REF_SAMPLE, sample_id)], origin_id=origin)

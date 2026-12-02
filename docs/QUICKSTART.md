@@ -138,7 +138,10 @@ The **Sample:** chooser at the top of the Events dock says which sample is mount
 previous one; **none** ends it. Every tag made while a span is open (by you, a
 device or a procedure) carries that sample, and a tag placed in the past gets the
 sample whose span covered that time. The Workspace tree marks the current sample,
-and right-clicking a sample there can make it current too.
+and right-clicking a sample there can make it current too. The current sample is
+**per machine**: on a shared hub every setup mounts its own, so choosing a sample
+here never ends the span another setup opened (their spans still show on the
+charts, and still filter, as lab data).
 
 To look at one sample's tags, open **Filters** in the Events dock, set *Group by*
 to **Sample** and untick the others; **No sample** is the group of tags made with

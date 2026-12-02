@@ -254,3 +254,56 @@ def test_store_reports_a_failed_save(tmp_path):
     (tmp_path / "blocked").write_text("not a directory")
     assert store.save() is False
     assert calls == [str(path)]
+
+
+# -- the current sample is PER MACHINE (spans carry their machine's origin_id) --------
+def _sync(*models):
+    """Exchange every tag between MarkerModels the way the hub does: each record is
+    copied (dict round trip) and merged LWW with ``upsert``."""
+    from ferrodac.core.tag import marker_from_dict, marker_to_dict
+    for src in models:
+        for dst in models:
+            if dst is not src:
+                for m in list(src._markers.values()):
+                    dst.upsert(marker_from_dict(marker_to_dict(m)))
+
+
+def test_a_peers_chooser_never_unmounts_this_machines_sample(qapp):
+    from ferrodac.core.markers import MarkerModel
+    oa, ob = "ferrodac@a", "ferrodac@b"
+    a, b = MarkerModel(), MarkerModel()
+    a.set_sample_resolver(lambda t: current_sample_at(a, t, oa))
+    b.set_sample_resolver(lambda t: current_sample_at(b, t, ob))
+    span_x = open_current(a, "X", 100.0, name="x", origin=oa)
+    assert a.get(span_x).origin_id == oa
+    _sync(a, b)
+    assert current_sample_at(b, 150.0, ob) is None          # A's mount is not B's
+    assert current_sample_at(b, 150.0) == "X"                # …but it is lab data
+    span_y = open_current(b, "Y", 200.0, name="y", origin=ob)
+    _sync(a, b)
+    assert a.get(span_x).t_end is None and b.get(span_x).t_end is None
+    assert b.get(span_y).origin_id == ob
+    assert current_sample_at(a, 300.0, oa) == "X"
+    assert current_sample_at(b, 300.0, ob) == "Y"
+    assert a.get(a.add(300.0, "note on A")).refs == ["sample:X"]
+    assert b.get(b.add(300.0, "note on B")).refs == ["sample:Y"]
+    assert close_current(b, 400.0, ob) == [span_y]            # B chooses "none"
+    _sync(a, b)
+    assert a.get(span_x).t_end is None and current_sample_at(a, 500.0, oa) == "X"
+    assert [m.id for m in sample_spans(a, oa)] == [span_x]
+    assert {m.id for m in sample_spans(a)} == {span_x, span_y}
+
+
+def test_a_span_without_an_origin_counts_as_this_machines(qapp):
+    """Spans made before spans carried an origin keep working: they are read,
+    closed and stamped as this machine's."""
+    from ferrodac.core.markers import MarkerModel
+    m = MarkerModel()
+    legacy = open_current(m, "old", 10.0)                    # origin_id ""
+    assert m.get(legacy).origin_id == ""
+    assert current_sample_at(m, 20.0, "ferrodac@here") == "old"
+    assert close_current(m, 30.0, "ferrodac@here") == [legacy]
+    peer = m.add(40.0, "peer span", kind="sample", refs=["sample:p"],
+                 origin_id="ferrodac@peer")
+    assert close_current(m, 50.0, "ferrodac@here") == []      # never a peer's span
+    assert m.get(peer).t_end is None
