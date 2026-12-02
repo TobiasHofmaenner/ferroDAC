@@ -1354,6 +1354,11 @@ four-lens review):**
   `core/tag.py` + `net/convert.py`, stamping in `MarkerModel.stamp_membership`; pinned
   rules in `tests/test_record_rules.py`. The navigator section, chooser and Events
   name provider are the UI package.
+- *UI built (2026-12-02):* `ui/samples.py` (`SampleDialog`, the "Sample:"
+  `SampleChooser` in the Events dock, `set_current`), the navigator *Samples*
+  section, `names_provider(axis)` in the Events filters, the samples.json load
+  notice, and the `sample.*` control verbs; tests in `tests/test_samples_ui.py` and
+  `tests/test_appcontrol_verbs_samples.py`; user guide in QUICKSTART §8.
 
 ### 18.3 Architectural guardrails (so neither gets blocked)
 
