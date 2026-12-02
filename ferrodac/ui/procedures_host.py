@@ -49,6 +49,7 @@ from ..core.tag import (ORIGIN_PROCEDURE, SEVERITIES, Marker, color_for, is_mova
 from ..procedures import (Cancelled, InstanceSpec, ProcedureError, ProcedureRunner,
                           Status, contract, loader)
 from ..procedures._files import atomic_write, sha256_file
+from .docwrite import replace_retrying
 from .tasks import GuiTimeout
 
 log = logging.getLogger("ferrodac.procedures")
@@ -1195,7 +1196,7 @@ class ProcedureHost(QObject):
                 src = files[0]["abspath"]
                 try:
                     if os.path.abspath(src) != os.path.abspath(job.dest_path):
-                        os.replace(src, job.dest_path)
+                        replace_retrying(src, job.dest_path)   # Windows: held open
                     box["value"] = job.dest_path
                 except OSError as exc:
                     box["error"] = f"the plot could not be saved: {exc}"

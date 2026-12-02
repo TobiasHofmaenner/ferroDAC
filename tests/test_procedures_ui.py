@@ -696,6 +696,31 @@ def test_report_not_placed_shows_on_the_card_and_in_the_outcomes(qapp, make_wind
     assert "incomplete data" not in card.status.text()
 
 
+def test_plot_replace_is_retried_while_windows_holds_the_png(tmp_path, monkeypatch):
+    from ferrodac.ui import docwrite
+    src, dst = tmp_path / "a.png", tmp_path / "plot.png"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    real = os.replace
+    fails = [2]
+
+    def flaky(a, b):
+        if fails[0]:
+            fails[0] -= 1
+            raise PermissionError(32, "in use")
+        real(a, b)
+    monkeypatch.setattr(docwrite.os, "replace", flaky)
+    monkeypatch.setattr(docwrite, "REPLACE_PAUSE_S", 0.0)
+    docwrite.replace_retrying(str(src), str(dst))
+    assert dst.read_bytes() == b"new"
+    fails[0] = 99
+    src.write_bytes(b"newer")
+    with pytest.raises(PermissionError):
+        docwrite.replace_retrying(str(src), str(dst))
+    from ferrodac.ui import procedures_host
+    assert procedures_host.replace_retrying is docwrite.replace_retrying
+
+
 # -- the doc write service: never the file under an open editor ----------------------
 class _FakeView:
     """A DocView stand-in: ``replies`` are what ``current_text`` answers, one per
