@@ -822,8 +822,12 @@ fix is one field: **a project owns a campaign span** `[t0, t1]`. `t0` is set whe
 project is created; `t1` stays open while the campaign runs and is closed by the user
 (the Campaign dialog, or `project.set_span` on the control surface). The span travels
 in the hub record (`span_t0` / `span_t1`, 0 = unset; a record without a span — an
-older hub re-echoing the project — leaves the local span alone). Consequences, in the
-order they land:
+older hub re-echoing the project — leaves the local span alone). A span value is a
+time only when it is finite epoch seconds in 1e8..32503680000 (the year 3000, the
+Windows `localtime` limit): `set_span`, the verb, the dialog and `apply_record`
+refuse anything else (inf, 1e20, a millisecond stamp) before it is stored, the
+reader maps a bad stored value to unset, and `span_text` never raises. Consequences,
+in the order they land:
 
 - **Landing.** Switching to a *finished* campaign parks the shared clock on its span
   and frames the charts; an open one leaves the clock live. The title, the workspace
@@ -1312,16 +1316,24 @@ four-lens review):**
   **pinned by table-driven tests** (MarkerModel upsert / upsert_local / remove,
   Hub.publish_tag / delete_tag, HubTagSync against a fake stub, apply_hub_record's
   tombstone rule). The hub loader becomes **rollback-safe**: it parses every entry
-  with `ignore_unknown_fields`, keeps unreadable entries verbatim, never flushes after
-  a partial load, and copies `tags.json` once to `tags.json.pre-refs` at its first
-  start on the new version — so a hub rolled back after refs exist does not truncate
-  the table.
+  with `ignore_unknown_fields`, keeps unreadable entries verbatim, sets an unreadable
+  document aside to `.corrupt-<stamp>` and starts empty (never flushes over one it
+  could not move), fsyncs every flush, and copies `tags.json` once to
+  `tags.json.pre-refs` at its first start on the new version — so a hub rolled back
+  after refs exist does not truncate the table. No copy is ever taken of a file that
+  already holds `refs` or the procedure origin (a first start with no file, then a
+  later one): that copy is no pre-upgrade file, so the hub logs it and the README's
+  `jq` strip applies.
 - **The Sample record** mirrors **Tags**, not Projects (durable lab-wide catalog,
   auto-published with tombstones on connect, snapshot-then-live watch): `id` (uuid
   hex, validated with `is_safe_id` on the hub), `name`, `description`, `parents` (ids,
   the lineage DAG; cycle-safe traversal, a local cycle check on edit, deletes never
   rewrite referencing tags — a dangling ref shows as "(deleted sample)"), `fields`
-  (free key/value), `created`, `modified`, `origin_id`, `version`, `deleted`. Proto
+  (free key/value), `created`, `modified`, `origin_id`, `version`, `deleted`. A
+  tombstone is the full record with `deleted` set (parents, fields and description
+  kept) on every path: clients send it through PublishSample, and the hub's Delete
+  path copies the record it holds — a bare tombstone would cut the lineage of the
+  deleted sample's descendants on every machine. Proto
   `Sample` + `service Samples` (Publish/Delete/Watch); persisted in `<data
   root>/samples.json` through the durable helper and on the hub through the record
   table. A navigator *Samples* section with add / rename / describe / set parents.
@@ -1331,7 +1343,13 @@ four-lens review):**
   covers its time — equal to the current sample for live tags, and right for tags and
   procedure results placed in the past. Fixing a forgotten switch means dragging one
   span edge. One stamping function serves `add()` and device-emitted tags (which keep
-  their project-less filing). A deleted sample clears the chooser.
+  their project-less filing). A deleted sample clears the chooser. **The current
+  sample is per machine** (two setups on one hub mount different samples): a span
+  tag carries its machine's `origin_id` (`ferrodac@<hostname>`, the SampleStore's
+  id), and the chooser, the stamping resolver and `close_current` read and edit only
+  that machine's spans (a span without an origin, from before the rule, counts as
+  this machine's). A peer's spans stay in the catalog as data. A deleted sample
+  closes only this machine's own span, so every span has one writer.
 - **Typed membership refs on tags**, stored in exactly one place each: `Marker.projects`
   stays authoritative for the project dimension (old peers edit it); `Marker.refs`
   holds only non-project refs and never contains `project:`; on disk and on the wire
@@ -1348,7 +1366,11 @@ four-lens review):**
 - Importers, cross-lab aggregation and the lifecycle view stay future work.
 - *Built (records + samples core, 2026-12-02):* `core/recordkind.py` (`accepts`,
   `DurableJson`), `net/records.py` (`RecordSync`; `net/tags.py`, `net/projects.py`,
-  `net/samples.py` are thin users), `server/hub/records.py` (`JsonRecordTable`, tags +
+  `net/samples.py` are thin users; "connected" is said after the first successful
+  RPC or watch message, and against an older hub without the channel —
+  UNIMPLEMENTED — it says once "this hub has no <kind> channel; upgrade the hub"
+  and parks until stop, keeping its pending records, instead of reconnecting every
+  2 s), `server/hub/records.py` (`JsonRecordTable`, tags +
   samples; rollback note in `server/README.md`), `core/samples.py` (`Sample`,
   `SampleStore`, `current_sample_at` / `open_current` / `close_current`), refs in
   `core/tag.py` + `net/convert.py`, stamping in `MarkerModel.stamp_membership`; pinned

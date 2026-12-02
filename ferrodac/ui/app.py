@@ -1715,7 +1715,8 @@ class MainWindow(QMainWindow):
         self._sample_save_timer.timeout.connect(self._save_samples)
         store.add_listener(lambda _s, _local: self._sample_save_timer.start())
         markers = self.dashboard.markers
-        markers.set_sample_resolver(lambda t: current_sample_at(markers, t))
+        origin = store.origin_id                     # the current sample is PER MACHINE
+        markers.set_sample_resolver(lambda t: current_sample_at(markers, t, origin))
         self.hub.set_samples(store)
 
     def _save_samples(self) -> None:
@@ -1741,8 +1742,8 @@ class MainWindow(QMainWindow):
     def _setup_sample_ui(self) -> None:
         """The sample UI (DESIGN §18.2): the "Sample:" chooser in the Events dock,
         the navigator's Samples section and its verbs, and the Events filter's
-        sample names. Runs once the navigator exists. A deleted sample that is
-        mounted now is unmounted (its span closed), whoever deleted it."""
+        sample names. Runs once the navigator exists. A deleted sample mounted on
+        this machine is unmounted (its span closed; see _on_sample_record)."""
         from .samples import SampleChooser
         store = self.samples
         self._sample_ui_timer = QTimer(self)          # coalesce a burst (a hub snapshot)
@@ -1765,12 +1766,25 @@ class MainWindow(QMainWindow):
         a.clear_current_sample = lambda: self.set_current_sample(None)
         self.navigator.refresh()
 
-    def _on_sample_record(self, s, _local: bool) -> None:
-        """Every sample change (local or a peer's): unmount a deleted current
-        sample, then refresh the sample views (coalesced)."""
-        if s.deleted and self.current_sample() == s.id:
-            from ..core.samples import close_current
-            close_current(self.dashboard.markers, time.time())
+    def _on_sample_record(self, s, local: bool) -> None:
+        """Every sample change (local or a peer's): unmount a deleted sample that
+        THIS machine has mounted, then refresh the sample views (coalesced).
+
+        Only this machine's own span is ever closed (spans are per machine), so
+        each span has one writer and no two machines race to close it with their
+        own t_end. A peer's tombstone closes a legacy span (one with no origin_id,
+        shared by every machine) only on the machine that deleted the sample:
+        the others receive that edit through tag sync."""
+        if s.deleted:
+            from ..core.samples import close_current, current_span_at
+            from ..core.tag import REF_SAMPLE, ref_ids
+            markers = self.dashboard.markers
+            origin = self.samples.origin_id
+            now = time.time()
+            span = current_span_at(markers, now, origin)
+            if (span is not None and s.id in ref_ids(span, REF_SAMPLE)
+                    and (local or span.origin_id == origin)):
+                close_current(markers, now, origin)
         timer = getattr(self, "_sample_ui_timer", None)
         if timer is not None:
             timer.start()
@@ -1780,9 +1794,12 @@ class MainWindow(QMainWindow):
         self.events_panel.refresh_names()
 
     def current_sample(self) -> "str | None":
-        """The sample mounted now (from the ``sample`` span tags), or None."""
+        """The sample mounted now ON THIS MACHINE (from its ``sample`` span tags;
+        a peer's spans are data, not this setup's mount), or None."""
         from ..core.samples import current_sample_at
-        return current_sample_at(self.dashboard.markers, time.time())
+        store = getattr(self, "samples", None)
+        origin = store.origin_id if store is not None else None
+        return current_sample_at(self.dashboard.markers, time.time(), origin)
 
     def set_current_sample(self, sid: "str | None") -> "str | None":
         """Mount ``sid`` now (None = unmount): opens/closes the ``sample`` span
@@ -1963,8 +1980,8 @@ class MainWindow(QMainWindow):
         if not p.set_span(t0, t1):
             return
         self._update_project_title()               # title + navigator + ribbon band
+        self._republish_if_hub(p)                  # THIS project, active or not
         if mgr.active is not None and mgr.active.id == p.id:
-            self._republish_active_if_hub()
             self._land_on_campaign(p)
 
     def _add_project(self) -> None:
@@ -2096,6 +2113,14 @@ class MainWindow(QMainWindow):
         """A local edit to a hub project — bump its version and push the record up."""
         p = self._project_mgr.active
         if getattr(p, "is_hub", False):
+            self.hub.publish_project(p.bump())
+
+    def _republish_if_hub(self, p) -> None:
+        """A local edit to project ``p`` (active or not): when it is a hub project,
+        bump its version and push THAT record up. Without it an edit to a
+        non-active hub project stays in its hub_cache folder and the next hub
+        snapshot (same version) silently reverts it."""
+        if p is not None and getattr(p, "is_hub", False):
             self.hub.publish_project(p.bump())
 
     def _clone_hub_project(self, pid: str) -> None:
@@ -2314,7 +2339,7 @@ class MainWindow(QMainWindow):
                                             text=proj.name)
             if ok and proj.rename(name):
                 self._update_project_title()           # title + refresh
-                self._republish_active_if_hub()
+                self._republish_if_hub(proj)           # the renamed one, active or not
             return
         if verb == "edit_span":
             self._edit_campaign(pay.get("id"))

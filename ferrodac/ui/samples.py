@@ -53,16 +53,27 @@ def set_current(markers, store, sid: "str | None", t: "float | None" = None) -> 
     current one when ``sid`` is None. Choosing the sample that is already current
     changes nothing. Returns the id of the span tag opened, or None.
 
+    The spans are this machine's: ``store.origin_id`` (``ferrodac@<hostname>``)
+    is stamped on the span tag opened and only spans of that origin (or of none)
+    are read or closed, so a peer's chooser never unmounts this machine's sample.
+
     Raises ValueError for an id that is not a live sample in ``store``."""
     t = time.time() if t is None else float(t)
+    origin = machine_origin(store)
     if sid is None:
-        close_current(markers, t)
+        close_current(markers, t, origin)
         return None
     if store.get(sid) is None:
         raise ValueError(f"no sample {sid!r}")
-    if current_sample_at(markers, t) == sid:
+    if current_sample_at(markers, t, origin) == sid:
         return None
-    return open_current(markers, sid, t, name=store.name_of(sid))
+    return open_current(markers, sid, t, name=store.name_of(sid), origin=origin)
+
+
+def machine_origin(store) -> str:
+    """This machine's id on its sample span tags: the SampleStore's ``origin_id``
+    (``ferrodac@<hostname>``), "" for a store without one."""
+    return str(getattr(store, "origin_id", "") or "")
 
 
 def lineage_text(store, sid: str, limit: int = 4) -> str:
@@ -316,7 +327,7 @@ class SampleChooser(QWidget):
             self.refresh()
 
     def refresh(self) -> None:
-        cur = current_sample_at(self.markers, self._now())
+        cur = current_sample_at(self.markers, self._now(), machine_origin(self.store))
         items = [(NONE_TEXT, "")]
         items += [(s.name or s.id[:8], s.id) for s in self.store.visible()]
         if cur and all(cur != sid for _n, sid in items):

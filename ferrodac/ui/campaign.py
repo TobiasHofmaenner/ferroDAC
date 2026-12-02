@@ -23,7 +23,7 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
 )
 
-from ..core.projects import span_text
+from ..core.projects import SPAN_MAX, SPAN_MIN, span_text
 
 _FMT = "yyyy-MM-dd HH:mm"
 
@@ -57,6 +57,8 @@ class CampaignDialog(QDialog):
         for e in (self._start, self._end):
             e.setCalendarPopup(True)
             e.setDisplayFormat(_FMT)
+            # only times Project.set_span accepts (core.projects.span_time)
+            e.setDateTimeRange(_qdt(SPAN_MIN), _qdt(SPAN_MAX))
         self._open = QCheckBox("Still measuring (no end yet)")
         self._open.setChecked(t1 is None)
         self._end.setEnabled(t1 is not None)

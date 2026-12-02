@@ -1212,16 +1212,25 @@ def build_control_surface(app) -> ControlSurface:
     def _project_set_span(p):
         if "t0" not in p:
             raise ControlError("project.set_span needs 't0' (unix seconds)")
+        from ..core.projects import SPAN_MAX, SPAN_MIN, span_time
         proj = _target_project(app, p)
-        try:
-            t0 = float(p["t0"])
-            t1 = float(p["t1"]) if p.get("t1") else None
-        except (TypeError, ValueError) as exc:
-            raise ControlError(f"project.set_span: not a time: {exc}") from exc
+        # validated BEFORE anything is saved: a value that is not an epoch time in
+        # seconds (inf, 1e20, a millisecond timestamp) is refused, never stored
+        rng = f"finite unix seconds between {SPAN_MIN:.0f} and {SPAN_MAX:.0f}"
+        t0 = span_time(p["t0"])
+        if t0 is None:
+            raise ControlError(f"project.set_span: 't0' is not a time ({rng}): "
+                               f"{p['t0']!r}")
+        t1 = None
+        if p.get("t1"):
+            t1 = span_time(p["t1"])
+            if t1 is None:
+                raise ControlError(f"project.set_span: 't1' is not a time ({rng}): "
+                                   f"{p['t1']!r}")
         if not proj.set_span(t0, t1):
-            raise ControlError("project.set_span: 't0' is not a time")
+            raise ControlError("project.set_span: not a time")
         app._update_project_title()               # title + navigator show the span
-        app._republish_active_if_hub()
+        app._republish_if_hub(proj)               # THIS project (not the active one)
         return _project_dict(proj)
     s.register("project.set_span", gui(_project_set_span),
                description="Set a project's campaign span — WHEN its measurements "
@@ -1762,7 +1771,8 @@ def _register_sample_verbs(s: ControlSurface, app, gui) -> None:
         sid = app.current_sample()
         return {"id": sid, "name": store.name_of(sid) if sid else None}
     s.query("sample.current", gui(_current),
-            description="The sample mounted now (from the 'sample' span tags).",
+            description="The sample mounted now on THIS machine (from its 'sample' "
+                        "span tags; each setup on a hub mounts its own).",
             returns="{id|null, name|null}")
 
     def _set_current(p):

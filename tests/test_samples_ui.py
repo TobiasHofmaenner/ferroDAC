@@ -115,6 +115,53 @@ def test_deleting_the_current_sample_unmounts_it(qapp, make_window):
     assert w.sample_chooser.combo.count() == 1               # only "none" is left
 
 
+def test_spans_carry_this_machines_origin_and_ignore_a_peers(qapp, make_window):
+    """The current sample is per machine: the chooser's span carries this machine's
+    origin id, and a peer's open span is neither this machine's current sample nor
+    closed by its chooser."""
+    w = make_window()
+    markers, store = w.dashboard.markers, w.samples
+    mine = store.origin_id
+    assert mine.startswith("ferrodac@")
+    a, x = store.create("Mine"), store.create("Theirs")
+    peer = markers.add(time.time() - 100, "Theirs", kind="sample",
+                       refs=[f"sample:{x.id}"], origin_id="ferrodac@peer")
+    assert w.current_sample() is None and w.sample_chooser.current() is None
+    w.sample_chooser.choose(a.id)
+    (own,) = [m for m in _spans(w) if m.id != peer]
+    assert own.origin_id == mine and w.current_sample() == a.id
+    assert markers.get(markers.add(time.time(), "n")).refs == [f"sample:{a.id}"]
+    w.sample_chooser.combo.activated.emit(0)                 # "none"
+    assert markers.get(peer).t_end is None and own.t_end is not None
+
+
+def test_a_peers_tombstone_closes_only_this_machines_own_span(qapp, make_window):
+    """A sample deleted elsewhere unmounts it here only when this machine's OWN
+    span holds it (one writer per span); a legacy span without an origin is left
+    to the deleting machine, whose close arrives through tag sync."""
+    from ferrodac.core.samples import Sample
+    from ferrodac.ui.samples import set_current
+    w = make_window()
+    markers, store = w.dashboard.markers, w.samples
+    a = store.create("A")
+    set_current(markers, store, a.id, time.time() - 10)
+    (own,) = _spans(w)
+    peer_tomb = Sample(a.id, "A", version=store.raw(a.id).version + 1, deleted=True,
+                       origin_id="ferrodac@peer")
+    assert store.upsert(peer_tomb)
+    assert markers.get(own.id).t_end is not None             # own span: closed here
+    b = store.create("B")
+    legacy = markers.add(time.time() - 5, "B", kind="sample", refs=[f"sample:{b.id}"])
+    assert w.current_sample() == b.id
+    store.upsert(Sample(b.id, "B", version=store.raw(b.id).version + 1, deleted=True,
+                        origin_id="ferrodac@peer"))
+    assert markers.get(legacy).t_end is None                 # a peer's delete: left alone
+    c = store.create("C")
+    legacy_c = markers.add(time.time() - 1, "C", kind="sample", refs=[f"sample:{c.id}"])
+    store.remove(c.id)                                       # deleted HERE: closed
+    assert markers.get(legacy_c).t_end is not None
+
+
 def test_set_current_refuses_a_sample_that_is_not_live(qapp, make_window):
     from ferrodac.ui.samples import set_current
     w = make_window()

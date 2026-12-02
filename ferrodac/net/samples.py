@@ -27,12 +27,13 @@ rpc: Any = _rpc
 
 
 def _publish(stub, wire):
+    """PublishSample — for live records AND tombstones. A sample tombstone travels
+    as the full record (parents, fields, description) so the hub stores exactly
+    what the deleting machine stored; DeleteSample carries only id/version/origin
+    and would leave the hub to rebuild the record (and a hub that never saw the
+    live sample could not). The lineage of the deleted sample's descendants
+    depends on its parents surviving the delete (§18.2)."""
     return stub.PublishSample(pb.PublishSampleRequest(sample=wire))
-
-
-def _delete(stub, wire):
-    return stub.DeleteSample(pb.DeleteSampleRequest(
-        id=wire.id, version=wire.version, origin_id=wire.origin_id))
 
 
 async def _watch(stub):
@@ -48,7 +49,7 @@ class HubSampleSync(RecordSync):
                  on_sample=None, on_state=None):
         super().__init__(
             addr, agent_id=agent_id, stub_factory=rpc.SamplesStub,
-            publish_rpc=_publish, delete_rpc=_delete, watch_rpc=_watch,
+            publish_rpc=_publish, delete_rpc=_publish, watch_rpc=_watch,
             to_proto=convert.sample_to_proto, from_proto=convert.sample_from_proto,
             on_record=on_sample,               # (Sample) — an incoming sample/tombstone
             on_state=on_state, report_as="sample", logger=log)

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -43,10 +44,44 @@ def _day(t: float) -> str:
     return f"{lt.tm_mday} {time.strftime('%b', lt)}"
 
 
+# A campaign span value counts as a time only when it is finite and within these
+# bounds (epoch seconds): 1973-03-03 .. 3000-01-01, the Windows localtime limit. A
+# millisecond timestamp, inf or 1e20 is refused on the way in (set_span, the
+# project.set_span verb, apply_record) and read back as unset, so a bad value can
+# never reach time.localtime (OverflowError / OSError on every title refresh).
+SPAN_MIN = 1e8
+SPAN_MAX = 32503680000.0
+
+
+def span_time(v) -> "float | None":
+    """``v`` as a campaign-span time (epoch seconds), or None when it is not one:
+    not a number, not finite, or outside ``SPAN_MIN``..``SPAN_MAX``."""
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(f) or not SPAN_MIN <= f <= SPAN_MAX:
+        return None
+    return f
+
+
 def span_text(t0, t1) -> str:
     """A campaign span for humans, local time: '' when unset, 'since 3 Mar 2026'
     while open, '3 Mar 2026, 09:12–17:40' within one day, '3 Mar – 19 Jun 2026'
-    within one year, '3 Mar 2025 – 19 Jun 2026' otherwise."""
+    within one year, '3 Mar 2025 – 19 Jun 2026' otherwise. Never raises: a value
+    that is not a time (see :func:`span_time`) gives '' (a bad end reads as open),
+    so the title, the navigator and the project dict always render."""
+    try:
+        return _span_text(t0, t1)
+    except (OverflowError, OSError, ValueError, TypeError):
+        return ""
+
+
+def _span_text(t0, t1) -> str:
+    t0 = span_time(t0) if t0 else None
+    t1 = span_time(t1) if t1 else None
     if not t0:
         return ""
     a = time.localtime(t0)
@@ -457,10 +492,17 @@ class Project:
     @property
     def span(self) -> tuple:
         """(t0, t1) in epoch seconds; t1 None = open; (None, None) = never set (a
-        project from before this field)."""
+        project from before this field). A stored value that is not a time
+        (:func:`span_time`: inf, 1e20, milliseconds…) reads as unset, so a file
+        written before the check heals itself."""
         sp = self.meta.get("span") or {}
-        t0, t1 = sp.get("t0"), sp.get("t1")
-        return (float(t0) if t0 else None, float(t1) if t1 else None)
+        if not isinstance(sp, dict):
+            return (None, None)
+        t0 = span_time(sp.get("t0")) if sp.get("t0") else None
+        if t0 is None:
+            return (None, None)
+        t1 = span_time(sp.get("t1")) if sp.get("t1") else None
+        return (t0, t1)
 
     @property
     def span_text(self) -> str:
@@ -468,16 +510,16 @@ class Project:
 
     def set_span(self, t0, t1=None) -> bool:
         """Set the campaign span; t1 None (or 0) keeps it open. A reversed pair is
-        swapped. False (unchanged) without a usable t0."""
-        try:
-            a = float(t0)
-        except (TypeError, ValueError):
-            return False
-        if not a or a != a:                              # 0 / NaN: not a time
+        swapped. False (unchanged, nothing saved) when t0 is not a time, or t1 is
+        given and is not one (:func:`span_time`)."""
+        a = span_time(t0)
+        if a is None:
             return False
         b = None
         if t1:
-            b = float(t1)
+            b = span_time(t1)
+            if b is None:
+                return False
             if b < a:
                 a, b = b, a
         self.meta["span"] = {"t0": a, "t1": b}
@@ -548,11 +590,20 @@ class Project:
         # the campaign span: a record that carries one sets it (t1 absent/0 = open);
         # a record from before the field (an older hub re-echoing this project)
         # has no span_t0 and leaves the local span alone rather than wiping it
+        # A span value that is not a time (span_time) is ignored, not stored: the
+        # whole span is left as it was rather than half-applied.
         if rec.get("span_t0"):
-            t0, t1 = float(rec["span_t0"]), float(rec.get("span_t1") or 0.0)
-            if t1 and t1 < t0:
-                t0, t1 = t1, t0
-            self.meta["span"] = {"t0": t0, "t1": t1 or None}
+            t0 = span_time(rec["span_t0"])
+            t1 = span_time(rec["span_t1"]) if rec.get("span_t1") else 0.0
+            if t0 is None or t1 is None:
+                logging.getLogger("ferrodac").warning(
+                    "project %s: ignoring a campaign span that is not a time "
+                    "(span_t0=%r, span_t1=%r)", self.meta.get("id"),
+                    rec.get("span_t0"), rec.get("span_t1"))
+            else:
+                if t1 and t1 < t0:
+                    t0, t1 = t1, t0
+                self.meta["span"] = {"t0": t0, "t1": t1 or None}
         self.save()                                  # project.json (meta)
         # named layouts → layouts/*.json; drop any the record no longer carries
         wanted = rec.get("layouts") or {}

@@ -64,12 +64,19 @@ The hub keeps its tag catalog in `tags.json` (beside `HUB_STORE_DIR`, or at
 at `HUB_SAMPLES_PATH`). Since the refs-aware version (DESIGN §18.2) the file is loaded
 **rollback-safely** (`hub/records.py`): entries parse one by one with unknown
 fields ignored, records nobody touched are written back exactly as they were read,
-unreadable entries are kept verbatim, and a file that cannot be read at all is
-**never overwritten** (the hub logs an ERROR and keeps the table in memory only
-until it is fixed and the hub restarted).
+unreadable entries are kept verbatim, and a file that cannot be read at all (torn
+or empty after a power loss, say) is **never overwritten**: the hub moves it aside
+to `<file>.corrupt-<stamp>`, logs an ERROR, and starts that table empty with
+persistence on (clients re-publish their records on their next connect). Only if
+the move fails does it keep the table in memory only until the file is fixed and
+the hub restarted. Every write is fsynced before the atomic rename.
 
 At its first start the refs-aware hub copies `tags.json` once to
-`tags.json.pre-refs` (never refreshed afterwards).
+`tags.json.pre-refs` (never refreshed afterwards). When there was no `tags.json` at
+that first start (a new volume, or `HUB_TAGS_PATH` moved), no copy can be a
+pre-upgrade file: the hub then never makes one once the file holds a tag with
+`refs` or the procedure origin, and logs a WARNING ("no tags.json.pre-refs copy
+could be made") at each start. In that case use the `jq` strip in step 2 below.
 
 **Rolling the hub back to a version before refs** (e.g. `ferrodac-hub:pre-…`): an
 older hub cannot parse a tag that carries `refs` or the origin
@@ -77,9 +84,11 @@ older hub cannot parse a tag that carries `refs` or the origin
 the failure, truncating `tags.json`. So, with the hub stopped:
 
 1. keep the current file: `cp tags.json tags.json.with-refs`;
-2. either restore the pre-upgrade file (`cp tags.json.pre-refs tags.json`; tags
-   made since the upgrade are then missing on the hub, and every client re-publishes
-   its own on the next connect), or strip what the old hub cannot read from the
+2. either restore the pre-upgrade file (`cp tags.json.pre-refs tags.json`, only if
+   that copy exists and holds no refs: `grep -c '"refs"' tags.json.pre-refs` prints
+   0 — a copy taken by a hub before this check may postdate the upgrade; tags made
+   since the upgrade are then missing on the hub, and every client re-publishes its
+   own on the next connect), or strip what the old hub cannot read from the
    current one:
    `jq 'map(del(.refs) | if .origin_kind == "TAG_ORIGIN_PROCEDURE" then .origin_kind = "TAG_ORIGIN_SYSTEM" else . end)' tags.json.with-refs > tags.json`;
 3. start the old image. `samples.json` is simply ignored by an old hub; keep it for
@@ -87,7 +96,9 @@ the failure, truncating `tags.json`. So, with the hub stopped:
 
 Rolling forward again needs nothing: the new loader reads either file. Upgrade
 every client and the hub together before using samples or procedures — an older
-client re-publishing a tag drops its non-project refs.
+client re-publishing a tag drops its non-project refs. A new client connected to
+an older hub (no Samples service) says once "this hub has no sample channel;
+upgrade the hub" and keeps its samples until a newer hub is connected.
 
 ## The contract (`data_plane.proto`)
 
