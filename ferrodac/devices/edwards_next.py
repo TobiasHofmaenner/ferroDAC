@@ -177,14 +177,20 @@ UDEV_HINT = ('give your user access to the pump\'s USB bridge, e.g. a udev rule 
 # Other hardware - Edwards nEXT Turbo Pump" + "Edwards USB Serial Interface"); a box
 # that cannot fetch drivers from Windows Update needs it installed by hand.
 PNP_CHECK_S = 30.0             # how often discovery asks Windows about driverless devices
+# The one signed package (verified 2026-12-01: it holds BOTH halves, Edwardsbus.inf for
+# the USB bridge and Edwardsport.inf for the COM port; sha256 021d0b8d…).
+DRIVER_CAB = ("https://catalog.s.download.windowsupdate.com/c/msdownload/update/driver/"
+              "drvs/2016/09/20930100_d2ec43a569af5108ad41e5023e98f2c5306687e0.cab")
 DRIVER_HINT = (
     "Windows has no working driver for it, so no COM port appears and the pump cannot "
-    "be reached. Edwards publishes the driver on Windows Update: in Device Manager "
+    "be reached. Edwards publishes the driver on Windows Update only: in Device Manager "
     "right-click the device > Update driver > 'Search automatically' (needs internet "
-    "access), or download 'Edwards Ltd - Other hardware - Edwards nEXT Turbo Pump' and "
-    "'Edwards USB Serial Interface' from catalog.update.microsoft.com, extract the .cab "
-    "and point Update driver > 'Browse my computer' at that folder. A 'USB Serial Port "
-    "(COMn)' then appears and ferroDAC finds the pump on its next discovery pass.")
+    "access). Offline: download 'Edwards nEXT Turbo Pump' from "
+    "catalog.update.microsoft.com (the package is " + DRIVER_CAB + "), then as "
+    "administrator `expand -F:* <file>.cab C:\\EdwardsDriver` and `pnputil /add-driver "
+    "C:\\EdwardsDriver\\*.inf /install` (or Update driver > 'Browse my computer' > that "
+    "folder). A 'USB Serial Port (COMn)' then appears and ferroDAC finds the pump on "
+    "its next discovery pass.")
 PNP_PROBLEMS = {1: "not configured", 10: "device cannot start", 22: "disabled",
                 28: "no driver installed", 43: "reported a problem (code 43)",
                 52: "driver not signed / blocked"}
