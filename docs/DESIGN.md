@@ -1372,6 +1372,8 @@ keep the membership model general and these stay cheap to add later.
 
 ### 18.4 Procedures — trigger-based analysis scripts that write the report (decided 2026-12-02, revised after the four-lens review the same day)
 
+User guide: [docs/procedures.md](procedures.md).
+
 **The use case** (user request 7, 2026-12-02): FAC measurements on glovebox systems are
 always the same handful of measurements, repeated for every system. "Total pump-down
 time" is one pressure chart and one number. The operator sets a tag; a script takes it

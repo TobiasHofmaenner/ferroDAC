@@ -102,6 +102,15 @@ for _f in os.listdir(_GUIDE):
     if _f.endswith(".md"):
         datas += [(os.path.join(_GUIDE, _f), "ferrodac/guidance")]
 
+# Built-in procedures (DESIGN §18.4): data files, not a package (no __init__.py), so
+# the analysis never collects them as modules. procedures/loader.py os.listdir()s the
+# folder at runtime; without these the add dialog offers no built-ins in the frozen
+# app. The .py files are exec'd from their path, the .md files are report templates.
+_PROC = os.path.join(ROOT, "ferrodac", "procedures", "library")
+for _f in os.listdir(_PROC):
+    if _f.endswith((".py", ".md")):
+        datas += [(os.path.join(_PROC, _f), "ferrodac/procedures/library")]
+
 # The in-app document view (Docs / editor / live collaboration) is a QtWebEngine
 # page that loads the OFFLINE web bundle under ferrodac/ui/web/dist (built by
 # esbuild, committed — no CDN at runtime). Ship the whole tree (HTML/JS/CSS + the

@@ -54,11 +54,14 @@ _IGNORE_PATTERNS = (
     "media/*.mp4", "media/*.mov", "media/*.webm", "media/*.mkv",   # new video clips
     "reports/*/media/*.mp4", "reports/*/media/*.mov",   # their run-bundle copies
     "/working.json",                             # the per-machine working session
+    "/procedures/local.json",                    # per-machine procedure switches + run log
 )
 # Of those, the patterns whose already-tracked files are also dropped from the index
 # (kept on disk). Media is ignore-only: untracking a clip would make every pull delete
-# a collaborator's copy.
-_UNTRACK = ("/working.json", "*.tmp")
+# a collaborator's copy. The procedure run log is per machine by design (DESIGN §18.4:
+# a cloned project arrives with its procedures disabled), so a copy committed by hand
+# leaves the index too.
+_UNTRACK = ("/working.json", "/procedures/local.json", "*.tmp")
 
 
 def _with_managed_block(text: str) -> str:
@@ -224,9 +227,10 @@ class ProjectRepo:
     def ensure_ignore(self) -> bool:
         """Make the project's .gitignore carry the current ferroDAC-managed block
         (user lines kept; written atomically, and only when it changes), then drop
-        already-tracked per-machine files (_UNTRACK: the root working.json, *.tmp)
-        from the index, forced so a stale staged version can't block it — the files
-        stay on disk, content untouched. Returns True if it changed the .gitignore or
+        already-tracked per-machine files (_UNTRACK: the root working.json, the
+        procedure run log procedures/local.json, *.tmp) from the index, forced so a
+        stale staged version can't block it — the files stay on disk, content
+        untouched. Returns True if it changed the .gitignore or
         the index. Git failures raise (callers handle them)."""
         changed = False
         path = os.path.join(self.path, ".gitignore")
