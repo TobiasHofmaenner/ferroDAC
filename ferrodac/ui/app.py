@@ -165,7 +165,8 @@ class MainWindow(QMainWindow):
         self._prefetch_redraw_pending = False   # coalesce prefetch-fill chart redraws
         self.time_context = None
         self.replay = None
-        self._plot_render = None           # the in-flight recording plot export (one)
+        self._plot_render = None           # the in-flight off-screen plot render (one)
+        self._render_queue: list = []      # renders waiting behind it (FIFO, §18.4)
         # historic-catalog resolve cache — must exist BEFORE the Dashboard is
         # constructed (its _rebuild_device_ports walks _historic_sources on a
         # store that already holds sources). A provenance edit marks it STALE
@@ -2758,57 +2759,108 @@ class MainWindow(QMainWindow):
         It exports once the copies' window draws and the re-stream have landed
         (two polls in a row, 50 ms apart, so queued deliveries and autoranges
         settle). After `timeout_s` it exports what it has, says the plots may be
-        incomplete, and logs a warning. One export runs at a time: another one is
-        refused at once with on_done([]).
+        incomplete, and logs a warning. One render runs at a time: a render asked
+        for while another runs waits its turn in the render FIFO
+        (`_render_offscreen`, shared with procedure plots, DESIGN §18.4).
 
-        When it refuses (another export running, no durable store) or cannot
-        start, the reason is shown in the status bar AFTER on_done([]), so a
-        caller's own "no files" message does not hide it."""
+        When it refuses (no durable store) or cannot start, the reason is shown in
+        the status bar AFTER on_done([]), so a caller's own "no files" message does
+        not hide it."""
         done = on_done or (lambda files: None)
-
-        def refuse(message: str, ms: int) -> None:
-            try:
-                done([])
-            finally:                           # shown last: the reason, not the
-                self.statusBar().showMessage(message, ms)   # caller's "no files"
-
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None:
             done([])
-            return
-        if self._plot_render is not None:
-            refuse("Plot export already running", 5000)
             return
         charts = [p for p in self.dashboard.panels()
                   if getattr(p, "export_item", None) and p.export_item() is not None]
         if not charts:
             done([])
             return
+        self._render_offscreen(charts, m.t, m.t_end, dest_dir, spec, done,
+                               timeout_s=timeout_s, label="Recording plots")
+
+    def _render_offscreen(self, panels, t0: float, t1: float, dest_dir: str, spec=None,
+                          on_done=None, *, timeout_s: float = 60.0,
+                          prebuilt: bool = False, sources=None,
+                          label: str = "Plots") -> dict:
+        """Queue an off-screen render of `panels` over [t0, t1] into `dest_dir`
+        (`<panel_id>.png` each) behind ONE FIFO on the GUI thread: recording exports
+        and procedure plots (DESIGN §18.4) share it, one render at a time.
+        `on_done([{name, abspath, kind}])` runs when this job finished (or was
+        refused / cancelled, with []). `prebuilt=True` renders bare charts the
+        caller built (see OffscreenPlotRender); they are deleted afterwards, also
+        when the job never starts. Returns the job: set ``job["cancelled"] = True``
+        to drop it while it still waits."""
+        job = {"panels": list(panels), "t0": float(t0), "t1": float(t1),
+               "dest": dest_dir, "spec": spec, "done": on_done or (lambda files: None),
+               "timeout_s": float(timeout_s), "prebuilt": bool(prebuilt),
+               "sources": sources, "label": label, "cancelled": False}
+        self._render_queue.append(job)
+        if self._plot_render is not None:
+            self.statusBar().showMessage(
+                f"{label}: queued behind the plot render already running", 5000)
+        self._pump_render_queue()
+        return job
+
+    @staticmethod
+    def _drop_prebuilt(job) -> None:
+        if job.get("prebuilt"):
+            for p in job.get("panels") or ():
+                try:
+                    p.deleteLater()
+                except RuntimeError:               # silent-ok: already deleted by Qt
+                    pass
+
+    def _pump_render_queue(self) -> None:
+        """Start the next queued render when none is running (GUI thread)."""
+        while self._plot_render is None and self._render_queue:
+            job = self._render_queue.pop(0)
+            if job.get("cancelled"):
+                self._drop_prebuilt(job)
+                job["done"]([])
+                continue
+            self._start_offscreen(job)
+
+    def _start_offscreen(self, job) -> None:
+        done = job["done"]
+        timeout_s = job["timeout_s"]
+        dest_dir = job["dest"]
+        spec = job["spec"]
+        label = job["label"]
+
+        def refuse(message: str, ms: int) -> None:
+            self._drop_prebuilt(job)
+            try:
+                done([])
+            finally:                           # shown last: the reason, not the
+                self.statusBar().showMessage(message, ms)   # caller's "no files"
+
         if self.resolver is None or self.replay is None:
             refuse("Durable store unavailable — plot export disabled", 6000)
             return
         os.makedirs(dest_dir, exist_ok=True)
         from .plotrender import OffscreenPlotRender
-        job = None
+        render = None
         try:
-            job = OffscreenPlotRender(self.dashboard, charts, m.t, m.t_end,
-                                      resolver=self.resolver, reads=self.reads,
-                                      runner=self._tasks,
-                                      gui_pump=self._gui_bridge.post_and_wait,
-                                      parent=self)
-            job.start()                        # private park: query draws + re-stream
+            render = OffscreenPlotRender(self.dashboard, job["panels"], job["t0"],
+                                         job["t1"], resolver=self.resolver,
+                                         reads=self.reads, runner=self._tasks,
+                                         gui_pump=self._gui_bridge.post_and_wait,
+                                         parent=self, prebuilt=job["prebuilt"],
+                                         sources=job["sources"])
+            render.start()                     # private park: query draws + re-stream
         except Exception:                      # noqa: BLE001 — report, never wedge
             logging.getLogger("ferrodac").warning(
-                "recording plot export could not start", exc_info=True)
-            if job is not None:
-                job.close()
+                "off-screen plot render could not start", exc_info=True)
+            if render is not None:
+                render.close()
             refuse("Plot export failed — see the log", 6000)
             return
         timer = QTimer(self)
         timer.setInterval(50)
         state = {"ready": 0, "deadline": time.monotonic() + float(timeout_s)}
-        self._plot_render = (job, timer, done)
-        self.statusBar().showMessage("Rendering recording plots…")
+        self._plot_render = (render, timer, done)
+        self.statusBar().showMessage(f"Rendering {label.lower()}…")
 
         def finish(complete: bool) -> None:
             timer.stop()
@@ -2818,11 +2870,11 @@ class MainWindow(QMainWindow):
             try:
                 if not complete:
                     logging.getLogger("ferrodac").warning(
-                        "recording plot export: data still loading after %g s — "
-                        "exporting what has landed", timeout_s)
-                out = self._export_offscreen_plots(job, dest_dir, spec)
+                        "%s: data still loading after %g s — exporting what has "
+                        "landed", label, timeout_s)
+                out = self._export_offscreen_plots(render, dest_dir, spec)
             finally:
-                job.close()
+                render.close()
             if complete:
                 self.statusBar().clearMessage()
             try:
@@ -2830,11 +2882,12 @@ class MainWindow(QMainWindow):
             finally:
                 if not complete:               # shown last: the caller's message
                     self.statusBar().showMessage(   # must not hide it
-                        f"Recording plots: data still loading after {timeout_s:g} s "
+                        f"{label}: data still loading after {timeout_s:g} s "
                         "— the plots may be incomplete", 10000)
+                QTimer.singleShot(0, self._pump_render_queue)   # the next in line
 
         def poll() -> None:
-            if job.ready():
+            if render.ready():
                 state["ready"] += 1
                 if state["ready"] >= 2:
                     finish(True)
@@ -2878,8 +2931,17 @@ class MainWindow(QMainWindow):
         return out
 
     def _cancel_plot_render(self) -> None:
-        """Drop an in-flight recording plot export (the window is closing): stop its
-        poll, delete its off-screen copies, and answer its caller with no files."""
+        """Drop the in-flight off-screen render and every queued one (the window is
+        closing): stop its poll, delete its off-screen copies, and answer each
+        caller with no files."""
+        queued, self._render_queue = list(self._render_queue), []
+        for q in queued:
+            self._drop_prebuilt(q)
+            try:
+                q["done"]([])
+            except Exception:                      # noqa: BLE001 — closing anyway
+                logging.getLogger("ferrodac").debug("plot export callback failed",
+                                                    exc_info=True)
         if self._plot_render is None:
             return
         job, timer, done = self._plot_render
@@ -4266,7 +4328,8 @@ class MainWindow(QMainWindow):
             self._save_global_tags()        # flush the global tag catalog
             self._save_samples()            # …and the sample catalog
         self.hub.disconnect()
-        if getattr(self, "_plot_render", None) is not None:
+        if (getattr(self, "_plot_render", None) is not None
+                or getattr(self, "_render_queue", None)):
             self._cancel_plot_render()      # its off-screen copies + private re-stream
         if self.replay is not None:
             self.replay.stop()              # unsubscribe the playback bus (+ cancel
