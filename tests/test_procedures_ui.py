@@ -818,3 +818,28 @@ def test_doc_write_abandoned_by_its_caller_is_not_written(qapp, tmp_path,
 
 
 # -- the procedure file opens in an editor, never through the OS "open" verb ---------
+def test_a_procedure_file_is_never_handed_to_the_os_open_verb(qapp, make_window,
+                                                              monkeypatch):
+    import subprocess
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    path = host.path(pid)
+    argvs = w._code_editor_argvs
+    assert argvs(path, "", env={}, platform="win32") == [["notepad.exe", path]]
+    assert argvs(path, "", env={}, platform="darwin") == [["open", "-t", path]]
+    assert argvs(path, "", env={"EDITOR": "gedit -s"}, platform="linux",
+                 which=lambda n: None) == [["gedit", "-s", path]]
+    assert argvs(path, "kate {file}", env={}, platform="linux",
+                 which=lambda n: "/usr/bin/xdg-open") == [["kate", path],
+                                                         ["xdg-open", path]]
+    revealed, started = [], []
+    monkeypatch.setattr(w, "_reveal_path", revealed.append)
+
+    def no_editor(argv, **k):
+        started.append(argv)
+        raise OSError("not found")
+    monkeypatch.setattr(subprocess, "Popen", no_editor)
+    w._procedure_nav("open_procedure", {"id": pid})
+    assert started and all(a[-1] == path for a in started)
+    assert revealed == [os.path.dirname(path)]       # the folder, never the .py
+    assert "editor command" in w.statusBar().currentMessage()
