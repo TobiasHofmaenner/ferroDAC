@@ -762,6 +762,16 @@ def test_report_not_placed_shows_on_the_card_and_in_the_outcomes(qapp, make_wind
     assert "incomplete data" not in card.status.text()
 
 
+def test_a_renamed_instance_renames_its_sinks_in_the_sources_menu(qapp, make_window):
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    before = w.sources_panel._signature()
+    host.update(pid, name="Chamber A")
+    after = w.sources_panel._signature()
+    assert after != before
+    assert any("Chamber A · Chamber pressure" in str(s) for s in after[2])
+
+
 def test_plot_replace_is_retried_while_windows_holds_the_png(tmp_path, monkeypatch):
     from ferrodac.ui import docwrite
     src, dst = tmp_path / "a.png", tmp_path / "plot.png"
