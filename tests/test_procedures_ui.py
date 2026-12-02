@@ -552,6 +552,48 @@ def test_run_over_window_lists_its_outcomes(qapp, make_window, monkeypatch):
     assert text.startswith("Nothing ran: Pump-down time found no trigger")
 
 
+def test_an_unrouted_instance_cannot_run_from_anywhere(qapp, make_window):
+    from ferrodac.procedures import ProcedureError
+    w = make_window()
+    host, pid = _add_pumpdown(w, route=False)
+    chart = w.dashboard.panel(w.dashboard.default_sink_id)
+    t = time.time() - 5 * 3600
+    label, enabled, tip, cb = chart.procedure_menu_entries(t)[0]
+    assert "unrouted" in label and not enabled and cb is None and "route" in tip
+    for call in (lambda: host.run_at(pid, t), lambda: host.run_window(pid, t, t + 60),
+                 lambda: host.run_again(pid, "x")):
+        with pytest.raises(ProcedureError, match="route its 1 required sink"):
+            call()
+    assert not [m for m in w.dashboard.markers.all() if m.kind == "pumpdown"]
+    card = w.procedures_panel.card(pid)
+    for text in ("▶ Run at…", "Run over window…"):
+        assert not card.buttons[text].isEnabled()
+        assert "route" in card.buttons[text].toolTip()
+    _gauge(w)
+    w.dashboard.set_route(KEY, w.dashboard.procedure_sink_key(pid, "pressure"), True)
+    assert _pump(qapp, lambda: w.procedures_panel.card(pid).buttons[
+        "▶ Run at…"].isEnabled())
+    assert chart.procedure_menu_entries(t)[0][0] == "Enable and run: Pump-down time"
+
+
+def test_trust_from_the_card_rearms_a_changed_file(qapp, make_window):
+    from ferrodac.procedures import Status
+    w = make_window()
+    host, pid = _add_pumpdown(w, enable=True)
+    _state(qapp, host, pid, lambda s: s.status == Status.ARMED)
+    with open(host.path(pid), "a", encoding="utf-8") as fh:
+        fh.write("\n# edited after a git pull\n")
+    host._reload(pid)
+    st = _state(qapp, host, pid, lambda s: s.status == Status.UNTRUSTED)
+    assert st.status == Status.UNTRUSTED
+    card = w.procedures_panel.card(pid)
+    assert "Trust…" in card.buttons
+    assert host.trust(pid, trust=True)
+    st = _state(qapp, host, pid, lambda s: s.status == Status.ARMED)
+    assert st.status == Status.ARMED and st.enabled
+    assert "Trust…" not in w.procedures_panel.card(pid).buttons
+
+
 def test_report_not_placed_shows_on_the_card_and_in_the_outcomes(qapp, make_window):
     from dataclasses import replace
 

@@ -603,6 +603,24 @@ class ProcedureHost(QObject):
     def ensure_trusted(self, pid: str, trust=None) -> bool:
         return self._decide_trust(self.path(pid), trust)
 
+    def trust(self, pid: str, trust=None) -> bool:
+        """The card's *Trust…* (shown while the light says "not trusted"): ask the
+        trust question for the file as it is now and, on yes, re-arm the instance so
+        its automatic triggers run again without switching it off and on."""
+        if not self.ensure_trusted(pid, trust):
+            return False
+        self._rearm_if_trusted(pid)
+        return True
+
+    def _rearm_if_trusted(self, pid: str) -> None:
+        """The runner armed ``pid`` while its file was not trusted; now it is: arm it
+        again (a bindings push re-arms without moving the "live" window's start)."""
+        st = self.state(pid)
+        if st is None or not st.enabled or st.status != Status.UNTRUSTED:
+            return
+        if contract.is_trusted(self.path(pid)):
+            self.runner.set_bindings(pid, dict(self._need(pid).get("bindings") or {}))
+
     # ---------------------------------------------------------- enable/run --
     def set_enabled(self, pid: str, on: bool, *, trust=None) -> bool:
         """The card's active switch ("runs on this machine"). Enabling asks the trust
@@ -613,12 +631,34 @@ class ProcedureHost(QObject):
         self.runner.set_enabled(pid, bool(on))
         return True
 
+    def unrouted_reason(self, pid: str) -> str:
+        """Why ``pid`` cannot run yet for want of routing ("" when every required
+        sink is routed) — the one routing check every run path and view uses."""
+        e = self.entry(pid)
+        meta = self._metas.get(pid)
+        if e is None or meta is None or getattr(meta, "error", ""):
+            return ""                         # a load error says so when it runs
+        bound = e.get("bindings") or {}       # the host's own copy: current at once,
+        missing = [n for n, s in meta.sinks.items()     # unlike the runner's state
+                   if (s or {}).get("required") and not bound.get(n)]
+        if not missing:
+            return ""
+        return (f"route its {len(missing)} required sink(s) first "
+                "(Procedures dock)")
+
     def _check_runnable(self, pid: str, trust) -> None:
+        """Every way to run an instance (▶ Run at…, Run over window…, Run again, the
+        chart menu, ``procedure.run``) checks here: not paused, every required sink
+        routed, the file trusted (asked last, so an unroutable run never asks)."""
         self._need(pid)
         if self.paused:
             raise ProcedureError(PAUSED_TEXT)
+        why = self.unrouted_reason(pid)
+        if why:
+            raise ProcedureError(why)
         if not self.ensure_trusted(pid, trust):
             raise ProcedureError("not trusted on this machine")
+        self._rearm_if_trusted(pid)
 
     def run_at(self, pid: str, t: float, *, trust=None) -> str:
         """▶ Run at… / the chart menu / ``procedure.run {t}``: place a trigger tag aimed
@@ -735,16 +775,15 @@ class ProcedureHost(QObject):
                 continue
             st = self.state(pid)
             name = e["name"]
+            why = self.unrouted_reason(pid)
             if self.paused:
                 out.append((f"{name} — {PAUSED_TEXT}", False, PAUSED_TEXT, None))
+            elif why:                            # before "Enable and run": an off AND
+                out.append((f"{name} — unrouted", False, why, None))   # unrouted one
             elif st is not None and not st.enabled:
                 out.append((f"Enable and run: {name}", True,
                             f"Switch {name} on on this machine and place its trigger "
                             f"at {stamp}", lambda t, pid=pid: self._enable_and_run(pid, t)))
-            elif st is not None and st.routed < st.required:
-                out.append((f"{name} — unrouted", False,
-                            f"route its {st.required - st.routed} required sink(s) "
-                            "first (Procedures dock)", None))
             else:
                 out.append((name, True, f"Place {name}'s trigger here ({stamp})",
                             lambda t, pid=pid: self._menu_run(pid, t)))

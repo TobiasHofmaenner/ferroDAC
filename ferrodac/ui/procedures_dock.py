@@ -511,11 +511,13 @@ class ProcedureCard(QFrame):
         acts = QHBoxLayout()
         acts.setSpacing(4)
         has_manual = bool(host.manual_kinds(pid))
+        unrouted = host.unrouted_reason(pid)     # the host's one routing check
+        self.buttons: dict = {}
         for text_, cb, enabled, tip in (
-                ("▶ Run at…", lambda: panel.run_at(pid), has_manual,
-                 "Place this procedure's trigger at a time you pick"),
-                ("Run over window…", lambda: panel.run_window(pid), True,
-                 "Replay a window through the triggers, then on_span"),
+                ("▶ Run at…", lambda: panel.run_at(pid), has_manual and not unrouted,
+                 unrouted or "Place this procedure's trigger at a time you pick"),
+                ("Run over window…", lambda: panel.run_window(pid), not unrouted,
+                 unrouted or "Replay a window through the triggers, then on_span"),
                 ("↻ Again", lambda: panel.run_again(pid), bool(last.get("event_id")),
                  "Run again: the last event once more (the result replaces its block "
                  "and tags)")):
@@ -525,6 +527,15 @@ class ProcedureCard(QFrame):
             b.setEnabled(enabled)
             b.clicked.connect(lambda _=False, cb=cb: cb())
             acts.addWidget(b)
+            self.buttons[text_] = b
+        if st is not None and st.status == Status.UNTRUSTED:
+            b = QToolButton()
+            b.setText("Trust…")
+            b.setToolTip("The file is new on this machine or changed since you "
+                         "trusted it: review it, then trust it to run it again")
+            b.clicked.connect(lambda: panel.trust(pid))
+            acts.addWidget(b)
+            self.buttons["Trust…"] = b
         acts.addStretch(1)
         lay.addLayout(acts)
 
@@ -712,6 +723,13 @@ class ProceduresPanel(QWidget):
             self.host.run_window_async(pid, t0, t1, done, failed)
         except ProcedureError as exc:
             self._report("Run over window…", exc)
+
+    def trust(self, pid: str) -> None:
+        try:
+            self.host.trust(pid)
+        except ProcedureError as exc:
+            self._report("Trust", exc)
+        self._invalidate(pid)
 
     def run_again(self, pid: str, event_id: "str | None" = None) -> None:
         try:
