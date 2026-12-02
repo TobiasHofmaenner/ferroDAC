@@ -38,7 +38,10 @@ What works today:
   (auto-discovery, per-gauge pressures, gauge on/off, hardened framing); and the
   **Edwards nEXT** turbo pump over its micro-USB port (read-only: speed, power,
   temperatures, status, faults as timeline tags; see
-  [docs/edwards-next-driver.md](docs/edwards-next-driver.md)).
+  [docs/edwards-next-driver.md](docs/edwards-next-driver.md)); and the **INFICON
+  BPG400** Bayard-Alpert/Pirani gauge over RS232C (pressure, emission and degas state,
+  sensor errors as tags; degas and display-unit controls; see
+  [docs/inficon-bpg400-driver.md](docs/inficon-bpg400-driver.md)).
 - **Computer-vision sources.** Point a camera at a gauge or LCD, draw a box over
   the value, and OCR (Tesseract) turns it into a routable number — a *soft
   sensor* for instruments with no digital output.
@@ -107,6 +110,7 @@ ferrodac/
     camera.py     host webcam via Qt Multimedia (image source)
     tpg256a.py    Pfeiffer TPG-256A vacuum gauge controller (serial)
     edwards_next.py  Edwards nEXT turbo pump (USB Modbus RTU, read-only)
+    inficon_bpg400.py  INFICON BPG400 BA/Pirani gauge (RS232C frame stream)
   vision/
     detector.py   OCR text-detection source (ROI -> parsed value)
     ocr.py        Tesseract backend + OpenCV preprocessing
