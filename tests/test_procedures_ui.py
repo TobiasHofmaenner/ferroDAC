@@ -313,6 +313,72 @@ def test_render_fifo_serialises_two_jobs(qapp, make_window, tmp_path):
     assert os.path.basename(order[1][1][0]["abspath"]) == "two.png"
 
 
+def test_render_fifo_survives_a_job_that_cannot_start(qapp, make_window, tmp_path,
+                                                      monkeypatch):
+    """A job whose start raises (its folder cannot be made; anything else) ends with
+    done([]) and the queue moves on — it never strands the jobs behind it."""
+    from ferrodac.ui.panels import PANEL_TYPES
+    w = make_window()
+    now = time.time()
+    order = []
+    blocker = tmp_path / "file-not-dir"
+    blocker.write_text("x")
+
+    def chart(name):
+        p = PANEL_TYPES["chart"][1]()
+        p.panel_id = name
+        return p
+    w._render_offscreen([chart("one")], now - 60, now, str(tmp_path), None,
+                        lambda f: order.append(("one", f)), prebuilt=True,
+                        sources=lambda: [])
+    w._render_offscreen([chart("bad")], now - 60, now, str(blocker / "sub"), None,
+                        lambda f: order.append(("bad", f)), prebuilt=True,
+                        sources=lambda: [])
+    w._render_offscreen([chart("three")], now - 60, now, str(tmp_path), None,
+                        lambda f: order.append(("three", f)), prebuilt=True,
+                        sources=lambda: [])
+    assert _pump(qapp, lambda: len(order) == 3, 20.0), order
+    assert [o[0] for o in order] == ["one", "bad", "three"]
+    assert order[1][1] == [] and order[2][1]
+    # an exception escaping the start itself: done([]) once, the next job runs
+    real = w._start_offscreen
+
+    def boom(job):
+        if job["label"] == "boom":
+            raise RuntimeError("injected")
+        real(job)
+    monkeypatch.setattr(w, "_start_offscreen", boom)
+    order.clear()
+    w._render_offscreen([chart("b")], now - 60, now, str(tmp_path), None,
+                        lambda f: order.append(("boom", f)), prebuilt=True,
+                        sources=lambda: [], label="boom")
+    w._render_offscreen([chart("four")], now - 60, now, str(tmp_path), None,
+                        lambda f: order.append(("four", f)), prebuilt=True,
+                        sources=lambda: [])
+    assert _pump(qapp, lambda: len(order) == 2, 20.0), order
+    assert order[0] == ("boom", []) and order[1][1]
+
+
+def test_a_queued_recording_export_renders_the_charts_there_when_it_starts(
+        qapp, make_window, tmp_path):
+    """The recording export waits behind a procedure plot; a layout opened meanwhile
+    deletes the panels that were there when it was asked for."""
+    from ferrodac.ui.panels import PANEL_TYPES
+    w = make_window()
+    now = time.time()
+    rec = w.dashboard.markers.add(now - 120, "run", kind="recording", t_end=now - 60)
+    p = PANEL_TYPES["chart"][1]()
+    p.panel_id = "procplot"
+    first, got = [], []
+    w._render_offscreen([p], now - 60, now, str(tmp_path / "a"), None, first.append,
+                        prebuilt=True, sources=lambda: [])
+    w._render_recording_plots(rec, str(tmp_path / "rec"), on_done=got.append)
+    w.dashboard.import_layout({"panels": [{"id": "chart-9", "kind": "chart"}],
+                               "routes": {}})
+    assert _pump(qapp, lambda: got, 30.0)
+    assert [os.path.basename(f["abspath"]) for f in got[0]] == ["chart-9.png"]
+
+
 # -- the doc write service ---------------------------------------------------------
 def test_doc_write_service_file_path(qapp, tmp_path):
     pytest.importorskip("qtpy.QtWebEngineWidgets")

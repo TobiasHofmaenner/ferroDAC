@@ -3038,11 +3038,15 @@ class MainWindow(QMainWindow):
         if m is None or m.t_end is None:
             done([])
             return
-        charts = [p for p in self.dashboard.panels()
-                  if getattr(p, "export_item", None) and p.export_item() is not None]
-        if not charts:
+        def charts() -> list:
+            return [p for p in self.dashboard.panels()
+                    if getattr(p, "export_item", None) and p.export_item() is not None]
+        if not charts():
             done([])
             return
+        # the charts are looked up when the job STARTS: it may wait in the FIFO
+        # behind another render while a layout open or a project switch deletes
+        # the panels that are on the dashboard now
         self._render_offscreen(charts, m.t, m.t_end, dest_dir, spec, done,
                                timeout_s=timeout_s, label="Recording plots")
 
@@ -3056,10 +3060,20 @@ class MainWindow(QMainWindow):
         `on_done([{name, abspath, kind}])` runs when this job finished (or was
         refused / cancelled, with []). `prebuilt=True` renders bare charts the
         caller built (see OffscreenPlotRender); they are deleted afterwards, also
-        when the job never starts. Returns the job: set ``job["cancelled"] = True``
-        to drop it while it still waits."""
-        job = {"panels": list(panels), "t0": float(t0), "t1": float(t1),
-               "dest": dest_dir, "spec": spec, "done": on_done or (lambda files: None),
+        when the job never starts. `panels` may be a callable returning the panels,
+        resolved when the job starts (live dashboard panels can be deleted while it
+        waits). Returns the job: set ``job["cancelled"] = True`` to drop it while it
+        still waits."""
+        cb = on_done or (lambda files: None)
+        called: list = []
+
+        def done_once(files) -> None:          # a refusal that raised, then the
+            if not called:                     # FIFO's guard: one callback per job
+                called.append(True)
+                cb(files)
+        job = {"panels": panels if callable(panels) else list(panels),
+               "t0": float(t0), "t1": float(t1),
+               "dest": dest_dir, "spec": spec, "done": done_once,
                "timeout_s": float(timeout_s), "prebuilt": bool(prebuilt),
                "sources": sources, "label": label, "cancelled": False}
         self._render_queue.append(job)
@@ -3071,7 +3085,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _drop_prebuilt(job) -> None:
-        if job.get("prebuilt"):
+        if job.get("prebuilt") and not callable(job.get("panels")):
             for p in job.get("panels") or ():
                 try:
                     p.deleteLater()
@@ -3086,7 +3100,19 @@ class MainWindow(QMainWindow):
                 self._drop_prebuilt(job)
                 job["done"]([])
                 continue
-            self._start_offscreen(job)
+            try:
+                self._start_offscreen(job)
+            except Exception:                  # noqa: BLE001 — never strand the queue
+                logging.getLogger("ferrodac").warning(
+                    "%s: the render could not start", job.get("label", "Plots"),
+                    exc_info=True)
+                self._plot_render = None
+                self._drop_prebuilt(job)
+                try:
+                    job["done"]([])
+                except Exception:              # noqa: BLE001 — the next job still runs
+                    logging.getLogger("ferrodac").warning(
+                        "render job callback failed", exc_info=True)
 
     def _start_offscreen(self, job) -> None:
         done = job["done"]
@@ -3105,11 +3131,19 @@ class MainWindow(QMainWindow):
         if self.resolver is None or self.replay is None:
             refuse("Durable store unavailable — plot export disabled", 6000)
             return
-        os.makedirs(dest_dir, exist_ok=True)
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+        except OSError as exc:
+            refuse(f"{label}: cannot create {dest_dir} ({exc})", 8000)
+            return
+        panels = job["panels"]() if callable(job["panels"]) else job["panels"]
+        if not panels:
+            refuse(f"{label}: no charts to export", 6000)
+            return
         from .plotrender import OffscreenPlotRender
         render = None
         try:
-            render = OffscreenPlotRender(self.dashboard, job["panels"], job["t0"],
+            render = OffscreenPlotRender(self.dashboard, panels, job["t0"],
                                          job["t1"], resolver=self.resolver,
                                          reads=self.reads, runner=self._tasks,
                                          gui_pump=self._gui_bridge.post_and_wait,
