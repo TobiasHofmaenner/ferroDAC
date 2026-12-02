@@ -826,7 +826,9 @@ older hub re-echoing the project — leaves the local span alone). Consequences,
 order they land:
 
 - **Landing.** Switching to a *finished* campaign parks the shared clock on its span
-  and frames the charts; an open one leaves the clock live. The title, the workspace
+  and frames the charts; an open one leaves the clock live — and switching to it
+  while the clock still sits on a previous landing's park (no navigation since)
+  returns the clock to live with its earlier window. The title, the workspace
   navigator rows and the timeline (a labelled band behind the window region) show it.
 - **Export = the folder + a store slice** (next). The backup zip (§20.2) gains
   `data.zarr`: every source's epochs clipped to the span, rollup pyramids included so a

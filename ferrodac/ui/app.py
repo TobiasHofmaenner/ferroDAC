@@ -1932,13 +1932,29 @@ class MainWindow(QMainWindow):
     def _land_on_campaign(self, p) -> None:
         """A FINISHED campaign parks the shared clock on its span and frames the
         charts, so a project opened years later lands on its data instead of the
-        live tail. An open one (still measuring) leaves the clock as it is."""
+        live tail. An open one (still measuring) or none leaves the clock live: when
+        the clock is still on the park an earlier landing made (the user has not
+        navigated since — ``nav`` unchanged), it goes back to live with the window
+        it had before that landing, so Run at… / ▶ Run at head never use another
+        project's span. A park the user made is left alone."""
+        tc = self.time_context
+        if tc is None:
+            return
         c = self._campaign(p)
-        if c is None or c[1] is None or self.time_context is None:
+        land: dict = getattr(self, "_landing", None) or {}
+        on_landing = bool(land) and not tc.following and tc.nav == land.get("nav")
+        if c is None or c[1] is None:
+            self._landing = None
+            if on_landing:
+                tc.width, tc.anchor = land["width"], land["anchor"]
+                tc.follow_now()
             return
         t0, t1, _name = c
-        self.time_context.park_window(t0, t1)
+        prior = land if on_landing else {"width": tc.width, "anchor": tc.anchor}
+        tc.park_window(t0, t1)
         self.dashboard.zoom_to(t0, t1)
+        self._landing = {"nav": tc.nav, "width": prior["width"],
+                         "anchor": prior["anchor"]}
 
     def _push_campaign(self) -> None:
         """Hand the active span to the Timeline's ribbon band, if it is open."""
