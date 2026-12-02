@@ -150,6 +150,11 @@ and re-arming needs the opposite condition for `hold_s` too. A data gap longer t
 
 **Predicates** (`on_event`) see `view.event` (a `TagEvent` or a
 `ReadingEvent(sink, key, t, value)`), `view.params` and `view.last[sink] = (t, v)`.
+A predicate is edge-triggered: returning `True` fires when it was false before, and
+returning a key (a string, number or tuple) fires once per key — ever, across
+restarts. The first evaluation after the instance is switched on (or the app starts,
+or a sink is re-routed) only learns the current answer and never fires, so a
+condition that already holds does not fire again.
 They must be fast filters: no reads, no waits. A predicate that raises or takes
 longer than 50 ms three times in a row switches its instance off, with the reason on
 the card.

@@ -131,11 +131,23 @@ def test_edge_detector_bool_and_key():
     edge = EdgeDetector(lambda view, ev: next(seq), "h")
     view = PredicateView(None, {}, {})
     assert [edge.feed(view)[0] for _ in range(5)] == [False, True, False, False, True]
-    keys = iter(["a", "a", None, "b", "a", "c"])
+    keys = iter([None, "a", "a", None, "b", "a", "c"])
     edge = EdgeDetector(lambda view, ev: next(keys), "h")
-    fired = [edge.feed(view) for _ in range(6)]
-    assert [f for f, _k in fired] == [True, False, False, True, False, True]
+    fired = [edge.feed(view) for _ in range(7)]
+    assert [f for f, _k in fired] == [False, True, False, False, True, False, True]
     assert [k for f, k in fired if f] == ["a", "b", "c"]
+
+
+def test_edge_detector_starts_unknown():
+    """The first evaluation after (re)arming never fires: a re-arm inside a true
+    region, or a replay window starting inside one, adds no event."""
+    view = PredicateView(None, {}, {})
+    seq = iter([True, True, False, True])
+    edge = EdgeDetector(lambda view, ev: next(seq), "h")
+    assert [edge.feed(view)[0] for _ in range(4)] == [False, False, False, True]
+    keys = iter(["a", "a", "b"])
+    edge = EdgeDetector(lambda view, ev: next(keys), "h")
+    assert [edge.feed(view)[0] for _ in range(3)] == [False, False, True]
 
 
 def test_predicate_view_is_restricted():

@@ -240,24 +240,32 @@ class PredicateView:
 
 class EdgeDetector:
     """Edge-triggering for ``on_event``: a predicate returning a bool fires on each
-    False→True transition (the state starts False, so a first True fires); one
-    returning a key (anything but a bool or None) fires once per distinct key, and
-    a falsy result resets the bool edge. Exceptions propagate to the runner, which
-    counts them against the instance."""
+    False→True transition; one returning a key (anything but a bool or None) fires
+    once per distinct key, and a falsy result resets the bool edge. Exceptions
+    propagate to the runner, which counts them against the instance.
+
+    Like the threshold state machine, the detector starts in an *unknown* state:
+    the first evaluation after (re)arming only records what the predicate says and
+    never fires. Live, a re-arm (restart, enable toggle, rebinding) therefore does
+    not fire again inside a condition that already held, and a Build report whose
+    window starts inside a true region does not invent an event live never had."""
 
     def __init__(self, fn: Callable, name: str = ""):
         self.fn = fn
         self.name = name or getattr(fn, "__name__", "predicate")
+        self._known = False
         self._prev = False
         self._keys: set = set()
 
     def feed(self, view: PredicateView) -> "tuple[bool, object]":
         r = self.fn(view, view.event)
+        first = not self._known
+        self._known = True
         if r is None or r is False:
             self._prev = False
             return False, None
         if r is True:
-            fire = not self._prev
+            fire = not self._prev and not first
             self._prev = True
             return fire, None
         try:
@@ -268,7 +276,7 @@ class EdgeDetector:
         if key in self._keys:
             return False, key
         self._keys.add(key)
-        return True, key
+        return not first, key
 
 
 def dedupe_key(instance_id: str, event) -> str:

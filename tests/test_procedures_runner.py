@@ -348,6 +348,29 @@ def test_predicate_edges_live_equal_build_report(rig):
     assert [o.status for o in out] == ["skipped", "skipped"]          # same ids: deduped
 
 
+
+def test_predicate_rearm_inside_a_true_region_does_not_refire(rig):
+    """Fire once, re-arm (enable off/on) while the condition still holds, feed
+    another true reading: no second run. A Build report window that starts inside
+    the true region finds no event either, like live."""
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "edge.py", EDGE)
+    s = spec(proj, path, params={"lim": 1.0}, watch={"t0": T0 - 10, "t1": None})
+    start(runner, [s], enable=["A"])
+    runner.feed_readings([(KEY, T0 + i, v, True) for i, v in enumerate([5, 0.5, 0.4])])
+    assert runner.wait_idle()
+    assert [c[2] for c in calls()] == [T0 + 1]
+    runner.set_enabled("A", False)
+    runner.set_enabled("A", True)
+    runner.feed_readings([(KEY, T0 + 3, 0.3, True), (KEY, T0 + 4, 0.2, True)])
+    assert runner.wait_idle()
+    assert len(calls()) == 1
+    svc.add(KEY, [T0 + i for i in range(5)], [5, 0.5, 0.4, 0.3, 0.2], "mbar")
+    svc.clock.set(T0 + 1000)
+    out = runner.build_report((T0 + 2, T0 + 100), timeout=10)        # starts inside
+    assert out == [] and len(calls()) == 1
+
+
 THR = '''\
 ID = "thr"
 SINKS = {"pressure": {"unit": "mbar"}}

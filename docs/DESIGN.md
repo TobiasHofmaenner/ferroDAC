@@ -1530,7 +1530,11 @@ per-instance settings** with the file's constants as defaults.
   - `on_event(fn)` with `fn(view, event) -> bool | key` — the general case, **edge-
     triggered** per instance (a False→True transition fires once; a returned key
     fires as event `evt:<handler>:<key>` and dedupes on that key alone, without the
-    time, so a key that already ran never runs again after a restart or re-arm). `view` is restricted (the event, params, last values per
+    time, so a key that already ran never runs again after a restart or re-arm).
+    Like a threshold, the edge starts *unknown*: the first evaluation after arming
+    (live: every enable, restart or rebinding; replay: the window start) only
+    records the answer and never fires, so a re-arm inside a true region adds no
+    event and live and replay agree. `view` is restricted (the event, params, last values per
     sink): no reads, no waits. Predicates receive only readings of the instance's
     routed sinks and never the instance's own result or error tags; each call is
     timed, and an instance whose predicate raises or stalls repeatedly is disabled
