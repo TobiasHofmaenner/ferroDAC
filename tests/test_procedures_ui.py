@@ -650,6 +650,31 @@ def test_import_refuses_a_duplicate_id_and_asks_before_replacing(
     assert os.path.dirname(info.path) == os.path.dirname(proj_py)
 
 
+def test_params_keep_their_declared_type(qapp):
+    from ferrodac.ui.procedures_dock import SettingsDialog, _parse_param
+    assert _parse_param("3*3600", 10800) == 10800
+    assert isinstance(_parse_param("3*3600", 10800), int)
+    assert _parse_param("1e-3", 1e-4) == pytest.approx(1e-3)
+    assert _parse_param("2", 1.5) == 2.0 and isinstance(_parse_param("2", 1.5), float)
+    assert _parse_param("no", True) is False and _parse_param("on", False) is True
+    assert _parse_param("abc", "x") == "abc" and _parse_param("'q'", "x") == "q"
+    for bad, default in (("1e-3 mbar", 1e-3), ("3 * x", 10800), ("1.5", 3),
+                         ("maybe", True), ("__import__('os')", 1.0)):
+        with pytest.raises(ValueError):
+            _parse_param(bad, default)
+
+    class Meta:
+        params = {"threshold": {"value": 1e-3, "label": "Threshold", "unit": "mbar"}}
+        heading = doc = ""
+    dlg = SettingsDialog({"name": "P", "params": {}}, Meta())
+    edit = dlg.params["threshold"][0]
+    edit.setText("1e-3 mbar")
+    assert not dlg.ok.isEnabled() and "Threshold" in dlg.error.text()
+    edit.setText("2e-3")
+    assert dlg.ok.isEnabled() and dlg.values()["params"] == {"threshold": 2e-3}
+    dlg.deleteLater()
+
+
 def test_report_not_placed_shows_on_the_card_and_in_the_outcomes(qapp, make_window):
     from dataclasses import replace
 

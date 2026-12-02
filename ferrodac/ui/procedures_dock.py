@@ -9,6 +9,7 @@ changes (coalesced per event-loop turn) and all together when the instance set d
 from __future__ import annotations
 
 import ast
+import math
 import os
 import time
 
@@ -112,16 +113,84 @@ class RunWindowDialog(QDialog):
         return (_epoch(self.t0), _epoch(self.t1))
 
 
-def _parse_param(text: str, default):
-    """A param edit's text → a value: a Python literal (number, string, list…) when
-    it parses, else the text itself (a bare word is a string)."""
-    text = text.strip()
+_ARITH_OPS = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b,
+              ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b,
+              ast.FloorDiv: lambda a, b: a // b, ast.Mod: lambda a, b: a % b,
+              ast.Pow: lambda a, b: a ** b}
+
+
+def _arith(text: str) -> "int | float":
+    """A number, or simple arithmetic on numbers (``3 * 3600``, ``1e-3``, ``-2``) —
+    no names, no calls. Raises ValueError otherwise."""
+    def ev(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
+                and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            v = ev(node.operand)
+            return -v if isinstance(node.op, ast.USub) else v
+        if isinstance(node, ast.BinOp) and type(node.op) in _ARITH_OPS:
+            a, b = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Pow) and abs(b) > 64:
+                raise ValueError("exponent too large")
+            return _ARITH_OPS[type(node.op)](a, b)
+        raise ValueError("not a number")
     try:
-        v = ast.literal_eval(text)
+        return ev(ast.parse(text.strip(), mode="eval").body)
+    except (SyntaxError, ZeroDivisionError, OverflowError, TypeError) as exc:
+        raise ValueError(str(exc) or "not a number") from exc
+
+
+_TRUE = ("true", "yes", "on", "1")
+_FALSE = ("false", "no", "off", "0")
+
+
+def _parse_param(text: str, default):
+    """A param edit's text → a value of the DECLARED type (the default's): a bool
+    from true/false/yes/no/on/off/1/0, an int or float from a number or simple
+    arithmetic (``3 * 3600``), a str as typed; other defaults (lists, dicts, None)
+    take a Python literal. Raises ValueError with a message for the dialog."""
+    raw = text.strip()
+    if isinstance(default, bool):
+        low = raw.casefold()
+        if low in _TRUE:
+            return True
+        if low in _FALSE:
+            return False
+        raise ValueError("expects yes or no (true / false)")
+    if isinstance(default, int):
+        try:
+            v = _arith(raw)
+        except ValueError:
+            raise ValueError("expects a whole number") from None
+        if isinstance(v, float):
+            if not (math.isfinite(v) and v.is_integer()):
+                raise ValueError("expects a whole number")
+            v = int(v)
+        return v
+    if isinstance(default, float):
+        try:
+            v = float(_arith(raw))
+        except (ValueError, OverflowError):
+            raise ValueError("expects a number (simple arithmetic such as 3 * 3600 "
+                             "is fine; the unit is given beside the field)") from None
+        if not math.isfinite(v):
+            raise ValueError("expects a finite number")
+        return v
+    if isinstance(default, str):
+        try:
+            v = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            return raw
+        return v if isinstance(v, str) else raw
+    try:
+        v = ast.literal_eval(raw)
     except (ValueError, SyntaxError):
-        return text
-    if isinstance(default, float) and isinstance(v, int) and not isinstance(v, bool):
-        return float(v)
+        if default is None:
+            return raw
+        raise ValueError(f"expects a {type(default).__name__} literal") from None
+    if default is not None and not isinstance(v, type(default)):
+        raise ValueError(f"expects a {type(default).__name__}")
     return v
 
 
@@ -146,6 +215,7 @@ class SettingsDialog(QDialog):
             cur = overrides.get(pname, default)
             edit = QLineEdit(repr(cur) if not isinstance(cur, str) else cur)
             edit.setToolTip(f"default: {default!r}")
+            edit.textChanged.connect(self._validate)
             row = QHBoxLayout()
             row.addWidget(edit, 1)
             if p.get("unit"):
@@ -181,11 +251,39 @@ class SettingsDialog(QDialog):
         note.setStyleSheet(_SMALL)
         form.addRow(note)
         self._sync_watch()
+        self.error = QLabel("")
+        self.error.setStyleSheet("color:#ff6b6b; font-size:11px;")
+        self.error.setWordWrap(True)
+        form.addRow(self.error)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                               | QDialogButtonBox.StandardButton.Cancel)
+        self.ok = bb.button(QDialogButtonBox.StandardButton.Ok)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         form.addRow(bb)
+        self._validate()
+
+    def _validate(self, *_) -> bool:
+        """Every param parses as its declared type; otherwise say which and why, and
+        keep OK disabled."""
+        errors = []
+        for pname, (edit, default) in self.params.items():
+            try:
+                _parse_param(edit.text(), default)
+                edit.setStyleSheet("")
+            except ValueError as exc:
+                edit.setStyleSheet("border:1px solid #ff6b6b;")
+                label = (self._meta.params.get(pname) or {}).get("label") \
+                    if self._meta is not None else None
+                errors.append(f"{label or pname}: {exc}")
+        self.error.setText("\n".join(errors))
+        self.error.setVisible(bool(errors))
+        self.ok.setEnabled(not errors)
+        return not errors
+
+    def accept(self) -> None:
+        if self._validate():
+            super().accept()
 
     def _sync_watch(self, *_):
         mode = self.watch.currentData()
