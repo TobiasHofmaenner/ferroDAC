@@ -1561,7 +1561,10 @@ per-instance settings** with the file's constants as defaults.
   the window through the same trigger logic — matching tags for `on_tag`, the state
   machine over `read_raw` for `on_threshold`, `on_event` over the merged stream — then
   calls `on_span` handlers if any exist, and lists the blocks it wrote, skipped or
-  found hand-edited.
+  found hand-edited. An instance busy with a live run (a pump-down waiting for hours)
+  is listed as *busy* at once instead of queueing the report behind it; the report
+  has one overall deadline and can be cancelled, and a scan it gives up on is taken
+  out of the queue rather than running later for nobody.
 - **Dedupe and the run log.** Each automatic event runs once per instance, keyed by
   `(instance, event id, event time, t_end)` in the per-machine run log. An event
   counts as run when the **latest** run for `(instance, event id)` has that key and
@@ -1576,7 +1579,10 @@ per-instance settings** with the file's constants as defaults.
   `started` entry becomes `interrupted` and the card offers *Run again*. One run per (instance, event) at a
   time; further firings queue and the card says "queued". Triggers matched while an
   instance is disabled are counted ("N skipped while inactive", each with a run
-  button), never silently lost.
+  button), never silently lost — and so are queued firings dropped by a disable:
+  every dropped job ends with a `cancelled` outcome (no waiter hangs), a dropped
+  manual run keeps the trigger tag it was to create (in the skipped list and in an
+  `interrupted` run-log entry) so *Run again* still creates it.
 
 #### Runs
 

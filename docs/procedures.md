@@ -101,7 +101,8 @@ library*.
   `procedures/` folder. **Build report** replays the campaign span through every
   switched-on instance: it runs every trigger that has no finished run yet (new,
   failed or interrupted ones), lists the rest as skipped, and lists what each run
-  did. To recompute everything — after changing ⚙ params, say — use *Run over
+  did. An instance in the middle of a live run (a pump-down still waiting) is listed
+  as *busy* — build again when it has finished. To recompute everything — after changing ⚙ params, say — use *Run over
   window…*.
 - **Routing.** A procedure's sinks appear in the Sources panel's routing menu like
   a chart's ("Chamber A · Chamber pressure"); they take stored sources only (device

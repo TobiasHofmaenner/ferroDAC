@@ -146,6 +146,7 @@ class RunOutcome:
     event_id: str
     event_t: float
     status: str                     # done | failed | cancelled | interrupted | skipped
+    #                                 (Build report also: busy | timeout)
     result: "str | None" = None     # ok | warning | error
     block: "str | None" = None      # the last block's action (docsection outcomes, not_placed)
     blocks: list = field(default_factory=list)
@@ -607,21 +608,62 @@ class ProcedureRunner:
             return None
         return list(job.outcomes)
 
-    def build_report(self, span: tuple, timeout: "float | None" = None) -> list:
+    def build_report(self, span: tuple, timeout: "float | None" = None, *,
+                     cancelled: "Callable[[], bool] | None" = None,
+                     progress: "Callable[[int, int], None] | None" = None) -> list:
         """Replay ``span`` for every enabled instance (tags, thresholds, predicates,
         then on_span) and return every run's outcome — done, failed, skipped as
-        already run, with each block's action (``kept_edited`` included)."""
+        already run, with each block's action (``kept_edited`` included).
+
+        An instance busy with a live run is not queued behind it: it gets an
+        immediate ``busy`` outcome. ``timeout`` is ONE deadline for the whole
+        report; ``cancelled()`` is polled (a cancellable task's flag) and
+        ``progress(k, n)`` is called as instances finish. A job that is still
+        queued when the deadline passes or the caller cancels is taken out of the
+        queue (so no stray scan runs later with nobody to report to) and listed
+        as ``timeout`` / ``cancelled``; one already running finishes on the card."""
         if threading.current_thread() is self._thread:
             raise RuntimeError("build_report would deadlock on the dispatcher thread")
         jobs = self._call(lambda: self._build_report(tuple(span)))
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         out: list = []
-        for job in jobs:
-            if not job.done.wait(timeout):
+        stop = ""
+        for k, job in enumerate(jobs):
+            if not stop:
+                stop = self._await(job, deadline, cancelled)
+            if stop and not job.done.is_set():
+                self._post(lambda j=job, why=stop: self._abandon(j, why))
                 out.append(RunOutcome(job.pid, job.spec.name, job.run_id, "", "",
-                                      float(span[0]), "timeout"))
-                continue
-            out += job.outcomes
+                                      float(span[0]), stop,
+                                      error="Build report " + ("timed out"
+                                                               if stop == "timeout"
+                                                               else "was cancelled")))
+                out += list(job.outcomes)            # what a running scan did so far
+            else:
+                out += job.outcomes
+            if progress is not None:
+                try:
+                    progress(k + 1, len(jobs))
+                except Exception:
+                    log.warning("procedures: progress callback failed", exc_info=True)
         return out
+
+    @staticmethod
+    def _await(job: "_Job", deadline: "float | None",
+               cancelled: "Callable[[], bool] | None") -> str:
+        """Wait for ``job``: "" once done, "timeout" past ``deadline``, "cancelled"
+        when ``cancelled()`` says so."""
+        while not job.done.is_set():
+            if cancelled is not None and cancelled():
+                return "cancelled"
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                return "timeout"
+            step = 0.1 if cancelled is not None else left
+            if step is not None and left is not None:
+                step = min(step, left)
+            job.done.wait(step)
+        return ""
 
     def shutdown(self, timeout: float = 2.0) -> None:
         """Cancel every run, join for about ``timeout`` seconds, mark stragglers
@@ -630,7 +672,7 @@ class ProcedureRunner:
             return
         self._closing = True
         for inst in list(self._insts.values()):
-            inst.queue.clear()
+            self._drop_queue(inst, "the app closed", keep_skipped=False)
             self._cancel_current(inst, "shutdown")
         end = time.monotonic() + timeout
         for th in list(self._threads):
@@ -687,7 +729,7 @@ class ProcedureRunner:
         inst = self._insts.pop(pid, None)
         if inst is None:
             return
-        inst.queue.clear()
+        self._drop_queue(inst, "the instance was removed", keep_skipped=False)
         self._cancel_current(inst, "removed")
         self._rebuild_key_map()
         with self._state_lock:
@@ -706,10 +748,55 @@ class ProcedureRunner:
             inst.strikes = 0
         else:
             inst.disabled_reason = reason
-            inst.queue.clear()
+            self._drop_queue(inst, "the instance was switched off", keep_skipped=True)
             self._cancel_current(inst, "disabled")
         self._arm(inst)
         self._publish(inst)
+
+    def _drop_queue(self, inst: _Inst, reason: str, *, keep_skipped: bool) -> None:
+        """Drop every queued job of ``inst`` without losing it silently (disable,
+        remove, a project switch, shutdown)."""
+        jobs = list(inst.queue)
+        if jobs:
+            self._drop_jobs(inst, jobs, reason, keep_skipped=keep_skipped,
+                            persist_manual=True)
+
+    def _drop_jobs(self, inst: _Inst, jobs: list, reason: str, *, keep_skipped: bool,
+                   persist_manual: bool) -> None:
+        """Take ``jobs`` out of the queue. Each gets a ``cancelled`` outcome and its
+        ``done`` set (so Build report and ``wait_run`` return at once instead of
+        waiting out their timeout); an event job is counted as skipped while
+        inactive (``keep_skipped``) so *Run again* offers it; a manual run's
+        trigger tag, which exists only in this runner until the run creates it, is
+        kept in an ``interrupted`` run-log entry so *Run again* can still create it
+        after a restart."""
+        for job in jobs:                       # in place, by identity
+            for i, q in enumerate(inst.queue):
+                if q is job:
+                    del inst.queue[i]
+                    break
+        for job in jobs:
+            ev = job.event
+            key = dedupe_key(inst.spec.id, ev) if ev is not None else ""
+            if job.kind == "event" and ev is not None:
+                if keep_skipped:
+                    self._skip(inst, key, _Skipped(ev, tuple(job.handlers),
+                                                   job.create_tag))
+                if persist_manual and job.create_tag is not None:
+                    now = float(self._clock())
+                    self._log(job.spec.project_path).start(key, {
+                        "instance": inst.spec.id, "status": "interrupted",
+                        "result": "interrupted", "started": now, "ended": now,
+                        "event": event_to_dict(ev), "outputs": {},
+                        "error": f"not run: {reason}", "run_id": job.run_id,
+                        "handlers": list(job.handlers),
+                        "create_tag": dict(job.create_tag)})
+            job.outcomes.append(RunOutcome(
+                inst.spec.id, inst.spec.name, job.run_id, key,
+                getattr(ev, "id", "") if ev is not None else "",
+                float(ev.t) if ev is not None else float((job.span or (0.0,))[0]),
+                "cancelled", error=f"not run: {reason}"))
+            job.done.set()
 
     @staticmethod
     def _cancel_current(inst: _Inst, reason: str) -> None:
@@ -844,9 +931,9 @@ class ProcedureRunner:
             hit.update(rl.mark_orphaned(tag_id))
         for inst in self._insts.values():
             dropped = [j for j in inst.queue if getattr(j.event, "id", None) == tag_id]
-            for j in dropped:
-                inst.queue.remove(j)
-                j.done.set()
+            if dropped:
+                self._drop_jobs(inst, dropped, "its trigger tag was deleted",
+                                keep_skipped=False, persist_manual=False)
             for k in [k for k, sk in inst.skipped.items() if sk.event.id == tag_id]:
                 del inst.skipped[k]
             if inst.spec.id in hit:
@@ -1081,9 +1168,32 @@ class ProcedureRunner:
             job = _Job(run_id=uuid.uuid4().hex, pid=inst.spec.id, kind="scan",
                        spec=inst.spec, span=(float(span[0]), float(span[1])),
                        window_end=float(span[1]))
-            self._enqueue(inst, job)
+            cur = inst.current
+            if cur is not None and cur.kind != "scan":
+                # a live run may wait for hours (a pump-down's wait_until): never
+                # queue the report behind it
+                what = getattr(cur.event, "id", "") if cur.event is not None else ""
+                job.outcomes.append(RunOutcome(
+                    inst.spec.id, inst.spec.name, job.run_id, "", what, float(span[0]),
+                    "busy", error="a live run is in progress; Build report skipped "
+                                  "this instance — build again when it has finished"))
+                job.done.set()
+                self._runs[job.run_id] = job
+            else:
+                self._enqueue(inst, job)
             jobs.append(job)
         return jobs
+
+    def _abandon(self, job: _Job, why: str) -> None:
+        """Build report gave up on ``job``: take it out of the queue if it has not
+        started (a running one finishes and reports to the card)."""
+        inst = self._insts.get(job.pid)
+        if inst is None or job.done.is_set() or not any(j is job for j in inst.queue):
+            return
+        self._drop_jobs(inst, [job], "Build report " + ("timed out" if why == "timeout"
+                                                        else "was cancelled"),
+                        keep_skipped=False, persist_manual=False)
+        self._publish(inst)
 
     def _set_status_text(self, pid: str, msg: str) -> None:
         def step():

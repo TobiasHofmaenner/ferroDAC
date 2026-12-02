@@ -706,3 +706,80 @@ def test_keyed_predicate_does_not_rerun_after_a_rearm(rig):
     assert runner.wait_idle()
     assert len(calls()) == 1                                         # deduped on the key
     assert open(os.path.join(proj, "README.md"), encoding="utf-8").read() == doc
+
+
+def test_disable_drops_the_queue_without_losing_it(rig):
+    """Disable with a running job, a queued trigger, a queued manual run and a queued
+    Build report scan: every waiter returns at once with 'cancelled', the trigger
+    and the manual run are offered as skipped, and Run again on the manual run
+    still creates its trigger tag."""
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("d1", T0, "probe"), True)
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    runner.feed_tag(make_tag("d2", T0 + 1, "probe"), True)
+    manual = runner.run_now("A", t=T0 + 2)
+    scan = runner.run_now("A", span=(T0 - 10, T0 + 10))
+    result: dict = {}
+
+    def report():
+        result["out"] = runner.build_report((T0 - 10, T0 + 100), timeout=30)
+    th = threading.Thread(target=report)
+    th.start()
+    th.join(5)
+    assert not th.is_alive()
+    assert [o.status for o in result["out"]] == ["busy"]             # never queued behind
+    assert runner.state("A").queued == 3                             # d2, manual, scan
+    runner.set_enabled("A", False)
+    assert [o.status for o in runner.wait_run(manual, timeout=1)] == ["cancelled"]
+    assert [o.status for o in runner.wait_run(scan, timeout=1)] == ["cancelled"]
+    assert runner.wait_idle()
+    st = runner.state("A")
+    assert st.skipped == 2 and st.queued == 0
+    F.GATES["A"].set()
+    runner.set_enabled("A", True)
+    assert runner.wait_idle()
+    manual_id = [e["id"] for e in st.skipped_events if e["id"] not in ("d1", "d2")][0]
+    rid = runner.rerun("A", manual_id)
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+    assert manual_id in svc.tags and svc.tags[manual_id].refs == ["procedure:A"]
+
+
+def test_build_report_has_one_deadline_and_cleans_up(rig):
+    """Behind a running window scan, Build report gives up at its deadline, lists
+    'timeout' and takes its own queued scan out (no stray run later)."""
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    svc.put_tag(make_tag("s1", T0, "probe"))
+    F.GATES["A"] = threading.Event()
+    rid = runner.run_now("A", span=(T0 - 10, T0 + 10))               # a scan that blocks
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    import time as _time
+    t = _time.monotonic()
+    out = runner.build_report((T0 - 10, T0 + 10), timeout=0.5)
+    assert _time.monotonic() - t < 3
+    assert [o.status for o in out] == ["timeout"]
+    assert runner.wait_idle(timeout=0.5) is False                    # the scan still runs …
+    assert wait_for(lambda: runner.state("A").queued == 0)           # … but nothing queued
+    flag = threading.Event()
+    flag.set()
+    out = runner.build_report((T0 - 10, T0 + 10), timeout=30, cancelled=flag.is_set)
+    assert [o.status for o in out] == ["cancelled"]
+    F.GATES["A"].set()
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+    assert runner.wait_idle()
+
+
+def test_shutdown_releases_queued_waiters(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("w1", T0, "probe"), True)
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    rid = runner.run_now("A", t=T0 + 1)
+    runner.shutdown(timeout=1.0)
+    assert [o.status for o in runner.wait_run(rid, timeout=1)] == ["cancelled"]
+    runs = runlog(proj)["runs"]
+    kept = [r for r in runs.values() if r.get("create_tag")]
+    assert len(kept) == 1 and kept[0]["status"] == "interrupted"     # the manual tag survives
