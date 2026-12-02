@@ -64,9 +64,12 @@ The hub keeps its tag catalog in `tags.json` (beside `HUB_STORE_DIR`, or at
 at `HUB_SAMPLES_PATH`). Since the refs-aware version (DESIGN §18.2) the file is loaded
 **rollback-safely** (`hub/records.py`): entries parse one by one with unknown
 fields ignored, records nobody touched are written back exactly as they were read,
-unreadable entries are kept verbatim, and a file that cannot be read at all is
-**never overwritten** (the hub logs an ERROR and keeps the table in memory only
-until it is fixed and the hub restarted).
+unreadable entries are kept verbatim, and a file that cannot be read at all (torn
+or empty after a power loss, say) is **never overwritten**: the hub moves it aside
+to `<file>.corrupt-<stamp>`, logs an ERROR, and starts that table empty with
+persistence on (clients re-publish their records on their next connect). Only if
+the move fails does it keep the table in memory only until the file is fixed and
+the hub restarted. Every write is fsynced before the atomic rename.
 
 At its first start the refs-aware hub copies `tags.json` once to
 `tags.json.pre-refs` (never refreshed afterwards). When there was no `tags.json` at

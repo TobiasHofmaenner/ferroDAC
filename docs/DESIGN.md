@@ -1316,10 +1316,11 @@ four-lens review):**
   **pinned by table-driven tests** (MarkerModel upsert / upsert_local / remove,
   Hub.publish_tag / delete_tag, HubTagSync against a fake stub, apply_hub_record's
   tombstone rule). The hub loader becomes **rollback-safe**: it parses every entry
-  with `ignore_unknown_fields`, keeps unreadable entries verbatim, never flushes after
-  a partial load, and copies `tags.json` once to `tags.json.pre-refs` at its first
-  start on the new version — so a hub rolled back after refs exist does not truncate
-  the table. No copy is ever taken of a file that already holds `refs` or the
+  with `ignore_unknown_fields`, keeps unreadable entries verbatim, sets an unreadable
+  document aside to `.corrupt-<stamp>` and starts empty (never flushes over one it
+  could not move), fsyncs every flush, and copies `tags.json` once to
+  `tags.json.pre-refs` at its first start on the new version — so a hub rolled back
+  after refs exist does not truncate the table. No copy is ever taken of a file that already holds `refs` or the
   procedure origin (a first start with no file, then a later one): that copy is no
   pre-upgrade file, so the hub logs it and the README's `jq` strip applies.
 - **The Sample record** mirrors **Tags**, not Projects (durable lab-wide catalog,

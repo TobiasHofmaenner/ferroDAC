@@ -16,10 +16,18 @@ forward again) never truncates the file:
   record is untouched, so fields this version does not know survive a flush;
 * an entry that still cannot be parsed is kept verbatim and re-emitted on every
   flush;
-* when the document itself cannot be read (I/O error, bad JSON, not a list) the
-  load is marked **partial** and the table **refuses to flush** for the life of the
-  process — a later write must never replace the unreadable file with the subset in
-  RAM. Each case is logged at WARNING/ERROR with the path.
+* when the document itself cannot be read (I/O error, bad JSON, not a list — e.g.
+  torn by a power loss) it is **moved aside** to ``<path>.corrupt-<stamp>``
+  (like the client's ``DurableJson``) and the table starts empty with persistence
+  ON, so the hub recovers by itself and the unreadable bytes are kept for an
+  operator. Only when that move fails is the load marked **partial**, and the
+  table then **refuses to flush** for the life of the process — a later write must
+  never replace the unreadable file with the subset in RAM. Each case is logged at
+  WARNING/ERROR with the path.
+
+Every flush is durable: a temp file, flushed and fsynced, an atomic replace, then
+the directory fsynced (where the platform allows), so a power loss leaves either
+the old or the new file, never an empty or torn one.
 
 ``keep_copy_once(suffix, too_late=…)`` copies the file once to ``<path><suffix>``
 (the ``tags.json.pre-refs`` backup taken at the first start of the refs-aware hub),
@@ -38,7 +46,7 @@ from typing import Any, Callable
 
 from google.protobuf import json_format
 
-from ferrodac.core.recordkind import accepts_record
+from ferrodac.core.recordkind import DurableJson, accepts_record
 
 log = logging.getLogger("hub.records")
 
@@ -72,6 +80,23 @@ def offer_reliable(q: "asyncio.Queue", item: Any) -> None:
             pass
 
 
+def _fsync_dir(folder: str) -> None:
+    """fsync a directory so a rename in it survives a power loss. POSIX only:
+    Windows cannot open a directory for fsync (NTFS journals the rename)."""
+    if os.name != "posix":
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:              # silent-ok: best effort; the file itself is fsynced
+        return
+    try:
+        os.fsync(fd)
+    except OSError:              # silent-ok: some filesystems refuse a directory fsync
+        pass
+    finally:
+        os.close(fd)
+
+
 class JsonRecordTable:
     """A table of ``pb_type`` records keyed by ``id_field``, persisted at ``path``
     (None = in memory only).
@@ -93,7 +118,7 @@ class JsonRecordTable:
         self._flush_delay = flush_delay
         self.records: dict[str, Any] = {}
         self.watchers: set = set()
-        self.partial = False                 # the document could not be read → no flush
+        self.partial = False                 # unreadable AND not movable aside → no flush
         self._raw: dict[str, dict] = {}      # id -> the dict it was loaded from (untouched)
         self._unreadable: list = []          # entries kept verbatim for the next flush
         self._save_pending = False
@@ -147,10 +172,7 @@ class JsonRecordTable:
             if not isinstance(data, list):
                 raise ValueError(f"expected a list, not {type(data).__name__}")
         except (OSError, ValueError, RecursionError) as exc:
-            self.partial = True
-            log.error("%s: could not read %s (%s) — the table starts empty and will "
-                      "NOT be written this run, so the file is kept as it is; fix or "
-                      "move it and restart", self.name, self.path, exc)
+            self._set_aside(exc)
             return
         for d in data:
             rec = self._parse_entry(d)
@@ -168,6 +190,25 @@ class JsonRecordTable:
                         "y" if len(self._unreadable) == 1 else "ies", self.path)
         log.info("%s: loaded %d record(s) from %s", self.name, len(self.records),
                  self.path)
+
+    def _set_aside(self, err: Exception) -> None:
+        """The document is unreadable: move it to ``<path>.corrupt-<stamp>`` and
+        start empty with persistence on. If it cannot be moved, mark the load
+        partial so no flush ever overwrites it."""
+        path = str(self.path)
+        aside = DurableJson.aside_path(path, "corrupt")
+        try:
+            os.replace(path, aside)
+        except OSError as exc:
+            self.partial = True
+            log.error("%s: could not read %s (%s) and could not move it aside (%s) — "
+                      "the table starts empty and will NOT be written this run, so "
+                      "the file is kept as it is; fix or move it and restart",
+                      self.name, path, err, exc)
+            return
+        log.error("%s: could not read %s (%s) — moved it aside to %s; the table "
+                  "starts empty and is written again (clients re-publish their "
+                  "records on their next connect)", self.name, path, err, aside)
 
     def _parse_entry(self, d: Any) -> Any:
         if not isinstance(d, dict):
@@ -208,10 +249,14 @@ class JsonRecordTable:
                     for rid, rec in self.records.items()]
             data.extend(self._unreadable)
             tmp = self.path + ".tmp"
-            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            folder = os.path.dirname(self.path) or "."
+            os.makedirs(folder, exist_ok=True)
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh)
-            os.replace(tmp, self.path)           # atomic — no corruption on crash
+                fh.flush()
+                os.fsync(fh.fileno())            # the bytes are on disk before …
+            os.replace(tmp, self.path)           # … the atomic rename points at them
+            _fsync_dir(folder)                   # … and the rename itself is durable
         except Exception as exc:                 # noqa: BLE001 — a write path never raises
             log.warning("%s: could not persist to %s: %s", self.name, self.path, exc)
             return False

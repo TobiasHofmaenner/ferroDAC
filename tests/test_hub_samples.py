@@ -9,6 +9,7 @@ it like tags (snapshot on connect, local edits published, peers merged quietly).
 from __future__ import annotations
 
 import asyncio
+import glob
 import json
 import os
 
@@ -189,14 +190,16 @@ def test_persistence_tombstones_and_rollback_safe_load(tmp_path):
         saved = json.load(fh)
     assert any(d.get("future_field") == {"x": 1} for d in saved if isinstance(d, dict))
     assert {"id": "bad", "version": "not a number"} in saved
-    # a corrupt document is never overwritten
+    # a corrupt document is set aside, never overwritten, and the table is written
     with open(path, "w", encoding="utf-8") as fh:
         fh.write("[{broken")
     h3 = _hub(path)
-    assert h3.samples.partial
+    assert not h3.samples.partial and h3.sample_snapshot() == []
     h3.publish_sample(pb.Sample(id="s9", version=1))
-    with open(path, encoding="utf-8") as fh:
+    (aside,) = glob.glob(path + ".corrupt-*")
+    with open(aside, encoding="utf-8") as fh:
         assert fh.read() == "[{broken"
+    assert [s.id for s in _hub(path).sample_snapshot()] == ["s9"]
 
 
 def test_samples_path_defaults_beside_the_tags_file(monkeypatch, tmp_path):

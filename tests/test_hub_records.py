@@ -3,12 +3,13 @@
 The loader is rollback-safe: entries parse one by one with unknown fields ignored,
 untouched records are written back exactly as read (so fields a newer hub wrote
 survive), unreadable entries are kept verbatim, and a document that cannot be read
-at all is never overwritten. The tags table keeps a one-time tags.json.pre-refs.
+at all is set aside (never overwritten). Flushes are fsynced. The tags table keeps a one-time tags.json.pre-refs.
 """
 
 from __future__ import annotations
 
 import asyncio
+import glob
 import json
 import os
 
@@ -60,17 +61,55 @@ def test_a_touched_record_is_rewritten_from_the_message(tmp_path):
     assert "unknown" not in d and d["label"] == "new"
 
 
-@pytest.mark.parametrize("content", ["{not json", '{"a": 1}', "[1, "])
-def test_unreadable_document_is_never_overwritten(tmp_path, content, caplog):
+@pytest.mark.parametrize("content", ["{not json", '{"a": 1}', "[1, ", ""])
+def test_unreadable_document_is_set_aside_and_persistence_stays_on(tmp_path, content,
+                                                                   caplog):
+    """A torn / empty / wrong-shape file (e.g. after a power loss) is moved to
+    <path>.corrupt-<stamp>, kept byte for byte, and the table starts empty and is
+    written again — the hub recovers by itself instead of running RAM-only."""
     path = str(tmp_path / "tags.json")
     _write(path, content)
+    t = JsonRecordTable("tags", pb.Tag, path)
+    assert not t.partial and t.records == {}
+    (aside,) = glob.glob(path + ".corrupt-*")
+    with open(aside, encoding="utf-8") as fh:
+        assert fh.read() == content               # the unreadable bytes are kept
+    assert t.publish(pb.Tag(id="x", t=1.0, version=1)) == "ADDED"   # flushes (no loop)
+    assert [d["id"] for d in _read(path)] == ["x"]
+    assert any("moved it aside" in r.getMessage() for r in caplog.records)
+    again = JsonRecordTable("tags", pb.Tag, path)                    # a clean restart
+    assert set(again.records) == {"x"} and not again.partial
+
+
+def test_an_unreadable_document_that_cannot_be_moved_is_never_overwritten(
+        tmp_path, monkeypatch, caplog):
+    path = str(tmp_path / "tags.json")
+    _write(path, "{not json")
+    real_replace = os.replace
+
+    def refuse_aside(src, dst):
+        if ".corrupt-" in str(dst):
+            raise PermissionError("read-only volume")
+        return real_replace(src, dst)
+    monkeypatch.setattr(os, "replace", refuse_aside)
     t = JsonRecordTable("tags", pb.Tag, path)
     assert t.partial and t.records == {}
     assert t.publish(pb.Tag(id="x", t=1.0, version=1)) == "ADDED"   # works in RAM
     assert t.flush() is False
     with open(path, encoding="utf-8") as fh:
-        assert fh.read() == content               # the file is kept as it was
+        assert fh.read() == "{not json"           # the file is kept as it was
     assert any("NOT" in r.getMessage() for r in caplog.records)
+
+
+def test_flush_fsyncs_the_file_and_the_directory(tmp_path, monkeypatch):
+    path = str(tmp_path / "tags.json")
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), real_fsync(fd)))
+    t = JsonRecordTable("tags", pb.Tag, path)
+    t.publish(pb.Tag(id="a", t=1.0, version=1))
+    assert len(synced) >= (2 if os.name == "posix" else 1)
+    assert [d["id"] for d in _read(path)] == ["a"] and not os.path.exists(path + ".tmp")
 
 
 def test_duplicate_ids_keep_the_newest(tmp_path):
