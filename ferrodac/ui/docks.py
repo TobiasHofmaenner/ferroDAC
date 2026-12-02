@@ -1303,7 +1303,8 @@ class SourcesPanel(QWidget):
 
     def _signature(self):
         """Structural identity of every card this panel would build — keys, labels,
-        routing, online state, and the sink set that drives the route menu — but NOT
+        routing, online state, and the sink set (with its names: a renamed procedure
+        instance renames its sinks) that drives the route menu — but NOT
         live values (those update via update_live). A device flapping a sink-VALUE
         readback fires the global active_changed → ports_changed every ~2 s; this
         signature stays identical, so the panel doesn't churn its cards."""
@@ -1312,7 +1313,7 @@ class SourcesPanel(QWidget):
                 tuple((p.key, p.name, p.origin, p.online, p.dtype, p.unit, p.kind,
                        getattr(p, "proc_id", ""), tuple(sorted(d.routed(p.key))))
                       for p in d.visible_source_ports()),
-                tuple((s.key, s.unit, tuple(sorted(s.accepts)), s.online)
+                tuple((s.key, s.name, s.unit, tuple(sorted(s.accepts)), s.online)
                       for s in d.sink_ports()))
 
     def _rebuild(self):

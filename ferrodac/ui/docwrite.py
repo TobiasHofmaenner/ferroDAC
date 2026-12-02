@@ -33,6 +33,21 @@ def read_text(path: str) -> str:
         return ""
 
 
+def replace_retrying(src: str, dst: str) -> None:
+    """``os.replace(src, dst)``, retried briefly on ``PermissionError`` (Windows
+    refuses to replace a file another program holds open without delete sharing —
+    an editor or image viewer, a virus scan of the last write). Raises the last
+    error once the retries are spent."""
+    for attempt in range(REPLACE_RETRIES):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == REPLACE_RETRIES - 1:
+                raise
+            time.sleep(REPLACE_PAUSE_S)
+
+
 def write_text_atomic(path: str, text: str) -> None:
     """Write ``text`` to ``path`` via a temporary sibling and ``os.replace``; the
     replace is retried briefly on ``PermissionError`` (a Windows sharing violation).
@@ -45,14 +60,7 @@ def write_text_atomic(path: str, text: str) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     try:
-        for attempt in range(REPLACE_RETRIES):
-            try:
-                os.replace(tmp, path)
-                return
-            except PermissionError:
-                if attempt == REPLACE_RETRIES - 1:
-                    raise
-                time.sleep(REPLACE_PAUSE_S)
+        replace_retrying(tmp, path)
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)

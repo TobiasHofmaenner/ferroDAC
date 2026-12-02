@@ -58,6 +58,34 @@ def test_switch_to_open_campaign_keeps_the_clock_live(qapp, make_window):
         w.close()
 
 
+def test_switching_back_to_an_open_campaign_returns_the_clock_live(qapp, make_window):
+    """A finished project parks the clock; switching back to an open one must not
+    leave it on that other project's span (Run at… / ▶ Run at head default to the
+    head) — unless the user navigated since the landing."""
+    w = make_window()
+    try:
+        tc = w.time_context
+        first = w._project_mgr.active.id
+        width = tc.width
+        done = w._project_mgr.track(tempfile.mkdtemp(), "Done")
+        assert done.set_span(T0, T1)
+        done2 = w._project_mgr.track(tempfile.mkdtemp(), "Done too")
+        assert done2.set_span(T0 + 10, T1 + 10)
+        w._switch_project(done.id)
+        w._switch_project(done2.id)                # landing on landing
+        assert tc.following is False
+        w._switch_project(first)
+        assert tc.following is True and tc.width == pytest.approx(width)
+        assert tc.head > T1 + 1e6                  # live again, not the old span
+        # a park the user made after the landing is theirs: left alone
+        w._switch_project(done.id)
+        tc.park(T0 + 100)
+        w._switch_project(first)
+        assert tc.following is False and tc.head == pytest.approx(T0 + 100)
+    finally:
+        w.close()
+
+
 def test_startup_lands_on_a_finished_campaign(qapp, make_window, tmp_path):
     """A finished campaign as the last-active project: the next launch opens parked
     on its data, not on the live tail."""

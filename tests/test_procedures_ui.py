@@ -313,6 +313,72 @@ def test_render_fifo_serialises_two_jobs(qapp, make_window, tmp_path):
     assert os.path.basename(order[1][1][0]["abspath"]) == "two.png"
 
 
+def test_render_fifo_survives_a_job_that_cannot_start(qapp, make_window, tmp_path,
+                                                      monkeypatch):
+    """A job whose start raises (its folder cannot be made; anything else) ends with
+    done([]) and the queue moves on — it never strands the jobs behind it."""
+    from ferrodac.ui.panels import PANEL_TYPES
+    w = make_window()
+    now = time.time()
+    order = []
+    blocker = tmp_path / "file-not-dir"
+    blocker.write_text("x")
+
+    def chart(name):
+        p = PANEL_TYPES["chart"][1]()
+        p.panel_id = name
+        return p
+    w._render_offscreen([chart("one")], now - 60, now, str(tmp_path), None,
+                        lambda f: order.append(("one", f)), prebuilt=True,
+                        sources=lambda: [])
+    w._render_offscreen([chart("bad")], now - 60, now, str(blocker / "sub"), None,
+                        lambda f: order.append(("bad", f)), prebuilt=True,
+                        sources=lambda: [])
+    w._render_offscreen([chart("three")], now - 60, now, str(tmp_path), None,
+                        lambda f: order.append(("three", f)), prebuilt=True,
+                        sources=lambda: [])
+    assert _pump(qapp, lambda: len(order) == 3, 20.0), order
+    assert [o[0] for o in order] == ["one", "bad", "three"]
+    assert order[1][1] == [] and order[2][1]
+    # an exception escaping the start itself: done([]) once, the next job runs
+    real = w._start_offscreen
+
+    def boom(job):
+        if job["label"] == "boom":
+            raise RuntimeError("injected")
+        real(job)
+    monkeypatch.setattr(w, "_start_offscreen", boom)
+    order.clear()
+    w._render_offscreen([chart("b")], now - 60, now, str(tmp_path), None,
+                        lambda f: order.append(("boom", f)), prebuilt=True,
+                        sources=lambda: [], label="boom")
+    w._render_offscreen([chart("four")], now - 60, now, str(tmp_path), None,
+                        lambda f: order.append(("four", f)), prebuilt=True,
+                        sources=lambda: [])
+    assert _pump(qapp, lambda: len(order) == 2, 20.0), order
+    assert order[0] == ("boom", []) and order[1][1]
+
+
+def test_a_queued_recording_export_renders_the_charts_there_when_it_starts(
+        qapp, make_window, tmp_path):
+    """The recording export waits behind a procedure plot; a layout opened meanwhile
+    deletes the panels that were there when it was asked for."""
+    from ferrodac.ui.panels import PANEL_TYPES
+    w = make_window()
+    now = time.time()
+    rec = w.dashboard.markers.add(now - 120, "run", kind="recording", t_end=now - 60)
+    p = PANEL_TYPES["chart"][1]()
+    p.panel_id = "procplot"
+    first, got = [], []
+    w._render_offscreen([p], now - 60, now, str(tmp_path / "a"), None, first.append,
+                        prebuilt=True, sources=lambda: [])
+    w._render_recording_plots(rec, str(tmp_path / "rec"), on_done=got.append)
+    w.dashboard.import_layout({"panels": [{"id": "chart-9", "kind": "chart"}],
+                               "routes": {}})
+    assert _pump(qapp, lambda: got, 30.0)
+    assert [os.path.basename(f["abspath"]) for f in got[0]] == ["chart-9.png"]
+
+
 # -- the doc write service ---------------------------------------------------------
 def test_doc_write_service_file_path(qapp, tmp_path):
     pytest.importorskip("qtpy.QtWebEngineWidgets")
@@ -415,3 +481,441 @@ def test_tag_add_takes_kind_severity_refs_payload_and_t_end(qapp, control_surfac
         s.dispatch("tag.add", {"label": "x", "refs": ["bogus:1"]})
     with pytest.raises(ControlError):
         s.dispatch("tag.add", {"label": "x", "severity": "loud"})
+
+
+# -- review follow-ups ---------------------------------------------------------------
+def test_a_broken_file_keeps_its_bindings_until_it_loads_again(qapp, make_window):
+    """A procedure file that does not parse registers no ports; the coalesced
+    ports_changed must not read that as "unrouted" and erase instances.json."""
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    sk = w.dashboard.procedure_sink_key(pid, "pressure")
+    path = host.path(pid)
+    with open(path, encoding="utf-8") as fh:
+        good = fh.read()
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("def broken(:\n")
+    host._reload(pid)
+    assert host.meta(pid).error and sk not in w.dashboard._sinks
+    for _ in range(20):
+        qapp.processEvents()
+    assert host.entry(pid)["bindings"] == {"pressure": KEY}
+    with open(host.instances_path(), encoding="utf-8") as fh:
+        assert json.load(fh)["instances"][0]["bindings"] == {"pressure": KEY}
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(good)
+    host._reload(pid)
+    for _ in range(20):
+        qapp.processEvents()
+    assert host.entry(pid)["bindings"] == {"pressure": KEY}
+    assert w.dashboard.procedure_bindings() == {sk: KEY}
+    # a clean file that no longer declares the sink does drop it
+    host._metas[pid] = replace_meta(host.meta(pid), sinks={})
+    host._on_ports_changed()
+    assert host.entry(pid)["bindings"] == {}
+
+
+def replace_meta(meta, **kw):
+    from dataclasses import replace
+    return replace(meta, **kw)
+
+
+def test_a_wrongly_shaped_instances_file_is_set_aside_not_raised(qapp, make_window):
+    w = make_window()
+    host = w.procedures
+    path = host.instances_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"instances": [{"id": "a", "params": "x", "bindings": []},
+                                 {"id": "b", "name": ["no"], "bindings": {"s": 3}},
+                                 5, {"name": "no id"}]}, fh)
+    host.set_project(w._project_mgr.active)          # must not raise
+    got = {e["id"]: e for e in host.entries()}
+    assert set(got) == {"a", "b"}
+    assert got["a"]["params"] == {} and got["a"]["bindings"] == {}
+    assert got["b"]["name"] == "b" and got["b"]["bindings"] == {}
+    folder = os.path.dirname(path)
+    assert any(n.startswith("instances.json.bad-") for n in os.listdir(folder))
+    assert "wrong shape" in w.statusBar().currentMessage()
+    # not JSON at all: nothing loaded, the original kept aside, no exception
+    for n in os.listdir(folder):
+        if n.startswith("instances.json.bad-"):
+            os.remove(os.path.join(folder, n))
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("{nope")
+    host.set_project(w._project_mgr.active)
+    assert host.entries() == []
+    assert any(n.startswith("instances.json.bad-") for n in os.listdir(folder))
+
+
+def _blocking_runner_call(monkeypatch, host, name):
+    """Make ``host.runner.<name>`` block until released (a busy instance)."""
+    import threading
+    gate = threading.Event()
+    calls = []
+
+    def blocked(*a, **k):
+        calls.append(a)
+        gate.wait(30)
+        return []
+    monkeypatch.setattr(host.runner, name, blocked)
+    return gate, calls
+
+
+def test_build_report_wait_is_cancellable_and_the_button_comes_back(
+        qapp, make_window, monkeypatch):
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    panel = w.procedures_panel
+    gate, calls = _blocking_runner_call(monkeypatch, host, "build_report")
+    try:
+        panel.build_report()
+        assert _pump(qapp, lambda: calls, 5.0)
+        assert panel.report_btn.text() == "Cancel report"
+        task = panel._report_task
+        ended = []
+        task.done.connect(lambda: ended.append(True))
+        t0 = time.monotonic()
+        panel.report_btn.click()                 # Cancel: stop waiting at once
+        assert panel.report_btn.text() == "Build report"
+        assert _pump(qapp, lambda: ended, 5.0), "the pool worker is still waiting"
+        assert time.monotonic() - t0 < 3.0
+        # a shutdown ends a wait just as quickly (no 900 s join at exit)
+        got = []
+        task = host.build_report((time.time() - 60, time.time()), got.append)
+        ended2 = []
+        task.done.connect(lambda: ended2.append(True))
+        host._closed = True
+        assert _pump(qapp, lambda: ended2, 5.0)
+        assert got == []                         # cancelled: no callback
+    finally:
+        host._closed = False
+        gate.set()
+
+
+def test_run_over_window_lists_its_outcomes(qapp, make_window, monkeypatch):
+    from ferrodac.ui import procedures_dock as pd
+    w = make_window()
+    host, pid = _add_pumpdown(w, enable=True)
+    _state(qapp, host, pid, lambda s: s.enabled)
+    shown = []
+
+    class Recorder:
+        def __init__(self, title, outcomes, parent=None, *, empty=None):
+            shown.append((title, outcomes, pd.outcomes_text(outcomes, empty)))
+
+        def show(self):
+            pass
+    monkeypatch.setattr(pd, "OutcomesDialog", Recorder)
+    monkeypatch.setattr(pd.RunWindowDialog, "exec", lambda self: 1)
+    now = time.time()
+    monkeypatch.setattr(pd.RunWindowDialog, "value",
+                        lambda self: (now - 7200, now - 3600))
+    w.procedures_panel.run_window(pid)
+    assert _pump(qapp, lambda: shown, 30.0)
+    title, outcomes, text = shown[0]
+    assert title == "Run Pump-down time over a window" and outcomes == []
+    assert text.startswith("Nothing ran: Pump-down time found no trigger")
+
+
+def test_an_unrouted_instance_cannot_run_from_anywhere(qapp, make_window):
+    from ferrodac.procedures import ProcedureError
+    w = make_window()
+    host, pid = _add_pumpdown(w, route=False)
+    chart = w.dashboard.panel(w.dashboard.default_sink_id)
+    t = time.time() - 5 * 3600
+    label, enabled, tip, cb = chart.procedure_menu_entries(t)[0]
+    assert "unrouted" in label and not enabled and cb is None and "route" in tip
+    for call in (lambda: host.run_at(pid, t), lambda: host.run_window(pid, t, t + 60),
+                 lambda: host.run_again(pid, "x")):
+        with pytest.raises(ProcedureError, match="route its 1 required sink"):
+            call()
+    assert not [m for m in w.dashboard.markers.all() if m.kind == "pumpdown"]
+    card = w.procedures_panel.card(pid)
+    for text in ("▶ Run at…", "Run over window…"):
+        assert not card.buttons[text].isEnabled()
+        assert "route" in card.buttons[text].toolTip()
+    _gauge(w)
+    w.dashboard.set_route(KEY, w.dashboard.procedure_sink_key(pid, "pressure"), True)
+    assert _pump(qapp, lambda: w.procedures_panel.card(pid).buttons[
+        "▶ Run at…"].isEnabled())
+    assert chart.procedure_menu_entries(t)[0][0] == "Enable and run: Pump-down time"
+
+
+def test_trust_from_the_card_rearms_a_changed_file(qapp, make_window):
+    from ferrodac.procedures import Status
+    w = make_window()
+    host, pid = _add_pumpdown(w, enable=True)
+    _state(qapp, host, pid, lambda s: s.status == Status.ARMED)
+    with open(host.path(pid), "a", encoding="utf-8") as fh:
+        fh.write("\n# edited after a git pull\n")
+    host._reload(pid)
+    st = _state(qapp, host, pid, lambda s: s.status == Status.UNTRUSTED)
+    assert st.status == Status.UNTRUSTED
+    card = w.procedures_panel.card(pid)
+    assert "Trust…" in card.buttons
+    assert host.trust(pid, trust=True)
+    st = _state(qapp, host, pid, lambda s: s.status == Status.ARMED)
+    assert st.status == Status.ARMED and st.enabled
+    assert "Trust…" not in w.procedures_panel.card(pid).buttons
+
+
+def test_update_from_library_asks_first_and_keeps_a_backup(
+        qapp, make_window, monkeypatch):
+    from qtpy.QtWidgets import QMessageBox
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    path = host.path(pid)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("\n# my threshold tweak\n")
+    host._refresh_library_state()
+    assert host.library_differs(pid)
+    answers = [QMessageBox.StandardButton.No]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: answers[0])
+    w.procedures_panel.update_from_library(pid)
+    with open(path, encoding="utf-8") as fh:
+        assert "my threshold tweak" in fh.read()           # No: nothing touched
+    assert not os.path.exists(path + ".bak")
+    answers[0] = QMessageBox.StandardButton.Yes
+    w.procedures_panel.update_from_library(pid)
+    with open(path, encoding="utf-8") as fh:
+        assert "my threshold tweak" not in fh.read()
+    with open(path + ".bak", encoding="utf-8") as fh:
+        assert "my threshold tweak" in fh.read()           # the edit is kept aside
+    assert os.path.exists(os.path.splitext(path)[0] + ".md.bak")
+    assert not host.library_differs(pid)
+
+
+def test_import_refuses_a_duplicate_id_and_asks_before_replacing(
+        qapp, make_window, tmp_path):
+    from ferrodac.procedures import ProcedureError
+    from ferrodac.ui.procedures_host import ImportConflict
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    proj_py = host.path(pid)
+    with open(proj_py, encoding="utf-8") as fh:
+        code = fh.read()
+    v2 = tmp_path / "pumpdown_v2.py"                 # same ID, another file name
+    v2.write_text(code + "\n# v2\n", encoding="utf-8")
+    with pytest.raises(ProcedureError, match="already has a procedure with ID"):
+        host.import_file(str(v2))
+    assert not os.path.exists(os.path.join(os.path.dirname(proj_py), "pumpdown_v2.py"))
+    same = tmp_path / "x" / "pumpdown.py"             # same name, other content
+    same.parent.mkdir()
+    same.write_text(code + "\n# imported\n", encoding="utf-8")
+    with pytest.raises(ImportConflict):
+        host.import_file(str(same))
+    info = host.import_file(str(same), replace=True)
+    assert os.path.samefile(info.path, proj_py) and info.source == "project"
+    with open(proj_py + ".bak", encoding="utf-8") as fh:
+        assert "# imported" not in fh.read()
+    fresh = tmp_path / "leak.py"                      # a new ID: the COPY is returned
+    fresh.write_text(code.replace('ID = "pumpdown"', 'ID = "leak"'), encoding="utf-8")
+    info = host.import_file(str(fresh))
+    assert info.id == "leak"
+    assert os.path.dirname(info.path) == os.path.dirname(proj_py)
+
+
+def test_params_keep_their_declared_type(qapp):
+    from ferrodac.ui.procedures_dock import SettingsDialog, _parse_param
+    assert _parse_param("3*3600", 10800) == 10800
+    assert isinstance(_parse_param("3*3600", 10800), int)
+    assert _parse_param("1e-3", 1e-4) == pytest.approx(1e-3)
+    assert _parse_param("2", 1.5) == 2.0 and isinstance(_parse_param("2", 1.5), float)
+    assert _parse_param("no", True) is False and _parse_param("on", False) is True
+    assert _parse_param("abc", "x") == "abc" and _parse_param("'q'", "x") == "q"
+    for bad, default in (("1e-3 mbar", 1e-3), ("3 * x", 10800), ("1.5", 3),
+                         ("maybe", True), ("__import__('os')", 1.0)):
+        with pytest.raises(ValueError):
+            _parse_param(bad, default)
+
+    class Meta:
+        params = {"threshold": {"value": 1e-3, "label": "Threshold", "unit": "mbar"}}
+        heading = doc = ""
+    dlg = SettingsDialog({"name": "P", "params": {}}, Meta())
+    edit = dlg.params["threshold"][0]
+    edit.setText("1e-3 mbar")
+    assert not dlg.ok.isEnabled() and "Threshold" in dlg.error.text()
+    edit.setText("2e-3")
+    assert dlg.ok.isEnabled() and dlg.values()["params"] == {"threshold": 2e-3}
+    dlg.deleteLater()
+
+
+def test_report_not_placed_shows_on_the_card_and_in_the_outcomes(qapp, make_window):
+    from dataclasses import replace
+
+    from ferrodac.procedures import RunOutcome, Status
+    from ferrodac.ui.procedures_dock import outcomes_text
+    oc = RunOutcome("i", "Pumpdown", "r", "k", "e1", time.time(), "done", "warning",
+                    block="not_placed",
+                    problems=["report not placed in README.md under Pumpdown"])
+    text = outcomes_text([oc])
+    assert "report not placed" in text and "not_placed" not in text.split("·")[3]
+    w = make_window()
+    host, pid = _add_pumpdown(w, enable=True)
+    st = _state(qapp, host, pid, lambda s: s.enabled)
+    host._on_state(pid, replace(st, status=Status.WARNING, last_result={
+        "result": "warning", "status": "done", "t": time.time(), "event_id": "e1",
+        "problems": ["report not placed in README.md under Pumpdown"]}))
+    card = w.procedures_panel.card(pid)
+    assert "report not placed" in card.status.text()
+    assert "incomplete data" not in card.status.text()
+
+
+def test_a_renamed_instance_renames_its_sinks_in_the_sources_menu(qapp, make_window):
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    before = w.sources_panel._signature()
+    host.update(pid, name="Chamber A")
+    after = w.sources_panel._signature()
+    assert after != before
+    assert any("Chamber A · Chamber pressure" in str(s) for s in after[2])
+
+
+def test_plot_replace_is_retried_while_windows_holds_the_png(tmp_path, monkeypatch):
+    from ferrodac.ui import docwrite
+    src, dst = tmp_path / "a.png", tmp_path / "plot.png"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    real = os.replace
+    fails = [2]
+
+    def flaky(a, b):
+        if fails[0]:
+            fails[0] -= 1
+            raise PermissionError(32, "in use")
+        real(a, b)
+    monkeypatch.setattr(docwrite.os, "replace", flaky)
+    monkeypatch.setattr(docwrite, "REPLACE_PAUSE_S", 0.0)
+    docwrite.replace_retrying(str(src), str(dst))
+    assert dst.read_bytes() == b"new"
+    fails[0] = 99
+    src.write_bytes(b"newer")
+    with pytest.raises(PermissionError):
+        docwrite.replace_retrying(str(src), str(dst))
+    from ferrodac.ui import procedures_host
+    assert procedures_host.replace_retrying is docwrite.replace_retrying
+
+
+# -- the doc write service: never the file under an open editor ----------------------
+class _FakeView:
+    """A DocView stand-in: ``replies`` are what ``current_text`` answers, one per
+    call (``...`` = never answers); ``apply_text`` records and echoes."""
+    collaborating = True
+    js_ready = True
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.applied = []
+
+    def current_text(self, cb):
+        r = self.replies.pop(0) if self.replies else ...
+        if r is not ...:
+            from qtpy.QtCore import QTimer
+            QTimer.singleShot(0, lambda: cb(r))
+
+    def apply_text(self, text, cb):
+        self.applied.append(text)
+        from qtpy.QtCore import QTimer
+        QTimer.singleShot(0, lambda: cb(text))
+
+
+def _svc(monkeypatch, view):
+    pytest.importorskip("qtpy.QtWebEngineWidgets")
+    from ferrodac.ui.docs import DocWriteService
+    svc = DocWriteService()
+    svc.REPLY_TIMEOUT_MS, svc.RETRY_MS, svc.VIEW_DEADLINE_MS = 100, 30, 600
+    monkeypatch.setattr(DocWriteService, "view_for", staticmethod(lambda path: view))
+    return svc
+
+
+def _upsert(t):
+    from ferrodac.procedures import docsection
+    return docsection.upsert_block(t, "Pumpdown", "i:e", "BODY")
+
+
+def test_doc_write_never_writes_the_file_under_a_silent_view(qapp, tmp_path,
+                                                             monkeypatch):
+    from ferrodac.procedures import NOT_PLACED
+    p = tmp_path / "README.md"
+    p.write_text("# R\n", encoding="utf-8")
+    view = _FakeView([...])                          # a stalled renderer
+    svc = _svc(monkeypatch, view)
+    got = []
+    svc.write(str(p), _upsert, got.append)
+    assert _pump(qapp, lambda: got, 5.0)
+    assert got[0] is NOT_PLACED and p.read_text(encoding="utf-8") == "# R\n"
+    assert view.applied == []
+
+
+def test_doc_write_waits_for_a_collaborating_view_that_is_not_ready(
+        qapp, tmp_path, monkeypatch):
+    from ferrodac.procedures import NOT_PLACED, docsection
+    p = tmp_path / "README.md"
+    p.write_text("# R\n", encoding="utf-8")
+    nr = {"notReady": True}
+    view = _FakeView([nr, nr, "# R\n\nlive text\n"])  # then the room's state arrives
+    svc = _svc(monkeypatch, view)
+    got = []
+    svc.write(str(p), _upsert, got.append)
+    assert _pump(qapp, lambda: got, 5.0)
+    assert got[0] is not NOT_PLACED and got[0].action == docsection.HEADING_CREATED
+    assert len(view.applied) == 1 and "live text" in view.applied[0]
+    assert p.read_text(encoding="utf-8") == "# R\n"  # through the editor, not the file
+    # never ready: NOT_PLACED at the deadline, the CRDT and the file untouched
+    view2 = _FakeView([nr] * 100)
+    svc2 = _svc(monkeypatch, view2)
+    got2 = []
+    svc2.write(str(p), _upsert, got2.append)
+    assert _pump(qapp, lambda: got2, 5.0)
+    assert got2[0] is NOT_PLACED and view2.applied == []
+    assert p.read_text(encoding="utf-8") == "# R\n"
+
+
+def test_doc_write_abandoned_by_its_caller_is_not_written(qapp, tmp_path,
+                                                          monkeypatch):
+    from ferrodac.procedures import NOT_PLACED
+    p = tmp_path / "README.md"
+    p.write_text("# R\n", encoding="utf-8")
+    svc = _svc(monkeypatch, None)                    # no view: the file path
+    got, mutated = [], []
+
+    def mutate(t):
+        mutated.append(t)
+        return _upsert(t)
+    svc.write(str(p), mutate, got.append, cancelled=lambda: True)
+    assert _pump(qapp, lambda: got, 5.0)
+    assert got[0] is NOT_PLACED and mutated == []
+    assert p.read_text(encoding="utf-8") == "# R\n"
+    got = []
+    svc.write(str(p), mutate, got.append, cancelled=lambda: False)
+    assert _pump(qapp, lambda: got, 5.0)
+    assert "BODY" in p.read_text(encoding="utf-8")   # no view open: the file
+
+
+# -- the procedure file opens in an editor, never through the OS "open" verb ---------
+def test_a_procedure_file_is_never_handed_to_the_os_open_verb(qapp, make_window,
+                                                              monkeypatch):
+    import subprocess
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    path = host.path(pid)
+    argvs = w._code_editor_argvs
+    assert argvs(path, "", env={}, platform="win32") == [["notepad.exe", path]]
+    assert argvs(path, "", env={}, platform="darwin") == [["open", "-t", path]]
+    assert argvs(path, "", env={"EDITOR": "gedit -s"}, platform="linux",
+                 which=lambda n: None) == [["gedit", "-s", path]]
+    assert argvs(path, "kate {file}", env={}, platform="linux",
+                 which=lambda n: "/usr/bin/xdg-open") == [["kate", path],
+                                                         ["xdg-open", path]]
+    revealed, started = [], []
+    monkeypatch.setattr(w, "_reveal_path", revealed.append)
+
+    def no_editor(argv, **k):
+        started.append(argv)
+        raise OSError("not found")
+    monkeypatch.setattr(subprocess, "Popen", no_editor)
+    w._procedure_nav("open_procedure", {"id": pid})
+    assert started and all(a[-1] == path for a in started)
+    assert revealed == [os.path.dirname(path)]       # the folder, never the .py
+    assert "editor command" in w.statusBar().currentMessage()

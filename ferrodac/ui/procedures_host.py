@@ -49,6 +49,7 @@ from ..core.tag import (ORIGIN_PROCEDURE, SEVERITIES, Marker, color_for, is_mova
 from ..procedures import (Cancelled, InstanceSpec, ProcedureError, ProcedureRunner,
                           Status, contract, loader)
 from ..procedures._files import atomic_write, sha256_file
+from .docwrite import replace_retrying
 from .tasks import GuiTimeout
 
 log = logging.getLogger("ferrodac.procedures")
@@ -60,6 +61,8 @@ GUI_TIMEOUT_S = 10.0         # a bridged tag upsert / tag listing
 PLOT_TIMEOUT_S = 90.0        # ctx.plot waits this long on the render FIFO (§18.4)
 DOC_TIMEOUT_S = 30.0         # ctx.report waits this long on the doc write
 COMMIT_DEBOUNCE_MS = 5000    # procedure outputs → one commit per project per burst
+RUN_WAIT_S = 900.0           # Build report / Run over window give up waiting after this
+WAIT_SLICE_S = 0.25          # … and look at cancel / shutdown this often
 
 STATUS_TEXT = {
     Status.PAUSED: "paused", Status.DISABLED: "off", Status.UNTRUSTED: "not trusted",
@@ -77,6 +80,10 @@ STATUS_COLOR = {
 }
 
 _CLOSED = object()           # a bridged call that found the host shut down
+
+
+class ImportConflict(ProcedureError):
+    """``import_file``: a different file of that name is already in the project."""
 
 
 def marker_copy(m) -> Marker:
@@ -185,10 +192,11 @@ class ProcedureHost(QObject):
         """Follow the active project: drop the old instances' ports, load the new
         project's instances, project their ports (before any layout import's routes
         loop) and hand the runner the new set. Runs in flight are not cancelled."""
+        entries = self._read_entries(project) if project is not None else []
         for e in self._entries:
             self.app.dashboard.remove_procedure_ports(e["id"])
         self._project = project
-        self._entries = self._read_entries(project) if project is not None else []
+        self._entries = entries
         self._metas = {}
         self._states = {pid: st for pid, st in self._states.items()
                         if any(e["id"] == pid for e in self._entries)}
@@ -207,32 +215,93 @@ class ProcedureHost(QObject):
             self.instances_changed.emit()
 
     def _read_entries(self, project) -> list:
+        """The project's instances. A file of the wrong shape (not JSON, no instance
+        list, an entry without an id or with wrongly typed fields) never raises: what
+        can be read is used, the original is copied aside (``instances.json.bad-…``,
+        so the next save does not lose it) and the status bar says so."""
         path = self.instances_path(project)
+        problems: list = []
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
         except FileNotFoundError:
             return []
-        except (OSError, ValueError):
+        except ValueError:
+            data = None
+            problems.append("it is not valid JSON")
+        except OSError as exc:
             log.warning("procedures: unreadable %s — no instances loaded (the file is "
                         "left as it is)", path, exc_info=True)
+            self._say(f"Procedures: {path} could not be read ({exc}) — no instances "
+                      "loaded", 12000)
             return []
         raw = data.get("instances") if isinstance(data, dict) else data
+        if data is not None and not isinstance(raw, list):
+            problems.append("it holds no instance list")
         out = []
         for e in raw if isinstance(raw, list) else []:
-            if not isinstance(e, dict) or not e.get("id"):
+            if not isinstance(e, dict) or not e.get("id") \
+                    or not isinstance(e["id"], (str, int)):
+                problems.append("an entry without an id was skipped")
                 continue
-            out.append({
-                "id": str(e["id"]), "name": str(e.get("name") or e["id"]),
-                "template": str(e.get("template") or ""),
-                "file": str(e.get("file") or ""),
-                "params": dict(e.get("params") or {}),
-                "watch": normalise_watch(e.get("watch", "campaign")),
-                "heading": str(e.get("heading") or ""), "doc": str(e.get("doc") or ""),
-                "bindings": {str(k): str(v) for k, v in (e.get("bindings") or {}).items()
-                             if v},
-            })
+            out.append(self._clean_entry(e, problems))
+        if problems:
+            self._set_aside(path, problems)
         return out
+
+    @staticmethod
+    def _clean_entry(e: dict, problems: list) -> dict:
+        """One instances.json entry with every field of the type the host expects
+        (a wrongly typed field takes its default and is noted in ``problems``)."""
+        pid = str(e["id"])
+
+        def mapping(name: str) -> dict:
+            v = e.get(name)
+            if v is None:
+                return {}
+            if not isinstance(v, dict):
+                problems.append(f"{pid}: {name} is not a mapping (reset)")
+                return {}
+            return v
+
+        def text(name: str, default: str = "") -> str:
+            v = e.get(name)
+            if v is None or v == "":
+                return default
+            if not isinstance(v, (str, int, float)):
+                problems.append(f"{pid}: {name} is not text (reset)")
+                return default
+            return str(v)
+
+        return {
+            "id": pid, "name": text("name", pid), "template": text("template"),
+            "file": text("file"), "params": {str(k): v for k, v in
+                                             mapping("params").items()},
+            "watch": normalise_watch(e.get("watch", "campaign")),
+            "heading": text("heading"), "doc": text("doc"),
+            "bindings": {str(k): str(v) for k, v in mapping("bindings").items()
+                         if isinstance(v, str) and v},
+        }
+
+    def _set_aside(self, path: str, problems: list) -> None:
+        import shutil
+        aside = f"{path}.bad-{time.strftime('%Y%m%d-%H%M%S')}"
+        try:
+            shutil.copy2(path, aside)
+        except OSError:
+            log.warning("procedures: could not copy %s aside", path, exc_info=True)
+            aside = ""
+        why = "; ".join(problems[:5]) + (" …" if len(problems) > 5 else "")
+        log.warning("procedures: %s has the wrong shape (%s)%s", path, why,
+                    f" — the original is kept as {aside}" if aside else "")
+        self._say(f"Procedures: {os.path.basename(path)} had the wrong shape ({why})"
+                  + (f" — the original is kept as {os.path.basename(aside)}"
+                     if aside else ""), 15000)
+
+    def _say(self, msg: str, ms: int = 8000) -> None:
+        bar = getattr(self.app, "statusBar", None)
+        if bar is not None:
+            bar().showMessage(msg, ms)
 
     def _save_entries(self) -> None:
         if self._project is None:
@@ -427,21 +496,60 @@ class ProcedureHost(QObject):
         self._schedule_commit(p.path, f"procedure added: {entry['name']}")
         return pid
 
-    def import_file(self, path: str):
+    def import_file(self, path: str, *, replace: bool = False):
         """Copy a procedure file from anywhere into the project's ``procedures/``;
-        returns its project TemplateInfo (ready to ``add``)."""
+        returns the TemplateInfo of the COPY (ready to ``add``). Refuses a file whose
+        ID another project file already has (the add would pick that one), and raises
+        ``ImportConflict`` when a different file of the same name is there — call
+        again with ``replace=True`` to overwrite it (kept first as ``<name>.bak``)."""
         p = self._require_project()
         meta = contract.load_metadata(path)
         if meta.error:
             raise ProcedureError(f"{os.path.basename(path)}: {meta.error}")
-        info = loader.TemplateInfo(id=meta.id, title=meta.title, doc=meta.docstring,
-                                   path=path, source="import", sha=sha256_file(path),
-                                   meta=meta)
-        dest = loader.copy_into_project(info, p.path)
-        found = loader.find_template(meta.id, p.path, sources=("project",))
-        return found if found is not None else loader.TemplateInfo(
-            id=meta.id, title=meta.title, doc=meta.docstring, path=dest,
-            source="project", sha=sha256_file(dest), meta=meta)
+        folder = loader.project_procedures_dir(p.path)
+        dest = os.path.join(folder, os.path.basename(path))
+        same = os.path.exists(dest) and os.path.samefile(path, dest)
+        for other in self._project_files(folder):
+            if os.path.normcase(other) == os.path.normcase(dest):
+                continue
+            if contract.load_metadata(other).id == meta.id:
+                raise ProcedureError(
+                    f"the project already has a procedure with ID {meta.id!r} "
+                    f"({os.path.basename(other)}); change ID in "
+                    f"{os.path.basename(path)} before importing it, or remove that "
+                    "file from the project's procedures/ folder")
+        if not same:                          # the .py and its report templates
+            pairs = [(path, dest)] + [(src, os.path.join(folder, *rel.split("/")))
+                                      for src, rel in loader.companion_files(path)]
+            clash = [d for src, d in pairs
+                     if os.path.isfile(d) and sha256_file(d) != sha256_file(src)]
+            if clash and not replace:
+                names = ", ".join(os.path.relpath(d, folder).replace(os.sep, "/")
+                                  for d in clash)
+                raise ImportConflict(
+                    f"the project already has a different {names} — replace it with "
+                    "the imported file? (each current file is kept as <name>.bak)")
+            for d in clash:
+                with open(d, "rb") as fh:
+                    atomic_write(d + ".bak", fh.read())
+            info = loader.TemplateInfo(id=meta.id, title=meta.title,
+                                       doc=meta.docstring, path=path, source="import",
+                                       sha=sha256_file(path), meta=meta)
+            dest = loader.copy_into_project(info, p.path)
+        dmeta = contract.load_metadata(dest)
+        return loader.TemplateInfo(id=dmeta.id, title=dmeta.title, doc=dmeta.docstring,
+                                   path=dest, source="project", sha=sha256_file(dest),
+                                   error=dmeta.error, meta=dmeta)
+
+    @staticmethod
+    def _project_files(folder: str) -> list:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return []
+        return [os.path.join(folder, n) for n in names
+                if n.endswith(".py") and not n.startswith(("_", "."))
+                and os.path.isfile(os.path.join(folder, n))]
 
     def remove(self, pid: str) -> None:
         """Drop the instance (cancels its run); its file stays in the project."""
@@ -479,18 +587,44 @@ class ProcedureHost(QObject):
         if self._project is not None:
             self._schedule_commit(self._project.path, f"procedure settings: {e['name']}")
 
-    def update_from_library(self, pid: str) -> None:
-        """Copy the library's version of this procedure over the project's copy."""
+    def library_update_files(self, pid: str) -> list:
+        """The project files *Update from library* would overwrite (relative to the
+        project), for the question the dock asks first."""
+        e = self._need(pid)
+        lib = loader.library_counterpart(self._abs(e))
+        if lib is None:
+            return []
+        proj = self._require_project()
+        dest = loader.project_procedures_dir(proj.path)
+        out = []
+        for _src, rel in [(lib.path, os.path.basename(lib.path)),
+                          *loader.companion_files(lib.path)]:
+            path = os.path.join(dest, *rel.split("/"))
+            if os.path.isfile(path):
+                out.append(os.path.relpath(path, proj.path).replace(os.sep, "/"))
+        return out
+
+    def update_from_library(self, pid: str) -> list:
+        """Copy the library's version of this procedure over the project's copy. Every
+        project file it overwrites is kept first as ``<name>.bak`` beside it (and so
+        lands in the boundary commit); returns those backups (project-relative)."""
         e = self._need(pid)
         lib = loader.library_counterpart(self._abs(e))
         if lib is None:
             raise ProcedureError("no library copy of this procedure")
         proj = self._require_project()
+        backups = []
+        for rel in self.library_update_files(pid):
+            src = os.path.join(proj.path, *rel.split("/"))
+            with open(src, "rb") as fh:
+                atomic_write(src + ".bak", fh.read())
+            backups.append(rel + ".bak")
         path = loader.copy_into_project(lib, proj.path)
         e["file"] = os.path.relpath(path, proj.path).replace(os.sep, "/")
         self._save_entries()
         self._reload(pid)
         self._schedule_commit(proj.path, f"procedure updated: {e['name']}")
+        return backups
 
     def _reload(self, pid: str) -> None:
         """Re-read an instance's file (new sinks/params): the runner re-creates it
@@ -539,6 +673,24 @@ class ProcedureHost(QObject):
     def ensure_trusted(self, pid: str, trust=None) -> bool:
         return self._decide_trust(self.path(pid), trust)
 
+    def trust(self, pid: str, trust=None) -> bool:
+        """The card's *Trust…* (shown while the light says "not trusted"): ask the
+        trust question for the file as it is now and, on yes, re-arm the instance so
+        its automatic triggers run again without switching it off and on."""
+        if not self.ensure_trusted(pid, trust):
+            return False
+        self._rearm_if_trusted(pid)
+        return True
+
+    def _rearm_if_trusted(self, pid: str) -> None:
+        """The runner armed ``pid`` while its file was not trusted; now it is: arm it
+        again (a bindings push re-arms without moving the "live" window's start)."""
+        st = self.state(pid)
+        if st is None or not st.enabled or st.status != Status.UNTRUSTED:
+            return
+        if contract.is_trusted(self.path(pid)):
+            self.runner.set_bindings(pid, dict(self._need(pid).get("bindings") or {}))
+
     # ---------------------------------------------------------- enable/run --
     def set_enabled(self, pid: str, on: bool, *, trust=None) -> bool:
         """The card's active switch ("runs on this machine"). Enabling asks the trust
@@ -549,12 +701,34 @@ class ProcedureHost(QObject):
         self.runner.set_enabled(pid, bool(on))
         return True
 
+    def unrouted_reason(self, pid: str) -> str:
+        """Why ``pid`` cannot run yet for want of routing ("" when every required
+        sink is routed) — the one routing check every run path and view uses."""
+        e = self.entry(pid)
+        meta = self._metas.get(pid)
+        if e is None or meta is None or getattr(meta, "error", ""):
+            return ""                         # a load error says so when it runs
+        bound = e.get("bindings") or {}       # the host's own copy: current at once,
+        missing = [n for n, s in meta.sinks.items()     # unlike the runner's state
+                   if (s or {}).get("required") and not bound.get(n)]
+        if not missing:
+            return ""
+        return (f"route its {len(missing)} required sink(s) first "
+                "(Procedures dock)")
+
     def _check_runnable(self, pid: str, trust) -> None:
+        """Every way to run an instance (▶ Run at…, Run over window…, Run again, the
+        chart menu, ``procedure.run``) checks here: not paused, every required sink
+        routed, the file trusted (asked last, so an unroutable run never asks)."""
         self._need(pid)
         if self.paused:
             raise ProcedureError(PAUSED_TEXT)
+        why = self.unrouted_reason(pid)
+        if why:
+            raise ProcedureError(why)
         if not self.ensure_trusted(pid, trust):
             raise ProcedureError("not trusted on this machine")
+        self._rearm_if_trusted(pid)
 
     def run_at(self, pid: str, t: float, *, trust=None) -> str:
         """▶ Run at… / the chart menu / ``procedure.run {t}``: place a trigger tag aimed
@@ -585,16 +759,68 @@ class ProcedureHost(QObject):
         self._need(pid)
         return self.runner.resolve_edited(pid, block_id, replace_block)
 
-    def build_report(self, span: tuple, on_done, on_error=None) -> None:
+    def build_report(self, span: tuple, on_done, on_error=None):
         """**Build report** over ``span`` for every enabled instance, off the GUI
-        thread; ``on_done([RunOutcome])`` on the GUI thread."""
+        thread; ``on_done([RunOutcome])`` on the GUI thread, or ``on_done(None)`` when
+        the user cancelled it. Returns the Task (``cancel()`` stops waiting; None when
+        it ran synchronously). The wait is cancellable and polls the shutdown flag, so
+        neither a Cancel nor closing the app leaves a pool worker blocked."""
         if self.paused:
             raise ProcedureError(PAUSED_TEXT)
-        from .tasks import run_task
         span = (float(span[0]), float(span[1]))
-        run_task(lambda _ctx: self.runner.build_report(span, timeout=900.0),
-                 on_done=on_done, on_error=on_error, title="Building the report",
-                 why="Procedures replay the campaign window")
+        n = sum(1 for e in self._entries
+                if getattr(self.state(e["id"]), "enabled", False))
+        return self._run_waiting(
+            lambda: self.runner.build_report(span, timeout=RUN_WAIT_S),
+            on_done, on_error, title="Building the report",
+            why="Procedures replay the campaign window",
+            detail=f"waiting for {n} enabled procedure(s)")
+
+    def run_window_async(self, pid: str, t0: float, t1: float, on_done,
+                         on_error=None, *, trust=None):
+        """*Run over window…* from the card: queue the run (``run_window``, which may
+        ask the trust question), then wait for its outcomes off the GUI thread.
+        ``on_done([RunOutcome])``; ``on_done(None)`` when the wait was cancelled or
+        timed out (the run itself goes on; the card shows its result)."""
+        run_id = self.run_window(pid, t0, t1, trust=trust)
+        return self._run_waiting(
+            lambda: self.runner.wait_run(run_id, timeout=RUN_WAIT_S),
+            on_done, on_error, title="Running over the window",
+            why=f"{self._need(pid)['name']} replays the window", detail="")
+
+    def _run_waiting(self, blocking, on_done, on_error, *, title: str, why: str,
+                     detail: str):
+        """Run ``blocking()`` (a runner wait) on a DAEMON thread and wait for it from
+        a cancellable task in short slices: a cancel (the task's ✕, or ``cancel()``
+        on the returned Task) or a host shutdown ends the wait within a slice, and
+        the daemon thread never keeps the process alive at exit."""
+        from .tasks import TaskCancelled, run_task
+
+        def work(ctx):
+            box: dict = {}
+            done = threading.Event()
+
+            def target() -> None:
+                try:
+                    box["value"] = blocking()
+                except BaseException as exc:  # noqa: BLE001 — handed to the waiter
+                    box["error"] = exc
+                finally:
+                    done.set()
+            threading.Thread(target=target, name="procedure-wait", daemon=True).start()
+            if detail:
+                ctx.progress(None, detail)
+            while not done.wait(WAIT_SLICE_S):
+                if self._closed:
+                    raise TaskCancelled()
+                if ctx.cancelled:
+                    return None
+            if "error" in box:
+                raise box["error"]
+            return box.get("value")
+
+        return run_task(work, on_done=on_done, on_error=on_error, title=title,
+                        why=why, cancellable=True)
 
     def campaign_span(self) -> "tuple | None":
         p = self._project
@@ -619,16 +845,15 @@ class ProcedureHost(QObject):
                 continue
             st = self.state(pid)
             name = e["name"]
+            why = self.unrouted_reason(pid)
             if self.paused:
                 out.append((f"{name} — {PAUSED_TEXT}", False, PAUSED_TEXT, None))
+            elif why:                            # before "Enable and run": an off AND
+                out.append((f"{name} — unrouted", False, why, None))   # unrouted one
             elif st is not None and not st.enabled:
                 out.append((f"Enable and run: {name}", True,
                             f"Switch {name} on on this machine and place its trigger "
                             f"at {stamp}", lambda t, pid=pid: self._enable_and_run(pid, t)))
-            elif st is not None and st.routed < st.required:
-                out.append((f"{name} — unrouted", False,
-                            f"route its {st.required - st.routed} required sink(s) "
-                            "first (Procedures dock)", None))
             else:
                 out.append((name, True, f"Place {name}'s trigger here ({stamp})",
                             lambda t, pid=pid: self._menu_run(pid, t)))
@@ -708,20 +933,10 @@ class ProcedureHost(QObject):
         self.state_changed.emit(pid)
 
     def _on_ports_changed(self) -> None:
+        if self._closed:                      # a teardown never rewrites instances.json
+            return
         self._refresh_units()
-        dash = self.app.dashboard
-        snap = dash.procedure_bindings()
-        changed = []
-        for e in self._entries:
-            meta = self._metas.get(e["id"])
-            b = {}
-            for sink in (meta.sinks if meta is not None else {}):
-                key = snap.get(dash.procedure_sink_key(e["id"], sink))
-                if key:
-                    b[sink] = key
-            if b != (e.get("bindings") or {}) and not self._applying:
-                e["bindings"] = b
-                changed.append(e["id"])
+        changed = [] if self._applying else self._adopt_routes()
         if changed:
             self._save_entries()
             for pid in changed:
@@ -732,6 +947,40 @@ class ProcedureHost(QObject):
             if self._badges.get(e["id"]) != badge or e["id"] in changed:
                 self._badges[e["id"]] = badge
                 self.state_changed.emit(e["id"])
+
+    def _adopt_routes(self) -> list:
+        """Fold the dashboard's routes into the instances' bindings; returns the ids
+        whose bindings changed. The stored bindings are MERGED, never replaced: only
+        a sink with a projected port takes the dashboard's state, and a binding of a
+        sink without a port is kept — its file may not parse right now (a syntax
+        error, a missing file) and the binding must survive until it does. A binding
+        is dropped only when the file loaded cleanly and no longer declares the sink.
+        """
+        dash = self.app.dashboard
+        snap = dash.procedure_bindings()
+        changed = []
+        for e in self._entries:
+            meta = self._metas.get(e["id"])
+            if meta is None or getattr(meta, "error", ""):
+                continue                      # unreadable file: leave its bindings be
+            old = dict(e.get("bindings") or {})
+            b = dict(old)
+            for sink in list(b):
+                if sink not in meta.sinks:
+                    b.pop(sink)               # the file dropped that sink
+            for sink in meta.sinks:
+                sk = dash.procedure_sink_key(e["id"], sink)
+                if sk not in dash._sinks:
+                    continue                  # no port (yet): keep what is stored
+                key = snap.get(sk)
+                if key:
+                    b[sink] = key
+                else:
+                    b.pop(sink, None)
+            if b != old:
+                e["bindings"] = b
+                changed.append(e["id"])
+        return changed
 
     def _refresh_units(self) -> None:
         self._units = {p.key: p.unit or "" for p in self.app.dashboard.source_ports()}
@@ -875,6 +1124,7 @@ class ProcedureHost(QObject):
             deadline = time.monotonic() + timeout
             while not ev.wait(0.1):
                 if self._closed:
+                    box["cancelled"] = True
                     raise Cancelled()
                 if cancel is not None and cancel.is_set():
                     box["cancelled"] = True
@@ -946,7 +1196,7 @@ class ProcedureHost(QObject):
                 src = files[0]["abspath"]
                 try:
                     if os.path.abspath(src) != os.path.abspath(job.dest_path):
-                        os.replace(src, job.dest_path)
+                        replace_retrying(src, job.dest_path)   # Windows: held open
                     box["value"] = job.dest_path
                 except OSError as exc:
                     box["error"] = f"the plot could not be saved: {exc}"
@@ -1055,7 +1305,8 @@ class ProcedureHost(QObject):
             except Exception as exc:  # noqa: BLE001 — handed to the run
                 failed(exc)
             return
-        self.docs.write(path, mutate, done, failed)
+        self.docs.write(path, mutate, done, failed,
+                        cancelled=lambda: bool(box.get("cancelled")) or self._closed)
 
     def _schedule_commit(self, project_path: str, message: str) -> None:
         """A boundary commit of THAT project (never "the active one"), debounced per

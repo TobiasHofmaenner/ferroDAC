@@ -9,6 +9,7 @@ changes (coalesced per event-loop turn) and all together when the instance set d
 from __future__ import annotations
 
 import ast
+import math
 import os
 import time
 
@@ -21,7 +22,7 @@ from qtpy.QtWidgets import (QComboBox, QDateTimeEdit, QDialog, QDialogButtonBox,
 
 from ..procedures import ProcedureError, Status
 from ._common import clear_layout
-from .procedures_host import status_color, status_text
+from .procedures_host import ImportConflict, status_color, status_text
 
 _SMALL = "color:#7f8a99; font-size:10px;"
 _CARD_QSS = ("#ProcCard { background:#171c26; border:1px solid #232a38;"
@@ -38,6 +39,10 @@ def _clock(t) -> str:
     if lt[:3] == time.localtime()[:3]:
         return time.strftime("%H:%M:%S", lt)
     return time.strftime("%Y-%m-%d %H:%M", lt)
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 def _dt_edit(t: float) -> QDateTimeEdit:
@@ -108,16 +113,84 @@ class RunWindowDialog(QDialog):
         return (_epoch(self.t0), _epoch(self.t1))
 
 
-def _parse_param(text: str, default):
-    """A param edit's text → a value: a Python literal (number, string, list…) when
-    it parses, else the text itself (a bare word is a string)."""
-    text = text.strip()
+_ARITH_OPS = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b,
+              ast.Mult: lambda a, b: a * b, ast.Div: lambda a, b: a / b,
+              ast.FloorDiv: lambda a, b: a // b, ast.Mod: lambda a, b: a % b,
+              ast.Pow: lambda a, b: a ** b}
+
+
+def _arith(text: str) -> "int | float":
+    """A number, or simple arithmetic on numbers (``3 * 3600``, ``1e-3``, ``-2``) —
+    no names, no calls. Raises ValueError otherwise."""
+    def ev(node):
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) \
+                and not isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+            v = ev(node.operand)
+            return -v if isinstance(node.op, ast.USub) else v
+        if isinstance(node, ast.BinOp) and type(node.op) in _ARITH_OPS:
+            a, b = ev(node.left), ev(node.right)
+            if isinstance(node.op, ast.Pow) and abs(b) > 64:
+                raise ValueError("exponent too large")
+            return _ARITH_OPS[type(node.op)](a, b)
+        raise ValueError("not a number")
     try:
-        v = ast.literal_eval(text)
+        return ev(ast.parse(text.strip(), mode="eval").body)
+    except (SyntaxError, ZeroDivisionError, OverflowError, TypeError) as exc:
+        raise ValueError(str(exc) or "not a number") from exc
+
+
+_TRUE = ("true", "yes", "on", "1")
+_FALSE = ("false", "no", "off", "0")
+
+
+def _parse_param(text: str, default):
+    """A param edit's text → a value of the DECLARED type (the default's): a bool
+    from true/false/yes/no/on/off/1/0, an int or float from a number or simple
+    arithmetic (``3 * 3600``), a str as typed; other defaults (lists, dicts, None)
+    take a Python literal. Raises ValueError with a message for the dialog."""
+    raw = text.strip()
+    if isinstance(default, bool):
+        low = raw.casefold()
+        if low in _TRUE:
+            return True
+        if low in _FALSE:
+            return False
+        raise ValueError("expects yes or no (true / false)")
+    if isinstance(default, int):
+        try:
+            v = _arith(raw)
+        except ValueError:
+            raise ValueError("expects a whole number") from None
+        if isinstance(v, float):
+            if not (math.isfinite(v) and v.is_integer()):
+                raise ValueError("expects a whole number")
+            v = int(v)
+        return v
+    if isinstance(default, float):
+        try:
+            v = float(_arith(raw))
+        except (ValueError, OverflowError):
+            raise ValueError("expects a number (simple arithmetic such as 3 * 3600 "
+                             "is fine; the unit is given beside the field)") from None
+        if not math.isfinite(v):
+            raise ValueError("expects a finite number")
+        return v
+    if isinstance(default, str):
+        try:
+            v = ast.literal_eval(raw)
+        except (ValueError, SyntaxError):
+            return raw
+        return v if isinstance(v, str) else raw
+    try:
+        v = ast.literal_eval(raw)
     except (ValueError, SyntaxError):
-        return text
-    if isinstance(default, float) and isinstance(v, int) and not isinstance(v, bool):
-        return float(v)
+        if default is None:
+            return raw
+        raise ValueError(f"expects a {type(default).__name__} literal") from None
+    if default is not None and not isinstance(v, type(default)):
+        raise ValueError(f"expects a {type(default).__name__}")
     return v
 
 
@@ -142,6 +215,7 @@ class SettingsDialog(QDialog):
             cur = overrides.get(pname, default)
             edit = QLineEdit(repr(cur) if not isinstance(cur, str) else cur)
             edit.setToolTip(f"default: {default!r}")
+            edit.textChanged.connect(self._validate)
             row = QHBoxLayout()
             row.addWidget(edit, 1)
             if p.get("unit"):
@@ -177,11 +251,39 @@ class SettingsDialog(QDialog):
         note.setStyleSheet(_SMALL)
         form.addRow(note)
         self._sync_watch()
+        self.error = QLabel("")
+        self.error.setStyleSheet("color:#ff6b6b; font-size:11px;")
+        self.error.setWordWrap(True)
+        form.addRow(self.error)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                               | QDialogButtonBox.StandardButton.Cancel)
+        self.ok = bb.button(QDialogButtonBox.StandardButton.Ok)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
         form.addRow(bb)
+        self._validate()
+
+    def _validate(self, *_) -> bool:
+        """Every param parses as its declared type; otherwise say which and why, and
+        keep OK disabled."""
+        errors = []
+        for pname, (edit, default) in self.params.items():
+            try:
+                _parse_param(edit.text(), default)
+                edit.setStyleSheet("")
+            except ValueError as exc:
+                edit.setStyleSheet("border:1px solid #ff6b6b;")
+                label = (self._meta.params.get(pname) or {}).get("label") \
+                    if self._meta is not None else None
+                errors.append(f"{label or pname}: {exc}")
+        self.error.setText("\n".join(errors))
+        self.error.setVisible(bool(errors))
+        self.ok.setEnabled(not errors)
+        return not errors
+
+    def accept(self) -> None:
+        if self._validate():
+            super().accept()
 
     def _sync_watch(self, *_):
         mode = self.watch.currentData()
@@ -244,7 +346,7 @@ class AddProcedureDialog(QDialog):
         root.addLayout(row)
         self._fill()
 
-    def _fill(self, select_id: "str | None" = None) -> None:
+    def _fill(self, select_path: "str | None" = None) -> None:
         self.tree.clear()
         infos = self.host.templates()
         first = None
@@ -261,7 +363,8 @@ class AddProcedureDialog(QDialog):
                 if info.error:
                     it.setForeground(0, Qt.GlobalColor.red)
                     it.setToolTip(0, info.error)
-                if first is None or info.id == select_id:
+                if first is None or (select_path is not None and _same_file(
+                        info.path, select_path)):
                     first = it
         if first is not None:
             self.tree.setCurrentItem(first)
@@ -283,11 +386,20 @@ class AddProcedureDialog(QDialog):
         if not path:
             return
         try:
-            info = self.host.import_file(path)
+            try:
+                info = self.host.import_file(path)
+            except ImportConflict as exc:
+                ans = QMessageBox.question(
+                    self, "Import a procedure", str(exc),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+                info = self.host.import_file(path, replace=True)
         except (ProcedureError, OSError) as exc:
             QMessageBox.warning(self, "Import a procedure", str(exc))
             return
-        self._fill(select_id=info.id)
+        self._fill(select_path=info.path)
 
     def _accept(self) -> None:
         cur = self.tree.currentItem()
@@ -301,41 +413,65 @@ class AddProcedureDialog(QDialog):
 class OutcomesDialog(QDialog):
     """What Build report (or Run over window…) did, one line per run."""
 
-    def __init__(self, title: str, outcomes: list, parent=None):
+    def __init__(self, title: str, outcomes: list, parent=None, *,
+                 empty: "str | None" = None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(640, 360)
         lay = QVBoxLayout(self)
-        text = QPlainTextEdit()
-        text.setReadOnly(True)
-        text.setPlainText(outcomes_text(outcomes))
-        lay.addWidget(text)
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setPlainText(outcomes_text(outcomes, empty))
+        lay.addWidget(self.text)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         bb.rejected.connect(self.reject)
         bb.accepted.connect(self.accept)
         lay.addWidget(bb)
 
 
-def outcomes_text(outcomes: list) -> str:
+_BLOCK_TEXT = {"kept_edited": "block edited by hand — kept",
+               "not_placed": "report not placed"}
+
+
+def outcomes_text(outcomes: list, empty: "str | None" = None) -> str:
+    """One line per RunOutcome — whatever its status (done, failed, skipped,
+    cancelled, busy, timeout …) and result, the block action, the data problems and
+    the last line of an error."""
     if not outcomes:
-        return "Nothing ran: no enabled procedure found a trigger in the window."
+        return empty or "Nothing ran: no enabled procedure found a trigger in the window."
     lines = []
     for oc in outcomes:
         when = _clock(getattr(oc, "event_t", 0.0))
         block = getattr(oc, "block", None) or "no block"
-        if block == "kept_edited":
-            block = "block edited by hand — kept"
+        block = _BLOCK_TEXT.get(block, block)
         res = getattr(oc, "result", None) or ""
         line = f"{oc.name}  ·  {oc.event_id or '-'} {when}  ·  {oc.status}"
         if res:
             line += f" ({res})"
         line += f"  ·  {block}"
-        if oc.problems:
-            line += f"  ·  incomplete data: {'; '.join(oc.problems)[:200]}"
-        if oc.error:
-            line += f"\n    {oc.error.strip().splitlines()[-1][:300]}"
+        problems = list(getattr(oc, "problems", None) or [])
+        if problems:
+            line += f"  ·  {_problems_label(problems)}: {'; '.join(problems)[:200]}"
+        err = getattr(oc, "error", "") or ""
+        if err.strip():
+            line += f"\n    {err.strip().splitlines()[-1][:300]}"
         lines.append(line)
     return "\n".join(lines)
+
+
+def _not_placed(problems) -> bool:
+    return any("report not placed" in str(p) or "not_placed" in str(p)
+               for p in problems or ())
+
+
+def _problems_label(problems) -> str:
+    """The card's / dialog's word for a run's problems: "report not placed" when the
+    doc write did not land, "incomplete data" for read gaps, both when both."""
+    np_ = _not_placed(problems)
+    data = any(not ("report not placed" in str(p) or "not_placed" in str(p))
+               for p in problems)
+    return " · ".join(x for x, on in (("report not placed", np_),
+                                       ("incomplete data", data)) if on)
 
 
 # --------------------------------------------------------------------------- #
@@ -424,7 +560,7 @@ class ProcedureCard(QFrame):
                 res = last.get("result") or last.get("status") or ""
                 line += f"  ·  last {res} {_clock(last.get('t'))}"
             if last.get("problems"):
-                line += "  ·  incomplete data"
+                line += f"  ·  {_problems_label(last['problems'])}"
         if st is not None and st.queued:
             line += f"  ·  {st.queued} queued"
         self.status = QLabel(line)
@@ -487,11 +623,13 @@ class ProcedureCard(QFrame):
         acts = QHBoxLayout()
         acts.setSpacing(4)
         has_manual = bool(host.manual_kinds(pid))
+        unrouted = host.unrouted_reason(pid)     # the host's one routing check
+        self.buttons: dict = {}
         for text_, cb, enabled, tip in (
-                ("▶ Run at…", lambda: panel.run_at(pid), has_manual,
-                 "Place this procedure's trigger at a time you pick"),
-                ("Run over window…", lambda: panel.run_window(pid), True,
-                 "Replay a window through the triggers, then on_span"),
+                ("▶ Run at…", lambda: panel.run_at(pid), has_manual and not unrouted,
+                 unrouted or "Place this procedure's trigger at a time you pick"),
+                ("Run over window…", lambda: panel.run_window(pid), not unrouted,
+                 unrouted or "Replay a window through the triggers, then on_span"),
                 ("↻ Again", lambda: panel.run_again(pid), bool(last.get("event_id")),
                  "Run again: the last event once more (the result replaces its block "
                  "and tags)")):
@@ -501,6 +639,15 @@ class ProcedureCard(QFrame):
             b.setEnabled(enabled)
             b.clicked.connect(lambda _=False, cb=cb: cb())
             acts.addWidget(b)
+            self.buttons[text_] = b
+        if st is not None and st.status == Status.UNTRUSTED:
+            b = QToolButton()
+            b.setText("Trust…")
+            b.setToolTip("The file is new on this machine or changed since you "
+                         "trusted it: review it, then trust it to run it again")
+            b.clicked.connect(lambda: panel.trust(pid))
+            acts.addWidget(b)
+            self.buttons["Trust…"] = b
         acts.addStretch(1)
         lay.addLayout(acts)
 
@@ -508,6 +655,9 @@ class ProcedureCard(QFrame):
 class ProceduresPanel(QWidget):
     """The dock's widget. ``head()`` / ``window()`` give the timeline's head and
     window (the run dialogs' defaults); ``reveal(path)`` opens a folder."""
+
+    _REPORT_TIP = ("Replay the campaign span through every enabled procedure and list "
+                   "what each wrote")
 
     def __init__(self, host, head=None, window=None, reveal=None, parent=None):
         super().__init__(parent)
@@ -532,8 +682,10 @@ class ProceduresPanel(QWidget):
         head_row.addWidget(self.add_btn)
         self.report_btn = QToolButton()
         self.report_btn.setText("Build report")
-        self.report_btn.setToolTip("Replay the campaign span through every enabled "
-                                   "procedure and list what each wrote")
+        self.report_btn.setToolTip(self._REPORT_TIP)
+        self._report_running = False
+        self._report_task = None                 # its Task while one runs
+        self._report_gen = 0
         self.report_btn.clicked.connect(self.build_report)
         head_row.addWidget(self.report_btn)
         root.addLayout(head_row)
@@ -654,18 +806,42 @@ class ProceduresPanel(QWidget):
             self._report("Run at…", exc)
 
     def run_window(self, pid: str) -> None:
+        """Run over window…: queue the run, then list its outcomes (one line per
+        trigger found in the window, plus on_span) when it finished."""
         e = self.host.entry(pid)
         if e is None:
             return
-        dlg = RunWindowDialog(f"Run {e['name']} over a window", self._window(),
+        name = e["name"]
+        dlg = RunWindowDialog(f"Run {name} over a window", self._window(),
                               self.host.campaign_span(), self)
         if not dlg.exec():
             return
         t0, t1 = dlg.value()
+
+        def done(outcomes) -> None:
+            if outcomes is None:
+                QMessageBox.information(
+                    self, "Run over window…",
+                    f"{name} is still running over the window (or the wait was "
+                    "cancelled) — its card shows the result when it finishes.")
+                return
+            OutcomesDialog(f"Run {name} over a window", list(outcomes), self,
+                           empty=f"Nothing ran: {name} found no trigger in the "
+                                 "window (and has no on_span).").show()
+
+        def failed(msg) -> None:
+            QMessageBox.warning(self, "Run over window…", str(msg))
         try:
-            self.host.run_window(pid, t0, t1)
+            self.host.run_window_async(pid, t0, t1, done, failed)
         except ProcedureError as exc:
             self._report("Run over window…", exc)
+
+    def trust(self, pid: str) -> None:
+        try:
+            self.host.trust(pid)
+        except ProcedureError as exc:
+            self._report("Trust", exc)
+        self._invalidate(pid)
 
     def run_again(self, pid: str, event_id: "str | None" = None) -> None:
         try:
@@ -680,6 +856,26 @@ class ProceduresPanel(QWidget):
             self._report("Report block", exc)
 
     def update_from_library(self, pid: str) -> None:
+        """Ask first: the project's copy (edited or not) is replaced; what it
+        overwrites is kept as ``.bak`` beside it."""
+        e = self.host.entry(pid)
+        if e is None:
+            return
+        try:
+            files = self.host.library_update_files(pid)
+        except (ProcedureError, OSError) as exc:
+            self._report("Update from library", exc)
+            return
+        listed = "\n".join(f"  {f}" for f in files) or "  (no file yet)"
+        ans = QMessageBox.question(
+            self, "Update from library",
+            f"Replace the project's copy of “{e['name']}” with the library version?\n\n"
+            f"{listed}\n\nChanges made to the project copy are replaced; each "
+            "overwritten file is kept beside it as <name>.bak.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return
         try:
             self.host.update_from_library(pid)
         except (ProcedureError, OSError) as exc:
@@ -716,23 +912,52 @@ class ProceduresPanel(QWidget):
         box.exec()
 
     def build_report(self) -> None:
+        """**Build report**; while one runs the button reads *Cancel report* and
+        stops waiting for it (the runs already queued go on and show on the cards)."""
+        if self._report_running:
+            if self._report_task is not None:
+                self._report_task.cancel()
+            self._report_gen += 1                # its answer, if any, is ignored
+            self._report_done()
+            return
         span = self.host.campaign_span()
         if span is None:
             dlg = RunWindowDialog("Build report over…", self._window(), None, self)
             if not dlg.exec():
                 return
             span = dlg.value()
-        self.report_btn.setEnabled(False)
 
-        def done(outcomes) -> None:
-            self.report_btn.setEnabled(True)
-            OutcomesDialog("Build report", list(outcomes or []), self).show()
+        self._report_gen += 1
+        gen = self._report_gen                   # a cancelled report's late answer
+
+        def done(outcomes) -> None:              # must not reset a newer one
+            if gen != self._report_gen:
+                return
+            self._report_done()
+            if outcomes is None:
+                return                           # cancelled: nothing to list
+            OutcomesDialog("Build report", list(outcomes), self).show()
 
         def failed(msg) -> None:
-            self.report_btn.setEnabled(True)
+            if gen != self._report_gen:
+                return
+            self._report_done()
             QMessageBox.warning(self, "Build report", str(msg))
-        try:
-            self.host.build_report(span, done, failed)
+        self.report_btn.setText("Cancel report")
+        self.report_btn.setToolTip("Stop waiting for the report (runs already queued "
+                                   "finish and show on their cards)")
+        self._report_running = True              # a synchronous fallback finishes
+        try:                                     # inside the call below
+            task = self.host.build_report(span, done, failed)
         except ProcedureError as exc:
-            self.report_btn.setEnabled(True)
+            self._report_done()
             self._report("Build report", exc)
+            return
+        if self._report_running:                 # still running: keep its handle
+            self._report_task = task
+
+    def _report_done(self) -> None:
+        self._report_running = False
+        self._report_task = None
+        self.report_btn.setText("Build report")
+        self.report_btn.setToolTip(self._REPORT_TIP)

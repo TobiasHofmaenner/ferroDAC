@@ -787,6 +787,9 @@ class MainWindow(QMainWindow):
         """Open `path` in the user's CONFIGURED editor command (e.g.
         ``konsole -e nvim {file}``) — run directly, no OS app-chooser. Falls back to
         the OS default when no command is set."""
+        if path.lower().endswith((".py", ".pyw")):     # never the OS "open" verb:
+            self._open_code_file(path)                 # Windows would RUN the file
+            return
         cmd = app_settings().value("editor/command", "", type=str) or ""
         if cmd.strip():
             import subprocess
@@ -796,6 +799,56 @@ class MainWindow(QMainWindow):
             except Exception as exc:                   # noqa: BLE001
                 self.statusBar().showMessage(f"Editor command failed: {exc}", 7000)
         self._reveal_path(path)                        # OS default (the .md handler)
+
+    @staticmethod
+    def _code_editor_argvs(path: str, cmd: str, env=None, platform=None,
+                           which=shutil.which) -> list:
+        """The editors to try, in order, for a code file (a procedure ``.py``): the
+        configured editor command, then a plain text editor — notepad.exe on
+        Windows, ``open -t`` on macOS, else $VISUAL / $EDITOR, then xdg-open (which
+        maps text/x-python to a text editor). Never the OS "open" verb for the file
+        itself: on Windows that RUNS a .py with the system Python, outside the
+        per-file trust gate."""
+        import shlex
+        import sys
+        env = os.environ if env is None else env
+        platform = sys.platform if platform is None else platform
+        out = []
+        if cmd.strip():
+            out.append(_editor_args(cmd, path))
+        if platform == "win32":
+            out.append(["notepad.exe", path])
+        elif platform == "darwin":
+            out.append(["open", "-t", path])
+        else:
+            for var in ("VISUAL", "EDITOR"):
+                ed = (env.get(var) or "").strip()
+                if ed:
+                    try:
+                        out.append(shlex.split(ed) + [path])
+                    except ValueError:         # silent-ok: an unparsable $EDITOR
+                        continue               # is skipped; the next one is tried
+            if which("xdg-open"):
+                out.append(["xdg-open", path])
+        return [a for a in out if a]
+
+    def _open_code_file(self, path: str) -> None:
+        """Open a code file in an editor (see ``_code_editor_argvs``); when none
+        starts, show its folder and say how to set an editor command."""
+        import subprocess
+        cmd = str(app_settings().value("editor/command", "", type=str) or "")
+        for argv in self._code_editor_argvs(path, cmd):
+            try:
+                subprocess.Popen(argv, start_new_session=True)
+                return
+            except (OSError, ValueError) as exc:
+                logging.getLogger("ferrodac").info("editor %s did not start: %s",
+                                                   argv[0], exc)
+        self._reveal_path(os.path.dirname(path))
+        self.statusBar().showMessage(
+            f"No editor started for {os.path.basename(path)} — its folder is shown. "
+            "Set an editor command (the ⚙ beside ↗ Open externally in the Docs "
+            "view) to open procedure files directly.", 12000)
 
     def _configure_editor(self) -> None:
         s = app_settings()
@@ -1949,13 +2002,29 @@ class MainWindow(QMainWindow):
     def _land_on_campaign(self, p) -> None:
         """A FINISHED campaign parks the shared clock on its span and frames the
         charts, so a project opened years later lands on its data instead of the
-        live tail. An open one (still measuring) leaves the clock as it is."""
+        live tail. An open one (still measuring) or none leaves the clock live: when
+        the clock is still on the park an earlier landing made (the user has not
+        navigated since — ``nav`` unchanged), it goes back to live with the window
+        it had before that landing, so Run at… / ▶ Run at head never use another
+        project's span. A park the user made is left alone."""
+        tc = self.time_context
+        if tc is None:
+            return
         c = self._campaign(p)
-        if c is None or c[1] is None or self.time_context is None:
+        land: dict = getattr(self, "_landing", None) or {}
+        on_landing = bool(land) and not tc.following and tc.nav == land.get("nav")
+        if c is None or c[1] is None:
+            self._landing = None
+            if on_landing:
+                tc.width, tc.anchor = land["width"], land["anchor"]
+                tc.follow_now()
             return
         t0, t1, _name = c
-        self.time_context.park_window(t0, t1)
+        prior = land if on_landing else {"width": tc.width, "anchor": tc.anchor}
+        tc.park_window(t0, t1)
         self.dashboard.zoom_to(t0, t1)
+        self._landing = {"nav": tc.nav, "width": prior["width"],
+                         "anchor": prior["anchor"]}
 
     def _push_campaign(self) -> None:
         """Hand the active span to the Timeline's ribbon band, if it is open."""
@@ -2994,11 +3063,15 @@ class MainWindow(QMainWindow):
         if m is None or m.t_end is None:
             done([])
             return
-        charts = [p for p in self.dashboard.panels()
-                  if getattr(p, "export_item", None) and p.export_item() is not None]
-        if not charts:
+        def charts() -> list:
+            return [p for p in self.dashboard.panels()
+                    if getattr(p, "export_item", None) and p.export_item() is not None]
+        if not charts():
             done([])
             return
+        # the charts are looked up when the job STARTS: it may wait in the FIFO
+        # behind another render while a layout open or a project switch deletes
+        # the panels that are on the dashboard now
         self._render_offscreen(charts, m.t, m.t_end, dest_dir, spec, done,
                                timeout_s=timeout_s, label="Recording plots")
 
@@ -3012,10 +3085,20 @@ class MainWindow(QMainWindow):
         `on_done([{name, abspath, kind}])` runs when this job finished (or was
         refused / cancelled, with []). `prebuilt=True` renders bare charts the
         caller built (see OffscreenPlotRender); they are deleted afterwards, also
-        when the job never starts. Returns the job: set ``job["cancelled"] = True``
-        to drop it while it still waits."""
-        job = {"panels": list(panels), "t0": float(t0), "t1": float(t1),
-               "dest": dest_dir, "spec": spec, "done": on_done or (lambda files: None),
+        when the job never starts. `panels` may be a callable returning the panels,
+        resolved when the job starts (live dashboard panels can be deleted while it
+        waits). Returns the job: set ``job["cancelled"] = True`` to drop it while it
+        still waits."""
+        cb = on_done or (lambda files: None)
+        called: list = []
+
+        def done_once(files) -> None:          # a refusal that raised, then the
+            if not called:                     # FIFO's guard: one callback per job
+                called.append(True)
+                cb(files)
+        job = {"panels": panels if callable(panels) else list(panels),
+               "t0": float(t0), "t1": float(t1),
+               "dest": dest_dir, "spec": spec, "done": done_once,
                "timeout_s": float(timeout_s), "prebuilt": bool(prebuilt),
                "sources": sources, "label": label, "cancelled": False}
         self._render_queue.append(job)
@@ -3027,7 +3110,7 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _drop_prebuilt(job) -> None:
-        if job.get("prebuilt"):
+        if job.get("prebuilt") and not callable(job.get("panels")):
             for p in job.get("panels") or ():
                 try:
                     p.deleteLater()
@@ -3042,7 +3125,19 @@ class MainWindow(QMainWindow):
                 self._drop_prebuilt(job)
                 job["done"]([])
                 continue
-            self._start_offscreen(job)
+            try:
+                self._start_offscreen(job)
+            except Exception:                  # noqa: BLE001 — never strand the queue
+                logging.getLogger("ferrodac").warning(
+                    "%s: the render could not start", job.get("label", "Plots"),
+                    exc_info=True)
+                self._plot_render = None
+                self._drop_prebuilt(job)
+                try:
+                    job["done"]([])
+                except Exception:              # noqa: BLE001 — the next job still runs
+                    logging.getLogger("ferrodac").warning(
+                        "render job callback failed", exc_info=True)
 
     def _start_offscreen(self, job) -> None:
         done = job["done"]
@@ -3061,11 +3156,19 @@ class MainWindow(QMainWindow):
         if self.resolver is None or self.replay is None:
             refuse("Durable store unavailable — plot export disabled", 6000)
             return
-        os.makedirs(dest_dir, exist_ok=True)
+        try:
+            os.makedirs(dest_dir, exist_ok=True)
+        except OSError as exc:
+            refuse(f"{label}: cannot create {dest_dir} ({exc})", 8000)
+            return
+        panels = job["panels"]() if callable(job["panels"]) else job["panels"]
+        if not panels:
+            refuse(f"{label}: no charts to export", 6000)
+            return
         from .plotrender import OffscreenPlotRender
         render = None
         try:
-            render = OffscreenPlotRender(self.dashboard, job["panels"], job["t0"],
+            render = OffscreenPlotRender(self.dashboard, panels, job["t0"],
                                          job["t1"], resolver=self.resolver,
                                          reads=self.reads, runner=self._tasks,
                                          gui_pump=self._gui_bridge.post_and_wait,
