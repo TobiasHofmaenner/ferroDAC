@@ -66,6 +66,65 @@ def test_publish_delete_watch_and_events():
     assert [s.id for s in h.sample_snapshot()] == ["s1"]
 
 
+def _lineage_store():
+    """A -> B -> C (wafer, die, chip), every record as the hub would carry it."""
+    st = SampleStore(origin_id="ferrodac@a")
+    a = st.create("wafer", fields={"batch": "B1"})
+    b = st.create("die", description="cut 3", parents=[a.id], fields={"x": "1"})
+    c = st.create("chip", parents=[b.id])
+    return st, a, b, c
+
+
+def test_hub_delete_keeps_the_full_record_so_lineage_survives():
+    """DeleteSample (older clients, tools): the hub's tombstone is a copy of the
+    record it holds — parents, fields, description — not a bare id + name."""
+    st, a, b, c = _lineage_store()
+    h = _hub()
+    for s in st.snapshot():
+        assert h.publish_sample(convert.sample_to_proto(s))
+    assert h.delete_sample(b.id, 0, "ferrodac@b")
+    tomb = h.samples.get(b.id)
+    assert tomb.deleted and tomb.version == b.version + 1
+    assert tomb.origin_id == "ferrodac@b"
+    assert list(tomb.parents) == [a.id] and dict(tomb.fields) == {"x": "1"}
+    assert tomb.description == "cut 3" and tomb.name == "die"
+    # every client merges the hub's tombstone: C's lineage still reaches A
+    assert st.upsert(convert.sample_from_proto(tomb))
+    assert st.ancestors(c.id) == [b.id, a.id]
+    assert st.raw(b.id).parents == [a.id]
+
+
+def test_client_tombstone_travels_as_the_full_record():
+    """HubSampleSync sends a tombstone through PublishSample with the whole record
+    (also right for a hub that never saw the live sample), so the hub and every
+    peer keep its parents."""
+    from ferrodac.net import samples as net_samples
+    st, a, b, c = _lineage_store()
+    sent = []
+
+    class _Stub:
+        async def PublishSample(self, req):          # noqa: N802
+            sent.append(("publish", req.sample))
+
+        async def DeleteSample(self, req):           # noqa: N802
+            sent.append(("delete", req))
+
+    sync = net_samples.HubSampleSync("127.0.0.1:1")
+    sync._stub = _Stub()
+    st.remove(b.id)
+    asyncio.run(sync._send_one(convert.sample_to_proto(st.raw(b.id))))
+    ((how, wire),) = sent
+    assert how == "publish" and wire.deleted and list(wire.parents) == [a.id]
+    h = _hub()                                      # a hub that never saw B live
+    assert h.publish_sample(wire)
+    assert list(h.samples.get(b.id).parents) == [a.id]
+    peer = SampleStore()
+    for s in (a, c):
+        peer.upsert(convert.sample_from_proto(convert.sample_to_proto(s)))
+    peer.upsert(convert.sample_from_proto(h.samples.get(b.id)))
+    assert peer.ancestors(c.id) == [b.id, a.id]
+
+
 @pytest.mark.parametrize("bad", ["", "../x", "a/b", "with space", "x" * 200])
 def test_unsafe_ids_are_refused(bad):
     h = _hub()

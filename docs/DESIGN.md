@@ -1321,7 +1321,11 @@ four-lens review):**
   hex, validated with `is_safe_id` on the hub), `name`, `description`, `parents` (ids,
   the lineage DAG; cycle-safe traversal, a local cycle check on edit, deletes never
   rewrite referencing tags — a dangling ref shows as "(deleted sample)"), `fields`
-  (free key/value), `created`, `modified`, `origin_id`, `version`, `deleted`. Proto
+  (free key/value), `created`, `modified`, `origin_id`, `version`, `deleted`. A
+  tombstone is the full record with `deleted` set (parents, fields and description
+  kept) on every path: clients send it through PublishSample, and the hub's Delete
+  path copies the record it holds — a bare tombstone would cut the lineage of the
+  deleted sample's descendants on every machine. Proto
   `Sample` + `service Samples` (Publish/Delete/Watch); persisted in `<data
   root>/samples.json` through the durable helper and on the hub through the record
   table. A navigator *Samples* section with add / rename / describe / set parents.

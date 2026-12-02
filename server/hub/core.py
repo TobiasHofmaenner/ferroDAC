@@ -31,7 +31,8 @@ _pb: Any = pb                     # the generated module has no stubs (new code 
 
 # A tombstone carries these fields of the live record (the REMOVED event's audit context).
 TAG_TOMB_CARRY = ("t", "kind", "label", "scope", "severity")
-SAMPLE_TOMB_CARRY = ("name", "created")
+# A sample tombstone carries the WHOLE live record (parents, fields, description):
+# a tombstone with no parents would cut the lineage of the sample's descendants.
 # The one-time copy of tags.json taken at the first start of the refs-aware hub
 # (DESIGN §18.2): roll an older hub back onto it, never onto the live file.
 PRE_REFS_SUFFIX = ".pre-refs"
@@ -496,13 +497,17 @@ class Hub:
         return self.samples.publish(sample) is not None
 
     def delete_sample(self, sample_id: str, version: int, origin_id: str = "") -> bool:
-        """Tombstone a sample (version bumped past the live one); the tombstone
-        keeps the name for the audit trail."""
+        """Tombstone a sample (version bumped past the live one). The tombstone is
+        a copy of the full record held here — name, description, fields AND parents
+        — with only version / deleted / origin_id changed, so the lineage of the
+        sample's descendants survives the delete on every machine (§18.2).
+        Clients send tombstones through PublishSample with the full record; this
+        Delete path is for older clients and tools."""
         if not is_safe_id(sample_id):
             log.warning("refusing to delete sample with unsafe id %r", sample_id)
             return False
         return self.samples.delete(sample_id, version, origin_id,
-                                   carry=SAMPLE_TOMB_CARRY) is not None
+                                   copy_all=True) is not None
 
     def sample_snapshot(self) -> list:
         """Every stored sample — live AND tombstones."""

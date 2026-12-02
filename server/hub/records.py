@@ -226,22 +226,26 @@ class JsonRecordTable:
         return etype
 
     def delete(self, rid: str, version: int, origin_id: str = "",
-               carry: tuple = ()) -> "str | None":
+               carry: tuple = (), *, copy_all: bool = False) -> "str | None":
         """Tombstone ``rid``. The tombstone's version must beat the live one to win
         LWW; it is bumped to the current version + 1 when the caller's is not higher.
         The scalar fields named in ``carry`` are copied from the current record (the
-        audit context of the REMOVED event)."""
+        audit context of the REMOVED event); ``copy_all`` copies the WHOLE current
+        record instead, repeated and map fields included (a sample tombstone keeps
+        its parents, or its descendants' lineage would be cut, §18.2)."""
         cur = self.records.get(rid)
         if cur is not None and version <= cur.version:
             version = cur.version + 1
         tomb = self.pb_type()
+        if cur is not None and copy_all:
+            tomb.CopyFrom(cur)
+        elif cur is not None:
+            for f in carry:
+                setattr(tomb, f, getattr(cur, f))
         setattr(tomb, self.id_field, rid)
         tomb.version = version
         tomb.deleted = True
         tomb.origin_id = origin_id
-        if cur is not None:
-            for f in carry:
-                setattr(tomb, f, getattr(cur, f))
         return self.publish(tomb)
 
     # -- watchers --------------------------------------------------------------------

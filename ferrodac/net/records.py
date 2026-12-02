@@ -8,7 +8,8 @@ converters:
   per id) and **re-published on every (re)connect**, tombstones included, so a
   write made while the hub was down still converges;
 * a live publish of a tombstone goes through the kind's Delete RPC, everything
-  else (and every replay) through its Publish RPC;
+  else (and every replay) through its Publish RPC (samples pass their Publish RPC
+  as the Delete one too, so a tombstone always carries the full record);
 * the Watch stream (snapshot, then live) hands each incoming record, converted,
   to a callback. The hub fans our own writes back to us; the local stores merge
   idempotently by version, so there is no echo loop.
