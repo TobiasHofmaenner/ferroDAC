@@ -301,41 +301,65 @@ class AddProcedureDialog(QDialog):
 class OutcomesDialog(QDialog):
     """What Build report (or Run over window…) did, one line per run."""
 
-    def __init__(self, title: str, outcomes: list, parent=None):
+    def __init__(self, title: str, outcomes: list, parent=None, *,
+                 empty: "str | None" = None):
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(640, 360)
         lay = QVBoxLayout(self)
-        text = QPlainTextEdit()
-        text.setReadOnly(True)
-        text.setPlainText(outcomes_text(outcomes))
-        lay.addWidget(text)
+        self.text = QPlainTextEdit()
+        self.text.setReadOnly(True)
+        self.text.setPlainText(outcomes_text(outcomes, empty))
+        lay.addWidget(self.text)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
         bb.rejected.connect(self.reject)
         bb.accepted.connect(self.accept)
         lay.addWidget(bb)
 
 
-def outcomes_text(outcomes: list) -> str:
+_BLOCK_TEXT = {"kept_edited": "block edited by hand — kept",
+               "not_placed": "report not placed"}
+
+
+def outcomes_text(outcomes: list, empty: "str | None" = None) -> str:
+    """One line per RunOutcome — whatever its status (done, failed, skipped,
+    cancelled, busy, timeout …) and result, the block action, the data problems and
+    the last line of an error."""
     if not outcomes:
-        return "Nothing ran: no enabled procedure found a trigger in the window."
+        return empty or "Nothing ran: no enabled procedure found a trigger in the window."
     lines = []
     for oc in outcomes:
         when = _clock(getattr(oc, "event_t", 0.0))
         block = getattr(oc, "block", None) or "no block"
-        if block == "kept_edited":
-            block = "block edited by hand — kept"
+        block = _BLOCK_TEXT.get(block, block)
         res = getattr(oc, "result", None) or ""
         line = f"{oc.name}  ·  {oc.event_id or '-'} {when}  ·  {oc.status}"
         if res:
             line += f" ({res})"
         line += f"  ·  {block}"
-        if oc.problems:
-            line += f"  ·  incomplete data: {'; '.join(oc.problems)[:200]}"
-        if oc.error:
-            line += f"\n    {oc.error.strip().splitlines()[-1][:300]}"
+        problems = list(getattr(oc, "problems", None) or [])
+        if problems:
+            line += f"  ·  {_problems_label(problems)}: {'; '.join(problems)[:200]}"
+        err = getattr(oc, "error", "") or ""
+        if err.strip():
+            line += f"\n    {err.strip().splitlines()[-1][:300]}"
         lines.append(line)
     return "\n".join(lines)
+
+
+def _not_placed(problems) -> bool:
+    return any("report not placed" in str(p) or "not_placed" in str(p)
+               for p in problems or ())
+
+
+def _problems_label(problems) -> str:
+    """The card's / dialog's word for a run's problems: "report not placed" when the
+    doc write did not land, "incomplete data" for read gaps, both when both."""
+    np_ = _not_placed(problems)
+    data = any(not ("report not placed" in str(p) or "not_placed" in str(p))
+               for p in problems)
+    return " · ".join(x for x, on in (("report not placed", np_),
+                                       ("incomplete data", data)) if on)
 
 
 # --------------------------------------------------------------------------- #
@@ -424,7 +448,7 @@ class ProcedureCard(QFrame):
                 res = last.get("result") or last.get("status") or ""
                 line += f"  ·  last {res} {_clock(last.get('t'))}"
             if last.get("problems"):
-                line += "  ·  incomplete data"
+                line += f"  ·  {_problems_label(last['problems'])}"
         if st is not None and st.queued:
             line += f"  ·  {st.queued} queued"
         self.status = QLabel(line)
@@ -509,6 +533,9 @@ class ProceduresPanel(QWidget):
     """The dock's widget. ``head()`` / ``window()`` give the timeline's head and
     window (the run dialogs' defaults); ``reveal(path)`` opens a folder."""
 
+    _REPORT_TIP = ("Replay the campaign span through every enabled procedure and list "
+                   "what each wrote")
+
     def __init__(self, host, head=None, window=None, reveal=None, parent=None):
         super().__init__(parent)
         self.host = host
@@ -532,8 +559,10 @@ class ProceduresPanel(QWidget):
         head_row.addWidget(self.add_btn)
         self.report_btn = QToolButton()
         self.report_btn.setText("Build report")
-        self.report_btn.setToolTip("Replay the campaign span through every enabled "
-                                   "procedure and list what each wrote")
+        self.report_btn.setToolTip(self._REPORT_TIP)
+        self._report_running = False
+        self._report_task = None                 # its Task while one runs
+        self._report_gen = 0
         self.report_btn.clicked.connect(self.build_report)
         head_row.addWidget(self.report_btn)
         root.addLayout(head_row)
@@ -654,16 +683,33 @@ class ProceduresPanel(QWidget):
             self._report("Run at…", exc)
 
     def run_window(self, pid: str) -> None:
+        """Run over window…: queue the run, then list its outcomes (one line per
+        trigger found in the window, plus on_span) when it finished."""
         e = self.host.entry(pid)
         if e is None:
             return
-        dlg = RunWindowDialog(f"Run {e['name']} over a window", self._window(),
+        name = e["name"]
+        dlg = RunWindowDialog(f"Run {name} over a window", self._window(),
                               self.host.campaign_span(), self)
         if not dlg.exec():
             return
         t0, t1 = dlg.value()
+
+        def done(outcomes) -> None:
+            if outcomes is None:
+                QMessageBox.information(
+                    self, "Run over window…",
+                    f"{name} is still running over the window (or the wait was "
+                    "cancelled) — its card shows the result when it finishes.")
+                return
+            OutcomesDialog(f"Run {name} over a window", list(outcomes), self,
+                           empty=f"Nothing ran: {name} found no trigger in the "
+                                 "window (and has no on_span).").show()
+
+        def failed(msg) -> None:
+            QMessageBox.warning(self, "Run over window…", str(msg))
         try:
-            self.host.run_window(pid, t0, t1)
+            self.host.run_window_async(pid, t0, t1, done, failed)
         except ProcedureError as exc:
             self._report("Run over window…", exc)
 
@@ -716,23 +762,52 @@ class ProceduresPanel(QWidget):
         box.exec()
 
     def build_report(self) -> None:
+        """**Build report**; while one runs the button reads *Cancel report* and
+        stops waiting for it (the runs already queued go on and show on the cards)."""
+        if self._report_running:
+            if self._report_task is not None:
+                self._report_task.cancel()
+            self._report_gen += 1                # its answer, if any, is ignored
+            self._report_done()
+            return
         span = self.host.campaign_span()
         if span is None:
             dlg = RunWindowDialog("Build report over…", self._window(), None, self)
             if not dlg.exec():
                 return
             span = dlg.value()
-        self.report_btn.setEnabled(False)
 
-        def done(outcomes) -> None:
-            self.report_btn.setEnabled(True)
-            OutcomesDialog("Build report", list(outcomes or []), self).show()
+        self._report_gen += 1
+        gen = self._report_gen                   # a cancelled report's late answer
+
+        def done(outcomes) -> None:              # must not reset a newer one
+            if gen != self._report_gen:
+                return
+            self._report_done()
+            if outcomes is None:
+                return                           # cancelled: nothing to list
+            OutcomesDialog("Build report", list(outcomes), self).show()
 
         def failed(msg) -> None:
-            self.report_btn.setEnabled(True)
+            if gen != self._report_gen:
+                return
+            self._report_done()
             QMessageBox.warning(self, "Build report", str(msg))
-        try:
-            self.host.build_report(span, done, failed)
+        self.report_btn.setText("Cancel report")
+        self.report_btn.setToolTip("Stop waiting for the report (runs already queued "
+                                   "finish and show on their cards)")
+        self._report_running = True              # a synchronous fallback finishes
+        try:                                     # inside the call below
+            task = self.host.build_report(span, done, failed)
         except ProcedureError as exc:
-            self.report_btn.setEnabled(True)
+            self._report_done()
             self._report("Build report", exc)
+            return
+        if self._report_running:                 # still running: keep its handle
+            self._report_task = task
+
+    def _report_done(self) -> None:
+        self._report_running = False
+        self._report_task = None
+        self.report_btn.setText("Build report")
+        self.report_btn.setToolTip(self._REPORT_TIP)

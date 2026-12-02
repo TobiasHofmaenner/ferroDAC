@@ -60,6 +60,8 @@ GUI_TIMEOUT_S = 10.0         # a bridged tag upsert / tag listing
 PLOT_TIMEOUT_S = 90.0        # ctx.plot waits this long on the render FIFO (§18.4)
 DOC_TIMEOUT_S = 30.0         # ctx.report waits this long on the doc write
 COMMIT_DEBOUNCE_MS = 5000    # procedure outputs → one commit per project per burst
+RUN_WAIT_S = 900.0           # Build report / Run over window give up waiting after this
+WAIT_SLICE_S = 0.25          # … and look at cancel / shutdown this often
 
 STATUS_TEXT = {
     Status.PAUSED: "paused", Status.DISABLED: "off", Status.UNTRUSTED: "not trusted",
@@ -647,16 +649,68 @@ class ProcedureHost(QObject):
         self._need(pid)
         return self.runner.resolve_edited(pid, block_id, replace_block)
 
-    def build_report(self, span: tuple, on_done, on_error=None) -> None:
+    def build_report(self, span: tuple, on_done, on_error=None):
         """**Build report** over ``span`` for every enabled instance, off the GUI
-        thread; ``on_done([RunOutcome])`` on the GUI thread."""
+        thread; ``on_done([RunOutcome])`` on the GUI thread, or ``on_done(None)`` when
+        the user cancelled it. Returns the Task (``cancel()`` stops waiting; None when
+        it ran synchronously). The wait is cancellable and polls the shutdown flag, so
+        neither a Cancel nor closing the app leaves a pool worker blocked."""
         if self.paused:
             raise ProcedureError(PAUSED_TEXT)
-        from .tasks import run_task
         span = (float(span[0]), float(span[1]))
-        run_task(lambda _ctx: self.runner.build_report(span, timeout=900.0),
-                 on_done=on_done, on_error=on_error, title="Building the report",
-                 why="Procedures replay the campaign window")
+        n = sum(1 for e in self._entries
+                if getattr(self.state(e["id"]), "enabled", False))
+        return self._run_waiting(
+            lambda: self.runner.build_report(span, timeout=RUN_WAIT_S),
+            on_done, on_error, title="Building the report",
+            why="Procedures replay the campaign window",
+            detail=f"waiting for {n} enabled procedure(s)")
+
+    def run_window_async(self, pid: str, t0: float, t1: float, on_done,
+                         on_error=None, *, trust=None):
+        """*Run over window…* from the card: queue the run (``run_window``, which may
+        ask the trust question), then wait for its outcomes off the GUI thread.
+        ``on_done([RunOutcome])``; ``on_done(None)`` when the wait was cancelled or
+        timed out (the run itself goes on; the card shows its result)."""
+        run_id = self.run_window(pid, t0, t1, trust=trust)
+        return self._run_waiting(
+            lambda: self.runner.wait_run(run_id, timeout=RUN_WAIT_S),
+            on_done, on_error, title="Running over the window",
+            why=f"{self._need(pid)['name']} replays the window", detail="")
+
+    def _run_waiting(self, blocking, on_done, on_error, *, title: str, why: str,
+                     detail: str):
+        """Run ``blocking()`` (a runner wait) on a DAEMON thread and wait for it from
+        a cancellable task in short slices: a cancel (the task's ✕, or ``cancel()``
+        on the returned Task) or a host shutdown ends the wait within a slice, and
+        the daemon thread never keeps the process alive at exit."""
+        from .tasks import TaskCancelled, run_task
+
+        def work(ctx):
+            box: dict = {}
+            done = threading.Event()
+
+            def target() -> None:
+                try:
+                    box["value"] = blocking()
+                except BaseException as exc:  # noqa: BLE001 — handed to the waiter
+                    box["error"] = exc
+                finally:
+                    done.set()
+            threading.Thread(target=target, name="procedure-wait", daemon=True).start()
+            if detail:
+                ctx.progress(None, detail)
+            while not done.wait(WAIT_SLICE_S):
+                if self._closed:
+                    raise TaskCancelled()
+                if ctx.cancelled:
+                    return None
+            if "error" in box:
+                raise box["error"]
+            return box.get("value")
+
+        return run_task(work, on_done=on_done, on_error=on_error, title=title,
+                        why=why, cancellable=True)
 
     def campaign_span(self) -> "tuple | None":
         p = self._project

@@ -482,5 +482,96 @@ def test_a_wrongly_shaped_instances_file_is_set_aside_not_raised(qapp, make_wind
     assert any(n.startswith("instances.json.bad-") for n in os.listdir(folder))
 
 
+def _blocking_runner_call(monkeypatch, host, name):
+    """Make ``host.runner.<name>`` block until released (a busy instance)."""
+    import threading
+    gate = threading.Event()
+    calls = []
+
+    def blocked(*a, **k):
+        calls.append(a)
+        gate.wait(30)
+        return []
+    monkeypatch.setattr(host.runner, name, blocked)
+    return gate, calls
+
+
+def test_build_report_wait_is_cancellable_and_the_button_comes_back(
+        qapp, make_window, monkeypatch):
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    panel = w.procedures_panel
+    gate, calls = _blocking_runner_call(monkeypatch, host, "build_report")
+    try:
+        panel.build_report()
+        assert _pump(qapp, lambda: calls, 5.0)
+        assert panel.report_btn.text() == "Cancel report"
+        task = panel._report_task
+        ended = []
+        task.done.connect(lambda: ended.append(True))
+        t0 = time.monotonic()
+        panel.report_btn.click()                 # Cancel: stop waiting at once
+        assert panel.report_btn.text() == "Build report"
+        assert _pump(qapp, lambda: ended, 5.0), "the pool worker is still waiting"
+        assert time.monotonic() - t0 < 3.0
+        # a shutdown ends a wait just as quickly (no 900 s join at exit)
+        got = []
+        task = host.build_report((time.time() - 60, time.time()), got.append)
+        ended2 = []
+        task.done.connect(lambda: ended2.append(True))
+        host._closed = True
+        assert _pump(qapp, lambda: ended2, 5.0)
+        assert got == []                         # cancelled: no callback
+    finally:
+        host._closed = False
+        gate.set()
+
+
+def test_run_over_window_lists_its_outcomes(qapp, make_window, monkeypatch):
+    from ferrodac.ui import procedures_dock as pd
+    w = make_window()
+    host, pid = _add_pumpdown(w, enable=True)
+    _state(qapp, host, pid, lambda s: s.enabled)
+    shown = []
+
+    class Recorder:
+        def __init__(self, title, outcomes, parent=None, *, empty=None):
+            shown.append((title, outcomes, pd.outcomes_text(outcomes, empty)))
+
+        def show(self):
+            pass
+    monkeypatch.setattr(pd, "OutcomesDialog", Recorder)
+    monkeypatch.setattr(pd.RunWindowDialog, "exec", lambda self: 1)
+    now = time.time()
+    monkeypatch.setattr(pd.RunWindowDialog, "value",
+                        lambda self: (now - 7200, now - 3600))
+    w.procedures_panel.run_window(pid)
+    assert _pump(qapp, lambda: shown, 30.0)
+    title, outcomes, text = shown[0]
+    assert title == "Run Pump-down time over a window" and outcomes == []
+    assert text.startswith("Nothing ran: Pump-down time found no trigger")
+
+
+def test_report_not_placed_shows_on_the_card_and_in_the_outcomes(qapp, make_window):
+    from dataclasses import replace
+
+    from ferrodac.procedures import RunOutcome, Status
+    from ferrodac.ui.procedures_dock import outcomes_text
+    oc = RunOutcome("i", "Pumpdown", "r", "k", "e1", time.time(), "done", "warning",
+                    block="not_placed",
+                    problems=["report not placed in README.md under Pumpdown"])
+    text = outcomes_text([oc])
+    assert "report not placed" in text and "not_placed" not in text.split("·")[3]
+    w = make_window()
+    host, pid = _add_pumpdown(w, enable=True)
+    st = _state(qapp, host, pid, lambda s: s.enabled)
+    host._on_state(pid, replace(st, status=Status.WARNING, last_result={
+        "result": "warning", "status": "done", "t": time.time(), "event_id": "e1",
+        "problems": ["report not placed in README.md under Pumpdown"]}))
+    card = w.procedures_panel.card(pid)
+    assert "report not placed" in card.status.text()
+    assert "incomplete data" not in card.status.text()
+
+
 # -- the doc write service: never the file under an open editor ----------------------
 # -- the procedure file opens in an editor, never through the OS "open" verb ---------
