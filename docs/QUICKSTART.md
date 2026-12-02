@@ -125,6 +125,30 @@ the time and the chart, and the result is filed as a tag. **⚙** sets the thres
 the heading and the watch window; **Build report** re-runs everything over the
 campaign. The full guide: [procedures.md](procedures.md).
 
+## 9. Samples
+
+A **sample** is the physical thing you measure: a wafer, a die, a chip in the
+cryostat. Samples are a lab-wide catalog, the same under every project. Add one with
+**＋ Add sample…** in the **Samples** section of the Workspace tree; double-click a
+sample to edit its name, description, the samples it came from (a die from its
+wafer) and free fields such as a lot number.
+
+The **Sample:** chooser at the top of the Events dock says which sample is mounted
+*now*. Choosing one drops a `sample` span tag at the current time and ends the
+previous one; **none** ends it. Every tag made while a span is open (by you, a
+device or a procedure) carries that sample, and a tag placed in the past gets the
+sample whose span covered that time. The Workspace tree marks the current sample,
+and right-clicking a sample there can make it current too.
+
+To look at one sample's tags, open **Filters** in the Events dock, set *Group by*
+to **Sample** and untick the others; **No sample** is the group of tags made with
+nothing mounted.
+
+**Forgot to switch?** The span is an ordinary tag on the charts: drag its start
+(or, once it has ended, either edge of the band) to when you really swapped the
+sample. Tags made from then on follow the corrected span; tags already made keep
+the sample they were given.
+
 ## Connecting to the lab hub
 
 If your lab runs a ferroDAC hub, **Cloud → ferroDAC Cloud…** connects this

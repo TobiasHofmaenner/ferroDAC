@@ -1358,6 +1358,11 @@ four-lens review):**
   `sample:` refs (else the covering span's) and their `procedure:` ref through the
   host's tag upsert, error tags stay local (`MarkerModel.mark_local_only`), and
   `tag.add` takes typed `refs`.
+- *UI built (2026-12-02):* `ui/samples.py` (`SampleDialog`, the "Sample:"
+  `SampleChooser` in the Events dock, `set_current`), the navigator *Samples*
+  section, `names_provider(axis)` in the Events filters, the samples.json load
+  notice, and the `sample.*` control verbs; tests in `tests/test_samples_ui.py` and
+  `tests/test_appcontrol_verbs_samples.py`; user guide in QUICKSTART §9.
 
 ### 18.3 Architectural guardrails (so neither gets blocked)
 

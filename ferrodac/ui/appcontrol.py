@@ -757,6 +757,8 @@ def build_control_surface(app) -> ControlSurface:
                returns="{ok, id}", destructive=True)
 
     _register_procedure_verbs(s, app, gui)
+    # -- samples (DESIGN §18.2): the lab-wide catalog + the mounted one ------
+    _register_sample_verbs(s, app, gui)
 
     # -- docs (project lab-journal + docs/ references; file-as-truth) --------
     # NOT gui()-wrapped: no Qt objects, just (possibly-blocking) disk I/O — like
@@ -1642,3 +1644,140 @@ def build_control_surface(app) -> ControlSurface:
     s.set_context_provider(_ambient_context)
 
     return s
+
+
+# -- samples (DESIGN §18.2) ----------------------------------------------------------
+def _sample_store(app):
+    store = getattr(app, "samples", None)
+    if store is None:
+        raise ControlError("no sample catalog")
+    return store
+
+
+def _live_sample(store, verb: str, sid):
+    s = store.get(str(sid)) if sid else None
+    if s is None:
+        raise ControlError(f"{verb}: no sample {sid!r}")
+    return s
+
+
+def _sample_changes(verb: str, p: dict) -> dict:
+    """The editable fields present in ``p``, type-checked (name/description
+    strings, parents a list of ids, fields a string mapping)."""
+    out: dict = {}
+    for k in ("name", "description"):
+        if k in p:
+            out[k] = str(p[k])
+    if "parents" in p:
+        ps = p["parents"]
+        if not isinstance(ps, list):
+            raise ControlError(f"{verb}: 'parents' must be a list of sample ids")
+        out["parents"] = [str(x) for x in ps]
+    if "fields" in p:
+        fs = p["fields"]
+        if not isinstance(fs, dict):
+            raise ControlError(f"{verb}: 'fields' must be an object of strings")
+        out["fields"] = {str(k): str(v) for k, v in fs.items()}
+    return out
+
+
+def _register_sample_verbs(s: ControlSurface, app, gui) -> None:
+    """sample.list / get / add / update / remove / current / set_current. Every
+    verb runs on the GUI thread (the store and the tag catalog live there)."""
+    from ..core.samples import sample_to_dict
+
+    def _list(_):
+        return [sample_to_dict(x) for x in _sample_store(app).visible()]
+    s.query("sample.list", gui(_list),
+            description="Every live sample in the lab-wide catalog, by name.",
+            returns="[{id, name, description, parents, fields, created, modified, "
+                    "origin_id, version, deleted}]")
+
+    def _get(p):
+        return sample_to_dict(_live_sample(_sample_store(app), "sample.get", p["id"]))
+    s.query("sample.get", gui(_get),
+            description="One live sample by id.",
+            params={"id": {"type": "string", "required": True}},
+            returns="the sample as a dict")
+
+    def _add(p):
+        name = str(p.get("name") or "").strip()
+        if not name:
+            raise ControlError("sample.add needs a non-empty 'name'")
+        ch = _sample_changes("sample.add", p)
+        try:
+            new = _sample_store(app).create(name, ch.get("description", ""),
+                                            ch.get("parents", ()), ch.get("fields"))
+        except ValueError as exc:
+            raise ControlError(f"sample.add: {exc}") from exc
+        return sample_to_dict(new)
+    s.register("sample.add", gui(_add),
+               description="Create a sample (name, optional description, parents = the "
+                           "sample ids it came from, free string fields).",
+               params={"name": {"type": "string", "required": True},
+                       "description": {"type": "string"},
+                       "parents": {"type": "array", "items": {"type": "string"}},
+                       "fields": {"type": "object"}},
+               returns="the new sample as a dict")
+
+    def _update(p):
+        store = _sample_store(app)
+        sid = str(p["id"])
+        _live_sample(store, "sample.update", sid)
+        ch = _sample_changes("sample.update", p)
+        if not ch:
+            raise ControlError("sample.update: nothing to change "
+                               "(give name/description/parents/fields)")
+        try:
+            new = store.update(sid, **ch)
+        except ValueError as exc:                   # a lineage cycle, unknown parent
+            raise ControlError(f"sample.update: {exc}") from exc
+        if new is None:
+            raise ControlError(f"sample.update: no sample {sid!r}")
+        return sample_to_dict(new)
+    s.register("sample.update", gui(_update),
+               description="Edit a sample's name/description/parents/fields. Parents "
+                           "that would make the lineage circular are refused.",
+               params={"id": {"type": "string", "required": True},
+                       "name": {"type": "string"}, "description": {"type": "string"},
+                       "parents": {"type": "array", "items": {"type": "string"}},
+                       "fields": {"type": "object"}},
+               returns="the updated sample as a dict")
+
+    def _remove(p):
+        store = _sample_store(app)
+        sid = str(p["id"])
+        _live_sample(store, "sample.remove", sid)
+        store.remove(sid)          # tombstone; the app unmounts it if it was current
+        return {"ok": True, "id": sid}
+    s.register("sample.remove", gui(_remove),
+               description="Delete a sample. Tombstoned so the delete propagates; tags "
+                           "that reference it keep the ref (shown as a deleted sample) "
+                           "and a mounted sample is unmounted.",
+               params={"id": {"type": "string", "required": True}},
+               returns="{ok, id}", destructive=True)
+
+    def _current(_):
+        store = _sample_store(app)
+        sid = app.current_sample()
+        return {"id": sid, "name": store.name_of(sid) if sid else None}
+    s.query("sample.current", gui(_current),
+            description="The sample mounted now (from the 'sample' span tags).",
+            returns="{id|null, name|null}")
+
+    def _set_current(p):
+        sid = p.get("id")
+        sid = str(sid) if sid else None
+        if sid is not None:
+            _live_sample(_sample_store(app), "sample.set_current", sid)
+        try:
+            tag = app.set_current_sample(sid)
+        except ValueError as exc:
+            raise ControlError(f"sample.set_current: {exc}") from exc
+        return {"id": app.current_sample(), "tag": tag}
+    s.register("sample.set_current", gui(_set_current),
+               description="Mount a sample now (id), or unmount the current one "
+                           "(id null/omitted). Opens/closes a 'sample' span tag; "
+                           "tags made from now on carry the sample.",
+               params={"id": {"type": "string"}},
+               returns="{id|null (mounted now), tag|null (the span tag opened)}")
