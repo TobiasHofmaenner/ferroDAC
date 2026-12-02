@@ -246,7 +246,9 @@ reports Pa, routed into an mbar sink, arrives in mbar.
 **Incomplete data.** Reads are strict: when part of the window could only come from
 an unreachable hub, the gap is recorded with the run (`problems` in its outcome and
 the card's last result), so an incomplete run is visible instead of quietly computing
-a wrong number.
+a wrong number. The same goes for **Build report**: when the history it replays has
+such a gap, it lists an *incomplete data* row, since triggers in the gap may be
+missing.
 
 **Cancelled** is raised from waits when the instance is switched off or removed or
 the app closes. It deliberately does not derive from `Exception`, so a broad

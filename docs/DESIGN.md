@@ -1565,7 +1565,9 @@ per-instance settings** with the file's constants as defaults.
   found hand-edited. An instance busy with a live run (a pump-down waiting for hours)
   is listed as *busy* at once instead of queueing the report behind it; the report
   has one overall deadline and can be cancelled, and a scan it gives up on is taken
-  out of the queue rather than running later for nobody.
+  out of the queue rather than running later for nobody. A hub gap in the history the
+  triggers are replayed over is listed as an *incomplete* row (a warning with the
+  resolver's problems), not silently fewer events.
 - **Dedupe and the run log.** Each automatic event runs once per instance, keyed by
   `(instance, event id, event time, t_end)` in the per-machine run log. An event
   counts as run when the **latest** run for `(instance, event id)` has that key and

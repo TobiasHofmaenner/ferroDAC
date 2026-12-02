@@ -149,7 +149,7 @@ class RunOutcome:
     event_id: str
     event_t: float
     status: str                     # done | failed | cancelled | interrupted | skipped
-    #                                 (Build report also: busy | timeout)
+    #                                 (Build report also: busy | timeout | incomplete)
     result: "str | None" = None     # ok | warning | error
     block: "str | None" = None      # the last block's action (docsection outcomes, not_placed)
     blocks: list = field(default_factory=list)
@@ -1489,13 +1489,22 @@ class ProcedureRunner:
         t0, t1 = job.span
         try:
             loaded = self._load(spec.template_path)
-            found = self._replay(spec, loaded, t0, t1)
+            problems: list = []
+            found = self._replay(spec, loaded, t0, t1, problems)
         except Exception as e:
             log.warning("procedure %s: window replay failed", spec.name, exc_info=True)
             job.outcomes.append(RunOutcome(spec.id, spec.name, job.run_id, "", "", t0,
                                            "failed", "error",
                                            error=f"{type(e).__name__}: {e}"))
             return
+        if problems:
+            # a hub gap in the history the triggers were replayed over: events in it
+            # may be missing — say so instead of listing a quietly short report
+            job.outcomes.append(RunOutcome(spec.id, spec.name, job.run_id, "", "", t0,
+                                           "incomplete", "warning",
+                                           error="incomplete data: triggers over the "
+                                                 "missing span may be absent",
+                                           problems=list(problems)))
         for ev, names in found:
             if cancel.is_set():
                 break
@@ -1507,9 +1516,14 @@ class ProcedureRunner:
                                               True))
 
     def _series(self, spec: InstanceSpec, meta: ProcedureMeta, sink: str, key: str,
-                t0: float, t1: float) -> tuple:
-        problems: list = []
-        t, v = self._s.read_raw(key, t0, t1, problems)
+                t0: float, t1: float, problems: list) -> tuple:
+        """``(t, v)`` of ``key`` over the window in the sink's unit; the resolver's
+        problems (coverage it could not fetch) are appended to ``problems``."""
+        got: list = []
+        t, v = self._s.read_raw(key, t0, t1, got)
+        for p in got:
+            if p not in problems:
+                problems.append(p)
         t = np.asarray(t, dtype=float)
         v = np.asarray(v, dtype=float)
         cv = self._convert(meta.sinks[sink]["unit"], self._source_unit_ro(key), v)
@@ -1518,10 +1532,12 @@ class ProcedureRunner:
         return t, np.asarray(cv, dtype=float)
 
     def _replay(self, spec: InstanceSpec, loaded: LoadedProcedure, t0: float,
-                t1: float) -> list:
+                t1: float, problems: "list | None" = None) -> list:
         """Every event the triggers would have produced over ``[t0, t1]`` — the same
         detectors as the live path over ``read_raw`` and the tag list — as
-        ``[(event, [handler names])]`` sorted by event time."""
+        ``[(event, [handler names])]`` sorted by event time. The reads' problems
+        (hub gaps) go to ``problems``."""
+        problems = [] if problems is None else problems
         window = (t0, t1)
         meta = loaded.meta
         found: OrderedDict = OrderedDict()
@@ -1537,7 +1553,7 @@ class ProcedureRunner:
 
         def series(sink, key):
             if sink not in series_cache:
-                series_cache[sink] = self._series(spec, meta, sink, key, t0, t1)
+                series_cache[sink] = self._series(spec, meta, sink, key, t0, t1, problems)
             return series_cache[sink]
 
         for h in loaded.handlers:

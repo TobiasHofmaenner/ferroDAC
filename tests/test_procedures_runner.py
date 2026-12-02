@@ -971,3 +971,17 @@ def test_live_units_are_asked_again(rig):
     runner.feed_readings([(KEY, T0 + 3, 5.0, True), (KEY, T0 + 4, 0.7, True)])
     assert runner.wait_idle()
     assert [c[3] for c in calls()] == [0.5, 0.7]
+
+
+def test_build_report_lists_a_hub_gap_in_the_replayed_history(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "thr.py", THR)
+    svc.add(KEY, [T0 + i for i in range(10)], [5.0] * 10, "mbar")
+    svc.problems[KEY] = "hub unreachable for 12:00-13:00"
+    svc.clock.set(T0 + 1000)
+    start(runner, [spec(proj, path)], enable=["A"])
+    out = runner.build_report((T0, T0 + 100), timeout=10)
+    assert [(o.status, o.result) for o in out] == [("incomplete", "warning")]
+    assert out[0].problems == ["hub unreachable for 12:00-13:00"]
+    assert runner.wait_idle()
+    assert runner.state("A").last_result["problems"] == ["hub unreachable for 12:00-13:00"]
