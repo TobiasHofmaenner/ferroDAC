@@ -60,6 +60,7 @@ from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
 from ..core.tag import color_for as tag_color
+from ..core.tag import NO_SAMPLE
 
 
 # --------------------------------------------------------------------------- #
@@ -1777,7 +1778,7 @@ class EventsPanel(QWidget):
         super().__init__(parent)
         self.markers = markers
         self.clock = clock
-        self._names_provider = names_provider           # () -> {origin_id: device name}
+        self._names_provider = names_provider           # (axis) -> {value: display name}
         self._filters = None                            # the Filters group, built on demand
         self._filter_axis = "label"                     # the GROUP_AXES key it lists
         self._filter_sig = None                         # what its rows render
@@ -1867,7 +1868,7 @@ class EventsPanel(QWidget):
         self._dirty = False
         in_lens = self.markers.visible(include_hidden=True)     # the lens, by time
         show_hidden = self._hidden_btn.isChecked()
-        names = self._names()
+        names = self._names("device")
         q = self._search.text().strip().lower()
         ms = [m for m in in_lens
               if (show_hidden or self.markers.hidden_reason(m) is None)
@@ -1931,8 +1932,22 @@ class EventsPanel(QWidget):
                             else f"Events  ({len(ms)})")
 
     # -- the Filters section ---------------------------------------------------
-    def _names(self) -> dict:
-        return self._names_provider() if self._names_provider is not None else {}
+    def _names(self, axis: str = "device") -> dict:
+        """{value: display name} for one group axis (device ids -> device names,
+        sample ids -> sample names), from the app's ``names_provider(axis)``."""
+        return self._names_provider(axis) if self._names_provider is not None else {}
+
+    def refresh_names(self) -> None:
+        """The names behind an axis changed (a sample renamed, added or deleted):
+        re-sync, so the Filters rows show the new names."""
+        self._refresh()
+
+    def set_sample_chooser(self, widget) -> None:
+        """Put the current-sample chooser (ui.samples.SampleChooser) under the
+        panel's header row (DESIGN §18.2)."""
+        lay = self.layout()
+        if isinstance(lay, QVBoxLayout):
+            lay.insertWidget(1, widget)
 
     @staticmethod
     def _matches(m, q: str, names: dict) -> bool:
@@ -1948,6 +1963,8 @@ class EventsPanel(QWidget):
             return names.get(value) or value or "(unknown device)"
         if axis == "label" and not value:
             return "(no label)"
+        if axis == "sample":
+            return "No sample" if value == NO_SAMPLE else (names.get(value) or value)
         return value
 
     def _sync_filters(self, in_lens, names):
@@ -1992,10 +2009,12 @@ class EventsPanel(QWidget):
             fl.addWidget(self._unhide_btn, 0, Qt.AlignmentFlag.AlignLeft)
             grp.set_widgets([host])
         axis = self._filter_axis
+        if axis != "device":                    # names per axis (sample ids -> names)
+            names = self._names(axis)
         counts = self.markers.group_counts(axis, in_lens)
         rows = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
         sig = (axis, tuple(rows),
-               tuple(sorted(names.items())) if axis == "device" else ())
+               tuple(sorted(names.items())) if axis in ("device", "sample") else ())
         if sig != self._filter_sig:
             self._filter_sig = sig
             while self._filter_list.count():
@@ -2252,7 +2271,7 @@ class EventsPanel(QWidget):
             axis_title = (dict(GROUP_AXES).get(axis) or axis).lower()
             eye.setText("⊘")
             eye.setToolTip(f"Hidden with the {axis_title} group "
-                           f"“{self._group_title(axis, value, self._names())}”."
+                           f"“{self._group_title(axis, value, self._names(axis))}”."
                            "\nClick to show that group again.")
             eye.clicked.connect(
                 lambda _=False, k=hidden: self.markers.set_group_hidden(k, False))
@@ -2335,7 +2354,6 @@ class EventsPanel(QWidget):
         m = self.markers.get(mid)
         if m is None:
             return None
-        names = self._names()
         in_lens = self.markers.visible(include_hidden=True)
         keys = group_keys(m)
         menu = QMenu(self)
@@ -2348,7 +2366,7 @@ class EventsPanel(QWidget):
             hidden = self.markers.is_group_hidden(key)
             act = menu.addAction(
                 f"{'Show' if hidden else 'Hide'} all with {title.lower()} "
-                f"“{self._group_title(axis, value, names)}”  ({n})")
+                f"“{self._group_title(axis, value, self._names(axis))}”  ({n})")
             if act is not None:
                 act.triggered.connect(
                     lambda _=False, k=key, h=hidden: self.markers.set_group_hidden(k, not h))

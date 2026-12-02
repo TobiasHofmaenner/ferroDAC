@@ -44,7 +44,7 @@ def _catalog():
 def _panel(qapp, markers):
     from ferrodac.ui.docks import EventsPanel
     clock = types.SimpleNamespace(rel=lambda t: t - T)
-    p = EventsPanel(markers, clock, names_provider=lambda: {"lsc-1": "Ferrovac LSC"})
+    p = EventsPanel(markers, clock, names_provider=lambda axis: {"lsc-1": "Ferrovac LSC"} if axis == "device" else {})
     p.show()
     assert _process_until(qapp, lambda: p._built and len(p._cards) == 6)
     return p
@@ -285,5 +285,31 @@ def test_dialog_edits_type_severity_and_colour(qapp, monkeypatch):
             qapp, lambda: any(x.startswith("⚠ warn · alarm · ")
                               for x in _texts(p._cards[ids["note"]][0])))
         assert m.group_counts("kind")["alarm"] == 1                # filterable by type now
+    finally:
+        _dispose(qapp, p)
+
+
+def test_sample_axis_shows_names_from_the_per_axis_provider(qapp):
+    """DESIGN §18.2: the Sample axis lists sample NAMES (the provider is asked per
+    axis) and "No sample" for tags without one; the device axis is unchanged."""
+    from ferrodac.core.markers import MarkerModel
+    from ferrodac.ui.docks import EventsPanel
+    m = MarkerModel()
+    m.add(T, label="on W1", refs=["sample:w1"])
+    m.add(T + 1, label="plain")
+    asked = []
+
+    def names(axis):
+        asked.append(axis)
+        return {"w1": "Wafer 1"} if axis == "sample" else {}
+    p = EventsPanel(m, types.SimpleNamespace(rel=lambda t: t - T), names_provider=names)
+    p.show()
+    try:
+        assert _process_until(qapp, lambda: p._axis_box.count() > 0)
+        p._axis_box.setCurrentIndex(p._axis_box.findData("sample"))
+        assert _process_until(qapp, lambda: set(p._filter_rows) == {"w1", "(none)"})
+        assert p._filter_rows["w1"].text() == "Wafer 1  (1)"
+        assert p._filter_rows["(none)"].text() == "No sample  (1)"
+        assert "sample" in asked and "device" in asked
     finally:
         _dispose(qapp, p)

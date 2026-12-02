@@ -1743,8 +1743,18 @@ class MainWindow(QMainWindow):
     def _tag_view_path(self) -> str:
         return os.path.join(self._app_dir(), "tag_view.json")
 
-    def _tag_device_names(self) -> dict:
-        """origin_id → device name, for the Events list's device filter and search."""
+    def _tag_device_names(self, axis: str = "device") -> dict:
+        """{value: display name} for one Events filter axis: origin_id → device
+        name (the device filter and the search), sample id → sample name ("(deleted
+        sample)" / "(unknown sample)" for a dangling ref); other axes show values."""
+        if axis == "sample":
+            store = getattr(self, "samples", None)
+            if store is None:
+                return {}
+            return {sid: store.name_of(sid)
+                    for sid in self.dashboard.markers.sample_ids()}
+        if axis != "device":
+            return {}
         return {d.data_id: d.name for d in self.manager.active_devices()}
 
     def _load_tag_view(self) -> None:
