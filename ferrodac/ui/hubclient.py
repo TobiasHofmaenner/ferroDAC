@@ -284,8 +284,10 @@ class HubController(QObject):
                                    on_state=self._state_cb("tags"))
         self._tagsync.start()
         self._wire_tags()
-        for m in self.dashboard.markers.snapshot():   # push our current tags up
-            self._tagsync.publish(m)
+        markers = self.dashboard.markers
+        for m in markers.snapshot():                  # push our current tags up
+            if not markers.is_local_only(m.id):       # (local-only tags stay here)
+                self._tagsync.publish(m)
         # Samples ride their own channel and sync exactly like tags (§18.2): the
         # whole catalog, tombstones included, goes up on connect.
         if self._samples is not None:
@@ -459,8 +461,8 @@ class HubController(QObject):
     def _publish_tag(self, mid: str) -> None:
         """A local tag changed — push it up. raw() so a just-deleted tag's
         tombstone is publishable (get() hides it)."""
-        if self._tagsync is None:
-            return
+        if self._tagsync is None or self.dashboard.markers.is_local_only(mid):
+            return                                    # local-only: never published
         marker = self.dashboard.markers.raw(mid)
         if marker is not None:
             self._tagsync.publish(marker)

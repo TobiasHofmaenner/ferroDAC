@@ -99,6 +99,8 @@ class MarkerModel(QObject):
         self._hidden_groups: set = set()     # "axis:value" keys (tag.group_keys)
         self._highlight = ""                 # the hovered tag id ("" = none)
         self._sample_for = None              # (t) -> sample id | None: the sample
+        self._local_only: set = set()        # ids never published to the hub (a
+        #                                      procedure's error tags, DESIGN §18.4)
         #                                      whose span covers t (set_sample_resolver)
 
     # -- local mutations (user/recorder; bump version + announce locally) ----
@@ -370,6 +372,20 @@ class MarkerModel(QObject):
         """The marker by id INCLUDING tombstones (unlike get()). The hub-sync
         glue needs this to publish a just-deleted tag's tombstone."""
         return self._markers.get(mid)
+
+    # -- local-only tags (kept on this machine, never offered to the hub) -----
+    def mark_local_only(self, mid: str, on: bool = True) -> None:
+        """Keep tag ``mid`` on this machine: the hub-sync glue skips it (its
+        ``tag_changed`` publish and the connect-time push). A procedure's error tags
+        use it (DESIGN §18.4: "at most one LOCAL procedure-error tag"). Per session;
+        the owner re-marks such tags after a restart."""
+        if on:
+            self._local_only.add(mid)
+        else:
+            self._local_only.discard(mid)
+
+    def is_local_only(self, mid: str) -> bool:
+        return mid in self._local_only
 
     def snapshot(self) -> list[Marker]:
         """Every marker, tombstones included — what to push to a hub on connect
