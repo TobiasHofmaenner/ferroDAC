@@ -21,7 +21,7 @@ from qtpy.QtWidgets import (QComboBox, QDateTimeEdit, QDialog, QDialogButtonBox,
 
 from ..procedures import ProcedureError, Status
 from ._common import clear_layout
-from .procedures_host import status_color, status_text
+from .procedures_host import ImportConflict, status_color, status_text
 
 _SMALL = "color:#7f8a99; font-size:10px;"
 _CARD_QSS = ("#ProcCard { background:#171c26; border:1px solid #232a38;"
@@ -38,6 +38,10 @@ def _clock(t) -> str:
     if lt[:3] == time.localtime()[:3]:
         return time.strftime("%H:%M:%S", lt)
     return time.strftime("%Y-%m-%d %H:%M", lt)
+
+
+def _same_file(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
 
 
 def _dt_edit(t: float) -> QDateTimeEdit:
@@ -244,7 +248,7 @@ class AddProcedureDialog(QDialog):
         root.addLayout(row)
         self._fill()
 
-    def _fill(self, select_id: "str | None" = None) -> None:
+    def _fill(self, select_path: "str | None" = None) -> None:
         self.tree.clear()
         infos = self.host.templates()
         first = None
@@ -261,7 +265,8 @@ class AddProcedureDialog(QDialog):
                 if info.error:
                     it.setForeground(0, Qt.GlobalColor.red)
                     it.setToolTip(0, info.error)
-                if first is None or info.id == select_id:
+                if first is None or (select_path is not None and _same_file(
+                        info.path, select_path)):
                     first = it
         if first is not None:
             self.tree.setCurrentItem(first)
@@ -283,11 +288,20 @@ class AddProcedureDialog(QDialog):
         if not path:
             return
         try:
-            info = self.host.import_file(path)
+            try:
+                info = self.host.import_file(path)
+            except ImportConflict as exc:
+                ans = QMessageBox.question(
+                    self, "Import a procedure", str(exc),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)
+                if ans != QMessageBox.StandardButton.Yes:
+                    return
+                info = self.host.import_file(path, replace=True)
         except (ProcedureError, OSError) as exc:
             QMessageBox.warning(self, "Import a procedure", str(exc))
             return
-        self._fill(select_id=info.id)
+        self._fill(select_path=info.path)
 
     def _accept(self) -> None:
         cur = self.tree.currentItem()
@@ -744,6 +758,26 @@ class ProceduresPanel(QWidget):
             self._report("Report block", exc)
 
     def update_from_library(self, pid: str) -> None:
+        """Ask first: the project's copy (edited or not) is replaced; what it
+        overwrites is kept as ``.bak`` beside it."""
+        e = self.host.entry(pid)
+        if e is None:
+            return
+        try:
+            files = self.host.library_update_files(pid)
+        except (ProcedureError, OSError) as exc:
+            self._report("Update from library", exc)
+            return
+        listed = "\n".join(f"  {f}" for f in files) or "  (no file yet)"
+        ans = QMessageBox.question(
+            self, "Update from library",
+            f"Replace the project's copy of “{e['name']}” with the library version?\n\n"
+            f"{listed}\n\nChanges made to the project copy are replaced; each "
+            "overwritten file is kept beside it as <name>.bak.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if ans != QMessageBox.StandardButton.Yes:
+            return
         try:
             self.host.update_from_library(pid)
         except (ProcedureError, OSError) as exc:

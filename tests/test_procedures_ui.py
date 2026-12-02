@@ -594,6 +594,62 @@ def test_trust_from_the_card_rearms_a_changed_file(qapp, make_window):
     assert "Trust…" not in w.procedures_panel.card(pid).buttons
 
 
+def test_update_from_library_asks_first_and_keeps_a_backup(
+        qapp, make_window, monkeypatch):
+    from qtpy.QtWidgets import QMessageBox
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    path = host.path(pid)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write("\n# my threshold tweak\n")
+    host._refresh_library_state()
+    assert host.library_differs(pid)
+    answers = [QMessageBox.StandardButton.No]
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: answers[0])
+    w.procedures_panel.update_from_library(pid)
+    with open(path, encoding="utf-8") as fh:
+        assert "my threshold tweak" in fh.read()           # No: nothing touched
+    assert not os.path.exists(path + ".bak")
+    answers[0] = QMessageBox.StandardButton.Yes
+    w.procedures_panel.update_from_library(pid)
+    with open(path, encoding="utf-8") as fh:
+        assert "my threshold tweak" not in fh.read()
+    with open(path + ".bak", encoding="utf-8") as fh:
+        assert "my threshold tweak" in fh.read()           # the edit is kept aside
+    assert os.path.exists(os.path.splitext(path)[0] + ".md.bak")
+    assert not host.library_differs(pid)
+
+
+def test_import_refuses_a_duplicate_id_and_asks_before_replacing(
+        qapp, make_window, tmp_path):
+    from ferrodac.procedures import ProcedureError
+    from ferrodac.ui.procedures_host import ImportConflict
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    proj_py = host.path(pid)
+    with open(proj_py, encoding="utf-8") as fh:
+        code = fh.read()
+    v2 = tmp_path / "pumpdown_v2.py"                 # same ID, another file name
+    v2.write_text(code + "\n# v2\n", encoding="utf-8")
+    with pytest.raises(ProcedureError, match="already has a procedure with ID"):
+        host.import_file(str(v2))
+    assert not os.path.exists(os.path.join(os.path.dirname(proj_py), "pumpdown_v2.py"))
+    same = tmp_path / "x" / "pumpdown.py"             # same name, other content
+    same.parent.mkdir()
+    same.write_text(code + "\n# imported\n", encoding="utf-8")
+    with pytest.raises(ImportConflict):
+        host.import_file(str(same))
+    info = host.import_file(str(same), replace=True)
+    assert os.path.samefile(info.path, proj_py) and info.source == "project"
+    with open(proj_py + ".bak", encoding="utf-8") as fh:
+        assert "# imported" not in fh.read()
+    fresh = tmp_path / "leak.py"                      # a new ID: the COPY is returned
+    fresh.write_text(code.replace('ID = "pumpdown"', 'ID = "leak"'), encoding="utf-8")
+    info = host.import_file(str(fresh))
+    assert info.id == "leak"
+    assert os.path.dirname(info.path) == os.path.dirname(proj_py)
+
+
 def test_report_not_placed_shows_on_the_card_and_in_the_outcomes(qapp, make_window):
     from dataclasses import replace
 

@@ -81,6 +81,10 @@ STATUS_COLOR = {
 _CLOSED = object()           # a bridged call that found the host shut down
 
 
+class ImportConflict(ProcedureError):
+    """``import_file``: a different file of that name is already in the project."""
+
+
 def marker_copy(m) -> Marker:
     """A copy of a tag the runner may keep (its own lists and payload)."""
     return replace(m, payload=dict(m.payload or {}), projects=list(m.projects or []),
@@ -491,21 +495,60 @@ class ProcedureHost(QObject):
         self._schedule_commit(p.path, f"procedure added: {entry['name']}")
         return pid
 
-    def import_file(self, path: str):
+    def import_file(self, path: str, *, replace: bool = False):
         """Copy a procedure file from anywhere into the project's ``procedures/``;
-        returns its project TemplateInfo (ready to ``add``)."""
+        returns the TemplateInfo of the COPY (ready to ``add``). Refuses a file whose
+        ID another project file already has (the add would pick that one), and raises
+        ``ImportConflict`` when a different file of the same name is there — call
+        again with ``replace=True`` to overwrite it (kept first as ``<name>.bak``)."""
         p = self._require_project()
         meta = contract.load_metadata(path)
         if meta.error:
             raise ProcedureError(f"{os.path.basename(path)}: {meta.error}")
-        info = loader.TemplateInfo(id=meta.id, title=meta.title, doc=meta.docstring,
-                                   path=path, source="import", sha=sha256_file(path),
-                                   meta=meta)
-        dest = loader.copy_into_project(info, p.path)
-        found = loader.find_template(meta.id, p.path, sources=("project",))
-        return found if found is not None else loader.TemplateInfo(
-            id=meta.id, title=meta.title, doc=meta.docstring, path=dest,
-            source="project", sha=sha256_file(dest), meta=meta)
+        folder = loader.project_procedures_dir(p.path)
+        dest = os.path.join(folder, os.path.basename(path))
+        same = os.path.exists(dest) and os.path.samefile(path, dest)
+        for other in self._project_files(folder):
+            if os.path.normcase(other) == os.path.normcase(dest):
+                continue
+            if contract.load_metadata(other).id == meta.id:
+                raise ProcedureError(
+                    f"the project already has a procedure with ID {meta.id!r} "
+                    f"({os.path.basename(other)}); change ID in "
+                    f"{os.path.basename(path)} before importing it, or remove that "
+                    "file from the project's procedures/ folder")
+        if not same:                          # the .py and its report templates
+            pairs = [(path, dest)] + [(src, os.path.join(folder, *rel.split("/")))
+                                      for src, rel in loader.companion_files(path)]
+            clash = [d for src, d in pairs
+                     if os.path.isfile(d) and sha256_file(d) != sha256_file(src)]
+            if clash and not replace:
+                names = ", ".join(os.path.relpath(d, folder).replace(os.sep, "/")
+                                  for d in clash)
+                raise ImportConflict(
+                    f"the project already has a different {names} — replace it with "
+                    "the imported file? (each current file is kept as <name>.bak)")
+            for d in clash:
+                with open(d, "rb") as fh:
+                    atomic_write(d + ".bak", fh.read())
+            info = loader.TemplateInfo(id=meta.id, title=meta.title,
+                                       doc=meta.docstring, path=path, source="import",
+                                       sha=sha256_file(path), meta=meta)
+            dest = loader.copy_into_project(info, p.path)
+        dmeta = contract.load_metadata(dest)
+        return loader.TemplateInfo(id=dmeta.id, title=dmeta.title, doc=dmeta.docstring,
+                                   path=dest, source="project", sha=sha256_file(dest),
+                                   error=dmeta.error, meta=dmeta)
+
+    @staticmethod
+    def _project_files(folder: str) -> list:
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return []
+        return [os.path.join(folder, n) for n in names
+                if n.endswith(".py") and not n.startswith(("_", "."))
+                and os.path.isfile(os.path.join(folder, n))]
 
     def remove(self, pid: str) -> None:
         """Drop the instance (cancels its run); its file stays in the project."""
@@ -543,18 +586,44 @@ class ProcedureHost(QObject):
         if self._project is not None:
             self._schedule_commit(self._project.path, f"procedure settings: {e['name']}")
 
-    def update_from_library(self, pid: str) -> None:
-        """Copy the library's version of this procedure over the project's copy."""
+    def library_update_files(self, pid: str) -> list:
+        """The project files *Update from library* would overwrite (relative to the
+        project), for the question the dock asks first."""
+        e = self._need(pid)
+        lib = loader.library_counterpart(self._abs(e))
+        if lib is None:
+            return []
+        proj = self._require_project()
+        dest = loader.project_procedures_dir(proj.path)
+        out = []
+        for _src, rel in [(lib.path, os.path.basename(lib.path)),
+                          *loader.companion_files(lib.path)]:
+            path = os.path.join(dest, *rel.split("/"))
+            if os.path.isfile(path):
+                out.append(os.path.relpath(path, proj.path).replace(os.sep, "/"))
+        return out
+
+    def update_from_library(self, pid: str) -> list:
+        """Copy the library's version of this procedure over the project's copy. Every
+        project file it overwrites is kept first as ``<name>.bak`` beside it (and so
+        lands in the boundary commit); returns those backups (project-relative)."""
         e = self._need(pid)
         lib = loader.library_counterpart(self._abs(e))
         if lib is None:
             raise ProcedureError("no library copy of this procedure")
         proj = self._require_project()
+        backups = []
+        for rel in self.library_update_files(pid):
+            src = os.path.join(proj.path, *rel.split("/"))
+            with open(src, "rb") as fh:
+                atomic_write(src + ".bak", fh.read())
+            backups.append(rel + ".bak")
         path = loader.copy_into_project(lib, proj.path)
         e["file"] = os.path.relpath(path, proj.path).replace(os.sep, "/")
         self._save_entries()
         self._reload(pid)
         self._schedule_commit(proj.path, f"procedure updated: {e['name']}")
+        return backups
 
     def _reload(self, pid: str) -> None:
         """Re-read an instance's file (new sinks/params): the runner re-creates it
