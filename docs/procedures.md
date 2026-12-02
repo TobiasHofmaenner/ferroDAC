@@ -90,16 +90,28 @@ library*.
   it for every sink and the source it is bound to), the state light (off · not
   trusted · load error · unrouted · armed · running · queued · ok / warning / error
   with the time · interrupted · outside watch window · paused), the skipped and
-  orphaned counts, hand-edited blocks with *Replace* / *Keep*, and the last error
+  orphaned counts, hand-edited blocks with *Replace* / *Keep*, "report not placed"
+  or "incomplete data" after the last result (hover for which), and the last error
   with *Details…*. Its buttons: **▶ Run at…** (a time picker, default the timeline
   head), **Run over window…** (default the timeline window; the campaign span is
-  one click away), **↻ Again** (the last event once more), **⚙** (name, params with
+  one click away; when the runs finish it lists what each did — or says it found
+  no trigger), **↻ Again** (the last event once more), **⚙** (name, params with
   their labels and units, report heading and doc, watch window) and **✕** (removes
-  the instance; its file, report blocks and result tags stay). **＋ Add procedure…**
-  lists the templates grouped *In this project* / *Your library* / *Built in* with
-  their docstrings, imports a file from anywhere and opens the project's
-  `procedures/` folder. **Build report** replays the campaign span through every
-  switched-on instance and lists what each run did.
+  the instance; its file, report blocks and result tags stay). *Run at…* and *Run
+  over window…* stay greyed until every required sink is routed (the tooltip says
+  so); while the light says "not trusted" the card offers **Trust…**, which asks
+  the trust question for the file as it is now and arms the instance again. **⚙**
+  checks each param against its declared type — a number takes simple arithmetic
+  (`3 * 3600`), not a unit (the unit is shown beside the field) — and keeps OK
+  greyed with the reason until every value fits. When the library copy differs
+  the card offers **⬆ Update from library**: it asks first, lists the files it
+  replaces and keeps each as `<name>.bak` beside it. **＋ Add procedure…** lists
+  the templates grouped *In this project* / *Your library* / *Built in* with their
+  docstrings, imports a file from anywhere (refused when another project file has
+  the same `ID`; a different file of the same name is replaced only after asking,
+  the old one kept as `.bak`) and opens the project's `procedures/` folder. **Build
+  report** replays the campaign span through every switched-on instance and lists
+  what each run did; while it waits the button reads **Cancel report**.
 - **Routing.** A procedure's sinks appear in the Sources panel's routing menu like
   a chart's ("Chamber A · Chamber pressure"); they take stored sources only (device
   channels and manual inputs — not processor outputs, which are never stored). The
@@ -108,13 +120,15 @@ library*.
   Sinks dock; the card is their home.
 - **The chart's right-click menu** has *Procedures ▸* with every instance that has
   a manual trigger: picking one places its trigger tag at the time under the
-  cursor. An instance that is off offers *Enable and run*; an unrouted one is
-  greyed with the reason.
+  cursor. An unrouted instance is greyed with the reason (on or off); one that is
+  off but routed offers *Enable and run*.
 - **＋ Tag** (and editing a tag) offers the trigger kinds of switched-on instances
   in its Type list, labelled with the procedure's name.
 - **The navigator** lists the instances under *Procedures* with their state;
-  double-click opens the file in your editor command, right-click runs at the head,
-  switches it on/off or removes it.
+  double-click opens the file in your editor command (none set: Notepad on
+  Windows, `$VISUAL` / `$EDITOR` or `xdg-open` elsewhere, else its folder — a `.py`
+  is never handed to the system's "open", which on Windows would run it),
+  right-click runs at the head, switches it on/off or removes it.
 - **Without the durable store** procedures cannot read data: the cards say
   "durable store disabled — procedures paused" and nothing runs.
 - **Control surface** (scope `admin` for anything that adds, enables or runs code):
@@ -291,6 +305,13 @@ The snippet lands in the doc between two invisible markers:
   you edit the text inside a block, the next run leaves it alone and the card offers
   *Replace* / *Keep*; Build report lists such blocks.
 - Nothing outside the markers is ever changed.
+- **An open doc takes the block through its editor.** When the doc is open in the
+  Docs view, a doc panel or a pop-out, the block is applied inside the editor (and
+  the live session when collaborating), so your next keystroke does not save over
+  it. The file is written directly only when no editor has it open. An editor that
+  cannot take it yet — still joining a collaboration room, busy rendering — is
+  asked again for a few seconds; if it still cannot, the run says **report not
+  placed** instead of writing under it.
 
 ## Results as tags
 
@@ -337,6 +358,13 @@ Only trust code you would run yourself.
 - **"N skipped while inactive".** Triggers matched while the instance was off. Run
   them from the card, or use *Run over window…*.
 - **"not trusted".** The file is new on this machine or changed since you trusted it.
+  Review it, then use **Trust…** on the card.
+- **"report not placed".** The block could not be written into the doc: the file
+  was held open (Windows) or the open editor could not take it in time. Run again
+  once the doc is free.
+- **"instances.json had the wrong shape".** The file was edited by hand or by a
+  tool into something ferroDAC cannot read. What could be read is loaded, the
+  original is kept beside it as `instances.json.bad-<time>`; fix and copy back.
 - **The block did not change after a re-run.** It was edited by hand; choose
   *Replace* on the card.
 - **`UndefinedError` on the card.** The template uses a variable the handler did not

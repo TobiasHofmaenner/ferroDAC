@@ -1475,7 +1475,12 @@ per-instance settings** with the file's constants as defaults.
   only** (device and manual `ui/` sources): `compatible_sinks` skips derived (processor
   output) sources for kind `procedure`, because derived values are never stored and
   carry the re-stream while the timeline is parked; a derived binding that arrives
-  through `layout.route` is flagged on the routed badge.
+  through `layout.route` is flagged on the routed badge. Bindings are **merged, never
+  replaced**: while a file does not load (a syntax error, a missing file) it projects
+  no ports and its stored bindings are kept; one is dropped only when the file loads
+  cleanly and no longer declares that sink. An `instances.json` of the wrong shape
+  never raises: what can be read is used, the original is copied aside
+  (`instances.json.bad-<time>`) and the status bar says so.
 - **`enabled` is per machine.** It lives with the per-machine run log in
   `<project>/procedures/local.json` (added to the managed `.gitignore` block next to
   `working.json`), so a project cloned or mounted elsewhere arrives with its instances
@@ -1490,7 +1495,11 @@ per-instance settings** with the file's constants as defaults.
   `pumpdown.md`), then `templates/<name>` in the same precedence. **Adding a procedure
   copies the `.py` and its template into the project's `procedures/`** so a report
   stays reproducible when the library or the app changes; the card names the file it
-  runs and offers *Update from library* when the library copy differs. Hub-only
+  runs and offers *Update from library* when the library copy differs (asked first;
+  every project file it overwrites is kept as `<name>.bak`, so the boundary commit
+  holds the user's version). *Import file…* refuses a file whose `ID` another project
+  file has (the add would pick that one) and replaces a different file of the same
+  name only after asking (old one kept as `.bak`). Hub-only
   colleagues need the git clone for `procedures/` (the hub record does not carry it).
 - **Loading never runs project code by itself.** The add dialog and the cards read
   metadata with `ast` (docstring, `literal_eval` of `ID/TITLE/HEADING/DOC/SINKS/PARAMS`);
@@ -1622,9 +1631,16 @@ per-instance settings** with the file's constants as defaults.
   mode or an editor dispatch plus save in solo mode — so the block rides the CRDT and
   the editor's own save instead of being overwritten by the next keystroke (the two
   new bridge calls, `currentText` and `applyText`, and the rebuilt `dist/` ship with
-  this). After writing, the service checks the block is present and otherwise marks
-  the run "report not placed". A doc write refused on Windows (the file held open) is
-  retried briefly.
+  this). **The file is written only when no ready view is open on the path**: a
+  collaborating view that has not received the room's state answers `currentText` /
+  `applyText` with a `{notReady: true}` sentinel (and leaves the ytext alone — its
+  empty Y.Doc would otherwise merge a second copy of the document into the CRDT); a
+  view that does not answer in time or has no editor is asked again (250 ms apart,
+  15 s in all), then the job ends NOT_PLACED. A job whose run gave up (the 30 s
+  `ctx.report` deadline, a cancel, shutdown) is dropped before it reads or applies.
+  After writing, the service checks the block is present and otherwise marks the
+  run "report not placed". A doc write refused on Windows (the file held open) is
+  retried briefly, and so is the plot's `os.replace` onto `plot.png`.
 - **Plots come from the app's renderer through one FIFO on the GUI thread** that
   recording exports share. `ctx.plot(sinks, t0, t1, title=None, name="plot",
   log_y=None, hlines=(), marks=())` posts a job and waits on an event (cancellable,
@@ -1675,13 +1691,26 @@ runner, context); the app adapts it through an injected services object.
   text · queued · last result ok / warning / error with time · interrupted · outside
   watch window · N skipped while inactive · block edited by hand), ▶ *Run at…* / *Run
   over window…* / *Run again*, ⚙ name, params, heading, doc, watch window, ✕ remove.
+  *Run at…* / *Run over window…* are greyed while a required sink is unrouted (the
+  host's `_check_runnable` refuses every run path for the same reason, before it asks
+  about trust); *Trust…* appears while the light says "not trusted" and re-arms the
+  instance once trusted; *Run over window…* waits for its run off the GUI thread and
+  lists the outcomes; ⚙ params keep their declared type (bool / int / float with
+  simple arithmetic / str, validated before OK).
   ＋ *Add procedure…* opens the template list (project / library / built-in, with
-  docstrings; *Import file…*; *Open folder*). The dock carries **Build report**.
+  docstrings; *Import file…*; *Open folder*). The dock carries **Build report**,
+  which waits off the GUI thread in a cancellable task (short slices, also ended by
+  the host's shutdown, so a close never leaves a worker blocked; the button reads
+  *Cancel report* meanwhile). Every outcome the runner returns is listed with its
+  status, result, block action and problems.
   Procedure sinks do not appear as generic cards in the Sinks dock.
 - The **chart right-click menu** (a submenu added to the pyqtgraph ViewBox menu,
   the cursor time taken from the click) gets *Procedures ▸*; the Timeline and the
   waterfall do not in this step.
-- The navigator shows a *Procedures* section under the active project.
+- The navigator shows a *Procedures* section under the active project; opening a
+  procedure uses the editor command, else a plain text editor (Notepad on Windows,
+  `$VISUAL`/`$EDITOR`/`xdg-open`), else reveals its folder — a `.py` is never handed
+  to the OS "open" verb, which on Windows runs it outside the trust gate.
 - Control surface (scope `admin` for anything that runs code): `procedure.templates`,
   `procedure.list` (with each sink's key, label, unit and bound source),
   `procedure.add`, `procedure.remove`, `procedure.enable`, `procedure.run {id, t |
