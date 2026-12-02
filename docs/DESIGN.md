@@ -1346,6 +1346,14 @@ four-lens review):**
   several sample refs hides when any of them is hidden), with a per-axis name provider
   so the filter shows sample names, not ids.
 - Importers, cross-lab aggregation and the lifecycle view stay future work.
+- *Built (records + samples core, 2026-12-02):* `core/recordkind.py` (`accepts`,
+  `DurableJson`), `net/records.py` (`RecordSync`; `net/tags.py`, `net/projects.py`,
+  `net/samples.py` are thin users), `server/hub/records.py` (`JsonRecordTable`, tags +
+  samples; rollback note in `server/README.md`), `core/samples.py` (`Sample`,
+  `SampleStore`, `current_sample_at` / `open_current` / `close_current`), refs in
+  `core/tag.py` + `net/convert.py`, stamping in `MarkerModel.stamp_membership`; pinned
+  rules in `tests/test_record_rules.py`. The navigator section, chooser and Events
+  name provider are the UI package.
 
 ### 18.3 Architectural guardrails (so neither gets blocked)
 

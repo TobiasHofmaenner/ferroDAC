@@ -19,13 +19,17 @@ import uuid as _uuid
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QObject, QTimer, Signal
 
+from .recordkind import accepts_record
+
 # Re-export the Qt-free entity + constants so `from ..core.markers import …`
 # (Marker, RECORDING, ORIGIN_*, …) keeps resolving exactly as before.
 from .tag import (  # noqa: F401
     TAG, RECORDING, MEDIA, REC_START, REC_STOP,
-    ORIGIN_USER, ORIGIN_DEVICE, ORIGIN_PROCESSOR, ORIGIN_SYSTEM,
+    ORIGIN_USER, ORIGIN_DEVICE, ORIGIN_PROCESSOR, ORIGIN_SYSTEM, ORIGIN_PROCEDURE,
+    REF_DIMS, REF_PROJECT, REF_SAMPLE, REF_PROCEDURE, SAMPLE_KIND, NO_SAMPLE,
     SEVERITIES, GROUP_AXES, SUGGESTED_KINDS, Marker, Tag, color_for, group_key,
-    group_keys, is_movable, marker_from_dict, marker_to_dict,
+    group_keys, is_movable, marker_from_dict, marker_to_dict, make_ref, parse_ref,
+    ref_ids, split_refs, full_refs,
     _KIND_LABEL, _SEVERITY_COLOR, _KIND_COLOR)
 
 
@@ -94,6 +98,8 @@ class MarkerModel(QObject):
         self._hidden: set = set()            # tag ids hidden one by one
         self._hidden_groups: set = set()     # "axis:value" keys (tag.group_keys)
         self._highlight = ""                 # the hovered tag id ("" = none)
+        self._sample_for = None              # (t) -> sample id | None: the sample
+        #                                      whose span covers t (set_sample_resolver)
 
     # -- local mutations (user/recorder; bump version + announce locally) ----
     def add(self, t: float, label: str = "", comment: str = "", kind: str = TAG,
@@ -101,7 +107,13 @@ class MarkerModel(QObject):
             run_dir: str = None, origin_kind: str = ORIGIN_USER,
             origin_id: str = "", scope: str = "global",
             severity: str = "info", payload: dict = None,
-            projects: list = None, immutable: bool = None) -> str:
+            projects: list = None, immutable: bool = None,
+            refs: "list | None" = None) -> str:
+        """Create a tag; returns its id. ``projects`` defaults to
+        ``default_projects``; ``refs`` are typed refs ("sample:<id>",
+        "procedure:<id>"; a "project:<id>" entry is filed under ``projects``).
+        Without a sample ref the tag is stamped with the sample whose span covers
+        ``t`` (``stamp_membership``)."""
         if mid is None:
             mid = _uuid.uuid4().hex
         self._label_counter += 1
@@ -109,11 +121,15 @@ class MarkerModel(QObject):
         if not label:
             label = _KIND_LABEL.get(kind, f"T{self._label_counter}")
         projs = list(projects) if projects is not None else list(self.default_projects)
+        ref_projs, other_refs = split_refs(refs or [])
+        projs += [p for p in ref_projs if p not in projs]
         m = Marker(mid, float(t), kind, label, comment, color, t_end, run_dir,
-                   origin_kind, origin_id, scope, severity, dict(payload or {}), projs)
+                   origin_kind, origin_id, scope, severity, dict(payload or {}), projs,
+                   refs=other_refs)
         # immutability defaults to the kind/origin rule (photos + emitted events
         # are fixed) unless the caller states otherwise (§ immutable tags)
         m.immutable = (not is_movable(m)) if immutable is None else bool(immutable)
+        self.stamp_membership(m)
         self._markers[mid] = m
         self._local(mid)
         return mid
@@ -165,17 +181,43 @@ class MarkerModel(QObject):
         self._notify()
         self.tag_changed.emit(mid)
 
+    # -- membership stamping (DESIGN §18.2) ----------------------------------
+    def set_sample_resolver(self, fn) -> None:
+        """``fn(t) -> sample id | None``: the sample whose span covers ``t`` (the
+        app wires it to the ``sample`` region tags, core.samples.current_sample_at).
+        None switches stamping off."""
+        self._sample_for = fn
+
+    def stamp_membership(self, m: Marker) -> Marker:
+        """Stamp a new local tag with the sample mounted at its time: when ``m``
+        has no ``sample:`` ref and the resolver names one for ``m.t``, append
+        ``sample:<id>``. The ONE stamping rule for ``add()`` and device-emitted
+        tags (``upsert_local``); it never touches ``projects`` (``add()`` files
+        under ``default_projects``, device tags stay project-less). Returns ``m``."""
+        fn = self._sample_for
+        if fn is None or ref_ids(m, REF_SAMPLE):
+            return m
+        sid = fn(m.t)
+        if sid:
+            m.refs = list(m.refs or []) + [make_ref(REF_SAMPLE, sid)]
+        return m
+
+    def sample_ids(self, markers=None) -> list:
+        """The sample ids the live tags (or ``markers``) reference, sorted — what
+        the Events filter's Sample axis lists (with ``(none)``)."""
+        out: set = set()
+        for m in (self.all() if markers is None else markers):
+            out.update(ref_ids(m, REF_SAMPLE))
+        return sorted(out)
+
     # -- remote merge (hub-sync glue; LWW, no re-publish) --------------------
     def upsert(self, m: Marker) -> bool:
-        """Merge a tag from a peer. Last-write-wins on ``version`` (ties accept
-        the incoming write). Returns True if it changed our state. Emits only
+        """Merge a tag from a peer. Last-write-wins on ``version``
+        (``recordkind.accepts``: a same-version write is taken unless both are
+        live). Returns True if it changed our state. Emits only
         ``changed`` (never ``tag_changed``) so it does not echo back to the hub."""
-        cur = self._markers.get(m.id)
-        if cur is not None and m.version < cur.version:
-            return False                         # stale — ignore
-        if cur is not None and m.version == cur.version and not m.deleted \
-                and not cur.deleted:
-            return False                         # idempotent same-version upsert
+        if not accepts_record(self._markers.get(m.id), m):
+            return False                         # stale, or a same-version re-send
         self._markers[m.id] = m
         self._notify()
         return True
@@ -188,12 +230,11 @@ class MarkerModel(QObject):
         ``upsert``, which is for tags merged FROM a peer and stays silent to avoid
         echoing them back. LWW-guarded like ``upsert`` so a stray re-emit of the
         same id can't clobber a newer edit. Returns True if it changed our state."""
-        cur = self._markers.get(m.id)
-        if cur is not None and m.version < cur.version:
-            return False                         # stale — ignore
-        if cur is not None and m.version == cur.version and not m.deleted \
-                and not cur.deleted:
-            return False                         # idempotent same-version re-emit
+        if not accepts_record(self._markers.get(m.id), m):
+            return False                         # stale, or a same-version re-emit
+        if not m.deleted:
+            self.stamp_membership(m)             # the sample mounted at m.t (§18.2);
+        #                                          project filing stays the device's
         self._markers[m.id] = m
         self._local(m.id)                        # bump + changed + tag_changed → publish
         return True
@@ -255,7 +296,8 @@ class MarkerModel(QObject):
 
     def hidden_reason(self, m) -> "str | None":
         """Why `m` is hidden: "tag" when hidden by itself, else the first hidden
-        group it belongs to, else None (shown)."""
+        group it belongs to, else None (shown). The sample axis is multi-valued:
+        a tag with several sample refs is hidden when ANY of them is."""
         if m.id in self._hidden:
             return "tag"
         if self._hidden_groups:

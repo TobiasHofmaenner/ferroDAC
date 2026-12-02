@@ -417,12 +417,9 @@ class MainWindow(QMainWindow):
         self._pending_share: dict = {}      # pid -> local path: push its history once the
         #                                     hub provisions a repo (git_remote arrives)
         # tags are GLOBAL — autosaved to tags.json on any change (own debounce)
-        self._tags_clean_load = False      # tags.json parsed cleanly at startup → the
-        #                                    session's first save backs it up to .bak
-        self._tags_backed_up = False       # that once-per-session .bak copy is done
+        self._tags_file = None             # DurableJson for tags.json (made on first use:
+        #                                    .bak after a clean load, quarantine, fsync)
         self._tags_save_warned = False     # a failed save logs once per session
-        self._tags_save_blocked = False    # unreadable tags.json could not be moved
-        #                                    aside → never save over it this session
         self._tags_problem = None          # the load problem reported to the user
         self._tag_save_timer = QTimer(self)
         self._tag_save_timer.setSingleShot(True)
@@ -1318,6 +1315,7 @@ class MainWindow(QMainWindow):
         self._apply_tag_lens()
         self._apply_source_lens()                         # the project's channel lens
         self._load_global_tags()
+        self._setup_samples()
         self._load_tag_view()
         self._update_project_title()
 
@@ -1637,6 +1635,17 @@ class MainWindow(QMainWindow):
     def _global_tags_path(self) -> str:
         return os.path.join(self._app_dir(), "tags.json")
 
+    def _tags_durable(self):
+        """The tags.json file helper (core.recordkind.DurableJson), for the current
+        app dir; it carries the session's clean-load / .bak / save-blocked state."""
+        from ..core.recordkind import DurableJson
+        path = self._global_tags_path()
+        f = self._tags_file
+        if f is None or f.path != path:
+            f = self._tags_file = DurableJson(path, label="Tag catalog", noun="tag",
+                                              on_save_error=self._warn_tag_save)
+        return f
+
     def _load_global_tags(self) -> None:
         """Load tags.json into the catalog without ever losing it to a bad file.
 
@@ -1649,28 +1658,15 @@ class MainWindow(QMainWindow):
           taken and the user is told.
         * Clean: marks the load clean, so the session's first save backs the file
           up to ``tags.json.bak``.
+
+        The file handling is core.recordkind.DurableJson (DESIGN §18.2).
         """
         markers = self.dashboard.markers
-        path = self._global_tags_path()
-        if os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    n, bad = markers.from_list(json.load(fh))
-            except (OSError, ValueError, RecursionError) as exc:  # JSONDecodeError ⊂ ValueError
-                self._quarantine_global_tags(path, exc)
-                return
-            if bad:
-                try:
-                    copy = self._aside_path(path, "partial")
-                    shutil.copy2(path, copy)
-                    where = f"original copied to {os.path.basename(copy)}"
-                except OSError as exc:
-                    where = f"could not copy the original: {exc}"
-                self._report_tags_problem(
-                    f"Tag catalog {path}: {n} loaded, {len(bad)} unreadable kept "
-                    f"as-is ({where}).")
-            else:
-                self._tags_clean_load = True
+        _value, status = self._tags_durable().load(
+            lambda raw: (None, *markers.from_list(raw)))
+        if status.message:
+            self._report_tags_problem(status.message)
+        if status.state != "missing":
             return
         # one-time migration (no tags.json yet): lift markers embedded in a legacy
         # session / working layout into the global tag store.
@@ -1690,41 +1686,31 @@ class MainWindow(QMainWindow):
                     self._save_global_tags()
                     return
 
-    @staticmethod
-    def _aside_path(path: str, kind: str) -> str:
-        """``<path>.<kind>-<YYYYmmddTHHMMSS>``, suffixed -1, -2… if it exists, so
-        an earlier set-aside copy is never overwritten."""
-        base = f"{path}.{kind}-{time.strftime('%Y%m%dT%H%M%S')}"
-        out, i = base, 1
-        while os.path.exists(out):
-            out, i = f"{base}-{i}", i + 1
-        return out
+    # -- samples (DESIGN §18.2): <app dir>/samples.json, synced like tags ------
+    def _setup_samples(self) -> None:
+        """Load the sample catalog, save it (debounced) on every change, sync it
+        through the hub like tags, and stamp new tags with the sample whose span
+        covers their time (core.samples.current_sample_at)."""
+        import socket
 
-    def _quarantine_global_tags(self, path: str, err: Exception) -> None:
-        """An unreadable tags.json: move it aside (so no save can overwrite it),
-        restore the catalog from tags.json.bak if that parses, and report."""
-        aside = self._aside_path(path, "corrupt")
-        try:
-            os.replace(path, aside)
-            note = f"moved aside to {os.path.basename(aside)}"
-        except OSError as exc:
-            self._tags_save_blocked = True          # it stays at `path`: never save over it
-            note = (f"could not be moved aside ({exc}); tag autosave is off for "
-                    f"this session so it is not overwritten")
-        bak = path + ".bak"
-        if os.path.exists(bak):
-            try:
-                with open(bak, encoding="utf-8") as fh:
-                    n, bad = self.dashboard.markers.from_list(json.load(fh))
-                restored = f"Restored {n} tag(s) from {os.path.basename(bak)}"
-                if bad:
-                    restored += f" ({len(bad)} unreadable kept as-is)"
-            except (OSError, ValueError, RecursionError) as exc:
-                restored = f"The backup {os.path.basename(bak)} is unreadable too ({exc})"
-        else:
-            restored = f"No {os.path.basename(bak)} to restore from"
-        self._report_tags_problem(
-            f"Tag catalog {path} is unreadable ({err}); {note}. {restored}.")
+        from ..core.samples import SampleStore, current_sample_at, samples_path
+        store = SampleStore(samples_path(self._app_dir()),
+                            origin_id=f"ferrodac@{socket.gethostname()}")
+        store.load()                                 # problems are logged by the store
+        self.samples = store
+        self._sample_save_timer = QTimer(self)
+        self._sample_save_timer.setSingleShot(True)
+        self._sample_save_timer.setInterval(1000)
+        self._sample_save_timer.timeout.connect(self._save_samples)
+        store.add_listener(lambda _s, _local: self._sample_save_timer.start())
+        markers = self.dashboard.markers
+        markers.set_sample_resolver(lambda t: current_sample_at(markers, t))
+        self.hub.set_samples(store)
+
+    def _save_samples(self) -> None:
+        store = getattr(self, "samples", None)
+        if store is not None:
+            store.save()
 
     def _report_tags_problem(self, msg: str) -> None:
         """Record a tag-catalog load problem (``_tags_problem``), log it as a
@@ -1751,26 +1737,7 @@ class MainWindow(QMainWindow):
         load first copies the existing tags.json to tags.json.bak. Each failure
         is shown in the status bar; it is logged as a warning (with the
         traceback) once per session."""
-        if self._tags_save_blocked:
-            return
-        path = self._global_tags_path()
-        if self._tags_clean_load and not self._tags_backed_up:
-            self._tags_backed_up = True
-            try:
-                if os.path.exists(path):
-                    shutil.copy2(path, path + ".bak")
-            except Exception:                        # noqa: BLE001
-                self._warn_tag_save(path)
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(self.dashboard.markers.to_list(), fh)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)                    # atomic
-        except Exception:                            # noqa: BLE001
-            self._warn_tag_save(path)
+        self._tags_durable().save(self.dashboard.markers.to_list())
 
     # -- the tag view: hidden tags / groups + the 'All projects' lens ----------
     def _tag_view_path(self) -> str:
@@ -4297,6 +4264,7 @@ class MainWindow(QMainWindow):
         if self._autosave_on:
             self._do_autosave()
             self._save_global_tags()        # flush the global tag catalog
+            self._save_samples()            # …and the sample catalog
         self.hub.disconnect()
         if getattr(self, "_plot_render", None) is not None:
             self._cancel_plot_render()      # its off-screen copies + private re-stream

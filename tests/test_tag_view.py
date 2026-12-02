@@ -24,7 +24,7 @@ def test_group_keys_name_label_type_severity_origin_and_device():
     m, ids = _catalog()
     assert group_keys(m.get(ids["ln2-0"])) == (
         "label:LN2 Valve opened", "kind:ln2-open", "severity:info", "origin:device",
-        "device:lsc-1")
+        "device:lsc-1", "sample:(none)")         # the §18.2 sample axis: no sample ref
     assert not any(k.startswith("device:") for k in group_keys(m.get(ids["note"])))
     assert group_key("label", "x") == "label:x"
 

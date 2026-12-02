@@ -57,6 +57,38 @@ docker compose --profile gitea up -d --build   # …hub + the bundled Gitea (:30
 docker compose run --rm hub python tests/e2e.py    # end-to-end test
 ```
 
+## Record files and rolling back
+
+The hub keeps its tag catalog in `tags.json` (beside `HUB_STORE_DIR`, or at
+`HUB_TAGS_PATH`) and the sample catalog in `samples.json` (beside the tags file, or
+at `HUB_SAMPLES_PATH`). Since the refs-aware version (DESIGN §18.2) the file is loaded
+**rollback-safely** (`hub/records.py`): entries parse one by one with unknown
+fields ignored, records nobody touched are written back exactly as they were read,
+unreadable entries are kept verbatim, and a file that cannot be read at all is
+**never overwritten** (the hub logs an ERROR and keeps the table in memory only
+until it is fixed and the hub restarted).
+
+At its first start the refs-aware hub copies `tags.json` once to
+`tags.json.pre-refs` (never refreshed afterwards).
+
+**Rolling the hub back to a version before refs** (e.g. `ferrodac-hub:pre-…`): an
+older hub cannot parse a tag that carries `refs` or the origin
+`TAG_ORIGIN_PROCEDURE`, and its loader then persists only the tags it read before
+the failure, truncating `tags.json`. So, with the hub stopped:
+
+1. keep the current file: `cp tags.json tags.json.with-refs`;
+2. either restore the pre-upgrade file (`cp tags.json.pre-refs tags.json`; tags
+   made since the upgrade are then missing on the hub, and every client re-publishes
+   its own on the next connect), or strip what the old hub cannot read from the
+   current one:
+   `jq 'map(del(.refs) | if .origin_kind == "TAG_ORIGIN_PROCEDURE" then .origin_kind = "TAG_ORIGIN_SYSTEM" else . end)' tags.json.with-refs > tags.json`;
+3. start the old image. `samples.json` is simply ignored by an old hub; keep it for
+   the roll-forward.
+
+Rolling forward again needs nothing: the new loader reads either file. Upgrade
+every client and the hub together before using samples or procedures — an older
+client re-publishing a tag drops its non-project refs.
+
 ## The contract (`data_plane.proto`)
 
 Two services, one per role:

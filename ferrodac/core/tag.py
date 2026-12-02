@@ -5,6 +5,21 @@ the opposite of a Source's continuous, expendable metric. It is reliable,
 editable, and merges across instances **by id, last-write-wins on `version`**,
 with tombstones so deletes propagate.
 
+Vocabulary:
+
+* ``kind`` — an OPEN string (``tag``, ``recording``, ``media``, ``alarm``,
+  ``sample``, ``result``, …); ``SUGGESTED_KINDS`` are the usual ones.
+* ``origin_kind`` — who emitted it: ``user`` | ``device`` | ``processor`` |
+  ``system`` | ``procedure`` (a procedure run's result/error, DESIGN §18.4).
+* ``severity`` — a closed enum (``SEVERITIES``).
+* membership — ``projects`` (project ids, the curation lens, §8.1) and ``refs``:
+  typed ``"<dim>:<id>"`` refs for the OTHER dimensions (``sample:<id>``,
+  ``procedure:<instance id>``; ``REF_DIMS``), never ``project:`` (DESIGN §18.2).
+  On disk and on the wire the full list (``full_refs``: ``project:`` refs first)
+  is written and split again on read (``split_refs``), so ``projects`` stays the
+  one place for the project dimension. A ``sample`` region tag (kind ``sample``,
+  ``refs ["sample:<id>"]``) is a span during which that sample was mounted.
+
 This module is deliberately **Qt-free** so the net layer (`ferrodac.net`, which
 runs grpc.aio in worker threads) can convert tags without importing a GUI
 toolkit. The Qt model that owns a live collection of these — the `TagStore` —
@@ -30,6 +45,15 @@ ORIGIN_USER = "user"
 ORIGIN_DEVICE = "device"
 ORIGIN_PROCESSOR = "processor"
 ORIGIN_SYSTEM = "system"
+ORIGIN_PROCEDURE = "procedure"   # a procedure run's result/error tag (DESIGN §18.4)
+
+# typed membership refs "<dim>:<id>" (DESIGN §18.2); a closed set of dims for now
+# ("run:" is reserved, not produced). "project" refs live in Marker.projects.
+REF_PROJECT = "project"
+REF_SAMPLE = "sample"
+REF_PROCEDURE = "procedure"
+REF_DIMS = (REF_PROJECT, REF_SAMPLE, REF_PROCEDURE)
+SAMPLE_KIND = "sample"           # the kind of a "this sample was mounted" region tag
 
 # severity — a small CLOSED enum (kind stays an open string)
 SEVERITIES = ("info", "warn", "error", "critical")
@@ -68,6 +92,9 @@ class Marker:
     #                                   kind/origin — legacy tags predate the flag.
     #                                   add() resolves None→bool at creation; the
     #                                   label/comment stay editable either way.
+    refs: list = field(default_factory=list)      # typed "<dim>:<id>" refs OTHER than
+    #                                   project (sample:…, procedure:…) — §18.2; the
+    #                                   project dimension stays in `projects`
 
     @property
     def is_region(self) -> bool:
@@ -91,7 +118,8 @@ def is_movable(m) -> bool:
         return not imm
     if m.kind == MEDIA:                        # legacy tag: photos + clip refs fixed
         return False
-    if m.origin_kind in (ORIGIN_DEVICE, ORIGIN_PROCESSOR, ORIGIN_SYSTEM):
+    if m.origin_kind in (ORIGIN_DEVICE, ORIGIN_PROCESSOR, ORIGIN_SYSTEM,
+                         ORIGIN_PROCEDURE):
         return False                           # emitted facts, not annotations
     return True
 
@@ -103,7 +131,8 @@ def is_movable(m) -> bool:
 # event repeated hundreds of times); `device` is the emitting device of a
 # device-origin tag (user tags have none).
 GROUP_AXES = (("label", "Label"), ("device", "Device"), ("kind", "Type"),
-              ("severity", "Severity"), ("origin", "Origin"))
+              ("severity", "Severity"), ("origin", "Origin"), ("sample", "Sample"))
+NO_SAMPLE = "(none)"             # the sample-axis value of a tag with no sample ref
 
 # types offered when a user creates or edits a tag — an open vocabulary (any string
 # is a valid kind; device events bring their own slugs), these are just the usual ones
@@ -115,12 +144,65 @@ def group_key(axis: str, value: str) -> str:
 
 
 def group_keys(m) -> tuple:
-    """The filter groups `m` belongs to (see GROUP_AXES)."""
+    """The filter groups `m` belongs to (see GROUP_AXES). The sample axis is
+    multi-valued: one ``sample:<id>`` key per sample ref, ``sample:(none)`` when
+    the tag has none."""
     keys = [group_key("label", m.label), group_key("kind", m.kind),
             group_key("severity", m.severity), group_key("origin", m.origin_kind)]
     if m.origin_kind == ORIGIN_DEVICE and m.origin_id:
         keys.append(group_key("device", m.origin_id))
+    samples = ref_ids(m, REF_SAMPLE)
+    keys.extend(group_key("sample", sid) for sid in (samples or [NO_SAMPLE]))
     return tuple(keys)
+
+
+# -- typed membership refs (DESIGN §18.2) --------------------------------------
+def parse_ref(ref: str) -> "tuple[str, str]":
+    """``"<dim>:<id>"`` -> ``(dim, id)``; split at the FIRST colon (an id may hold
+    more). A string without a colon parses as ``(ref, "")``."""
+    dim, _sep, rid = str(ref).partition(":")
+    return dim, rid
+
+
+def make_ref(dim: str, rid: str) -> str:
+    return f"{dim}:{rid}"
+
+
+def split_refs(refs) -> "tuple[list, list]":
+    """A full ref list -> ``(projects, refs)``: the project ids of the
+    ``project:`` entries, and every other entry as it is. Order kept, duplicates
+    dropped."""
+    projects: list = []
+    others: list = []
+    for r in refs or ():
+        r = str(r)
+        dim, rid = parse_ref(r)
+        if dim == REF_PROJECT:
+            if rid and rid not in projects:
+                projects.append(rid)
+        elif r not in others:
+            others.append(r)
+    return projects, others
+
+
+def full_refs(m) -> list:
+    """The tag's full membership list as written on disk and on the wire:
+    ``project:<id>`` for each project, then the non-project refs."""
+    _p, others = split_refs(getattr(m, "refs", None) or ())
+    return [make_ref(REF_PROJECT, p) for p in (m.projects or [])] + others
+
+
+def ref_ids(m, dim: str) -> list:
+    """The ids of `m`'s refs in dimension `dim` (``project`` reads
+    ``m.projects``)."""
+    if dim == REF_PROJECT:
+        return list(m.projects or [])
+    out = []
+    for r in getattr(m, "refs", None) or ():
+        d, rid = parse_ref(r)
+        if d == dim and rid and rid not in out:
+            out.append(rid)
+    return out
 
 
 def color_for(kind: str, severity: str = "info") -> str:
@@ -134,24 +216,34 @@ def marker_to_dict(m: Marker) -> dict:
             "run_dir": m.run_dir, "origin_kind": m.origin_kind,
             "origin_id": m.origin_id, "scope": m.scope, "severity": m.severity,
             "payload": m.payload, "projects": list(m.projects),
-            "version": m.version, "deleted": m.deleted, "immutable": m.immutable}
+            "version": m.version, "deleted": m.deleted, "immutable": m.immutable,
+            "refs": full_refs(m)}
 
 
 def marker_from_dict(d: dict) -> "Marker | None":
     mid = d.get("id")
     if mid is None:
         return None
+    # refs: the full list on disk; `projects` stays authoritative for the project
+    # dimension (a dict without it takes the project: refs). Legacy dicts have none.
+    raw_refs = d.get("refs") or []
+    if not isinstance(raw_refs, list):
+        raise ValueError(f"tag refs must be a list, not {type(raw_refs).__name__}")
+    ref_projects, refs = split_refs(raw_refs)
+    projects = d.get("projects")
     return Marker(
         mid, float(d["t"]), d.get("kind", TAG), d.get("label", ""),
         d.get("comment", ""), d.get("color", "#ffd54f"),
         d.get("t_end"), d.get("run_dir"),
         d.get("origin_kind", ORIGIN_USER), d.get("origin_id", ""),
         d.get("scope", "global"), d.get("severity", "info"),
-        dict(d.get("payload") or {}), list(d.get("projects") or []),
+        dict(d.get("payload") or {}),
+        list(projects or []) if projects is not None else ref_projects,
         int(d.get("version", 1)), bool(d.get("deleted", False)),
         # ABSENT → None (a legacy tag: is_movable derives from kind); present →
         # keep the stored bool as authoritative (an explicit un-pin round-trips).
-        (None if d.get("immutable") is None else bool(d["immutable"])))
+        (None if d.get("immutable") is None else bool(d["immutable"])),
+        refs)
 
 
 # §7.3 vocabulary alias — the entity is a Tag; "Marker" is the legacy name.
