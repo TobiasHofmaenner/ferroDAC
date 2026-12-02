@@ -377,7 +377,8 @@ def test_timeout_removes_own_lock(tmp_path, git_isolated, monkeypatch):
 # -- managed .gitignore: bulk video + per-machine files (SP-9) ------------------------
 
 _MANAGED = ("*.tmp", "media/*.mp4", "media/*.mov", "media/*.webm", "media/*.mkv",
-            "reports/*/media/*.mp4", "reports/*/media/*.mov", "/working.json")
+            "reports/*/media/*.mp4", "reports/*/media/*.mov", "/working.json",
+            "/procedures/local.json")
 
 
 def _plain_commit(p, msg="pre-fix"):
@@ -473,6 +474,23 @@ def test_new_clips_not_committed_old_clips_stay_tracked(tmp_path, git_isolated):
     assert "media/b.mp4" not in files
     assert "reports/run_1/media/b.mp4" not in files
     assert (p / "media" / "b.mp4").exists()
+
+
+def test_procedure_run_log_untracked_but_kept_on_disk(tmp_path, git_isolated):
+    """The per-machine procedure run log (DESIGN §18.4) leaves the index at the next
+    commit and stays on disk; the procedure files beside it stay versioned."""
+    from ferrodac.core.projectgit import ProjectRepo
+    p = tmp_path / "p"
+    (p / "procedures").mkdir(parents=True)
+    (p / "procedures" / "local.json").write_text('{"enabled": {"a": true}}\n')
+    (p / "procedures" / "pumpdown.py").write_text("ID = 'pumpdown'\n")
+    _plain_commit(p)
+    assert "procedures/local.json" in _tracked(p)
+    repo = ProjectRepo(str(p))
+    assert repo.commit("checkpoint"), repo.last_error
+    files = _tracked(p)
+    assert "procedures/local.json" not in files and "procedures/pumpdown.py" in files
+    assert (p / "procedures" / "local.json").exists()
 
 
 def test_working_json_untracked_but_kept_on_disk(tmp_path, git_isolated):
