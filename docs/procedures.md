@@ -227,7 +227,7 @@ One run per instance at a time; later firings queue ("queued" on the card).
 | `ctx.wait_for_tag(kind, after=None, timeout=None)` | the first tag of `kind` after `after`; same rules |
 | `ctx.tags(kind=None, t0=None, t1=None)` | tags, by time |
 | `ctx.tag(t, label, kind="result", comment="", severity="info", t_end=None, payload=None, key=None)` | files a result tag → id |
-| `ctx.plot(sinks, t0, t1, title=None, name="plot", log_y=None, hlines=(), marks=())` | renders a chart → project-relative path |
+| `ctx.plot(sinks, t0, t1, title=None, name="plot", log_y=None, hlines=(), marks=())` | renders a chart → project-relative path; `t0` defaults to the event time, `t1` to the event's end, else where your last `wait_until`/`wait_for_tag` returned, else the run window's end (never "now", so a re-run draws the same chart) |
 | `ctx.plot(panel="<chart id or title>", t0=…, t1=…)` | renders an existing dashboard chart |
 | `ctx.save(name, data)` | writes bytes/text into the run folder → path |
 | `ctx.report(template=None, text=None, heading=None, doc=None, anchor=None, **values)` | renders and places the report block → the snippet |

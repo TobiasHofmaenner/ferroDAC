@@ -1668,7 +1668,9 @@ per-instance settings** with the file's constants as defaults.
 - **Plots come from the app's renderer through one FIFO on the GUI thread** that
   recording exports share. `ctx.plot(sinks, t0, t1, title=None, name="plot",
   log_y=None, hlines=(), marks=())` posts a job and waits on an event (cancellable,
-  90 s): the job builds a bare chart panel over the run's captured source keys and
+  90 s); an omitted `t1` is DATA time — the event's end, else the latest time a
+  wait returned, else the run window's end, never the wall clock (a point event
+  with none of these raises), so a re-run draws the same chart: the job builds a bare chart panel over the run's captured source keys and
   renders it off-screen with the export DPI; sinks of different physical dimensions
   raise (one chart owns one dimension). `ctx.plot(panel=<id or title>, t0, t1)` renders
   an existing dashboard chart over the window. matplotlib is not a dependency and is
