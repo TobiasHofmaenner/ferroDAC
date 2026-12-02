@@ -22,7 +22,7 @@ from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import ACKNOWLEDGE, CHOICE, CONFIRM
 from ..core.media import MediaError
 from ..core.sinkvalue import SinkValueError
-from ..core.tag import SEVERITIES, marker_to_dict
+from ..core.tag import REF_DIMS, SEVERITIES, marker_to_dict
 from .tasks import GuiTimeout
 
 
@@ -168,6 +168,182 @@ def _target_project(app, p: dict):
     """The project named by payload['id'], or the active one when 'id' is omitted."""
     pid = p.get("id")
     return _project_by_id(app, pid) if pid else _active_project(app)
+
+
+def _tag_add_fields(p: dict) -> dict:
+    """tag.add's optional fields (kind, severity, t_end, payload, refs), validated."""
+    kw: dict = {}
+    if p.get("kind"):
+        kw["kind"] = str(p["kind"])
+    if "severity" in p:
+        sev = str(p["severity"])
+        if sev not in SEVERITIES:
+            raise ControlError(f"tag.add: bad severity {sev!r} (one of {list(SEVERITIES)})")
+        kw["severity"] = sev
+    if p.get("t_end") is not None:
+        try:
+            kw["t_end"] = float(p["t_end"])
+        except (TypeError, ValueError) as exc:
+            raise ControlError(f"tag.add: 't_end' is not a time: {exc}") from exc
+    if p.get("payload") is not None:
+        if not isinstance(p["payload"], dict):
+            raise ControlError("tag.add: 'payload' must be an object")
+        kw["payload"] = {str(k): str(v) for k, v in p["payload"].items()}
+    if p.get("refs") is not None:
+        refs = p["refs"]
+        if not isinstance(refs, list):
+            raise ControlError("tag.add: 'refs' must be a list of '<dim>:<id>' strings")
+        for r in refs:
+            dim, _, rid = str(r).partition(":")
+            if dim not in REF_DIMS or not rid:
+                raise ControlError(f"tag.add: bad ref {r!r} (dims: {list(REF_DIMS)})")
+        kw["refs"] = [str(r) for r in refs]
+    return kw
+
+
+def _procedure_dict(host, e: dict) -> dict:
+    """procedure.list's entry: the instance, its sinks (key, label, unit, bound
+    source) and its state."""
+    st = host.state(e["id"])
+    return {"id": e["id"], "name": e["name"], "template": e.get("template", ""),
+            "file": e.get("file", ""), "params": dict(e.get("params") or {}),
+            "watch": e.get("watch"), "heading": e.get("heading", ""),
+            "doc": e.get("doc", ""),
+            "sinks": [{"name": x["name"],
+                       "key": host.app.dashboard.procedure_sink_key(e["id"], x["name"]),
+                       "label": x["label"], "unit": x["unit"], "required": x["required"],
+                       "source": x["key"] or None, "derived": x["derived"]}
+                      for x in host.sinks_info(e["id"])],
+            "state": _procedure_state(st)}
+
+
+def _procedure_state(st) -> "dict | None":
+    if st is None:
+        return None
+    d = st.as_dict()
+    d["window"] = [None if (v is None or not math.isfinite(v)) else v
+                   for v in d.get("window") or ()]
+    return d
+
+
+def _register_procedure_verbs(s, app, gui) -> None:
+    """procedure.* (DESIGN §18.4): scope ``admin`` for everything that adds, enables
+    or runs code. A file this machine has not trusted is only run with
+    ``trust: true`` (the verb then records the trust, as the GUI's question does)."""
+    from ..procedures import ProcedureError
+
+    def host():
+        h = getattr(app, "procedures", None)
+        if h is None:
+            raise ControlError("procedures are not available")
+        return h
+
+    def need(p):
+        pid = str(p.get("id") or "")
+        if host().entry(pid) is None:
+            raise ControlError(f"no procedure instance {pid!r}")
+        return pid
+
+    def wrap(fn):
+        def run(p):
+            try:
+                return fn(p)
+            except ProcedureError as exc:
+                raise ControlError(str(exc)) from exc
+        return gui(run)
+
+    def _templates(_):
+        return [{"id": i.id, "title": i.title, "source": i.source, "path": i.path,
+                 "doc": i.doc, "error": i.error} for i in host().templates()]
+    s.query("procedure.templates", wrap(_templates),
+            description="The procedure templates this project can add (project, your "
+                        "library, built in; one per ID), with their docstrings.",
+            returns="[{id, title, source, path, doc, error}]")
+
+    def _list(_):
+        h = host()
+        return [_procedure_dict(h, e) for e in h.entries()]
+    s.query("procedure.list", wrap(_list),
+            description="The active project's procedure instances: each sink's port key, "
+                        "label, unit and bound source, and the instance's state.",
+            returns="[{id, name, template, file, params, watch, heading, doc, "
+                    "sinks: [{name, key, label, unit, required, source, derived}], state}]")
+
+    def _add(p):
+        if not p.get("template"):
+            raise ControlError("procedure.add needs 'template' (an id from "
+                               "procedure.templates)")
+        h = host()
+        pid = h.add(str(p["template"]), name=p.get("name") or None,
+                    trust=True if p.get("trust") else False)
+        return _procedure_dict(h, h.entry(pid))
+    s.register("procedure.add", wrap(_add), scope="admin",
+               description="Add a procedure instance to the active project (copies the "
+                           "template into its procedures/ folder). It starts OFF on this "
+                           "machine; 'trust': true records the file as trusted here.",
+               params={"template": {"type": "string", "required": True},
+                       "name": {"type": "string"}, "trust": {"type": "boolean"}},
+               returns="the new instance (as procedure.list)")
+
+    def _remove(p):
+        pid = need(p)
+        host().remove(pid)
+        return {"ok": True, "id": pid}
+    s.register("procedure.remove", wrap(_remove), scope="admin", destructive=True,
+               description="Remove a procedure instance (cancels its run; its file, "
+                           "report blocks and result tags stay).",
+               params={"id": {"type": "string", "required": True}}, returns="{ok, id}")
+
+    def _enable(p):
+        pid = need(p)
+        on = bool(p.get("on", True))
+        ok = host().set_enabled(pid, on, trust=True if p.get("trust") else False)
+        if not ok:
+            raise ControlError("procedure.enable: the file is not trusted on this "
+                               "machine — pass 'trust': true to trust it")
+        return {"ok": True, "id": pid, "on": on}
+    s.register("procedure.enable", wrap(_enable), scope="admin",
+               description="Switch an instance on (or off) on THIS machine — automatic "
+                           "triggers fire only where it is on. An untrusted file needs "
+                           "'trust': true.",
+               params={"id": {"type": "string", "required": True},
+                       "on": {"type": "boolean"}, "trust": {"type": "boolean"}},
+               returns="{ok, id, on}")
+
+    def _run(p):
+        pid = need(p)
+        h = host()
+        trust = True if p.get("trust") else False
+        if p.get("t0") is not None or p.get("t1") is not None:
+            if p.get("t0") is None or p.get("t1") is None:
+                raise ControlError("procedure.run needs both 't0' and 't1' for a window")
+            run_id = h.run_window(pid, float(p["t0"]), float(p["t1"]), trust=trust)
+        else:
+            t = float(p["t"]) if p.get("t") is not None else time.time()
+            run_id = h.run_at(pid, t, trust=trust)
+        return {"run_id": run_id}
+    s.register("procedure.run", wrap(_run), scope="admin",
+               description="Run an instance now and return {run_id} at once (it queues): "
+                           "'t' places its trigger tag (aimed at this instance) at that "
+                           "data time (default now); 't0','t1' replay that window through "
+                           "its triggers, then on_span. See procedure.status.",
+               params={"id": {"type": "string", "required": True},
+                       "t": {"type": "number"}, "t0": {"type": "number"},
+                       "t1": {"type": "number"}, "trust": {"type": "boolean"}},
+               returns="{run_id}")
+
+    def _status(p):
+        h = host()
+        if p.get("id"):
+            return _procedure_state(h.state(need(p)))
+        return {e["id"]: _procedure_state(h.state(e["id"])) for e in h.entries()}
+    s.query("procedure.status", wrap(_status),
+            description="An instance's state (or every instance's, keyed by id): status, "
+                        "status text, enabled, routed/required, last result, queued, "
+                        "skipped events, orphaned runs, hand-edited blocks, error.",
+            params={"id": {"type": "string"}},
+            returns="{id, name, status, status_text, enabled, routed, required, sinks, "
+                    "last_result, running, queued, skipped, …} (or {id: …})")
 
 
 def build_control_surface(app) -> ControlSurface:
@@ -400,12 +576,24 @@ def build_control_surface(app) -> ControlSurface:
     def _tag_add(p):
         if "label" not in p:
             raise ControlError("tag.add needs 'label'")
+        kw = _tag_add_fields(p)
         mid = app.dashboard.markers.add(float(p.get("t") or time.time()),
-                                        str(p["label"]), comment=str(p.get("comment", "")))
+                                        str(p["label"]), comment=str(p.get("comment", "")),
+                                        **kw)
         return {"id": mid}
-    s.register("tag.add", gui(_tag_add), description="Add a tag/marker at a time (default now).",
+    s.register("tag.add", gui(_tag_add),
+               description="Add a tag/marker at a time (default now). 'kind' is an open "
+                           "type (a procedure's trigger kind starts it); 'refs' are typed "
+                           "refs 'project:<id>', 'sample:<id>', 'procedure:<instance>' "
+                           "(a procedure ref aims the tag at that instance only); "
+                           "'payload' values are stored as strings; 't_end' makes it a "
+                           "region.",
                params={"label": {"type": "string", "required": True},
-                       "comment": {"type": "string"}, "t": {"type": "number"}})
+                       "comment": {"type": "string"}, "t": {"type": "number"},
+                       "kind": {"type": "string"},
+                       "severity": {"type": "string", "enum": list(SEVERITIES)},
+                       "t_end": {"type": "number"}, "payload": {"type": "object"},
+                       "refs": {"type": "array"}})
 
     def _project_switch(p):
         if "id" not in p:
@@ -567,6 +755,8 @@ def build_control_surface(app) -> ControlSurface:
                            "propagates to peers over hub sync.",
                params={"id": {"type": "string", "required": True}},
                returns="{ok, id}", destructive=True)
+
+    _register_procedure_verbs(s, app, gui)
 
     # -- docs (project lab-journal + docs/ references; file-as-truth) --------
     # NOT gui()-wrapped: no Qt objects, just (possibly-blocking) disk I/O — like

@@ -407,6 +407,11 @@ class Dashboard(QObject):
         # analyzer next) that consume a source and publish derived sources.
         self._processors: dict = {}
         self._proc_counters: dict = {}
+        # procedure instances (DESIGN §18.4) are owned by the app's ProcedureHost, not
+        # the layout: the dashboard only PROJECTS their sink ports (kind "procedure",
+        # key "proc/<pid>#<sink>") and hands a route on one to the host.
+        self.on_procedure_route = None           # (pid, sink, source_key | None) -> None
+        self.on_layout_imported = None           # () -> None, after every import_layout
         # layout entries the last import_layout could NOT bring to life (an unknown
         # kind from a newer build / a missing plugin, or one that raised): kept
         # verbatim and re-exported so the next autosave doesn't drop them, plus one
@@ -619,6 +624,9 @@ class Dashboard(QObject):
         panel.set_media_provider(getattr(self, "_media_provider", None))
         if hasattr(panel, "on_snapshot"):
             panel.on_snapshot = getattr(self, "_snapshot_handler", None)
+        if hasattr(panel, "set_procedure_menu_provider"):     # chart menu (§18.4)
+            panel.set_procedure_menu_provider(
+                getattr(self, "_procedure_menu_provider", None))
 
         if isinstance(panel, GroupPanel):
             panel.area.on_configure = self._configure_panel
@@ -1020,7 +1028,11 @@ class Dashboard(QObject):
             detectors.append(entry)
         processors = [{"kind": p.kind, "id": p.id, "input": p.input_key,
                        "state": p.state()} for p in self._processors.values()]
-        routes = {k: sorted(v) for k, v in self._routes.items() if v}
+        # procedure sinks are bound by their instance (the ProcedureHost persists
+        # those bindings in the project), never by the layout (DESIGN §18.4)
+        routes = {k: sorted(t for t in v if not self.is_procedure_sink(t))
+                  for k, v in self._routes.items()}
+        routes = {k: v for k, v in routes.items() if v}
         # NOTE: markers/tags are NOT in the layout — they're GLOBAL (one catalog,
         # persisted to tags.json, filtered by the active project lens). A layout is
         # just the dashboard view; switching projects must not swap the tags.
@@ -1051,13 +1063,21 @@ class Dashboard(QObject):
                 self.remove_panel(pid)
             for pid in list(self._processors):
                 self.remove_processor(pid)
+            # procedure bindings belong to the project, not the layout: keep them
+            kept = {k: {t for t in v if self.is_procedure_sink(t)}
+                    for k, v in self._routes.items()}
             self._routes.clear()
+            self._routes.update({k: v for k, v in kept.items() if v})
             self.default_sink_id = None
             self._rebuild_device_ports()
 
     def import_layout(self, data: dict) -> None:
         with self.freeze_ports():              # one notification for the whole import
             self._import_layout_inner(data)
+            if self.on_layout_imported is not None:
+                # the procedure host re-applies its bindings over whatever the
+                # layout said (DESIGN §18.4: instances belong to the project)
+                self.on_layout_imported()
 
     def _import_layout_inner(self, data: dict) -> None:
         """Rebuild the dashboard from a layout. Each entry is restored on its own: an
@@ -1470,6 +1490,81 @@ class Dashboard(QObject):
             if hasattr(panel, "on_snapshot"):
                 panel.on_snapshot = fn
 
+    def set_procedure_menu_provider(self, fn) -> None:
+        """Wire the chart menu's *Procedures ▸* provider (DESIGN §18.4) into every
+        chart, existing and future: ``fn(t) -> [(label, enabled, tooltip, cb)]``
+        where ``cb(t)`` runs at the right-clicked time. Off-screen copies leave it
+        unset."""
+        self._procedure_menu_provider = fn
+        for panel in self._panels.values():
+            if hasattr(panel, "set_procedure_menu_provider"):
+                panel.set_procedure_menu_provider(fn)
+
+    # -- procedure ports (DESIGN §18.4: the host owns instances; we project ports) --
+    @staticmethod
+    def procedure_sink_key(pid: str, sink: str) -> str:
+        return f"proc/{pid}#{sink}"
+
+    @staticmethod
+    def is_procedure_sink(key: str) -> bool:
+        return isinstance(key, str) and key.startswith("proc/")
+
+    @staticmethod
+    def split_procedure_sink(key: str) -> tuple:
+        """``proc/<pid>#<sink>`` -> ``(pid, sink)``."""
+        pid, _, sink = key[len("proc/"):].partition("#")
+        return pid, sink
+
+    def add_procedure_ports(self, pid: str, name: str, sinks: dict) -> None:
+        """Register one SinkPort (kind ``procedure``, single-bind) per declared sink
+        of instance ``pid`` (``sinks``: ``{name: {dtype, unit, label, required}}``).
+        Idempotent: a re-add renames/re-units the ports and drops ports of sinks the
+        procedure no longer declares. The ports live in ``_sinks`` only; a project
+        switch or a layout import never removes them (the host does)."""
+        want = {}
+        for sname, spec in (sinks or {}).items():
+            key = self.procedure_sink_key(pid, sname)
+            dtype = str((spec or {}).get("dtype") or "float")
+            label = str((spec or {}).get("label") or sname)
+            want[key] = SinkPort(key, f"{name} · {label}", dtype,
+                                 str((spec or {}).get("unit") or ""), name, "procedure",
+                                 accepts=frozenset({dtype}), single_bind=True,
+                                 sink_id=sname)
+        prefix = f"proc/{pid}#"
+        for key in [k for k in self._sinks if k.startswith(prefix) and k not in want]:
+            del self._sinks[key]
+            for tg in self._routes.values():
+                tg.discard(key)
+        self._sinks.update(want)
+        self._emit_ports()
+
+    def remove_procedure_ports(self, pid: str) -> None:
+        prefix = f"proc/{pid}#"
+        gone = [k for k in self._sinks if k.startswith(prefix)]
+        for key in gone:
+            del self._sinks[key]
+        for tg in self._routes.values():
+            tg.difference_update(gone)
+        if gone:
+            self._emit_ports()
+
+    def procedure_bindings(self) -> dict:
+        """``{sink key: source key}`` for every routed procedure sink — the GUI-thread
+        snapshot the host compares with its own bindings."""
+        out = {}
+        for skey, targets in self._routes.items():
+            for t in targets:
+                if self.is_procedure_sink(t):
+                    out[t] = skey
+        return out
+
+    def _procedure_routed(self, sink_key: str) -> None:
+        if self.on_procedure_route is None:
+            return
+        bound = next((k for k, tg in self._routes.items() if sink_key in tg), None)
+        pid, sink = self.split_procedure_sink(sink_key)
+        self.on_procedure_route(pid, sink, bound)
+
     def sink_ports(self) -> list:
         return sorted(self._sinks.values(), key=lambda p: (p.kind != "device", p.name))
 
@@ -1488,6 +1583,10 @@ class Dashboard(QObject):
             # numeric) accepts any dimension. Fail open when either unit is unknown, so an
             # unparseable label never blocks a route.
             if sp.unit and src.unit and not units.compatible(src.unit, sp.unit):
+                continue
+            # procedure sinks read the STORE (in data time): a derived (processor
+            # output) source is never stored, so it cannot feed one (§18.4)
+            if sp.kind == "procedure" and getattr(src, "proc_id", ""):
                 continue
             out.append((sp.key, sp.name))
         return out
@@ -1547,6 +1646,8 @@ class Dashboard(QObject):
                 proc = self._processors.get(sink.sink_id)
                 if proc is not None:
                     proc.bind_input(None)               # unroute → unbind the processor
+        if sink is not None and sink.kind == "procedure":
+            self._procedure_routed(sink_key)
         self._emit_ports()
 
     def _apply_route(self, source_key: str, sink_key: str, *, push: bool = False):

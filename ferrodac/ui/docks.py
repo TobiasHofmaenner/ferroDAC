@@ -1512,7 +1512,8 @@ class SinksPanel(QWidget):
         self._last_sig = sig
         clear_layout(self._layout)
         self._cards = {}
-        ports = self.dashboard.sink_ports()
+        # procedure sinks live on their instance's card in the Procedures dock (§18.4)
+        ports = [p for p in self.dashboard.sink_ports() if p.kind != "procedure"]
         if self._hide_offline.isChecked():
             ports = [p for p in ports if getattr(p, "online", True)]
         for port in ports:
@@ -1605,7 +1606,8 @@ class _MarkerDialog(QDialog):
     until the user picks one; "Auto" makes it follow again."""
 
     def __init__(self, label="", comment="", parent=None, *, kind=TAG,
-                 severity="info", color=None, kinds=(), lock_kind=False):
+                 severity="info", color=None, kinds=(), lock_kind=False,
+                 proc_kinds=()):
         super().__init__(parent)
         self.setWindowTitle("Tag")
         self.setMinimumWidth(380)
@@ -1622,6 +1624,12 @@ class _MarkerDialog(QDialog):
             if k and k not in opts and (lock_kind or k not in (RECORDING, MEDIA)):
                 opts.append(k)
         self._kind.addItems(opts)
+        # the trigger kinds of enabled procedures, labelled with their names (§18.4):
+        # the item's text names the procedure, its data is the kind itself
+        if not lock_kind:
+            for k, names in proc_kinds:
+                if k and k not in (RECORDING, MEDIA):
+                    self._kind.addItem(f"{k}  ▶ {names}", k)
         self._kind.setCurrentText(kind)
         self._kind.setEnabled(not lock_kind)
         self._kind.setToolTip("Event type: pick one or type a new one.\n"
@@ -1688,7 +1696,10 @@ class _MarkerDialog(QDialog):
         self._paint()
 
     def kind(self) -> str:
-        return self._kind.currentText().strip() or TAG
+        text = self._kind.currentText()
+        idx = self._kind.findText(text)
+        data = self._kind.itemData(idx) if idx >= 0 else None
+        return str(data) if data else (text.strip() or TAG)
 
     def severity(self) -> str:
         return self._sev.currentText()
@@ -1778,6 +1789,7 @@ class EventsPanel(QWidget):
         self.markers = markers
         self.clock = clock
         self._names_provider = names_provider           # () -> {origin_id: device name}
+        self.procedure_kinds = lambda: []               # () -> [(kind, procedure names)]
         self._filters = None                            # the Filters group, built on demand
         self._filter_axis = "label"                     # the GROUP_AXES key it lists
         self._filter_sig = None                         # what its rows render
@@ -2318,7 +2330,8 @@ class EventsPanel(QWidget):
             return
         dlg = _MarkerDialog(m.label, m.comment, self, kind=m.kind,
                             severity=m.severity, color=m.color, kinds=self._kinds(),
-                            lock_kind=m.kind in (RECORDING, MEDIA))
+                            lock_kind=m.kind in (RECORDING, MEDIA),
+                            proc_kinds=self.procedure_kinds())
         if dlg.exec():
             f = dlg.fields()
             self.markers.update(mid, label=f["label"] or m.label, comment=f["comment"],
@@ -2999,6 +3012,8 @@ class ProjectActions:
     edit: Callable = field(default=lambda *a: None)            # (verb, payload) dispatcher
     label_for: Callable = field(default=lambda key: key)       # (key) -> device-qualified
     #                                                            channel label (live+historic)
+    procedure_rows: Callable = field(default=lambda: [])       # () -> [(text, payload, tip)]
+    add_procedure: Callable = field(default=lambda *a: None)   # the Add procedure dialog
 
 
 class ProjectNavigator(QWidget):
@@ -3009,7 +3024,7 @@ class ProjectNavigator(QWidget):
     unchanged ProjectManager/Project model — it scans disk fresh on every refresh,
     keeping no mirrored index. Replaces the old Projects + Project Explorer panels."""
 
-    SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks")
+    SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks", "Procedures")
 
     def __init__(self, manager, actions=None, parent=None):
         super().__init__(parent)
@@ -3113,6 +3128,8 @@ class ProjectNavigator(QWidget):
         self._section(pit, "Recordings", self._recording_rows(p))
         self._section(pit, "Docs", self._doc_rows(p))
         self._section(pit, "Bookmarks", self._bookmark_rows(p))
+        rows = getattr(self.actions, "procedure_rows", None)
+        self._section(pit, "Procedures", list(rows() or []) if rows is not None else [])
 
     def _section(self, pit, name, rows):
         sit = QTreeWidgetItem(pit)
@@ -3198,7 +3215,7 @@ class ProjectNavigator(QWidget):
 
     def _on_double_clicked(self, item, _col=0):
         pay = item.data(0, Qt.UserRole) or {}
-        if pay.get("t") in ("layout", "recording", "doc", "bookmark"):
+        if pay.get("t") in ("layout", "recording", "doc", "bookmark", "procedure"):
             QTimer.singleShot(0, lambda d=dict(pay): self._open_item(d))
 
     def _open_item(self, pay):
@@ -3213,6 +3230,10 @@ class ProjectNavigator(QWidget):
                 cb(pay["path"])
         elif t == "bookmark" and self.actions.jump_window and pay.get("t0") and pay.get("t1"):
             self.actions.jump_window(pay["t0"], pay["t1"])
+        elif t == "procedure":
+            edit = getattr(self.actions, "edit", None)
+            if edit is not None:
+                edit("open_procedure", dict(pay))
 
     def _actions_for(self, pay) -> list:
         """[(label, callback|None)] — the action/edit set for a node, used by BOTH the
@@ -3244,7 +3265,9 @@ class ProjectNavigator(QWidget):
             adders = {"Layouts": (self.actions.add_layout, "＋ Add layout"),
                       "Channels": (self.actions.curate, "✔ Curate…"),
                       "Docs": (self.actions.add_doc, "＋ Add doc…"),
-                      "Bookmarks": (self.actions.add_bookmark, "＋ Add bookmark")}
+                      "Bookmarks": (self.actions.add_bookmark, "＋ Add bookmark"),
+                      "Procedures": (getattr(self.actions, "add_procedure", None),
+                                     "＋ Add procedure…")}
             cb, label = adders.get(pay.get("name"), (None, ""))
             if cb is not None:
                 out.append((label, lambda cb=cb: cb()))
@@ -3273,6 +3296,11 @@ class ProjectNavigator(QWidget):
             out.append(("✎ Rename", lambda d=dict(pay): e("rename_bookmark", d)))
             if self.actions.remove_bookmark:
                 out.append(("✕ Delete", lambda name=pay.get("name"): self.actions.remove_bookmark(name)))
+        elif t == "procedure":
+            out.append(("▶ Run at head", lambda d=dict(pay): e("run_procedure", d)))
+            out.append(("⏻ On / off", lambda d=dict(pay): e("toggle_procedure", d)))
+            out.append(("↗ Open file", lambda d=dict(pay): e("open_procedure", d)))
+            out.append(("✕ Remove", lambda d=dict(pay): e("remove_procedure", d)))
         return out
 
     def _context_menu(self, pos):

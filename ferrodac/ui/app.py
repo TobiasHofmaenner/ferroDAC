@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import time
+from typing import Any
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
@@ -165,7 +166,8 @@ class MainWindow(QMainWindow):
         self._prefetch_redraw_pending = False   # coalesce prefetch-fill chart redraws
         self.time_context = None
         self.replay = None
-        self._plot_render = None           # the in-flight recording plot export (one)
+        self._plot_render = None           # the in-flight off-screen plot render (one)
+        self._render_queue: list = []      # renders waiting behind it (FIFO, §18.4)
         # historic-catalog resolve cache — must exist BEFORE the Dashboard is
         # constructed (its _rebuild_device_ports walks _historic_sources on a
         # store that already holds sources). A provenance edit marks it STALE
@@ -524,6 +526,7 @@ class MainWindow(QMainWindow):
         self.navigator_dock.setWidget(self.navigator)
         self.navigator_dock.setMinimumWidth(240)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.navigator_dock)
+        self._setup_procedures()             # §18.4: before any layout restore
 
         # transport player: control the shared replay head from the main window
         # (without opening the Timeline). The app owns the clock heartbeat below
@@ -614,6 +617,8 @@ class MainWindow(QMainWindow):
         view.addAction(self.sinks_dock.toggleViewAction())
         view.addAction(self.events_dock.toggleViewAction())
         view.addAction(self.requests_dock.toggleViewAction())
+        if getattr(self, "procedures_dock", None) is not None:
+            view.addAction(self.procedures_dock.toggleViewAction())
         view.addAction(self.docs_dock.toggleViewAction())
         if getattr(self, "player_dock", None) is not None:
             view.addAction(self.player_dock.toggleViewAction())
@@ -1089,7 +1094,8 @@ class MainWindow(QMainWindow):
             self.hub.connect_to_hub(addr, agent, viewer)
 
     def _add_tag(self):
-        dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds())
+        dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds(),
+                            proc_kinds=self._procedure_trigger_kinds())
         if dlg.exec():
             f = dlg.fields()
             self.dashboard.markers.add(time.time(), label=f["label"], comment=f["comment"],
@@ -1807,6 +1813,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(title)
         self._refresh_explorer()
         self._push_campaign()
+        if getattr(self, "procedures", None) is not None:
+            self.procedures.refresh_project()       # the span bounds the watch windows
 
     # -- campaign span (DESIGN §8.3) ------------------------------------------
     def _campaign(self, p=None):
@@ -2116,6 +2124,71 @@ class MainWindow(QMainWindow):
             self._republish_active_if_hub()
 
     # -- navigator edit actions (rename / delete / duplicate / …) -------------
+    # -- procedures (DESIGN §18.4) --------------------------------------------
+    def _setup_procedures(self) -> None:
+        """The ProcedureHost (instances of the active project, the runner, the
+        services), the Procedures dock, and the hooks the chart menu, the tag dialog
+        and the navigator read. Built before any layout restore so the procedure
+        ports exist before a layout's routes loop."""
+        from .procedures_dock import ProceduresPanel
+        from .procedures_host import ProcedureHost
+        self.procedures = ProcedureHost(self, parent=self)
+        tc = self.time_context
+        self.procedures_panel = ProceduresPanel(
+            self.procedures,
+            head=(lambda: tc.head) if tc is not None else None,
+            window=(lambda: tc.window) if tc is not None else None,
+            reveal=self._reveal_path)
+        self.procedures_dock = QDockWidget("Procedures", self)
+        self.procedures_dock.setObjectName("ProceduresDock")
+        self.procedures_dock.setWidget(self.procedures_panel)
+        self.procedures_dock.setMinimumWidth(280)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.procedures_dock)
+        self.tabifyDockWidget(self.events_dock, self.procedures_dock)
+        self.events_dock.raise_()
+        self.sources_dock.raise_()
+        self.events_panel.procedure_kinds = self._procedure_trigger_kinds
+        acts: Any = self.navigator.actions               # the ProjectActions bundle
+        acts.procedure_rows = self.procedures.navigator_rows
+        acts.add_procedure = self.procedures_panel.add
+        self._proc_nav_timer = QTimer(self)
+        self._proc_nav_timer.setSingleShot(True)
+        self._proc_nav_timer.setInterval(250)
+        self._proc_nav_timer.timeout.connect(self._refresh_explorer)
+        self.procedures.instances_changed.connect(self._proc_nav_timer.start)
+        self.procedures.state_changed.connect(lambda _pid: self._proc_nav_timer.start())
+        self._refresh_explorer()
+
+    def _procedure_trigger_kinds(self) -> list:
+        """``[(kind, procedure names)]`` for the tag dialog's Type list."""
+        host = getattr(self, "procedures", None)
+        return host.trigger_kinds() if host is not None else []
+
+    def _procedure_nav(self, verb: str, pay: dict) -> None:
+        """The navigator's Procedures rows: open the file, run at the head, switch
+        on/off, remove."""
+        from ..procedures import ProcedureError
+        host = self.procedures
+        pid = pay.get("id", "")
+        if host.entry(pid) is None:
+            return
+        try:
+            if verb == "open_procedure":
+                self._open_doc_external(host.path(pid))
+            elif verb == "run_procedure":
+                tc = self.time_context
+                host.run_at(pid, tc.head if tc is not None else time.time())
+                self.statusBar().showMessage("Procedure run queued", 4000)
+            elif verb == "toggle_procedure":
+                st = host.state(pid)
+                host.set_enabled(pid, not (st is not None and st.enabled))
+            elif verb == "remove_procedure":
+                name = (host.entry(pid) or {}).get("name", pid)
+                if self._confirm(f"Remove the procedure “{name}” from this project?"):
+                    host.remove(pid)
+        except ProcedureError as exc:
+            self.statusBar().showMessage(f"Procedure: {exc}", 8000)
+
     def _confirm(self, text: str) -> bool:
         return QMessageBox.question(self, "ferroDAC", text) == QMessageBox.Yes
 
@@ -2127,6 +2200,9 @@ class MainWindow(QMainWindow):
         """One dispatcher for the workspace navigator's edit verbs. Confirms
         destructive ops, applies them via the Project model, then refreshes."""
         mgr = self._project_mgr
+        if verb.endswith("_procedure"):
+            self._procedure_nav(verb, pay)
+            return
         if verb == "rename_project":
             proj = mgr.get(pay.get("id"))
             if proj is None:
@@ -2227,6 +2303,8 @@ class MainWindow(QMainWindow):
         self.dashboard.markers.default_projects = [pid]   # new tags file here
         self._apply_tag_lens()                            # and the view filters to it
         self._apply_source_lens()                         # follow the channel lens too
+        if getattr(self, "procedures", None) is not None:  # §18.4: its instances +
+            self.procedures.set_project(mgr.active)       # ports, before the import
         p = mgr.active
         names = p.layouts()
         path = p.layout_path(names[0]) if names else p.layout_path("Default")
@@ -2758,57 +2836,108 @@ class MainWindow(QMainWindow):
         It exports once the copies' window draws and the re-stream have landed
         (two polls in a row, 50 ms apart, so queued deliveries and autoranges
         settle). After `timeout_s` it exports what it has, says the plots may be
-        incomplete, and logs a warning. One export runs at a time: another one is
-        refused at once with on_done([]).
+        incomplete, and logs a warning. One render runs at a time: a render asked
+        for while another runs waits its turn in the render FIFO
+        (`_render_offscreen`, shared with procedure plots, DESIGN §18.4).
 
-        When it refuses (another export running, no durable store) or cannot
-        start, the reason is shown in the status bar AFTER on_done([]), so a
-        caller's own "no files" message does not hide it."""
+        When it refuses (no durable store) or cannot start, the reason is shown in
+        the status bar AFTER on_done([]), so a caller's own "no files" message does
+        not hide it."""
         done = on_done or (lambda files: None)
-
-        def refuse(message: str, ms: int) -> None:
-            try:
-                done([])
-            finally:                           # shown last: the reason, not the
-                self.statusBar().showMessage(message, ms)   # caller's "no files"
-
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None:
             done([])
-            return
-        if self._plot_render is not None:
-            refuse("Plot export already running", 5000)
             return
         charts = [p for p in self.dashboard.panels()
                   if getattr(p, "export_item", None) and p.export_item() is not None]
         if not charts:
             done([])
             return
+        self._render_offscreen(charts, m.t, m.t_end, dest_dir, spec, done,
+                               timeout_s=timeout_s, label="Recording plots")
+
+    def _render_offscreen(self, panels, t0: float, t1: float, dest_dir: str, spec=None,
+                          on_done=None, *, timeout_s: float = 60.0,
+                          prebuilt: bool = False, sources=None,
+                          label: str = "Plots") -> dict:
+        """Queue an off-screen render of `panels` over [t0, t1] into `dest_dir`
+        (`<panel_id>.png` each) behind ONE FIFO on the GUI thread: recording exports
+        and procedure plots (DESIGN §18.4) share it, one render at a time.
+        `on_done([{name, abspath, kind}])` runs when this job finished (or was
+        refused / cancelled, with []). `prebuilt=True` renders bare charts the
+        caller built (see OffscreenPlotRender); they are deleted afterwards, also
+        when the job never starts. Returns the job: set ``job["cancelled"] = True``
+        to drop it while it still waits."""
+        job = {"panels": list(panels), "t0": float(t0), "t1": float(t1),
+               "dest": dest_dir, "spec": spec, "done": on_done or (lambda files: None),
+               "timeout_s": float(timeout_s), "prebuilt": bool(prebuilt),
+               "sources": sources, "label": label, "cancelled": False}
+        self._render_queue.append(job)
+        if self._plot_render is not None:
+            self.statusBar().showMessage(
+                f"{label}: queued behind the plot render already running", 5000)
+        self._pump_render_queue()
+        return job
+
+    @staticmethod
+    def _drop_prebuilt(job) -> None:
+        if job.get("prebuilt"):
+            for p in job.get("panels") or ():
+                try:
+                    p.deleteLater()
+                except RuntimeError:               # silent-ok: already deleted by Qt
+                    pass
+
+    def _pump_render_queue(self) -> None:
+        """Start the next queued render when none is running (GUI thread)."""
+        while self._plot_render is None and self._render_queue:
+            job = self._render_queue.pop(0)
+            if job.get("cancelled"):
+                self._drop_prebuilt(job)
+                job["done"]([])
+                continue
+            self._start_offscreen(job)
+
+    def _start_offscreen(self, job) -> None:
+        done = job["done"]
+        timeout_s = job["timeout_s"]
+        dest_dir = job["dest"]
+        spec = job["spec"]
+        label = job["label"]
+
+        def refuse(message: str, ms: int) -> None:
+            self._drop_prebuilt(job)
+            try:
+                done([])
+            finally:                           # shown last: the reason, not the
+                self.statusBar().showMessage(message, ms)   # caller's "no files"
+
         if self.resolver is None or self.replay is None:
             refuse("Durable store unavailable — plot export disabled", 6000)
             return
         os.makedirs(dest_dir, exist_ok=True)
         from .plotrender import OffscreenPlotRender
-        job = None
+        render = None
         try:
-            job = OffscreenPlotRender(self.dashboard, charts, m.t, m.t_end,
-                                      resolver=self.resolver, reads=self.reads,
-                                      runner=self._tasks,
-                                      gui_pump=self._gui_bridge.post_and_wait,
-                                      parent=self)
-            job.start()                        # private park: query draws + re-stream
+            render = OffscreenPlotRender(self.dashboard, job["panels"], job["t0"],
+                                         job["t1"], resolver=self.resolver,
+                                         reads=self.reads, runner=self._tasks,
+                                         gui_pump=self._gui_bridge.post_and_wait,
+                                         parent=self, prebuilt=job["prebuilt"],
+                                         sources=job["sources"])
+            render.start()                     # private park: query draws + re-stream
         except Exception:                      # noqa: BLE001 — report, never wedge
             logging.getLogger("ferrodac").warning(
-                "recording plot export could not start", exc_info=True)
-            if job is not None:
-                job.close()
+                "off-screen plot render could not start", exc_info=True)
+            if render is not None:
+                render.close()
             refuse("Plot export failed — see the log", 6000)
             return
         timer = QTimer(self)
         timer.setInterval(50)
         state = {"ready": 0, "deadline": time.monotonic() + float(timeout_s)}
-        self._plot_render = (job, timer, done)
-        self.statusBar().showMessage("Rendering recording plots…")
+        self._plot_render = (render, timer, done)
+        self.statusBar().showMessage(f"Rendering {label.lower()}…")
 
         def finish(complete: bool) -> None:
             timer.stop()
@@ -2818,11 +2947,11 @@ class MainWindow(QMainWindow):
             try:
                 if not complete:
                     logging.getLogger("ferrodac").warning(
-                        "recording plot export: data still loading after %g s — "
-                        "exporting what has landed", timeout_s)
-                out = self._export_offscreen_plots(job, dest_dir, spec)
+                        "%s: data still loading after %g s — exporting what has "
+                        "landed", label, timeout_s)
+                out = self._export_offscreen_plots(render, dest_dir, spec)
             finally:
-                job.close()
+                render.close()
             if complete:
                 self.statusBar().clearMessage()
             try:
@@ -2830,11 +2959,12 @@ class MainWindow(QMainWindow):
             finally:
                 if not complete:               # shown last: the caller's message
                     self.statusBar().showMessage(   # must not hide it
-                        f"Recording plots: data still loading after {timeout_s:g} s "
+                        f"{label}: data still loading after {timeout_s:g} s "
                         "— the plots may be incomplete", 10000)
+                QTimer.singleShot(0, self._pump_render_queue)   # the next in line
 
         def poll() -> None:
-            if job.ready():
+            if render.ready():
                 state["ready"] += 1
                 if state["ready"] >= 2:
                     finish(True)
@@ -2878,8 +3008,17 @@ class MainWindow(QMainWindow):
         return out
 
     def _cancel_plot_render(self) -> None:
-        """Drop an in-flight recording plot export (the window is closing): stop its
-        poll, delete its off-screen copies, and answer its caller with no files."""
+        """Drop the in-flight off-screen render and every queued one (the window is
+        closing): stop its poll, delete its off-screen copies, and answer each
+        caller with no files."""
+        queued, self._render_queue = list(self._render_queue), []
+        for q in queued:
+            self._drop_prebuilt(q)
+            try:
+                q["done"]([])
+            except Exception:                      # noqa: BLE001 — closing anyway
+                logging.getLogger("ferrodac").debug("plot export callback failed",
+                                                    exc_info=True)
         if self._plot_render is None:
             return
         job, timer, done = self._plot_render
@@ -4253,6 +4392,9 @@ class MainWindow(QMainWindow):
             toast.reposition()                    # keep the request banner top-right
 
     def closeEvent(self, event):  # noqa: N802
+        if getattr(self, "procedures", None) is not None:
+            self.procedures.shutdown()      # cancel runs (bounded join) before the
+            #                                 render FIFO, the tags save and git stop
         if getattr(self, "_localapi", None) is not None:
             self._localapi.stop()                 # close the control-API port cleanly
         if getattr(self, "_companion", None) is not None:
@@ -4266,7 +4408,8 @@ class MainWindow(QMainWindow):
             self._save_global_tags()        # flush the global tag catalog
             self._save_samples()            # …and the sample catalog
         self.hub.disconnect()
-        if getattr(self, "_plot_render", None) is not None:
+        if (getattr(self, "_plot_render", None) is not None
+                or getattr(self, "_render_queue", None)):
             self._cancel_plot_render()      # its off-screen copies + private re-stream
         if self.replay is not None:
             self.replay.stop()              # unsubscribe the playback bus (+ cancel

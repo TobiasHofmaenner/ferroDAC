@@ -350,6 +350,21 @@ to a finished campaign lands on it), **(2) export = the backup zip + a `data.zar
 slice of exactly that span** (export dialog; next), **(3) open an export by mounting
 its store as a read tier**, never merging it into the working store (after that).
 
+## Built: procedures — analysis scripts that write the report (2026-12-02)
+
+User request 7: the FAC measurements on glovebox systems are the same handful every
+time (pump-down time, leak rate, …). A **procedure** is a Python file that reacts to a
+tag, a threshold, a closed recording or a predicate, reads the stored data in data
+time, renders a chart, files a result tag and writes a templated block under a
+heading of the project report ([DESIGN.md §18.4](DESIGN.md),
+[procedures.md](procedures.md)). Built: the Qt-free core (triggers, run log, managed
+report blocks, Jinja2 templates, the pump-down example) and the app side (the
+Procedures dock, procedure sink ports, the chart's *Procedures ▸* menu, Build report,
+the doc write through an open editor, the shared plot render queue, the
+`procedure.*` verbs). Next: a leak-rate procedure from real data; deciding whether
+procedures may chain on each other's results (today a result tag is aimed at its own
+instance, so another instance's `on_tag("result")` never fires on it).
+
 ## Explicitly deferred (designed, not built yet)
 
 Tag **emitter API** (`emit_tag` for devices/processors — see above) · control ·

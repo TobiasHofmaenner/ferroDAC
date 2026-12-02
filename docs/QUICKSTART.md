@@ -105,6 +105,26 @@ charts, and the pencil edits a tag's label, comment, type, severity and colour.
 **📄 Docs** opens the project's Markdown notes. Plots of a recording can be
 exported straight into a document, so the lab book and the data stay together.
 
+## 8. Procedures: measurements that write the report
+
+A procedure is a short Python file that waits for a tag or a condition in your data,
+works out a result, renders a chart and writes a paragraph under a heading of the
+project's README. The pump-down time is built in:
+
+1. **View ▸ Procedures**, then **＋ Add procedure…** ▸ *Pump-down time* ▸ **Add**.
+   Say yes to "Trust and run this procedure?" if you trust the file.
+2. In **Sources**, open the pressure gauge's routing menu and route it into
+   *Pump-down time · Chamber pressure*. The card's badge now reads **1/1 routed**.
+3. Switch the card **on** ("runs on this machine").
+4. When the pumps start, set a tag of type *pumpdown* (**＋ Tag**, the type list
+   names the procedure), or right-click the chart at that moment ▸ **Procedures ▸
+   Pump-down time**, or use the card's **▶ Run at…**.
+
+Once the pressure is below the threshold, the README gets a *Pumpdown* section with
+the time and the chart, and the result is filed as a tag. **⚙** sets the threshold,
+the heading and the watch window; **Build report** re-runs everything over the
+campaign. The full guide: [procedures.md](procedures.md).
+
 ## Connecting to the lab hub
 
 If your lab runs a ferroDAC hub, **Cloud → ferroDAC Cloud…** connects this

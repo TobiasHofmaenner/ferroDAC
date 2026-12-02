@@ -1,0 +1,414 @@
+"""Procedures in the app (DESIGN §18.4 "Instances belong to the project", "Runs",
+"The doc write", "Plots", "The UI"): the ProcedureHost, the dashboard's procedure
+ports, the chart menu, the Procedures dock, the doc write service, the render FIFO,
+the control verbs and the local-only result tags — against real offscreen windows."""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+import uuid
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.ui
+
+KEY = "gauge/p1"
+
+
+def _pump(qapp, cond, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end and not cond():
+        qapp.processEvents()
+        time.sleep(0.005)
+    qapp.processEvents()
+    return cond()
+
+
+def _gauge(w, unit="mbar"):
+    """A routable float source ``gauge/p1`` (as a device source port)."""
+    from ferrodac.ui.workspace import SourcePort
+    w.dashboard._sources[KEY] = SourcePort(KEY, "Chamber gauge", "float", unit,
+                                           "Gauge", "device")
+    w.procedures._refresh_units()
+
+
+def _store_curve(w, t0, n=900, tau=60.0, floor=1e-4):
+    """Pump-down samples of ``gauge/p1`` (mbar, 1 Hz) in the window's store."""
+    st = w.store_writer.store
+    st.add_source(KEY, unit="mbar")
+    ts = t0 + np.arange(n) * 1.0
+    st.append(KEY, ts, 1013.0 * np.exp(-(ts - t0) / tau) + floor, epoch="e0")
+    st.finalize_rollups(KEY)
+    return ts
+
+
+def _add_pumpdown(w, *, enable=False, route=True):
+    host = w.procedures
+    pid = host.add("pumpdown", trust=True)
+    if route:
+        _gauge(w)
+        w.dashboard.set_route(KEY, w.dashboard.procedure_sink_key(pid, "pressure"), True)
+    if enable:
+        assert host.set_enabled(pid, True, trust=True)
+    return host, pid
+
+
+def _state(qapp, host, pid, pred, timeout=10.0):
+    _pump(qapp, lambda: host.state(pid) is not None and pred(host.state(pid)), timeout)
+    return host.state(pid)
+
+
+# -- ports, bindings, layouts ------------------------------------------------------
+def test_ports_follow_instances_and_bindings_live_in_the_project(qapp, make_window):
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    dash = w.dashboard
+    sk = dash.procedure_sink_key(pid, "pressure")
+    port = dash._sinks[sk]
+    assert port.kind == "procedure" and port.single_bind and port.unit == "mbar"
+    assert port.name == "Pump-down time · Chamber pressure"
+    # the binding is persisted in instances.json, not in the layout
+    with open(host.instances_path(), encoding="utf-8") as fh:
+        saved = json.load(fh)["instances"]
+    assert saved[0]["bindings"] == {"pressure": KEY}
+    assert saved[0]["template"] == "pumpdown"
+    assert saved[0]["file"] == "procedures/pumpdown.py"
+    assert all(sk not in v for v in dash.export_layout()["routes"].values())
+    # clear_layout and a named-layout open keep the ports AND the binding
+    dash.clear_layout()
+    assert sk in dash._sinks and dash.procedure_bindings() == {sk: KEY}
+    dash.import_layout({"panels": [{"id": "chart-9", "kind": "chart"}], "routes": {}})
+    assert sk in dash._sinks and dash.procedure_bindings() == {sk: KEY}
+    # unrouting from the Sources panel updates the instance
+    dash.set_route(KEY, sk, False)
+    assert host.entry(pid)["bindings"] == {}
+    # a layout that still routes a procedure sink: the host adopts it
+    dash.import_layout({"routes": {KEY: [sk]}})
+    assert host.entry(pid)["bindings"] == {"pressure": KEY}
+    host.remove(pid)
+    assert sk not in dash._sinks and dash.procedure_bindings() == {}
+
+
+def test_ports_follow_the_project_switch(qapp, make_window, tmp_path):
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    sk = w.dashboard.procedure_sink_key(pid, "pressure")
+    first = w._project_mgr.active.id
+    other = w._project_mgr.track(str(tmp_path / "other"), name="Other")
+    w._switch_project(other.id)
+    assert host.entries() == [] and sk not in w.dashboard._sinks
+    w._switch_project(first)
+    assert [e["id"] for e in host.entries()] == [pid]
+    assert w.dashboard.procedure_bindings() == {sk: KEY}
+
+
+def test_compatible_sinks_skip_derived_sources(qapp, make_window):
+    from ferrodac.ui.workspace import SourcePort
+    w = make_window()
+    host, pid = _add_pumpdown(w, route=False)
+    _gauge(w)
+    sk = w.dashboard.procedure_sink_key(pid, "pressure")
+    derived = SourcePort("cur/x", "Derived", "float", "mbar", "Cursor 1", "virtual")
+    derived.proc_id = "cur1"
+    w.dashboard._sources["cur/x"] = derived
+    assert sk in [k for k, _ in w.dashboard.compatible_sinks(KEY)]
+    assert sk not in [k for k, _ in w.dashboard.compatible_sinks("cur/x")]
+    # a derived binding that still arrives (layout.route) is flagged on the badge
+    w.dashboard.set_route("cur/x", sk, True)
+    text, amber, tip = host.badge(pid)
+    assert text == "1/1 routed" and amber and "derived" in tip
+
+
+def test_sinks_panel_leaves_procedure_sinks_to_the_dock(qapp, make_window):
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    w.sinks_panel._last_sig = None
+    w.sinks_panel._rebuild()
+    assert not any(k.startswith("proc/") for k in w.sinks_panel._cards)
+
+
+# -- the dock, the navigator, the tag dialog ----------------------------------------
+def test_dock_card_follows_the_host_and_enabled_persists_per_machine(
+        qapp, make_window, tmp_path):
+    app_dir = tmp_path / "data"
+    w = make_window(app_dir=app_dir)
+    host, pid = _add_pumpdown(w, route=False)
+    panel = w.procedures_panel
+    card = panel.card(pid)
+    assert card is not None and card.badge.text() == "0/1 routed"
+    assert not card.switch.isChecked()
+    _gauge(w)
+    w.dashboard.set_route(KEY, w.dashboard.procedure_sink_key(pid, "pressure"), True)
+    _pump(qapp, lambda: panel.card(pid).badge.text() == "1/1 routed")
+    assert panel.card(pid).badge.text() == "1/1 routed"
+    panel.card(pid).switch.setChecked(True)          # trusted at add (trust=True)
+    _state(qapp, host, pid, lambda s: s.enabled)
+    assert _pump(qapp, lambda: panel.card(pid).switch.isChecked())
+    assert _pump(qapp, lambda: [r["id"] for r in w.navigator.section_items(
+        "Procedures")] == [pid])
+    local = os.path.join(host.project.path, "procedures", "local.json")
+    with open(local, encoding="utf-8") as fh:
+        assert json.load(fh)["enabled"][pid] is True
+    w.close()
+    w2 = make_window(app_dir=app_dir)
+    st = _state(qapp, w2.procedures, pid, lambda s: s.enabled)
+    assert st.enabled                                 # this machine switched it on
+
+
+def test_tag_dialog_offers_enabled_trigger_kinds(qapp, make_window):
+    from ferrodac.ui.docks import _MarkerDialog
+    w = make_window()
+    host, pid = _add_pumpdown(w, enable=True)
+    _state(qapp, host, pid, lambda s: s.enabled)
+    kinds = w._procedure_trigger_kinds()
+    assert kinds == [("pumpdown", "Pump-down time")]
+    dlg = _MarkerDialog(proc_kinds=kinds)
+    idx = dlg._kind.findData("pumpdown")
+    assert idx >= 0 and "Pump-down time" in dlg._kind.itemText(idx)
+    dlg._kind.setCurrentIndex(idx)
+    assert dlg.kind() == "pumpdown"
+
+
+# -- the chart menu -----------------------------------------------------------------
+def test_chart_menu_lists_manual_triggers_and_places_the_tag(qapp, make_window):
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    chart = w.dashboard.panel(w.dashboard.default_sink_id)
+    t = time.time() - 5 * 3600                       # its 3 h timeout has passed
+    entries = chart.procedure_menu_entries(t)
+    assert [e[0] for e in entries] == ["Enable and run: Pump-down time"]
+    assert host.set_enabled(pid, True, trust=True)
+    _state(qapp, host, pid, lambda s: s.enabled)
+    label, enabled, _tip, cb = chart.procedure_menu_entries(t)[0]
+    assert label == "Pump-down time" and enabled
+    cb(t)
+    def placed():
+        return [m for m in w.dashboard.markers.all() if m.kind == "pumpdown"]
+    _pump(qapp, placed, 10.0)
+    tags = placed()
+    assert len(tags) == 1 and tags[0].t == pytest.approx(t)
+    assert f"procedure:{pid}" in tags[0].refs
+    # an unrouted instance is greyed with the reason
+    w.dashboard.set_route(KEY, w.dashboard.procedure_sink_key(pid, "pressure"), False)
+    _state(qapp, host, pid, lambda s: s.routed == 0)
+    label, enabled, _tip, cb = chart.procedure_menu_entries(t)[0]
+    assert "unrouted" in label and not enabled and cb is None
+    # off-screen copies never get the submenu
+    cp = w.dashboard.offscreen_copy(chart, {})
+    try:
+        assert cp._proc_menu_provider is None
+    finally:
+        cp.deleteLater()
+    _pump(qapp, lambda: host.runner.wait_idle(0.01), 15.0)
+
+
+# -- a run end to end -----------------------------------------------------------------
+def test_run_at_end_to_end_writes_block_plot_and_result(qapp, make_window):
+    from ferrodac.procedures.context import NAMESPACE
+    w = make_window()
+    now = time.time()
+    t_start = now - 3000.0
+    _store_curve(w, t_start)
+    host, pid = _add_pumpdown(w, enable=True)
+    _state(qapp, host, pid, lambda s: s.enabled)
+    host.run_at(pid, t_start)
+    st = _state(qapp, host, pid, lambda s: (s.last_result or {}).get("status")
+                in ("done", "failed"), timeout=60.0)
+    assert st.last_result["status"] == "done", st.error
+    assert st.last_result["result"] == "ok", st.last_result
+    trig = [m for m in w.dashboard.markers.all() if m.kind == "pumpdown"]
+    assert len(trig) == 1
+    event_id = trig[0].id
+    readme = os.path.join(host.project.path, "README.md")
+    with open(readme, encoding="utf-8") as fh:
+        text = fh.read()
+    assert f'ferrodac:block id="{pid}:{event_id}"' in text
+    assert "## Pumpdown" in text
+    png = os.path.join(host.project.path, "reports", "procedures", pid, event_id,
+                       "plot.png")
+    assert os.path.isfile(png)
+    rid = uuid.uuid5(NAMESPACE, f"{pid}:{event_id}:0").hex
+    res = w.dashboard.markers.get(rid)
+    assert res is not None and res.kind == "result" and res.origin_kind == "procedure"
+    assert f"procedure:{pid}" in res.refs and res.origin_id == pid
+    assert float(res.payload["dt_s"]) == pytest.approx(60.0 * np.log(1013.0 / 9e-4),
+                                                       abs=2.0)
+    # Run again replaces the same block and updates the same result tag
+    v0 = res.version
+    host.run_again(pid)
+    _pump(qapp, lambda: (w.dashboard.markers.get(rid) or res).version > v0, 60.0)
+    assert w.dashboard.markers.get(rid).version > v0
+    _pump(qapp, lambda: host.runner.wait_idle(0.01), 30.0)
+    with open(readme, encoding="utf-8") as fh:
+        assert fh.read().count(f'ferrodac:block id="{pid}:{event_id}"') == 1
+
+
+def test_paused_without_a_durable_store(qapp, make_window, monkeypatch):
+    from ferrodac.procedures import ProcedureError
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    monkeypatch.setattr(w, "resolver", None)
+    assert host.paused
+    with pytest.raises(ProcedureError, match="durable store disabled"):
+        host.run_at(pid, time.time())
+    chart = w.dashboard.panel(w.dashboard.default_sink_id)
+    label, enabled, _tip, _cb = chart.procedure_menu_entries(time.time())[0]
+    assert "paused" in label and not enabled
+
+
+# -- local-only tags ---------------------------------------------------------------
+def test_local_only_result_tag_is_not_published(qapp, make_window):
+    w = make_window()
+    sent = []
+
+    class FakeSync:
+        def publish(self, m):
+            sent.append(m.id)
+    w.hub._tagsync = FakeSync()
+    w.hub._wire_tags()
+    try:
+        host = w.procedures
+        shared = host._upsert_tag({"id": "a" * 32, "kind": "result", "label": "r",
+                                   "t": time.time(), "origin_kind": "procedure",
+                                   "refs": ["procedure:x"]})
+        local = host._upsert_tag({"id": "b" * 32, "kind": "procedure-error",
+                                  "label": "e", "t": time.time(), "severity": "error",
+                                  "origin_kind": "procedure", "local": True})
+        assert shared in sent and local not in sent
+        assert w.dashboard.markers.is_local_only(local)
+        m = w.dashboard.markers.get(shared)
+        assert m.refs == ["procedure:x"] and m.immutable
+    finally:
+        w.hub._unwire_tags()
+        w.hub._tagsync = None
+
+
+# -- the render FIFO ---------------------------------------------------------------
+def test_render_fifo_serialises_two_jobs(qapp, make_window, tmp_path):
+    from ferrodac.ui.panels import PANEL_TYPES
+    w = make_window()
+    now = time.time()
+    order = []
+    panels = []
+    for name in ("one", "two"):
+        p = PANEL_TYPES["chart"][1]()
+        p.panel_id = name
+        panels.append(p)
+    w._render_offscreen([panels[0]], now - 60, now, str(tmp_path), None,
+                        lambda files: order.append(("one", files)), prebuilt=True,
+                        sources=lambda: [])
+    w._render_offscreen([panels[1]], now - 60, now, str(tmp_path), None,
+                        lambda files: order.append(("two", files)), prebuilt=True,
+                        sources=lambda: [])
+    assert w._plot_render is not None and len(w._render_queue) == 1
+    assert _pump(qapp, lambda: len(order) == 2, 20.0)
+    assert [o[0] for o in order] == ["one", "two"]
+    assert os.path.basename(order[0][1][0]["abspath"]) == "one.png"
+    assert os.path.basename(order[1][1][0]["abspath"]) == "two.png"
+
+
+# -- the doc write service ---------------------------------------------------------
+def test_doc_write_service_file_path(qapp, tmp_path):
+    pytest.importorskip("qtpy.QtWebEngineWidgets")
+    from ferrodac.procedures import docsection
+    from ferrodac.ui.docs import DocWriteService
+    p = tmp_path / "README.md"
+    p.write_text("# Report\n\n## Pumpdown\n\ntext\n", encoding="utf-8")
+    svc = DocWriteService()
+    got = []
+    svc.write(str(p), lambda t: docsection.upsert_block(t, "Pumpdown", "i:e", "BODY"),
+              got.append)
+    assert _pump(qapp, lambda: got)
+    assert got[0].action == docsection.INSERTED
+    assert docsection.find_block(p.read_text(encoding="utf-8"), "i:e") is not None
+
+
+def test_doc_write_applies_inside_an_open_docview(qapp, tmp_path):
+    """Solo mode: the block is applied in the editor and saved by it — the file and
+    the editor both hold it, and the editor's next save does not lose it."""
+    pytest.importorskip("qtpy.QtWebEngineWidgets")
+    from ferrodac.procedures import docsection
+    from ferrodac.ui.docs import DocView, DocWriteService
+    p = tmp_path / "README.md"
+    p.write_text("# Report\n\n## Pumpdown\n\nmy notes\n", encoding="utf-8")
+    dv = DocView()
+    dv.resize(640, 400)
+    try:
+        dv.open(str(p))
+        assert _pump(qapp, lambda: dv.js_ready, 30.0)
+        texts = []
+        _pump(qapp, lambda: (dv.current_text(texts.append) or True) and bool(
+            texts and isinstance(texts[-1], str) and "my notes" in texts[-1]), 20.0)
+        svc = DocWriteService()
+        assert svc.view_for(str(p)) is dv
+        got = []
+        svc.write(str(p), lambda t: docsection.upsert_block(t, "Pumpdown", "i:e",
+                                                           "BODY LINE"), got.append)
+        assert _pump(qapp, lambda: got, 20.0)
+        assert got[0].action == docsection.INSERTED
+        assert _pump(qapp, lambda: "BODY LINE" in p.read_text(encoding="utf-8"), 10.0)
+        cur = []
+        _pump(qapp, lambda: (dv.current_text(cur.append) or True) and bool(
+            cur and isinstance(cur[-1], str) and "BODY LINE" in cur[-1]), 10.0)
+        assert docsection.find_block(cur[-1], "i:e") is not None
+        assert "my notes" in cur[-1]
+        # an edit in the editor afterwards keeps the block (rides the editor's save)
+        dv.view.page().runJavaScript("window.__doc.insert('\\nmore')")
+        assert _pump(qapp, lambda: "more" in p.read_text(encoding="utf-8"), 10.0)
+        assert docsection.find_block(p.read_text(encoding="utf-8"), "i:e") is not None
+    finally:
+        dv.deleteLater()
+
+
+# -- the control surface ----------------------------------------------------------
+def test_procedure_verbs_round_trip(qapp, control_surface):
+    w, s = control_surface
+    temps = s.dispatch("procedure.templates", {})
+    assert "pumpdown" in [t["id"] for t in temps]
+    added = s.dispatch("procedure.add", {"template": "pumpdown", "name": "Chamber A",
+                                         "trust": True})
+    pid = added["id"]
+    assert added["name"] == "Chamber A"
+    assert added["sinks"][0]["key"] == f"proc/{pid}#pressure"
+    assert added["sinks"][0]["unit"] == "mbar" and added["sinks"][0]["source"] is None
+    _gauge(w)
+    s.dispatch("layout.route", {"source_key": KEY, "sink_key": f"proc/{pid}#pressure"})
+    listed = s.dispatch("procedure.list", {})
+    assert listed[0]["sinks"][0]["source"] == KEY
+    assert s.dispatch("procedure.enable", {"id": pid, "on": True})["on"] is True
+    _state(qapp, w.procedures, pid, lambda st: st.enabled)
+    out = s.dispatch("procedure.run", {"id": pid, "t": time.time() - 5 * 3600})
+    assert isinstance(out["run_id"], str) and out["run_id"]
+    st = s.dispatch("procedure.status", {"id": pid})
+    assert st["id"] == pid and st["enabled"] is True
+    assert pid in s.dispatch("procedure.status", {})
+    _pump(qapp, lambda: w.procedures.runner.wait_idle(0.01), 30.0)
+    assert s.dispatch("procedure.remove", {"id": pid}, confirm=True) == {"ok": True,
+                                                                         "id": pid}
+    assert s.dispatch("procedure.list", {}) == []
+    names = {v["name"]: v for v in s.describe("admin")["verbs"]}
+    for verb in ("procedure.add", "procedure.enable", "procedure.run",
+                 "procedure.remove"):
+        assert names[verb]["scope"] == "admin"
+
+
+def test_tag_add_takes_kind_severity_refs_payload_and_t_end(qapp, control_surface):
+    from ferrodac.core.control import ControlError
+    w, s = control_surface
+    pid = w._project_mgr.active.id
+    t = time.time()
+    out = s.dispatch("tag.add", {"label": "start", "kind": "pumpdown",
+                                 "severity": "warn", "t": t, "t_end": t + 5,
+                                 "payload": {"n": 3},
+                                 "refs": ["procedure:abc", "sample:s1"]})
+    m = w.dashboard.markers.get(out["id"])
+    assert m.kind == "pumpdown" and m.severity == "warn" and m.t_end == t + 5
+    assert m.payload == {"n": "3"} and "procedure:abc" in m.refs
+    assert "sample:s1" in m.refs and pid in m.projects
+    with pytest.raises(ControlError):
+        s.dispatch("tag.add", {"label": "x", "refs": ["bogus:1"]})
+    with pytest.raises(ControlError):
+        s.dispatch("tag.add", {"label": "x", "severity": "loud"})

@@ -15,6 +15,7 @@ import json
 import logging
 import ntpath
 import os
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -26,7 +27,7 @@ os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
 if getattr(os, "geteuid", lambda: 1)() == 0:
     os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
-from qtpy.QtCore import QFileSystemWatcher, QObject, Qt, QUrl, Signal, Slot
+from qtpy.QtCore import QFileSystemWatcher, QObject, Qt, QTimer, QUrl, Signal, Slot
 from qtpy.QtGui import QDesktopServices
 from qtpy.QtWebChannel import QWebChannel
 from qtpy.QtWebEngineCore import QWebEnginePage
@@ -36,6 +37,7 @@ try:                                                 # Qt6: settings live in QtW
 except Exception:                                    # pragma: no cover — binding variance
     QWebEngineSettings = None
 from qtpy.QtWidgets import (
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -45,7 +47,9 @@ from qtpy.QtWidgets import (
 )
 
 from ..core.errors import report
+from ..procedures import NOT_PLACED
 from ._common import app_settings
+from .docwrite import placed, write_doc_file
 
 log = logging.getLogger(__name__)
 
@@ -877,3 +881,167 @@ class DocView(QWidget):
     def _collab_send_snapshot(self, text: str) -> None:
         if self._collab_on and self._collab is not None and self._doc_id:
             self._collab.doc_send_snapshot(self._doc_id, text)
+
+    # -- procedure report blocks: the two bridge calls (DESIGN §18.4) ----------
+    @property
+    def js_ready(self) -> bool:
+        return self._js_ready
+
+    @property
+    def collaborating(self) -> bool:
+        return self._collab_on
+
+    def current_text(self, callback) -> None:
+        """Ask the editor for its CURRENT text (unsaved edits and the live
+        collaborative state included); ``callback(text | None)`` on the GUI thread."""
+        self.view.page().runJavaScript(
+            "window.__ferrodac ? window.__ferrodac.currentText() : null", callback)
+
+    def apply_text(self, text: str, callback) -> None:
+        """Apply ``text`` inside the editor — a minimal-diff Yjs transaction when
+        collaborating, else one editor change saved at once — and call
+        ``callback(resulting text | None)``."""
+        self.view.page().runJavaScript(
+            "window.__ferrodac ? window.__ferrodac.applyText(%s) : null"
+            % json.dumps(text), callback)
+
+
+class DocWriteService(QObject):
+    """The doc write for procedure report blocks (DESIGN §18.4): GUI thread, ONE
+    writer per path (jobs on the same file run one after the other).
+
+    With no DocView open on the file it reads, mutates, writes atomically and
+    verifies (``docwrite.write_doc_file``). With a view open (the Docs dock, a
+    DocPanel or a popped-out window) the change goes through the EDITOR: the
+    view's current text is fetched, mutated and applied back, so the block rides
+    the editor's own save (and the CRDT when collaborating) instead of being
+    overwritten by the next keystroke's autosave. A view that does not answer in
+    time falls back to the file write. ``on_done(outcome | NOT_PLACED)``; an
+    exception from ``mutate`` goes to ``on_error(exc)``."""
+
+    REPLY_TIMEOUT_MS = 5000
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._queues: dict = {}            # normalised path -> deque of jobs
+        self._busy: set = set()
+
+    @staticmethod
+    def _key(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    @staticmethod
+    def view_for(path: str):
+        """The DocView showing ``path`` whose page is ready (a collaborating one
+        first), or None."""
+        views = [w for w in QApplication.allWidgets()
+                 if isinstance(w, DocView) and w.path and _same_path(w.path, path)
+                 and w.js_ready]
+        views.sort(key=lambda v: not v.collaborating)
+        return views[0] if views else None
+
+    def pending(self) -> int:
+        return sum(len(q) for q in self._queues.values()) + len(self._busy)
+
+    def write(self, path: str, mutate, on_done, on_error=None) -> None:
+        key = self._key(path)
+        self._queues.setdefault(key, deque()).append(
+            (os.path.abspath(path), mutate, on_done, on_error))
+        self._next(key)
+
+    def _next(self, key: str) -> None:
+        if key in self._busy:
+            return
+        q = self._queues.get(key)
+        if not q:
+            self._queues.pop(key, None)
+            return
+        self._busy.add(key)
+        path, mutate, on_done, on_error = q.popleft()
+        state = {"done": False}
+
+        def finish(result=None, exc=None) -> None:
+            if state["done"]:
+                return
+            state["done"] = True
+            self._busy.discard(key)
+            try:
+                if exc is not None:
+                    if on_error is not None:
+                        on_error(exc)
+                    else:
+                        log.warning("doc write on %s failed: %s", path, exc)
+                else:
+                    on_done(result)
+            finally:
+                QTimer.singleShot(0, lambda: self._next(key))
+
+        view = self.view_for(path)
+        if view is None:
+            self._write_file(path, mutate, finish)
+        else:
+            self._write_view(view, path, mutate, finish, state)
+
+    @staticmethod
+    def _write_file(path, mutate, finish) -> None:
+        try:
+            result = write_doc_file(path, mutate)
+        except Exception as exc:                          # noqa: BLE001 — to the caller
+            finish(exc=exc)
+            return
+        finish(result)
+
+    def _write_view(self, view, path, mutate, finish, state) -> None:
+        phase = {"p": "read"}
+        timer = QTimer(self)
+        timer.setSingleShot(True)
+        timer.setInterval(self.REPLY_TIMEOUT_MS)
+
+        def timed_out() -> None:
+            timer.deleteLater()
+            if state["done"]:
+                return
+            if phase["p"] == "read":           # the view never answered: the file
+                phase["p"] = "gone"
+                self._write_file(path, mutate, finish)
+            else:                              # applied, but no confirmation
+                log.warning("doc write on %s: the editor did not confirm", path)
+                finish(NOT_PLACED)
+
+        timer.timeout.connect(timed_out)
+        timer.start()
+
+        def applied(result, outcome) -> None:
+            if state["done"] or phase["p"] != "apply":
+                return
+            timer.stop()
+            timer.deleteLater()
+            finish(outcome if isinstance(result, str) and placed(result, outcome)
+                   else NOT_PLACED)
+
+        def got_text(cur) -> None:
+            if state["done"] or phase["p"] != "read":
+                return
+            if not isinstance(cur, str):       # no editor on that page: the file
+                timer.stop()
+                timer.deleteLater()
+                phase["p"] = "gone"
+                self._write_file(path, mutate, finish)
+                return
+            try:
+                new_text, outcome = mutate(cur)
+            except Exception as exc:                      # noqa: BLE001 — to the caller
+                timer.stop()
+                timer.deleteLater()
+                finish(exc=exc)
+                return
+            if new_text == cur:
+                timer.stop()
+                timer.deleteLater()
+                finish(outcome if placed(cur, outcome) else NOT_PLACED)
+                return
+            phase["p"] = "apply"
+            timer.start()
+            view.apply_text(new_text, lambda r, oc=outcome: applied(r, oc))
+
+        view.current_text(got_text)
