@@ -487,9 +487,22 @@ class ChartFeed:
             if not hasattr(panel, "set_window_curve"):
                 continue                             # not a chart
             try:
+                # Every stored scalar the chart shows: the ones a LOCAL tier holds
+                # (O(1) presence test) and, with a hub attached, every non-derived one
+                # as well. The query is async and hub-capable (ReadService), so a
+                # hub-only curve gets the same pixel-budgeted window draw, and the
+                # same zoom re-query, as a local one. The old local-only filter dated
+                # from the synchronous draw: it left a hub-only curve un-owned, so a
+                # park never redrew it and a zoom never re-resolved it, and the chart
+                # kept magnifying whatever envelope the route backfill had drawn (the
+                # coarse zoom on a hub viewer, 2026-12-02). A DERIVED key (processor
+                # output, never stored) stays on the feed path; a key no tier holds
+                # draws empty, which is what a parked window has for it.
+                remote = resolver.remote is not None
                 keys = [k for k in panel.curve_keys()
                         if not replay.playback._is_trace(k)        # scalars only
-                        and resolver.knows(k, local_only=True)]    # in a LOCAL tier; O(1)
+                        and (resolver.knows(k, local_only=True)
+                             or (remote and not self._is_derived(k)))]
                 if not keys:
                     continue
                 panel.set_query_owned(keys if owned else ())
@@ -548,25 +561,44 @@ class ChartFeed:
 
     # -- zoom re-query (Fix B) ---------------------------------------------------
     def on_chart_zoom(self, panel, t0, t1) -> None:
-        """A manual pan/zoom settled on a parked chart → re-query the VISIBLE sub-window at
+        """A manual pan/zoom settled on a chart → re-query the VISIBLE sub-window at
         pixel resolution so zooming in returns real store detail rather than magnifying the
         full-window envelope (Fix B). The X-link moves every time-chart to this range, so
-        re-query them all for it. No-op live (the live tail is the buffer's job)."""
+        re-query them all for it. PARKED: the owned curves, replacing them (I-11 (3)).
+        LIVE: a manual zoom holds the chart's X (pyqtgraph switches its autorange off), so
+        the user is reviewing history under a live tail — the same re-query for every
+        stored curve, clipped to the live edge and drawn UN-OWNED under the newer buffered
+        samples (I-11 (2)) so the tail keeps appending. LIVE used to be a no-op ("the live
+        tail is the buffer's job"), which left a zoom into an old stretch of a long grow
+        window magnifying the route-time envelope: minutes per point (2026-12-02)."""
         tc, reads, resolver = self._tc(), self._reads(), self._resolver()
-        if tc is None or tc.following or reads is None or resolver is None:
+        if tc is None or reads is None or resolver is None:
             return
         lo, hi = (t0, t1) if t0 <= t1 else (t1, t0)
+        live = bool(tc.following)
+        if live:
+            hi = min(hi, float(tc.head))             # nothing past the live edge
         if hi - lo <= 0:
             return
+        replay = self._replay()
+        remote = resolver.remote is not None
         for p in self._panels():
-            wk = getattr(p, "_query_owned", None)
-            if not wk:
-                continue                             # not a parked chart with owned curves
+            if live:
+                if replay is None or not hasattr(p, "set_window_curve"):
+                    continue                         # not a chart
+                keys = [k for k in p.curve_keys()    # the parked draw's rule
+                        if not replay.playback._is_trace(k)
+                        and (resolver.knows(k, local_only=True)
+                             or (remote and not self._is_derived(k)))]
+            else:
+                keys = list(getattr(p, "_query_owned", None) or ())
+            if not keys:
+                continue                             # nothing stored on this chart
             mp = max(400, int(p.plot.width()) * 2)
-            for key in list(wk):
-                self._query_zoom_curve(p, key, lo, hi, mp)
+            for key in keys:
+                self._query_zoom_curve(p, key, lo, hi, mp, owned=not live)
 
-    def _query_zoom_curve(self, panel, key, t0, t1, mp) -> None:
+    def _query_zoom_curve(self, panel, key, t0, t1, mp, owned: bool = True) -> None:
         tag, seq = self._stamp(panel, key)
         ref = weakref.ref(panel)                     # weak: see the module docstring
 
@@ -576,11 +608,21 @@ class ChartFeed:
             panel = ref()
             if panel is None:
                 return                               # the panel is gone
-            # still query-owned (not gone live / re-parked) → paint the finer sub-window,
-            # replacing the whole curve (owned — I-11 (3))
-            if key in getattr(panel, "_query_owned", ()):
-                x, y = _clip(res, t1)
-                panel.set_window_curve(key, x, y)
+            is_owned = key in getattr(panel, "_query_owned", ())
+            if owned:
+                # still query-owned (not gone live / re-parked) → paint the finer
+                # sub-window, replacing the whole curve (owned — I-11 (3))
+                if is_owned:
+                    x, y = _clip(res, t1)
+                    panel.set_window_curve(key, x, y)
+                return
+            if is_owned:
+                return                               # parked meanwhile: its owner redraws
+            x, y = _clip(res, t1)                    # LIVE zoom: under the live tail
+            try:
+                panel.set_window_curve(key, x, y, keep_newer=True)
+            except RuntimeError:                     # panel removed before delivery
+                pass
 
         def failed(exc):
             self._settle(tag, seq)
