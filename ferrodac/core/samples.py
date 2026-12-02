@@ -108,13 +108,17 @@ class SampleStore:
     Records handed out are the stored objects: treat them as read-only and change
     them through the store."""
 
-    def __init__(self, path: "str | None" = None, *, origin_id: str = ""):
+    def __init__(self, path: "str | None" = None, *, origin_id: str = "",
+                 on_save_error=None):
         self.path = path
         self.origin_id = origin_id                # stamped on local edits
         self._samples: dict[str, Sample] = {}
         self._unparsed: list = []                 # entries load() could not read
         self._listeners: list = []
-        self._file = (DurableJson(path, label="Sample catalog", noun="sample")
+        # on_save_error(path) is called inside the except block of a failed save
+        # (the app shows it in the status bar, like a failed tags.json save)
+        self._file = (DurableJson(path, label="Sample catalog", noun="sample",
+                                  on_save_error=on_save_error)
                       if path else None)
 
     # -- listeners ---------------------------------------------------------------

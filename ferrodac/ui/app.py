@@ -1702,7 +1702,8 @@ class MainWindow(QMainWindow):
 
         from ..core.samples import SampleStore, current_sample_at, samples_path
         store = SampleStore(samples_path(self._app_dir()),
-                            origin_id=f"ferrodac@{socket.gethostname()}")
+                            origin_id=f"ferrodac@{socket.gethostname()}",
+                            on_save_error=self._warn_sample_save)
         status = store.load()                        # problems are logged by the store
         self.samples = store
         self._samples_problem = None                 # the load problem shown, if any
@@ -1884,6 +1885,15 @@ class MainWindow(QMainWindow):
             self._tags_save_warned = True
             logging.getLogger("ferrodac").warning(
                 "could not save the tag catalog to %s", path, exc_info=True)
+
+    def _warn_sample_save(self, path: str) -> None:
+        """A failed samples.json save (called inside DurableJson's except block):
+        visible in the status bar, logged with the traceback once per session."""
+        self.statusBar().showMessage("Sample catalog NOT saved — see the log", 10000)
+        if not getattr(self, "_samples_save_warned", False):
+            self._samples_save_warned = True
+            logging.getLogger("ferrodac").warning(
+                "could not save the sample catalog to %s", path, exc_info=True)
 
     def _migrate_legacy_session(self) -> None:
         """Carry an existing global session.json into the Default project's

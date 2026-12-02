@@ -241,3 +241,16 @@ def test_open_current_on_the_real_model_and_stamping(qapp):
     assert m.get(m.add(150.0, "placed in the past")).refs == ["sample:s1"]
     assert m.get(m.add(250.0, "now")).refs == ["sample:s2"]
     assert m.get(m.add(50.0, "before any")).refs == []
+
+
+def test_store_reports_a_failed_save(tmp_path):
+    """A save that cannot write (the directory became a file) reaches
+    on_save_error with the path, so the app can show it; save() returns False."""
+    from ferrodac.core.samples import SampleStore
+    calls = []
+    path = tmp_path / "blocked" / "samples.json"
+    store = SampleStore(str(path), on_save_error=calls.append)
+    store.create("wafer A")
+    (tmp_path / "blocked").write_text("not a directory")
+    assert store.save() is False
+    assert calls == [str(path)]
