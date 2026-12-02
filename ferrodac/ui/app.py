@@ -586,6 +586,9 @@ class MainWindow(QMainWindow):
         self._setup_control_api()
         if self._restore_last:
             self._init_session_persistence()    # restores markers, then recovers
+            # the clock starts LIVE (sessions do not persist it): a finished campaign
+            # as the last-active project lands on its data instead (DESIGN §8.3)
+            self._land_on_campaign(self._project_mgr.active)
 
     def _build_menus(self):
         filemenu = self.menuBar().addMenu("&File")
@@ -605,6 +608,7 @@ class MainWindow(QMainWindow):
         projmenu.addAction("Checkpoint…", self._checkpoint)
         projmenu.addAction("History…", self._open_history)
         projmenu.addAction("Git identity…", self._set_git_identity)
+        projmenu.addAction("Campaign…", self._edit_campaign)   # the span (DESIGN §8.3)
 
         view = self.menuBar().addMenu("&View")
         view.addAction(self.navigator_dock.toggleViewAction())
@@ -720,6 +724,7 @@ class MainWindow(QMainWindow):
         # scrub-to-preview backfill: a hub-only instant pulls its segment (§9.3 ph3)
         self._timeline_win.set_video_backfill(self.hub.video_backfill)
         self._timeline_win.set_pin_handler(self._pin_window)   # §12.1 pin-to-local
+        self._timeline_win.set_campaign(self._campaign())      # §8.3 the span band
         self._timeline_win.show()
         self._timeline_win.raise_()
         self._timeline_win.activateWindow()
@@ -1827,8 +1832,62 @@ class MainWindow(QMainWindow):
 
     def _update_project_title(self) -> None:
         p = self._project_mgr.active
-        self.setWindowTitle(f"ferroDAC — {p.name}" if p else "ferroDAC")
+        title = "ferroDAC"
+        if p is not None:
+            title += f" — {p.name}"
+            if p.span_text:                     # WHEN this project's data was taken (§8.3)
+                title += f"  ·  {p.span_text}"
+        self.setWindowTitle(title)
         self._refresh_explorer()
+        self._push_campaign()
+
+    # -- campaign span (DESIGN §8.3) ------------------------------------------
+    def _campaign(self, p=None):
+        """``(t0, t1 | None, name)`` of a project's campaign span (the active one by
+        default), or None when it has none (a project from before the field)."""
+        p = p if p is not None else self._project_mgr.active
+        if p is None:
+            return None
+        t0, t1 = p.span
+        return (t0, t1, p.name) if t0 else None
+
+    def _land_on_campaign(self, p) -> None:
+        """A FINISHED campaign parks the shared clock on its span and frames the
+        charts, so a project opened years later lands on its data instead of the
+        live tail. An open one (still measuring) leaves the clock as it is."""
+        c = self._campaign(p)
+        if c is None or c[1] is None or self.time_context is None:
+            return
+        t0, t1, _name = c
+        self.time_context.park_window(t0, t1)
+        self.dashboard.zoom_to(t0, t1)
+
+    def _push_campaign(self) -> None:
+        """Hand the active span to the Timeline's ribbon band, if it is open."""
+        win = getattr(self, "_timeline_win", None)
+        if win is not None:
+            win.set_campaign(self._campaign())
+
+    def _edit_campaign(self, pid=None) -> None:
+        """Project ▸ Campaign… / the navigator's 🗓: edit when a project's measurements
+        ran. Editing the ACTIVE project's span re-lands on it when it is finished."""
+        mgr = self._project_mgr
+        p = mgr.get(pid) if pid else mgr.active
+        if p is None:
+            return
+        from .campaign import CampaignDialog
+        tc = self.time_context
+        dlg = CampaignDialog(p.name, *p.span, parent=self,
+                             window_fn=(lambda: tc.window) if tc is not None else None)
+        if not dlg.exec():
+            return
+        t0, t1 = dlg.values()
+        if not p.set_span(t0, t1):
+            return
+        self._update_project_title()               # title + navigator + ribbon band
+        if mgr.active is not None and mgr.active.id == p.id:
+            self._republish_active_if_hub()
+            self._land_on_campaign(p)
 
     def _add_project(self) -> None:
         """Pick a folder. If it IS already a project, adopt it in place. Otherwise
@@ -2111,6 +2170,9 @@ class MainWindow(QMainWindow):
                 self._update_project_title()           # title + refresh
                 self._republish_active_if_hub()
             return
+        if verb == "edit_span":
+            self._edit_campaign(pay.get("id"))
+            return
         if verb == "remove_project":
             proj = mgr.get(pay.get("id"))
             if proj is None or not self._confirm(
@@ -2234,6 +2296,7 @@ class MainWindow(QMainWindow):
             self._active_layout_path = path        # the open layout is live (autosaves to it)
             self._remember(path)
         self._wire_doc_panels()                    # macro services for any doc panels
+        self._land_on_campaign(p)                  # a finished campaign parks the clock on it
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:

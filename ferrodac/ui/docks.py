@@ -3084,11 +3084,17 @@ class ProjectNavigator(QWidget):
             on = aid is not None and p.id == aid
             pit = QTreeWidgetItem(self._tree)
             badge = "☁ " if getattr(p, "is_hub", False) else ""
-            pit.setText(0, ("●  " if on else "○  ") + badge + p.name)
+            # the campaign span (WHEN this project's data was taken, DESIGN §8.3)
+            # sits on the row: a project opened years later says when it happened
+            span = getattr(p, "span_text", "")
+            pit.setText(0, ("●  " if on else "○  ") + badge + p.name
+                        + (f"   ·   {span}" if span else ""))
             pit.setData(0, Qt.UserRole, {"t": "project", "id": p.id})
             if on:
                 f = pit.font(0); f.setBold(True); pit.setFont(0, f)
             tip = p.description or ""
+            if span:
+                tip = (tip + "  ·  " if tip else "") + f"campaign {span}"
             if getattr(p, "is_hub", False):
                 tip = (tip + "  ·  " if tip else "") + "on the hub"
             if tip:
@@ -3220,6 +3226,11 @@ class ProjectNavigator(QWidget):
             if p is None:
                 return out
             out.append(("✎ Rename", lambda d=dict(pay): e("rename_project", d)))
+            out.append(("🗓 Campaign…", lambda d=dict(pay): e("edit_span", d)))
+            t0, t1 = getattr(p, "span", (None, None))
+            jump = getattr(self.actions, "jump_window", None)
+            if t0 and t1 and jump is not None:                  # finished → land on it
+                out.append(("⌖ Jump to campaign", lambda a=t0, b=t1, j=jump: j(a, b)))
             if not getattr(p, "is_hub", False):
                 if self.actions.share is not None:
                     out.append(("☁ Share", (lambda pid=p.id: self.actions.share(pid))

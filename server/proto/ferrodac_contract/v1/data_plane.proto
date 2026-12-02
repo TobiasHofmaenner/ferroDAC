@@ -605,6 +605,11 @@ message Project {
   repeated SavedWindow windows = 10;   // bookmarks (saved time-windows)
   map<string, string> layouts = 11;    // named layout -> its session JSON (a blob)
   string git_remote = 12;              // the project's shared git repo URL (DESIGN §8.2)
+  // The measurement campaign: WHEN this project's data was taken (DESIGN §8.3).
+  // Epoch seconds; 0 = not set. span_t1 = 0 with span_t0 set means the campaign
+  // is still open (ongoing).
+  double span_t0 = 13;
+  double span_t1 = 14;
 }
 
 message PublishProjectRequest {

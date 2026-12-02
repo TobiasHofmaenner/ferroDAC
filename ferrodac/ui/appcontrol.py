@@ -148,7 +148,11 @@ def _project_dict(project) -> dict:
             "description": project.description, "is_hub": bool(project.is_hub),
             "git_remote": project.git_remote, "version": int(project.version),
             "created": project.meta.get("created", ""),
-            "modified": project.meta.get("modified", "")}
+            "modified": project.meta.get("modified", ""),
+            # the campaign span (DESIGN §8.3): unix seconds, span_t1 null while the
+            # campaign is still running, both null when never set; span = for humans
+            "span_t0": project.span[0], "span_t1": project.span[1],
+            "span": project.span_text}
 
 
 def _project_by_id(app, pid: str):
@@ -952,7 +956,7 @@ def build_control_surface(app) -> ControlSurface:
     s.query("project.active", gui(_project_active),
             description="Full metadata for the active project.",
             returns="{id, name, path, description, is_hub, git_remote, version, "
-                    "created, modified}")
+                    "created, modified, span_t0, span_t1, span}")
 
     def _project_info(p):
         return _project_dict(_project_by_id(app, str(p["id"])))
@@ -960,7 +964,7 @@ def build_control_surface(app) -> ControlSurface:
             description="Full metadata for any tracked project by id.",
             params={"id": {"type": "string", "required": True}},
             returns="{id, name, path, description, is_hub, git_remote, version, "
-                    "created, modified}")
+                    "created, modified, span_t0, span_t1, span}")
 
     def _project_create(p):
         path = p.get("path")
@@ -983,7 +987,7 @@ def build_control_surface(app) -> ControlSurface:
                params={"path": {"type": "string", "required": True},
                        "name": {"type": "string"}},
                returns="{id, name, path, description, is_hub, git_remote, version, "
-                       "created, modified}")
+                       "created, modified, span_t0, span_t1, span}")
 
     def _project_rename(p):
         name = p.get("name")
@@ -1011,6 +1015,31 @@ def build_control_surface(app) -> ControlSurface:
                            "project; 'id' targets another.",
                params={"id": {"type": "string"},
                        "description": {"type": "string", "required": True}},
+               returns="the updated project as a dict")
+
+    def _project_set_span(p):
+        if "t0" not in p:
+            raise ControlError("project.set_span needs 't0' (unix seconds)")
+        proj = _target_project(app, p)
+        try:
+            t0 = float(p["t0"])
+            t1 = float(p["t1"]) if p.get("t1") else None
+        except (TypeError, ValueError) as exc:
+            raise ControlError(f"project.set_span: not a time: {exc}") from exc
+        if not proj.set_span(t0, t1):
+            raise ControlError("project.set_span: 't0' is not a time")
+        app._update_project_title()               # title + navigator show the span
+        app._republish_active_if_hub()
+        return _project_dict(proj)
+    s.register("project.set_span", gui(_project_set_span),
+               description="Set a project's campaign span — WHEN its measurements "
+                           "happened (DESIGN §8.3). 't0' starts it; omit 't1' (or pass "
+                           "null) for a campaign that is still running. Defaults to the "
+                           "active project; 'id' targets another. Switching to a finished "
+                           "campaign parks the timeline on its span.",
+               params={"id": {"type": "string"},
+                       "t0": {"type": "number", "required": True},
+                       "t1": {"type": "number"}},
                returns="the updated project as a dict")
 
     def _project_backup(p):      # OFF the GUI thread — zip walk + git bundle may block

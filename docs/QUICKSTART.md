@@ -63,6 +63,11 @@ In the **Project** menu choose **＋ Project** and pick a folder. The project
 folder collects what belongs to an experiment: its recordings, notes, photos and
 tags. You can record without a project; a project is what you archive and share.
 
+A new project opens a **campaign**: it remembers from when its measurements run. When
+the experiment is over, end the campaign (right-click the project ▸ **Campaign…**, or
+**Project ▸ Campaign…**). Switching back to a finished campaign later lands the
+timeline on its data, however long ago that was.
+
 ## 5. Record
 
 - **● Record** in the toolbar starts a recording; the same button becomes

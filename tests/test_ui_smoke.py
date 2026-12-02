@@ -193,7 +193,7 @@ def test_projects_default_create_switch(qapp, make_window):
     try:
         mgr = w._project_mgr
         assert mgr.active.name == "Default"               # built-in home
-        assert w.windowTitle().endswith("Default")
+        assert "— Default" in w.windowTitle()             # (+ its campaign span, §8.3)
         # track a project in a chosen folder (what _add_project does post-dialog)
         p = mgr.track(tempfile.mkdtemp(), "Experiment 1")
         w.navigator.refresh()

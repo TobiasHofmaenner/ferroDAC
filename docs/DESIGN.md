@@ -813,6 +813,39 @@ ground** (clone from it), measurements via the data plane, live text via the CRD
 transport everyone can reach," and the hub can *offer* itself as that ground when
 there's no other.
 
+### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
+
+A project is a lens over the global store (§8.1) — but until now a lens with no time
+identity: `created` was its only date, so a project opened years later could not say
+WHEN its measurements happened, and "export this project" had no defined extent. The
+fix is one field: **a project owns a campaign span** `[t0, t1]`. `t0` is set when the
+project is created; `t1` stays open while the campaign runs and is closed by the user
+(the Campaign dialog, or `project.set_span` on the control surface). The span travels
+in the hub record (`span_t0` / `span_t1`, 0 = unset; a record without a span — an
+older hub re-echoing the project — leaves the local span alone). Consequences, in the
+order they land:
+
+- **Landing.** Switching to a *finished* campaign parks the shared clock on its span
+  and frames the charts; an open one leaves the clock live. The title, the workspace
+  navigator rows and the timeline (a labelled band behind the window region) show it.
+- **Export = the folder + a store slice** (next). The backup zip (§20.2) gains
+  `data.zarr`: every source's epochs clipped to the span, rollup pyramids included so a
+  reader never has to write, plus the source attrs, the device provenance group and
+  the tags filed under the project or inside the span; ambient video is opt-in. An
+  export dialog picks the sources (default: those the project's layouts, lens and tags
+  reference) and remembers its choices.
+- **Import = mount, never merge** (after that). Opening an export adopts its folder as
+  a project and attaches its read-only `data.zarr` to the Resolver as a tier between
+  the local store and the hub tier. The tier contract (coverage + query, nearest
+  covering tier wins, §7.4) gives the properties for free: no duplicates on a
+  same-machine re-import, re-import = re-mount, two campaigns overlay in one chart, and
+  mounted data can never reach a hub because the sync engine reads only the local store
+  — the row-offset protocol (§12.1) is never fed a time-sliced epoch. Imported sources
+  are a fourth port kind (`imported`, beside device / historic / remote), grouped under
+  the campaign name with a badge. A separate read-only *viewer* process was considered
+  and rejected: it would be a second capability profile to keep in step with the app.
+- **Retention** (manual prune) gains a natural unit: "data outside any campaign".
+
 ---
 
 ## 9. Multimodal sources & the media plane

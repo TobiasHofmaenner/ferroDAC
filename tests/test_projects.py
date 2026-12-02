@@ -4,12 +4,14 @@ import json
 import os
 import shutil
 import tempfile
+import time
 
 from ferrodac.core.projects import (
     HubProject,
     Project,
     ProjectManager,
     is_project,
+    span_text,
 )
 
 
@@ -417,3 +419,65 @@ def test_doc_room_relpath_maps_project_docs(tmp_path):
     assert p.doc_room_relpath(os.path.join(p.docs_dir, "data.csv")) is None
     assert p.doc_room_relpath(p.docs_dir) is None
     assert p.doc_room_relpath("") is None and p.doc_room_relpath(None) is None
+
+
+# -- the campaign span (DESIGN §8.3) -------------------------------------------
+def _bare_project(path, pid):
+    """A project.json from before the span field (no 'span' key at all)."""
+    os.makedirs(path)
+    with open(os.path.join(path, "project.json"), "w", encoding="utf-8") as fh:
+        json.dump({"ferrodac_project": 1, "id": pid, "name": pid}, fh)
+    return Project(path)
+
+
+def test_campaign_span_opens_at_creation_and_edits():
+    d = tempfile.mkdtemp()
+    before = time.time()
+    p = Project.create(os.path.join(d, "exp"), "Exp")
+    t0, t1 = p.span
+    assert t0 is not None and before - 1 <= t0 <= time.time() + 1 and t1 is None
+    assert p.span_text.startswith("since ")
+    assert p.set_span(1000.0, 2000.0) and p.span == (1000.0, 2000.0)
+    assert Project(p.path).span == (1000.0, 2000.0)                    # persisted
+    assert p.set_span(3000.0, 2500.0) and p.span == (2500.0, 3000.0)   # reversed → swapped
+    assert p.set_span(1000.0) and p.span == (1000.0, None)             # reopened
+    assert p.close_span(1500.0) and p.span == (1000.0, 1500.0)
+    assert not p.set_span(None) and not p.set_span("x") and not p.set_span(0)
+    assert p.span == (1000.0, 1500.0)                                  # refused → unchanged
+    q = _bare_project(os.path.join(d, "old"), "old")                   # pre-field project
+    assert q.span == (None, None) and q.span_text == "" and not q.close_span()
+
+
+def test_span_text_forms():
+    day = 86400.0
+    t0 = time.mktime((2026, 3, 3, 9, 12, 0, 0, 0, -1))                  # local time
+    assert span_text(None, None) == "" and span_text(0, 0) == ""
+    assert span_text(t0, None) == "since 3 Mar 2026"
+    assert span_text(t0, t0 + 3600) == "3 Mar 2026, 09:12–10:12"
+    assert span_text(t0, t0 + 30 * day) == "3 Mar – 2 Apr 2026"
+    assert span_text(t0, t0 + 400 * day) == "3 Mar 2026 – 7 Apr 2027"
+    assert span_text(t0 + 30 * day, t0) == "3 Mar – 2 Apr 2026"        # reversed pair
+
+
+def test_record_carries_span_and_an_old_record_keeps_it():
+    d = tempfile.mkdtemp()
+    p = Project.create(os.path.join(d, "p"), "P")
+    p.set_span(1000.0, 2000.0)
+    rec = p.to_record()
+    assert (rec["span_t0"], rec["span_t1"]) == (1000.0, 2000.0)
+    q = Project(os.path.join(d, "q"))
+    q.apply_record(rec)
+    assert q.span == (1000.0, 2000.0)
+    p.set_span(1000.0)                           # open: t1 travels as 0, lands as None
+    q.apply_record(p.to_record())
+    assert q.span == (1000.0, None)
+    # a record from before the field (an older hub echoing the project) leaves it alone
+    q.apply_record({k: v for k, v in p.to_record().items() if not k.startswith("span_")})
+    assert q.span == (1000.0, None)
+    r = _bare_project(os.path.join(d, "r"), "r")  # never set → 0/0 on the wire, sets nothing
+    assert (r.to_record()["span_t0"], r.to_record()["span_t1"]) == (0.0, 0.0)
+    q.apply_record(r.to_record())
+    assert q.span == (1000.0, None)
+    swapped = dict(rec, span_t0=2000.0, span_t1=1000.0)   # a reversed wire pair is swapped
+    q.apply_record(swapped)
+    assert q.span == (1000.0, 2000.0)

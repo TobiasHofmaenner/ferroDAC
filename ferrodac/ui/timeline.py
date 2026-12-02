@@ -233,6 +233,12 @@ class Ribbon(pg.PlotWidget):
         self._video_bars = {}                # camera -> its ONE BarGraphItem
         self._video_bar_state = {}           # camera -> (y, intervals) last drawn
         self._video_labels = []
+        # the active project's campaign span (DESIGN §8.3): a faint labelled band
+        # behind the window region, so the scrubber shows where this experiment
+        # lives in the store's history. (t0, t1|None, label) or None.
+        self._campaign = None
+        self._campaign_item = None
+        self._campaign_label = None
         for i, key in enumerate(self._rows):
             y = len(self._rows) - 1 - i
             lab = pg.TextItem(self._names.get(key) or _label(key),
@@ -390,6 +396,54 @@ class Ribbon(pg.PlotWidget):
         (x0, x1), _ = vb.viewRange()
         margin = 0.12 * max(1.0, x1 - x0)
         vb.setLimits(xMin=None, xMax=now + margin)
+        if self._campaign is not None and self._campaign[1] is None:
+            self._place_campaign()        # an open campaign's right edge follows now
+
+    # -- campaign band (DESIGN §8.3) ----------------------------------------
+    _CAMPAIGN_HUE = (255, 212, 59)        # amber — "this project's stretch"
+
+    def set_campaign(self, span) -> None:
+        """Show (or clear, with None) the active project's campaign span:
+        ``(t0, t1 | None, label)``; an open span's right edge follows now."""
+        if span is None or not span[0]:
+            if self._campaign_item is not None:
+                self.removeItem(self._campaign_item)
+                self.removeItem(self._campaign_label)
+                self._campaign_item = self._campaign_label = None
+            self._campaign = None
+            return
+        t0, t1, label = span
+        self._campaign = (float(t0), float(t1) if t1 else None, str(label))
+        lab = self._campaign_label
+        if self._campaign_item is None or lab is None:
+            r, g, b = self._CAMPAIGN_HUE
+            band = pg.LinearRegionItem(
+                movable=False, brush=(r, g, b, 22),
+                pen=pg.mkPen((r, g, b, 110), width=1, style=QtCore.Qt.PenStyle.DotLine))
+            band.setZValue(5)                         # behind the window region (10)
+            self.addItem(band)
+            lab = pg.TextItem(anchor=(0, 0), color=self._CAMPAIGN_HUE,
+                              fill=pg.mkBrush(18, 20, 30, 200))
+            lab.setZValue(26)                         # above the row labels (25)
+            self.addItem(lab)
+            self._campaign_item, self._campaign_label = band, lab
+        lab.setText(f"campaign · {label}" + ("" if t1 else " · ongoing"))
+        self._place_campaign()
+
+    def _place_campaign(self) -> None:
+        """Lay the band over [t0, t1 or now] and pin its label to the band's left
+        edge, clamped into view so it stays readable when t0 is off-screen."""
+        if self._campaign is None or self._campaign_item is None:
+            return
+        t0, t1, _label = self._campaign
+        b = t1 if t1 is not None else max(self._now_t, t0)
+        self._campaign_item.setRegion((t0, b))
+        pi, lab = self.getPlotItem(), self._campaign_label
+        if pi is None or lab is None:
+            return
+        (x0, x1), (_y0, y1) = pi.getViewBox().viewRange()
+        lab.setVisible(b >= x0 and t0 <= x1)
+        lab.setPos(max(t0, x0 + (x1 - x0) * 0.006), y1)
 
     def follow_view(self, head):
         """While following live, pan the view to keep the head near the right
@@ -455,6 +509,7 @@ class Ribbon(pg.PlotWidget):
     def _reflow(self, *_):
         x0, x1 = self.getPlotItem().getViewBox().viewRange()[0]
         px = x0 + (x1 - x0) * 0.006
+        self._place_campaign()
         for lab, y in self._labels:
             lab.setPos(px, y)
         for lab, y in self._video_labels:
@@ -487,6 +542,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._video_cover = {}
         self._video_backfill = None          # hub pull engine (§9.3 ph3), set by app
         self._pin_fn = None                  # (t0,t1) -> pin the window to local (§12.1)
+        self._campaign = None                # the active project's span band (§8.3)
         self._reads = reads                  # async resolver facade (§21.3); the
         #                                      coverage reads, the store's catalog
         #                                      listing and preview queries go
@@ -1225,6 +1281,14 @@ class TimelineWindow(QtWidgets.QMainWindow):
     def _pin_clicked(self) -> None:
         if self._pin_fn is not None:
             self._pin_fn(self.t0, self.t1)
+
+    def set_campaign(self, span) -> None:
+        """The active project's campaign span for the ribbon band (DESIGN §8.3):
+        ``(t0, t1 | None, label)`` or None. The app pushes it on open and on every
+        project switch / span edit."""
+        self._campaign = span
+        if _alive(self.ribbon):
+            self.ribbon.set_campaign(span)
 
     def set_video_backfill(self, engine) -> None:
         """Install (or clear) the hub backfill engine and reset the miss dedup so a

@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 
@@ -34,6 +35,33 @@ def _safe(name: str) -> str:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _day(t: float) -> str:
+    """'3 Mar' in local time (no %-d: Windows strftime has no padding flag)."""
+    lt = time.localtime(t)
+    return f"{lt.tm_mday} {time.strftime('%b', lt)}"
+
+
+def span_text(t0, t1) -> str:
+    """A campaign span for humans, local time: '' when unset, 'since 3 Mar 2026'
+    while open, '3 Mar 2026, 09:12–17:40' within one day, '3 Mar – 19 Jun 2026'
+    within one year, '3 Mar 2025 – 19 Jun 2026' otherwise."""
+    if not t0:
+        return ""
+    a = time.localtime(t0)
+    if not t1:
+        return f"since {_day(t0)} {a.tm_year}"
+    if t1 < t0:
+        t0, t1 = t1, t0
+        a = time.localtime(t0)
+    b = time.localtime(t1)
+    if (a.tm_year, a.tm_yday) == (b.tm_year, b.tm_yday):
+        return (f"{_day(t0)} {a.tm_year}, {time.strftime('%H:%M', a)}"
+                f"–{time.strftime('%H:%M', b)}")
+    if a.tm_year == b.tm_year:
+        return f"{_day(t0)} – {_day(t1)} {a.tm_year}"
+    return f"{_day(t0)} {a.tm_year} – {_day(t1)} {b.tm_year}"
 
 
 def is_project(path: str) -> bool:
@@ -422,6 +450,47 @@ class Project:
                 return True
         return False
 
+    # -- campaign span: WHEN this project's measurements happened (DESIGN §8.3) --
+    # A project is a lens over the global store; the span says which stretch of
+    # that store is this experiment, so a project opened years later still knows
+    # when it happened. t1 is None while the campaign is open (ongoing).
+    @property
+    def span(self) -> tuple:
+        """(t0, t1) in epoch seconds; t1 None = open; (None, None) = never set (a
+        project from before this field)."""
+        sp = self.meta.get("span") or {}
+        t0, t1 = sp.get("t0"), sp.get("t1")
+        return (float(t0) if t0 else None, float(t1) if t1 else None)
+
+    @property
+    def span_text(self) -> str:
+        return span_text(*self.span)
+
+    def set_span(self, t0, t1=None) -> bool:
+        """Set the campaign span; t1 None (or 0) keeps it open. A reversed pair is
+        swapped. False (unchanged) without a usable t0."""
+        try:
+            a = float(t0)
+        except (TypeError, ValueError):
+            return False
+        if not a or a != a:                              # 0 / NaN: not a time
+            return False
+        b = None
+        if t1:
+            b = float(t1)
+            if b < a:
+                a, b = b, a
+        self.meta["span"] = {"t0": a, "t1": b}
+        self.save()
+        return True
+
+    def close_span(self, t=None) -> bool:
+        """End the campaign at `t` (default now). False if no span is set."""
+        t0, _t1 = self.span
+        if t0 is None:
+            return False
+        return self.set_span(t0, float(t) if t else time.time())
+
     @property
     def version(self) -> int:
         return int(self.meta.get("version", 1))
@@ -454,6 +523,8 @@ class Project:
                          "t0": float(w.get("t0") or 0.0),
                          "t1": float(w.get("t1") or 0.0)} for w in self.windows()],
             "layouts": layouts,
+            "span_t0": float(self.span[0] or 0.0),
+            "span_t1": float(self.span[1] or 0.0),
         }
 
     def apply_record(self, rec: dict) -> None:
@@ -474,6 +545,14 @@ class Project:
             {"name": w.get("name", ""), "t0": w.get("t0"), "t1": w.get("t1")}
             for w in (rec.get("windows") or [])]
         self.set_sources([{"key": k} for k in (rec.get("sources") or [])])
+        # the campaign span: a record that carries one sets it (t1 absent/0 = open);
+        # a record from before the field (an older hub re-echoing this project)
+        # has no span_t0 and leaves the local span alone rather than wiping it
+        if rec.get("span_t0"):
+            t0, t1 = float(rec["span_t0"]), float(rec.get("span_t1") or 0.0)
+            if t1 and t1 < t0:
+                t0, t1 = t1, t0
+            self.meta["span"] = {"t0": t0, "t1": t1 or None}
         self.save()                                  # project.json (meta)
         # named layouts → layouts/*.json; drop any the record no longer carries
         wanted = rec.get("layouts") or {}
@@ -507,6 +586,7 @@ class Project:
             "created": _now(),
             "favorites": {"sources": [], "windows": []},
             "filters": {},
+            "span": {"t0": time.time(), "t1": None},   # the campaign opens now
         }
         for d in _SUBDIRS:
             os.makedirs(os.path.join(path, d), exist_ok=True)

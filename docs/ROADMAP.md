@@ -340,6 +340,16 @@ place (`TagOrigin.DEVICE`/`PROCESSOR`, `origin_id`, `scope`, `severity`, open
 all follow as pure tag-stream consumers with no new plumbing. Leaning: a generic
 threshold/alarm processor first (reusable spine), the RGA case as one instance.
 
+## Decided: measurement campaigns + portable projects (2026-12-02)
+
+The first user request after 1.0 was a backup story: *export a project and reimport it
+on another PC — the exact same thing: data, tags, layouts.* Resolved in three steps, see
+[DESIGN.md §8.3](DESIGN.md): **(1) a project owns a campaign span** (built — the
+Campaign dialog, `project.set_span`, the navigator rows, the timeline band; switching
+to a finished campaign lands on it), **(2) export = the backup zip + a `data.zarr`
+slice of exactly that span** (export dialog; next), **(3) open an export by mounting
+its store as a read tier**, never merging it into the working store (after that).
+
 ## Explicitly deferred (designed, not built yet)
 
 Tag **emitter API** (`emit_tag` for devices/processors — see above) · control ·
