@@ -1512,7 +1512,8 @@ class SinksPanel(QWidget):
         self._last_sig = sig
         clear_layout(self._layout)
         self._cards = {}
-        ports = self.dashboard.sink_ports()
+        # procedure sinks live on their instance's card in the Procedures dock (§18.4)
+        ports = [p for p in self.dashboard.sink_ports() if p.kind != "procedure"]
         if self._hide_offline.isChecked():
             ports = [p for p in ports if getattr(p, "online", True)]
         for port in ports:
