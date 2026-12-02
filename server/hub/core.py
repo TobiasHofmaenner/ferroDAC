@@ -17,6 +17,7 @@ import threading
 import time
 import uuid as _uuid
 from concurrent.futures import ThreadPoolExecutor
+from typing import Any
 
 from google.protobuf import json_format
 
@@ -26,9 +27,11 @@ from ferrodac_contract.v1 import data_plane_pb2 as pb
 from .records import RELIABLE_WATCH_MAX, JsonRecordTable, offer_reliable  # noqa: F401
 
 log = logging.getLogger("hub")
+_pb: Any = pb                     # the generated module has no stubs (new code uses this)
 
 # A tombstone carries these fields of the live record (the REMOVED event's audit context).
 TAG_TOMB_CARRY = ("t", "kind", "label", "scope", "severity")
+SAMPLE_TOMB_CARRY = ("name", "created")
 # The one-time copy of tags.json taken at the first start of the refs-aware hub
 # (DESIGN §18.2): roll an older hub back onto it, never onto the live file.
 PRE_REFS_SUFFIX = ".pre-refs"
@@ -146,7 +149,8 @@ class Hub:
     def __init__(self, tags_path: "str | None" = None,
                  projects_dir: "str | None" = None, gitea=None,
                  backup_dir: "str | None" = None,
-                 doc_log_grace_s: float = 10.0) -> None:
+                 doc_log_grace_s: float = 10.0,
+                 samples_path: "str | None" = None) -> None:
         self.gitea = gitea                          # transparent dial: auto-provision repos
         self._gitea_pool: "ThreadPoolExecutor | None" = None   # lazy; see attach_git_remote
         self._devices: dict[str, pb.DeviceDescriptor] = {}
@@ -170,6 +174,12 @@ class Hub:
             "tags", pb.Tag, tags_path,
             make_event=lambda et, t: pb.TagEvent(type=getattr(pb.TagEvent, et), tag=t))
         self.tags.keep_copy_once(PRE_REFS_SUFFIX)
+        # Samples (DESIGN §18.2): the lab-wide sample catalog, shaped exactly like
+        # tags (durable LWW table, tombstones, snapshot-then-live watch).
+        self.samples = JsonRecordTable(
+            "samples", _pb.Sample, samples_path,
+            make_event=lambda et, s: _pb.SampleEvent(type=getattr(_pb.SampleEvent, et),
+                                                     sample=s))
         # Interaction prompts (§7.3): device requests relayed so a VIEWER can answer.
         # NOT durable (unlike tags) — a prompt is a live, ephemeral request; on a
         # restart the owning agent re-announces its open ones. id -> (WirePrompt, owner
@@ -463,6 +473,7 @@ class Hub:
         """Write every record table now (shutdown: a pending coalesced write would
         otherwise be lost with the event loop)."""
         self.tags.flush()
+        self.samples.flush()
 
     def tag_snapshot(self) -> list:
         """Every stored tag — live AND tombstones — so a reconnecting peer
@@ -474,6 +485,34 @@ class Hub:
 
     def remove_tag_watcher(self, q: "asyncio.Queue") -> None:
         self.tags.remove_watcher(q)
+
+    # -- samples (own reliable channel; LWW by id+version, tombstoned, §18.2) --
+    def publish_sample(self, sample: Any) -> bool:
+        """Merge a sample, last-write-wins on version. False if stale/duplicate or
+        if the id is not a safe id (refused before anything is stored)."""
+        if not is_safe_id(sample.id):
+            log.warning("refusing sample with unsafe id %r", sample.id)
+            return False
+        return self.samples.publish(sample) is not None
+
+    def delete_sample(self, sample_id: str, version: int, origin_id: str = "") -> bool:
+        """Tombstone a sample (version bumped past the live one); the tombstone
+        keeps the name for the audit trail."""
+        if not is_safe_id(sample_id):
+            log.warning("refusing to delete sample with unsafe id %r", sample_id)
+            return False
+        return self.samples.delete(sample_id, version, origin_id,
+                                   carry=SAMPLE_TOMB_CARRY) is not None
+
+    def sample_snapshot(self) -> list:
+        """Every stored sample — live AND tombstones."""
+        return self.samples.snapshot()
+
+    def add_sample_watcher(self, q: "asyncio.Queue") -> None:
+        self.samples.add_watcher(q)
+
+    def remove_sample_watcher(self, q: "asyncio.Queue") -> None:
+        self.samples.remove_watcher(q)
 
     # -- interaction prompts (§7.3): relay a device request to viewers ---------
     def add_prompt_watcher(self, q: "asyncio.Queue") -> None:

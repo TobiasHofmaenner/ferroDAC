@@ -1315,6 +1315,7 @@ class MainWindow(QMainWindow):
         self._apply_tag_lens()
         self._apply_source_lens()                         # the project's channel lens
         self._load_global_tags()
+        self._setup_samples()
         self._load_tag_view()
         self._update_project_title()
 
@@ -1684,6 +1685,32 @@ class MainWindow(QMainWindow):
                         continue
                     self._save_global_tags()
                     return
+
+    # -- samples (DESIGN §18.2): <app dir>/samples.json, synced like tags ------
+    def _setup_samples(self) -> None:
+        """Load the sample catalog, save it (debounced) on every change, sync it
+        through the hub like tags, and stamp new tags with the sample whose span
+        covers their time (core.samples.current_sample_at)."""
+        import socket
+
+        from ..core.samples import SampleStore, current_sample_at, samples_path
+        store = SampleStore(samples_path(self._app_dir()),
+                            origin_id=f"ferrodac@{socket.gethostname()}")
+        store.load()                                 # problems are logged by the store
+        self.samples = store
+        self._sample_save_timer = QTimer(self)
+        self._sample_save_timer.setSingleShot(True)
+        self._sample_save_timer.setInterval(1000)
+        self._sample_save_timer.timeout.connect(self._save_samples)
+        store.add_listener(lambda _s, _local: self._sample_save_timer.start())
+        markers = self.dashboard.markers
+        markers.set_sample_resolver(lambda t: current_sample_at(markers, t))
+        self.hub.set_samples(store)
+
+    def _save_samples(self) -> None:
+        store = getattr(self, "samples", None)
+        if store is not None:
+            store.save()
 
     def _report_tags_problem(self, msg: str) -> None:
         """Record a tag-catalog load problem (``_tags_problem``), log it as a
@@ -4237,6 +4264,7 @@ class MainWindow(QMainWindow):
         if self._autosave_on:
             self._do_autosave()
             self._save_global_tags()        # flush the global tag catalog
+            self._save_samples()            # …and the sample catalog
         self.hub.disconnect()
         if getattr(self, "_plot_render", None) is not None:
             self._cancel_plot_render()      # its off-screen copies + private re-stream

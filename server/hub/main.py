@@ -10,6 +10,7 @@ import asyncio
 import logging
 import os
 import signal
+from typing import Any
 
 import grpc
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
@@ -21,6 +22,7 @@ from .service import (
     DocsServicer,
     IngestServicer,
     ProjectsServicer,
+    SamplesServicer,
     StoreServicer,
     TagsServicer,
     VideoStoreServicer,
@@ -28,6 +30,7 @@ from .service import (
 )
 
 log = logging.getLogger("hub")
+_rpc: Any = rpc                   # the generated module has no stubs
 
 
 def _optional(flag: str) -> bool:
@@ -129,6 +132,7 @@ def build_server(hub: "Hub | None" = None, store=None, video_store=None
     rpc.add_IngestServicer_to_server(IngestServicer(hub), server)
     rpc.add_ViewerServicer_to_server(ViewerServicer(hub), server)
     rpc.add_TagsServicer_to_server(TagsServicer(hub), server)
+    _rpc.add_SamplesServicer_to_server(SamplesServicer(hub), server)
     rpc.add_ProjectsServicer_to_server(ProjectsServicer(hub), server)
     rpc.add_DocsServicer_to_server(DocsServicer(hub), server)
     rpc.add_StoreServicer_to_server(StoreServicer(store, rollups=hub.rollups), server)
@@ -145,6 +149,16 @@ def _tags_path():
     store_dir = os.environ.get("HUB_STORE_DIR")
     return os.path.join(os.path.dirname(store_dir.rstrip("/")), "tags.json") \
         if store_dir else None
+
+
+def _samples_path():
+    """Where the hub persists the sample catalog (JSON, DESIGN §18.2): HUB_SAMPLES_PATH,
+    else samples.json beside the tags file."""
+    p = os.environ.get("HUB_SAMPLES_PATH")
+    if p:
+        return p
+    tags = _tags_path()
+    return os.path.join(os.path.dirname(tags), "samples.json") if tags else None
 
 
 def _projects_dir():
@@ -193,7 +207,7 @@ async def _backup_loop(hub, interval: float = 30.0) -> None:
 
 async def serve() -> None:
     hub = Hub(tags_path=_tags_path(), projects_dir=_projects_dir(), gitea=_gitea(),
-              backup_dir=_backup_dir())
+              backup_dir=_backup_dir(), samples_path=_samples_path())
     server, _ = build_server(
         hub=hub, store=_open_store(os.environ.get("HUB_STORE_DIR")),
         video_store=_open_video_store(_video_dir()))

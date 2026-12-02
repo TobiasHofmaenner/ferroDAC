@@ -60,7 +60,8 @@ docker compose run --rm hub python tests/e2e.py    # end-to-end test
 ## Record files and rolling back
 
 The hub keeps its tag catalog in `tags.json` (beside `HUB_STORE_DIR`, or at
-`HUB_TAGS_PATH`). Since the refs-aware version (DESIGN §18.2) the file is loaded
+`HUB_TAGS_PATH`) and the sample catalog in `samples.json` (beside the tags file, or
+at `HUB_SAMPLES_PATH`). Since the refs-aware version (DESIGN §18.2) the file is loaded
 **rollback-safely** (`hub/records.py`): entries parse one by one with unknown
 fields ignored, records nobody touched are written back exactly as they were read,
 unreadable entries are kept verbatim, and a file that cannot be read at all is

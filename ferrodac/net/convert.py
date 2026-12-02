@@ -16,6 +16,7 @@ from ferrodac_contract.v1 import data_plane_pb2 as pb
 
 from ..core.device import DeviceDescriptor, Option, Param, Sink, SinkKind
 from ..core.reading import Reading
+from ..core.samples import Sample
 from ..core.tag import (Marker, ORIGIN_USER, ORIGIN_DEVICE, ORIGIN_PROCESSOR,
                         ORIGIN_SYSTEM, ORIGIN_PROCEDURE, full_refs, split_refs)
 from ..core.trace import Trace
@@ -287,3 +288,23 @@ def project_from_proto(p: pb.Project) -> dict:
     rec.setdefault("version", int(p.version) or 1)   # guarantee the keys the
     rec["deleted"] = bool(p.deleted)             # client's LWW/materialise needs
     return rec
+
+
+# --- sample (lab-wide catalog, §18.2) ---------------------------------------- #
+def sample_to_proto(s: Sample) -> Any:
+    """A Sample as a wire ``pb.Sample`` (fields: str -> str)."""
+    w = _pb.Sample(id=s.id, name=s.name or "", description=s.description or "",
+                   created=s.created or "", modified=s.modified or "",
+                   origin_id=s.origin_id or "", version=int(s.version),
+                   deleted=bool(s.deleted))
+    w.parents.extend(str(p) for p in (s.parents or []))
+    for k, v in (s.fields or {}).items():
+        w.fields[str(k)] = v if isinstance(v, str) else str(v)
+    return w
+
+
+def sample_from_proto(w: Any) -> Sample:
+    return Sample(id=w.id, name=w.name, description=w.description,
+                  parents=list(w.parents), fields=dict(w.fields),
+                  created=w.created, modified=w.modified, origin_id=w.origin_id,
+                  version=int(w.version), deleted=bool(w.deleted))
