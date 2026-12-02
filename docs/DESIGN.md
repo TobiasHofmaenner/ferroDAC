@@ -1354,6 +1354,10 @@ four-lens review):**
   `core/tag.py` + `net/convert.py`, stamping in `MarkerModel.stamp_membership`; pinned
   rules in `tests/test_record_rules.py`. The navigator section, chooser and Events
   name provider are the UI package.
+- *Built (procedures UI, 2026-12-02):* procedure result tags carry the trigger's
+  `sample:` refs (else the covering span's) and their `procedure:` ref through the
+  host's tag upsert, error tags stay local (`MarkerModel.mark_local_only`), and
+  `tag.add` takes typed `refs`.
 
 ### 18.3 Architectural guardrails (so neither gets blocked)
 
@@ -1381,6 +1385,14 @@ keep the membership model general and these stay cheap to add later.
 ### 18.4 Procedures — trigger-based analysis scripts that write the report (decided 2026-12-02, revised after the four-lens review the same day)
 
 User guide: [docs/procedures.md](procedures.md).
+
+*Built (2026-12-02):* the Qt-free core in `ferrodac/procedures/` and the app side —
+`ui/procedures_host.py` (ProcedureHost: `instances.json`, ports, the Services, feeds,
+trust), `ui/procedures_dock.py` (the dock), the procedure ports in `ui/workspace.py`,
+the chart's *Procedures ▸* menu (`ui/panels.py`), the render FIFO
+(`app._render_offscreen`), the doc write service (`ui/docs.py` `DocWriteService`,
+`ui/docwrite.py`, `currentText`/`applyText` in `web/src/main.js`), and the
+`procedure.*` verbs (`ui/appcontrol.py`); tests in `tests/test_procedures_*.py`.
 
 **The use case** (user request 7, 2026-12-02): FAC measurements on glovebox systems are
 always the same handful of measurements, repeated for every system. "Total pump-down

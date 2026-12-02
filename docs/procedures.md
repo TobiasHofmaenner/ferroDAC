@@ -81,6 +81,50 @@ Because the project keeps its own copy, a report stays reproducible when the lib
 or the app changes. When the library copy differs, the card offers *Update from
 library*.
 
+## In the app
+
+- **The Procedures dock** (View ▸ Procedures, tabbed next to Events) has one card
+  per instance of the active project: its name, template ID and file, the
+  **● on / ○ off** switch ("runs on this machine"), the **routed badge** ("1/1
+  routed"; amber when a required sink is open or bound to a derived source — hover
+  it for every sink and the source it is bound to), the state light (off · not
+  trusted · load error · unrouted · armed · running · queued · ok / warning / error
+  with the time · interrupted · outside watch window · paused), the skipped and
+  orphaned counts, hand-edited blocks with *Replace* / *Keep*, and the last error
+  with *Details…*. Its buttons: **▶ Run at…** (a time picker, default the timeline
+  head), **Run over window…** (default the timeline window; the campaign span is
+  one click away), **↻ Again** (the last event once more), **⚙** (name, params with
+  their labels and units, report heading and doc, watch window) and **✕** (removes
+  the instance; its file, report blocks and result tags stay). **＋ Add procedure…**
+  lists the templates grouped *In this project* / *Your library* / *Built in* with
+  their docstrings, imports a file from anywhere and opens the project's
+  `procedures/` folder. **Build report** replays the campaign span through every
+  switched-on instance and lists what each run did.
+- **Routing.** A procedure's sinks appear in the Sources panel's routing menu like
+  a chart's ("Chamber A · Chamber pressure"); they take stored sources only (device
+  channels and manual inputs — not processor outputs, which are never stored). The
+  binding is saved with the instance in `procedures/instances.json`, not in the
+  layout: opening another layout keeps it. Procedure sinks are not listed in the
+  Sinks dock; the card is their home.
+- **The chart's right-click menu** has *Procedures ▸* with every instance that has
+  a manual trigger: picking one places its trigger tag at the time under the
+  cursor. An instance that is off offers *Enable and run*; an unrouted one is
+  greyed with the reason.
+- **＋ Tag** (and editing a tag) offers the trigger kinds of switched-on instances
+  in its Type list, labelled with the procedure's name.
+- **The navigator** lists the instances under *Procedures* with their state;
+  double-click opens the file in your editor command, right-click runs at the head,
+  switches it on/off or removes it.
+- **Without the durable store** procedures cannot read data: the cards say
+  "durable store disabled — procedures paused" and nothing runs.
+- **Control surface** (scope `admin` for anything that adds, enables or runs code):
+  `procedure.templates`, `procedure.list` (each sink's port key, label, unit and
+  bound source), `procedure.add {template, name?}`, `procedure.remove {id}`,
+  `procedure.enable {id, on}`, `procedure.run {id, t | t0, t1}` (returns
+  `{run_id}` at once) and `procedure.status {id?}`. A file this machine has not
+  trusted runs through a verb only with `"trust": true`. `tag.add` takes `kind`,
+  `severity`, `t_end`, `payload` and `refs` too.
+
 ## Triggers
 
 | Decorator | Fires when | Event |
@@ -265,9 +309,11 @@ failure until a run succeeds.
 ## Trust
 
 A procedure is ordinary Python with the full rights of the app: there is no sandbox.
-The first time a file that is not built in is about to run on this machine, ferroDAC
-asks once ("Trust and run this procedure?") and remembers the file's path and
-content hash in `~/.config/ferrodac/procedures/trusted.json`. If the file changes —
+When you add a procedure, and before a file runs on this machine for the first time,
+ferroDAC asks once ("Trust and run this procedure?", with the file's path and the
+start of its sha256) and remembers the file's path and content hash in
+`~/.config/ferrodac/procedures/trusted.json`. The project keeps its own copy, so a
+built-in procedure added to a project is asked about once too. If the file changes —
 a colleague pushed an edit — it asks again. Reading a file to list it never runs it.
 Only trust code you would run yourself.
 
@@ -277,7 +323,7 @@ Only trust code you would run yourself.
 | --- | --- |
 | `<project>/procedures/<name>.py` | the procedure (versioned with the project) |
 | `<project>/procedures/<name>.md`, `procedures/templates/` | its report templates |
-| `<project>/procedures/instances.json` | the instances: name, params, heading, doc, window, bindings |
+| `<project>/procedures/instances.json` | the instances: id, name, template ID and file, params, heading, doc, watch window, sink bindings |
 | `<project>/procedures/local.json` | per machine, not in git: enabled switches and the run log |
 | `<project>/reports/procedures/<instance>/<event>/` | charts and saved files of each run (overwritten on re-run) |
 | `~/.config/ferrodac/procedures/` | your procedure library and `trusted.json` |
