@@ -171,10 +171,6 @@
   "LocalApiServer._audit#0",
   "LocalApiServer._root#0"
  ],
- "ferrodac/net/projects.py": [
-  "HubProjectSync._replay#0",
-  "HubProjectSync._send_one#0"
- ],
  "ferrodac/net/prompts.py": [
   "HubPromptWatch._report#0",
   "HubPromptWatch._respond#0"

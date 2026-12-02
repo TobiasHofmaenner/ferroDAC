@@ -91,10 +91,6 @@
   "BLE001": 1,
   "S110": 1
  },
- "ferrodac/net/projects.py": {
-  "BLE001": 2,
-  "S110": 1
- },
  "ferrodac/net/prompts.py": {
   "BLE001": 1
  },
