@@ -47,6 +47,8 @@ class _FakePanel:
     def set_window_curve(self, key, x, y, keep_newer=False):
         self.drawn[key] = len(x)
         self.drawn_y[key] = np.asarray(y, dtype="f8")
+        self.keep = getattr(self, "keep", {})
+        self.keep[key] = keep_newer
 
 
 class _FakePlayback:
@@ -379,7 +381,9 @@ def test_zoom_requeries_owned_curves_and_discards_stale_results():
                    reads=lambda: reads, time_context=lambda: tc,
                    replay=lambda: _FakeReplay())
     cf.on_chart_zoom(panel, BASE + 10, BASE + 20)
-    assert reads.pending == []                  # LIVE → zoom is a no-op
+    assert [p[0] for p in reads.pending] == ["dev/a"]   # LIVE → re-queried UN-OWNED
+    assert panel._query_owned == set()                  # (2026-12-02; was a no-op)
+    reads.pending.clear()
 
     tc.park(BASE + 150)
     cf.reconcile(force=True)                    # parked → dev/a owned; the window
@@ -950,3 +954,118 @@ def test_value_display_time_guard_resets(qapp):
         p.add_source("dev/a", src)
         p.feed([Reading("dev", "a", BASE + 1, 2.0)])
     assert shown() == (2.0, 2.0)
+
+
+# -- hub-only curves in the parked draw (coarse zoom on a hub viewer, 2026-12-02) ------
+
+class _RemoteTier:
+    """A hub-like tier: coverage() but no has(), a windowed query(). Holds one series."""
+
+    def __init__(self, series, t, v):
+        self.series, self.t, self.v = series, np.asarray(t, "f8"), np.asarray(v, "f8")
+        self.queries = []
+
+    def coverage(self, series):
+        return [(float(self.t[0]), float(self.t[-1]))] if series == self.series else []
+
+    def query(self, series, t0, t1, max_points=2000):
+        self.queries.append((series, t0, t1, max_points))
+        if series != self.series:
+            return np.array([]), np.array([])
+        m = (self.t >= t0) & (self.t <= t1)
+        return self.t[m], self.v[m]
+
+    def read_raw(self, series, t0, t1):
+        return self.query(series, t0, t1)[:2]
+
+
+def test_parked_draw_owns_and_draws_hub_only_curves_and_zoom_requeries_them():
+    """A curve held only by the hub tier was left out of the parked draw (a
+    local-only presence filter from the synchronous days), so a park never redrew
+    it and a zoom never re-resolved it: the chart kept magnifying the route-time
+    envelope. The draw is async and hub-capable, so the hub-only curve is owned,
+    queried over the parked window at pixel budget, and re-queried on zoom."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    t = BASE + np.arange(3000) * 0.1
+    st.append("dev/a", t, np.sin(t), epoch="e0")
+    st.finalize_rollups("dev/a")
+    remote = _RemoteTier("hub/b", t, np.cos(t))
+    resolver = Resolver([st])
+    resolver.set_remote(remote)
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FakePanel()
+    panel.curve_keys = lambda: ["dev/a", "hub/b", "derived/x"]
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    cf._is_derived = lambda k: k.startswith("derived/")      # what attach() wires in the app
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)
+    assert tc.mode is Mode.PARKED
+    assert panel._query_owned == {"dev/a", "hub/b"}          # derived/x stays on the feed
+    pend = {p[0]: p for p in reads.pending}
+    assert set(pend) == {"dev/a", "hub/b"}
+    series, t0, t1, mp, on_result = pend["hub/b"]
+    assert (t0, t1) == tuple(tc.window) and mp == 1600       # 2 × the 800 px plot
+    on_result(resolver.query(series, t0, t1, mp))            # the pool's answer lands
+    assert panel.drawn["hub/b"] > 100                         # drawn, from the hub tier
+    assert remote.queries and remote.queries[-1][0] == "hub/b"
+    # a manual zoom re-queries the hub-only curve at the visible sub-window
+    reads.pending.clear()
+    cf.on_chart_zoom(panel, BASE + 120, BASE + 130)
+    zoomed = [p for p in reads.pending if p[0] == "hub/b"]
+    assert zoomed and zoomed[0][1:4] == (BASE + 120, BASE + 130, 1600)
+    # and nothing is known about a key no tier holds: it is owned, asked, and draws empty
+    panel.curve_keys = lambda: ["nobody/here"]
+    reads.pending.clear()
+    cf.reconcile(force=True)
+    (series, t0, t1, mp, on_result), = [p for p in reads.pending if p[0] == "nobody/here"]
+    on_result(resolver.query(series, t0, t1, mp))
+    assert panel.drawn["nobody/here"] == 0
+
+
+def test_live_zoom_into_the_past_requeries_under_the_live_tail():
+    """LIVE used to ignore a manual zoom: a zoom into an old stretch of a long grow window
+    kept magnifying the route-time envelope (minutes per point). Now the visible range is
+    re-queried for every stored curve (local or hub-only), clipped to the live edge, and
+    drawn un-owned under the live tail; a parked chart's owned path is unchanged."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    t = BASE + np.arange(3000) * 0.1
+    st.append("dev/a", t, np.sin(t), epoch="e0")
+    st.finalize_rollups("dev/a")
+    remote = _RemoteTier("hub/b", t, np.cos(t))
+    resolver = Resolver([st])
+    resolver.set_remote(remote)
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FakePanel()
+    panel.curve_keys = lambda: ["dev/a", "hub/b", "derived/x"]
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    cf._is_derived = lambda k: k.startswith("derived/")
+    assert tc.mode is Mode.LIVE and tc.following
+    cf.on_chart_zoom(panel, BASE + 120, BASE + 130)          # zoomed into the past
+    pend = {p[0]: p for p in reads.pending}
+    assert set(pend) == {"dev/a", "hub/b"}                    # derived/x: feed path
+    assert pend["hub/b"][1:4] == (BASE + 120, BASE + 130, 1600)
+    assert panel._query_owned == set()                        # LIVE: nothing owned
+    for key in ("dev/a", "hub/b"):
+        series, t0, t1, mp, on_result = pend[key]
+        on_result(resolver.query(series, t0, t1, mp))
+        assert panel.drawn[key] > 50 and panel.keep[key] is True   # under the tail
+    # a range past the live edge is clipped to it
+    reads.pending.clear()
+    cf.on_chart_zoom(panel, BASE + 250, BASE + 400)
+    assert {p[1:3] for p in reads.pending} == {(BASE + 250, BASE + 300)}
+    # a result that lands after the chart was parked (owner redraws) is dropped
+    reads.pending.clear()
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)
+    series, t0, t1, mp, on_result = [p for p in reads.pending if p[0] == "dev/a"][0]
+    panel.set_query_owned({"dev/a"})                          # parked meanwhile
+    panel.drawn.clear()
+    on_result(resolver.query(series, t0, t1, mp))
+    assert "dev/a" not in panel.drawn

@@ -93,6 +93,11 @@ class Resolver:
             tiers.append(self._remote)
         self.tiers = tiers
 
+    @property
+    def remote(self):
+        """The hub tier, or None when no hub is attached."""
+        return self._remote
+
     def set_remote(self, tier) -> None:
         """Attach the hub as the FARTHEST tier (local RAM/store/prefetch win on
         overlap; the hub fills history we lack locally). Replaces any prior remote."""
