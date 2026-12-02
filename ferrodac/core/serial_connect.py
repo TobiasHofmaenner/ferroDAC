@@ -18,11 +18,18 @@ so discovery and activation are equally hardened.
 ``read_line`` is the line read every line-oriented driver (TPG 256 A, QMS 200, Keithley 6221,
 LSA3.1) uses for a reply: pyserial's ``read_until`` returns whatever arrived when its timeout
 fires, terminator or not, so a line cut mid-transfer would otherwise parse as a value
-('0,1.2345E-0' → 1.2345 mbar). It raises ``TruncatedLine`` for such a fragment instead. Qt-free.
+('0,1.2345E-0' → 1.2345 mbar). It raises ``TruncatedLine`` for such a fragment instead.
+
+``port_busy`` tells "something else holds this port" (Windows: Access is denied; POSIX:
+EACCES / EBUSY / a failed exclusive lock) apart from "there is no such port" or a protocol
+failure: a busy port is retried (discovery's next pass, the manager's connect backoff), never
+cached as "not my instrument". ``PortBusy`` is what the arbiter raises when a port stays
+claimed (core.serial_arbiter). Qt-free.
 """
 
 from __future__ import annotations
 
+import errno
 import sys
 import time
 
@@ -37,6 +44,60 @@ class TruncatedLine(Exception):
     def __init__(self, fragment: bytes):
         super().__init__(f"truncated line (no terminator): {fragment!r}")
         self.fragment = fragment
+
+
+class PortBusy(OSError):
+    """A serial port is held by someone else: claimed in the shared arbiter by a discovery
+    probe or another device (core.serial_arbiter), or opened by another program. errno is
+    EBUSY, so ``port_busy`` says True and the caller retries rather than giving up."""
+
+    def __init__(self, port: str, detail: str = ""):
+        super().__init__(f"{port} is in use" + (f" ({detail})" if detail else ""))
+        self.errno = errno.EBUSY
+        self.port = port
+
+
+# The open errors that mean "someone holds the port", by errno: EACCES is what a Windows
+# "Access is denied" maps to (and a POSIX permission problem, which the same retry covers
+# harmlessly); EBUSY a POSIX "Device or resource busy"; EAGAIN/EWOULDBLOCK a failed flock.
+_BUSY_ERRNOS = frozenset({errno.EACCES, errno.EBUSY, errno.EAGAIN, errno.EWOULDBLOCK})
+_GONE_ERRNOS = frozenset({errno.ENOENT, errno.ENODEV, errno.ENXIO})
+# The texts that say the same when there is no errno. pyserial's Windows open raises
+# SerialException("could not open port 'COM3': PermissionError(13, 'Access is denied.',
+# None, 5)") with errno None, and the 'Access is denied.' part is translated on a
+# non-English Windows, so the exception's class name is matched, not the message.
+_BUSY_TEXTS = ("PermissionError(", "Could not exclusively lock", "in use")
+_GONE_TEXTS = ("FileNotFoundError(", "No such file", "no such port")
+
+
+def port_busy(exc: BaseException) -> bool:
+    """True when ``exc`` (an open or a claim that failed) means the port is held by
+    someone else, now: a PermissionError, errno EACCES / EBUSY / EAGAIN, pyserial's
+    Windows "could not open port ...: PermissionError(13, ...)" in any language, a
+    failed exclusive lock, an "... is in use" (PortBusy). False for a port that does not
+    exist (FileNotFoundError, ENOENT, "could not open port ...: FileNotFoundError(...)")
+    and for anything else. An exception raised ``from`` another is judged by that cause
+    too (an Edwards TransportBusy from a USB EBUSY)."""
+    seen = 0
+    cur: "BaseException | None" = exc
+    while cur is not None and seen < 4:
+        seen += 1
+        if isinstance(cur, FileNotFoundError):
+            return False
+        if isinstance(cur, PermissionError):
+            return True
+        code = getattr(cur, "errno", None)
+        if code in _GONE_ERRNOS:
+            return False
+        if code in _BUSY_ERRNOS:
+            return True
+        text = str(cur)
+        if any(t in text for t in _GONE_TEXTS):
+            return False
+        if any(t in text for t in _BUSY_TEXTS):
+            return True
+        cur = cur.__cause__
+    return False
 
 
 def read_line(ser, term: bytes, *, also=(), settle: float = 0.05) -> bytes:
