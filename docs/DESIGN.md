@@ -1542,6 +1542,13 @@ per-instance settings** with the file's constants as defaults.
   and targeted tags always fire**: they are the operator's intent, however old the
   time they point at. Adding or enabling an instance never scans history; *Run over
   window…* and **Build report** do, explicitly.
+- **The project lens bounds tags.** A run of a project's instance sees only that
+  project's tags, by the Events-lens rule (`triggers.in_project`): an unfiled tag
+  belongs to every project, a filed one (`projects` or `project:` refs) only to the
+  projects it names, and a tag aimed at an instance belongs wherever it runs. The
+  runner applies it in the live tag dispatch, in the Build report / *Run over
+  window…* replay and in `ctx.tags` / `wait_for_tag`, so a parallel chamber's tags in
+  an overlapping span never fire here nor write into this project's report.
 - **Build report** needs no special handler: for every enabled instance it replays
   the window through the same trigger logic — matching tags for `on_tag`, the state
   machine over `read_raw` for `on_threshold`, `on_event` over the merged stream — then

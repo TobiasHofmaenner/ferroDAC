@@ -61,6 +61,18 @@ def targets(tag) -> set:
     return set(refs_of(tag, REF_PROCEDURE))
 
 
+def in_project(tag, project_id: str) -> bool:
+    """The Events-lens rule for a run of ``project_id``: an unfiled tag belongs to
+    every project, a filed one (``Marker.projects`` or ``project:`` refs) only to
+    the projects it names, and a tag aimed at an instance (``procedure:`` refs)
+    belongs wherever that instance runs. A parallel chamber's tags in an
+    overlapping span therefore never fire, nor show in ``ctx.tags``, here."""
+    if not project_id:
+        return True
+    projects = refs_of(tag, REF_PROJECT)
+    return not projects or project_id in projects or bool(targets(tag))
+
+
 def is_own(instance_id: str, tag) -> bool:
     return (getattr(tag, "origin_kind", "") == ORIGIN_PROCEDURE
             and getattr(tag, "origin_id", "") == instance_id)

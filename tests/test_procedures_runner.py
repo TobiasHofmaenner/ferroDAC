@@ -503,3 +503,46 @@ def test_build_report_replays_the_window(rig):
     rid = runner.resolve_edited("A", "A:w1", True)
     assert rid and runner.wait_run(rid, timeout=5)[0].block == docsection.REPLACED
     assert "(ok!)" not in open(readme, encoding="utf-8").read()
+
+
+CTXTAGS = '''\
+ID = "lens"
+from ferrodac.procedures import on_tag
+import procedures_fakes as F
+
+@on_tag(kind="probe")
+def run(ctx, ev):
+    F.CALLS.append(("tag", ev.id, sorted(m.id for m in ctx.tags("probe"))))
+'''
+
+
+def test_other_projects_tags_never_fire_or_show(rig):
+    """A parallel chamber's tag filed under another project, inside an overlapping
+    span, neither fires (live, Build report) nor shows in ctx.tags; unfiled tags,
+    tags filed here and tags aimed at the instance do."""
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "lens.py", CTXTAGS)
+    tags = [make_tag("mine", T0 + 1, "probe", projects=["proj1"]),
+            make_tag("free", T0 + 2, "probe"),
+            make_tag("theirs", T0 + 3, "probe", projects=["projB"]),
+            make_tag("ref-theirs", T0 + 4, "probe", refs=["project:projB"]),
+            make_tag("aimed", T0 + 5, "probe", projects=["projB"], refs=["procedure:A"])]
+    start(runner, [spec(proj, path, bindings={})], enable=["A"])
+    for m in tags:
+        feed(runner, m)
+    assert [c[1] for c in calls()] == ["mine", "free", "aimed"]
+    assert calls()[-1][2] == ["aimed", "free", "mine"]               # ctx.tags: this lens
+    F.CALLS.clear()
+    for m in tags:
+        svc.put_tag(m)
+    svc.clock.set(T0 + 1000)
+    # a second instance that never saw them live: Build report finds the same set
+    # (the aimed tag is A's, so B gets only the two that belong to this project)
+    start(runner, [spec(proj, path, bindings={}), spec(proj, path, "B", bindings={})],
+          enable=["B"])
+    out = runner.build_report((T0, T0 + 100), timeout=10)
+    assert sorted(o.event_id for o in out if o.instance_id == "A") == ["aimed", "free",
+                                                                       "mine"]
+    assert sorted(o.event_id for o in out if o.instance_id == "B" and o.status == "done") \
+        == ["free", "mine"]
+    assert sorted(c[1] for c in calls()) == ["free", "mine"]

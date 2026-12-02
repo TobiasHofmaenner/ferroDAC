@@ -53,8 +53,8 @@ from .events import (PredicateEvent, ReadingEvent, SpanEvent, TagEvent, Threshol
                      event_from_dict, event_to_dict)
 from .templates import duration
 from .triggers import (REF_PROCEDURE, EdgeDetector, PredicateView, ThresholdDetector,
-                       dedupe_key, in_window, is_own, resolve_window, tag_fires,
-                       tag_matches, targets, window_closed)
+                       dedupe_key, in_project, in_window, is_own, resolve_window,
+                       tag_fires, tag_matches, targets, window_closed)
 
 log = logging.getLogger("ferrodac.procedures")
 _T = TypeVar("_T")
@@ -775,7 +775,8 @@ class ProcedureRunner:
             return
         for inst in list(self._insts.values()):
             window = self._window(inst)
-            if not tag_fires(inst.spec.id, m, local=local, window=window):
+            if not in_project(m, inst.spec.project_id) or \
+                    not tag_fires(inst.spec.id, m, local=local, window=window):
                 continue
             names = [n for n, trig in inst.tag_trigs if tag_matches(trig, m)]
             ev = TagEvent(tag=m, local=local, targeted=bool(targets(m)))
@@ -1063,7 +1064,9 @@ class ProcedureRunner:
                        event=event, params=self._params(spec, meta), sinks=sinks,
                        template_path=spec.template_path,
                        heading=spec.heading or meta.heading, doc=spec.doc or meta.doc,
-                       cancel=cancel, window_end=window_end, tag_source=self._tags.query,
+                       cancel=cancel, window_end=window_end,
+                       tag_source=lambda k, a, b: [m for m in self._tags.query(k, a, b)
+                                                   if in_project(m, spec.project_id)],
                        status_cb=lambda msg: self._set_status_text(spec.id, msg),
                        procedure_title=meta.title)
 
@@ -1278,8 +1281,9 @@ class ProcedureRunner:
                 if isinstance(trig, (TagTrigger, RecordingTrigger)):
                     kind = trig.kind if isinstance(trig, TagTrigger) else "recording"
                     for tag in self._s.list_tags(kind, t0, t1):
-                        if tag_matches(trig, tag) and tag_fires(spec.id, tag, local=True,
-                                                                window=window, replay=True):
+                        if tag_matches(trig, tag) and in_project(tag, spec.project_id) \
+                                and tag_fires(spec.id, tag, local=True, window=window,
+                                              replay=True):
                             add(TagEvent(tag=tag, local=True, targeted=bool(targets(tag))),
                                 h.name)
                 elif isinstance(trig, ThresholdTrigger):
@@ -1296,8 +1300,8 @@ class ProcedureRunner:
             stream: list = []
             seq = 0
             for tag in self._s.list_tags(None, t0, t1):
-                if is_own(spec.id, tag) or not tag_fires(spec.id, tag, local=True,
-                                                         window=window, replay=True):
+                if is_own(spec.id, tag) or not in_project(tag, spec.project_id) or \
+                        not tag_fires(spec.id, tag, local=True, window=window, replay=True):
                     continue
                 stream.append((float(tag.t), 0, seq,
                                TagEvent(tag=tag, local=True, targeted=bool(targets(tag)))))

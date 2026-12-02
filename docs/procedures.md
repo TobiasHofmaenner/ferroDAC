@@ -173,6 +173,10 @@ set yourself, and tags aimed at the instance, always fire**, whatever time they 
 at. Enabling an instance never scans history; *Run over window…* and **Build
 report** do, explicitly.
 
+Tags filed under **another project** never trigger an instance here (nor show in
+`ctx.tags`), even when that project's campaign overlaps this one: a procedure sees
+its own project's tags, unfiled tags and tags aimed at it.
+
 ### Enabled, per machine
 
 The active switch is stored per machine in `<project>/procedures/local.json` (kept out
