@@ -121,3 +121,51 @@ def test_legacy_dict_through_the_wire():
     from ferrodac.net import convert
     m = marker_from_dict({"id": "a", "t": 1.0, "label": "old", "projects": ["p"]})
     assert convert.tag_from_proto(convert.tag_to_proto(m)) == m
+
+
+# -- MarkerModel: refs on add, the one stamping rule, the sample axis ----------
+def _model():
+    pytest.importorskip("qtpy")
+    from ferrodac.core.markers import MarkerModel
+    return MarkerModel()
+
+
+def test_add_takes_refs_and_files_project_refs_under_projects(qapp):
+    m = _model()
+    m.default_projects = ["p0"]
+    t = m.get(m.add(1.0, "x", refs=["sample:s1", "project:p1", "procedure:i"]))
+    assert t.projects == ["p0", "p1"] and t.refs == ["sample:s1", "procedure:i"]
+
+
+def test_add_and_device_tags_are_stamped_with_the_covering_sample(qapp):
+    m = _model()
+    m.default_projects = ["p0"]
+    m.set_sample_resolver(lambda t: "s1" if 10 <= t < 20 else None)
+    inside = m.get(m.add(15.0, "in"))
+    outside = m.get(m.add(25.0, "out"))
+    assert inside.refs == ["sample:s1"] and outside.refs == []
+    own = m.get(m.add(15.0, "own", refs=["sample:s9"]))
+    assert own.refs == ["sample:s9"]                 # an explicit sample ref wins
+    dev = Marker("d1", 12.0, origin_kind="device", origin_id="lsc")
+    assert m.upsert_local(dev)
+    d = m.get("d1")
+    assert d.refs == ["sample:s1"] and d.projects == []   # device filing unchanged
+    # a peer's tag is never stamped (it is theirs as sent)
+    assert m.upsert(Marker("r1", 12.0, version=1))
+    assert m.get("r1").refs == []
+    m.set_sample_resolver(None)
+    assert m.get(m.add(15.0, "off")).refs == []
+
+
+def test_any_hidden_sample_hides_the_tag(qapp):
+    m = _model()
+    both = m.add(1.0, "both", refs=["sample:a", "sample:b"])
+    only_a = m.add(2.0, "a", refs=["sample:a"])
+    none = m.add(3.0, "none")
+    assert m.sample_ids() == ["a", "b"]
+    m.set_group_hidden("sample:b")
+    assert m.hidden_reason(m.get(both)) == "sample:b"
+    assert m.hidden_reason(m.get(only_a)) is None
+    m.set_group_hidden("sample:(none)")
+    assert m.hidden_reason(m.get(none)) == "sample:(none)"
+    assert m.group_counts("sample") == {"a": 2, "b": 1, "(none)": 1}
