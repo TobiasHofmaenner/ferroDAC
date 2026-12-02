@@ -99,7 +99,10 @@ library*.
   lists the templates grouped *In this project* / *Your library* / *Built in* with
   their docstrings, imports a file from anywhere and opens the project's
   `procedures/` folder. **Build report** replays the campaign span through every
-  switched-on instance and lists what each run did.
+  switched-on instance: it runs every trigger that has no finished run yet (new,
+  failed or interrupted ones), lists the rest as skipped, and lists what each run
+  did. To recompute everything — after changing ⚙ params, say — use *Run over
+  window…*.
 - **Routing.** A procedure's sinks appear in the Sources panel's routing menu like
   a chart's ("Chamber A · Chamber pressure"); they take stored sources only (device
   channels and manual inputs — not processor outputs, which are never stored). The
@@ -196,10 +199,13 @@ Every automatic event runs once per instance. The run log keys a run by
 `(instance, event id, event time, end time)`:
 
 - **moving** a trigger tag runs it again and replaces its report block and result
-  tags (they have fixed ids);
+  tags (they have fixed ids); moving it back runs it once more;
 - **deleting** a trigger tag marks its block and results *orphaned* on the card;
 - *Run again* and targeted manual runs always run;
-- a run that was in progress when the app closed shows as *interrupted*.
+- a run that was in progress when the app closed, or when you switched the
+  instance off or removed it, shows as *interrupted*;
+- only a run that **finished** counts: a failed or interrupted run runs again the
+  next time its trigger fires and on **Build report**.
 
 One run per instance at a time; later firings queue ("queued" on the card).
 

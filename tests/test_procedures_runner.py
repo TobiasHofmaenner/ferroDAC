@@ -137,6 +137,73 @@ def test_tag_runs_once_moved_reruns_deleted_orphans(rig):
     assert all(r.get("orphaned") for r in runlog(proj)["runs"].values())
 
 
+def test_moving_a_tag_back_runs_it_again(rig):
+    """T0 -> T0+30 -> T0: the latest run of the event was at T0+30, so the move back
+    is a new measurement again and the block shows T0 (not the stale T0+30)."""
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    for t in (T0, T0 + 30, T0):
+        feed(runner, make_tag("t1", t, "probe"))
+    assert [c[3] for c in calls()] == [T0, T0 + 30, T0]
+    doc = open(os.path.join(proj, "README.md"), encoding="utf-8").read()
+    assert f"probe t1 at {T0}\n" in doc and f"at {T0 + 30}" not in doc
+    assert [m.t for m in svc.results()] == [T0]
+    svc.put_tag(make_tag("t1", T0, "probe"))
+    svc.clock.set(T0 + 1000)
+    out = runner.build_report((T0 - 10, T0 + 100), timeout=10)       # current position: done
+    assert [(o.event_id, o.status) for o in out if o.event_id == "t1"] == [("t1", "skipped")]
+
+
+def test_interrupted_runs_are_visible_and_run_again(rig):
+    """Disable mid-run: the run is 'interrupted' (not a silent 'cancelled'), the
+    card says so, and the next firing of the same event and Build report run it."""
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("i1", T0, "probe"), True)
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    runner.set_enabled("A", False)
+    assert runner.wait_idle()
+    assert [r["status"] for r in runlog(proj)["runs"].values()] == ["interrupted"]
+    runner.set_enabled("A", True)
+    assert runner.wait_idle()
+    assert runner.state("A").status == Status.INTERRUPTED
+    F.GATES["A"].set()
+    feed(runner, make_tag("i1", T0, "probe", label="edited"))       # same event fires again
+    assert len(calls()) == 2 and runner.state("A").status == Status.OK
+    # a restart after an interrupted run: the card shows it, Build report runs it
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("i2", T0 + 1, "probe"), True)
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    runner.set_enabled("A", False)
+    assert runner.wait_idle()
+    F.GATES["A"].set()
+    r2 = ProcedureRunner(svc, clock=svc.clock)
+    try:
+        start(r2, [spec(proj, path)], enable=["A"])
+        assert r2.state("A").status == Status.INTERRUPTED
+        svc.put_tag(make_tag("i2", T0 + 1, "probe"))
+        svc.clock.set(T0 + 1000)
+        out = r2.build_report((T0 - 10, T0 + 100), timeout=10)
+        assert {o.event_id: o.status for o in out}["i2"] == "done"
+    finally:
+        r2.shutdown()
+
+
+def test_build_report_reruns_a_failed_event_once_fixed(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "broken.py", BROKEN)
+    start(runner, [spec(proj, path, bindings={})], enable=["A"])
+    feed(runner, make_tag("f1", T0, "broken", label="fail"))
+    assert runner.state("A").status == Status.ERROR
+    write_proc(proj, "broken.py", BROKEN.replace('raise KeyError("missing thing")', 'pass'))
+    svc.put_tag(make_tag("f1", T0, "broken", label="fail"))
+    svc.clock.set(T0 + 1000)
+    out = runner.build_report((T0 - 10, T0 + 100), timeout=10)
+    assert [(o.event_id, o.status) for o in out] == [("f1", "done")]
+    assert runner.wait_idle() and runner.state("A").status == Status.OK
+
+
 def test_enabled_is_per_machine_and_persisted(rig, tmp_path):
     proj, svc, runner, path = rig
     start(runner, [spec(proj, path)])
@@ -211,7 +278,7 @@ def test_queue_and_cancel(rig):
     runner.set_enabled("A", False)                                   # cancels the run
     assert runner.wait_idle()
     recs = runlog(proj)["runs"]
-    assert [r["status"] for r in recs.values() if r["event"]["id"] == "q3"] == ["cancelled"]
+    assert [r["status"] for r in recs.values() if r["event"]["id"] == "q3"] == ["interrupted"]
 
 
 def test_interrupted_at_startup(tmp_path):

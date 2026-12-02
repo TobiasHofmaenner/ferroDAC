@@ -1563,12 +1563,17 @@ per-instance settings** with the file's constants as defaults.
   calls `on_span` handlers if any exist, and lists the blocks it wrote, skipped or
   found hand-edited.
 - **Dedupe and the run log.** Each automatic event runs once per instance, keyed by
-  `(instance, event id, event time, t_end)` in the per-machine run log: a *moved*
-  trigger tag therefore re-runs and replaces the same block; a deleted trigger tag
-  marks its block and results *orphaned* on the card. Targeted tags and *Run again*
-  bypass dedupe. Run states are `started → done | failed | cancelled | interrupted`,
-  written atomically under a lock; at startup every `started` entry becomes
-  `interrupted` and the card offers *Run again*. One run per (instance, event) at a
+  `(instance, event id, event time, t_end)` in the per-machine run log. An event
+  counts as run when the **latest** run for `(instance, event id)` has that key and
+  finished `done`: a *moved* trigger tag therefore re-runs and replaces the same
+  block, moving it back re-runs it again (the block never keeps the intermediate
+  position), and a `failed`, `cancelled` or `interrupted` run runs again on the next
+  firing and on Build report. A deleted trigger tag marks its block and results
+  *orphaned* on the card. Targeted tags and *Run again* bypass dedupe. Run states are
+  `started → done | failed | cancelled | interrupted`, written atomically under a
+  lock; a run cancelled by disable, remove, a project switch or app close is
+  `interrupted` (shown on the card, never a silent `cancelled`), and at startup every
+  `started` entry becomes `interrupted` and the card offers *Run again*. One run per (instance, event) at a
   time; further firings queue and the card says "queued". Triggers matched while an
   instance is disabled are counted ("N skipped while inactive", each with a run
   button), never silently lost.

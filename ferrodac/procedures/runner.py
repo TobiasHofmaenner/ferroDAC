@@ -17,10 +17,14 @@ Threads, and who owns what:
 Per-machine state lives in ``<project>/procedures/local.json`` (``RunLog``):
 ``enabled`` per instance (so a cloned project arrives disabled) and the run log
 keyed ``(instance, event id, event time, t_end)``. An automatic event runs once per
-instance; a moved trigger tag has a new key and runs again (replacing its block
-and updating its result tags, whose ids are deterministic); a deleted trigger tag
-marks its runs orphaned. ``Run again`` and targeted manual runs bypass the dedupe.
-At load every ``started`` entry becomes ``interrupted``.
+instance: it counts as run when the LATEST run for ``(instance, event id)`` has
+its key and finished ``done``. A moved trigger tag therefore runs again (replacing
+its block and updating its result tags, whose ids are deterministic), and moving
+it back runs it once more; a failed, cancelled or interrupted run runs again on
+the next firing and on Build report. A deleted trigger tag marks its runs
+orphaned. ``Run again`` and targeted manual runs bypass the dedupe. A run
+cancelled by disable, remove, a project switch or shutdown is ``interrupted``; at
+load every ``started`` entry becomes ``interrupted`` too.
 """
 
 from __future__ import annotations
@@ -141,7 +145,7 @@ class RunOutcome:
     run_key: str
     event_id: str
     event_t: float
-    status: str                     # done | failed | cancelled | skipped
+    status: str                     # done | failed | cancelled | interrupted | skipped
     result: "str | None" = None     # ok | warning | error
     block: "str | None" = None      # the last block's action (docsection outcomes, not_placed)
     blocks: list = field(default_factory=list)
@@ -167,7 +171,20 @@ class RunLog:
         self.path = os.path.join(project_path, "procedures", LOCAL_FILE)
         self._lock = threading.Lock()
         self._data: dict = {"enabled": {}, "enabled_at": {}, "runs": {}, "errors": {}}
+        self._latest: dict = {}            # (instance, event id) -> newest run key
         self._load()
+        self._index()
+
+    def _index(self) -> None:
+        best: dict = {}
+        for k, r in self._data["runs"].items():
+            if not isinstance(r, dict):
+                continue
+            ident = (r.get("instance"), (r.get("event") or {}).get("id"))
+            started = float(r.get("started") or 0.0)
+            if ident not in best or started >= best[ident][0]:
+                best[ident] = (started, k)
+        self._latest = {ident: k for ident, (_t, k) in best.items()}
 
     def _load(self) -> None:
         try:
@@ -225,6 +242,21 @@ class RunLog:
         with self._lock:
             return key in self._data["runs"]
 
+    def latest_key(self, pid: str, event_id: str) -> "str | None":
+        """The key of the newest run of ``event_id`` by ``pid`` (None: never run)."""
+        with self._lock:
+            return self._latest.get((pid, event_id))
+
+    def has_completed(self, pid: str, event_id: str, key: str) -> bool:
+        """The dedupe test: the newest run of ``(pid, event_id)`` is ``key`` and it
+        finished ``done``. A moved-back tag (an older key) and a failed, cancelled
+        or interrupted run are not completed, so they run again."""
+        with self._lock:
+            if self._latest.get((pid, event_id)) != key:
+                return False
+            rec = self._data["runs"].get(key)
+            return isinstance(rec, dict) and rec.get("status") == "done"
+
     def get(self, key: str) -> "dict | None":
         with self._lock:
             rec = self._data["runs"].get(key)
@@ -233,6 +265,7 @@ class RunLog:
     def start(self, key: str, rec: dict) -> None:
         with self._lock:
             self._data["runs"][key] = dict(rec)
+            self._latest[(rec.get("instance"), (rec.get("event") or {}).get("id"))] = key
             self._save()
 
     def finish(self, key: str, **fields) -> None:
@@ -349,6 +382,7 @@ class _Job:
     create_tag: "dict | None" = None
     block: "dict | None" = None
     run_key: str = ""
+    cancel_reason: str = ""         # set when disable/remove/switch/shutdown cancels it
     done: threading.Event = field(default_factory=threading.Event)
     outcomes: list = field(default_factory=list)
 
@@ -597,8 +631,7 @@ class ProcedureRunner:
         self._closing = True
         for inst in list(self._insts.values()):
             inst.queue.clear()
-            if inst.cancel is not None:
-                inst.cancel.set()
+            self._cancel_current(inst, "shutdown")
         end = time.monotonic() + timeout
         for th in list(self._threads):
             th.join(max(0.0, end - time.monotonic()))
@@ -655,8 +688,7 @@ class ProcedureRunner:
         if inst is None:
             return
         inst.queue.clear()
-        if inst.cancel is not None:
-            inst.cancel.set()
+        self._cancel_current(inst, "removed")
         self._rebuild_key_map()
         with self._state_lock:
             self._states.pop(pid, None)
@@ -675,10 +707,19 @@ class ProcedureRunner:
         else:
             inst.disabled_reason = reason
             inst.queue.clear()
-            if inst.cancel is not None:
-                inst.cancel.set()
+            self._cancel_current(inst, "disabled")
         self._arm(inst)
         self._publish(inst)
+
+    @staticmethod
+    def _cancel_current(inst: _Inst, reason: str) -> None:
+        """Cancel the instance's running job; its run is recorded ``interrupted``
+        (not a result: the event runs again on its next firing and on Build
+        report)."""
+        if inst.current is not None and not inst.current.cancel_reason:
+            inst.current.cancel_reason = reason
+        if inst.cancel is not None:
+            inst.cancel.set()
 
     def _set_bindings(self, pid: str, mapping: dict) -> None:
         inst = self._insts.get(pid)
@@ -887,7 +928,8 @@ class ProcedureRunner:
 
     def _fire(self, inst: _Inst, ev, names) -> None:
         key = dedupe_key(inst.spec.id, ev)
-        if self._log(inst.spec.project_path).has(key) or self._in_flight(inst, key):
+        if self._log(inst.spec.project_path).has_completed(inst.spec.id, ev.id, key) \
+                or self._in_flight(inst, key):
             return
         if not inst.enabled:
             if key not in inst.skipped:
@@ -936,7 +978,10 @@ class ProcedureRunner:
         for oc in job.outcomes:
             if oc.status == "skipped":
                 continue
-            inst.last_result = {"result": oc.result, "status": oc.status,
+            result = oc.result
+            if oc.status in ("cancelled", "interrupted"):
+                result = "interrupted"                # visible, and runs again
+            inst.last_result = {"result": result, "status": oc.status,
                                 "t": float(self._clock()), "event_id": oc.event_id,
                                 "run_key": oc.run_key, "message": oc.error[-500:],
                                 "problems": list(oc.problems)}
@@ -1126,7 +1171,7 @@ class ProcedureRunner:
         oc = RunOutcome(instance_id=spec.id, name=spec.name, run_id=job.run_id, run_key=key,
                         event_id=event.id, event_t=float(event.t), status="failed",
                         result="error")
-        if not force and rl.has(key):
+        if not force and rl.has_completed(spec.id, event.id, key):
             prev = rl.get(key) or {}
             oc.status, oc.result = "skipped", prev.get("result")
             oc.blocks = list((prev.get("outputs") or {}).get("blocks") or [])
@@ -1157,7 +1202,10 @@ class ProcedureRunner:
                     self._timeout_result(ctx, e)
             oc.status, oc.result = "done", ("warning" if ctx.warned else "ok")
         except Cancelled:
-            oc.status, oc.result = "cancelled", None
+            if job.cancel_reason or self._closing:
+                oc.status, oc.result = "interrupted", "interrupted"
+            else:
+                oc.status, oc.result = "cancelled", None
         except Exception as e:
             log.warning("procedure %s failed on %s", spec.name, event.id, exc_info=True)
             error = traceback.format_exc() if not isinstance(e, ProcedureLoadError) \
@@ -1428,7 +1476,7 @@ def _detected_by(trig, ev: ThresholdEvent) -> bool:
 def _result_of(rec: dict) -> dict:
     status = rec.get("status")
     result = rec.get("result")
-    if status == "interrupted":
+    if status in ("interrupted", "cancelled"):
         result = "interrupted"
     return {"result": result, "status": status, "t": rec.get("ended") or rec.get("started"),
             "event_id": (rec.get("event") or {}).get("id"),
