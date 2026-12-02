@@ -169,3 +169,24 @@ def test_any_hidden_sample_hides_the_tag(qapp):
     m.set_group_hidden("sample:(none)")
     assert m.hidden_reason(m.get(none)) == "sample:(none)"
     assert m.group_counts("sample") == {"a": 2, "b": 1, "(none)": 1}
+
+
+def test_legacy_tags_json_loads_and_saves_with_refs(qapp, tmp_path):
+    """A tags.json written before refs (no "refs" keys) loads with refs=[] and the
+    next save writes the full list."""
+    import json
+
+    from ferrodac.core.recordkind import DurableJson
+    path = str(tmp_path / "tags.json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump([{"id": "a", "t": 1.0, "label": "old", "projects": ["p1"],
+                    "version": 2}], fh)
+    m = _model()
+    f = DurableJson(path, label="Tag catalog", noun="tag")
+    _v, status = f.load(lambda raw: (None, *m.from_list(raw)))
+    assert status.state == "clean"
+    assert m.get("a").projects == ["p1"] and m.get("a").refs == []
+    assert f.save(m.to_list())
+    with open(path, encoding="utf-8") as fh:
+        (d,) = json.load(fh)
+    assert d["refs"] == ["project:p1"] and d["projects"] == ["p1"]
