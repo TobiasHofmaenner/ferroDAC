@@ -19,11 +19,14 @@ from .contract import (Cancelled, ProcedureError, ProcedureLoadError, ProcedureM
 from .events import PredicateEvent, ReadingEvent, SpanEvent, TagEvent, ThresholdEvent
 from .loader import (TemplateInfo, copy_into_project, discover_templates,
                      library_differs)
+from .runner import (InstanceSpec, InstanceState, ProcedureRunner, RunLog, RunOutcome,
+                     Status)
 from .services import NOT_PLACED, PlotJob, Services
 
 __all__ = [
     "on_tag", "on_threshold", "on_recording", "on_event", "on_span",
     "Timeout", "Cancelled", "ProcedureError", "ProcedureLoadError",
+    "ProcedureRunner", "InstanceSpec", "InstanceState", "RunOutcome", "RunLog", "Status",
     "Context", "InstanceRef", "ProjectRef", "SinkHandle", "AssetPath",
     "Services", "PlotJob", "NOT_PLACED",
     "TagEvent", "ThresholdEvent", "ReadingEvent", "SpanEvent", "PredicateEvent",

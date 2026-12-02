@@ -1,0 +1,502 @@
+"""ProcedureRunner (DESIGN §18.4 "Triggers", "Runs"): dedupe and the per-machine run
+log, moved and deleted trigger tags, watch windows and targeting, the per-instance
+queue, cancel, interrupted-at-startup, skipped-while-inactive, predicates that fail,
+thresholds live, timeouts as results, code errors, trust, and Build report."""
+
+from __future__ import annotations
+
+import json
+import os
+import textwrap
+import threading
+
+import numpy as np
+import procedures_fakes as F
+import pytest
+from procedures_fakes import T0, FakeServices, make_tag, wait_for
+
+from ferrodac.procedures import contract, docsection
+from ferrodac.procedures.runner import InstanceSpec, ProcedureRunner, RunLog, Status
+
+KEY = "dev1/p"
+
+PROBE = '''\
+"""Probe procedure for the runner tests."""
+ID = "probe"
+TITLE = "Probe"
+HEADING = "Probes"
+SINKS = {"pressure": {"unit": "mbar", "label": "Pressure"}}
+PARAMS = {"threshold": 1.0}
+
+import procedures_fakes as F
+from ferrodac.procedures import on_tag, on_recording, on_span
+
+@on_tag(kind="probe")
+def run(ctx, ev):
+    F.CALLS.append(("tag", ctx.instance.id, ev.id, ev.t))
+    gate = F.GATES.get(ctx.instance.id)
+    if gate is not None:
+        while not gate.wait(0.01):
+            ctx.check()
+    ctx.report(text="probe {{ event.id }} at {{ event.t }}")
+    ctx.tag(ev.t, "probe result")
+
+@on_recording()
+def rec(ctx, ev):
+    F.CALLS.append(("rec", ctx.instance.id, ev.id, ev.t_end))
+
+@on_span()
+def window(ctx, ev):
+    F.CALLS.append(("span", ctx.instance.id, ev.t0, ev.t1))
+'''
+
+
+@pytest.fixture(autouse=True)
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "cfg"))
+    F.CALLS.clear()
+    F.GATES.clear()
+    yield
+    for g in F.GATES.values():
+        g.set()
+
+
+def write_proc(proj, name, text, trust=True):
+    path = os.path.join(proj, "procedures", name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(textwrap.dedent(text))
+    if trust:
+        contract.trust(path)
+    return path
+
+
+def spec(proj, path, pid="A", **kw):
+    base = dict(id=pid, name=f"Probe {pid}", template_path=path, template_id="probe",
+                bindings={"pressure": KEY}, project_id="proj1", project_path=proj,
+                project_span=(T0 - 1000, None), project_name="Proj")
+    base.update(kw)
+    return InstanceSpec(**base)
+
+
+@pytest.fixture
+def rig(tmp_path):
+    proj = str(tmp_path / "proj")
+    os.makedirs(proj)
+    svc = FakeServices()
+    path = write_proc(proj, "probe.py", PROBE)
+    runner = ProcedureRunner(svc, clock=svc.clock)
+    yield proj, svc, runner, path
+    runner.shutdown(timeout=2.0)
+
+
+def start(runner, specs, enable=()):
+    runner.set_instances(specs)
+    for pid in enable:
+        runner.set_enabled(pid, True)
+    assert runner.wait_idle()
+
+
+def feed(runner, tag, local=True, removed=False):
+    runner.feed_tag(tag, local, removed)
+    assert runner.wait_idle()
+
+
+def calls(kind="tag"):
+    return [c for c in F.CALLS if c[0] == kind]
+
+
+def runlog(proj):
+    with open(os.path.join(proj, "procedures", "local.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def test_tag_runs_once_moved_reruns_deleted_orphans(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    tag = make_tag("t1", T0, "probe")
+    feed(runner, tag)
+    assert len(calls()) == 1
+    feed(runner, make_tag("t1", T0, "probe", label="renamed"))      # label edit: no rerun
+    assert len(calls()) == 1
+    st = runner.state("A")
+    assert st.status == Status.OK and st.last_result["result"] == "ok"
+    results = svc.results()
+    assert len(results) == 1
+    doc = open(os.path.join(proj, "README.md"), encoding="utf-8").read()
+    assert "## Probes" in doc and f"probe t1 at {T0}" in doc
+    feed(runner, make_tag("t1", T0 + 30, "probe"))                  # moved: runs again
+    assert len(calls()) == 2
+    doc = open(os.path.join(proj, "README.md"), encoding="utf-8").read()
+    assert f"at {T0 + 30}" in doc and f"at {T0}\n" not in doc        # same block replaced
+    assert len(svc.results()) == 1 and svc.results()[0].t == T0 + 30  # same result tag
+    assert svc.commits and svc.commits[-1][0] == proj
+    feed(runner, make_tag("t1", T0 + 30, "probe", deleted=True), removed=True)
+    st = runner.state("A")
+    assert st.orphaned == ["t1"]
+    assert all(r.get("orphaned") for r in runlog(proj)["runs"].values())
+
+
+def test_enabled_is_per_machine_and_persisted(rig, tmp_path):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)])
+    assert runner.state("A").status == Status.DISABLED
+    runner.set_enabled("A", True)
+    assert runner.wait_idle()
+    assert runlog(proj)["enabled"] == {"A": True}
+    r2 = ProcedureRunner(svc, clock=svc.clock)
+    try:
+        start(r2, [spec(proj, path)])
+        assert r2.state("A").enabled
+    finally:
+        r2.shutdown()
+
+
+def test_windows_targeting_and_origins(rig):
+    proj, svc, runner, path = rig
+    win = {"t0": T0 + 100, "t1": T0 + 200}
+    start(runner, [spec(proj, path, "A", watch=win), spec(proj, path, "B", watch=win)],
+          enable=["A", "B"])
+    feed(runner, make_tag("dev-out", T0, "probe", origin_kind="device"))
+    assert calls() == []
+    feed(runner, make_tag("dev-in", T0 + 150, "probe", origin_kind="device"))
+    assert sorted(c[1] for c in calls()) == ["A", "B"]                # untargeted: both
+    feed(runner, make_tag("user-old", T0 - 5000, "probe"))           # user: always
+    assert len(calls()) == 4
+    feed(runner, make_tag("aimed", T0 - 5000, "probe", refs=["procedure:B"]))
+    assert [c[1] for c in calls()[4:]] == ["B"]                      # targeted: only B
+    feed(runner, make_tag("hub", T0 + 150, "probe"), local=False)    # hub arrival: never
+    assert len(calls()) == 5
+
+
+def test_run_now_is_targeted_and_bypasses_dedupe(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path, watch={"t0": T0, "t1": T0 + 10})], enable=["A"])
+    rid = runner.run_now("A", t=T0 - 99_999)                         # far outside the window
+    out = runner.wait_run(rid, timeout=5)
+    assert out is not None and out[0].status == "done"
+    trig = [m for m in svc.tags.values() if m.kind == "probe"]
+    assert len(trig) == 1 and trig[0].refs == ["procedure:A"] and trig[0].t == T0 - 99_999
+    # the app echoes the created tag back: deduped against the finished run
+    feed(runner, trig[0])
+    assert len(calls()) == 1
+    rid = runner.run_now("A", tag=trig[0])                           # Run again
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+    assert len(calls()) == 2
+    rid = runner.rerun("A", trig[0].id)
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+    assert len(calls()) == 3
+    with pytest.raises(contract.ProcedureError):
+        runner.run_now("nope", t=T0)
+
+
+def test_queue_and_cancel(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("q1", T0, "probe"), True)
+    runner.feed_tag(make_tag("q2", T0 + 1, "probe"), True)
+    assert wait_for(lambda: (runner.state("A") or None) is not None
+                    and runner.state("A").status == Status.RUNNING
+                    and runner.state("A").queued == 1)
+    F.GATES["A"].set()
+    assert runner.wait_idle()
+    assert [c[2] for c in calls()] == ["q1", "q2"]                   # one at a time, in order
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("q3", T0 + 2, "probe"), True)
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    runner.set_enabled("A", False)                                   # cancels the run
+    assert runner.wait_idle()
+    recs = runlog(proj)["runs"]
+    assert [r["status"] for r in recs.values() if r["event"]["id"] == "q3"] == ["cancelled"]
+
+
+def test_interrupted_at_startup(tmp_path):
+    proj = str(tmp_path / "p")
+    rl = RunLog(proj)
+    rl.start("A|e1|1|", {"instance": "A", "status": "started", "started": T0,
+                         "event": {"type": "tag", "id": "e1", "t": T0}})
+    again = RunLog(proj)
+    assert again.get("A|e1|1|")["status"] == "interrupted"
+    svc = FakeServices()
+    path = write_proc(proj, "probe.py", PROBE)
+    runner = ProcedureRunner(svc, clock=svc.clock)
+    try:
+        start(runner, [spec(proj, path)], enable=["A"])
+        assert runner.state("A").status == Status.INTERRUPTED
+    finally:
+        runner.shutdown()
+
+
+def test_shutdown_marks_stragglers_interrupted(rig):
+    proj, svc, runner, path = rig
+    src = PROBE.replace("        while not gate.wait(0.01):\n            ctx.check()",
+                        "        gate.wait(30)")                       # ignores cancel
+    path = write_proc(proj, "stubborn.py", src.replace('ID = "probe"', 'ID = "stub"'))
+    start(runner, [spec(proj, path)], enable=["A"])
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("s1", T0, "probe"), True)
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    runner.shutdown(timeout=0.2)
+    assert [r["status"] for r in runlog(proj)["runs"].values()] == ["interrupted"]
+    runner.feed_tag(make_tag("s2", T0, "probe"), True)                # ignored after shutdown
+
+
+def test_skipped_while_disabled_then_run(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)])
+    feed(runner, make_tag("k1", T0, "probe"))
+    feed(runner, make_tag("k1", T0, "probe", label="edit"))           # same key: counted once
+    st = runner.state("A")
+    assert st.skipped == 1 and st.skipped_events[0]["id"] == "k1" and calls() == []
+    runner.set_enabled("A", True)
+    assert runner.wait_idle()
+    assert calls() == []                                             # enabling scans nothing
+    rid = runner.rerun("A", "k1")
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+    assert runner.state("A").skipped == 0 and len(calls()) == 1
+
+
+def test_recording_trigger(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    feed(runner, make_tag("r1", T0, "recording"))
+    assert calls("rec") == []
+    feed(runner, make_tag("r1", T0, "recording", t_end=T0 + 60))
+    assert calls("rec") == [("rec", "A", "r1", T0 + 60)]
+
+
+SELF = '''\
+ID = "selfish"
+from ferrodac.procedures import on_tag
+import procedures_fakes as F
+
+@on_tag(kind="result")
+def run(ctx, ev):
+    F.CALLS.append(("tag", ctx.instance.id, ev.id, ev.t))
+    ctx.tag(ev.t + 1, "my own result")
+'''
+
+
+def test_own_result_tags_are_not_redelivered(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "selfish.py", SELF)
+    start(runner, [spec(proj, path, "A", bindings={})], enable=["A"])
+    feed(runner, make_tag("seed", T0, "result"))
+    assert len(calls()) == 1
+    own = [m for m in svc.tags.values() if m.origin_id == "A"]
+    assert len(own) == 1
+    feed(runner, own[0])                                             # the app echoes it
+    assert len(calls()) == 1
+
+
+PRED = '''\
+ID = "pred"
+SINKS = {"pressure": {"unit": "mbar"}}
+from ferrodac.procedures import on_event
+import procedures_fakes as F
+
+def bad(view, ev):
+    raise ValueError("boom")
+
+@on_event(bad)
+def run(ctx, ev):
+    F.CALLS.append(("tag", ev.id))
+'''
+
+
+def test_failing_predicate_disables_the_instance(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "pred.py", PRED)
+    start(runner, [spec(proj, path, watch={"t0": T0 - 10, "t1": None})], enable=["A"])
+    runner.feed_readings([(KEY, T0 + i, 5.0, True) for i in range(5)])
+    assert runner.wait_idle()
+    st = runner.state("A")
+    assert not st.enabled and st.status == Status.DISABLED
+    assert "boom" in st.disabled_reason and "boom" in st.status_text
+    assert runlog(proj)["enabled"]["A"] is False
+
+
+EDGE = '''\
+ID = "edge"
+SINKS = {"pressure": {"unit": "mbar"}}
+from ferrodac.procedures import on_event
+import procedures_fakes as F
+
+@on_event(lambda view, ev: getattr(ev, "value", 99) < view.params["lim"])
+def run(ctx, ev):
+    F.CALLS.append(("tag", ev.id, ev.t))
+'''
+
+
+def test_predicate_edges_live_equal_build_report(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "edge.py", EDGE)
+    vals = [5, 0.5, 0.4, 5, 0.3, 5]
+    svc.add(KEY, [T0 + i for i in range(6)], vals, "mbar")
+    s = spec(proj, path, params={"lim": 1.0}, watch={"t0": T0 - 10, "t1": None})
+    start(runner, [s], enable=["A"])
+    runner.feed_readings([(KEY, T0 + i, v, True) for i, v in enumerate(vals)])
+    assert runner.wait_idle()
+    live = [c[2] for c in calls()]
+    assert live == [T0 + 1, T0 + 4]
+    svc.clock.set(T0 + 1000)
+    out = runner.build_report((T0 - 10, T0 + 100), timeout=10)
+    assert [o.status for o in out] == ["skipped", "skipped"]          # same ids: deduped
+
+
+THR = '''\
+ID = "thr"
+SINKS = {"pressure": {"unit": "mbar"}}
+from ferrodac.procedures import on_threshold
+import procedures_fakes as F
+
+@on_threshold("pressure", below=1.0, hold_s=2)
+def run(ctx, ev):
+    F.CALLS.append(("tag", ev.id, ev.t_cross, ev.value))
+'''
+
+
+def test_threshold_live_with_unit_conversion_and_window(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "thr.py", THR)
+    svc.units[KEY] = "Pa"                                            # 100 Pa == 1 mbar
+    start(runner, [spec(proj, path, watch={"t0": T0 + 10, "t1": None})], enable=["A"])
+    pa = [500, 500, 90, 80, 70, 500, 500, 50, 40, 30, 20]
+    runner.feed_readings([(KEY, T0 + i * 4, v, True) for i, v in enumerate(pa)])
+    assert runner.wait_idle()
+    # the first crossing (t=T0+8) lies before the window start: not fired
+    assert calls() == [("tag", f"thr:pressure:{round((T0 + 28) * 1000)}", T0 + 28, 0.5)]
+    st = runner.state("A")
+    assert st.status in (Status.OK, Status.ARMED)
+
+
+TIMEOUT = '''\
+ID = "pd"
+HEADING = "Pumpdown"
+SINKS = {"pressure": {"unit": "mbar"}}
+PARAMS = {"threshold": 1e-3, "timeout_s": 60}
+from ferrodac.procedures import on_tag
+
+@on_tag(kind="pd")
+def run(ctx, tag):
+    t, v = ctx.wait_until("pressure", lambda p: p < ctx.params["threshold"],
+                          timeout=ctx.params["timeout_s"])
+    ctx.report(text="reached {{ v }}", v=v)
+'''
+
+
+def test_timeout_is_a_warning_result_with_ok_false_report(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "pd.py", TIMEOUT)
+    with open(os.path.join(proj, "procedures", "pd.md"), "w", encoding="utf-8") as fh:
+        fh.write("{% if ok %}reached{% else %}not reached within "
+                 "{{ timeout_s | duration }}{% endif %}\n")
+    svc.add(KEY, [T0 + i for i in range(200)], [5.0] * 200, "mbar")
+    svc.clock.set(T0 + 5000)
+    start(runner, [spec(proj, path)], enable=["A"])
+    feed(runner, make_tag("p1", T0, "pd"))
+    st = runner.state("A")
+    assert st.status == Status.WARNING and st.last_result["status"] == "done"
+    res = svc.results()
+    assert len(res) == 1 and res[0].severity == "warn" and res[0].t == T0 + 60
+    assert "not reached within 1 min 00 s" in res[0].label
+    doc = open(os.path.join(proj, "README.md"), encoding="utf-8").read()
+    assert "not reached within 1 min 00 s" in doc
+
+
+BROKEN = '''\
+ID = "broken"
+from ferrodac.procedures import on_tag
+import procedures_fakes as F
+
+@on_tag(kind="broken")
+def run(ctx, tag):
+    F.CALLS.append(("tag", tag.id))
+    if tag.label == "fail":
+        raise KeyError("missing thing")
+'''
+
+
+def test_code_errors_leave_one_error_tag_per_kind_until_success(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "broken.py", BROKEN)
+    start(runner, [spec(proj, path, bindings={})], enable=["A"])
+    feed(runner, make_tag("b1", T0, "broken", label="fail"))
+    feed(runner, make_tag("b2", T0 + 1, "broken", label="fail"))
+    st = runner.state("A")
+    assert st.status == Status.ERROR and "KeyError" in st.error and "broken.py" in st.error
+    errs = svc.results("procedure-error")
+    assert len(errs) == 1 and errs[0].severity == "error" and errs[0].local
+    feed(runner, make_tag("b3", T0 + 2, "broken", label="ok"))
+    assert runner.state("A").status == Status.OK
+    feed(runner, make_tag("b4", T0 + 3, "broken", label="fail"))
+    assert len(svc.results("procedure-error")) == 2                 # a fresh one after success
+
+
+def test_untrusted_file_does_not_run_until_trusted(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "other.py", PROBE.replace('ID = "probe"', 'ID = "other"'),
+                      trust=False)
+    start(runner, [spec(proj, path)], enable=["A"])
+    assert runner.state("A").status == Status.UNTRUSTED
+    feed(runner, make_tag("u1", T0, "probe"))
+    assert calls() == [] and runner.state("A").last_result["result"] == "error"
+    contract.trust(path)
+    runner.set_enabled("A", True)
+    assert runner.wait_idle()
+    assert runner.state("A").status != Status.UNTRUSTED
+    rid = runner.rerun("A", "u1")
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+
+
+def test_edited_file_reloads_before_its_next_run(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    feed(runner, make_tag("e1", T0, "probe"))
+    write_proc(proj, "probe.py", PROBE.replace('"probe result"', '"edited result"'))
+    feed(runner, make_tag("e2", T0 + 1, "probe"))
+    labels = sorted(m.label for m in svc.results())
+    assert labels == ["edited result", "probe result"]
+
+
+def test_build_report_replays_the_window(rig):
+    proj, svc, runner, path = rig
+    thr = write_proc(proj, "thr.py", THR)
+    # pressure: crosses below 1 at T0+20 (held), back up, below again at T0+100
+    ts = np.arange(0, 160, 5.0) + T0
+    vs = np.where(((ts - T0) >= 20) & ((ts - T0) < 60) | ((ts - T0) >= 100), 0.5, 5.0)
+    svc.add(KEY, ts, vs, "mbar")
+    svc.put_tag(make_tag("w1", T0 + 30, "probe"))
+    svc.put_tag(make_tag("w2", T0 + 5000, "probe"))                  # outside the span
+    svc.put_tag(make_tag("w3", T0 + 40, "probe", refs=["procedure:Z"]))   # aimed elsewhere
+    svc.clock.set(T0 + 10_000)
+    start(runner, [spec(proj, path, "A"), spec(proj, thr, "B"), spec(proj, path, "C")],
+          enable=["A", "B"])                                         # C stays disabled
+    out = runner.build_report((T0, T0 + 200), timeout=10)
+    by = {}
+    for o in out:
+        by.setdefault(o.instance_id, []).append(o)
+    assert [o.event_id for o in by["A"]] == ["w1", f"span:{round(T0 * 1000)}-"
+                                                   f"{round((T0 + 200) * 1000)}"]
+    assert [o.event_id for o in by["B"]] == [f"thr:pressure:{round((T0 + 20) * 1000)}",
+                                             f"thr:pressure:{round((T0 + 100) * 1000)}"]
+    assert "C" not in by
+    assert by["A"][0].block == docsection.HEADING_CREATED
+    assert calls("span") == [("span", "A", T0, T0 + 200)]
+    # hand-edit the block, rebuild: listed as skipped (already run), nothing rewritten
+    readme = os.path.join(proj, "README.md")
+    text = open(readme, encoding="utf-8").read()
+    open(readme, "w", encoding="utf-8").write(text.replace("probe w1", "probe w1 (ok!)"))
+    out2 = runner.build_report((T0, T0 + 200), timeout=10)
+    assert {o.status for o in out2 if o.event_id == "w1"} == {"skipped"}
+    # a forced window run re-runs and finds the hand edit
+    rid = runner.run_now("A", span=(T0, T0 + 200))
+    res = runner.wait_run(rid, timeout=10)
+    assert res[0].block == docsection.KEPT_EDITED
+    assert runner.wait_idle()
+    st = runner.state("A")
+    assert st.edited_blocks == ["A:w1"]
+    rid = runner.resolve_edited("A", "A:w1", True)
+    assert rid and runner.wait_run(rid, timeout=5)[0].block == docsection.REPLACED
+    assert "(ok!)" not in open(readme, encoding="utf-8").read()
