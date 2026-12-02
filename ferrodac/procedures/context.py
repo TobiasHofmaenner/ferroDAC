@@ -209,17 +209,21 @@ class Context:
         ivs = sorted((iv for iv in (self._s.coverage(h.key) or []) if iv[0] <= t),
                      key=lambda iv: iv[0], reverse=True)
         for a, b in ivs:
-            # the interval's start is widened by one second: a coverage edge can sit
-            # exactly on the first sample (a trigger tag placed on it), and a read
-            # with t0 == t1 must still find that sample
+            # Both edges of the read are widened by a second and the result masked
+            # to <= t: a trigger tag placed exactly on the first stored sample puts t
+            # on the coverage edge, and the resolver partitions a window that ENDS on
+            # a coverage edge as a gap (no segment midpoint falls inside the
+            # interval), so a read [lo, t] returns nothing while [lo, t + 1] finds it.
             a = float(a) - 1.0
             hi = min(float(b), t)
             span = 60.0
             while True:
                 lo = max(a, hi - span)
-                ts, vs = self._raw(h, lo, hi)
-                if len(ts):
-                    return float(ts[-1]), float(vs[-1])
+                ts, vs = self._raw(h, lo, hi + 1.0)
+                keep = ts <= t
+                if keep.any():
+                    i = int(np.nonzero(keep)[0][-1])
+                    return float(ts[i]), float(vs[i])
                 if lo <= a:
                     break
                 hi, span = lo, span * 8

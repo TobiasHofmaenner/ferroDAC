@@ -227,6 +227,9 @@ def test_run_at_end_to_end_writes_block_plot_and_result(qapp, make_window):
         text = fh.read()
     assert f'ferrodac:block id="{pid}:{event_id}"' in text
     assert "## Pumpdown" in text
+    # the start pressure is read AT the trigger time, which sits on the first stored
+    # sample (a coverage edge the resolver reads as a gap when a window ends there)
+    assert "n/a" not in text and "1.01e3 mbar" in text, text
     png = os.path.join(host.project.path, "reports", "procedures", pid, event_id,
                        "plot.png")
     assert os.path.isfile(png)
