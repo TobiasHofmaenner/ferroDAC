@@ -169,9 +169,17 @@ def _check_assets() -> str:
         guides = []
     if not guides:
         missing.append(os.path.join(guidance, "*.md"))
+    library = os.path.join(pkg, "procedures", "library")   # the built-in procedures
+    try:                                                    # (loader lists it)
+        procs = [f for f in os.listdir(library) if f.endswith(".py")]
+    except OSError:
+        procs = []
+    if not procs:
+        missing.append(os.path.join(library, "*.py"))
     if missing:
         raise CheckFailed("missing: " + ", ".join(missing))
-    return f"web dist index.html, app.png, {len(guides)} guidance playbooks"
+    return (f"web dist index.html, app.png, {len(guides)} guidance playbooks, "
+            f"{len(procs)} built-in procedures")
 
 
 def _check_ocr() -> str:

@@ -188,3 +188,22 @@ def test_healthy_store_has_no_label_and_no_dialog(make_window, monkeypatch):
                 if "Durable store disabled" in lb.text()]
     w.alert_store_disabled()
     assert calls == []
+
+
+def test_assets_check_needs_the_bundled_procedure_library(tmp_path, monkeypatch):
+    """The frozen app lists ferrodac/procedures/library at runtime: a spec whose
+    datas lose it must fail the release self-check, not ship without pump-down."""
+    for rel in ("ui/web/dist/index.html", "assets/app.png", "guidance/a.md"):
+        f = tmp_path / rel
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text("x")
+    monkeypatch.setattr(selfcheck, "_pkg_dir", lambda: str(tmp_path))
+    with pytest.raises(selfcheck.CheckFailed, match="procedures"):
+        selfcheck._check_assets()
+    lib = tmp_path / "procedures" / "library"
+    lib.mkdir(parents=True)
+    (lib / "pumpdown.md").write_text("x")
+    with pytest.raises(selfcheck.CheckFailed, match="procedures"):
+        selfcheck._check_assets()
+    (lib / "pumpdown.py").write_text("x")
+    assert "1 built-in procedures" in selfcheck._check_assets()
