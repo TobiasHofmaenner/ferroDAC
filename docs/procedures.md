@@ -99,7 +99,11 @@ library*.
   lists the templates grouped *In this project* / *Your library* / *Built in* with
   their docstrings, imports a file from anywhere and opens the project's
   `procedures/` folder. **Build report** replays the campaign span through every
-  switched-on instance and lists what each run did.
+  switched-on instance: it runs every trigger that has no finished run yet (new,
+  failed or interrupted ones), lists the rest as skipped, and lists what each run
+  did. An instance in the middle of a live run (a pump-down still waiting) is listed
+  as *busy* — build again when it has finished. To recompute everything — after changing ⚙ params, say — use *Run over
+  window…*.
 - **Routing.** A procedure's sinks appear in the Sources panel's routing menu like
   a chart's ("Chamber A · Chamber pressure"); they take stored sources only (device
   channels and manual inputs — not processor outputs, which are never stored). The
@@ -150,12 +154,19 @@ and re-arming needs the opposite condition for `hold_s` too. A data gap longer t
 
 **Predicates** (`on_event`) see `view.event` (a `TagEvent` or a
 `ReadingEvent(sink, key, t, value)`), `view.params` and `view.last[sink] = (t, v)`.
+A predicate is edge-triggered: returning `True` fires when it was false before, and
+returning a key (a string, number or tuple) fires once per key — ever, across
+restarts. The first evaluation after the instance is switched on (or the app starts,
+or a sink is re-routed) only learns the current answer and never fires, so a
+condition that already holds does not fire again.
 They must be fast filters: no reads, no waits. A predicate that raises or takes
 longer than 50 ms three times in a row switches its instance off, with the reason on
 the card.
 
 **What never triggers:** tags that arrived from the hub (a colleague's tag runs on
-their machine; run it here by hand), and a procedure's own result and error tags.
+their machine; run it here by hand) — even one aimed at an instance here, because
+that manual run already ran on the machine that placed it — and a procedure's own
+result and error tags.
 
 ### The watch window
 
@@ -171,6 +182,10 @@ set yourself, and tags aimed at the instance, always fire**, whatever time they 
 at. Enabling an instance never scans history; *Run over window…* and **Build
 report** do, explicitly.
 
+Tags filed under **another project** never trigger an instance here (nor show in
+`ctx.tags`), even when that project's campaign overlaps this one: a procedure sees
+its own project's tags, unfiled tags and tags aimed at it.
+
 ### Enabled, per machine
 
 The active switch is stored per machine in `<project>/procedures/local.json` (kept out
@@ -185,10 +200,13 @@ Every automatic event runs once per instance. The run log keys a run by
 `(instance, event id, event time, end time)`:
 
 - **moving** a trigger tag runs it again and replaces its report block and result
-  tags (they have fixed ids);
+  tags (they have fixed ids); moving it back runs it once more;
 - **deleting** a trigger tag marks its block and results *orphaned* on the card;
 - *Run again* and targeted manual runs always run;
-- a run that was in progress when the app closed shows as *interrupted*.
+- a run that was in progress when the app closed, or when you switched the
+  instance off or removed it, shows as *interrupted*;
+- only a run that **finished** counts: a failed or interrupted run runs again the
+  next time its trigger fires and on **Build report**.
 
 One run per instance at a time; later firings queue ("queued" on the card).
 
@@ -209,7 +227,7 @@ One run per instance at a time; later firings queue ("queued" on the card).
 | `ctx.wait_for_tag(kind, after=None, timeout=None)` | the first tag of `kind` after `after`; same rules |
 | `ctx.tags(kind=None, t0=None, t1=None)` | tags, by time |
 | `ctx.tag(t, label, kind="result", comment="", severity="info", t_end=None, payload=None, key=None)` | files a result tag → id |
-| `ctx.plot(sinks, t0, t1, title=None, name="plot", log_y=None, hlines=(), marks=())` | renders a chart → project-relative path |
+| `ctx.plot(sinks, t0, t1, title=None, name="plot", log_y=None, hlines=(), marks=())` | renders a chart → project-relative path; `t0` defaults to the event time, `t1` to the event's end, else where your last `wait_until`/`wait_for_tag` returned, else the run window's end (never "now", so a re-run draws the same chart) |
 | `ctx.plot(panel="<chart id or title>", t0=…, t1=…)` | renders an existing dashboard chart |
 | `ctx.save(name, data)` | writes bytes/text into the run folder → path |
 | `ctx.report(template=None, text=None, heading=None, doc=None, anchor=None, **values)` | renders and places the report block → the snippet |
@@ -228,7 +246,9 @@ reports Pa, routed into an mbar sink, arrives in mbar.
 **Incomplete data.** Reads are strict: when part of the window could only come from
 an unreachable hub, the gap is recorded with the run (`problems` in its outcome and
 the card's last result), so an incomplete run is visible instead of quietly computing
-a wrong number.
+a wrong number. The same goes for **Build report**: when the history it replays has
+such a gap, it lists an *incomplete data* row, since triggers in the gap may be
+missing.
 
 **Cancelled** is raised from waits when the instance is switched off or removed or
 the app closes. It deliberately does not derive from `Exception`, so a broad
@@ -255,7 +275,9 @@ Variables: your keyword arguments, plus `procedure` (`id`, `title`), `instance`
 (`id`, `name`, `template`), `event` (`id`, `t`, `t_end`, and `kind`/`label` for tags,
 `sink`/`value` for thresholds), `project` (`id`, `name`, `path`, `span`), `params`
 and `ok` (True unless you pass it). A misspelt variable is an **error** (shown on the
-card), not an empty gap. Paths returned by `ctx.plot`/`ctx.save` are rewritten
+card), not an empty gap. Templates render in Jinja2's sandbox: they read and format
+values but cannot call into Python internals or change the values (put logic in the
+`.py`). Paths returned by `ctx.plot`/`ctx.save` are rewritten
 relative to the doc's own folder, so image links work wherever the doc sits.
 
 | Filter | Example | Result |
@@ -291,6 +313,10 @@ The snippet lands in the doc between two invisible markers:
   you edit the text inside a block, the next run leaves it alone and the card offers
   *Replace* / *Keep*; Build report lists such blocks.
 - Nothing outside the markers is ever changed.
+- **Not placed.** If the block could not be written (the doc was held open on
+  Windows, the editor did not confirm it, or the doc ends inside an unclosed
+  ```` ``` ```` code fence), the run finishes as a *warning* and the card says
+  "report not placed" with the doc and heading. Fix the cause and *Run again*.
 
 ## Results as tags
 
@@ -302,7 +328,9 @@ Payload values are stored as strings.
 
 A **timeout is a result**: if `wait_until`'s condition never holds, the runner files a
 `warn` result tag at the deadline ("not reached within 3 h 00 min") and renders your
-template with `ok=False` — so write the `{% else %}` branch. A **code error** shows
+template with `ok=False` — so write the `{% else %}` branch. The warning takes the
+place of the handler's first result tag, so a re-run that succeeds replaces it
+instead of leaving both. A **code error** shows
 on the card with the traceback and leaves one local `procedure-error` tag per kind of
 failure until a run succeeds.
 
@@ -311,10 +339,13 @@ failure until a run succeeds.
 A procedure is ordinary Python with the full rights of the app: there is no sandbox.
 When you add a procedure, and before a file runs on this machine for the first time,
 ferroDAC asks once ("Trust and run this procedure?", with the file's path and the
-start of its sha256) and remembers the file's path and content hash in
+start of its sha256) and remembers the file's path and a content hash of the file
+**and its report templates** (`<name>.md`, `templates/<name>.*`) in
 `~/.config/ferrodac/procedures/trusted.json`. The project keeps its own copy, so a
-built-in procedure added to a project is asked about once too. If the file changes —
-a colleague pushed an edit — it asks again. Reading a file to list it never runs it.
+built-in procedure added to a project is asked about once too. If the file or one of
+its templates changes — a colleague pushed an edit — it asks again. Templates
+themselves render in a sandbox: they can format the values they are given, not run
+code. Reading a file to list it never runs it.
 Only trust code you would run yourself.
 
 ## Where files live

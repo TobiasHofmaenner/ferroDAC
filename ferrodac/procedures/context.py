@@ -128,6 +128,7 @@ class Context:
         self.logs: list = []
         self.outputs: dict = {"tags": [], "files": [], "blocks": []}
         self.warned = False
+        self._horizon: "float | None" = None   # the latest data time a wait returned
         self.run_dir = os.path.join(project.path, "reports", "procedures",
                                     safe_segment(instance.id), safe_segment(event.id))
 
@@ -268,6 +269,7 @@ class Context:
                                   what=name, after=after, deadline=deadline,
                                   timeout=timeout)
                 if pred(float(vv)):
+                    self._seen(tt)
                     return tt, float(vv)
             if hi < now:                          # history left to read: move on
                 if deadline is not None and hi > deadline:
@@ -310,12 +312,29 @@ class Context:
                 if deadline is not None and float(hits[0].t) > deadline:
                     raise Timeout(f"no {kind!r} tag by the deadline", what=kind, after=after,
                                   deadline=deadline, timeout=timeout)
+                self._seen(float(hits[0].t))
                 return hits[0]
             now = float(self._s.now())
             if deadline is not None and now >= deadline + LATE_S:
                 raise Timeout(f"no {kind!r} tag within the window", what=kind, after=after,
                               deadline=deadline, timeout=timeout)
             self._sleep(poll_s)
+
+    def _seen(self, t: float) -> None:
+        if self._horizon is None or t > self._horizon:
+            self._horizon = float(t)
+
+    def _default_t1(self) -> float:
+        """``ctx.plot``'s end when none is given, in DATA time so a re-run months
+        later draws the same chart: the event's end, else the latest time a wait
+        returned, else the run window's end. Never the wall clock."""
+        te = getattr(self.event, "t_end", None)
+        for t in (te, self._horizon, self._window_end):
+            if t is not None and float(t) > float(self.event.t):
+                return float(t)
+        raise ProcedureError("ctx.plot needs t1 here: the event is a point in time and "
+                             "the run has no window end (pass t1, e.g. the time "
+                             "wait_until returned)")
 
     def _trigger_tag(self):
         ev = self.event
@@ -399,13 +418,16 @@ class Context:
              hlines=(), marks=(), *, panel: "str | None" = None) -> AssetPath:
         """Render a chart of ``sinks`` over ``[t0, t1]`` (or the dashboard chart
         ``panel``) to ``<run_dir>/<name>.png`` through the app's renderer; returns
-        its project-relative path. Sinks of different dimensions raise."""
+        its project-relative path. Sinks of different dimensions raise. ``t0``
+        defaults to the event time, ``t1`` to the event's end, else the latest
+        time a ``wait_until``/``wait_for_tag`` returned, else the run window's end
+        (data time, so a re-run draws the same chart; a point event with none of
+        these raises)."""
         self.check()
         if t0 is None:
             t0 = float(self.event.t)
         if t1 is None:
-            te = getattr(self.event, "t_end", None)
-            t1 = float(te) if te is not None else float(self._s.now())
+            t1 = self._default_t1()
         keys: list = []
         names: list = []
         unit_list: list = []
@@ -500,7 +522,8 @@ class Context:
                .replace(os.sep, "/"), "heading": head, "anchor": anchor,
                "action": getattr(outcome, "action", outcome if isinstance(outcome, str)
                                  else NOT_PLACED),
-               "multiple": bool(getattr(outcome, "multiple", False)), "body": snippet}
+               "multiple": bool(getattr(outcome, "multiple", False)),
+               "reason": str(getattr(outcome, "reason", "") or ""), "body": snippet}
         self.outputs["blocks"].append(rec)
         return snippet
 

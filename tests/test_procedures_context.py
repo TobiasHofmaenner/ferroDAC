@@ -323,3 +323,24 @@ def test_plot_job_and_dimension_check(tmp_path):
     ctx._sinks["temp"] = SinkHandle("temp", "dev1/T", "K", "Temp", True, "K")
     with pytest.raises(ProcedureError, match="one dimension"):
         ctx.plot(["pressure", "temp"], T0, T0 + 1)
+
+
+def test_plot_default_end_is_data_time_never_the_wall_clock(tmp_path):
+    """A re-run months later draws the same window: t1 defaults to the event end,
+    else where the run's wait ended, else the window end — never now()."""
+    svc = FakeServices()
+    decay(svc)
+    svc.clock.set(T0 + 10_000_000)                     # months later
+    ctx = make_ctx(tmp_path, svc)
+    with pytest.raises(ProcedureError, match="needs t1"):
+        ctx.plot(["pressure"])                         # point event, nothing else known
+    t, _v = ctx.wait_until("pressure", lambda p: p < 1.0, timeout=3600)
+    ctx.plot(["pressure"])
+    assert (svc.plots[-1].t0, svc.plots[-1].t1) == (T0, t)
+    ctx = make_ctx(tmp_path, svc, window_end=T0 + 500)
+    ctx.plot(["pressure"])
+    assert svc.plots[-1].t1 == T0 + 500
+    region = TagEvent(make_tag("rec", T0, "recording", t_end=T0 + 120))
+    ctx = make_ctx(tmp_path, svc, region, window_end=T0 + 500)
+    ctx.plot(["pressure"])
+    assert svc.plots[-1].t1 == T0 + 120

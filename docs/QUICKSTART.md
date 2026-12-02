@@ -122,8 +122,10 @@ project's README. The pump-down time is built in:
 
 Once the pressure is below the threshold, the README gets a *Pumpdown* section with
 the time and the chart, and the result is filed as a tag. **⚙** sets the threshold,
-the heading and the watch window; **Build report** re-runs everything over the
-campaign. The full guide: [procedures.md](procedures.md).
+the heading and the watch window; **Build report** runs every trigger over the
+campaign that has no finished run yet (new, failed or interrupted ones) and lists
+the rest as skipped — use the card's **Run over window…** to recompute everything,
+for example after changing ⚙ params. The full guide: [procedures.md](procedures.md).
 
 ## 9. Samples
 

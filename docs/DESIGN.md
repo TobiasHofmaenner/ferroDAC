@@ -1517,8 +1517,9 @@ per-instance settings** with the file's constants as defaults.
   a file is exec'd only when its instance is enabled or run, with `compile()` on the
   real path so tracebacks name `file:line`. Before the first exec of a file that is not
   built in, the app asks once ("Trust and run this procedure?") and records
-  `(path, sha256)` per machine in `default_config_dir()/procedures/trusted.json`;
-  it asks again when the hash changes. Edited files reload before their next run; a
+  `(path, bundle sha256)` per machine in `default_config_dir()/procedures/trusted.json`
+  — the fingerprint covers the `.py` **and its companion templates** (`<stem>.md`,
+  `templates/<stem>.*`, `contract.bundle_sha`); it asks again when either changes. Edited files reload before their next run; a
   load error shows on the card, never as a tag.
 
 #### Triggers
@@ -1542,13 +1543,21 @@ per-instance settings** with the file's constants as defaults.
   - `on_threshold(sink, below=None, above=None, hold_s=0)` — a small state machine:
     the state starts *unknown*; the first sample only sets it and never fires; the
     condition must hold for every sample until the first sample with `t ≥ t_cross +
-    hold_s`, which fires with event time `t_cross` and id `thr:<sink>:<t_cross ms>`;
+    hold_s`, which fires with event time `t_cross` and id
+    `thr:<sink>:<below|above><level>[:h<hold_s>]:<t_cross ms>` (the trigger is in the
+    id, so two levels on one sink crossed by the same sample are two events, and
+    *Run again* runs exactly the handler that saw the crossing);
     a gap longer than `GAP_MIN_S` resets the state; re-arming requires the opposite
     condition to hold for `hold_s` (hysteresis by construction).
   - `on_recording()` — a recording closed; event = its tag.
   - `on_event(fn)` with `fn(view, event) -> bool | key` — the general case, **edge-
     triggered** per instance (a False→True transition fires once; a returned key
-    dedupes on that key). `view` is restricted (the event, params, last values per
+    fires as event `evt:<handler>:<key>` and dedupes on that key alone, without the
+    time, so a key that already ran never runs again after a restart or re-arm).
+    Like a threshold, the edge starts *unknown*: the first evaluation after arming
+    (live: every enable, restart or rebinding; replay: the window start) only
+    records the answer and never fires, so a re-arm inside a true region adds no
+    event and live and replay agree. `view` is restricted (the event, params, last values per
     sink): no reads, no waits. Predicates receive only readings of the instance's
     routed sinks and never the instance's own result or error tags; each call is
     timed, and an instance whose predicate raises or stalls repeatedly is disabled
@@ -1564,21 +1573,45 @@ per-instance settings** with the file's constants as defaults.
   and targeted tags always fire**: they are the operator's intent, however old the
   time they point at. Adding or enabling an instance never scans history; *Run over
   window…* and **Build report** do, explicitly.
+- **The project lens bounds tags.** A run of a project's instance sees only that
+  project's tags, by the Events-lens rule (`triggers.in_project`): an unfiled tag
+  belongs to every project, a filed one (`projects` or `project:` refs) only to the
+  projects it names, and a tag aimed at an instance belongs wherever it runs. The
+  runner applies it in the live tag dispatch, in the Build report / *Run over
+  window…* replay and in `ctx.tags` / `wait_for_tag`, so a parallel chamber's tags in
+  an overlapping span never fire here nor write into this project's report.
 - **Build report** needs no special handler: for every enabled instance it replays
   the window through the same trigger logic — matching tags for `on_tag`, the state
   machine over `read_raw` for `on_threshold`, `on_event` over the merged stream — then
   calls `on_span` handlers if any exist, and lists the blocks it wrote, skipped or
-  found hand-edited.
+  found hand-edited. An instance busy with a live run (a pump-down waiting for hours)
+  is listed as *busy* at once instead of queueing the report behind it; the report
+  has one overall deadline and can be cancelled, and a scan it gives up on is taken
+  out of the queue rather than running later for nobody. A hub gap in the history the
+  triggers are replayed over is listed as an *incomplete* row (a warning with the
+  resolver's problems), not silently fewer events.
 - **Dedupe and the run log.** Each automatic event runs once per instance, keyed by
-  `(instance, event id, event time, t_end)` in the per-machine run log: a *moved*
-  trigger tag therefore re-runs and replaces the same block; a deleted trigger tag
-  marks its block and results *orphaned* on the card. Targeted tags and *Run again*
-  bypass dedupe. Run states are `started → done | failed | cancelled | interrupted`,
-  written atomically under a lock; at startup every `started` entry becomes
-  `interrupted` and the card offers *Run again*. One run per (instance, event) at a
-  time; further firings queue and the card says "queued". Triggers matched while an
+  `(instance, event id, event time, t_end)` in the per-machine run log. An event
+  counts as run when the **latest** run for `(instance, event id)` has that key and
+  finished `done`: a *moved* trigger tag therefore re-runs and replaces the same
+  block, moving it back re-runs it again (the block never keeps the intermediate
+  position), and a `failed`, `cancelled` or `interrupted` run runs again on the next
+  firing and on Build report. A deleted trigger tag marks its block and results
+  *orphaned* on the card. Targeted tags and *Run again* bypass dedupe. Run states are
+  `started → done | failed | cancelled | interrupted`, written atomically under a
+  lock. Like `DurableJson`, the run log never writes over a `local.json` it could not
+  read: an unreadable or wrongly shaped file is set aside first (`.corrupt-` /
+  `.partial-<stamp>`, never overwriting an earlier copy), and when even that fails
+  saving stays off for the session. A run cancelled by disable, remove, a project
+  switch or app close is `interrupted` (shown on the card, never a silent
+  `cancelled`), and at startup every `started` entry becomes `interrupted` and the
+  card offers *Run again*. One run per (instance, event) at a time; further firings
+  queue and the card says "queued". Triggers matched while an
   instance is disabled are counted ("N skipped while inactive", each with a run
-  button), never silently lost.
+  button), never silently lost — and so are queued firings dropped by a disable:
+  every dropped job ends with a `cancelled` outcome (no waiter hangs), a dropped
+  manual run keeps the trigger tag it was to create (in the skipped list and in an
+  `interrupted` run-log entry) so *Run again* still creates it.
 
 #### Runs
 
@@ -1588,7 +1621,11 @@ per-instance settings** with the file's constants as defaults.
   trigger's refs. A route changed mid-run does not change what the run reads; a
   project switch cancels nothing — the run finishes against its own project (paths,
   ids, refs, and the commit through the project's repo, never through "the active
-  project"), while trigger *watching* follows the active project. Every wait blocks on
+  project"), while trigger *watching* follows the active project. Such a run stays
+  reachable after its instance left the armed set: remove and shutdown still cancel
+  it, and when the instance comes back (switching back, *Update from library*) new
+  firings queue behind it — never a second concurrent run of one instance; queued
+  firings of a departing instance are dropped visibly (a `cancelled` outcome). Every wait blocks on
   the run's cancel `Event` (disable, remove, app close); shutdown stops the runner,
   cancels all runs, joins for about two seconds, marks stragglers `interrupted` and
   lets the process exit; bridge calls after shutdown raise `Cancelled`.
@@ -1609,7 +1646,10 @@ per-instance settings** with the file's constants as defaults.
   paused" and nothing arms.
 - **Units.** Every read (`read`, `query`, `value_at`, `wait_until`, `on_threshold`)
   returns values converted to the sink's declared unit (`units.convert`), so a Pa
-  gauge routed into an mbar sink meets an mbar threshold.
+  gauge routed into an mbar sink meets an mbar threshold. The live path caches a
+  source's unit only once it is known (an empty answer is asked again) and forgets
+  the cache on `runner.refresh_units()`, which the host calls when its ports change,
+  so live and replay convert alike.
 - **Results are tags with deterministic ids.** `ctx.tag(...)` upserts a tag with id
   `uuid5(instance id, event id, key or call index)`, `origin_kind="procedure"` (new
   `TAG_ORIGIN_PROCEDURE` on the wire; not movable), `origin_id=<instance id>`, kind
@@ -1618,11 +1658,14 @@ per-instance settings** with the file's constants as defaults.
   the sample whose span covers the event time. A re-run or a retried bridge call
   updates the same tag instead of adding one, so results never pile up. A **timeout or
   a predicate that never held is a result**, not an alarm: a `result` tag with
-  severity `warning`, and the template receives `ok=False` and renders "not reached
-  within …". Code errors show on the card with the full traceback and leave at most
+  severity `warning` (filed under the same deterministic id the handler's own next
+  result tag uses, so a later successful re-run replaces it and vice versa), and the
+  template receives `ok=False` and renders "not reached within …". Code errors show on the card with the full traceback and leave at most
   one local `procedure-error` tag per instance and failure kind until a run succeeds.
 - **Report insertion is by heading with managed blocks.** `ctx.report()` renders the
-  Jinja2 template (autoescape off; filters `si(unit)`, `sci`, `duration`; variables =
+  Jinja2 template in an `ImmutableSandboxedEnvironment` (a template formats values;
+  code belongs in the trusted `.py`, so a pulled `.md` cannot reach Python
+  internals) (autoescape off; filters `si(unit)`, `sci`, `duration`; variables =
   the kwargs plus `procedure`, `instance`, `event`, `project`, `ok`) and upserts it
   under the instance's heading of its doc: the heading is matched case-insensitively,
   ignoring leading section numbers and whitespace, first match wins (several matches
@@ -1643,12 +1686,18 @@ per-instance settings** with the file's constants as defaults.
   the editor's own save instead of being overwritten by the next keystroke (the two
   new bridge calls, `currentText` and `applyText`, and the rebuilt `dist/` ship with
   this). After writing, the service checks the block is present and otherwise marks
-  the run "report not placed". A doc write refused on Windows (the file held open) is
+  the run "report not placed": the run's result is a *warning* (never a plain "ok")
+  whose problems name the doc and heading, in the run log and on the card. A doc
+  that ends inside an unclosed code fence (someone mid-typing) is not written into —
+  an appended heading would vanish into the fence and every re-run would add
+  another — and counts as not placed with that reason. A doc write refused on Windows (the file held open) is
   retried briefly.
 - **Plots come from the app's renderer through one FIFO on the GUI thread** that
   recording exports share. `ctx.plot(sinks, t0, t1, title=None, name="plot",
   log_y=None, hlines=(), marks=())` posts a job and waits on an event (cancellable,
-  90 s): the job builds a bare chart panel over the run's captured source keys and
+  90 s); an omitted `t1` is DATA time — the event's end, else the latest time a
+  wait returned, else the run window's end, never the wall clock (a point event
+  with none of these raises), so a re-run draws the same chart: the job builds a bare chart panel over the run's captured source keys and
   renders it off-screen with the export DPI; sinks of different physical dimensions
   raise (one chart owns one dimension). `ctx.plot(panel=<id or title>, t0, t1)` renders
   an existing dashboard chart over the window. matplotlib is not a dependency and is

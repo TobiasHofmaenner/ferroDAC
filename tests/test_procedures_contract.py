@@ -157,6 +157,24 @@ def test_trust_record_per_path_and_hash(tmp_path, config_home):
     assert contract.is_trusted(builtin)               # built-ins always
 
 
+def test_trust_covers_the_companion_templates(tmp_path, config_home):
+    """A colleague's edit to the procedure's report template (not its code) asks the
+    trust question again, and so does a template added beside it."""
+    p = write(tmp_path / "pd.py", "x = 1\n")
+    md = write(tmp_path / "pd.md", "{{ x }}\n")
+    contract.trust(p)
+    assert contract.is_trusted(p)
+    write(tmp_path / "pd.md", "{{ x }} edited\n")
+    assert not contract.is_trusted(p)
+    contract.trust(p)
+    assert contract.is_trusted(p)
+    write(tmp_path / "templates" / "pd.tex", "\\x\n")
+    assert not contract.is_trusted(p)
+    os.remove(md)
+    contract.trust(p)
+    assert contract.is_trusted(p)
+
+
 def test_discovery_precedence_project_over_library_over_builtin(tmp_path, config_home):
     proj = tmp_path / "proj"
     lib = config_home / "ferrodac" / "procedures"

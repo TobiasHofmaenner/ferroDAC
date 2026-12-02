@@ -20,7 +20,7 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
-NOT_PLACED = "not_placed"
+from .docsection import NOT_PLACED as NOT_PLACED   # one constant, re-exported
 
 
 @dataclass(frozen=True)

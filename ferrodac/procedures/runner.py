@@ -17,10 +17,14 @@ Threads, and who owns what:
 Per-machine state lives in ``<project>/procedures/local.json`` (``RunLog``):
 ``enabled`` per instance (so a cloned project arrives disabled) and the run log
 keyed ``(instance, event id, event time, t_end)``. An automatic event runs once per
-instance; a moved trigger tag has a new key and runs again (replacing its block
-and updating its result tags, whose ids are deterministic); a deleted trigger tag
-marks its runs orphaned. ``Run again`` and targeted manual runs bypass the dedupe.
-At load every ``started`` entry becomes ``interrupted``.
+instance: it counts as run when the LATEST run for ``(instance, event id)`` has
+its key and finished ``done``. A moved trigger tag therefore runs again (replacing
+its block and updating its result tags, whose ids are deterministic), and moving
+it back runs it once more; a failed, cancelled or interrupted run runs again on
+the next firing and on Build report. A deleted trigger tag marks its runs
+orphaned. ``Run again`` and targeted manual runs bypass the dedupe. A run
+cancelled by disable, remove, a project switch or shutdown is ``interrupted``; at
+load every ``started`` entry becomes ``interrupted`` too.
 """
 
 from __future__ import annotations
@@ -31,6 +35,7 @@ import logging
 import math
 import os
 import queue
+import shutil
 import threading
 import time
 import traceback
@@ -42,8 +47,9 @@ from typing import Any, Callable, TypeVar
 import numpy as np
 
 from ..core import units as _units
+from ..core.recordkind import DurableJson
 from . import docsection
-from ._files import atomic_write, file_stamp
+from ._files import atomic_write, bundle_stamp
 from .context import NAMESPACE, Context, InstanceRef, ProjectRef, SinkHandle
 from .contract import (Cancelled, EventTrigger, LoadedProcedure, ProcedureError,
                        ProcedureLoadError, ProcedureMeta, RecordingTrigger, SpanTrigger,
@@ -51,10 +57,11 @@ from .contract import (Cancelled, EventTrigger, LoadedProcedure, ProcedureError,
                        load_module)
 from .events import (PredicateEvent, ReadingEvent, SpanEvent, TagEvent, ThresholdEvent,
                      event_from_dict, event_to_dict)
+from .services import NOT_PLACED
 from .templates import duration
 from .triggers import (REF_PROCEDURE, EdgeDetector, PredicateView, ThresholdDetector,
-                       dedupe_key, in_window, is_own, resolve_window, tag_fires,
-                       tag_matches, targets, window_closed)
+                       dedupe_key, in_project, in_window, is_own, resolve_window,
+                       tag_fires, tag_matches, targets, window_closed)
 
 log = logging.getLogger("ferrodac.procedures")
 _T = TypeVar("_T")
@@ -141,7 +148,8 @@ class RunOutcome:
     run_key: str
     event_id: str
     event_t: float
-    status: str                     # done | failed | cancelled | skipped
+    status: str                     # done | failed | cancelled | interrupted | skipped
+    #                                 (Build report also: busy | timeout | incomplete)
     result: "str | None" = None     # ok | warning | error
     block: "str | None" = None      # the last block's action (docsection outcomes, not_placed)
     blocks: list = field(default_factory=list)
@@ -161,13 +169,55 @@ class RunLog:
     """``<project>/procedures/local.json``: ``{"enabled": {pid: bool}, "enabled_at":
     {pid: t}, "runs": {run_key: {instance, status, started, ended, event, outputs,
     error, result, orphaned}}, "errors": {pid: {"gen": n, "open": bool}}}``.
-    Written atomically under a lock after every change."""
+    Written atomically under a lock after every change.
+
+    Like ``DurableJson``, it never overwrites a file it could not read: an
+    unreadable or wrongly shaped file is moved aside (``.corrupt-<stamp>``,
+    collision-proof) before a fresh log starts, a document with a wrongly shaped
+    section is copied aside (``.partial-<stamp>``) before that section is replaced,
+    and when the aside fails too (a Windows sharing violation, a permission error)
+    saving is blocked for the session (``save_blocked``) so the enable switches
+    and the run history on disk survive."""
 
     def __init__(self, project_path: str):
         self.path = os.path.join(project_path, "procedures", LOCAL_FILE)
+        self.save_blocked = False
+        self._save_warned = False
         self._lock = threading.Lock()
         self._data: dict = {"enabled": {}, "enabled_at": {}, "runs": {}, "errors": {}}
+        self._latest: dict = {}            # (instance, event id) -> newest run key
         self._load()
+        self._index()
+
+    def _index(self) -> None:
+        best: dict = {}
+        for k, r in self._data["runs"].items():
+            if not isinstance(r, dict):
+                continue
+            ident = (r.get("instance"), (r.get("event") or {}).get("id"))
+            started = float(r.get("started") or 0.0)
+            if ident not in best or started >= best[ident][0]:
+                best[ident] = (started, k)
+        self._latest = {ident: k for ident, (_t, k) in best.items()}
+
+    def _set_aside(self, kind: str, *, move: bool) -> None:
+        """Move (``move``) or copy the file to a collision-proof ``.<kind>-<stamp>``
+        sibling; when that fails, block saving so the original is never
+        overwritten."""
+        aside = DurableJson.aside_path(self.path, kind)
+        try:
+            if move:
+                os.replace(self.path, aside)
+            else:
+                shutil.copy2(self.path, aside)
+        except OSError:
+            self.save_blocked = True
+            log.warning("procedures: could not set the run log %s aside; it is not "
+                        "written this session so nothing in it is lost", self.path,
+                        exc_info=True)
+            return
+        log.warning("procedures: the run log %s was kept as %s", self.path,
+                    os.path.basename(aside))
 
     def _load(self) -> None:
         try:
@@ -176,15 +226,18 @@ class RunLog:
         except FileNotFoundError:
             return
         except (OSError, ValueError):
-            log.warning("procedures: unreadable run log %s; starting a new one (the old "
-                        "file is kept as .corrupt)", self.path, exc_info=True)
-            try:
-                os.replace(self.path, f"{self.path}.corrupt-{int(time.time())}")
-            except OSError:
-                log.warning("procedures: could not set %s aside", self.path, exc_info=True)
+            log.warning("procedures: unreadable run log %s; starting a new one",
+                        self.path, exc_info=True)
+            self._set_aside("corrupt", move=True)
             return
         if not isinstance(data, dict):
+            log.warning("procedures: run log %s is not an object; starting a new one",
+                        self.path)
+            self._set_aside("corrupt", move=True)
             return
+        if any(k in data and not isinstance(data[k], dict) for k in self._data):
+            log.warning("procedures: run log %s has a malformed section", self.path)
+            self._set_aside("partial", move=False)
         for k in self._data:
             if isinstance(data.get(k), dict):
                 self._data[k] = data[k]
@@ -198,6 +251,12 @@ class RunLog:
             self._save()
 
     def _save(self) -> None:
+        if self.save_blocked:
+            if not self._save_warned:
+                self._save_warned = True
+                log.warning("procedures: not writing %s (it could not be read nor set "
+                            "aside)", self.path)
+            return
         try:
             atomic_write(self.path, json.dumps(self._data, indent=1, sort_keys=True,
                                                default=str) + "\n")
@@ -225,6 +284,21 @@ class RunLog:
         with self._lock:
             return key in self._data["runs"]
 
+    def latest_key(self, pid: str, event_id: str) -> "str | None":
+        """The key of the newest run of ``event_id`` by ``pid`` (None: never run)."""
+        with self._lock:
+            return self._latest.get((pid, event_id))
+
+    def has_completed(self, pid: str, event_id: str, key: str) -> bool:
+        """The dedupe test: the newest run of ``(pid, event_id)`` is ``key`` and it
+        finished ``done``. A moved-back tag (an older key) and a failed, cancelled
+        or interrupted run are not completed, so they run again."""
+        with self._lock:
+            if self._latest.get((pid, event_id)) != key:
+                return False
+            rec = self._data["runs"].get(key)
+            return isinstance(rec, dict) and rec.get("status") == "done"
+
     def get(self, key: str) -> "dict | None":
         with self._lock:
             rec = self._data["runs"].get(key)
@@ -233,6 +307,7 @@ class RunLog:
     def start(self, key: str, rec: dict) -> None:
         with self._lock:
             self._data["runs"][key] = dict(rec)
+            self._latest[(rec.get("instance"), (rec.get("event") or {}).get("id"))] = key
             self._save()
 
     def finish(self, key: str, **fields) -> None:
@@ -349,8 +424,19 @@ class _Job:
     create_tag: "dict | None" = None
     block: "dict | None" = None
     run_key: str = ""
+    cancel_reason: str = ""         # set when disable/remove/switch/shutdown cancels it
     done: threading.Event = field(default_factory=threading.Event)
     outcomes: list = field(default_factory=list)
+
+
+@dataclass
+class _Skipped:
+    """A trigger matched while its instance could not run it: the event, the
+    handlers it matched (so *Run again* runs exactly those) and, for a dropped
+    manual run, the trigger tag it was to create."""
+    event: Any
+    handlers: tuple = ()
+    create_tag: "dict | None" = None
 
 
 class _Inst:
@@ -370,7 +456,7 @@ class _Inst:
         self.cancel: "threading.Event | None" = None
         self.status_text = ""
         self.last_result: "dict | None" = None
-        self.skipped: OrderedDict = OrderedDict()   # run_key -> event
+        self.skipped: OrderedDict = OrderedDict()   # run_key -> _Skipped
         self.orphaned: set = set()
         self.edited: dict = {}             # block_id -> block record
         self.multiple_headings = False
@@ -388,6 +474,7 @@ class ProcedureRunner:
         self._s = services
         self._clock = clock
         self._insts: dict = {}
+        self._detached: dict = {}          # pid -> _Inst that left the set mid-run
         self._logs: dict = {}
         self._logs_lock = threading.Lock()
         self._tags = TagIndex()
@@ -460,8 +547,9 @@ class ProcedureRunner:
         end = time.monotonic() + timeout
         with self._idle:
             while True:
+                insts = list(self._insts.values()) + list(self._detached.values())
                 busy = self._pending > 0 or any(i.current is not None or i.queue
-                                                for i in list(self._insts.values()))
+                                                for i in insts)
                 if not busy:
                     return True
                 left = end - time.monotonic()
@@ -495,8 +583,11 @@ class ProcedureRunner:
 
     def set_instances(self, specs) -> None:
         """Replace the armed set (the active project's instances). Instances that
-        leave the set are disarmed, but a run in progress finishes against its own
-        project (a project switch cancels nothing); use ``remove`` to cancel."""
+        leave the set are disarmed and their queued firings dropped (visibly), but a
+        run in progress finishes against its own project (a project switch cancels
+        nothing) and stays reachable: ``remove`` and shutdown still cancel it, and
+        an instance that comes back (switching back, *Update from library*) queues
+        behind it instead of starting a second concurrent run."""
         specs = list(specs)
         self._post(lambda: self._set_instances(specs))
 
@@ -515,6 +606,11 @@ class ProcedureRunner:
         """Pause everything (``reason`` shown on the cards), e.g. "durable store
         disabled — procedures paused"; None resumes."""
         self._post(lambda: self._set_paused(reason or ""))
+
+    def refresh_units(self) -> None:
+        """The sources' units may have changed (the app's ports changed): forget the
+        cached units so the next readings ask ``services.source_unit`` again."""
+        self._post(self._units.clear)
 
     def load_tags(self, markers) -> None:
         """Seed the tag index with copies of every current tag (no triggering)."""
@@ -563,21 +659,62 @@ class ProcedureRunner:
             return None
         return list(job.outcomes)
 
-    def build_report(self, span: tuple, timeout: "float | None" = None) -> list:
+    def build_report(self, span: tuple, timeout: "float | None" = None, *,
+                     cancelled: "Callable[[], bool] | None" = None,
+                     progress: "Callable[[int, int], None] | None" = None) -> list:
         """Replay ``span`` for every enabled instance (tags, thresholds, predicates,
         then on_span) and return every run's outcome — done, failed, skipped as
-        already run, with each block's action (``kept_edited`` included)."""
+        already run, with each block's action (``kept_edited`` included).
+
+        An instance busy with a live run is not queued behind it: it gets an
+        immediate ``busy`` outcome. ``timeout`` is ONE deadline for the whole
+        report; ``cancelled()`` is polled (a cancellable task's flag) and
+        ``progress(k, n)`` is called as instances finish. A job that is still
+        queued when the deadline passes or the caller cancels is taken out of the
+        queue (so no stray scan runs later with nobody to report to) and listed
+        as ``timeout`` / ``cancelled``; one already running finishes on the card."""
         if threading.current_thread() is self._thread:
             raise RuntimeError("build_report would deadlock on the dispatcher thread")
         jobs = self._call(lambda: self._build_report(tuple(span)))
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
         out: list = []
-        for job in jobs:
-            if not job.done.wait(timeout):
+        stop = ""
+        for k, job in enumerate(jobs):
+            if not stop:
+                stop = self._await(job, deadline, cancelled)
+            if stop and not job.done.is_set():
+                self._post(lambda j=job, why=stop: self._abandon(j, why))
                 out.append(RunOutcome(job.pid, job.spec.name, job.run_id, "", "",
-                                      float(span[0]), "timeout"))
-                continue
-            out += job.outcomes
+                                      float(span[0]), stop,
+                                      error="Build report " + ("timed out"
+                                                               if stop == "timeout"
+                                                               else "was cancelled")))
+                out += list(job.outcomes)            # what a running scan did so far
+            else:
+                out += job.outcomes
+            if progress is not None:
+                try:
+                    progress(k + 1, len(jobs))
+                except Exception:
+                    log.warning("procedures: progress callback failed", exc_info=True)
         return out
+
+    @staticmethod
+    def _await(job: "_Job", deadline: "float | None",
+               cancelled: "Callable[[], bool] | None") -> str:
+        """Wait for ``job``: "" once done, "timeout" past ``deadline``, "cancelled"
+        when ``cancelled()`` says so."""
+        while not job.done.is_set():
+            if cancelled is not None and cancelled():
+                return "cancelled"
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                return "timeout"
+            step = 0.1 if cancelled is not None else left
+            if step is not None and left is not None:
+                step = min(step, left)
+            job.done.wait(step)
+        return ""
 
     def shutdown(self, timeout: float = 2.0) -> None:
         """Cancel every run, join for about ``timeout`` seconds, mark stragglers
@@ -585,10 +722,9 @@ class ProcedureRunner:
         if self._closing:
             return
         self._closing = True
-        for inst in list(self._insts.values()):
-            inst.queue.clear()
-            if inst.cancel is not None:
-                inst.cancel.set()
+        for inst in list(self._insts.values()) + list(self._detached.values()):
+            self._drop_queue(inst, "the app closed", keep_skipped=False)
+            self._cancel_current(inst, "shutdown")
         end = time.monotonic() + timeout
         for th in list(self._threads):
             th.join(max(0.0, end - time.monotonic()))
@@ -619,9 +755,19 @@ class ProcedureRunner:
             inst.enabled = rl.enabled(spec.id)
             inst.enabled_at = rl.enabled_at(spec.id)
             self._restore_from_log(inst, rl)
+            det = self._detached.pop(spec.id, None)
+            if det is not None and det.current is not None:
+                # its run is still going: one run per instance, so new firings
+                # queue behind it and remove/disable/shutdown can still cancel it
+                inst.current, inst.cancel = det.current, det.cancel
             self._arm(inst)
             new[spec.id] = inst
         gone = [pid for pid in self._insts if pid not in new]
+        for pid in gone:
+            old = self._insts[pid]
+            self._drop_queue(old, "its project is no longer active", keep_skipped=False)
+            if old.current is not None:
+                self._detached[pid] = old
         self._insts = new
         self._rebuild_key_map()
         with self._state_lock:
@@ -641,12 +787,14 @@ class ProcedureRunner:
                          if r.get("orphaned")} - {None}
 
     def _remove(self, pid: str) -> None:
+        det = self._detached.pop(pid, None)
+        if det is not None:
+            self._cancel_current(det, "removed")
         inst = self._insts.pop(pid, None)
         if inst is None:
             return
-        inst.queue.clear()
-        if inst.cancel is not None:
-            inst.cancel.set()
+        self._drop_queue(inst, "the instance was removed", keep_skipped=False)
+        self._cancel_current(inst, "removed")
         self._rebuild_key_map()
         with self._state_lock:
             self._states.pop(pid, None)
@@ -664,11 +812,65 @@ class ProcedureRunner:
             inst.strikes = 0
         else:
             inst.disabled_reason = reason
-            inst.queue.clear()
-            if inst.cancel is not None:
-                inst.cancel.set()
+            self._drop_queue(inst, "the instance was switched off", keep_skipped=True)
+            self._cancel_current(inst, "disabled")
         self._arm(inst)
         self._publish(inst)
+
+    def _drop_queue(self, inst: _Inst, reason: str, *, keep_skipped: bool) -> None:
+        """Drop every queued job of ``inst`` without losing it silently (disable,
+        remove, a project switch, shutdown)."""
+        jobs = list(inst.queue)
+        if jobs:
+            self._drop_jobs(inst, jobs, reason, keep_skipped=keep_skipped,
+                            persist_manual=True)
+
+    def _drop_jobs(self, inst: _Inst, jobs: list, reason: str, *, keep_skipped: bool,
+                   persist_manual: bool) -> None:
+        """Take ``jobs`` out of the queue. Each gets a ``cancelled`` outcome and its
+        ``done`` set (so Build report and ``wait_run`` return at once instead of
+        waiting out their timeout); an event job is counted as skipped while
+        inactive (``keep_skipped``) so *Run again* offers it; a manual run's
+        trigger tag, which exists only in this runner until the run creates it, is
+        kept in an ``interrupted`` run-log entry so *Run again* can still create it
+        after a restart."""
+        for job in jobs:                       # in place, by identity
+            for i, q in enumerate(inst.queue):
+                if q is job:
+                    del inst.queue[i]
+                    break
+        for job in jobs:
+            ev = job.event
+            key = dedupe_key(inst.spec.id, ev) if ev is not None else ""
+            if job.kind == "event" and ev is not None:
+                if keep_skipped:
+                    self._skip(inst, key, _Skipped(ev, tuple(job.handlers),
+                                                   job.create_tag))
+                if persist_manual and job.create_tag is not None:
+                    now = float(self._clock())
+                    self._log(job.spec.project_path).start(key, {
+                        "instance": inst.spec.id, "status": "interrupted",
+                        "result": "interrupted", "started": now, "ended": now,
+                        "event": event_to_dict(ev), "outputs": {},
+                        "error": f"not run: {reason}", "run_id": job.run_id,
+                        "handlers": list(job.handlers),
+                        "create_tag": dict(job.create_tag)})
+            job.outcomes.append(RunOutcome(
+                inst.spec.id, inst.spec.name, job.run_id, key,
+                getattr(ev, "id", "") if ev is not None else "",
+                float(ev.t) if ev is not None else float((job.span or (0.0,))[0]),
+                "cancelled", error=f"not run: {reason}"))
+            job.done.set()
+
+    @staticmethod
+    def _cancel_current(inst: _Inst, reason: str) -> None:
+        """Cancel the instance's running job; its run is recorded ``interrupted``
+        (not a result: the event runs again on its next firing and on Build
+        report)."""
+        if inst.current is not None and not inst.current.cancel_reason:
+            inst.current.cancel_reason = reason
+        if inst.cancel is not None:
+            inst.cancel.set()
 
     def _set_bindings(self, pid: str, mapping: dict) -> None:
         inst = self._insts.get(pid)
@@ -699,7 +901,7 @@ class ProcedureRunner:
         """The exec'd module for ``path``, reloaded when the file changed; refuses
         a file this machine has not trusted (built-ins are always trusted)."""
         real = os.path.realpath(path)
-        stamp = file_stamp(real)
+        stamp = bundle_stamp(real)         # the code AND its templates (trust covers both)
         with self._mod_lock:
             hit = self._modules.get(real)
             if hit is not None and hit[0] == stamp:
@@ -751,13 +953,21 @@ class ProcedureRunner:
         return out
 
     def _source_unit(self, key: str) -> str:
-        if key not in self._units:
-            try:
-                self._units[key] = str(self._s.source_unit(key) or "")
-            except Exception:
-                log.warning("procedures: no unit for %s", key, exc_info=True)
-                self._units[key] = ""
-        return self._units[key]
+        """The source's unit, cached per key until bindings change or the app calls
+        ``refresh_units``. An empty answer (the port list not refreshed yet) is
+        NOT cached: the next reading asks again, so the live path never compares
+        unconverted values with the sink's threshold for a whole session."""
+        hit = self._units.get(key)
+        if hit:
+            return hit
+        try:
+            unit = str(self._s.source_unit(key) or "")
+        except Exception:
+            log.warning("procedures: no unit for %s", key, exc_info=True)
+            unit = ""
+        if unit:
+            self._units[key] = unit
+        return unit
 
     def _convert(self, sink_unit: str, src_unit: str, v):
         if not sink_unit or not src_unit or sink_unit == src_unit:
@@ -775,7 +985,8 @@ class ProcedureRunner:
             return
         for inst in list(self._insts.values()):
             window = self._window(inst)
-            if not tag_fires(inst.spec.id, m, local=local, window=window):
+            if not in_project(m, inst.spec.project_id) or \
+                    not tag_fires(inst.spec.id, m, local=local, window=window):
                 continue
             names = [n for n, trig in inst.tag_trigs if tag_matches(trig, m)]
             ev = TagEvent(tag=m, local=local, targeted=bool(targets(m)))
@@ -792,10 +1003,10 @@ class ProcedureRunner:
             hit.update(rl.mark_orphaned(tag_id))
         for inst in self._insts.values():
             dropped = [j for j in inst.queue if getattr(j.event, "id", None) == tag_id]
-            for j in dropped:
-                inst.queue.remove(j)
-                j.done.set()
-            for k in [k for k, ev in inst.skipped.items() if ev.id == tag_id]:
+            if dropped:
+                self._drop_jobs(inst, dropped, "its trigger tag was deleted",
+                                keep_skipped=False, persist_manual=False)
+            for k in [k for k, sk in inst.skipped.items() if sk.event.id == tag_id]:
                 del inst.skipped[k]
             if inst.spec.id in hit:
                 inst.orphaned.add(tag_id)
@@ -876,18 +1087,23 @@ class ProcedureRunner:
 
     def _fire(self, inst: _Inst, ev, names) -> None:
         key = dedupe_key(inst.spec.id, ev)
-        if self._log(inst.spec.project_path).has(key) or self._in_flight(inst, key):
+        if self._log(inst.spec.project_path).has_completed(inst.spec.id, ev.id, key) \
+                or self._in_flight(inst, key):
             return
         if not inst.enabled:
             if key not in inst.skipped:
-                inst.skipped[key] = ev
-                while len(inst.skipped) > SKIPPED_KEEP:
-                    inst.skipped.popitem(last=False)
+                self._skip(inst, key, _Skipped(ev, tuple(names)))
                 self._publish(inst)
             return
         self._enqueue(inst, _Job(run_id=uuid.uuid4().hex, pid=inst.spec.id, kind="event",
                                  spec=inst.spec, event=ev, handlers=tuple(names),
                                  window_end=self._window_end(inst, ev)))
+
+    @staticmethod
+    def _skip(inst: _Inst, key: str, sk: _Skipped) -> None:
+        inst.skipped[key] = sk
+        while len(inst.skipped) > SKIPPED_KEEP:
+            inst.skipped.popitem(last=False)
 
     # ----------------------------------------------------- dispatcher: jobs --
     def _enqueue(self, inst: _Inst, job: _Job) -> None:
@@ -913,6 +1129,9 @@ class ProcedureRunner:
 
     def _job_done(self, job: _Job) -> None:
         self._threads = {th for th in self._threads if th.is_alive()}
+        det = self._detached.get(job.pid)
+        if det is not None and det.current is job:
+            del self._detached[job.pid]
         inst = self._insts.get(job.pid)
         if inst is None:
             return
@@ -921,7 +1140,10 @@ class ProcedureRunner:
         for oc in job.outcomes:
             if oc.status == "skipped":
                 continue
-            inst.last_result = {"result": oc.result, "status": oc.status,
+            result = oc.result
+            if oc.status in ("cancelled", "interrupted"):
+                result = "interrupted"                # visible, and runs again
+            inst.last_result = {"result": result, "status": oc.status,
                                 "t": float(self._clock()), "event_id": oc.event_id,
                                 "run_key": oc.run_key, "message": oc.error[-500:],
                                 "problems": list(oc.problems)}
@@ -976,21 +1198,25 @@ class ProcedureRunner:
         inst = self._insts.get(pid)
         if inst is None:
             raise ProcedureError(f"no procedure instance {pid!r}")
-        ev = None
-        for k, sev in list(inst.skipped.items()):
-            if sev.id == event_id:
-                ev = sev
+        ev, names, create = None, (), None
+        for k, sk in list(inst.skipped.items()):
+            if sk.event.id == event_id:
+                ev, names, create = sk.event, sk.handlers, sk.create_tag
                 del inst.skipped[k]
                 break
         if ev is None:
             for _k, rec in reversed(self._log(inst.spec.project_path).entries(pid)):
                 if (rec.get("event") or {}).get("id") == event_id:
                     ev = event_from_dict(rec["event"], self._tags.get)
+                    names = tuple(rec.get("handlers") or ())
+                    if rec.get("create_tag") and self._tags.get(event_id) is None:
+                        create = dict(rec["create_tag"])     # a dropped manual run
                     break
         if ev is None:
             raise ProcedureError(f"no run of {inst.spec.name} for event {event_id!r}")
         job = _Job(run_id=uuid.uuid4().hex, pid=pid, kind="event", spec=inst.spec,
-                   event=ev, force=True, window_end=self._window_end(inst, ev))
+                   event=ev, handlers=tuple(names), force=True, create_tag=create,
+                   window_end=self._window_end(inst, ev))
         self._enqueue(inst, job)
         return job.run_id
 
@@ -1017,9 +1243,32 @@ class ProcedureRunner:
             job = _Job(run_id=uuid.uuid4().hex, pid=inst.spec.id, kind="scan",
                        spec=inst.spec, span=(float(span[0]), float(span[1])),
                        window_end=float(span[1]))
-            self._enqueue(inst, job)
+            cur = inst.current
+            if cur is not None and cur.kind != "scan":
+                # a live run may wait for hours (a pump-down's wait_until): never
+                # queue the report behind it
+                what = getattr(cur.event, "id", "") if cur.event is not None else ""
+                job.outcomes.append(RunOutcome(
+                    inst.spec.id, inst.spec.name, job.run_id, "", what, float(span[0]),
+                    "busy", error="a live run is in progress; Build report skipped "
+                                  "this instance — build again when it has finished"))
+                job.done.set()
+                self._runs[job.run_id] = job
+            else:
+                self._enqueue(inst, job)
             jobs.append(job)
         return jobs
+
+    def _abandon(self, job: _Job, why: str) -> None:
+        """Build report gave up on ``job``: take it out of the queue if it has not
+        started (a running one finishes and reports to the card)."""
+        inst = self._insts.get(job.pid)
+        if inst is None or job.done.is_set() or not any(j is job for j in inst.queue):
+            return
+        self._drop_jobs(inst, [job], "Build report " + ("timed out" if why == "timeout"
+                                                        else "was cancelled"),
+                        keep_skipped=False, persist_manual=False)
+        self._publish(inst)
 
     def _set_status_text(self, pid: str, msg: str) -> None:
         def step():
@@ -1063,7 +1312,9 @@ class ProcedureRunner:
                        event=event, params=self._params(spec, meta), sinks=sinks,
                        template_path=spec.template_path,
                        heading=spec.heading or meta.heading, doc=spec.doc or meta.doc,
-                       cancel=cancel, window_end=window_end, tag_source=self._tags.query,
+                       cancel=cancel, window_end=window_end,
+                       tag_source=lambda k, a, b: [m for m in self._tags.query(k, a, b)
+                                                   if in_project(m, spec.project_id)],
                        status_cb=lambda msg: self._set_status_text(spec.id, msg),
                        procedure_title=meta.title)
 
@@ -1091,8 +1342,8 @@ class ProcedureRunner:
             return hit or [h for h in loaded.handlers
                            if any(isinstance(t, TagTrigger) for t in h.triggers)]
         if isinstance(src, ThresholdEvent):
-            return [h for h in loaded.handlers if any(
-                isinstance(t, ThresholdTrigger) and t.sink == src.sink for t in h.triggers)]
+            return [h for h in loaded.handlers
+                    if any(_detected_by(t, src) for t in h.triggers)]
         if isinstance(src, SpanEvent):
             return loaded.handlers_for(SpanTrigger)
         return []
@@ -1105,7 +1356,7 @@ class ProcedureRunner:
         oc = RunOutcome(instance_id=spec.id, name=spec.name, run_id=job.run_id, run_key=key,
                         event_id=event.id, event_t=float(event.t), status="failed",
                         result="error")
-        if not force and rl.has(key):
+        if not force and rl.has_completed(spec.id, event.id, key):
             prev = rl.get(key) or {}
             oc.status, oc.result = "skipped", prev.get("result")
             oc.blocks = list((prev.get("outputs") or {}).get("blocks") or [])
@@ -1115,7 +1366,7 @@ class ProcedureRunner:
         rl.start(key, {"instance": spec.id, "status": "started",
                        "started": float(self._clock()), "ended": None,
                        "event": event_to_dict(event), "outputs": {}, "error": "",
-                       "run_id": job.run_id})
+                       "run_id": job.run_id, "handlers": list(names or ())})
         self._set_status_text(spec.id, "running")
         ctx = None
         error = ""
@@ -1135,8 +1386,20 @@ class ProcedureRunner:
                 except Timeout as e:
                     self._timeout_result(ctx, e)
             oc.status, oc.result = "done", ("warning" if ctx.warned else "ok")
+            missed = [b for b in ctx.outputs["blocks"] if b.get("action") == NOT_PLACED]
+            for b in missed:
+                # §18.4: a block the doc service could not place marks the run
+                # "report not placed" — never a plain "ok" on the card
+                why = f" ({b['reason']})" if b.get("reason") else ""
+                ctx.problems.append(f"report not placed in {b.get('doc')} under "
+                                    f"{b.get('heading')!r}{why}")
+            if missed and oc.result == "ok":
+                oc.result = "warning"
         except Cancelled:
-            oc.status, oc.result = "cancelled", None
+            if job.cancel_reason or self._closing:
+                oc.status, oc.result = "interrupted", "interrupted"
+            else:
+                oc.status, oc.result = "cancelled", None
         except Exception as e:
             log.warning("procedure %s failed on %s", spec.name, event.id, exc_info=True)
             error = traceback.format_exc() if not isinstance(e, ProcedureLoadError) \
@@ -1171,7 +1434,10 @@ class ProcedureRunner:
         t = e.deadline if e.deadline is not None else float(ctx.event.t)
         within = f"not reached within {duration(e.timeout)}" if e.timeout else \
             "not reached within the window"
-        ctx.tag(t, f"{ctx.instance.name}: {within}", severity="warn", key="timeout",
+        # no explicit key: the call index, i.e. the key the handler's own next
+        # result tag uses — a re-run that succeeds replaces this warning (and a
+        # later timeout replaces a stale success) instead of piling up beside it
+        ctx.tag(t, f"{ctx.instance.name}: {within}", severity="warn",
                 payload={"ok": False, "reason": str(e), "timeout_s": e.timeout})
         try:
             ctx.report(ok=False, reason=str(e), timeout_s=e.timeout, deadline=e.deadline,
@@ -1182,6 +1448,7 @@ class ProcedureRunner:
             log.warning("procedure %s: timeout report not placed", ctx.instance.name,
                         exc_info=True)
             ctx.log(f"report not placed: {type(re).__name__}: {re}")
+            ctx.problems.append(f"report not placed: {type(re).__name__}: {re}")
 
     def _error_tag(self, spec: InstanceSpec, event, e: BaseException, rl: RunLog) -> None:
         kind = type(e).__name__
@@ -1222,13 +1489,22 @@ class ProcedureRunner:
         t0, t1 = job.span
         try:
             loaded = self._load(spec.template_path)
-            found = self._replay(spec, loaded, t0, t1)
+            problems: list = []
+            found = self._replay(spec, loaded, t0, t1, problems)
         except Exception as e:
             log.warning("procedure %s: window replay failed", spec.name, exc_info=True)
             job.outcomes.append(RunOutcome(spec.id, spec.name, job.run_id, "", "", t0,
                                            "failed", "error",
                                            error=f"{type(e).__name__}: {e}"))
             return
+        if problems:
+            # a hub gap in the history the triggers were replayed over: events in it
+            # may be missing — say so instead of listing a quietly short report
+            job.outcomes.append(RunOutcome(spec.id, spec.name, job.run_id, "", "", t0,
+                                           "incomplete", "warning",
+                                           error="incomplete data: triggers over the "
+                                                 "missing span may be absent",
+                                           problems=list(problems)))
         for ev, names in found:
             if cancel.is_set():
                 break
@@ -1240,9 +1516,14 @@ class ProcedureRunner:
                                               True))
 
     def _series(self, spec: InstanceSpec, meta: ProcedureMeta, sink: str, key: str,
-                t0: float, t1: float) -> tuple:
-        problems: list = []
-        t, v = self._s.read_raw(key, t0, t1, problems)
+                t0: float, t1: float, problems: list) -> tuple:
+        """``(t, v)`` of ``key`` over the window in the sink's unit; the resolver's
+        problems (coverage it could not fetch) are appended to ``problems``."""
+        got: list = []
+        t, v = self._s.read_raw(key, t0, t1, got)
+        for p in got:
+            if p not in problems:
+                problems.append(p)
         t = np.asarray(t, dtype=float)
         v = np.asarray(v, dtype=float)
         cv = self._convert(meta.sinks[sink]["unit"], self._source_unit_ro(key), v)
@@ -1251,10 +1532,12 @@ class ProcedureRunner:
         return t, np.asarray(cv, dtype=float)
 
     def _replay(self, spec: InstanceSpec, loaded: LoadedProcedure, t0: float,
-                t1: float) -> list:
+                t1: float, problems: "list | None" = None) -> list:
         """Every event the triggers would have produced over ``[t0, t1]`` — the same
         detectors as the live path over ``read_raw`` and the tag list — as
-        ``[(event, [handler names])]`` sorted by event time."""
+        ``[(event, [handler names])]`` sorted by event time. The reads' problems
+        (hub gaps) go to ``problems``."""
+        problems = [] if problems is None else problems
         window = (t0, t1)
         meta = loaded.meta
         found: OrderedDict = OrderedDict()
@@ -1270,7 +1553,7 @@ class ProcedureRunner:
 
         def series(sink, key):
             if sink not in series_cache:
-                series_cache[sink] = self._series(spec, meta, sink, key, t0, t1)
+                series_cache[sink] = self._series(spec, meta, sink, key, t0, t1, problems)
             return series_cache[sink]
 
         for h in loaded.handlers:
@@ -1278,8 +1561,9 @@ class ProcedureRunner:
                 if isinstance(trig, (TagTrigger, RecordingTrigger)):
                     kind = trig.kind if isinstance(trig, TagTrigger) else "recording"
                     for tag in self._s.list_tags(kind, t0, t1):
-                        if tag_matches(trig, tag) and tag_fires(spec.id, tag, local=True,
-                                                                window=window, replay=True):
+                        if tag_matches(trig, tag) and in_project(tag, spec.project_id) \
+                                and tag_fires(spec.id, tag, local=True, window=window,
+                                              replay=True):
                             add(TagEvent(tag=tag, local=True, targeted=bool(targets(tag))),
                                 h.name)
                 elif isinstance(trig, ThresholdTrigger):
@@ -1296,8 +1580,8 @@ class ProcedureRunner:
             stream: list = []
             seq = 0
             for tag in self._s.list_tags(None, t0, t1):
-                if is_own(spec.id, tag) or not tag_fires(spec.id, tag, local=True,
-                                                         window=window, replay=True):
+                if is_own(spec.id, tag) or not in_project(tag, spec.project_id) or \
+                        not tag_fires(spec.id, tag, local=True, window=window, replay=True):
                     continue
                 stream.append((float(tag.t), 0, seq,
                                TagEvent(tag=tag, local=True, targeted=bool(targets(tag)))))
@@ -1367,8 +1651,8 @@ class ProcedureRunner:
             enabled=inst.enabled, routed=routed, required=required, sinks=sinks,
             last_result=dict(last) if last else None, running=inst.current is not None,
             queued=len(inst.queue), skipped=len(inst.skipped),
-            skipped_events=[dict(event_to_dict(ev), run_key=k)
-                            for k, ev in inst.skipped.items()],
+            skipped_events=[dict(event_to_dict(sk.event), run_key=k)
+                            for k, sk in inst.skipped.items()],
             orphaned=sorted(inst.orphaned), edited_blocks=sorted(inst.edited),
             multiple_headings=inst.multiple_headings,
             error=inst.load_error or meta.error or inst.error,
@@ -1392,10 +1676,21 @@ class ProcedureRunner:
             log.warning("procedures: notify failed", exc_info=True)
 
 
+def _detected_by(trig, ev: ThresholdEvent) -> bool:
+    """Whether threshold ``trig`` is the one that produced ``ev`` (an event logged
+    without its trigger matches every threshold on its sink)."""
+    if not isinstance(trig, ThresholdTrigger) or trig.sink != ev.sink:
+        return False
+    if ev.below is None and ev.above is None:
+        return True
+    return (trig.below == ev.below and trig.above == ev.above
+            and float(trig.hold_s or 0.0) == float(ev.hold_s or 0.0))
+
+
 def _result_of(rec: dict) -> dict:
     status = rec.get("status")
     result = rec.get("result")
-    if status == "interrupted":
+    if status in ("interrupted", "cancelled"):
         result = "interrupted"
     return {"result": result, "status": status, "t": rec.get("ended") or rec.get("started"),
             "event_id": (rec.get("event") or {}).get("id"),

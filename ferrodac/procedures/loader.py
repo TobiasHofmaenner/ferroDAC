@@ -22,7 +22,7 @@ import shutil
 from dataclasses import dataclass
 
 from ..core.connectors import default_config_dir
-from ._files import atomic_write, sha256_file
+from ._files import atomic_write, bundle_shas, companion_files, sha256_file
 from .contract import LIBRARY_DIR, ProcedureMeta, load_metadata
 
 PROJECT_SUBDIR = "procedures"
@@ -103,26 +103,6 @@ def find_template(template_id: str, project_dir: "str | None" = None,
     return None
 
 
-def companion_files(py_path: str) -> list:
-    """The files that travel with a procedure: its sibling ``<stem>.md`` and every
-    ``templates/<stem>.*`` — as ``(src, path relative to the procedures folder)``."""
-    folder = os.path.dirname(py_path)
-    stem = os.path.splitext(os.path.basename(py_path))[0]
-    out = []
-    md = os.path.join(folder, stem + ".md")
-    if os.path.isfile(md):
-        out.append((md, stem + ".md"))
-    tdir = os.path.join(folder, "templates")
-    try:
-        names = sorted(os.listdir(tdir))
-    except OSError:
-        names = []
-    for n in names:
-        if os.path.splitext(n)[0] == stem and os.path.isfile(os.path.join(tdir, n)):
-            out.append((os.path.join(tdir, n), "templates/" + n))
-    return out
-
-
 def copy_into_project(info: TemplateInfo, project_dir: str) -> str:
     """Copy the template's ``.py`` and its companions into ``<project>/procedures/``
     (overwriting older copies: this is also *Update from library*) and return the
@@ -146,14 +126,7 @@ def library_counterpart(instance_path: str) -> "TemplateInfo | None":
     return find_template(meta.id, None, sources=("library", "builtin"))
 
 
-def _bundle_shas(py_path: str) -> dict:
-    out = {}
-    for src, rel in [(py_path, "@py"), *companion_files(py_path)]:
-        try:
-            out[rel] = sha256_file(src)
-        except OSError:
-            out[rel] = ""
-    return out
+_bundle_shas = bundle_shas            # the trust record hashes the same bundle
 
 
 def library_differs(instance_path: str) -> bool:

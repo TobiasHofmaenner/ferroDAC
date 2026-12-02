@@ -12,12 +12,15 @@ Delivery rules for tags (``tag_fires``):
 * a tag is never delivered to the instance that produced it (origin
   ``procedure`` with origin id = the instance): results and error tags cannot
   re-trigger their own procedure;
-* a tag carrying ``procedure:<id>`` refs is *targeted*: it fires those instances
-  and no other, whatever the watch window says;
+* hub arrivals (``local=False``) never fire automatically (§18.4 "Not in this
+  step"), targeted or not: a manual run made on another machine ran THERE, and
+  running it again here would write a second report block and a colliding commit;
+* a tag carrying ``procedure:<id>`` refs is *targeted*: among local firings (and
+  in a replay) it fires those instances and no other, whatever the watch window
+  says;
 * an untargeted tag fires every declaring instance; a user tag always, a
   device/processor/system/procedure tag only when its data time lies inside the
-  instance's watch window;
-* hub arrivals (``local=False``) never fire automatically (§18.4 "Not in this step").
+  instance's watch window.
 """
 
 from __future__ import annotations
@@ -27,7 +30,7 @@ from typing import Callable
 
 from ..store.intervals import GAP_MIN_S
 from .contract import RecordingTrigger, TagTrigger, ThresholdTrigger
-from .events import ThresholdEvent, ms
+from .events import PredicateEvent, ThresholdEvent, ms
 
 ORIGIN_PROCEDURE = "procedure"
 REF_PROCEDURE = "procedure"
@@ -56,6 +59,18 @@ def refs_of(tag, dim: str) -> list:
 def targets(tag) -> set:
     """The instance ids a tag is aimed at (its ``procedure:<id>`` refs)."""
     return set(refs_of(tag, REF_PROCEDURE))
+
+
+def in_project(tag, project_id: str) -> bool:
+    """The Events-lens rule for a run of ``project_id``: an unfiled tag belongs to
+    every project, a filed one (``Marker.projects`` or ``project:`` refs) only to
+    the projects it names, and a tag aimed at an instance (``procedure:`` refs)
+    belongs wherever that instance runs. A parallel chamber's tags in an
+    overlapping span therefore never fire, nor show in ``ctx.tags``, here."""
+    if not project_id:
+        return True
+    projects = refs_of(tag, REF_PROJECT)
+    return not projects or project_id in projects or bool(targets(tag))
 
 
 def is_own(instance_id: str, tag) -> bool:
@@ -112,11 +127,11 @@ def tag_fires(instance_id: str, tag, *, local: bool, window: tuple,
     scan is the explicit, by-hand path."""
     if is_own(instance_id, tag):
         return False
+    if not local and not replay:
+        return False                      # hub arrivals never fire live, aimed or not
     aimed = targets(tag)
     if aimed:
         return instance_id in aimed
-    if not local and not replay:
-        return False
     if getattr(tag, "origin_kind", "user") == "user" and not replay:
         return True
     return in_window(float(tag.t), window)
@@ -182,7 +197,9 @@ class ThresholdDetector:
                 t_cross, v_cross = self._pending
                 self.state, self._pending = _TRUE, None
                 return ThresholdEvent(sink=self.trig.sink, key=self.key,
-                                      t_cross=t_cross, value=v_cross)
+                                      t_cross=t_cross, value=v_cross,
+                                      below=self.trig.below, above=self.trig.above,
+                                      hold_s=float(self.trig.hold_s or 0.0))
             return None
         # state TRUE: wait for the opposite condition to hold for hold_s
         if c:
@@ -223,24 +240,32 @@ class PredicateView:
 
 class EdgeDetector:
     """Edge-triggering for ``on_event``: a predicate returning a bool fires on each
-    False→True transition (the state starts False, so a first True fires); one
-    returning a key (anything but a bool or None) fires once per distinct key, and
-    a falsy result resets the bool edge. Exceptions propagate to the runner, which
-    counts them against the instance."""
+    False→True transition; one returning a key (anything but a bool or None) fires
+    once per distinct key, and a falsy result resets the bool edge. Exceptions
+    propagate to the runner, which counts them against the instance.
+
+    Like the threshold state machine, the detector starts in an *unknown* state:
+    the first evaluation after (re)arming only records what the predicate says and
+    never fires. Live, a re-arm (restart, enable toggle, rebinding) therefore does
+    not fire again inside a condition that already held, and a Build report whose
+    window starts inside a true region does not invent an event live never had."""
 
     def __init__(self, fn: Callable, name: str = ""):
         self.fn = fn
         self.name = name or getattr(fn, "__name__", "predicate")
+        self._known = False
         self._prev = False
         self._keys: set = set()
 
     def feed(self, view: PredicateView) -> "tuple[bool, object]":
         r = self.fn(view, view.event)
+        first = not self._known
+        self._known = True
         if r is None or r is False:
             self._prev = False
             return False, None
         if r is True:
-            fire = not self._prev
+            fire = not self._prev and not first
             self._prev = True
             return fire, None
         try:
@@ -251,10 +276,16 @@ class EdgeDetector:
         if key in self._keys:
             return False, key
         self._keys.add(key)
-        return True, key
+        return not first, key
 
 
 def dedupe_key(instance_id: str, event) -> str:
-    """The run log key ``(instance, event id, event time, t_end)`` as one string."""
+    """The run log key ``(instance, event id, event time, t_end)`` as one string.
+    A keyed predicate event leaves the times out: its key is its identity, so a
+    key that already ran is not run again after a restart or re-arm, nor by a
+    Build report whose window starts later (the run log still records the real
+    event time)."""
+    if isinstance(event, PredicateEvent) and event.keyed:
+        return f"{instance_id}|{event.id}||"
     te = getattr(event, "t_end", None)
     return f"{instance_id}|{event.id}|{ms(event.t)}|{'' if te is None else ms(te)}"
