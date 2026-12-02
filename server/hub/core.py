@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import functools
-import json
 import logging
 import os
 import posixpath
@@ -24,7 +23,15 @@ from google.protobuf import json_format
 from ferrodac.core.wirecheck import contained, is_safe_id
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 
+from .records import RELIABLE_WATCH_MAX, JsonRecordTable, offer_reliable  # noqa: F401
+
 log = logging.getLogger("hub")
+
+# A tombstone carries these fields of the live record (the REMOVED event's audit context).
+TAG_TOMB_CARRY = ("t", "kind", "label", "scope", "severity")
+# The one-time copy of tags.json taken at the first start of the refs-aware hub
+# (DESIGN §18.2): roll an older hub back onto it, never onto the live file.
+PRE_REFS_SUFFIX = ".pre-refs"
 
 CONTRACT_VERSION = 1   # wire contract version; MIRRORED in ferrodac/net/__init__.py + the .proto — keep equal
 HUB_VERSION = "0.1.0"
@@ -72,31 +79,9 @@ def _offer(q: "asyncio.Queue", item) -> None:
             pass
 
 
-# Cap on a RELIABLE watcher queue (tags / projects / prompts). These channels must not
-# drop an event silently (a missed delete or close would desync the viewer for good), but
-# a viewer that stops reading must not grow the hub's memory without bound either.
-RELIABLE_WATCH_MAX = 10_000
-
-
-def _offer_reliable(q: "asyncio.Queue", item) -> None:
-    """Non-blocking enqueue onto a RELIABLE watcher queue; never raises. On overflow
-    the whole backlog is discarded and the ``None`` sentinel enqueued instead: the
-    watch stream that meets it ends with RESOURCE_EXHAUSTED, and the client reconnects
-    and re-receives the full snapshot (tags/projects include tombstones; the prompt
-    snapshot holds only OPEN prompts, so a close lost here is not repaired — see
-    WatchPrompts). Unlike `_offer`, nothing is ever dropped silently."""
-    try:
-        q.put_nowait(item)
-    except asyncio.QueueFull:
-        while True:
-            try:
-                q.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-        try:
-            q.put_nowait(None)
-        except asyncio.QueueFull:                # unreachable: the queue was just drained
-            pass
+# The reliable watcher queues (tags / samples / projects / prompts) live with the record
+# table; re-exported here under their historical names.
+_offer_reliable = offer_reliable
 
 
 class Subscriber:
@@ -176,13 +161,15 @@ class Hub:
         self._watchers: set[asyncio.Queue] = set()
         # Tags (DESIGN §7.3): a durable, reliable store keyed by id, merged
         # last-write-wins on version, tombstones kept so deletes propagate.
-        # Held in RAM for fan-out; PERSISTED to a JSON TagBackend so the hub is
+        # Held in RAM for fan-out; PERSISTED to a JSON record table so the hub is
         # authoritative — tags survive a restart (the data already does, via Zarr).
-        self._tags: dict[str, pb.Tag] = {}
-        self._tag_watchers: set[asyncio.Queue] = set()
-        self._tags_path = tags_path
-        self._save_pending = False
-        self._load_tags()
+        # The table (server/hub/records.py, §18.2) loads rollback-safely; at the
+        # first start of this (refs-aware) version the file is copied once to
+        # tags.json.pre-refs so an older hub can be rolled back onto it.
+        self.tags = JsonRecordTable(
+            "tags", pb.Tag, tags_path,
+            make_event=lambda et, t: pb.TagEvent(type=getattr(pb.TagEvent, et), tag=t))
+        self.tags.keep_copy_once(PRE_REFS_SUFFIX)
         # Interaction prompts (§7.3): device requests relayed so a VIEWER can answer.
         # NOT durable (unlike tags) — a prompt is a live, ephemeral request; on a
         # restart the owning agent re-announces its open ones. id -> (WirePrompt, owner
@@ -461,57 +448,32 @@ class Hub:
             _offer(outq, pb.HubMessage(frame_demand=pb.FrameDemand(
                 device_uuid=ref[0], source_id=ref[1], active=active)))
 
-    # -- tag persistence (JSON backend; SQLite/Postgres-CNPG later) ----------
-    def _load_tags(self) -> None:
-        if not self._tags_path or not os.path.isfile(self._tags_path):
-            return
-        try:
-            with open(self._tags_path, encoding="utf-8") as fh:
-                for d in json.load(fh):
-                    t = json_format.ParseDict(d, pb.Tag())
-                    if t.id:
-                        self._tags[t.id] = t
-            log.info("loaded %d tag(s) from %s", len(self._tags), self._tags_path)
-        except Exception as exc:                     # noqa: BLE001
-            log.warning("could not load tags (%s): %s", self._tags_path, exc)
-
-    def _mark_dirty(self) -> None:
-        """Persist soon — coalesce a burst (e.g. a client's snapshot on connect)
-        into one atomic write instead of O(N) rewrites of a growing file."""
-        if not self._tags_path or self._save_pending:
-            return
-        self._save_pending = True
-        try:
-            asyncio.get_running_loop().call_later(1.0, self._flush_tags)
-        except RuntimeError:                         # no loop (tests) → write now
-            self._flush_tags()
-
-    def _flush_tags(self) -> None:
-        self._save_pending = False
-        if not self._tags_path:
-            return
-        try:
-            data = [json_format.MessageToDict(t, preserving_proto_field_name=True)
-                    for t in self._tags.values()]
-            tmp = self._tags_path + ".tmp"
-            os.makedirs(os.path.dirname(self._tags_path) or ".", exist_ok=True)
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(data, fh)
-            os.replace(tmp, self._tags_path)         # atomic — no corruption on crash
-        except Exception as exc:                     # noqa: BLE001
-            log.warning("could not persist tags: %s", exc)
-
     # -- tags (own reliable channel; LWW by id+version, tombstoned) ----------
+    # The table (records.py) does the merge, persistence and fan-out; these keep
+    # the Hub's historical tag API.
+    @property
+    def _tags(self) -> dict:
+        return self.tags.records
+
+    @property
+    def _tag_watchers(self) -> set:
+        return self.tags.watchers
+
+    def flush_records(self) -> None:
+        """Write every record table now (shutdown: a pending coalesced write would
+        otherwise be lost with the event loop)."""
+        self.tags.flush()
+
     def tag_snapshot(self) -> list:
         """Every stored tag — live AND tombstones — so a reconnecting peer
         converges (it may need a delete it missed while away)."""
-        return list(self._tags.values())
+        return self.tags.snapshot()
 
     def add_tag_watcher(self, q: "asyncio.Queue") -> None:
-        self._tag_watchers.add(q)
+        self.tags.add_watcher(q)
 
     def remove_tag_watcher(self, q: "asyncio.Queue") -> None:
-        self._tag_watchers.discard(q)
+        self.tags.remove_watcher(q)
 
     # -- interaction prompts (§7.3): relay a device request to viewers ---------
     def add_prompt_watcher(self, q: "asyncio.Queue") -> None:
@@ -578,40 +540,15 @@ class Hub:
     def publish_tag(self, tag: pb.Tag) -> bool:
         """Merge a tag, last-write-wins on version. Returns True if it changed
         our state (and was fanned out), False if stale/duplicate."""
-        cur = self._tags.get(tag.id)
-        if cur is not None and tag.version < cur.version:
-            return False                         # stale — older than what we have
-        if cur is not None and tag.version == cur.version \
-                and not tag.deleted and not cur.deleted:
-            return False                         # idempotent same-version upsert
-        self._tags[tag.id] = tag
-        self._mark_dirty()                           # persist (durable + authoritative)
-        if tag.deleted:
-            etype = pb.TagEvent.REMOVED
-        elif cur is None:
-            etype = pb.TagEvent.ADDED
-        else:
-            etype = pb.TagEvent.UPDATED
-        self._emit_tag(pb.TagEvent(type=etype, tag=tag))
-        return True
+        return self.tags.publish(tag) is not None
 
     def delete_tag(self, tag_id: str, version: int, origin_id: str = "") -> bool:
         """Tombstone a tag. The tombstone's version must beat the live one to
         win LWW; bump it if the caller's is too low. Carries the live tag's
-        context (t/kind/label) into the REMOVED event for the audit log."""
-        cur = self._tags.get(tag_id)
-        if cur is not None and version <= cur.version:
-            version = cur.version + 1
-        tomb = pb.Tag(id=tag_id, version=version, deleted=True,
-                      origin_id=origin_id)
-        if cur is not None:
-            tomb.t, tomb.kind, tomb.label = cur.t, cur.kind, cur.label
-            tomb.scope, tomb.severity = cur.scope, cur.severity
-        return self.publish_tag(tomb)
-
-    def _emit_tag(self, event: pb.TagEvent) -> None:
-        for q in self._tag_watchers:
-            _offer_reliable(q, event)            # bounded; overflow → resync, never a drop
+        context (t/kind/label/scope/severity) into the REMOVED event for the
+        audit log."""
+        return self.tags.delete(tag_id, version, origin_id, carry=TAG_TOMB_CARRY) \
+            is not None
 
     # -- project storage (FOLDERS, via ferrodac.core.projects — mountable) ---
     def _load_projects(self) -> None:

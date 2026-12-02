@@ -218,6 +218,7 @@ async def serve() -> None:
         backup_task.cancel()
         hub.flush_backups()                          # final backup before we go
     await server.stop(grace=2.0)
+    hub.flush_records()                              # a coalesced write still pending
     if hub.rollups is not None:
         hub.rollups.stop()                           # no pushes left to note
 
