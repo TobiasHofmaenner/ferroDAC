@@ -109,13 +109,18 @@ class FakeSerial:
 
 @pytest.fixture
 def fake(monkeypatch):
-    """Route LSA31.open at a FakeSerial; returns the shared instance."""
+    """Route LSA31.open at a FakeSerial; yields the shared instance. The devices _device()
+    connected are disconnected at teardown, so the shared port registry is left clean
+    for the next test (and test file)."""
     fs = FakeSerial()
+    fs.devices = []
     monkeypatch.setattr(mod.serial, "Serial", lambda *a, **k: fs)
     monkeypatch.setattr(mod.time, "sleep", lambda s: None)
     import ferrodac.core.serial_connect as sc           # the handshake helper's own settle sleep
     monkeypatch.setattr(sc.time, "sleep", lambda s: None)
-    return fs
+    yield fs
+    for dev in fs.devices:
+        dev._disconnect()
 
 
 # -- controller ------------------------------------------------------------- #
@@ -219,6 +224,7 @@ def _device(fake) -> LSA31Device:
     dev = LSA31Device(mod.ProbeResult(port="/dev/ttyACM0",
                                       serial="LSA31-000042", firmware="0.7.0"))
     dev._connect()
+    fake.devices.append(dev)
     return dev
 
 
