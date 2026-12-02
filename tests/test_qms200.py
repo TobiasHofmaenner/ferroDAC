@@ -19,9 +19,10 @@ import pytest
 from faults import fake_clock
 from pfeiffer_fake import (QMS_BASELINE, QMS_PEAKS, FakePfeifferSerial, FakePort,
                            QMSResponder)
+from winserial_fake import access_denied
 
 import ferrodac.devices.qms200 as mod
-from ferrodac.core.serial_arbiter import PORTS_IN_USE
+from ferrodac.core.serial_arbiter import PORTS_IN_USE, is_claimed, release, try_claim
 from ferrodac.core.trace import Trace
 from ferrodac.devices.qms200 import ProbeResult, QMS200Device, _Link
 
@@ -583,3 +584,59 @@ def test_discover_probes_each_port_once(qms, monkeypatch):
     assert qms.port.opens == [(PORT, 19200)]            # cached, probed once
     ports.clear()
     assert QMS200Device.discover() == []
+
+
+def test_discover_holds_a_port_only_while_probing_and_skips_one_claimed_mid_sweep(
+        qms, monkeypatch):
+    """Each port is claimed for the length of its probe only (both baud rates: nothing
+    can open it between them); a port a device claims while the sweep is on another
+    one is left alone (B1) and probed on the next pass once it is free again."""
+    ports = [SimpleNamespace(device=PORT, serial_number="", location=None),
+             SimpleNamespace(device="COM_LATE", serial_number="", location=None)]
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports", lambda: list(ports))
+    real_probe = mod.probe_port
+    seen: list = []
+    late: list = []
+
+    def probe(p):
+        seen.append((p, is_claimed(p)))
+        if not late:                                    # a device starts connecting
+            late.append(({PORT, "COM_LATE"} - {p}).pop())
+            assert try_claim(late[0])
+        return real_probe(p)
+    monkeypatch.setattr(mod, "probe_port", probe)
+    try:
+        assert len(QMS200Device.discover()) == 1
+        assert seen == [(seen[0][0], True)] and not is_claimed(seen[0][0])
+        assert late[0] not in QMS200Device._cache       # never probed, no verdict
+    finally:
+        release(late[0])
+    assert len(QMS200Device.discover()) == 2
+    assert [p for p, _ in seen] == [seen[0][0], late[0]]
+
+
+def test_a_busy_port_is_not_cached_and_is_found_on_the_next_pass(qms, monkeypatch):
+    """An open refused with 'Access is denied' is no verdict (B4: it used to cache the
+    port as 'not a QMS' until a restart): the port is probed again next pass."""
+    ports = [SimpleNamespace(device=PORT, serial_number="", location=None)]
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports", lambda: list(ports))
+    qms.port.fail = access_denied(PORT)
+    with pytest.raises(Exception, match="Access is denied"):
+        mod.probe_port(PORT)                            # a busy open raises, never None
+    assert QMS200Device.discover() == []
+    assert PORT not in QMS200Device._cache and not is_claimed(PORT)
+    qms.port.fail = False
+    assert [d.instance_id for d in QMS200Device.discover()] == [f"qms:{PORT}"]
+
+
+def test_a_connect_that_fails_after_the_open_closes_the_port_and_releases_it(qms):
+    """_configure_scan raising used to leave the link open with the port unclaimed: the
+    next connect then met its own handle ('Access is denied' on Windows)."""
+    qms.resp.fail_next("CMO ,1", 3)                     # the scan setup is refused
+    dev = QMS200Device(ProbeResult(PORT, 19200, 4))
+    qms.devices.append(dev)
+    with pytest.raises(mod.ProtocolError):
+        dev.connect()
+    assert dev._link is None and not qms.fake.is_open and not is_claimed(PORT)
+    dev.connect()                                       # the next try starts clean
+    assert dev._link is not None and is_claimed(PORT)

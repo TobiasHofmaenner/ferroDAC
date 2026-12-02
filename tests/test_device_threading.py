@@ -177,6 +177,168 @@ def test_probe_claimed_leaves_a_busy_port_for_the_next_pass(arb, monkeypatch, ca
     assert not arb.is_claimed("COMT1")                   # …and still releases
 
 
+# -- the six probing serial drivers against Windows open semantics ------------------- #
+#
+# On Windows a second open of a port fails ("Access is denied"), even from the same
+# process. Before the claim contract a discovery probe and a device connect could open
+# one port at once and whichever came second lost: a connect that lost failed for good,
+# a probe that lost cached the port as "not mine" for good. These run each driver's
+# REAL discover() and connect() over winserial_fake's exclusive ports.
+
+_PROBING = ("tpg256a", "modbus_temp", "lsc", "keithley6221", "lsa31", "qms200")
+
+
+class _FastTime:
+    """A driver module's ``time`` with its sleeps cut to 2 ms (real time otherwise), so
+    a probe of a silent port takes milliseconds; the shared time module is untouched."""
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    @staticmethod
+    def sleep(seconds):
+        time.sleep(min(seconds, 0.002))
+
+
+def _driver(name):
+    """(module, device class, make(port) -> a device to connect) for a probing driver."""
+    import importlib
+    mod = importlib.import_module(f"ferrodac.devices.{name}")
+    make = {
+        "tpg256a": lambda p: mod.TPG256ADevice(mod.ProbeResult(
+            p, 9600, [mod.GaugeInfo(1, "PKR", True, "FullRange CC", True)])),
+        "modbus_temp": lambda p: mod.ModbusTempDevice(mod.ModuleInfo(p)),
+        "lsc": lambda p: mod.LSCDevice(mod.ProbeResult(
+            port=p, serial="L1", firmware="f", product="P",
+            schema={"sources": [], "sinks": []})),
+        "keithley6221": lambda p: mod.Keithley6221Device(mod.ProbeResult(port=p)),
+        "lsa31": lambda p: mod.LSA31Device(mod.ProbeResult(port=p)),
+        "qms200": lambda p: mod.QMS200Device(mod.ProbeResult(p, 19200, 4)),
+    }[name]
+    cls = type(make("COM_X"))
+    return mod, cls, make
+
+
+@pytest.fixture
+def winbus(monkeypatch):
+    """Windows-exclusive fake ports (winserial_fake) behind pyserial, a fast clock for
+    the driver modules, and ``ports(*names)`` to set what pyserial enumerates. The
+    test ports are released from the arbiter at teardown."""
+    import serial
+    import serial.tools.list_ports
+    from types import SimpleNamespace
+
+    from winserial_fake import WinSerialBus
+
+    from ferrodac.core import serial_arbiter, serial_connect
+    bus = WinSerialBus()
+    monkeypatch.setattr(serial, "Serial", bus.Serial)
+    monkeypatch.setattr(serial_connect, "time", _FastTime())
+    rows: list = []
+    monkeypatch.setattr(serial.tools.list_ports, "comports", lambda: list(rows))
+
+    def ports(*names):
+        rows[:] = [SimpleNamespace(device=n, serial_number="", location=None, hwid="",
+                                   description="", manufacturer="") for n in names]
+
+    def driver(name):
+        mod, cls, make = _driver(name)
+        monkeypatch.setattr(mod, "time", _FastTime())
+        monkeypatch.setattr(cls, "_cache", {})
+        for attr in ("_probe_cooldown", "_held"):
+            if hasattr(cls, attr):
+                monkeypatch.setattr(cls, attr, {})
+        return mod, cls, make
+
+    yield SimpleNamespace(bus=bus, ports=ports, driver=driver)
+    bus.on_open = None
+    if bus.gate is not None:
+        bus.gate.set()
+    with serial_arbiter.SERIAL_LOCK:
+        serial_arbiter.PORTS_IN_USE.difference_update({"COM_W1", "COM_W2"})
+
+
+def _until(cond, timeout=5.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if cond():
+            return True
+        time.sleep(0.005)
+    return cond()
+
+
+@pytest.mark.parametrize("name", _PROBING)
+def test_discover_never_opens_a_port_claimed_mid_sweep(name, winbus):
+    """The probe list is built at the start of a sweep; a device that starts connecting
+    on a port while the sweep is on another one must find that port left alone (the
+    claim is checked at the moment of probing), and the port gets no cached verdict:
+    once free it is probed on the next pass."""
+    from ferrodac.core import serial_arbiter
+    _, cls, _ = winbus.driver(name)
+    bus = winbus.bus
+    winbus.ports("COM_W1", "COM_W2")
+    taken: list = []
+
+    def connect_elsewhere(port):          # while the sweep is inside its first port…
+        if not taken:
+            other = "COM_W2" if port == "COM_W1" else "COM_W1"
+            if serial_arbiter.try_claim(other):   # …a device claims the other one
+                taken.append(other)
+    bus.on_open = connect_elsewhere
+    assert cls.discover() == []           # a silent line answers nobody
+    bus.on_open = None
+    (other,) = taken
+    probed = "COM_W1" if other == "COM_W2" else "COM_W2"
+    assert bus.of("open", other) == []    # never touched while claimed
+    assert bus.of("denied") == []
+    assert serial_arbiter.is_claimed(other) and not serial_arbiter.is_claimed(probed)
+    assert other not in cls._cache        # no verdict for a port it never probed
+    serial_arbiter.release(other)         # the device let go again
+    opens = len(bus.of("open", probed))
+    assert cls.discover() == []
+    assert bus.of("open", other) != []    # probed now
+    assert len(bus.of("open", probed)) == opens   # the silent port's verdict is cached
+    assert bus.held == {} and bus.of("denied") == []
+
+
+@pytest.mark.parametrize("name", _PROBING)
+def test_a_connect_waits_for_a_probe_in_flight(name, winbus):
+    """A connect that starts while a discovery probe holds its port waits for the probe
+    to close and release it, then opens: no "Access is denied", whatever the probe's
+    verdict. A silent line may fail the connect's identify, never on a busy port, and
+    a failed connect leaves no handle open and no claim behind."""
+    from ferrodac.core.serial_arbiter import is_claimed
+    from ferrodac.core.serial_connect import port_busy
+    _, cls, make = winbus.driver(name)
+    bus = winbus.bus
+    winbus.ports("COM_W1")
+    bus.gate = threading.Event()          # the probe's reads block: it stays inside
+    disc = threading.Thread(target=cls.discover, name="discovery", daemon=True)
+    disc.start()
+    assert _until(lambda: bus.of("open", "COM_W1"))
+    dev = make("COM_W1")
+    errors: list = []
+
+    def connect():
+        try:
+            dev.connect()
+        except Exception as exc:          # noqa: BLE001 — checked below
+            errors.append(exc)
+    con = threading.Thread(target=connect, name="connect", daemon=True)
+    con.start()
+    time.sleep(0.2)
+    assert bus.of("open", "COM_W1") == [("COM_W1", "discovery")]   # the connect waits
+    bus.gate.set()                        # the probe finishes on its own
+    disc.join(5)
+    con.join(5)
+    assert not disc.is_alive() and not con.is_alive()
+    assert bus.of("denied") == []
+    assert bus.first("open", "COM_W1", "connect") > bus.last("close", "COM_W1", "discovery")
+    assert not [e for e in errors if port_busy(e)]
+    dev.disconnect()
+    assert bus.held == {} and not is_claimed("COM_W1")
+
+
 def test_qms_control_write_is_lock_free_enqueue():
     """A filament/SEM toggle must enqueue WITHOUT blocking on the io lock the poll
     thread holds for a whole multi-second sweep — the 'toggle takes forever' fix.

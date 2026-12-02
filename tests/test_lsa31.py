@@ -321,3 +321,59 @@ def test_options_apply_to_the_instrument(fake):
     assert fake.state["filt"] == 8
     with pytest.raises(LSA31Error):            # ERR,3 surfaces, never swallowed
         dev._on_option("filter", "99")
+
+
+# -- serial port claims (core.serial_arbiter) -------------------------------------- #
+
+def _ports(monkeypatch, *names):
+    rows = [type("P", (), {"device": n})() for n in names]
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports", lambda: list(rows))
+
+
+def test_discover_holds_a_port_only_while_probing_and_skips_one_claimed_mid_sweep(
+        fake, monkeypatch):
+    """Each port is claimed for the length of its probe only; a port a device claims
+    while the sweep is on another one is left alone (B1) and probed on the next pass
+    once it is free again."""
+    from ferrodac.core.serial_arbiter import is_claimed, release, try_claim
+    monkeypatch.setattr(LSA31Device, "_cache", {})
+    _ports(monkeypatch, "/dev/ttyACM1", "/dev/ttyACM2")
+    real_probe = mod.probe_port
+    seen: list = []
+    late: list = []
+
+    def probe(p):
+        seen.append((p, is_claimed(p)))
+        if not late:                                  # a device starts connecting
+            late.append(({"/dev/ttyACM1", "/dev/ttyACM2"} - {p}).pop())
+            assert try_claim(late[0])
+        return real_probe(p)
+    monkeypatch.setattr(mod, "probe_port", probe)
+    try:
+        assert len(LSA31Device.discover()) == 1
+        assert seen == [(seen[0][0], True)] and not is_claimed(seen[0][0])
+        assert late[0] not in LSA31Device._cache      # never probed, no verdict
+    finally:
+        release(late[0])
+    LSA31Device.discover()
+    assert [p for p, _ in seen] == [seen[0][0], late[0]]
+
+
+def test_a_busy_port_is_not_cached_and_is_found_on_the_next_pass(fake, monkeypatch):
+    """An open refused with 'Access is denied' is no verdict (B4: it used to cache the
+    port as 'not an LSA3.1' until a restart): the port is probed again next pass."""
+    from winserial_fake import access_denied
+
+    from ferrodac.core.serial_arbiter import is_claimed
+    monkeypatch.setattr(LSA31Device, "_cache", {})
+    _ports(monkeypatch, "/dev/ttyACM0")
+
+    def refuse(port, *a, **k):
+        raise access_denied(port)
+    monkeypatch.setattr(mod.serial, "Serial", refuse)
+    with pytest.raises(Exception, match="Access is denied"):
+        probe_port("/dev/ttyACM0")                    # a busy open raises, never None
+    assert LSA31Device.discover() == []
+    assert LSA31Device._cache == {} and not is_claimed("/dev/ttyACM0")
+    monkeypatch.setattr(mod.serial, "Serial", lambda *a, **k: fake)
+    assert [d.instance_id for d in LSA31Device.discover()] == ["lsa31:LSA31-000042"]

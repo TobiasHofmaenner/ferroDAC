@@ -247,3 +247,70 @@ def test_error_fails_loud_on_garbled_response(monkeypatch):
 def test_parse_idn_truncated_does_not_crash():
     assert mod._parse_idn("KEITHLEY,MODEL 6221,SN,") == ("6221", "SN", "")   # empty fw, no IndexError
     assert mod._parse_idn("too,few,parts") is None
+
+
+# -- serial port claims (core.serial_arbiter) -------------------------------------- #
+
+def _two_ports(monkeypatch, *names):
+    rows = [type("P", (), {"device": n, "serial_number": ""})() for n in names]
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports", lambda: list(rows))
+
+
+def test_discover_holds_a_port_only_while_probing_and_skips_one_claimed_mid_sweep(
+        monkeypatch):
+    """Each port is claimed for the length of its probe only; a port a device claims
+    while the sweep is on another one is left alone (B1) and probed on the next pass
+    once it is free again."""
+    from ferrodac.core.serial_arbiter import is_claimed, release, try_claim
+    _patch(monkeypatch)
+    _two_ports(monkeypatch, "/dev/ttyK1", "/dev/ttyK2")
+    monkeypatch.setattr(Keithley6221Device, "_cache", {})
+    real_probe = mod.probe_port
+    seen: list = []
+    late: list = []
+
+    def probe(p):
+        seen.append((p, is_claimed(p)))
+        if not late:                                  # a device starts connecting
+            late.append(({"/dev/ttyK1", "/dev/ttyK2"} - {p}).pop())
+            assert try_claim(late[0])
+        return real_probe(p)
+    monkeypatch.setattr(mod, "probe_port", probe)
+    try:
+        assert len(Keithley6221Device.discover()) == 1
+        assert seen == [(seen[0][0], True)] and not is_claimed(seen[0][0])
+        assert late[0] not in Keithley6221Device._cache   # never probed, no verdict
+    finally:
+        release(late[0])
+    Keithley6221Device.discover()
+    assert [p for p, _ in seen] == [seen[0][0], late[0]]
+
+
+def test_a_busy_port_is_not_cached_and_is_found_on_the_next_pass(monkeypatch):
+    """An open refused with 'Access is denied' is no verdict (B4: it used to cache the
+    port as 'not a 6221' until a restart): the port is probed again next pass."""
+    from winserial_fake import access_denied
+
+    from ferrodac.core.serial_arbiter import is_claimed
+    _patch(monkeypatch)
+    monkeypatch.setattr(Keithley6221Device, "_cache", {})
+    fake = mod.serial.Serial
+
+    def refuse(port, *a, **k):
+        raise access_denied(port)
+    monkeypatch.setattr(mod.serial, "Serial", refuse)
+    with pytest.raises(Exception, match="Access is denied"):
+        mod.probe_port("/dev/ttyUSB0")                # a busy open raises, never None
+    assert Keithley6221Device.discover() == []
+    assert Keithley6221Device._cache == {} and not is_claimed("/dev/ttyUSB0")
+    monkeypatch.setattr(mod.serial, "Serial", fake)
+    assert [d.instance_id for d in Keithley6221Device.discover()] == ["k6221:1214209"]
+
+
+def test_a_failed_connect_releases_its_claim_and_closes_the_port(monkeypatch):
+    from ferrodac.core.serial_arbiter import is_claimed
+    _patch(monkeypatch, idn="Some Other Instrument,MODEL 2000,x,y")
+    dev = Keithley6221Device(mod.ProbeResult(port="/dev/ttyUSB0"))
+    with pytest.raises(RuntimeError, match="not a Keithley 6221"):
+        dev.connect()
+    assert not is_claimed("/dev/ttyUSB0") and dev._k is None

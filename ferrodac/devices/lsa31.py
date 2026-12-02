@@ -32,10 +32,12 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..core.base import BaseDevice
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
+from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
+                                   probe_claimed)
 from ..core.serial_connect import (
     TruncatedLine,
     open_and_identify,
+    port_busy,
     posix_exclusive_kwargs,
     read_line,
 )
@@ -260,7 +262,9 @@ def _parse_idn(idn: str) -> Optional[tuple[str, str]]:
 
 
 def probe_port(port: str) -> Optional[ProbeResult]:
-    """Identify an LSA3.1 on a port; opens, identifies, and *closes*."""
+    """Identify an LSA3.1 on a port; opens, identifies, and *closes*. None when it is
+    not one; a failure that says the port is busy (``port_busy``) raises instead, so
+    discovery caches no verdict."""
     if not HAVE_SERIAL:
         return None
     lsa = LSA31(port, timeout=1.0)
@@ -270,7 +274,9 @@ def probe_port(port: str) -> Optional[ProbeResult]:
             return None
         sn, fw = parsed
         return ProbeResult(port=port, serial=sn, firmware=fw)
-    except Exception:
+    except Exception as exc:
+        if port_busy(exc):
+            raise                              # held by someone else: no verdict yet
         return None
     finally:
         lsa.close()                            # safe no-op if open() itself failed
@@ -332,6 +338,7 @@ class LSA31Device(BaseDevice):
         )
         self._firmware = probe.firmware or None
         self._lsa: Optional[LSA31] = None
+        self._port_claim = PortClaim(probe.port)   # held while connected (arbiter)
         # one MEAS? serves all five sources of a poll cycle (shared instant —
         # the manual's recommended polling model): cache one parsed line and
         # serve every _read within the same half-cycle from it.
@@ -349,8 +356,10 @@ class LSA31Device(BaseDevice):
                 del cls._cache[p]
             to_probe = [p for p in present
                         if p not in cls._cache and p not in cls._active_ports]
-        for p in to_probe:
-            res = probe_port(p)                       # slow work outside the lock
+        for p in to_probe:                            # slow work outside the lock, under a claim
+            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            if not ran:
+                continue                              # claimed or busy: no verdict, next pass
             with cls._cls_lock:
                 if p not in cls._active_ports:
                     cls._cache[p] = res
@@ -367,6 +376,9 @@ class LSA31Device(BaseDevice):
                 self._lsa.close()
             finally:
                 self._lsa = None
+        # claim before opening (waits for a discovery probe in flight); kept while
+        # connected, released if the connect fails
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
         lsa = LSA31(self._port)
         try:
             parsed = open_and_identify(lsa, _parse_idn)   # open+warm-up+retried *IDN? (#9)
@@ -386,12 +398,14 @@ class LSA31Device(BaseDevice):
                 self._option_values["filter"] = str(lsa.get_filter())
             except Exception:
                 pass
-        except Exception:
-            lsa.close()
+        except BaseException:
+            try:
+                lsa.close()
+            finally:
+                self._port_claim.release()
             raise
         self._lsa = lsa
         with type(self)._cls_lock:
-            type(self)._active_ports.add(self._port)
             type(self)._cache.pop(self._port, None)
 
     def _disconnect(self) -> None:
@@ -403,8 +417,7 @@ class LSA31Device(BaseDevice):
                 self._lsa.close()
                 self._lsa = None
             self._meas = None
-        with type(self)._cls_lock:
-            type(self)._active_ports.discard(self._port)
+        self._port_claim.release()
 
     # -- data plane -------------------------------------------------------------- #
     def _fresh_meas(self) -> Optional[Meas]:

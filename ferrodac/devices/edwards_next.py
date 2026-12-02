@@ -76,6 +76,7 @@ from ..core.device import (
 )
 from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
                                    probe_claimed)
+from ..core.serial_connect import port_busy
 from ..core.tag import ORIGIN_DEVICE, Marker, color_for
 
 try:
@@ -767,6 +768,8 @@ def probe(cand: Candidate) -> _Verdict:
     except TransportBusy as exc:
         return _Verdict("busy", detail=str(exc))
     except Exception as exc:  # noqa: BLE001  # silent-ok: an unopenable candidate is retried after SILENT_RETRY_S
+        if port_busy(exc):     # pyserial's Windows "Access is denied" is no PermissionError
+            return _Verdict("denied", detail=str(exc))
         return _Verdict("silent", detail=f"open failed: {exc}")
     try:
         time.sleep(0.05)                                  # the bridge settles after open

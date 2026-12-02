@@ -46,8 +46,9 @@ from typing import Callable, Optional
 from ..core.base import BaseDevice
 from ..core.interaction import (
     ACKNOWLEDGE, CHOICE, CONFIRM, KINDS, SEVERITIES, STAY, Prompt)
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
-from ..core.serial_connect import open_and_identify
+from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
+                                   probe_claimed)
+from ..core.serial_connect import open_and_identify, port_busy
 from ..core.tag import ORIGIN_DEVICE, Marker, color_for
 from ..core.device import (
     Interface,
@@ -79,7 +80,8 @@ BAUD = 1050000       # NEVER 1200 — that is the bootloader trigger (manual §1
 TERM = b"\n"
 LINK_DEAD_AFTER = 3   # consecutive MEAS? transport failures before the link is declared dead (#10)
 PROBE_RETRY_S = 30.0  # re-probe a port whose probe FAILED after this cooldown, so a transient
-#                       glitch can't stick a live device as undiscoverable forever (issue #6)
+#                       glitch can't stick a live device as undiscoverable forever (issue #6);
+#                       never a port someone holds (claimed in the serial arbiter)
 PROMPT_SWEEP_GRACE_S = 2.0  # after a reconnect's PROMPTS? '=OK', how long its ?ASK re-announcements
 #                             may take to arrive before a NOT re-announced prompt is withdrawn
 
@@ -640,7 +642,9 @@ def _parse_idn(idn: str) -> Optional[tuple[str, str, str]]:
 
 
 def probe_port(port: str) -> Optional[ProbeResult]:
-    """Identify an LSC on a port; opens, identifies, reads the schema, *closes*."""
+    """Identify an LSC on a port; opens, identifies, reads the schema, *closes*. None
+    when it is not one; a failure that says the port is busy (``port_busy``) raises
+    instead, so discovery caches no verdict."""
     if not HAVE_SERIAL:
         return None
     lsc = LSC(port, timeout=1.0)
@@ -653,7 +657,9 @@ def probe_port(port: str) -> Optional[ProbeResult]:
         schema = lsc.describe()               # late reply mustn't corrupt it (§4 discovery)
         return ProbeResult(port=port, serial=sn, firmware=fw,
                            product=product, schema=schema)
-    except Exception:
+    except Exception as exc:
+        if port_busy(exc):
+            raise                             # held by someone else: no verdict yet
         return None
     finally:
         lsc.close()                           # safe no-op if open() itself failed
@@ -708,6 +714,7 @@ class LSCDevice(BaseDevice):
 
     _cache: dict = {}                # port -> ProbeResult | None
     _probe_cooldown: dict = {}       # port -> earliest monotonic re-probe time (failed probes)
+    _held: dict = {}                 # port -> the PortClaim of the LSCDevice connected on it
     _active_ports = PORTS_IN_USE     # shared serial arbiter (see lsa31)
     _cls_lock = SERIAL_LOCK
 
@@ -743,6 +750,7 @@ class LSCDevice(BaseDevice):
         )
         self._firmware = probe.firmware or None
         self._lsc: Optional[LSC] = None
+        self._port_claim = PortClaim(probe.port)   # held while connected (arbiter)
         # One MEAS? feeds every source of a poll cycle (shared instant), cached
         # for at most a half-period — the lsa31 polling model.
         self._meas: Optional[dict] = None
@@ -784,18 +792,26 @@ class LSCDevice(BaseDevice):
         with cls._cls_lock:
             for p in [p for p in cls._cache if p not in present]:
                 del cls._cache[p]
-            for p in [p for p in cls._active_ports if p not in present]:
-                cls._active_ports.discard(p)          # #6: a vanished port can't be "in use"
-                cls._probe_cooldown.pop(p, None)
+            for p in [p for p in cls._probe_cooldown if p not in present]:
+                del cls._probe_cooldown[p]
+            # #6 backstop: a vanished port can't be "in use" — but only an LSC's own claim
+            # is dropped here; another driver's port (a TPG's, an Edwards 'usb:' key) is
+            # that driver's to release, whatever its port is doing
+            for p in [p for p in cls._held if p not in present]:
+                cls._held.pop(p).release(settle=False)
             # probe a port not yet cached, OR one whose cached FAILURE has cooled down — so a
             # transient probe glitch doesn't leave a present device undiscoverable forever (#6).
+            # Never a claimed port (a connected / connecting device of ANY driver, a probe):
+            # the claim is checked again at the moment of probing (probe_claimed).
             to_probe = [p for p in present
                         if p not in cls._active_ports
                         and (p not in cls._cache
                              or (cls._cache[p] is None
                                  and now >= cls._probe_cooldown.get(p, 0.0)))]
-        for p in to_probe:
-            res = probe_port(p)                       # slow work outside the lock
+        for p in to_probe:                            # slow work outside the lock, under a claim
+            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            if not ran:
+                continue                              # claimed or busy: no verdict, next pass
             with cls._cls_lock:
                 if p not in cls._active_ports:
                     cls._cache[p] = res
@@ -820,6 +836,9 @@ class LSCDevice(BaseDevice):
             self._prompt_gen += 1                 # must be re-announced under it to survive the
             self._prompt_sweep_at = None          # sweep; a prior connect's sweep is superseded
         sweep = False
+        # claim before opening (waits for a discovery probe in flight); kept while
+        # connected, released if the connect fails
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
         lsc = LSC(self._port)
         lsc.on_event = self._on_event             # capture events even DURING the handshake
         #                                           (the tag sink is already wired by the manager;
@@ -857,8 +876,11 @@ class LSCDevice(BaseDevice):
                 sweep = True
             except LSCError:
                 pass
-        except Exception:
-            lsc.close()
+        except BaseException:
+            try:
+                lsc.close()
+            finally:
+                self._port_claim.release()
             raise
         self._lsc = lsc
         if sweep:                                  # the re-announcements follow the '=OK'
@@ -866,7 +888,7 @@ class LSCDevice(BaseDevice):
                 self._prompt_sweep_at = time.monotonic() + PROMPT_SWEEP_GRACE_S
         self._xport_fails = 0                      # fresh link (also resets after auto-reconnect)
         with type(self)._cls_lock:
-            type(self)._active_ports.add(self._port)
+            type(self)._held[self._port] = self._port_claim
             type(self)._cache.pop(self._port, None)
 
     def _disconnect(self) -> None:
@@ -895,7 +917,9 @@ class LSCDevice(BaseDevice):
                     self._meas = None
         finally:
             with type(self)._cls_lock:        # ALWAYS free the port, on any teardown path (#6)
-                type(self)._active_ports.discard(self._port)
+                if type(self)._held.get(self._port) is self._port_claim:
+                    del type(self)._held[self._port]
+            self._port_claim.release()
 
     # -- reconnect supervisor hooks (issue #10) ------------------------------- #
     def _link_healthy(self):

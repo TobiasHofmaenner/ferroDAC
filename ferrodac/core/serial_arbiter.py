@@ -143,13 +143,17 @@ class PortClaim:
         with SERIAL_LOCK:
             return self._held and self.port in PORTS_IN_USE
 
-    def acquire(self, timeout: float = CONNECT_CLAIM_WAIT_S, *,
+    def acquire(self, timeout: Optional[float] = None, *,
                 should_stop: Optional[Callable[[], bool]] = None) -> None:
+        """Claim the port before opening it, waiting up to ``timeout`` seconds
+        (``CONNECT_CLAIM_WAIT_S`` when None) while a probe or another device holds it;
+        ``PortBusy`` when it stays claimed, or ``should_stop()`` ends the wait."""
         with SERIAL_LOCK:
             if self._held and self.port in PORTS_IN_USE:
                 return
             self._held = False
-        if not claim(self.port, timeout, should_stop=should_stop):
+        wait = CONNECT_CLAIM_WAIT_S if timeout is None else timeout
+        if not claim(self.port, wait, should_stop=should_stop):
             raise PortBusy(self.port, "claimed by a discovery probe or another device")
         with SERIAL_LOCK:
             self._held = True

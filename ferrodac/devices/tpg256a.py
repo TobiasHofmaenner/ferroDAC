@@ -10,8 +10,9 @@ operating manual (BG 805 186 BE): 8N1, no handshake.
 
 Production notes
   - **Discovery is cached & non-blocking-ish**: each serial port is probed at
-    most once (and never while we hold it); known verdicts are reused, so the
-    2 s discovery loop doesn't re-poke ports or stall.
+    most once, under a claim in the shared serial arbiter and never while anyone
+    holds it; known verdicts are reused, so the 2 s discovery loop doesn't re-poke
+    ports or stall. A port that was busy is no verdict: it is probed again next pass.
   - **One serial line, many accessors**: the poll loop reads and sink writes can
     interleave, so every exchange is guarded by a per-device lock.
   - **Self-healing**: a dropped link (USB yanked) yields NaN gaps and is
@@ -26,8 +27,9 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
 from ..core.base import BaseDevice
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
-from ..core.serial_connect import TruncatedLine, read_line
+from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
+                                   probe_claimed)
+from ..core.serial_connect import TruncatedLine, port_busy, read_line
 from .uncertainty_specs import gauge_uncertainty
 from ..core.device import (
     Interface,
@@ -248,11 +250,15 @@ def list_ports() -> list[str]:
 
 
 def probe_port(port: str, baudrates=PROBE_BAUDRATES) -> Optional[ProbeResult]:
-    """Identify a TPG 256 A on a port; opens, identifies and *closes* (no hold)."""
+    """Identify a TPG 256 A on a port; opens, identifies and *closes* (no hold).
+    None when it is not one, or cannot be opened at all; an open that fails because
+    the port is busy (``port_busy``) raises instead, so discovery caches no verdict."""
     for baud in baudrates:
         try:
             ser = _open_serial(port, baud)
-        except Exception:
+        except Exception as exc:
+            if port_busy(exc):
+                raise         # held by someone else: no verdict, try again next pass
             return None       # cannot open at all → give up on this port
         try:
             time.sleep(0.15)        # let the port + FTDI latency settle after open
@@ -333,6 +339,8 @@ class TPG256ADevice(BaseDevice):
         )
         self._unit = probe.unit
         self._link: Optional[_Link] = None
+        self._link_error: Optional[str] = None   # the last_error the link code set
+        self._port_claim = PortClaim(probe.port)   # held while connected (arbiter)
         # _io_lock is provided by BaseDevice (re-entrant, platform-serialized)
         self._last_reopen = 0.0
 
@@ -350,8 +358,10 @@ class TPG256ADevice(BaseDevice):
                 del cls._cache[p]
             to_probe = [p for p in present
                         if p not in cls._cache and p not in cls._active_ports]
-        for p in to_probe:
-            res = probe_port(p)                 # slow work outside the lock
+        for p in to_probe:                      # slow work outside the lock, under a claim
+            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            if not ran:
+                continue                        # claimed or busy: no verdict, next pass
             if res is not None:
                 res.serial = serials.get(p, "")
                 res.usb_interface = ifaces.get(p, "")
@@ -366,10 +376,17 @@ class TPG256ADevice(BaseDevice):
     def _connect(self) -> None:
         if not HAVE_SERIAL:
             raise RuntimeError("pyserial not available")
-        self._open_link()
+        # claim before opening (waits for a discovery probe in flight); kept while
+        # connected, released if the open fails
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
+        try:
+            self._open_link()
+        except BaseException:
+            self._port_claim.release()
+            raise
         self._firmware = self._probe.firmware
+        self._link_error = None
         with type(self)._cls_lock:
-            type(self)._active_ports.add(self._port)
             type(self)._cache.pop(self._port, None)   # we hold it now
 
     def _disconnect(self) -> None:
@@ -377,8 +394,7 @@ class TPG256ADevice(BaseDevice):
             if self._link is not None:
                 self._link.close()
                 self._link = None
-        with type(self)._cls_lock:
-            type(self)._active_ports.discard(self._port)
+        self._port_claim.release()
 
     def _open_link(self) -> None:
         ser = _open_serial(self._port, self._baud)
@@ -396,8 +412,14 @@ class TPG256ADevice(BaseDevice):
             self._open_link()
             return True
         except Exception as exc:
-            self._last_error = str(exc)
+            self._set_link_error(str(exc))
             return False
+
+    def _set_link_error(self, msg: str) -> None:
+        """Show a link failure (a dropped link, a failed reopen) as last_error; the next
+        good read clears it again (_read). The poll loop never sees these: _read
+        returns NaN instead of raising, so it would leave them standing."""
+        self._last_error = self._link_error = msg
 
     # -- data plane ----------------------------------------------------------
     def _read(self, source: Source):
@@ -410,6 +432,10 @@ class TPG256ADevice(BaseDevice):
             except Exception as exc:
                 self._drop_link(str(exc))
                 return math.nan, 1
+            if self._link_error is not None:    # the link works again: clear its error
+                if self._last_error == self._link_error:
+                    self._last_error = None
+                self._link_error = None
         if status == 0:
             return value, 0
         return math.nan, status          # underrange/overrange/off/no-sensor
@@ -422,7 +448,7 @@ class TPG256ADevice(BaseDevice):
             self._link.set_sensor(channel, bool(value))
 
     def _drop_link(self, msg: str) -> None:
-        self._last_error = msg
+        self._set_link_error(msg)
         if self._link is not None:
             self._link.close()
             self._link = None
