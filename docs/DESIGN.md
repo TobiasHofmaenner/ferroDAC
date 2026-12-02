@@ -1495,8 +1495,9 @@ per-instance settings** with the file's constants as defaults.
   a file is exec'd only when its instance is enabled or run, with `compile()` on the
   real path so tracebacks name `file:line`. Before the first exec of a file that is not
   built in, the app asks once ("Trust and run this procedure?") and records
-  `(path, sha256)` per machine in `default_config_dir()/procedures/trusted.json`;
-  it asks again when the hash changes. Edited files reload before their next run; a
+  `(path, bundle sha256)` per machine in `default_config_dir()/procedures/trusted.json`
+  — the fingerprint covers the `.py` **and its companion templates** (`<stem>.md`,
+  `templates/<stem>.*`, `contract.bundle_sha`); it asks again when either changes. Edited files reload before their next run; a
   load error shows on the card, never as a tag.
 
 #### Triggers
@@ -1630,7 +1631,9 @@ per-instance settings** with the file's constants as defaults.
   within …". Code errors show on the card with the full traceback and leave at most
   one local `procedure-error` tag per instance and failure kind until a run succeeds.
 - **Report insertion is by heading with managed blocks.** `ctx.report()` renders the
-  Jinja2 template (autoescape off; filters `si(unit)`, `sci`, `duration`; variables =
+  Jinja2 template in an `ImmutableSandboxedEnvironment` (a template formats values;
+  code belongs in the trusted `.py`, so a pulled `.md` cannot reach Python
+  internals) (autoescape off; filters `si(unit)`, `sci`, `duration`; variables =
   the kwargs plus `procedure`, `instance`, `event`, `project`, `ok`) and upserts it
   under the instance's heading of its doc: the heading is matched case-insensitively,
   ignoring leading section numbers and whitespace, first match wins (several matches

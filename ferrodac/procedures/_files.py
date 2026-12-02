@@ -58,3 +58,42 @@ def file_stamp(path: str) -> "tuple[int, int] | None":
     except OSError:
         return None
     return (st.st_mtime_ns, st.st_size)
+
+
+def companion_files(py_path: str) -> list:
+    """The files that travel with a procedure: its sibling ``<stem>.md`` and every
+    ``templates/<stem>.*`` — as ``(src, path relative to the procedures folder)``."""
+    folder = os.path.dirname(py_path)
+    stem = os.path.splitext(os.path.basename(py_path))[0]
+    out = []
+    md = os.path.join(folder, stem + ".md")
+    if os.path.isfile(md):
+        out.append((md, stem + ".md"))
+    tdir = os.path.join(folder, "templates")
+    try:
+        names = sorted(os.listdir(tdir))
+    except OSError:
+        names = []
+    for n in names:
+        if os.path.splitext(n)[0] == stem and os.path.isfile(os.path.join(tdir, n)):
+            out.append((os.path.join(tdir, n), "templates/" + n))
+    return out
+
+
+def bundle_shas(py_path: str) -> dict:
+    """``{"@py": sha, "<companion rel path>": sha, …}`` ("" for an unreadable file):
+    the procedure's code plus the templates it renders by default."""
+    out = {}
+    for src, rel in [(py_path, "@py"), *companion_files(py_path)]:
+        try:
+            out[rel] = sha256_file(src)
+        except OSError:
+            out[rel] = ""
+    return out
+
+
+def bundle_stamp(py_path: str) -> tuple:
+    """``file_stamp`` of the ``.py`` and of every companion: changes when any of them
+    is edited, added or removed (the runner's "look again" test)."""
+    return tuple((rel, file_stamp(src))
+                 for src, rel in [(py_path, "@py"), *companion_files(py_path)])

@@ -5,6 +5,12 @@ out. The environment is strict on purpose: ``StrictUndefined`` turns a misspelt
 variable into an error on the card instead of an empty hole in the report, and
 ``autoescape`` is off because the output is markdown, not HTML.
 
+It is also SANDBOXED (``ImmutableSandboxedEnvironment``): a template only formats
+values — code belongs in the trusted ``.py`` — so a ``.md`` pulled from a colleague
+cannot reach ``__globals__`` / ``os`` through attribute walks, nor mutate the values
+it is given. The trust record additionally covers a procedure's companion
+templates (``contract.bundle_sha``).
+
 Filters (all tolerate ``None``/NaN, rendering ``n/a``):
 
 * ``si(value, unit, digits=3)`` — engineering notation with an SI prefix folded into
@@ -29,6 +35,7 @@ import math
 import os
 
 import jinja2
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from ..core import units as _units
 from .loader import search_dirs
@@ -145,8 +152,9 @@ FILTERS = {"si": si, "sci": sci, "duration": duration, "dt": dt, "fmt": fmt}
 
 
 def environment() -> jinja2.Environment:
-    env = jinja2.Environment(autoescape=False, undefined=jinja2.StrictUndefined,  # noqa: S701 — markdown, not HTML
-                             keep_trailing_newline=True)
+    env = ImmutableSandboxedEnvironment(autoescape=False,  # noqa: S701 — markdown, not HTML
+                                        undefined=jinja2.StrictUndefined,
+                                        keep_trailing_newline=True)
     env.filters.update(FILTERS)
     return env
 

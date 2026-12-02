@@ -273,7 +273,9 @@ Variables: your keyword arguments, plus `procedure` (`id`, `title`), `instance`
 (`id`, `name`, `template`), `event` (`id`, `t`, `t_end`, and `kind`/`label` for tags,
 `sink`/`value` for thresholds), `project` (`id`, `name`, `path`, `span`), `params`
 and `ok` (True unless you pass it). A misspelt variable is an **error** (shown on the
-card), not an empty gap. Paths returned by `ctx.plot`/`ctx.save` are rewritten
+card), not an empty gap. Templates render in Jinja2's sandbox: they read and format
+values but cannot call into Python internals or change the values (put logic in the
+`.py`). Paths returned by `ctx.plot`/`ctx.save` are rewritten
 relative to the doc's own folder, so image links work wherever the doc sits.
 
 | Filter | Example | Result |
@@ -329,10 +331,13 @@ failure until a run succeeds.
 A procedure is ordinary Python with the full rights of the app: there is no sandbox.
 When you add a procedure, and before a file runs on this machine for the first time,
 ferroDAC asks once ("Trust and run this procedure?", with the file's path and the
-start of its sha256) and remembers the file's path and content hash in
+start of its sha256) and remembers the file's path and a content hash of the file
+**and its report templates** (`<name>.md`, `templates/<name>.*`) in
 `~/.config/ferrodac/procedures/trusted.json`. The project keeps its own copy, so a
-built-in procedure added to a project is asked about once too. If the file changes —
-a colleague pushed an edit — it asks again. Reading a file to list it never runs it.
+built-in procedure added to a project is asked about once too. If the file or one of
+its templates changes — a colleague pushed an edit — it asks again. Templates
+themselves render in a sandbox: they can format the values they are given, not run
+code. Reading a file to list it never runs it.
 Only trust code you would run yourself.
 
 ## Where files live

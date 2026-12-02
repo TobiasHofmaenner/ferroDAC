@@ -47,7 +47,7 @@ import numpy as np
 
 from ..core import units as _units
 from . import docsection
-from ._files import atomic_write, file_stamp
+from ._files import atomic_write, bundle_stamp
 from .context import NAMESPACE, Context, InstanceRef, ProjectRef, SinkHandle
 from .contract import (Cancelled, EventTrigger, LoadedProcedure, ProcedureError,
                        ProcedureLoadError, ProcedureMeta, RecordingTrigger, SpanTrigger,
@@ -855,7 +855,7 @@ class ProcedureRunner:
         """The exec'd module for ``path``, reloaded when the file changed; refuses
         a file this machine has not trusted (built-ins are always trusted)."""
         real = os.path.realpath(path)
-        stamp = file_stamp(real)
+        stamp = bundle_stamp(real)         # the code AND its templates (trust covers both)
         with self._mod_lock:
             hit = self._modules.get(real)
             if hit is not None and hit[0] == stamp:

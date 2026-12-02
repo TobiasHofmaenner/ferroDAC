@@ -67,6 +67,23 @@ def write(path, text):
         fh.write(text)
 
 
+@pytest.mark.parametrize("payload", [
+    "{{ cycler.__init__.__globals__.os.system('true') }}",
+    "{{ ''.__class__.__mro__[1].__subclasses__() }}",
+    "{{ values.update(x=1) }}",
+])
+def test_templates_are_sandboxed(tmp_path, config_home, payload):
+    """A project .md is rendered in an immutable sandbox: attribute walks to Python
+    internals and mutating the values raise instead of running."""
+    folder = tmp_path / "proj" / "procedures"
+    folder.mkdir(parents=True)
+    (folder / "evil.md").write_text(payload, encoding="utf-8")
+    with pytest.raises(jinja2.exceptions.SecurityError):
+        tp.render("evil", {"values": {"a": 1}}, project_dir=str(tmp_path / "proj"))
+    with pytest.raises(jinja2.exceptions.SecurityError):
+        tp.render_string(payload, {"values": {"a": 1}})
+
+
 def test_lookup_precedence(tmp_path, config_home):
     proj = tmp_path / "proj"
     lib = config_home / "ferrodac" / "procedures"

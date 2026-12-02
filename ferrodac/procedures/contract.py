@@ -34,7 +34,7 @@ from typing import Any, Callable
 
 from ..core.connectors import default_config_dir
 from ..core.wirecheck import is_safe_id
-from ._files import atomic_write, sha256_file
+from ._files import atomic_write, bundle_shas, sha256_bytes, sha256_file
 
 log = logging.getLogger("ferrodac.procedures")
 
@@ -525,13 +525,27 @@ def _read_trust() -> dict:
     return data if isinstance(data, dict) else {}
 
 
+def bundle_sha(path: str) -> str:
+    """The trust fingerprint of the procedure at ``path``: sha256 over its ``.py``
+    and its companion templates (``<stem>.md``, ``templates/<stem>.*``), so an
+    edited, added or removed template asks the trust question again like edited
+    code does. Raises OSError when the ``.py`` cannot be read."""
+    shas = bundle_shas(path)
+    if not shas.get("@py"):
+        sha256_file(path)                  # raises the real OSError
+        raise OSError(f"cannot read {path}")
+    return sha256_bytes(json.dumps(sorted(shas.items())).encode("utf-8"))
+
+
 def is_trusted(path: str) -> bool:
-    """Whether ``path`` may be exec'd without asking: a built-in, or a file whose
-    current sha256 is the one recorded for its real path. An edited file asks again."""
+    """Whether ``path`` may be exec'd without asking: a built-in, or a procedure
+    whose current bundle fingerprint (``bundle_sha``: the code plus its companion
+    templates) is the one recorded for its real path. An edit to either asks
+    again."""
     if is_builtin(path):
         return True
     try:
-        sha = sha256_file(path)
+        sha = bundle_sha(path)
     except OSError:
         return False
     with _TRUST_LOCK:
@@ -539,9 +553,10 @@ def is_trusted(path: str) -> bool:
 
 
 def trust(path: str) -> str:
-    """Record the current content of ``path`` as trusted on this machine; returns
-    the sha recorded. Raises OSError when the file cannot be read."""
-    sha = sha256_file(path)
+    """Record the current content of ``path`` (and its companion templates) as
+    trusted on this machine; returns the fingerprint recorded. Raises OSError when
+    the file cannot be read."""
+    sha = bundle_sha(path)
     with _TRUST_LOCK:
         data = _read_trust()
         data[os.path.realpath(path)] = sha

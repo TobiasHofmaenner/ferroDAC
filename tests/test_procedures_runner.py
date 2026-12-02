@@ -486,6 +486,7 @@ def test_timeout_is_a_warning_result_with_ok_false_report(rig):
     with open(os.path.join(proj, "procedures", "pd.md"), "w", encoding="utf-8") as fh:
         fh.write("{% if ok %}reached{% else %}not reached within "
                  "{{ timeout_s | duration }}{% endif %}\n")
+    contract.trust(path)                                             # the template is in it
     svc.add(KEY, [T0 + i for i in range(200)], [5.0] * 200, "mbar")
     svc.clock.set(T0 + 5000)
     start(runner, [spec(proj, path)], enable=["A"])
@@ -542,6 +543,27 @@ def test_untrusted_file_does_not_run_until_trusted(rig):
     assert runner.state("A").status != Status.UNTRUSTED
     rid = runner.rerun("A", "u1")
     assert runner.wait_run(rid, timeout=5)[0].status == "done"
+
+
+def test_an_edited_template_needs_trust_again(rig):
+    """Only the .md changed (a git pull): the next run refuses until it is trusted
+    again — the template never renders untrusted."""
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "pd.py", TIMEOUT, trust=False)
+    md = os.path.join(proj, "procedures", "pd.md")
+    with open(md, "w", encoding="utf-8") as fh:
+        fh.write("not reached\n")
+    contract.trust(path)
+    svc.add(KEY, [T0 + i for i in range(200)], [5.0] * 200, "mbar")
+    svc.clock.set(T0 + 5000)
+    start(runner, [spec(proj, path)], enable=["A"])
+    feed(runner, make_tag("p1", T0, "pd"))
+    assert runner.state("A").last_result["result"] == "warning"
+    with open(md, "w", encoding="utf-8") as fh:
+        fh.write("{{ cycler.__init__.__globals__ }}\n")
+    feed(runner, make_tag("p2", T0 + 1, "pd"))
+    st = runner.state("A")
+    assert st.last_result["result"] == "error" and "not trusted" in st.error
 
 
 def test_edited_file_reloads_before_its_next_run(rig):
