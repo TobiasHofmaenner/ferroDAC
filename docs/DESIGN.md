@@ -1622,7 +1622,10 @@ per-instance settings** with the file's constants as defaults.
   paused" and nothing arms.
 - **Units.** Every read (`read`, `query`, `value_at`, `wait_until`, `on_threshold`)
   returns values converted to the sink's declared unit (`units.convert`), so a Pa
-  gauge routed into an mbar sink meets an mbar threshold.
+  gauge routed into an mbar sink meets an mbar threshold. The live path caches a
+  source's unit only once it is known (an empty answer is asked again) and forgets
+  the cache on `runner.refresh_units()`, which the host calls when its ports change,
+  so live and replay convert alike.
 - **Results are tags with deterministic ids.** `ctx.tag(...)` upserts a tag with id
   `uuid5(instance id, event id, key or call index)`, `origin_kind="procedure"` (new
   `TAG_ORIGIN_PROCEDURE` on the wire; not movable), `origin_id=<instance id>`, kind

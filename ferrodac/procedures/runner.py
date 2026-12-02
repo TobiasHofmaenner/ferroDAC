@@ -607,6 +607,11 @@ class ProcedureRunner:
         disabled — procedures paused"; None resumes."""
         self._post(lambda: self._set_paused(reason or ""))
 
+    def refresh_units(self) -> None:
+        """The sources' units may have changed (the app's ports changed): forget the
+        cached units so the next readings ask ``services.source_unit`` again."""
+        self._post(self._units.clear)
+
     def load_tags(self, markers) -> None:
         """Seed the tag index with copies of every current tag (no triggering)."""
         markers = list(markers)
@@ -948,13 +953,21 @@ class ProcedureRunner:
         return out
 
     def _source_unit(self, key: str) -> str:
-        if key not in self._units:
-            try:
-                self._units[key] = str(self._s.source_unit(key) or "")
-            except Exception:
-                log.warning("procedures: no unit for %s", key, exc_info=True)
-                self._units[key] = ""
-        return self._units[key]
+        """The source's unit, cached per key until bindings change or the app calls
+        ``refresh_units``. An empty answer (the port list not refreshed yet) is
+        NOT cached: the next reading asks again, so the live path never compares
+        unconverted values with the sink's threshold for a whole session."""
+        hit = self._units.get(key)
+        if hit:
+            return hit
+        try:
+            unit = str(self._s.source_unit(key) or "")
+        except Exception:
+            log.warning("procedures: no unit for %s", key, exc_info=True)
+            unit = ""
+        if unit:
+            self._units[key] = unit
+        return unit
 
     def _convert(self, sink_unit: str, src_unit: str, v):
         if not sink_unit or not src_unit or sink_unit == src_unit:

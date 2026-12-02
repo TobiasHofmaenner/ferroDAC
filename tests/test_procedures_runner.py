@@ -951,3 +951,23 @@ def test_a_timeout_result_and_a_later_success_share_one_tag(rig):
     runner.wait_run(rid, timeout=5)
     res = svc.results()
     assert len(res) == 1 and res[0].severity == "warn"
+
+
+def test_live_units_are_asked_again(rig):
+    """The unit is unknown when the first reading arrives (ports not refreshed):
+    not cached, so the next reading converts; a unit that changes is picked up
+    after refresh_units (what the app calls when its ports change)."""
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "thr.py", THR.replace("hold_s=2", "hold_s=0"))
+    start(runner, [spec(proj, path, watch={"t0": T0 - 10, "t1": None})], enable=["A"])
+    runner.feed_readings([(KEY, T0, 500.0, True)])                   # unit "" here
+    assert runner.wait_idle()
+    svc.units[KEY] = "Pa"                                            # now known
+    runner.feed_readings([(KEY, T0 + 1, 500.0, True), (KEY, T0 + 2, 50.0, True)])
+    assert runner.wait_idle()
+    assert [c[3] for c in calls()] == [0.5]                          # 50 Pa = 0.5 mbar
+    svc.units[KEY] = "mbar"                                          # the source changed
+    runner.refresh_units()
+    runner.feed_readings([(KEY, T0 + 3, 5.0, True), (KEY, T0 + 4, 0.7, True)])
+    assert runner.wait_idle()
+    assert [c[3] for c in calls()] == [0.5, 0.7]
