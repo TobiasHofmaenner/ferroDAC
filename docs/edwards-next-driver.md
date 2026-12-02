@@ -47,9 +47,10 @@ answer on USB at any baud rate or parity.
    controller's serial (0x1928) is used instead.
 4. **Verdict cache**: a found pump stays found while its candidate exists; a foreign
    device is not probed again; *no answer* is retried after 15 s, *access denied* after
-   30 s (warned once, with the udev hint) and *busy* (nST2 or another monitor holds it)
-   after 10 s. A pump that is powered up, or whose permissions are fixed, therefore
-   appears without a restart.
+   30 s (warned once, with the udev hint; on Windows also a COM port another program
+   holds, which pyserial reports as "Access is denied") and *busy* (nST2 or another
+   monitor holds the USB bridge) after 10 s. A pump that is powered up, or whose
+   permissions are fixed, therefore appears without a restart.
 
 ## Windows: no driver bound
 

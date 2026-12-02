@@ -365,6 +365,26 @@ the doc write through an open editor, the shared plot render queue, the
 procedures may chain on each other's results (today a result tag is aimed at its own
 instance, so another instance's `on_tag("result")` never fires on it).
 
+## Built: serial port claims — the Windows "access denied" report (2026-12-02)
+
+Field report from the Windows lab box (TPG 256 A, LSC, Edwards nEXT, Modbus
+temperature): COM ports "often" fail with *access denied* until the device is removed
+and re-added. Reproduced against a fake with Windows open semantics (a second open of a
+port fails, even from the same process): discovery probes and device connects opened
+the same port at once (only edwards_next claimed a port before opening it), a busy port
+was cached as "not mine" until a restart, and a first connect that failed was never
+retried. Built: a claim API in `core.serial_arbiter` (probe and connect both claim
+before they open; a closed port stays claimed 0.1 s), every serial driver on it, a busy
+open is no probe verdict, and the manager retries a connect on a busy port for ~12 s
+([writing-a-driver.md](writing-a-driver.md), "Serial ports: claim before you open").
+To verify on the Windows box, the run log's lines (the same section lists them):
+`INFO manager <iid>: port busy, retry n/6 …` followed by a connected device is the fix
+working; `WARNING manager <iid>: connect failed: … PermissionError(13, …)` after the
+retries means another program holds the port; `… is in use (claimed by a discovery
+probe or another device)` would be ferroDAC's own arbiter (report it); the
+`INFO manager discovery: <Driver> took N s` lines bound how long a probe holds a port.
+Unconfirmed: whether that box's adapters need more than the 0.1 s settle.
+
 ## Explicitly deferred (designed, not built yet)
 
 Tag **emitter API** (`emit_tag` for devices/processors — see above) · control ·

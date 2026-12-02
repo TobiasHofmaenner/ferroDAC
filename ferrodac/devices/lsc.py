@@ -220,8 +220,9 @@ class LSC:
                   stopbits=serial.STOPBITS_ONE, timeout=self.timeout,
                   write_timeout=self.timeout)
         if sys.platform.startswith(("linux", "darwin")):
-            kw["exclusive"] = True         # POSIX TIOCEXCL: a stray reader/screen/cat on the
-            #                                port can't silently corrupt a live link (issue #6)
+            kw["exclusive"] = True         # POSIX advisory flock (pyserial's 'exclusive'): a
+            #                                second locking opener fails (issue #6); a plain cat
+            #                                still opens it (serial_connect.posix_exclusive_kwargs)
         self._ser = serial.Serial(self.port, self.baud, **kw)
         self._link_down.clear()                # a fresh open → the link is up (#10)
         time.sleep(0.15)                       # let the FTDI device settle after open

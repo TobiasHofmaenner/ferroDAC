@@ -122,10 +122,15 @@ def read_line(ser, term: bytes, *, also=(), settle: float = 0.05) -> bytes:
 
 
 def posix_exclusive_kwargs() -> dict:
-    """``serial.Serial`` kwargs that make a POSIX open EXCLUSIVE (TIOCEXCL), so a stray
-    reader / screen / cat on the port can't silently corrupt a live link (issue #6). Empty
-    off POSIX — a Windows serial port is exclusive by default. One definition both serial
-    drivers' ``open()`` share."""
+    """``serial.Serial`` kwargs that ask for an exclusive POSIX open (issue #6): pyserial's
+    ``exclusive=True`` takes an ADVISORY ``flock(LOCK_EX | LOCK_NB)`` on the port (not
+    TIOCEXCL), so a second opener that also asks for the lock (another ferroDAC, a
+    pyserial tool with ``exclusive=True``) fails with "Could not exclusively lock port",
+    while a plain ``cat`` / ``screen`` still opens the port. Empty off POSIX, where a
+    Windows serial port is exclusive anyway. The LSA3.1 asks for it this way (the LSC and
+    edwards_next set ``exclusive`` themselves); the TPG 256 A, QMS 200, Keithley 6221 and
+    Modbus drivers do not. Inside ferroDAC it is the serial arbiter's claims
+    (core.serial_arbiter) that keep two opens of one port apart, on every OS."""
     if sys.platform.startswith(("linux", "darwin")):
         return {"exclusive": True}
     return {}
