@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import time
+from typing import Any
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
@@ -525,6 +526,7 @@ class MainWindow(QMainWindow):
         self.navigator_dock.setWidget(self.navigator)
         self.navigator_dock.setMinimumWidth(240)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.navigator_dock)
+        self._setup_procedures()             # §18.4: before any layout restore
 
         # transport player: control the shared replay head from the main window
         # (without opening the Timeline). The app owns the clock heartbeat below
@@ -615,6 +617,8 @@ class MainWindow(QMainWindow):
         view.addAction(self.sinks_dock.toggleViewAction())
         view.addAction(self.events_dock.toggleViewAction())
         view.addAction(self.requests_dock.toggleViewAction())
+        if getattr(self, "procedures_dock", None) is not None:
+            view.addAction(self.procedures_dock.toggleViewAction())
         view.addAction(self.docs_dock.toggleViewAction())
         if getattr(self, "player_dock", None) is not None:
             view.addAction(self.player_dock.toggleViewAction())
@@ -1090,7 +1094,8 @@ class MainWindow(QMainWindow):
             self.hub.connect_to_hub(addr, agent, viewer)
 
     def _add_tag(self):
-        dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds())
+        dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds(),
+                            proc_kinds=self._procedure_trigger_kinds())
         if dlg.exec():
             f = dlg.fields()
             self.dashboard.markers.add(time.time(), label=f["label"], comment=f["comment"],
@@ -1808,6 +1813,8 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(title)
         self._refresh_explorer()
         self._push_campaign()
+        if getattr(self, "procedures", None) is not None:
+            self.procedures.refresh_project()       # the span bounds the watch windows
 
     # -- campaign span (DESIGN §8.3) ------------------------------------------
     def _campaign(self, p=None):
@@ -2117,6 +2124,71 @@ class MainWindow(QMainWindow):
             self._republish_active_if_hub()
 
     # -- navigator edit actions (rename / delete / duplicate / …) -------------
+    # -- procedures (DESIGN §18.4) --------------------------------------------
+    def _setup_procedures(self) -> None:
+        """The ProcedureHost (instances of the active project, the runner, the
+        services), the Procedures dock, and the hooks the chart menu, the tag dialog
+        and the navigator read. Built before any layout restore so the procedure
+        ports exist before a layout's routes loop."""
+        from .procedures_dock import ProceduresPanel
+        from .procedures_host import ProcedureHost
+        self.procedures = ProcedureHost(self, parent=self)
+        tc = self.time_context
+        self.procedures_panel = ProceduresPanel(
+            self.procedures,
+            head=(lambda: tc.head) if tc is not None else None,
+            window=(lambda: tc.window) if tc is not None else None,
+            reveal=self._reveal_path)
+        self.procedures_dock = QDockWidget("Procedures", self)
+        self.procedures_dock.setObjectName("ProceduresDock")
+        self.procedures_dock.setWidget(self.procedures_panel)
+        self.procedures_dock.setMinimumWidth(280)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.procedures_dock)
+        self.tabifyDockWidget(self.events_dock, self.procedures_dock)
+        self.events_dock.raise_()
+        self.sources_dock.raise_()
+        self.events_panel.procedure_kinds = self._procedure_trigger_kinds
+        acts: Any = self.navigator.actions               # the ProjectActions bundle
+        acts.procedure_rows = self.procedures.navigator_rows
+        acts.add_procedure = self.procedures_panel.add
+        self._proc_nav_timer = QTimer(self)
+        self._proc_nav_timer.setSingleShot(True)
+        self._proc_nav_timer.setInterval(250)
+        self._proc_nav_timer.timeout.connect(self._refresh_explorer)
+        self.procedures.instances_changed.connect(self._proc_nav_timer.start)
+        self.procedures.state_changed.connect(lambda _pid: self._proc_nav_timer.start())
+        self._refresh_explorer()
+
+    def _procedure_trigger_kinds(self) -> list:
+        """``[(kind, procedure names)]`` for the tag dialog's Type list."""
+        host = getattr(self, "procedures", None)
+        return host.trigger_kinds() if host is not None else []
+
+    def _procedure_nav(self, verb: str, pay: dict) -> None:
+        """The navigator's Procedures rows: open the file, run at the head, switch
+        on/off, remove."""
+        from ..procedures import ProcedureError
+        host = self.procedures
+        pid = pay.get("id", "")
+        if host.entry(pid) is None:
+            return
+        try:
+            if verb == "open_procedure":
+                self._open_doc_external(host.path(pid))
+            elif verb == "run_procedure":
+                tc = self.time_context
+                host.run_at(pid, tc.head if tc is not None else time.time())
+                self.statusBar().showMessage("Procedure run queued", 4000)
+            elif verb == "toggle_procedure":
+                st = host.state(pid)
+                host.set_enabled(pid, not (st is not None and st.enabled))
+            elif verb == "remove_procedure":
+                name = (host.entry(pid) or {}).get("name", pid)
+                if self._confirm(f"Remove the procedure “{name}” from this project?"):
+                    host.remove(pid)
+        except ProcedureError as exc:
+            self.statusBar().showMessage(f"Procedure: {exc}", 8000)
+
     def _confirm(self, text: str) -> bool:
         return QMessageBox.question(self, "ferroDAC", text) == QMessageBox.Yes
 
@@ -2128,6 +2200,9 @@ class MainWindow(QMainWindow):
         """One dispatcher for the workspace navigator's edit verbs. Confirms
         destructive ops, applies them via the Project model, then refreshes."""
         mgr = self._project_mgr
+        if verb.endswith("_procedure"):
+            self._procedure_nav(verb, pay)
+            return
         if verb == "rename_project":
             proj = mgr.get(pay.get("id"))
             if proj is None:
@@ -2228,6 +2303,8 @@ class MainWindow(QMainWindow):
         self.dashboard.markers.default_projects = [pid]   # new tags file here
         self._apply_tag_lens()                            # and the view filters to it
         self._apply_source_lens()                         # follow the channel lens too
+        if getattr(self, "procedures", None) is not None:  # §18.4: its instances +
+            self.procedures.set_project(mgr.active)       # ports, before the import
         p = mgr.active
         names = p.layouts()
         path = p.layout_path(names[0]) if names else p.layout_path("Default")
@@ -4315,6 +4392,9 @@ class MainWindow(QMainWindow):
             toast.reposition()                    # keep the request banner top-right
 
     def closeEvent(self, event):  # noqa: N802
+        if getattr(self, "procedures", None) is not None:
+            self.procedures.shutdown()      # cancel runs (bounded join) before the
+            #                                 render FIFO, the tags save and git stop
         if getattr(self, "_localapi", None) is not None:
             self._localapi.stop()                 # close the control-API port cleanly
         if getattr(self, "_companion", None) is not None:
