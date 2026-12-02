@@ -721,13 +721,25 @@ function applyTextToEditor(newText) {
                                insert: newText.slice(s, newText.length - e) } });
 }
 
+// A collaborating view that has not received the room's state yet holds an EMPTY
+// Y.Doc: reading it would hand Python "" and writing into it would merge a second
+// copy of the document into the shared CRDT. Both calls answer this sentinel then,
+// and applyText leaves the ytext untouched; the doc write service asks again later.
+const NOT_READY = { notReady: true };
+
+function collabNotReady() {
+  return collabActive && (!collabReady || !ydoc);
+}
+
 function currentText() {
-  if (collabActive && ydoc) return ydoc.getText("md").toString();
+  if (collabNotReady()) return NOT_READY;
+  if (collabActive) return ydoc.getText("md").toString();
   return text();
 }
 
 function applyText(newText) {
-  if (collabActive && ydoc) {
+  if (collabNotReady()) return NOT_READY;
+  if (collabActive) {
     applyTextToYText(ydoc.getText("md"), newText);   // broadcast like any local edit
     return currentText();
   }

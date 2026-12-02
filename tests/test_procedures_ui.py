@@ -697,4 +697,99 @@ def test_report_not_placed_shows_on_the_card_and_in_the_outcomes(qapp, make_wind
 
 
 # -- the doc write service: never the file under an open editor ----------------------
+class _FakeView:
+    """A DocView stand-in: ``replies`` are what ``current_text`` answers, one per
+    call (``...`` = never answers); ``apply_text`` records and echoes."""
+    collaborating = True
+    js_ready = True
+
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.applied = []
+
+    def current_text(self, cb):
+        r = self.replies.pop(0) if self.replies else ...
+        if r is not ...:
+            from qtpy.QtCore import QTimer
+            QTimer.singleShot(0, lambda: cb(r))
+
+    def apply_text(self, text, cb):
+        self.applied.append(text)
+        from qtpy.QtCore import QTimer
+        QTimer.singleShot(0, lambda: cb(text))
+
+
+def _svc(monkeypatch, view):
+    pytest.importorskip("qtpy.QtWebEngineWidgets")
+    from ferrodac.ui.docs import DocWriteService
+    svc = DocWriteService()
+    svc.REPLY_TIMEOUT_MS, svc.RETRY_MS, svc.VIEW_DEADLINE_MS = 100, 30, 600
+    monkeypatch.setattr(DocWriteService, "view_for", staticmethod(lambda path: view))
+    return svc
+
+
+def _upsert(t):
+    from ferrodac.procedures import docsection
+    return docsection.upsert_block(t, "Pumpdown", "i:e", "BODY")
+
+
+def test_doc_write_never_writes_the_file_under_a_silent_view(qapp, tmp_path,
+                                                             monkeypatch):
+    from ferrodac.procedures import NOT_PLACED
+    p = tmp_path / "README.md"
+    p.write_text("# R\n", encoding="utf-8")
+    view = _FakeView([...])                          # a stalled renderer
+    svc = _svc(monkeypatch, view)
+    got = []
+    svc.write(str(p), _upsert, got.append)
+    assert _pump(qapp, lambda: got, 5.0)
+    assert got[0] is NOT_PLACED and p.read_text(encoding="utf-8") == "# R\n"
+    assert view.applied == []
+
+
+def test_doc_write_waits_for_a_collaborating_view_that_is_not_ready(
+        qapp, tmp_path, monkeypatch):
+    from ferrodac.procedures import NOT_PLACED, docsection
+    p = tmp_path / "README.md"
+    p.write_text("# R\n", encoding="utf-8")
+    nr = {"notReady": True}
+    view = _FakeView([nr, nr, "# R\n\nlive text\n"])  # then the room's state arrives
+    svc = _svc(monkeypatch, view)
+    got = []
+    svc.write(str(p), _upsert, got.append)
+    assert _pump(qapp, lambda: got, 5.0)
+    assert got[0] is not NOT_PLACED and got[0].action == docsection.HEADING_CREATED
+    assert len(view.applied) == 1 and "live text" in view.applied[0]
+    assert p.read_text(encoding="utf-8") == "# R\n"  # through the editor, not the file
+    # never ready: NOT_PLACED at the deadline, the CRDT and the file untouched
+    view2 = _FakeView([nr] * 100)
+    svc2 = _svc(monkeypatch, view2)
+    got2 = []
+    svc2.write(str(p), _upsert, got2.append)
+    assert _pump(qapp, lambda: got2, 5.0)
+    assert got2[0] is NOT_PLACED and view2.applied == []
+    assert p.read_text(encoding="utf-8") == "# R\n"
+
+
+def test_doc_write_abandoned_by_its_caller_is_not_written(qapp, tmp_path,
+                                                          monkeypatch):
+    from ferrodac.procedures import NOT_PLACED
+    p = tmp_path / "README.md"
+    p.write_text("# R\n", encoding="utf-8")
+    svc = _svc(monkeypatch, None)                    # no view: the file path
+    got, mutated = [], []
+
+    def mutate(t):
+        mutated.append(t)
+        return _upsert(t)
+    svc.write(str(p), mutate, got.append, cancelled=lambda: True)
+    assert _pump(qapp, lambda: got, 5.0)
+    assert got[0] is NOT_PLACED and mutated == []
+    assert p.read_text(encoding="utf-8") == "# R\n"
+    got = []
+    svc.write(str(p), mutate, got.append, cancelled=lambda: False)
+    assert _pump(qapp, lambda: got, 5.0)
+    assert "BODY" in p.read_text(encoding="utf-8")   # no view open: the file
+
+
 # -- the procedure file opens in an editor, never through the OS "open" verb ---------

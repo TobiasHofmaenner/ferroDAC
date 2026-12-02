@@ -1123,6 +1123,7 @@ class ProcedureHost(QObject):
             deadline = time.monotonic() + timeout
             while not ev.wait(0.1):
                 if self._closed:
+                    box["cancelled"] = True
                     raise Cancelled()
                 if cancel is not None and cancel.is_set():
                     box["cancelled"] = True
@@ -1303,7 +1304,8 @@ class ProcedureHost(QObject):
             except Exception as exc:  # noqa: BLE001 — handed to the run
                 failed(exc)
             return
-        self.docs.write(path, mutate, done, failed)
+        self.docs.write(path, mutate, done, failed,
+                        cancelled=lambda: bool(box.get("cancelled")) or self._closed)
 
     def _schedule_commit(self, project_path: str, message: str) -> None:
         """A boundary commit of THAT project (never "the active one"), debounced per
