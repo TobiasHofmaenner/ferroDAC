@@ -1295,6 +1295,28 @@ analysis (why was this batch bad/good?) and **publication-grade fab provenance**
   each emitting data pinned to (sample, step). **Cross-lab aggregation** rides the
   hub (§12) + the importers.
 
+**Groundwork built 2026-12 (decided 2026-12-02 together with §18.4):**
+- **One record pattern instead of two copies.** The Tag and Project record mechanics
+  (id + version + tombstone, Publish/Delete/Watch, LWW merge on hub and client, JSON
+  persistence with tombstones kept) are extracted once — `core/recordkind.py` on the
+  client, `server/hub/records.py` on the hub, `net/records.py` for the sync — with
+  Tag and Project as the first two users (behaviour unchanged, their tests are the
+  proof) and **Sample as the third**, without copy-paste. This is guardrail #4 made
+  concrete.
+- **The Sample record:** `id` (uuid hex), `name`, `description`, `parents` (ids, the
+  lineage DAG), `fields` (free key/value), `created`, `modified`, `origin_id`,
+  `version`, `deleted`. Proto `Sample` + `service Samples` mirror `Projects`;
+  persisted in `<data root>/samples.json` (lab-wide, like tags) and on the hub like
+  tags. A navigator *Samples* section with add / rename / describe / set parents, and
+  a **current sample** chooser: while one is set, new tags, recordings and procedure
+  results carry its ref.
+- **Typed membership refs on tags** (guardrail #1): `Marker.refs: ["project:<id>",
+  "sample:<id>", "run:<id>"]`, proto `repeated string refs = 16`; `projects` stays as
+  the compatibility view of the `project:` refs (both directions on the wire and on
+  disk). The Events filters gain a *Sample* axis through `group_keys`, so show/hide by
+  sample comes with the existing filter UI; the project lens is unchanged.
+- Importers, cross-lab aggregation and the lifecycle view stay future work.
+
 ### 18.3 Architectural guardrails (so neither gets blocked)
 
 1. **Keep the overlay / data-membership model GENERAL.** *This is the one most at
@@ -1317,6 +1339,172 @@ analysis (why was this batch bad/good?) and **publication-grade fab provenance**
 **Bottom line:** both are *overlays on the existing data plane* — no rewrite. The
 single decision most at risk now is guardrail #1 (the project-specific lens);
 keep the membership model general and these stay cheap to add later.
+
+### 18.4 Procedures — trigger-based analysis scripts that write the report (decided 2026-12-02)
+
+**The use case** (user request 7, 2026-12-02): FAC measurements on glovebox systems are
+always the same handful of measurements, repeated for every system. "Total pump-down
+time" is one pressure chart and one number. The operator sets a tag; a script takes it
+as the start, watches the pressure until a threshold is reached, takes the time,
+renders the chart and places a templated markdown/LaTeX snippet under the heading
+"Pumpdown" of the project report, creating the heading if it is missing. Later,
+scriptable conditions detect the measurements themselves, so a complete report
+assembles itself while the measurements are performed. This is §18.1's "report
+generator" built first, as *code*, before any declarative procedure language: a
+Python file is the most honest "declarative, serializable program" for one lab.
+
+**What it builds on (all existing):** tags as the event substrate with a per-tag
+change signal (§7.3); the Qt-free tiered read API (`Resolver.read_raw/query/coverage`,
+§7.4); routable nodes with sink ports and the routing menu (processors, §4); the
+Python-device exec model for user code (no sandbox; local scripting is fine, remote
+scripting stays gated, roadmap "scripting"); the off-screen chart renderer used for
+recording plots; report bundles under `reports/`; the `.md` file as the document's
+source of truth with a watching editor; boundary commits (§8.2); the campaign span
+(§8.3) as the window of a project.
+
+#### The kind
+
+A **procedure** is a Python file. It declares what it needs and reacts to triggers:
+
+```python
+"""Pump-down time — from the operator's 'pumpdown' tag to the threshold."""
+ID = "pumpdown"                      # optional; the file stem by default; a safe id
+TITLE = "Pump-down time"
+HEADING = "Pumpdown"                 # the report section ctx.report() writes to
+DOC = "README.md"                    # optional; the project doc (project-relative)
+SINKS = {                            # routable inputs — the card exposes sink ports
+    "pressure": {"dtype": "float", "unit": "mbar", "required": True,
+                 "label": "Chamber pressure"},
+}
+PARAMS = {"threshold": 1e-3, "settle_s": 10}      # defaults, editable per instance (⚙)
+
+from ferrodac.procedures import on_tag, on_threshold, on_span
+
+@on_tag(kind="pumpdown")             # the MANUAL trigger: a tag of this kind
+def run(ctx, tag):
+    t_end = ctx.wait_until("pressure", lambda v: v < ctx.params["threshold"],
+                           after=tag.t, timeout=3 * 3600)
+    plot = ctx.plot(["pressure"], tag.t - 60, t_end + 60, title="Pump-down")
+    ctx.report(dt_min=(t_end - tag.t) / 60, p_final=ctx.latest("pressure")[1],
+               plot=plot, template="pumpdown.md")
+    ctx.tag(t_end, f"pump-down {(t_end - tag.t) / 60:.1f} min", kind="result",
+            payload={"dt_s": t_end - tag.t})
+```
+
+- **Template vs instance.** The file is a *template*; adding it to a project makes an
+  *instance* (`proc-<n>`), a routable node exactly like a processor: one `SinkPort`
+  per `SINKS` entry (`proc/<pid>#<sink>`, kind `procedure`, `single_bind`), routed
+  from the Sources panel as usual. Several instances of one template may exist
+  (pump-down of chamber A and B). Instances, their params, enabled flag and watch
+  window live in the layout next to processors (`procedures: [{id, template,
+  enabled, params, watch}]`, routes in `routes`); an unknown template on another
+  machine is kept verbatim like a foreign processor and the card says so.
+- **Where templates live, by precedence:** the project's `procedures/` (travels with
+  git and the export), the user library `<config>/procedures/` (lab-wide, like
+  guidance playbooks: a project file shadows a library file with the same ID), and
+  built-ins shipped under `ferrodac/procedures/library/` (the pump-down example).
+  Jinja2 templates sit beside them in `templates/`, same precedence. The add dialog
+  lists all three groups with their docstrings; "Import file…" copies a `.py` into
+  the project; "Open folder" reveals it.
+- **Manual trigger = a tag.** `on_tag(kind=…)` is both the manual and the simplest
+  automatic trigger: the operator sets the tag by hand, from the Events dock, from
+  the chart's right-click **Procedures ▸ <instance>** (adds a tag of that kind at the
+  cursor time, label = the procedure title), or from the card's ▶ *Run at…*. Most
+  procedures should declare one even when an automatic trigger exists; only those
+  with an `on_tag` appear in the chart menu.
+- **Automatic triggers are predicates; the built-ins are sugar.** `on_tag(kind,
+  label, local_only=True)`, `on_threshold(sink, below, above, hold_s)` (edge-
+  triggered after a hold), `on_recording()` (a recording closed), `on_event(fn)` with
+  `fn(ctx, event) -> bool` over every tag and reading event (the general case), and
+  `on_span()` (a manual window run only: *Run over window…*, or the project-level
+  **Build report** which runs every enabled instance over the campaign span, each
+  handler scanning history itself). Several handlers per file are fine.
+- **The watch window bounds automatic triggers** (user: "or it will do reports for
+  the past 20 years"). Per instance, `watch` is `"campaign"` (default: the campaign
+  span, open end = live; a project without a span falls back to `"live"`),
+  `"live"` (from the moment the instance was enabled, towards live) or
+  `{"t0":…, "t1":…}` (fixed). Automatic triggers only see events inside the window;
+  adding or enabling an instance never scans history — that is the explicit *Run over
+  window…* / **Build report**. Every automatic run is deduplicated per (instance,
+  event id) in the project's `procedures.json` run log, so a restart does not re-run
+  and the same tag never fires twice; *Run again* is explicit.
+- **Every run works on history as well as live.** `ctx.wait_until` walks the store
+  forward from `after` in chunks and subscribes to live readings only when it
+  reaches the present; `ctx.read` is the resolver. A handler therefore cannot tell
+  whether it is re-run on last month's data or running now, which is what makes runs
+  re-runnable and **Build report** possible.
+- **Report insertion is by heading with managed blocks.** `ctx.report()` renders the
+  Jinja2 template (or `text=`) and upserts it under `HEADING` of `DOC`: the heading is
+  matched by exact text at any level outside fenced code; a missing heading is
+  appended at the end as `## Heading`; the snippet is wrapped in invisible markers
+  `<!-- ferrodac:block id="<instance>:<event>" -->…<!-- /ferrodac:block -->` so a
+  re-run replaces its own block instead of duplicating it (the renderer drops raw
+  HTML; the markers never show). The file is written atomically, then the usual
+  boundary commit ("Procedure Pump-down time: …") is scheduled. An open solo editor
+  reloads from disk on its own; a collaborative view offers its *Reload from disk*
+  (the CRDT lives in JavaScript only — a known seam, not changed here). Plots and
+  files land in `reports/procedures/<template-id>/<stamp>/` and are referenced
+  relatively, like recording plots.
+- **Plots come from the app's renderer** (`ctx.plot(sinks, t0, t1, title, name)`:
+  the routed sources over the window drawn like a chart panel, PNG with the export
+  DPI), so a report looks like the dashboard. matplotlib is not a dependency and is
+  excluded from the frozen build; a procedure may import it when it is installed
+  (running from source) and hand `ctx.save(name, png_bytes)` the result.
+- **Results are tags too.** `ctx.tag(...)` adds a tag with `origin_kind="procedure"`,
+  `origin_id=<template-id>`, kind `result` by default and a `payload` of values, filed
+  under the project (and the current sample, §18.2), so results sync through the hub
+  and show in Events next to the measurement. A failed run leaves an `alarm` tag with
+  the traceback's last line and the card shows the error.
+- **Execution:** user code is exec'd like a Python device (fresh namespace, full
+  builtins, no sandbox; the decorators attach trigger specs to functions, the loader
+  collects them). Trigger predicates run on the runner thread and must be cheap;
+  each firing runs its handler on a small worker pool; `ctx.cancelled` / `ctx.check()`
+  cooperate with disable/remove. GUI-side services (adding a tag, rendering a plot,
+  notifying an open doc view) are reached through the GUI bridge; everything else is
+  Qt-free and unit-tested with fakes.
+
+#### The ctx API (the contract handlers program against)
+
+`ctx.params` · `ctx.project` (`id, name, path, span`) · `ctx.event` · `ctx.run_dir` ·
+`ctx.sink(name) -> SinkHandle|None` (`.key .name .unit .routed`) · `ctx.read(name,
+t0, t1) -> (t, v)` · `ctx.query(name, t0, t1, max_points=2000)` · `ctx.latest(name)
+-> (t, v)|None` · `ctx.wait_until(name, pred, after=None, timeout=None, poll_s=1.0)
+-> t` (raises `Timeout`, `Cancelled`) · `ctx.wait_for_tag(kind, after=None,
+timeout=None) -> Marker` · `ctx.tags(kind=None, t0=None, t1=None)` · `ctx.tag(t,
+label, kind="result", comment="", severity="info", t_end=None, payload=None) -> id` ·
+`ctx.plot(sinks, t0, t1, title=None, name="plot") -> relpath` · `ctx.save(name,
+data) -> relpath` · `ctx.report(heading=None, template=None, text=None, doc=None,
+**values) -> snippet` · `ctx.log(msg)` · `ctx.status(msg)` (shown on the card).
+Events: `TagEvent(tag, local)`, `ReadingEvent(sink, key, t, value)`, `SpanEvent(t0,
+t1)`. The Qt-free core is `ferrodac/procedures/` (contract + decorators, loader,
+`docsection` upsert, templates, runner, context); the app adapts it through an
+injected services object.
+
+#### The UI
+
+- A **Procedures dock** (its own category, like Events) with one card per instance:
+  title and template id, an **active switch**, a **routed badge** ("3/3 routed",
+  amber when a required sink is open; hovering lists every sink with the source it is
+  matched to), a **trigger state** light (disabled · unrouted · armed · firing ·
+  running with status text · last result ok/error with time), ▶ *Run at…* / *Run
+  over window…*, ⚙ params + watch window, ✕ remove. ＋ *Add procedure…* opens the
+  template list. The dock also carries **Build report** (every enabled instance over
+  the campaign span).
+- The **chart right-click menu** gets *Procedures ▸* listing enabled instances with a
+  manual trigger; choosing one places that tag at the cursor time.
+- The navigator shows a *Procedures* section under the active project (rows open the
+  file or reveal the folder).
+- Control surface: `procedure.templates`, `procedure.list`, `procedure.add`,
+  `procedure.remove`, `procedure.enable`, `procedure.run {id, t | t0,t1}`,
+  `procedure.status`; `tag.add` gains `kind`, `severity`, `t_end`, `payload` and
+  `refs`.
+
+#### Not in this step
+
+A declarative procedure language, operator prompts and verdicts (§18.1 proper), a
+sandbox or remote execution, a Python CRDT client for the collaborative doc path, and
+hub-arrived tags as automatic triggers (local tags only; a tag from another machine is
+run by hand).
 
 ## 19. Units & uncertainty (recorded 2026-06-24)
 
