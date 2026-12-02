@@ -87,7 +87,9 @@ the failure, truncating `tags.json`. So, with the hub stopped:
 
 Rolling forward again needs nothing: the new loader reads either file. Upgrade
 every client and the hub together before using samples or procedures — an older
-client re-publishing a tag drops its non-project refs.
+client re-publishing a tag drops its non-project refs. A new client connected to
+an older hub (no Samples service) says once "this hub has no sample channel;
+upgrade the hub" and keeps its samples until a newer hub is connected.
 
 ## The contract (`data_plane.proto`)
 

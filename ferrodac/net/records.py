@@ -12,7 +12,14 @@ converters:
   as the Delete one too, so a tombstone always carries the full record);
 * the Watch stream (snapshot, then live) hands each incoming record, converted,
   to a callback. The hub fans our own writes back to us; the local stores merge
-  idempotently by version, so there is no echo loop.
+  idempotently by version, so there is no echo loop;
+* "connected" is announced only after the first successful RPC or watch message
+  (a session that fails at once is never announced), and a watch that ends in an
+  error ends the session with that error, so the disconnect is reported;
+* a hub WITHOUT the channel (an older hub answers UNIMPLEMENTED, e.g. no Samples
+  service) is said once — "this hub has no <kind> channel; upgrade the hub" — and
+  the client then parks until stop instead of reconnecting every 2 s. The pending
+  records are kept and replay once a newer hub is connected.
 
 Role-independent and Qt-free; grpc.aio runs in the ReconnectingClient's worker
 thread and the callback fires on that thread (the Qt glue re-posts it to the GUI
@@ -27,8 +34,21 @@ import logging
 import threading
 from typing import Any, AsyncIterator, Callable
 
+import grpc
+
 from ..core.errors import report
 from .session import ReconnectingClient
+
+
+def _unimplemented(exc: BaseException) -> bool:
+    """Whether ``exc`` is a gRPC error saying the hub has no such RPC/service."""
+    code = getattr(exc, "code", None)
+    if not callable(code):
+        return False
+    try:
+        return code() == grpc.StatusCode.UNIMPLEMENTED
+    except TypeError:            # silent-ok: a code() that wants arguments is not gRPC's
+        return False
 
 
 class RecordSync(ReconnectingClient):
@@ -75,6 +95,9 @@ class RecordSync(ReconnectingClient):
         self._stub: Any = None                 # set on the loop thread when connected
         self._lock = threading.Lock()
         self._pending: dict = {}               # id -> wire record (replayed on reconnect)
+        self._kind = report_as or self._disconnect_label.replace(" sync", "")
+        self._announced = False                # "connected" said for this session
+        self._no_channel_noted = False         # "this hub has no … channel" said once
 
     # -- public API (any thread) --------------------------------------------
     def publish(self, record: Any) -> None:
@@ -108,12 +131,22 @@ class RecordSync(ReconnectingClient):
                 await self._delete_rpc(stub, wire)
             else:
                 await self._publish_rpc(stub, wire)
-        except Exception:                      # noqa: BLE001 — replayed on reconnect
+        except Exception as exc:               # noqa: BLE001 — replayed on reconnect
+            if _unimplemented(exc):
+                return                         # the session parks and says so once
             self._failed("publish", wire.id)
+            return
+        self._connected()
+
+    def _connected(self) -> None:
+        """The first successful RPC or watch message of a session: say so once."""
+        if not self._announced:
+            self._announced = True
+            self._notify(True, f"{self._disconnect_label} connected to {self._addr}")
 
     async def _run_session(self, channel) -> None:
         self._stub = self._stub_factory(channel)
-        self._notify(True, f"{self._disconnect_label} connected to {self._addr}")
+        self._announced = False
         stop = self._stop
         try:
             await self._replay()               # re-assert local records on (re)connect
@@ -125,8 +158,32 @@ class RecordSync(ReconnectingClient):
             for t in (watch, stopper):
                 t.cancel()
             await asyncio.gather(watch, stopper, return_exceptions=True)
+            if not stop.is_set():
+                watch.result()                 # the watch's own end: its error (or
+                #                                CancelledError) → the disconnect notice
+        except Exception as exc:
+            if not _unimplemented(exc):
+                raise
+            self._stub = None                  # live publishes stay pending
+            await self._park_without_channel()
         finally:
             self._stub = None
+
+    async def _park_without_channel(self) -> None:
+        """The hub has no such channel (an older hub): say so once, then wait for
+        stop — reconnecting every 2 s would only repeat the answer (and flood the
+        status bar). Pending records are kept for a newer hub."""
+        if not self._no_channel_noted:
+            self._no_channel_noted = True
+            self._log.warning("%s: the hub at %s has no %s channel (UNIMPLEMENTED); "
+                              "%d record(s) kept until a newer hub is connected",
+                              self._disconnect_label, self._addr, self._kind,
+                              len(self._pending))
+            self._notify(False, f"{self._disconnect_label}: this hub has no "
+                                f"{self._kind} channel; upgrade the hub")
+        stop = self._stop
+        if stop is not None:
+            await stop.wait()
 
     async def _replay(self) -> None:
         with self._lock:
@@ -135,11 +192,15 @@ class RecordSync(ReconnectingClient):
         for wire in pending:                   # uniform replay (tombstones too)
             try:
                 await self._publish_rpc(stub, wire)
-            except Exception:                  # noqa: BLE001 — the next reconnect replays
+            except Exception as exc:           # noqa: BLE001 — the next reconnect replays
+                if _unimplemented(exc):
+                    raise                      # no such channel: the session parks
                 self._failed("replay", wire.id)
                 return
+            self._connected()
 
     async def _watch(self) -> None:
         async for wire in self._watch_rpc(self._stub):
+            self._connected()
             if self._on_record is not None:
                 self._on_record(self._from_proto(wire))

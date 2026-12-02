@@ -1362,7 +1362,11 @@ four-lens review):**
 - Importers, cross-lab aggregation and the lifecycle view stay future work.
 - *Built (records + samples core, 2026-12-02):* `core/recordkind.py` (`accepts`,
   `DurableJson`), `net/records.py` (`RecordSync`; `net/tags.py`, `net/projects.py`,
-  `net/samples.py` are thin users), `server/hub/records.py` (`JsonRecordTable`, tags +
+  `net/samples.py` are thin users; "connected" is said after the first successful
+  RPC or watch message, and against an older hub without the channel —
+  UNIMPLEMENTED — it says once "this hub has no <kind> channel; upgrade the hub"
+  and parks until stop, keeping its pending records, instead of reconnecting every
+  2 s), `server/hub/records.py` (`JsonRecordTable`, tags +
   samples; rollback note in `server/README.md`), `core/samples.py` (`Sample`,
   `SampleStore`, `current_sample_at` / `open_current` / `close_current`), refs in
   `core/tag.py` + `net/convert.py`, stamping in `MarkerModel.stamp_membership`; pinned

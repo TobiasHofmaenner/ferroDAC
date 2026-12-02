@@ -228,6 +228,141 @@ def test_hub_flushes_records_on_demand(tmp_path):
     assert asyncio.run(run())
 
 
+# -- RecordSync against an older hub (no Samples service: UNIMPLEMENTED) -------------
+def _rpc_error(code):
+    import grpc
+    return grpc.aio.AioRpcError(code, grpc.aio.Metadata(), grpc.aio.Metadata(),
+                                details="Method not found!")
+
+
+class _FakeSamplesStub:
+    """PublishSample / WatchSamples answering like the hub named by ``mode``:
+    "old" (no Samples service), "down" (UNAVAILABLE) or "ok" (one event, then
+    the stream stays open)."""
+
+    def __init__(self, mode):
+        self.mode = mode
+        self.calls = 0
+
+    async def PublishSample(self, req):              # noqa: N802
+        import grpc
+        self.calls += 1
+        if self.mode == "old":
+            raise _rpc_error(grpc.StatusCode.UNIMPLEMENTED)
+        if self.mode == "down":
+            raise _rpc_error(grpc.StatusCode.UNAVAILABLE)
+        return pb.SampleAck(ok=True)
+
+    def WatchSamples(self, req):                     # noqa: N802
+        import grpc
+        mode = self.mode
+
+        async def gen():
+            if mode == "old":
+                raise _rpc_error(grpc.StatusCode.UNIMPLEMENTED)
+            if mode == "down":
+                raise _rpc_error(grpc.StatusCode.UNAVAILABLE)
+            yield pb.SampleEvent(type=pb.SampleEvent.ADDED,
+                                 sample=pb.Sample(id="s1", name="w", version=1))
+            await asyncio.Event().wait()
+        return gen()
+
+
+def _session(mode, pending=()):
+    """Run one RecordSync session against the fake stub; return the state notices,
+    whether the session was still running (parked) after 0.3 s, and how it ended."""
+    pytest.importorskip("grpc")
+    from ferrodac.net.samples import HubSampleSync
+    states = []
+    s = HubSampleSync("127.0.0.1:1", on_state=lambda c, d: states.append((c, d)))
+    for smp in pending:
+        s.publish(smp)                                # not running → held for replay
+    stub = _FakeSamplesStub(mode)
+    s._stub_factory = lambda _ch: stub
+
+    async def run():
+        s._stop = asyncio.Event()
+        task = asyncio.create_task(s._run_session(None))
+        await asyncio.sleep(0.3)
+        running = not task.done()
+        s._stop.set()
+        try:
+            await asyncio.wait_for(task, 2.0)
+            ended = None
+        except Exception as exc:                      # noqa: BLE001 — reported to the test
+            ended = exc
+        return running, ended
+
+    running, ended = asyncio.run(run())
+    return s, states, running, ended
+
+
+def test_an_older_hub_without_the_channel_parks_the_client_and_says_so_once():
+    s, states, running, ended = _session("old", pending=[Sample("s1", "w", version=1)])
+    assert running and ended is None                  # parked until stop, no 2 s loop
+    assert states == [(False, "sample sync: this hub has no sample channel; "
+                              "upgrade the hub")]     # never announced as connected
+    assert "s1" in s._pending                         # kept for a newer hub
+    s2, states2, running2, _ = _session("old")        # nothing pending: the watch says it
+    assert running2 and [c for c, _d in states2] == [False]
+
+
+def test_a_failed_watch_ends_the_session_with_its_error_and_no_connected():
+    import grpc
+    _s, states, running, ended = _session("down")
+    assert not running and isinstance(ended, grpc.aio.AioRpcError)
+    assert states == []                               # _loop_forever reports the error
+
+
+def test_connected_is_announced_after_the_first_success():
+    _s, states, running, ended = _session("ok")
+    assert running and ended is None
+    assert states == [(True, "sample sync connected to 127.0.0.1:1")]
+    _s, states, _r, _e = _session("ok", pending=[Sample("a", version=1),
+                                                 Sample("b", version=1)])
+    assert [c for c, _d in states] == [True]          # once per session
+
+
+@pytest.mark.integration
+def test_hubsamplesync_against_a_real_hub_without_the_samples_service():
+    """The reproduction: a gRPC server with only the Tags service (hub v1.0/v1.1).
+    The client says once that the hub has no sample channel and parks — no
+    'connected' every 2 s."""
+    pytest.importorskip("grpc")
+    import grpc
+    from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
+    from hub.core import Hub
+    from hub.service import TagsServicer
+
+    from ferrodac.net.samples import HubSampleSync
+
+    async def run():
+        server = grpc.aio.server()
+        rpc.add_TagsServicer_to_server(TagsServicer(Hub()), server)
+        port = server.add_insecure_port("127.0.0.1:0")
+        await server.start()
+        states = []
+        c = HubSampleSync(f"127.0.0.1:{port}",
+                          on_state=lambda ok, d: states.append((ok, d)))
+        c.publish(Sample("s1", "wafer", version=1))
+        c.start()
+        try:
+            for _ in range(60):
+                await asyncio.sleep(0.1)
+                if states:
+                    break
+            await asyncio.sleep(2.5)                  # past one 2 s back-off
+        finally:
+            await asyncio.to_thread(c.stop)
+            await server.stop(grace=0.5)
+        return states, c
+
+    states, c = asyncio.run(run())
+    assert states == [(False, "sample sync: this hub has no sample channel; "
+                              "upgrade the hub")], states
+    assert "s1" in c._pending
+
+
 # -- the client channel: HubSampleSync against a real in-process hub ----------------
 def test_hubsamplesync_round_trip_through_a_real_hub():
     pytest.importorskip("grpc")
