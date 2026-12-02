@@ -7,6 +7,7 @@ platform now guarantees — Qt-free, so they run in the fast CI gate.
 import logging
 import math
 import threading
+import time
 
 import pytest
 
@@ -81,6 +82,99 @@ def test_serial_drivers_share_one_port_registry():
     for drv in (TPG256ADevice, QMS200Device, Keithley6221Device):
         assert drv._active_ports is PORTS_IN_USE
         assert drv._cls_lock is SERIAL_LOCK
+
+
+# -- the claim API (core.serial_arbiter): claim before you open ----------------------- #
+
+@pytest.fixture
+def arb():
+    """The serial arbiter, with the test ports released again at teardown."""
+    from ferrodac.core import serial_arbiter
+    yield serial_arbiter
+    with serial_arbiter.SERIAL_LOCK:
+        serial_arbiter.PORTS_IN_USE.difference_update({"COMT1", "COMT2"})
+
+
+def test_claims_live_in_ports_in_use_and_see_direct_adds(arb):
+    """try_claim / release / is_claimed work on PORTS_IN_USE itself, so a driver that
+    adds to it directly under SERIAL_LOCK takes part in the same arbitration."""
+    assert arb.try_claim("COMT1") is True
+    assert "COMT1" in arb.PORTS_IN_USE and arb.is_claimed("COMT1")
+    assert arb.try_claim("COMT1") is False               # one claim at a time
+    arb.release("COMT1")
+    assert not arb.is_claimed("COMT1") and "COMT1" not in arb.PORTS_IN_USE
+    with arb.SERIAL_LOCK:
+        arb.PORTS_IN_USE.add("COMT2")                    # a driver claiming the old way
+    assert arb.is_claimed("COMT2") and arb.try_claim("COMT2") is False
+    arb.release("COMT1")                                 # releasing a free port: a no-op
+
+
+def test_claim_waits_for_a_release_and_gives_up_on_timeout_or_stop(arb):
+    assert arb.try_claim("COMT1")
+    t0 = time.monotonic()
+    assert arb.claim("COMT1", 0.15) is False             # stays claimed: gives up
+    assert time.monotonic() - t0 >= 0.14
+    t0 = time.monotonic()
+    assert arb.claim("COMT1", 5.0, should_stop=lambda: True) is False
+    assert time.monotonic() - t0 < 1.0                   # a stop ends the wait at once
+    threading.Timer(0.1, arb.release, args=("COMT1",)).start()
+    assert arb.claim("COMT1", 3.0) is True               # released meanwhile: claimed
+    assert arb.is_claimed("COMT1")
+
+
+def test_port_claim_holds_while_connected_and_frees_only_its_own_claim(arb):
+    from ferrodac.core.serial_connect import PortBusy, port_busy
+    c = arb.PortClaim("COMT1")
+    c.acquire(timeout=0.0)
+    assert c.held and arb.is_claimed("COMT1")
+    c.acquire(timeout=0.0)                               # a reconnect: already ours
+    c.release()
+    assert not c.held and not arb.is_claimed("COMT1")
+    assert arb.try_claim("COMT1")                        # a probe takes it…
+    c.release()                                          # …a failed device's disconnect
+    assert arb.is_claimed("COMT1")                       #    leaves the probe's claim alone
+    with pytest.raises(PortBusy) as err:
+        c.acquire(timeout=0.1)
+    assert port_busy(err.value) and "COMT1 is in use" in str(err.value)
+    assert not c.held and arb.is_claimed("COMT1")
+
+
+def test_probe_claimed_holds_the_port_only_while_probing(arb, monkeypatch):
+    settled = []
+    monkeypatch.setattr(arb, "_settle", lambda: settled.append(arb.is_claimed("COMT1")))
+    seen = []
+    assert arb.probe_claimed("COMT1", lambda p: (seen.append(arb.is_claimed(p)), "res")[1]) \
+        == (True, "res")
+    assert seen == [True] and not arb.is_claimed("COMT1")
+    assert settled == [True]                             # settled before the release
+
+    assert arb.try_claim("COMT1")                        # a device is connecting
+    called = []
+    assert arb.probe_claimed("COMT1", called.append) == (False, None)
+    assert called == [] and arb.is_claimed("COMT1")      # never probed, claim untouched
+    arb.release("COMT1")
+
+
+def test_probe_claimed_leaves_a_busy_port_for_the_next_pass(arb, monkeypatch, caplog):
+    import serial
+    settled = []
+    monkeypatch.setattr(arb, "_settle", lambda: settled.append(1))
+
+    def busy(port):
+        raise serial.SerialException(
+            f"could not open port {port!r}: PermissionError(13, 'Access is denied.', None, 5)")
+    with caplog.at_level(logging.DEBUG, logger="ferrodac.core.serial_arbiter"):
+        assert arb.probe_claimed("COMT1", busy, who="tpg256a") == (False, None)
+        assert arb.probe_claimed("COMT1", busy, who="tpg256a") == (False, None)
+    assert not arb.is_claimed("COMT1") and settled == []  # released, nothing to settle
+    lines = [r for r in caplog.records if "COMT1 busy for tpg256a" in r.getMessage()]
+    assert [r.levelno for r in lines] == [logging.INFO, logging.DEBUG]   # INFO once
+
+    def broken(port):
+        raise RuntimeError("driver bug")
+    with pytest.raises(RuntimeError):
+        arb.probe_claimed("COMT1", broken)               # not busy: propagates…
+    assert not arb.is_claimed("COMT1")                   # …and still releases
 
 
 def test_qms_control_write_is_lock_free_enqueue():
