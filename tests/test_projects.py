@@ -6,6 +6,8 @@ import shutil
 import tempfile
 import time
 
+import pytest
+
 from ferrodac.core.projects import (
     HubProject,
     Project,
@@ -422,6 +424,10 @@ def test_doc_room_relpath_maps_project_docs(tmp_path):
 
 
 # -- the campaign span (DESIGN §8.3) -------------------------------------------
+_E = 1_700_000_000.0                     # a campaign-span time (2023-11-14)
+E1000, E1500, E2000, E2500, E3000 = (_E + k for k in (1000, 1500, 2000, 2500, 3000))
+
+
 def _bare_project(path, pid):
     """A project.json from before the span field (no 'span' key at all)."""
     os.makedirs(path)
@@ -437,13 +443,13 @@ def test_campaign_span_opens_at_creation_and_edits():
     t0, t1 = p.span
     assert t0 is not None and before - 1 <= t0 <= time.time() + 1 and t1 is None
     assert p.span_text.startswith("since ")
-    assert p.set_span(1000.0, 2000.0) and p.span == (1000.0, 2000.0)
-    assert Project(p.path).span == (1000.0, 2000.0)                    # persisted
-    assert p.set_span(3000.0, 2500.0) and p.span == (2500.0, 3000.0)   # reversed → swapped
-    assert p.set_span(1000.0) and p.span == (1000.0, None)             # reopened
-    assert p.close_span(1500.0) and p.span == (1000.0, 1500.0)
+    assert p.set_span(E1000, E2000) and p.span == (E1000, E2000)
+    assert Project(p.path).span == (E1000, E2000)                    # persisted
+    assert p.set_span(E3000, E2500) and p.span == (E2500, E3000)   # reversed → swapped
+    assert p.set_span(E1000) and p.span == (E1000, None)             # reopened
+    assert p.close_span(E1500) and p.span == (E1000, E1500)
     assert not p.set_span(None) and not p.set_span("x") and not p.set_span(0)
-    assert p.span == (1000.0, 1500.0)                                  # refused → unchanged
+    assert p.span == (E1000, E1500)                                  # refused → unchanged
     q = _bare_project(os.path.join(d, "old"), "old")                   # pre-field project
     assert q.span == (None, None) and q.span_text == "" and not q.close_span()
 
@@ -462,22 +468,67 @@ def test_span_text_forms():
 def test_record_carries_span_and_an_old_record_keeps_it():
     d = tempfile.mkdtemp()
     p = Project.create(os.path.join(d, "p"), "P")
-    p.set_span(1000.0, 2000.0)
+    p.set_span(E1000, E2000)
     rec = p.to_record()
-    assert (rec["span_t0"], rec["span_t1"]) == (1000.0, 2000.0)
+    assert (rec["span_t0"], rec["span_t1"]) == (E1000, E2000)
     q = Project(os.path.join(d, "q"))
     q.apply_record(rec)
-    assert q.span == (1000.0, 2000.0)
-    p.set_span(1000.0)                           # open: t1 travels as 0, lands as None
+    assert q.span == (E1000, E2000)
+    p.set_span(E1000)                           # open: t1 travels as 0, lands as None
     q.apply_record(p.to_record())
-    assert q.span == (1000.0, None)
+    assert q.span == (E1000, None)
     # a record from before the field (an older hub echoing the project) leaves it alone
     q.apply_record({k: v for k, v in p.to_record().items() if not k.startswith("span_")})
-    assert q.span == (1000.0, None)
+    assert q.span == (E1000, None)
     r = _bare_project(os.path.join(d, "r"), "r")  # never set → 0/0 on the wire, sets nothing
     assert (r.to_record()["span_t0"], r.to_record()["span_t1"]) == (0.0, 0.0)
     q.apply_record(r.to_record())
-    assert q.span == (1000.0, None)
-    swapped = dict(rec, span_t0=2000.0, span_t1=1000.0)   # a reversed wire pair is swapped
+    assert q.span == (E1000, None)
+    swapped = dict(rec, span_t0=E2000, span_t1=E1000)   # a reversed wire pair is swapped
     q.apply_record(swapped)
-    assert q.span == (1000.0, 2000.0)
+    assert q.span == (E1000, E2000)
+
+
+# a value that is not an epoch time in seconds: inf, NaN, 1e20, a millisecond stamp,
+# before 1973 / after the year 3000 (the Windows localtime limit), not a number
+_NOT_TIMES = [float("inf"), float("nan"), "inf", 1e20, 1_733_000_000_000.0, 5e7,
+              32503680001.0, -1e9, "soon", True, [1]]
+
+
+@pytest.mark.parametrize("bad", _NOT_TIMES)
+def test_span_values_outside_the_sane_range_are_refused(bad):
+    from ferrodac.core.projects import span_time
+    assert span_time(bad) is None
+    assert span_time(E1000) == E1000 and span_time(str(E1000)) == E1000
+    d = tempfile.mkdtemp()
+    p = Project.create(os.path.join(d, "p"), "P")
+    assert p.set_span(E1000, E2000)
+    assert not p.set_span(bad) and not p.set_span(E1000, bad)
+    assert p.span == (E1000, E2000) and Project(p.path).span == (E1000, E2000)
+    q = Project(os.path.join(d, "q"))                   # a hub record: ignored, not stored
+    q.apply_record(p.to_record())
+    q.apply_record(dict(p.to_record(), span_t0=bad))
+    q.apply_record(dict(p.to_record(), span_t1=bad))
+    assert q.span == (E1000, E2000)
+
+
+@pytest.mark.parametrize("t0,t1", [(float("inf"), None), (1e20, None),
+                                   (1_733_000_000_000.0, None), (E1000, 1e20),
+                                   ("junk", None)])
+def test_a_bad_stored_span_reads_as_unset_and_never_raises(t0, t1):
+    """A project.json written before the check (or by hand) heals itself: the
+    reader maps a value that is not a time to None, and span_text never raises,
+    so the title, the navigator and the project dict still render."""
+    d = tempfile.mkdtemp()
+    p = Project.create(os.path.join(d, "p"), "P")
+    p.meta["span"] = {"t0": t0, "t1": t1}
+    p.save()
+    q = Project(p.path)
+    if t0 == E1000:
+        assert q.span == (E1000, None)                   # a bad end reads as open
+        assert q.span_text.startswith("since ")
+    else:
+        assert q.span == (None, None) and q.span_text == ""
+    assert q.to_record()["span_t0"] in (0.0, E1000)
+    for a, b in ((t0, t1), (1e300, 1e300), (E1000, float("inf")), (-1e300, None)):
+        assert isinstance(span_text(a, b), str)

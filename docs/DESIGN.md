@@ -822,8 +822,12 @@ fix is one field: **a project owns a campaign span** `[t0, t1]`. `t0` is set whe
 project is created; `t1` stays open while the campaign runs and is closed by the user
 (the Campaign dialog, or `project.set_span` on the control surface). The span travels
 in the hub record (`span_t0` / `span_t1`, 0 = unset; a record without a span — an
-older hub re-echoing the project — leaves the local span alone). Consequences, in the
-order they land:
+older hub re-echoing the project — leaves the local span alone). A span value is a
+time only when it is finite epoch seconds in 1e8..32503680000 (the year 3000, the
+Windows `localtime` limit): `set_span`, the verb, the dialog and `apply_record`
+refuse anything else (inf, 1e20, a millisecond stamp) before it is stored, the
+reader maps a bad stored value to unset, and `span_text` never raises. Consequences,
+in the order they land:
 
 - **Landing.** Switching to a *finished* campaign parks the shared clock on its span
   and frames the charts; an open one leaves the clock live. The title, the workspace

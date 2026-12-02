@@ -6,6 +6,8 @@ measuring) leaves the clock live. The title and the workspace navigator rows say
 the project happened, and the control surface edits the span (``project.set_span``).
 """
 
+import json
+import os
 import tempfile
 
 import pytest
@@ -91,3 +93,34 @@ def test_control_surface_edits_the_span(control_surface):
     with pytest.raises(ControlError):
         s.dispatch("project.set_span", {"t0": "soon"})
     assert w._project_mgr.active.span == (T0, None)                 # refused → unchanged
+
+
+@pytest.mark.parametrize("payload", [{"t0": "inf"}, {"t0": 1e20},
+                                     {"t0": 1_733_000_000_000},     # milliseconds
+                                     {"t0": T0, "t1": 1e20}, {"t0": T0, "t1": "nan"}])
+def test_set_span_verb_refuses_a_value_that_is_not_a_time(control_surface, payload):
+    """Refused BEFORE anything is saved, so a bad value never reaches project.json
+    (where it used to break every title refresh and the next launch)."""
+    w, s = control_surface
+    p = w._project_mgr.active
+    s.dispatch("project.set_span", {"t0": T0, "t1": T1})
+    with pytest.raises(ControlError, match="not a time"):
+        s.dispatch("project.set_span", payload)
+    assert p.span == (T0, T1)
+    with open(os.path.join(p.path, "project.json"), encoding="utf-8") as fh:
+        assert json.load(fh)["span"] == {"t0": T0, "t1": T1}
+    w._update_project_title()                                      # still renders
+    assert p.span_text in w.windowTitle()
+
+
+def test_campaign_dialog_offers_only_times_set_span_accepts(qapp):
+    from ferrodac.core.projects import SPAN_MAX, SPAN_MIN
+    from ferrodac.ui.campaign import CampaignDialog
+    dlg = CampaignDialog("P", T0, T1)
+    try:
+        for e in (dlg._start, dlg._end):
+            assert e.minimumDateTime().toSecsSinceEpoch() >= SPAN_MIN
+            assert e.maximumDateTime().toSecsSinceEpoch() <= SPAN_MAX
+        assert dlg.values() == (T0, T1)
+    finally:
+        dlg.deleteLater()
