@@ -1421,7 +1421,10 @@ class ProcedureRunner:
         t = e.deadline if e.deadline is not None else float(ctx.event.t)
         within = f"not reached within {duration(e.timeout)}" if e.timeout else \
             "not reached within the window"
-        ctx.tag(t, f"{ctx.instance.name}: {within}", severity="warn", key="timeout",
+        # no explicit key: the call index, i.e. the key the handler's own next
+        # result tag uses — a re-run that succeeds replaces this warning (and a
+        # later timeout replaces a stale success) instead of piling up beside it
+        ctx.tag(t, f"{ctx.instance.name}: {within}", severity="warn",
                 payload={"ok": False, "reason": str(e), "timeout_s": e.timeout})
         try:
             ctx.report(ok=False, reason=str(e), timeout_s=e.timeout, deadline=e.deadline,

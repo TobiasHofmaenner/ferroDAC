@@ -917,3 +917,37 @@ def test_runlog_sets_wrong_shapes_aside_before_replacing_them(tmp_path):
     assert len(partial) == 1
     assert json.load(open(os.path.join(folder, partial[0]), encoding="utf-8"))["runs"] \
         == ["odd"]
+
+
+REACH = '''\
+ID = "reach"
+SINKS = {"pressure": {"unit": "mbar"}}
+PARAMS = {"timeout_s": 60}
+from ferrodac.procedures import on_tag
+
+@on_tag(kind="reach")
+def run(ctx, tag):
+    t, v = ctx.wait_until("pressure", lambda p: p < 1, timeout=ctx.params["timeout_s"])
+    ctx.tag(t, f"reached after {t - tag.t:.0f} s")
+'''
+
+
+def test_a_timeout_result_and_a_later_success_share_one_tag(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "reach.py", REACH)
+    svc.add(KEY, [T0 + i for i in range(200)], [5.0] * 200, "mbar")
+    svc.clock.set(T0 + 5000)
+    start(runner, [spec(proj, path)], enable=["A"])
+    feed(runner, make_tag("r1", T0, "reach"))
+    res = svc.results()
+    assert len(res) == 1 and res[0].severity == "warn"
+    svc.add(KEY, [T0 + i for i in range(200)], [5.0] * 30 + [0.5] * 170, "mbar")
+    rid = runner.rerun("A", "r1")
+    assert runner.wait_run(rid, timeout=5)[0].result == "ok"
+    res = svc.results()
+    assert len(res) == 1 and res[0].severity == "info" and res[0].label == "reached after 30 s"
+    svc.add(KEY, [T0 + i for i in range(200)], [5.0] * 200, "mbar")   # and back
+    rid = runner.rerun("A", "r1")
+    runner.wait_run(rid, timeout=5)
+    res = svc.results()
+    assert len(res) == 1 and res[0].severity == "warn"

@@ -326,7 +326,9 @@ Payload values are stored as strings.
 
 A **timeout is a result**: if `wait_until`'s condition never holds, the runner files a
 `warn` result tag at the deadline ("not reached within 3 h 00 min") and renders your
-template with `ok=False` — so write the `{% else %}` branch. A **code error** shows
+template with `ok=False` — so write the `{% else %}` branch. The warning takes the
+place of the handler's first result tag, so a re-run that succeeds replaces it
+instead of leaving both. A **code error** shows
 on the card with the traceback and leaves one local `procedure-error` tag per kind of
 failure until a run succeeds.
 

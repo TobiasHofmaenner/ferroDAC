@@ -1631,7 +1631,8 @@ per-instance settings** with the file's constants as defaults.
   the sample whose span covers the event time. A re-run or a retried bridge call
   updates the same tag instead of adding one, so results never pile up. A **timeout or
   a predicate that never held is a result**, not an alarm: a `result` tag with
-  severity `warning`, and the template receives `ok=False` and renders "not reached
+  severity `warning` (filed under the same deterministic id the handler's own next
+  result tag uses, so a later successful re-run replaces it and vice versa), and the template receives `ok=False` and renders "not reached
   within …". Code errors show on the card with the full traceback and leave at most
   one local `procedure-error` tag per instance and failure kind until a run succeeds.
 - **Report insertion is by heading with managed blocks.** `ctx.report()` renders the
