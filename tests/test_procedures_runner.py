@@ -783,3 +783,42 @@ def test_shutdown_releases_queued_waiters(rig):
     runs = runlog(proj)["runs"]
     kept = [r for r in runs.values() if r.get("create_tag")]
     assert len(kept) == 1 and kept[0]["status"] == "interrupted"     # the manual tag survives
+
+
+def _procedure_threads(pid):
+    return [th for th in threading.enumerate()
+            if th.name == f"procedure-{pid[:8]}" and th.is_alive()]
+
+
+def test_project_switch_keeps_a_running_run_reachable(rig):
+    """Switch away and back (or Update from library) mid-run: the run continues,
+    a new firing queues behind it instead of starting a second thread, and remove
+    still cancels it (recorded interrupted)."""
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("r1", T0, "probe"), True)
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    runner.set_instances([])                                         # switched away
+    runner.set_instances([spec(proj, path)])                         # and back
+    runner.feed_tag(make_tag("r2", T0 + 1, "probe"), True)
+    assert wait_for(lambda: runner.state("A").queued == 1)
+    assert runner.state("A").status == Status.RUNNING
+    assert len(_procedure_threads("A")) == 1
+    runner.remove("A")
+    assert wait_for(lambda: not _procedure_threads("A"), timeout=3)
+    runs = runlog(proj)["runs"]
+    assert {r["event"]["id"]: r["status"] for r in runs.values()}["r1"] == "interrupted"
+
+
+def test_shutdown_cancels_a_run_whose_project_was_switched_away(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)], enable=["A"])
+    F.GATES["A"] = threading.Event()
+    runner.feed_tag(make_tag("x1", T0, "probe"), True)
+    assert wait_for(lambda: runner.state("A").status == Status.RUNNING)
+    runner.set_instances([])
+    assert runner.wait_idle(timeout=0.3) is False                    # still running
+    runner.shutdown(timeout=2.0)
+    assert not _procedure_threads("A")
+    assert [r["status"] for r in runlog(proj)["runs"].values()] == ["interrupted"]

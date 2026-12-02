@@ -1592,7 +1592,11 @@ per-instance settings** with the file's constants as defaults.
   trigger's refs. A route changed mid-run does not change what the run reads; a
   project switch cancels nothing — the run finishes against its own project (paths,
   ids, refs, and the commit through the project's repo, never through "the active
-  project"), while trigger *watching* follows the active project. Every wait blocks on
+  project"), while trigger *watching* follows the active project. Such a run stays
+  reachable after its instance left the armed set: remove and shutdown still cancel
+  it, and when the instance comes back (switching back, *Update from library*) new
+  firings queue behind it — never a second concurrent run of one instance; queued
+  firings of a departing instance are dropped visibly (a `cancelled` outcome). Every wait blocks on
   the run's cancel `Event` (disable, remove, app close); shutdown stops the runner,
   cancels all runs, joins for about two seconds, marks stragglers `interrupted` and
   lets the process exit; bridge calls after shutdown raise `Cancelled`.

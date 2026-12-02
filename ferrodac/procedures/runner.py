@@ -433,6 +433,7 @@ class ProcedureRunner:
         self._s = services
         self._clock = clock
         self._insts: dict = {}
+        self._detached: dict = {}          # pid -> _Inst that left the set mid-run
         self._logs: dict = {}
         self._logs_lock = threading.Lock()
         self._tags = TagIndex()
@@ -505,8 +506,9 @@ class ProcedureRunner:
         end = time.monotonic() + timeout
         with self._idle:
             while True:
+                insts = list(self._insts.values()) + list(self._detached.values())
                 busy = self._pending > 0 or any(i.current is not None or i.queue
-                                                for i in list(self._insts.values()))
+                                                for i in insts)
                 if not busy:
                     return True
                 left = end - time.monotonic()
@@ -540,8 +542,11 @@ class ProcedureRunner:
 
     def set_instances(self, specs) -> None:
         """Replace the armed set (the active project's instances). Instances that
-        leave the set are disarmed, but a run in progress finishes against its own
-        project (a project switch cancels nothing); use ``remove`` to cancel."""
+        leave the set are disarmed and their queued firings dropped (visibly), but a
+        run in progress finishes against its own project (a project switch cancels
+        nothing) and stays reachable: ``remove`` and shutdown still cancel it, and
+        an instance that comes back (switching back, *Update from library*) queues
+        behind it instead of starting a second concurrent run."""
         specs = list(specs)
         self._post(lambda: self._set_instances(specs))
 
@@ -671,7 +676,7 @@ class ProcedureRunner:
         if self._closing:
             return
         self._closing = True
-        for inst in list(self._insts.values()):
+        for inst in list(self._insts.values()) + list(self._detached.values()):
             self._drop_queue(inst, "the app closed", keep_skipped=False)
             self._cancel_current(inst, "shutdown")
         end = time.monotonic() + timeout
@@ -704,9 +709,19 @@ class ProcedureRunner:
             inst.enabled = rl.enabled(spec.id)
             inst.enabled_at = rl.enabled_at(spec.id)
             self._restore_from_log(inst, rl)
+            det = self._detached.pop(spec.id, None)
+            if det is not None and det.current is not None:
+                # its run is still going: one run per instance, so new firings
+                # queue behind it and remove/disable/shutdown can still cancel it
+                inst.current, inst.cancel = det.current, det.cancel
             self._arm(inst)
             new[spec.id] = inst
         gone = [pid for pid in self._insts if pid not in new]
+        for pid in gone:
+            old = self._insts[pid]
+            self._drop_queue(old, "its project is no longer active", keep_skipped=False)
+            if old.current is not None:
+                self._detached[pid] = old
         self._insts = new
         self._rebuild_key_map()
         with self._state_lock:
@@ -726,6 +741,9 @@ class ProcedureRunner:
                          if r.get("orphaned")} - {None}
 
     def _remove(self, pid: str) -> None:
+        det = self._detached.pop(pid, None)
+        if det is not None:
+            self._cancel_current(det, "removed")
         inst = self._insts.pop(pid, None)
         if inst is None:
             return
@@ -1057,6 +1075,9 @@ class ProcedureRunner:
 
     def _job_done(self, job: _Job) -> None:
         self._threads = {th for th in self._threads if th.is_alive()}
+        det = self._detached.get(job.pid)
+        if det is not None and det.current is job:
+            del self._detached[job.pid]
         inst = self._insts.get(job.pid)
         if inst is None:
             return
