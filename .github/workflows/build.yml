@@ -48,7 +48,7 @@ jobs:
     # Pinned (not windows-latest) for reproducibility; latest is migrating here.
     runs-on: windows-2025
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0       # full history + tags → git describe works for manual builds
 
@@ -149,7 +149,7 @@ jobs:
     # builder's glibc floor, so 22.04 keeps it runnable on 22.04-and-newer.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 0
 
