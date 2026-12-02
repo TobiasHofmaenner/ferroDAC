@@ -1319,7 +1319,9 @@ four-lens review):**
   with `ignore_unknown_fields`, keeps unreadable entries verbatim, never flushes after
   a partial load, and copies `tags.json` once to `tags.json.pre-refs` at its first
   start on the new version — so a hub rolled back after refs exist does not truncate
-  the table.
+  the table. No copy is ever taken of a file that already holds `refs` or the
+  procedure origin (a first start with no file, then a later one): that copy is no
+  pre-upgrade file, so the hub logs it and the README's `jq` strip applies.
 - **The Sample record** mirrors **Tags**, not Projects (durable lab-wide catalog,
   auto-published with tombstones on connect, snapshot-then-live watch): `id` (uuid
   hex, validated with `is_safe_id` on the hub), `name`, `description`, `parents` (ids,

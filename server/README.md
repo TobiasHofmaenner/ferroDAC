@@ -69,7 +69,11 @@ unreadable entries are kept verbatim, and a file that cannot be read at all is
 until it is fixed and the hub restarted).
 
 At its first start the refs-aware hub copies `tags.json` once to
-`tags.json.pre-refs` (never refreshed afterwards).
+`tags.json.pre-refs` (never refreshed afterwards). When there was no `tags.json` at
+that first start (a new volume, or `HUB_TAGS_PATH` moved), no copy can be a
+pre-upgrade file: the hub then never makes one once the file holds a tag with
+`refs` or the procedure origin, and logs a WARNING ("no tags.json.pre-refs copy
+could be made") at each start. In that case use the `jq` strip in step 2 below.
 
 **Rolling the hub back to a version before refs** (e.g. `ferrodac-hub:pre-…`): an
 older hub cannot parse a tag that carries `refs` or the origin
@@ -77,9 +81,11 @@ older hub cannot parse a tag that carries `refs` or the origin
 the failure, truncating `tags.json`. So, with the hub stopped:
 
 1. keep the current file: `cp tags.json tags.json.with-refs`;
-2. either restore the pre-upgrade file (`cp tags.json.pre-refs tags.json`; tags
-   made since the upgrade are then missing on the hub, and every client re-publishes
-   its own on the next connect), or strip what the old hub cannot read from the
+2. either restore the pre-upgrade file (`cp tags.json.pre-refs tags.json`, only if
+   that copy exists and holds no refs: `grep -c '"refs"' tags.json.pre-refs` prints
+   0 — a copy taken by a hub before this check may postdate the upgrade; tags made
+   since the upgrade are then missing on the hub, and every client re-publishes its
+   own on the next connect), or strip what the old hub cannot read from the
    current one:
    `jq 'map(del(.refs) | if .origin_kind == "TAG_ORIGIN_PROCEDURE" then .origin_kind = "TAG_ORIGIN_SYSTEM" else . end)' tags.json.with-refs > tags.json`;
 3. start the old image. `samples.json` is simply ignored by an old hub; keep it for

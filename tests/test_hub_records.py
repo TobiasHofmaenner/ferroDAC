@@ -104,6 +104,27 @@ def test_hub_keeps_tags_pre_refs_at_first_start(tmp_path):
     assert [d["id"] for d in _read(path + ".pre-refs")] == ["a"]
 
 
+@pytest.mark.parametrize("entry", [
+    {"id": "b", "t": 2.0, "version": 1, "refs": ["sample:x"]},
+    {"id": "b", "t": 2.0, "version": 1, "origin_kind": "TAG_ORIGIN_PROCEDURE"}])
+def test_no_pre_refs_copy_of_a_file_that_already_holds_refs(tmp_path, caplog, entry):
+    """First start of the refs-aware hub with NO tags.json (a new volume): no copy.
+    It then writes refs; at the next start the file must not become .pre-refs —
+    restoring that copy would truncate an older hub just the same."""
+    from hub.core import Hub
+    path = str(tmp_path / "tags.json")
+    Hub(tags_path=path)                                    # first start: no file
+    assert not os.path.exists(path + ".pre-refs")
+    _write(path, [{"id": "a", "t": 1.0, "version": 1}, entry])
+    Hub(tags_path=path)                                    # next start: refs present
+    assert not os.path.exists(path + ".pre-refs")
+    assert any("no " in r.getMessage() and ".pre-refs" in r.getMessage()
+               for r in caplog.records)
+    _write(path, [{"id": "a", "t": 1.0, "version": 1, "refs": []}])
+    Hub(tags_path=path)                                    # empty refs: still pre-refs
+    assert os.path.exists(path + ".pre-refs")
+
+
 def test_flush_is_coalesced_on_a_running_loop(tmp_path):
     path = str(tmp_path / "tags.json")
 

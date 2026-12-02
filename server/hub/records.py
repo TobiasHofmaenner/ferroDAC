@@ -21,8 +21,9 @@ forward again) never truncates the file:
   process — a later write must never replace the unreadable file with the subset in
   RAM. Each case is logged at WARNING/ERROR with the path.
 
-``keep_copy_once(suffix)`` copies the file once to ``<path><suffix>`` (the
-``tags.json.pre-refs`` backup taken at the first start of the refs-aware hub).
+``keep_copy_once(suffix, too_late=…)`` copies the file once to ``<path><suffix>``
+(the ``tags.json.pre-refs`` backup taken at the first start of the refs-aware hub),
+and never once the file already holds entries only the new version writes.
 Pure asyncio + file I/O on the hub's single event loop; not thread-safe.
 """
 
@@ -100,15 +101,30 @@ class JsonRecordTable:
         self.load()
 
     # -- persistence -------------------------------------------------------------
-    def keep_copy_once(self, suffix: str) -> "str | None":
+    def keep_copy_once(self, suffix: str, *,
+                       too_late: "Callable[[dict], bool] | None" = None) -> "str | None":
         """Copy the file to ``<path><suffix>`` unless that copy exists already (or
         there is no file). Returns the copy's path when one was made. Call it before
-        the first flush, i.e. right after construction."""
+        the first flush, i.e. right after construction (it looks at the entries as
+        loaded).
+
+        ``too_late(entry_dict)`` names an entry the copy must not contain (one only
+        this version writes): when any loaded entry matches, no copy is made and a
+        WARNING says so — a copy taken after the upgrade is no pre-upgrade file."""
         if not self.path or not os.path.isfile(self.path):
             return None
         dest = self.path + suffix
         if os.path.exists(dest):
             return None
+        if too_late is not None:
+            entries = list(self._raw.values()) + [d for d in self._unreadable
+                                                  if isinstance(d, dict)]
+            if any(too_late(d) for d in entries):
+                log.warning("%s: no %s copy could be made — %s already holds entries "
+                            "written by this version (the first start of this version "
+                            "had no file to copy); to roll back, strip them instead "
+                            "(see server/README.md)", self.name, dest, self.path)
+                return None
         try:
             shutil.copy2(self.path, dest)
         except OSError as exc:
