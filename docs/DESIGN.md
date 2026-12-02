@@ -1575,10 +1575,14 @@ per-instance settings** with the file's constants as defaults.
   firing and on Build report. A deleted trigger tag marks its block and results
   *orphaned* on the card. Targeted tags and *Run again* bypass dedupe. Run states are
   `started → done | failed | cancelled | interrupted`, written atomically under a
-  lock; a run cancelled by disable, remove, a project switch or app close is
-  `interrupted` (shown on the card, never a silent `cancelled`), and at startup every
-  `started` entry becomes `interrupted` and the card offers *Run again*. One run per (instance, event) at a
-  time; further firings queue and the card says "queued". Triggers matched while an
+  lock. Like `DurableJson`, the run log never writes over a `local.json` it could not
+  read: an unreadable or wrongly shaped file is set aside first (`.corrupt-` /
+  `.partial-<stamp>`, never overwriting an earlier copy), and when even that fails
+  saving stays off for the session. A run cancelled by disable, remove, a project
+  switch or app close is `interrupted` (shown on the card, never a silent
+  `cancelled`), and at startup every `started` entry becomes `interrupted` and the
+  card offers *Run again*. One run per (instance, event) at a time; further firings
+  queue and the card says "queued". Triggers matched while an
   instance is disabled are counted ("N skipped while inactive", each with a run
   button), never silently lost — and so are queued firings dropped by a disable:
   every dropped job ends with a `cancelled` outcome (no waiter hangs), a dropped

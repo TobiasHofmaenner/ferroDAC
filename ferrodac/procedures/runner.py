@@ -35,6 +35,7 @@ import logging
 import math
 import os
 import queue
+import shutil
 import threading
 import time
 import traceback
@@ -46,6 +47,7 @@ from typing import Any, Callable, TypeVar
 import numpy as np
 
 from ..core import units as _units
+from ..core.recordkind import DurableJson
 from . import docsection
 from ._files import atomic_write, bundle_stamp
 from .context import NAMESPACE, Context, InstanceRef, ProjectRef, SinkHandle
@@ -167,10 +169,20 @@ class RunLog:
     """``<project>/procedures/local.json``: ``{"enabled": {pid: bool}, "enabled_at":
     {pid: t}, "runs": {run_key: {instance, status, started, ended, event, outputs,
     error, result, orphaned}}, "errors": {pid: {"gen": n, "open": bool}}}``.
-    Written atomically under a lock after every change."""
+    Written atomically under a lock after every change.
+
+    Like ``DurableJson``, it never overwrites a file it could not read: an
+    unreadable or wrongly shaped file is moved aside (``.corrupt-<stamp>``,
+    collision-proof) before a fresh log starts, a document with a wrongly shaped
+    section is copied aside (``.partial-<stamp>``) before that section is replaced,
+    and when the aside fails too (a Windows sharing violation, a permission error)
+    saving is blocked for the session (``save_blocked``) so the enable switches
+    and the run history on disk survive."""
 
     def __init__(self, project_path: str):
         self.path = os.path.join(project_path, "procedures", LOCAL_FILE)
+        self.save_blocked = False
+        self._save_warned = False
         self._lock = threading.Lock()
         self._data: dict = {"enabled": {}, "enabled_at": {}, "runs": {}, "errors": {}}
         self._latest: dict = {}            # (instance, event id) -> newest run key
@@ -188,6 +200,25 @@ class RunLog:
                 best[ident] = (started, k)
         self._latest = {ident: k for ident, (_t, k) in best.items()}
 
+    def _set_aside(self, kind: str, *, move: bool) -> None:
+        """Move (``move``) or copy the file to a collision-proof ``.<kind>-<stamp>``
+        sibling; when that fails, block saving so the original is never
+        overwritten."""
+        aside = DurableJson.aside_path(self.path, kind)
+        try:
+            if move:
+                os.replace(self.path, aside)
+            else:
+                shutil.copy2(self.path, aside)
+        except OSError:
+            self.save_blocked = True
+            log.warning("procedures: could not set the run log %s aside; it is not "
+                        "written this session so nothing in it is lost", self.path,
+                        exc_info=True)
+            return
+        log.warning("procedures: the run log %s was kept as %s", self.path,
+                    os.path.basename(aside))
+
     def _load(self) -> None:
         try:
             with open(self.path, encoding="utf-8") as fh:
@@ -195,15 +226,18 @@ class RunLog:
         except FileNotFoundError:
             return
         except (OSError, ValueError):
-            log.warning("procedures: unreadable run log %s; starting a new one (the old "
-                        "file is kept as .corrupt)", self.path, exc_info=True)
-            try:
-                os.replace(self.path, f"{self.path}.corrupt-{int(time.time())}")
-            except OSError:
-                log.warning("procedures: could not set %s aside", self.path, exc_info=True)
+            log.warning("procedures: unreadable run log %s; starting a new one",
+                        self.path, exc_info=True)
+            self._set_aside("corrupt", move=True)
             return
         if not isinstance(data, dict):
+            log.warning("procedures: run log %s is not an object; starting a new one",
+                        self.path)
+            self._set_aside("corrupt", move=True)
             return
+        if any(k in data and not isinstance(data[k], dict) for k in self._data):
+            log.warning("procedures: run log %s has a malformed section", self.path)
+            self._set_aside("partial", move=False)
         for k in self._data:
             if isinstance(data.get(k), dict):
                 self._data[k] = data[k]
@@ -217,6 +251,12 @@ class RunLog:
             self._save()
 
     def _save(self) -> None:
+        if self.save_blocked:
+            if not self._save_warned:
+                self._save_warned = True
+                log.warning("procedures: not writing %s (it could not be read nor set "
+                            "aside)", self.path)
+            return
         try:
             atomic_write(self.path, json.dumps(self._data, indent=1, sort_keys=True,
                                                default=str) + "\n")

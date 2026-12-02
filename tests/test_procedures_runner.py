@@ -866,3 +866,54 @@ def test_shutdown_cancels_a_run_whose_project_was_switched_away(rig):
     runner.shutdown(timeout=2.0)
     assert not _procedure_threads("A")
     assert [r["status"] for r in runlog(proj)["runs"].values()] == ["interrupted"]
+
+
+def _local(proj):
+    return os.path.join(proj, "procedures", "local.json")
+
+
+def _write_local(proj, text):
+    os.makedirs(os.path.join(proj, "procedures"), exist_ok=True)
+    with open(_local(proj), "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def test_runlog_never_overwrites_a_file_it_could_not_set_aside(tmp_path, monkeypatch):
+    """Unreadable and the aside fails too (a Windows sharing violation): nothing is
+    written over it this session, so the enable switches and history survive."""
+    proj = str(tmp_path / "p")
+    _write_local(proj, '{"enabled": {"A": true}, "runs": {')            # torn / locked
+    import ferrodac.procedures.runner as R
+
+    def refuse(*_a, **_k):
+        raise PermissionError("in use")
+    monkeypatch.setattr(R.os, "replace", refuse)
+    rl = RunLog(proj)
+    assert rl.save_blocked
+    rl.set_enabled("B", True, T0)
+    rl.start("B|e|1|", {"instance": "B", "status": "started", "started": T0,
+                        "event": {"id": "e"}})
+    monkeypatch.undo()
+    assert open(_local(proj), encoding="utf-8").read() == '{"enabled": {"A": true}, "runs": {'
+
+
+def test_runlog_sets_wrong_shapes_aside_before_replacing_them(tmp_path):
+    proj = str(tmp_path / "p")
+    folder = os.path.join(proj, "procedures")
+    _write_local(proj, '["not", "an", "object"]')
+    rl = RunLog(proj)
+    rl.set_enabled("A", True, T0)
+    asides = [n for n in os.listdir(folder) if n.startswith("local.json.corrupt-")]
+    assert len(asides) == 1
+    _write_local(proj, "{broken")                                     # same second again
+    RunLog(proj).set_enabled("A", True, T0)
+    asides = [n for n in os.listdir(folder) if n.startswith("local.json.corrupt-")]
+    assert len(asides) == 2                                          # never overwritten
+    _write_local(proj, json.dumps({"enabled": {"A": True}, "runs": ["odd"]}))
+    rl = RunLog(proj)
+    assert rl.enabled("A")                                           # the good part kept
+    rl.set_enabled("B", True, T0)
+    partial = [n for n in os.listdir(folder) if n.startswith("local.json.partial-")]
+    assert len(partial) == 1
+    assert json.load(open(os.path.join(folder, partial[0]), encoding="utf-8"))["runs"] \
+        == ["odd"]
