@@ -37,7 +37,7 @@ from ._files import atomic_write
 from .contract import Cancelled, ProcedureError, Timeout
 from .events import PredicateEvent, SpanEvent, TagEvent, ThresholdEvent
 from .services import NOT_PLACED, PlotJob
-from .triggers import REF_PROCEDURE, REF_PROJECT, REF_SAMPLE, refs_of, tag_refs
+from .triggers import REF_PROCEDURE, REF_PROJECT, tag_refs
 
 #: uuid5 namespace of result-tag ids: uuid5(NAMESPACE, "<instance>:<event>:<key>").
 NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://ferrodac/procedures/result-tag")
@@ -343,21 +343,16 @@ class Context:
         return ev.tag if isinstance(ev, TagEvent) else None
 
     def result_refs(self) -> list:
-        """Refs for a result tag: the trigger tag's ``sample:`` refs (else the sample
-        whose span covers the event time), then this instance's ``procedure:`` ref."""
+        """Refs for a result tag: the trigger tag's ``sample:`` refs, then this
+        instance's ``procedure:`` ref. A result without a sample ref is stamped by
+        the app's tag model with the sample mounted on THIS machine at the result's
+        time (``MarkerModel.stamp_membership``, DESIGN §18.2): sample spans are per
+        machine, and only the app knows which machine it is."""
         refs: list = []
         trig = self._trigger_tag()
         if trig is not None:
             refs += [r for r in tag_refs(trig)
                      if r.partition(":")[0] not in (REF_PROCEDURE, REF_PROJECT)]
-        if not any(r.startswith(REF_SAMPLE + ":") for r in refs):
-            t = float(self.event.t)
-            cover = [m for m in self.tags("sample", None, None)
-                     if float(m.t) <= t and (getattr(m, "t_end", None) is None
-                                             or t <= float(m.t_end))]
-            cover.sort(key=lambda m: m.t)
-            if cover:
-                refs += [f"{REF_SAMPLE}:{s}" for s in refs_of(cover[-1], REF_SAMPLE)]
         own = f"{REF_PROCEDURE}:{self.instance.id}"
         if own not in refs:
             refs.append(own)

@@ -640,17 +640,20 @@ class ProcedureHost(QObject):
 
     # -------------------------------------------------------------- trust --
     def ask_trust(self, path: str) -> bool:
-        """The trust question (once per file and content): path and sha256."""
+        """The trust question (once per file and content): the path, the companion
+        templates the trust covers, and the bundle's sha256 (contract.bundle_sha)."""
         try:
-            sha = sha256_file(path)
+            sha = contract.bundle_sha(path)
         except OSError:
             sha = "(unreadable)"
+        companions = [rel for _src, rel in loader.companion_files(path)]
+        also = ("\nwith " + ", ".join(companions)) if companions else ""
         ans = QMessageBox.question(
             self.app, "Trust and run this procedure?",
             "This procedure is Python code that runs with the full rights of "
-            f"ferroDAC (no sandbox).\n\n{path}\nsha256 {sha[:16]}…\n\n"
-            "Trust and run it on this machine? You are asked again if the file "
-            "changes.",
+            f"ferroDAC (no sandbox).\n\n{path}{also}\nsha256 {sha[:16]}…\n\n"
+            "Trust and run it on this machine? You are asked again if the file or "
+            "its report templates change.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         return ans == QMessageBox.StandardButton.Yes
@@ -770,11 +773,21 @@ class ProcedureHost(QObject):
         span = (float(span[0]), float(span[1]))
         n = sum(1 for e in self._entries
                 if getattr(self.state(e["id"]), "enabled", False))
+        stop = threading.Event()              # a Cancel or a shutdown reaches the runner,
+        box: dict = {}                        # which drops its queued scans (§18.4)
+
+        def progress(k: int, total: int) -> None:
+            ctx = box.get("ctx")
+            if ctx is not None:
+                ctx.progress(k / total if total else None,
+                             f"{k} of {total} procedure(s) done")
         return self._run_waiting(
-            lambda: self.runner.build_report(span, timeout=RUN_WAIT_S),
+            lambda: self.runner.build_report(span, timeout=RUN_WAIT_S,
+                                             cancelled=stop.is_set, progress=progress),
             on_done, on_error, title="Building the report",
             why="Procedures replay the campaign window",
-            detail=f"waiting for {n} enabled procedure(s)")
+            detail=f"waiting for {n} enabled procedure(s)",
+            on_cancel=stop.set, ctx_box=box)
 
     def run_window_async(self, pid: str, t0: float, t1: float, on_done,
                          on_error=None, *, trust=None):
@@ -789,14 +802,19 @@ class ProcedureHost(QObject):
             why=f"{self._need(pid)['name']} replays the window", detail="")
 
     def _run_waiting(self, blocking, on_done, on_error, *, title: str, why: str,
-                     detail: str):
+                     detail: str, on_cancel=None, ctx_box: "dict | None" = None):
         """Run ``blocking()`` (a runner wait) on a DAEMON thread and wait for it from
         a cancellable task in short slices: a cancel (the task's ✕, or ``cancel()``
         on the returned Task) or a host shutdown ends the wait within a slice, and
-        the daemon thread never keeps the process alive at exit."""
+        the daemon thread never keeps the process alive at exit. ``on_cancel()`` is
+        called on a cancel or shutdown so the blocking call itself can stop (Build
+        report drops its queued scans); ``ctx_box`` receives the task context under
+        "ctx" so the blocking call can report progress."""
         from .tasks import TaskCancelled, run_task
 
         def work(ctx):
+            if ctx_box is not None:
+                ctx_box["ctx"] = ctx
             box: dict = {}
             done = threading.Event()
 
@@ -811,9 +829,11 @@ class ProcedureHost(QObject):
             if detail:
                 ctx.progress(None, detail)
             while not done.wait(WAIT_SLICE_S):
-                if self._closed:
-                    raise TaskCancelled()
-                if ctx.cancelled:
+                if self._closed or ctx.cancelled:
+                    if on_cancel is not None:
+                        on_cancel()
+                    if self._closed:
+                        raise TaskCancelled()
                     return None
             if "error" in box:
                 raise box["error"]
@@ -936,6 +956,7 @@ class ProcedureHost(QObject):
         if self._closed:                      # a teardown never rewrites instances.json
             return
         self._refresh_units()
+        self.runner.refresh_units()           # the live unit cache asks again too
         changed = [] if self._applying else self._adopt_routes()
         if changed:
             self._save_entries()

@@ -259,13 +259,17 @@ def test_result_tags_are_deterministic_with_refs(tmp_path):
     assert ctx.outputs["tags"] == [a, b, k]
 
 
-def test_result_refs_fall_back_to_the_covering_sample(tmp_path):
+def test_result_refs_leave_the_sample_to_the_apps_stamping(tmp_path):
+    """Sample spans are per machine (DESIGN §18.2), and only the app knows which
+    machine it is: a result without a trigger sample ref carries just the procedure
+    ref and is stamped by MarkerModel.stamp_membership on the app side. The context
+    never picks a covering span itself, so a peer's span cannot mis-file a result."""
     svc = FakeServices()
     samples = [make_tag("s-old", T0 - 500, "sample", t_end=T0 - 100, refs=["sample:OLD"]),
                make_tag("s-cur", T0 - 50, "sample", refs=["sample:CUR"])]
     ev = ThresholdEvent("pressure", KEY, T0, 0.5)
     ctx = make_ctx(tmp_path, svc, event=ev, tags=samples)
-    assert ctx.result_refs() == ["sample:CUR", "procedure:inst1"]
+    assert ctx.result_refs() == ["procedure:inst1"]
 
 
 def test_report_blocks_and_asset_paths(tmp_path):

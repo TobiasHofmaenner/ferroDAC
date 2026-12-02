@@ -82,6 +82,8 @@ def write_doc_file(path: str, mutate):
     An exception from ``mutate`` propagates (the run reports it)."""
     text = read_text(path)
     new_text, outcome = mutate(text)
+    if getattr(outcome, "action", None) == NOT_PLACED:
+        return outcome                        # refused by docsection: keep its reason
     if new_text != text:
         try:
             write_text_atomic(path, new_text)

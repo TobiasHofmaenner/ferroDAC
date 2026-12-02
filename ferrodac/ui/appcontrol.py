@@ -1188,6 +1188,7 @@ def build_control_surface(app) -> ControlSurface:
         proj = _target_project(app, p)
         if not proj.rename(str(name)):            # False only on an empty name (guarded above)
             raise ControlError("project.rename failed")
+        app._republish_if_hub(proj)               # THIS project, active or not (§8.1 LWW)
         return _project_dict(proj)
     s.register("project.rename", gui(_project_rename),
                description="Rename a project's DISPLAY name (the folder is unchanged). "

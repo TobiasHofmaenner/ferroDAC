@@ -378,7 +378,7 @@ def test_timeout_removes_own_lock(tmp_path, git_isolated, monkeypatch):
 
 _MANAGED = ("*.tmp", "media/*.mp4", "media/*.mov", "media/*.webm", "media/*.mkv",
             "reports/*/media/*.mp4", "reports/*/media/*.mov", "/working.json",
-            "/procedures/local.json")
+            "/procedures/local.json", "/procedures/local.json.*")
 
 
 def _plain_commit(p, msg="pre-fix"):

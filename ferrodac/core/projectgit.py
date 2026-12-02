@@ -55,6 +55,7 @@ _IGNORE_PATTERNS = (
     "reports/*/media/*.mp4", "reports/*/media/*.mov",   # their run-bundle copies
     "/working.json",                             # the per-machine working session
     "/procedures/local.json",                    # per-machine procedure switches + run log
+    "/procedures/local.json.*",                  # … and its set-aside copies (.corrupt-*, .partial-*)
 )
 # Of those, the patterns whose already-tracked files are also dropped from the index
 # (kept on disk). Media is ignore-only: untracking a clip would make every pull delete

@@ -1106,6 +1106,9 @@ class DocWriteService(QObject):
             except Exception as exc:                      # noqa: BLE001 — to the caller
                 finish(exc=exc)
                 return
+            if getattr(outcome, "action", None) == NOT_PLACED:
+                finish(outcome)                # refused by docsection: keep its reason
+                return
             if new_text == cur:
                 finish(outcome if placed(cur, outcome) else NOT_PLACED)
                 return
