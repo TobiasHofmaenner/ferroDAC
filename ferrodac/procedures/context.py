@@ -209,10 +209,14 @@ class Context:
         ivs = sorted((iv for iv in (self._s.coverage(h.key) or []) if iv[0] <= t),
                      key=lambda iv: iv[0], reverse=True)
         for a, b in ivs:
+            # the interval's start is widened by one second: a coverage edge can sit
+            # exactly on the first sample (a trigger tag placed on it), and a read
+            # with t0 == t1 must still find that sample
+            a = float(a) - 1.0
             hi = min(float(b), t)
             span = 60.0
             while True:
-                lo = max(float(a), hi - span)
+                lo = max(a, hi - span)
                 ts, vs = self._raw(h, lo, hi)
                 if len(ts):
                     return float(ts[-1]), float(vs[-1])

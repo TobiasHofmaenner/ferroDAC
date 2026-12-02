@@ -94,6 +94,18 @@ def test_wait_until_timeout_in_closed_window_and_live(tmp_path):
         ctx.wait_until("pressure", lambda p: p < 1e-9, timeout=500)
 
 
+def test_value_at_finds_the_first_stored_sample(tmp_path):
+    """A trigger tag placed exactly on the first stored sample: value_at(t) must
+    return that sample, not None (the coverage edge sits on it)."""
+    svc = FakeServices()
+    ts, vs = decay(svc, n=5)
+    svc.clock.set(T0 + 100)
+    ctx = make_ctx(tmp_path, svc)
+    assert ctx.value_at("pressure", T0) == (ts[0], vs[0])
+    assert ctx.value_at("pressure", T0 + 2.5) == (ts[2], vs[2])
+    assert ctx.value_at("pressure", T0 - 1) is None
+
+
 def test_wait_until_history_stops_at_the_deadline_without_walking_to_now(tmp_path):
     """A re-run of an old event whose condition never held must not read the whole
     store up to the present: the walk ends at the data-time deadline."""
