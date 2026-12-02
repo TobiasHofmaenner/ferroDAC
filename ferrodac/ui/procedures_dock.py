@@ -25,7 +25,8 @@ from .procedures_host import status_color, status_text
 
 _SMALL = "color:#7f8a99; font-size:10px;"
 _CARD_QSS = ("#ProcCard { background:#171c26; border:1px solid #232a38;"
-             " border-radius:8px; }")
+             " border-radius:8px; }"
+             " #ProcCard QToolButton { padding:1px 6px; font-size:11px; }")
 _SOURCES = (("project", "In this project"), ("library", "Your library"),
             ("builtin", "Built in"))
 
@@ -376,6 +377,16 @@ class ProcedureCard(QFrame):
                                "(stored per machine, not in git)")
         self.switch.toggled.connect(lambda on: panel.toggle(pid, on))
         top.addWidget(self.switch)
+        gear = QToolButton()
+        gear.setText("⚙")
+        gear.setToolTip("Name, params, report heading and doc, watch window")
+        gear.clicked.connect(lambda: panel.settings(pid))
+        top.addWidget(gear)
+        rm = QToolButton()
+        rm.setText("✕")
+        rm.setToolTip("Remove this procedure from the project")
+        rm.clicked.connect(lambda: panel.remove(pid))
+        top.addWidget(rm)
         lay.addLayout(top)
 
         info = QHBoxLayout()
@@ -405,9 +416,13 @@ class ProcedureCard(QFrame):
 
         line = host.status_line(pid)
         last = getattr(st, "last_result", None) or {}
-        if last and st is not None and st.status not in (Status.RUNNING, Status.QUEUED):
-            res = last.get("result") or last.get("status") or ""
-            line += f"  ·  last {res} {_clock(last.get('t'))}"
+        if last and st is not None:
+            if st.status in (Status.OK, Status.WARNING, Status.ERROR, Status.INTERRUPTED):
+                line = (f"{status_text(st.status)} {_clock(last.get('t'))}"
+                        + (f" — {st.status_text}" if st.status_text else ""))
+            elif st.status not in (Status.RUNNING, Status.QUEUED):
+                res = last.get("result") or last.get("status") or ""
+                line += f"  ·  last {res} {_clock(last.get('t'))}"
             if last.get("problems"):
                 line += "  ·  incomplete data"
         if st is not None and st.queued:
@@ -477,8 +492,9 @@ class ProcedureCard(QFrame):
                  "Place this procedure's trigger at a time you pick"),
                 ("Run over window…", lambda: panel.run_window(pid), True,
                  "Replay a window through the triggers, then on_span"),
-                ("↻ Run again", lambda: panel.run_again(pid), bool(last.get("event_id")),
-                 "Run the last event again (the result replaces its block and tags)")):
+                ("↻ Again", lambda: panel.run_again(pid), bool(last.get("event_id")),
+                 "Run again: the last event once more (the result replaces its block "
+                 "and tags)")):
             b = QToolButton()
             b.setText(text_)
             b.setToolTip(tip)
@@ -486,16 +502,6 @@ class ProcedureCard(QFrame):
             b.clicked.connect(lambda _=False, cb=cb: cb())
             acts.addWidget(b)
         acts.addStretch(1)
-        gear = QToolButton()
-        gear.setText("⚙")
-        gear.setToolTip("Name, params, report heading and doc, watch window")
-        gear.clicked.connect(lambda: panel.settings(pid))
-        acts.addWidget(gear)
-        rm = QToolButton()
-        rm.setText("✕")
-        rm.setToolTip("Remove this procedure from the project")
-        rm.clicked.connect(lambda: panel.remove(pid))
-        acts.addWidget(rm)
         lay.addLayout(acts)
 
 
@@ -538,6 +544,7 @@ class ProceduresPanel(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         body = QWidget()
         self._layout = QVBoxLayout(body)
         self._layout.setContentsMargins(0, 0, 0, 0)
