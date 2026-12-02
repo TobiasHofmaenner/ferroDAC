@@ -12,12 +12,15 @@ Delivery rules for tags (``tag_fires``):
 * a tag is never delivered to the instance that produced it (origin
   ``procedure`` with origin id = the instance): results and error tags cannot
   re-trigger their own procedure;
-* a tag carrying ``procedure:<id>`` refs is *targeted*: it fires those instances
-  and no other, whatever the watch window says;
+* hub arrivals (``local=False``) never fire automatically (§18.4 "Not in this
+  step"), targeted or not: a manual run made on another machine ran THERE, and
+  running it again here would write a second report block and a colliding commit;
+* a tag carrying ``procedure:<id>`` refs is *targeted*: among local firings (and
+  in a replay) it fires those instances and no other, whatever the watch window
+  says;
 * an untargeted tag fires every declaring instance; a user tag always, a
   device/processor/system/procedure tag only when its data time lies inside the
-  instance's watch window;
-* hub arrivals (``local=False``) never fire automatically (§18.4 "Not in this step").
+  instance's watch window.
 """
 
 from __future__ import annotations
@@ -112,11 +115,11 @@ def tag_fires(instance_id: str, tag, *, local: bool, window: tuple,
     scan is the explicit, by-hand path."""
     if is_own(instance_id, tag):
         return False
+    if not local and not replay:
+        return False                      # hub arrivals never fire live, aimed or not
     aimed = targets(tag)
     if aimed:
         return instance_id in aimed
-    if not local and not replay:
-        return False
     if getattr(tag, "origin_kind", "user") == "user" and not replay:
         return True
     return in_window(float(tag.t), window)

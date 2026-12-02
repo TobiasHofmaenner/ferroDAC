@@ -155,7 +155,9 @@ longer than 50 ms three times in a row switches its instance off, with the reaso
 the card.
 
 **What never triggers:** tags that arrived from the hub (a colleague's tag runs on
-their machine; run it here by hand), and a procedure's own result and error tags.
+their machine; run it here by hand) — even one aimed at an instance here, because
+that manual run already ran on the machine that placed it — and a procedure's own
+result and error tags.
 
 ### The watch window
 

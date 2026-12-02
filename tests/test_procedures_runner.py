@@ -167,6 +167,9 @@ def test_windows_targeting_and_origins(rig):
     assert [c[1] for c in calls()[4:]] == ["B"]                      # targeted: only B
     feed(runner, make_tag("hub", T0 + 150, "probe"), local=False)    # hub arrival: never
     assert len(calls()) == 5
+    # not even when aimed here: the run it records happened on the other machine
+    feed(runner, make_tag("hub-aimed", T0 + 150, "probe", refs=["procedure:A"]), local=False)
+    assert len(calls()) == 5
 
 
 def test_run_now_is_targeted_and_bypasses_dedupe(rig):

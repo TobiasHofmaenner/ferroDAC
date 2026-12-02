@@ -138,7 +138,11 @@ def test_delivery_rules():
     aimed_b = make_tag("x", T0, "pumpdown", refs=["procedure:B"])
     assert not tag_fires("A", aimed_b, local=True, window=win)         # aimed elsewhere
     assert tag_fires("B", aimed_b, local=True, window=win)             # aimed here, old
-    assert tag_fires("B", aimed_b, local=False, window=win)
+    # a hub arrival never fires live, even aimed here: the manual run it records ran
+    # on the machine that made it (§18.4 "Not in this step"); a replay admits it
+    assert not tag_fires("B", aimed_b, local=False, window=win)
+    assert tag_fires("B", aimed_b, local=False, window=win, replay=True)
+    assert not tag_fires("A", aimed_b, local=False, window=win, replay=True)
     dev_out = make_tag("d", T0, "pumpdown", origin_kind="device")
     dev_in = make_tag("d2", T0 + 150, "pumpdown", origin_kind="device")
     assert not tag_fires("A", dev_out, local=True, window=win)         # window by data time
