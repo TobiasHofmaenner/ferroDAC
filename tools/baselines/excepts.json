@@ -49,23 +49,23 @@
   "S112": 1
  },
  "ferrodac/devices/keithley6221.py": {
-  "BLE001": 5,
+  "BLE001": 4,
   "S110": 1
  },
  "ferrodac/devices/lsa31.py": {
-  "BLE001": 6,
+  "BLE001": 5,
   "S110": 2
  },
  "ferrodac/devices/lsc.py": {
-  "BLE001": 10,
+  "BLE001": 9,
   "S110": 6
  },
  "ferrodac/devices/qms200.py": {
-  "BLE001": 8,
+  "BLE001": 7,
   "S110": 5
  },
  "ferrodac/devices/tpg256a.py": {
-  "BLE001": 11,
+  "BLE001": 10,
   "S110": 4
  },
  "ferrodac/diagnostics.py": {
@@ -89,10 +89,6 @@
  },
  "ferrodac/net/localapi.py": {
   "BLE001": 1,
-  "S110": 1
- },
- "ferrodac/net/projects.py": {
-  "BLE001": 2,
   "S110": 1
  },
  "ferrodac/net/prompts.py": {

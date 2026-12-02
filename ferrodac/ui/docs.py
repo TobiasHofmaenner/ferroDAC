@@ -15,6 +15,8 @@ import json
 import logging
 import ntpath
 import os
+import time
+from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable
 
@@ -26,7 +28,7 @@ os.environ.setdefault("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-gpu")
 if getattr(os, "geteuid", lambda: 1)() == 0:
     os.environ.setdefault("QTWEBENGINE_DISABLE_SANDBOX", "1")
 
-from qtpy.QtCore import QFileSystemWatcher, QObject, Qt, QUrl, Signal, Slot
+from qtpy.QtCore import QFileSystemWatcher, QObject, Qt, QTimer, QUrl, Signal, Slot
 from qtpy.QtGui import QDesktopServices
 from qtpy.QtWebChannel import QWebChannel
 from qtpy.QtWebEngineCore import QWebEnginePage
@@ -36,6 +38,7 @@ try:                                                 # Qt6: settings live in QtW
 except Exception:                                    # pragma: no cover — binding variance
     QWebEngineSettings = None
 from qtpy.QtWidgets import (
+    QApplication,
     QFileDialog,
     QHBoxLayout,
     QLabel,
@@ -45,7 +48,9 @@ from qtpy.QtWidgets import (
 )
 
 from ..core.errors import report
+from ..procedures import NOT_PLACED
 from ._common import app_settings
+from .docwrite import placed, write_doc_file
 
 log = logging.getLogger(__name__)
 
@@ -877,3 +882,239 @@ class DocView(QWidget):
     def _collab_send_snapshot(self, text: str) -> None:
         if self._collab_on and self._collab is not None and self._doc_id:
             self._collab.doc_send_snapshot(self._doc_id, text)
+
+    # -- procedure report blocks: the two bridge calls (DESIGN §18.4) ----------
+    @property
+    def js_ready(self) -> bool:
+        return self._js_ready
+
+    @property
+    def collaborating(self) -> bool:
+        return self._collab_on
+
+    def current_text(self, callback) -> None:
+        """Ask the editor for its CURRENT text (unsaved edits and the live
+        collaborative state included); ``callback(text | None | {"notReady": True})``
+        on the GUI thread — the dict while collaborating without the room's state
+        yet (its document is still empty), None when the page has no editor."""
+        self.view.page().runJavaScript(
+            "window.__ferrodac ? window.__ferrodac.currentText() : null", callback)
+
+    def apply_text(self, text: str, callback) -> None:
+        """Apply ``text`` inside the editor — a minimal-diff Yjs transaction when
+        collaborating, else one editor change saved at once — and call
+        ``callback(resulting text | None | {"notReady": True})``; not ready, the
+        text is left untouched."""
+        self.view.page().runJavaScript(
+            "window.__ferrodac ? window.__ferrodac.applyText(%s) : null"
+            % json.dumps(text), callback)
+
+
+def _not_ready(reply) -> bool:
+    """The editor's "not ready" sentinel (``{notReady: true}``): a collaborating view
+    that has not received its initial state yet. It must not be read or written —
+    its empty document would merge into the shared CRDT as a second copy."""
+    return isinstance(reply, dict) and bool(reply.get("notReady"))
+
+
+class DocWriteService(QObject):
+    """The doc write for procedure report blocks (DESIGN §18.4): GUI thread, ONE
+    writer per path (jobs on the same file run one after the other).
+
+    With no DocView open on the file it reads, mutates, writes atomically and
+    verifies (``docwrite.write_doc_file``). With a view open (the Docs dock, a
+    DocPanel or a popped-out window) the change goes through the EDITOR: the
+    view's current text is fetched, mutated and applied back, so the block rides
+    the editor's own save (and the CRDT when collaborating) instead of being
+    overwritten by the next keystroke's autosave. The file is written ONLY when no
+    ready view is open on the path: a view that answers "not ready" (collaborating,
+    still waiting for the room's state), does not answer in time or has no editor
+    is asked again until ``VIEW_DEADLINE_MS``, and then the job ends NOT_PLACED —
+    never with a file write the open editor would overwrite.
+    ``on_done(outcome | NOT_PLACED)``; an exception from ``mutate`` goes to
+    ``on_error(exc)``; ``cancelled()`` (optional) is asked before reading and before
+    applying, and a job its caller gave up on ends NOT_PLACED without writing."""
+
+    REPLY_TIMEOUT_MS = 5000
+    RETRY_MS = 250
+    VIEW_DEADLINE_MS = 15000
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._queues: dict = {}            # normalised path -> deque of jobs
+        self._busy: set = set()
+
+    @staticmethod
+    def _key(path: str) -> str:
+        return os.path.normcase(os.path.abspath(path))
+
+    @staticmethod
+    def view_for(path: str):
+        """The DocView showing ``path`` whose page is ready (a collaborating one
+        first), or None."""
+        views = [w for w in QApplication.allWidgets()
+                 if isinstance(w, DocView) and w.path and _same_path(w.path, path)
+                 and w.js_ready]
+        views.sort(key=lambda v: not v.collaborating)
+        return views[0] if views else None
+
+    def pending(self) -> int:
+        return sum(len(q) for q in self._queues.values()) + len(self._busy)
+
+    def write(self, path: str, mutate, on_done, on_error=None, cancelled=None) -> None:
+        key = self._key(path)
+        self._queues.setdefault(key, deque()).append(
+            (os.path.abspath(path), mutate, on_done, on_error, cancelled))
+        self._next(key)
+
+    def _next(self, key: str) -> None:
+        if key in self._busy:
+            return
+        q = self._queues.get(key)
+        if not q:
+            self._queues.pop(key, None)
+            return
+        self._busy.add(key)
+        path, mutate, on_done, on_error, cancelled = q.popleft()
+        state = {"done": False,
+                 "deadline": time.monotonic() + self.VIEW_DEADLINE_MS / 1000.0,
+                 "cancelled": cancelled or (lambda: False)}
+
+        def finish(result=None, exc=None) -> None:
+            if state["done"]:
+                return
+            state["done"] = True
+            self._busy.discard(key)
+            try:
+                if exc is not None:
+                    if on_error is not None:
+                        on_error(exc)
+                    else:
+                        log.warning("doc write on %s failed: %s", path, exc)
+                else:
+                    on_done(result)
+            finally:
+                QTimer.singleShot(0, lambda: self._next(key))
+
+        self._attempt(path, mutate, finish, state)
+
+    def _abandoned(self, path: str, finish, state) -> bool:
+        """The caller gave up on this job (its run timed out or was cancelled): end
+        it without touching the doc."""
+        if state["done"]:
+            return True
+        if state["cancelled"]():
+            log.info("doc write on %s abandoned by its caller — not written", path)
+            finish(NOT_PLACED)
+            return True
+        return False
+
+    def _attempt(self, path, mutate, finish, state) -> None:
+        if self._abandoned(path, finish, state):
+            return
+        view = self.view_for(path)
+        if view is None:
+            self._write_file(path, mutate, finish)
+        else:
+            self._write_view(view, path, mutate, finish, state)
+
+    def _retry(self, path, mutate, finish, state, why: str) -> None:
+        """The open view could not take the change now: ask again shortly, until the
+        deadline; then the run says "report not placed" (the file is NOT written
+        under an open editor, which would overwrite it with its own text)."""
+        if state["done"]:
+            return
+        if time.monotonic() >= state["deadline"]:
+            log.warning("doc write on %s: %s — report not placed", path, why)
+            finish(NOT_PLACED)
+            return
+        QTimer.singleShot(self.RETRY_MS,
+                          lambda: self._attempt(path, mutate, finish, state))
+
+    @staticmethod
+    def _write_file(path, mutate, finish) -> None:
+        try:
+            result = write_doc_file(path, mutate)
+        except Exception as exc:                          # noqa: BLE001 — to the caller
+            finish(exc=exc)
+            return
+        finish(result)
+
+    def _write_view(self, view, path, mutate, finish, state) -> None:
+        phase = {"p": "read"}
+        timers: list = []
+
+        def arm(on_timeout) -> None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.setInterval(self.REPLY_TIMEOUT_MS)
+            t.timeout.connect(on_timeout)
+            t.start()
+            timers.append(t)
+
+        def drop_timers() -> None:
+            for t in timers:
+                t.stop()
+                t.deleteLater()
+            timers.clear()
+
+        def read_timed_out() -> None:
+            drop_timers()
+            if state["done"] or phase["p"] != "read":
+                return
+            phase["p"] = "gone"                # a stalled renderer: ask again (the
+            self._retry(path, mutate, finish, state,     # file only once no view is
+                        "the editor did not answer")     # open on the path)
+
+        def apply_timed_out() -> None:
+            drop_timers()
+            if state["done"] or phase["p"] != "apply":
+                return
+            phase["p"] = "gone"                # applied, but no confirmation
+            log.warning("doc write on %s: the editor did not confirm", path)
+            finish(NOT_PLACED)
+
+        def applied(result, outcome) -> None:
+            if state["done"] or phase["p"] != "apply":
+                return
+            drop_timers()
+            phase["p"] = "gone"
+            if _not_ready(result):             # it left / re-joined in between; the
+                self._retry(path, mutate, finish, state,     # text was not touched
+                            "the collaborating editor is not ready")
+                return
+            finish(outcome if isinstance(result, str) and placed(result, outcome)
+                   else NOT_PLACED)
+
+        def got_text(cur) -> None:
+            if state["done"] or phase["p"] != "read":
+                return
+            drop_timers()
+            phase["p"] = "gone"
+            if _not_ready(cur):
+                self._retry(path, mutate, finish, state,
+                            "the collaborating editor did not get the room's state")
+                return
+            if not isinstance(cur, str):       # no editor on that page (reloading,
+                self._retry(path, mutate, finish, state,     # crashed, closing):
+                            "the editor is gone")            # again, then the file
+                return
+            if self._abandoned(path, finish, state):
+                return
+            try:
+                new_text, outcome = mutate(cur)
+            except Exception as exc:                      # noqa: BLE001 — to the caller
+                finish(exc=exc)
+                return
+            if getattr(outcome, "action", None) == NOT_PLACED:
+                finish(outcome)                # refused by docsection: keep its reason
+                return
+            if new_text == cur:
+                finish(outcome if placed(cur, outcome) else NOT_PLACED)
+                return
+            phase["p"] = "apply"
+            arm(apply_timed_out)
+            view.apply_text(new_text, lambda r, oc=outcome: applied(r, oc))
+
+        arm(read_timed_out)
+        view.current_text(got_text)

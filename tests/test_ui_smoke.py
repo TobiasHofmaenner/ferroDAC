@@ -193,7 +193,7 @@ def test_projects_default_create_switch(qapp, make_window):
     try:
         mgr = w._project_mgr
         assert mgr.active.name == "Default"               # built-in home
-        assert w.windowTitle().endswith("Default")
+        assert "— Default" in w.windowTitle()             # (+ its campaign span, §8.3)
         # track a project in a chosen folder (what _add_project does post-dialog)
         p = mgr.track(tempfile.mkdtemp(), "Experiment 1")
         w.navigator.refresh()
@@ -1823,9 +1823,10 @@ def test_recording_plot_export_never_pauses_live_control(qapp, make_window, monk
 def test_recording_plot_export_times_out_but_exports(qapp, make_window, monkeypatch,
                                                      tmp_path):
     """Data still loading after timeout_s: the plots are exported anyway and the
-    status says they may be incomplete. A second export while one runs is refused,
-    and the Events 'Plots' button then shows why (its own "no charts" message used
-    to replace the refusal at once)."""
+    status says they may be incomplete. A second export while one runs waits its
+    turn in the render FIFO (DESIGN §18.4: recordings and procedure plots share
+    one queue) and the status bar says it is queued; it runs once the first is
+    done."""
     import time as _time
     from ferrodac.ui.chartfeed import ChartFeed
     calls = _spy_exporter(monkeypatch)
@@ -1835,12 +1836,13 @@ def test_recording_plot_export_times_out_but_exports(qapp, make_window, monkeypa
         _, rid = _recording_with_chart(w, _time.time())
         got, again = [], []
         w._render_recording_plots(rid, str(tmp_path), on_done=got.append, timeout_s=0.2)
-        w._render_recording_plots(rid, str(tmp_path), on_done=again.append)
-        assert again == [[]]                          # re-entrancy: refused at once
-        w._export_plots(rid)                          # the user clicks 'Plots' meanwhile
-        assert "already running" in w.statusBar().currentMessage()
-        assert _process_until(qapp, lambda: got, 10.0)
+        w._render_recording_plots(rid, str(tmp_path), on_done=again.append,
+                                  timeout_s=0.2)
+        assert again == []                            # queued, not refused
+        assert "queued" in w.statusBar().currentMessage()
+        assert _process_until(qapp, lambda: got and again, 10.0)
         assert calls and len(got[0]) == 1             # exported anyway
+        assert len(again[0]) == 1                     # …and then the queued one
         assert "incomplete" in w.statusBar().currentMessage()
     finally:
         w.close()

@@ -89,16 +89,14 @@
   "<module>#0",
   "Keithley6221.open#0",
   "Keithley6221Device._read#0",
-  "probe_port#0",
-  "probe_port#1"
+  "probe_port#0"
  ],
  "ferrodac/devices/lsa31.py": [
   "<module>#0",
   "LSA31.open#0",
   "LSA31Device._connect#0",
   "LSA31Device._connect#1",
-  "LSA31Device._read#0",
-  "probe_port#0"
+  "LSA31Device._read#0"
  ],
  "ferrodac/devices/lsc.py": [
   "<module>#0",
@@ -110,8 +108,7 @@
   "LSCDevice._connect#0",
   "LSCDevice._disconnect#0",
   "LSCDevice._port_present#0",
-  "LSCDevice._read#0",
-  "probe_port#0"
+  "LSCDevice._read#0"
  ],
  "ferrodac/devices/python_device.py": [
   "PythonDevice._poll_cycle#0",
@@ -125,8 +122,7 @@
   "_Link._send#0",
   "_Link.close#0",
   "_Link.resync#0",
-  "probe_port#0",
-  "probe_port#1"
+  "probe_port#0"
  ],
  "ferrodac/devices/shelly_cloud.py": [
   "ShellyCloud._enumerate#0",
@@ -142,8 +138,7 @@
   "_Link.read_pressure#0",
   "_Link.read_states#0",
   "_Link.read_unit#0",
-  "probe_port#0",
-  "probe_port#1"
+  "probe_port#0"
  ],
  "ferrodac/net/__init__.py": [
   "_drain#0",
@@ -170,10 +165,6 @@
  "ferrodac/net/localapi.py": [
   "LocalApiServer._audit#0",
   "LocalApiServer._root#0"
- ],
- "ferrodac/net/projects.py": [
-  "HubProjectSync._replay#0",
-  "HubProjectSync._send_one#0"
  ],
  "ferrodac/net/prompts.py": [
   "HubPromptWatch._report#0",

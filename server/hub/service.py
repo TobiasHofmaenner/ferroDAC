@@ -14,6 +14,7 @@ import asyncio
 import logging
 import os
 import uuid as _uuid
+from typing import Any
 
 import grpc
 
@@ -27,6 +28,8 @@ from .core import (CONTRACT_VERSION, HUB_VERSION, RELIABLE_WATCH_MAX, DocMember,
                    Subscriber)
 
 log = logging.getLogger("hub")
+_pb: Any = pb                     # the generated modules have no stubs (new code uses
+_rpc: Any = rpc                   # these aliases, so the pyright ratchet stays flat)
 
 
 async def _end_on_overflow(context) -> None:
@@ -269,6 +272,48 @@ class TagsServicer(rpc.TagsServicer):
             pass
         finally:
             self.hub.remove_tag_watcher(q)
+
+
+class SamplesServicer(_rpc.SamplesServicer):
+    """Samples — the lab-wide sample catalog (DESIGN §18.2). Role-independent and
+    structured exactly like Tags: reliable own channel, LWW merge, durable
+    tombstones, snapshot-then-live watch. Ids must be safe ids."""
+
+    def __init__(self, hub: Hub):
+        self.hub = hub
+
+    async def PublishSample(self, request, context):  # noqa: N802
+        sample = request.sample
+        if not is_safe_id(sample.id):
+            return _pb.SampleAck(ok=False, detail="invalid sample id")
+        changed = self.hub.publish_sample(sample)
+        return _pb.SampleAck(ok=True, detail="" if changed else "stale/duplicate")
+
+    async def DeleteSample(self, request, context):  # noqa: N802
+        if not is_safe_id(request.id):
+            return _pb.SampleAck(ok=False, detail="invalid sample id")
+        self.hub.delete_sample(request.id, request.version, request.origin_id)
+        return _pb.SampleAck(ok=True)
+
+    async def WatchSamples(self, request, context):  # noqa: N802
+        # bounded but never lossy, registered before the snapshot — as WatchTags
+        q: asyncio.Queue = asyncio.Queue(maxsize=RELIABLE_WATCH_MAX)
+        self.hub.add_sample_watcher(q)
+        try:
+            for sample in self.hub.sample_snapshot():
+                etype = (_pb.SampleEvent.REMOVED if sample.deleted
+                         else _pb.SampleEvent.ADDED)
+                yield _pb.SampleEvent(type=etype, sample=sample)
+            while True:
+                event = await q.get()
+                if event is None:            # overflow sentinel → end; the client resyncs
+                    await _end_on_overflow(context)
+                    return
+                yield event
+        except asyncio.CancelledError:      # client/stream went away — clean end
+            pass
+        finally:
+            self.hub.remove_sample_watcher(q)
 
 
 class ProjectsServicer(rpc.ProjectsServicer):

@@ -14,9 +14,13 @@ import pytest
 
 from faults import fake_clock
 from pfeiffer_fake import FakePfeifferSerial, FakePort, TPGResponder
+from winserial_fake import access_denied
 
 import ferrodac.devices.tpg256a as mod
-from ferrodac.core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ferrodac.core import serial_arbiter
+from ferrodac.core.device import Status
+from ferrodac.core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, is_claimed, try_claim
+from ferrodac.core.serial_connect import PortBusy
 from ferrodac.devices.tpg256a import TPG256ADevice, _gauges_from_idents
 
 PORT = "COM7"
@@ -231,6 +235,55 @@ def test_three_failures_drop_link_and_reopen_is_throttled(tpg):
     assert dev._read(ch1) == (8.4e-07, 0)
     assert len(tpg.port.opens) == opens + 2
     assert dev._link is not None
+    assert dev._last_error is None                    # data flows: the link error is gone
+
+
+def test_a_failed_reopen_error_clears_once_data_flows_but_not_a_foreign_one(tpg):
+    """A reopen that met 'Access is denied' shows on the card until the link works
+    again, then goes (B6: it used to stay until remove / re-add). An error someone
+    else set meanwhile is not the link's to clear."""
+    dev = _device(tpg)
+    ch1 = _src(dev, "ch1")
+    tpg.resp.fail_next("PR1", 3)
+    dev._read(ch1)                                    # link dropped
+    tpg.port.fail = access_denied(PORT)
+    dev._read(ch1)                                    # the reopen is refused
+    assert "Access is denied" in dev._last_error
+    tpg.port.fail = False
+    tpg.clock.advance(2.1)
+    assert dev._read(ch1) == (8.4e-07, 0)
+    assert dev._last_error is None
+    tpg.resp.fail_next("PR1", 3)
+    dev._read(ch1)
+    dev._last_error = "write sen2 failed: NAK"        # set elsewhere, after the drop
+    tpg.clock.advance(2.1)
+    assert dev._read(ch1) == (8.4e-07, 0)
+    assert dev._last_error == "write sen2 failed: NAK"
+
+
+def test_connect_claims_before_opening_and_gives_up_on_a_held_port(tpg, monkeypatch):
+    """A connect claims the port before it opens it; while a probe holds it the connect
+    waits CONNECT_CLAIM_WAIT_S, then fails with PortBusy without having opened it."""
+    monkeypatch.setattr(serial_arbiter, "CONNECT_CLAIM_WAIT_S", 0.05)
+    dev = _device(tpg, connect=False)
+    opens = len(tpg.port.opens)
+    assert try_claim(PORT)                            # a discovery probe holds it
+    try:
+        with pytest.raises(PortBusy):
+            dev.connect()
+        assert len(tpg.port.opens) == opens and dev.status == Status.ERROR
+    finally:
+        serial_arbiter.release(PORT)
+    dev.disconnect()                                  # a failed device's teardown…
+    assert not is_claimed(PORT)
+    assert try_claim(PORT)                            # …frees nothing it did not hold
+    dev.disconnect()
+    assert is_claimed(PORT)
+    serial_arbiter.release(PORT)
+    dev.connect()
+    assert dev.status == Status.CONNECTED and is_claimed(PORT)
+    dev.disconnect()
+    assert not is_claimed(PORT)
 
 
 # -- write path ------------------------------------------------------------------ #
@@ -293,3 +346,47 @@ def test_discover_probes_each_port_once_and_skips_held_ones(tpg, monkeypatch):
     finally:
         with SERIAL_LOCK:
             PORTS_IN_USE.discard("COM_HELD")
+
+
+def test_discover_holds_a_port_only_while_probing_and_skips_one_claimed_mid_sweep(
+        tpg, monkeypatch):
+    """Each port is claimed for the length of its probe only; a port a device claims
+    while the sweep is on another one is left alone (B1) and probed on the next pass
+    once it is free again."""
+    ports = [SimpleNamespace(device=PORT, serial_number="", location=None),
+             SimpleNamespace(device="COM_LATE", serial_number="", location=None)]
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports", lambda: list(ports))
+    real_probe = mod.probe_port
+    seen: list = []
+    late: list = []
+
+    def probe(p):
+        seen.append((p, is_claimed(p)))
+        if not late:                                  # a device starts connecting
+            late.append(({PORT, "COM_LATE"} - {p}).pop())
+            assert try_claim(late[0])
+        return real_probe(p)
+    monkeypatch.setattr(mod, "probe_port", probe)
+    try:
+        assert len(TPG256ADevice.discover()) == 1
+        assert seen == [(seen[0][0], True)]           # claimed while probing, once
+        assert not is_claimed(seen[0][0])             # released after
+        assert late[0] not in TPG256ADevice._cache    # never probed, no verdict
+    finally:
+        serial_arbiter.release(late[0])
+    assert len(TPG256ADevice.discover()) == 2         # free again: probed now
+    assert [p for p, _ in seen] == [seen[0][0], late[0]]
+
+
+def test_a_busy_port_is_not_cached_and_is_found_on_the_next_pass(tpg, monkeypatch):
+    """An open refused with 'Access is denied' is no verdict (B4: it used to cache the
+    port as 'not a TPG' until a restart): the port is probed again next pass."""
+    ports = [SimpleNamespace(device=PORT, serial_number="", location=None)]
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports", lambda: list(ports))
+    tpg.port.fail = access_denied(PORT)
+    with pytest.raises(Exception, match="Access is denied"):
+        mod.probe_port(PORT)                          # a busy open raises, never None
+    assert TPG256ADevice.discover() == []
+    assert PORT not in TPG256ADevice._cache and not is_claimed(PORT)
+    tpg.port.fail = False
+    assert [d.instance_id for d in TPG256ADevice.discover()] == [f"tpg:{PORT}"]

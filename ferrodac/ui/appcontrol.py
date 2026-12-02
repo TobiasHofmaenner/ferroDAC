@@ -22,7 +22,7 @@ from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import ACKNOWLEDGE, CHOICE, CONFIRM
 from ..core.media import MediaError
 from ..core.sinkvalue import SinkValueError
-from ..core.tag import SEVERITIES, marker_to_dict
+from ..core.tag import REF_DIMS, SEVERITIES, marker_to_dict
 from .tasks import GuiTimeout
 
 
@@ -148,7 +148,11 @@ def _project_dict(project) -> dict:
             "description": project.description, "is_hub": bool(project.is_hub),
             "git_remote": project.git_remote, "version": int(project.version),
             "created": project.meta.get("created", ""),
-            "modified": project.meta.get("modified", "")}
+            "modified": project.meta.get("modified", ""),
+            # the campaign span (DESIGN §8.3): unix seconds, span_t1 null while the
+            # campaign is still running, both null when never set; span = for humans
+            "span_t0": project.span[0], "span_t1": project.span[1],
+            "span": project.span_text}
 
 
 def _project_by_id(app, pid: str):
@@ -164,6 +168,182 @@ def _target_project(app, p: dict):
     """The project named by payload['id'], or the active one when 'id' is omitted."""
     pid = p.get("id")
     return _project_by_id(app, pid) if pid else _active_project(app)
+
+
+def _tag_add_fields(p: dict) -> dict:
+    """tag.add's optional fields (kind, severity, t_end, payload, refs), validated."""
+    kw: dict = {}
+    if p.get("kind"):
+        kw["kind"] = str(p["kind"])
+    if "severity" in p:
+        sev = str(p["severity"])
+        if sev not in SEVERITIES:
+            raise ControlError(f"tag.add: bad severity {sev!r} (one of {list(SEVERITIES)})")
+        kw["severity"] = sev
+    if p.get("t_end") is not None:
+        try:
+            kw["t_end"] = float(p["t_end"])
+        except (TypeError, ValueError) as exc:
+            raise ControlError(f"tag.add: 't_end' is not a time: {exc}") from exc
+    if p.get("payload") is not None:
+        if not isinstance(p["payload"], dict):
+            raise ControlError("tag.add: 'payload' must be an object")
+        kw["payload"] = {str(k): str(v) for k, v in p["payload"].items()}
+    if p.get("refs") is not None:
+        refs = p["refs"]
+        if not isinstance(refs, list):
+            raise ControlError("tag.add: 'refs' must be a list of '<dim>:<id>' strings")
+        for r in refs:
+            dim, _, rid = str(r).partition(":")
+            if dim not in REF_DIMS or not rid:
+                raise ControlError(f"tag.add: bad ref {r!r} (dims: {list(REF_DIMS)})")
+        kw["refs"] = [str(r) for r in refs]
+    return kw
+
+
+def _procedure_dict(host, e: dict) -> dict:
+    """procedure.list's entry: the instance, its sinks (key, label, unit, bound
+    source) and its state."""
+    st = host.state(e["id"])
+    return {"id": e["id"], "name": e["name"], "template": e.get("template", ""),
+            "file": e.get("file", ""), "params": dict(e.get("params") or {}),
+            "watch": e.get("watch"), "heading": e.get("heading", ""),
+            "doc": e.get("doc", ""),
+            "sinks": [{"name": x["name"],
+                       "key": host.app.dashboard.procedure_sink_key(e["id"], x["name"]),
+                       "label": x["label"], "unit": x["unit"], "required": x["required"],
+                       "source": x["key"] or None, "derived": x["derived"]}
+                      for x in host.sinks_info(e["id"])],
+            "state": _procedure_state(st)}
+
+
+def _procedure_state(st) -> "dict | None":
+    if st is None:
+        return None
+    d = st.as_dict()
+    d["window"] = [None if (v is None or not math.isfinite(v)) else v
+                   for v in d.get("window") or ()]
+    return d
+
+
+def _register_procedure_verbs(s, app, gui) -> None:
+    """procedure.* (DESIGN §18.4): scope ``admin`` for everything that adds, enables
+    or runs code. A file this machine has not trusted is only run with
+    ``trust: true`` (the verb then records the trust, as the GUI's question does)."""
+    from ..procedures import ProcedureError
+
+    def host():
+        h = getattr(app, "procedures", None)
+        if h is None:
+            raise ControlError("procedures are not available")
+        return h
+
+    def need(p):
+        pid = str(p.get("id") or "")
+        if host().entry(pid) is None:
+            raise ControlError(f"no procedure instance {pid!r}")
+        return pid
+
+    def wrap(fn):
+        def run(p):
+            try:
+                return fn(p)
+            except ProcedureError as exc:
+                raise ControlError(str(exc)) from exc
+        return gui(run)
+
+    def _templates(_):
+        return [{"id": i.id, "title": i.title, "source": i.source, "path": i.path,
+                 "doc": i.doc, "error": i.error} for i in host().templates()]
+    s.query("procedure.templates", wrap(_templates),
+            description="The procedure templates this project can add (project, your "
+                        "library, built in; one per ID), with their docstrings.",
+            returns="[{id, title, source, path, doc, error}]")
+
+    def _list(_):
+        h = host()
+        return [_procedure_dict(h, e) for e in h.entries()]
+    s.query("procedure.list", wrap(_list),
+            description="The active project's procedure instances: each sink's port key, "
+                        "label, unit and bound source, and the instance's state.",
+            returns="[{id, name, template, file, params, watch, heading, doc, "
+                    "sinks: [{name, key, label, unit, required, source, derived}], state}]")
+
+    def _add(p):
+        if not p.get("template"):
+            raise ControlError("procedure.add needs 'template' (an id from "
+                               "procedure.templates)")
+        h = host()
+        pid = h.add(str(p["template"]), name=p.get("name") or None,
+                    trust=True if p.get("trust") else False)
+        return _procedure_dict(h, h.entry(pid))
+    s.register("procedure.add", wrap(_add), scope="admin",
+               description="Add a procedure instance to the active project (copies the "
+                           "template into its procedures/ folder). It starts OFF on this "
+                           "machine; 'trust': true records the file as trusted here.",
+               params={"template": {"type": "string", "required": True},
+                       "name": {"type": "string"}, "trust": {"type": "boolean"}},
+               returns="the new instance (as procedure.list)")
+
+    def _remove(p):
+        pid = need(p)
+        host().remove(pid)
+        return {"ok": True, "id": pid}
+    s.register("procedure.remove", wrap(_remove), scope="admin", destructive=True,
+               description="Remove a procedure instance (cancels its run; its file, "
+                           "report blocks and result tags stay).",
+               params={"id": {"type": "string", "required": True}}, returns="{ok, id}")
+
+    def _enable(p):
+        pid = need(p)
+        on = bool(p.get("on", True))
+        ok = host().set_enabled(pid, on, trust=True if p.get("trust") else False)
+        if not ok:
+            raise ControlError("procedure.enable: the file is not trusted on this "
+                               "machine — pass 'trust': true to trust it")
+        return {"ok": True, "id": pid, "on": on}
+    s.register("procedure.enable", wrap(_enable), scope="admin",
+               description="Switch an instance on (or off) on THIS machine — automatic "
+                           "triggers fire only where it is on. An untrusted file needs "
+                           "'trust': true.",
+               params={"id": {"type": "string", "required": True},
+                       "on": {"type": "boolean"}, "trust": {"type": "boolean"}},
+               returns="{ok, id, on}")
+
+    def _run(p):
+        pid = need(p)
+        h = host()
+        trust = True if p.get("trust") else False
+        if p.get("t0") is not None or p.get("t1") is not None:
+            if p.get("t0") is None or p.get("t1") is None:
+                raise ControlError("procedure.run needs both 't0' and 't1' for a window")
+            run_id = h.run_window(pid, float(p["t0"]), float(p["t1"]), trust=trust)
+        else:
+            t = float(p["t"]) if p.get("t") is not None else time.time()
+            run_id = h.run_at(pid, t, trust=trust)
+        return {"run_id": run_id}
+    s.register("procedure.run", wrap(_run), scope="admin",
+               description="Run an instance now and return {run_id} at once (it queues): "
+                           "'t' places its trigger tag (aimed at this instance) at that "
+                           "data time (default now); 't0','t1' replay that window through "
+                           "its triggers, then on_span. See procedure.status.",
+               params={"id": {"type": "string", "required": True},
+                       "t": {"type": "number"}, "t0": {"type": "number"},
+                       "t1": {"type": "number"}, "trust": {"type": "boolean"}},
+               returns="{run_id}")
+
+    def _status(p):
+        h = host()
+        if p.get("id"):
+            return _procedure_state(h.state(need(p)))
+        return {e["id"]: _procedure_state(h.state(e["id"])) for e in h.entries()}
+    s.query("procedure.status", wrap(_status),
+            description="An instance's state (or every instance's, keyed by id): status, "
+                        "status text, enabled, routed/required, last result, queued, "
+                        "skipped events, orphaned runs, hand-edited blocks, error.",
+            params={"id": {"type": "string"}},
+            returns="{id, name, status, status_text, enabled, routed, required, sinks, "
+                    "last_result, running, queued, skipped, …} (or {id: …})")
 
 
 def build_control_surface(app) -> ControlSurface:
@@ -396,12 +576,24 @@ def build_control_surface(app) -> ControlSurface:
     def _tag_add(p):
         if "label" not in p:
             raise ControlError("tag.add needs 'label'")
+        kw = _tag_add_fields(p)
         mid = app.dashboard.markers.add(float(p.get("t") or time.time()),
-                                        str(p["label"]), comment=str(p.get("comment", "")))
+                                        str(p["label"]), comment=str(p.get("comment", "")),
+                                        **kw)
         return {"id": mid}
-    s.register("tag.add", gui(_tag_add), description="Add a tag/marker at a time (default now).",
+    s.register("tag.add", gui(_tag_add),
+               description="Add a tag/marker at a time (default now). 'kind' is an open "
+                           "type (a procedure's trigger kind starts it); 'refs' are typed "
+                           "refs 'project:<id>', 'sample:<id>', 'procedure:<instance>' "
+                           "(a procedure ref aims the tag at that instance only); "
+                           "'payload' values are stored as strings; 't_end' makes it a "
+                           "region.",
                params={"label": {"type": "string", "required": True},
-                       "comment": {"type": "string"}, "t": {"type": "number"}})
+                       "comment": {"type": "string"}, "t": {"type": "number"},
+                       "kind": {"type": "string"},
+                       "severity": {"type": "string", "enum": list(SEVERITIES)},
+                       "t_end": {"type": "number"}, "payload": {"type": "object"},
+                       "refs": {"type": "array"}})
 
     def _project_switch(p):
         if "id" not in p:
@@ -563,6 +755,10 @@ def build_control_surface(app) -> ControlSurface:
                            "propagates to peers over hub sync.",
                params={"id": {"type": "string", "required": True}},
                returns="{ok, id}", destructive=True)
+
+    _register_procedure_verbs(s, app, gui)
+    # -- samples (DESIGN §18.2): the lab-wide catalog + the mounted one ------
+    _register_sample_verbs(s, app, gui)
 
     # -- docs (project lab-journal + docs/ references; file-as-truth) --------
     # NOT gui()-wrapped: no Qt objects, just (possibly-blocking) disk I/O — like
@@ -952,7 +1148,7 @@ def build_control_surface(app) -> ControlSurface:
     s.query("project.active", gui(_project_active),
             description="Full metadata for the active project.",
             returns="{id, name, path, description, is_hub, git_remote, version, "
-                    "created, modified}")
+                    "created, modified, span_t0, span_t1, span}")
 
     def _project_info(p):
         return _project_dict(_project_by_id(app, str(p["id"])))
@@ -960,7 +1156,7 @@ def build_control_surface(app) -> ControlSurface:
             description="Full metadata for any tracked project by id.",
             params={"id": {"type": "string", "required": True}},
             returns="{id, name, path, description, is_hub, git_remote, version, "
-                    "created, modified}")
+                    "created, modified, span_t0, span_t1, span}")
 
     def _project_create(p):
         path = p.get("path")
@@ -983,7 +1179,7 @@ def build_control_surface(app) -> ControlSurface:
                params={"path": {"type": "string", "required": True},
                        "name": {"type": "string"}},
                returns="{id, name, path, description, is_hub, git_remote, version, "
-                       "created, modified}")
+                       "created, modified, span_t0, span_t1, span}")
 
     def _project_rename(p):
         name = p.get("name")
@@ -992,6 +1188,7 @@ def build_control_surface(app) -> ControlSurface:
         proj = _target_project(app, p)
         if not proj.rename(str(name)):            # False only on an empty name (guarded above)
             raise ControlError("project.rename failed")
+        app._republish_if_hub(proj)               # THIS project, active or not (§8.1 LWW)
         return _project_dict(proj)
     s.register("project.rename", gui(_project_rename),
                description="Rename a project's DISPLAY name (the folder is unchanged). "
@@ -1011,6 +1208,40 @@ def build_control_surface(app) -> ControlSurface:
                            "project; 'id' targets another.",
                params={"id": {"type": "string"},
                        "description": {"type": "string", "required": True}},
+               returns="the updated project as a dict")
+
+    def _project_set_span(p):
+        if "t0" not in p:
+            raise ControlError("project.set_span needs 't0' (unix seconds)")
+        from ..core.projects import SPAN_MAX, SPAN_MIN, span_time
+        proj = _target_project(app, p)
+        # validated BEFORE anything is saved: a value that is not an epoch time in
+        # seconds (inf, 1e20, a millisecond timestamp) is refused, never stored
+        rng = f"finite unix seconds between {SPAN_MIN:.0f} and {SPAN_MAX:.0f}"
+        t0 = span_time(p["t0"])
+        if t0 is None:
+            raise ControlError(f"project.set_span: 't0' is not a time ({rng}): "
+                               f"{p['t0']!r}")
+        t1 = None
+        if p.get("t1"):
+            t1 = span_time(p["t1"])
+            if t1 is None:
+                raise ControlError(f"project.set_span: 't1' is not a time ({rng}): "
+                                   f"{p['t1']!r}")
+        if not proj.set_span(t0, t1):
+            raise ControlError("project.set_span: not a time")
+        app._update_project_title()               # title + navigator show the span
+        app._republish_if_hub(proj)               # THIS project (not the active one)
+        return _project_dict(proj)
+    s.register("project.set_span", gui(_project_set_span),
+               description="Set a project's campaign span — WHEN its measurements "
+                           "happened (DESIGN §8.3). 't0' starts it; omit 't1' (or pass "
+                           "null) for a campaign that is still running. Defaults to the "
+                           "active project; 'id' targets another. Switching to a finished "
+                           "campaign parks the timeline on its span.",
+               params={"id": {"type": "string"},
+                       "t0": {"type": "number", "required": True},
+                       "t1": {"type": "number"}},
                returns="the updated project as a dict")
 
     def _project_backup(p):      # OFF the GUI thread — zip walk + git bundle may block
@@ -1423,3 +1654,141 @@ def build_control_surface(app) -> ControlSurface:
     s.set_context_provider(_ambient_context)
 
     return s
+
+
+# -- samples (DESIGN §18.2) ----------------------------------------------------------
+def _sample_store(app):
+    store = getattr(app, "samples", None)
+    if store is None:
+        raise ControlError("no sample catalog")
+    return store
+
+
+def _live_sample(store, verb: str, sid):
+    s = store.get(str(sid)) if sid else None
+    if s is None:
+        raise ControlError(f"{verb}: no sample {sid!r}")
+    return s
+
+
+def _sample_changes(verb: str, p: dict) -> dict:
+    """The editable fields present in ``p``, type-checked (name/description
+    strings, parents a list of ids, fields a string mapping)."""
+    out: dict = {}
+    for k in ("name", "description"):
+        if k in p:
+            out[k] = str(p[k])
+    if "parents" in p:
+        ps = p["parents"]
+        if not isinstance(ps, list):
+            raise ControlError(f"{verb}: 'parents' must be a list of sample ids")
+        out["parents"] = [str(x) for x in ps]
+    if "fields" in p:
+        fs = p["fields"]
+        if not isinstance(fs, dict):
+            raise ControlError(f"{verb}: 'fields' must be an object of strings")
+        out["fields"] = {str(k): str(v) for k, v in fs.items()}
+    return out
+
+
+def _register_sample_verbs(s: ControlSurface, app, gui) -> None:
+    """sample.list / get / add / update / remove / current / set_current. Every
+    verb runs on the GUI thread (the store and the tag catalog live there)."""
+    from ..core.samples import sample_to_dict
+
+    def _list(_):
+        return [sample_to_dict(x) for x in _sample_store(app).visible()]
+    s.query("sample.list", gui(_list),
+            description="Every live sample in the lab-wide catalog, by name.",
+            returns="[{id, name, description, parents, fields, created, modified, "
+                    "origin_id, version, deleted}]")
+
+    def _get(p):
+        return sample_to_dict(_live_sample(_sample_store(app), "sample.get", p["id"]))
+    s.query("sample.get", gui(_get),
+            description="One live sample by id.",
+            params={"id": {"type": "string", "required": True}},
+            returns="the sample as a dict")
+
+    def _add(p):
+        name = str(p.get("name") or "").strip()
+        if not name:
+            raise ControlError("sample.add needs a non-empty 'name'")
+        ch = _sample_changes("sample.add", p)
+        try:
+            new = _sample_store(app).create(name, ch.get("description", ""),
+                                            ch.get("parents", ()), ch.get("fields"))
+        except ValueError as exc:
+            raise ControlError(f"sample.add: {exc}") from exc
+        return sample_to_dict(new)
+    s.register("sample.add", gui(_add),
+               description="Create a sample (name, optional description, parents = the "
+                           "sample ids it came from, free string fields).",
+               params={"name": {"type": "string", "required": True},
+                       "description": {"type": "string"},
+                       "parents": {"type": "array", "items": {"type": "string"}},
+                       "fields": {"type": "object"}},
+               returns="the new sample as a dict")
+
+    def _update(p):
+        store = _sample_store(app)
+        sid = str(p["id"])
+        _live_sample(store, "sample.update", sid)
+        ch = _sample_changes("sample.update", p)
+        if not ch:
+            raise ControlError("sample.update: nothing to change "
+                               "(give name/description/parents/fields)")
+        try:
+            new = store.update(sid, **ch)
+        except ValueError as exc:                   # a lineage cycle, unknown parent
+            raise ControlError(f"sample.update: {exc}") from exc
+        if new is None:
+            raise ControlError(f"sample.update: no sample {sid!r}")
+        return sample_to_dict(new)
+    s.register("sample.update", gui(_update),
+               description="Edit a sample's name/description/parents/fields. Parents "
+                           "that would make the lineage circular are refused.",
+               params={"id": {"type": "string", "required": True},
+                       "name": {"type": "string"}, "description": {"type": "string"},
+                       "parents": {"type": "array", "items": {"type": "string"}},
+                       "fields": {"type": "object"}},
+               returns="the updated sample as a dict")
+
+    def _remove(p):
+        store = _sample_store(app)
+        sid = str(p["id"])
+        _live_sample(store, "sample.remove", sid)
+        store.remove(sid)          # tombstone; the app unmounts it if it was current
+        return {"ok": True, "id": sid}
+    s.register("sample.remove", gui(_remove),
+               description="Delete a sample. Tombstoned so the delete propagates; tags "
+                           "that reference it keep the ref (shown as a deleted sample) "
+                           "and a mounted sample is unmounted.",
+               params={"id": {"type": "string", "required": True}},
+               returns="{ok, id}", destructive=True)
+
+    def _current(_):
+        store = _sample_store(app)
+        sid = app.current_sample()
+        return {"id": sid, "name": store.name_of(sid) if sid else None}
+    s.query("sample.current", gui(_current),
+            description="The sample mounted now on THIS machine (from its 'sample' "
+                        "span tags; each setup on a hub mounts its own).",
+            returns="{id|null, name|null}")
+
+    def _set_current(p):
+        sid = p.get("id")
+        sid = str(sid) if sid else None
+        if sid is not None:
+            _live_sample(_sample_store(app), "sample.set_current", sid)
+        try:
+            tag = app.set_current_sample(sid)
+        except ValueError as exc:
+            raise ControlError(f"sample.set_current: {exc}") from exc
+        return {"id": app.current_sample(), "tag": tag}
+    s.register("sample.set_current", gui(_set_current),
+               description="Mount a sample now (id), or unmount the current one "
+                           "(id null/omitted). Opens/closes a 'sample' span tag; "
+                           "tags made from now on carry the sample.",
+               params={"id": {"type": "string"}},
+               returns="{id|null (mounted now), tag|null (the span tag opened)}")

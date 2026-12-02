@@ -507,6 +507,7 @@ enum TagOrigin {
   TAG_ORIGIN_DEVICE = 2;         // a driver fired emit_tag() on an event
   TAG_ORIGIN_PROCESSOR = 3;      // a processor (threshold/alarm, gas-detected)
   TAG_ORIGIN_SYSTEM = 4;
+  TAG_ORIGIN_PROCEDURE = 5;      // a procedure run's result/error tag (DESIGN §18.4)
 }
 
 enum TagSeverity {              // closed enum (kind stays an open string)
@@ -533,6 +534,12 @@ message Tag {
   uint32 version = 13;           // LWW: higher wins on merge by id
   bool deleted = 14;             // tombstone — propagates a delete across peers
   repeated string projects = 15; // project ids this tag belongs to (curation lens)
+  // Typed membership refs "<dim>:<id>" (DESIGN §18.2): dims project|sample|procedure.
+  // Written as the FULL list — "project:<id>" for every entry of `projects`, then the
+  // non-project refs — and split again on read; `projects` stays authoritative for
+  // the project dimension (older peers only know it). An older peer re-publishing a
+  // tag drops the non-project refs.
+  repeated string refs = 16;
 }
 
 message PublishTagRequest {
@@ -575,6 +582,67 @@ service Tags {
 }
 
 // --------------------------------------------------------------------------- //
+//  Samples — physical samples and their lineage (DESIGN §18.2)
+// --------------------------------------------------------------------------- //
+// A lab-wide catalog shaped exactly like Tags: a flat table of small records,
+// merged last-write-wins by (id, version) with DURABLE tombstones, auto-published
+// by every client on connect, persisted by the hub, snapshot-then-live watch.
+// Data is pinned to a sample by a `sample:<id>` ref on tags (Tag.refs), never by
+// re-keying the store. Role-independent and ADDITIVE like Tags.
+
+message Sample {
+  string id = 1;                 // uuid hex — the hub refuses an id that is not a
+  //                                safe path segment
+  string name = 2;
+  string description = 3;
+  string created = 4;            // ISO-8601 UTC
+  string modified = 5;           // ISO-8601 UTC
+  string origin_id = 6;          // who created/last edited it (audit)
+  uint32 version = 7;            // LWW: higher wins on merge by id
+  bool deleted = 8;              // tombstone — propagates a delete across peers
+  repeated string parents = 9;   // lineage DAG: the ids this sample came from
+  map<string, string> fields = 10;   // free key/value (substrate, batch, …)
+}
+
+message PublishSampleRequest {
+  string token = 1;              // reserved auth seam (allow-all in M1)
+  Sample sample = 2;
+}
+
+message DeleteSampleRequest {
+  string token = 1;
+  string id = 2;
+  uint32 version = 3;            // the tombstone's version (must beat the live one)
+  string origin_id = 4;          // who deleted it (audit)
+}
+
+message SampleAck {
+  bool ok = 1;
+  string detail = 2;
+}
+
+message WatchSamplesRequest {
+  string token = 1;              // reserved auth seam
+}
+
+message SampleEvent {
+  enum Type {
+    TYPE_UNSPECIFIED = 0;
+    ADDED = 1;
+    UPDATED = 2;
+    REMOVED = 3;                 // sample.deleted = true (carries the tombstone)
+  }
+  Type type = 1;
+  Sample sample = 2;
+}
+
+service Samples {
+  rpc PublishSample(PublishSampleRequest) returns (SampleAck);
+  rpc DeleteSample(DeleteSampleRequest) returns (SampleAck);
+  rpc WatchSamples(WatchSamplesRequest) returns (stream SampleEvent);   // snapshot, then live
+}
+
+// --------------------------------------------------------------------------- //
 //  Projects — a SHARED EXPERIMENT INDEX (DESIGN §8.1), NOT a file store.
 // --------------------------------------------------------------------------- //
 // A hub project is the same weight class as a Tag: a small, structured, reliable,
@@ -605,6 +673,11 @@ message Project {
   repeated SavedWindow windows = 10;   // bookmarks (saved time-windows)
   map<string, string> layouts = 11;    // named layout -> its session JSON (a blob)
   string git_remote = 12;              // the project's shared git repo URL (DESIGN §8.2)
+  // The measurement campaign: WHEN this project's data was taken (DESIGN §8.3).
+  // Epoch seconds; 0 = not set. span_t1 = 0 with span_t0 set means the campaign
+  // is still open (ongoing).
+  double span_t0 = 13;
+  double span_t1 = 14;
 }
 
 message PublishProjectRequest {

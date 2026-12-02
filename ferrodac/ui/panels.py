@@ -27,6 +27,7 @@ from qtpy.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSizePolicy,
@@ -549,6 +550,70 @@ class ChartPanel(Panel):
         self._zoom_timer.setInterval(150)
         self._zoom_timer.timeout.connect(self._fire_zoom)
         self._pi.vb.sigRangeChangedManually.connect(lambda *_: self._zoom_timer.start())
+        self._init_procedure_menu()
+
+    # -- the chart menu's Procedures ▸ submenu (DESIGN §18.4) ----------------
+    def _init_procedure_menu(self) -> None:
+        """A *Procedures ▸* submenu in the ViewBox's right-click menu, filled on
+        open from the Dashboard-level provider; the right-click's TIME (the x under
+        the cursor, absolute epoch seconds on the DateAxis) is recorded as the menu
+        is raised. Hidden until a provider is set (off-screen copies never get one)."""
+        self._proc_menu_provider = None
+        self._menu_t = None                   # data time of the last right-click
+        self._proc_menu = None
+        vb = getattr(self._pi, "vb", None)
+        menu = getattr(vb, "menu", None)
+        if vb is None or menu is None:
+            return
+        self._proc_menu = QMenu("Procedures", menu)
+        self._proc_menu.setToolTipsVisible(True)
+        self._proc_menu.aboutToShow.connect(self._fill_procedure_menu)
+        menu.addMenu(self._proc_menu)
+        self._proc_menu.menuAction().setVisible(False)
+        raise_menu = vb.raiseContextMenu
+
+        def raise_with_time(ev, raise_menu=raise_menu, vb=vb):
+            try:
+                self._menu_t = float(vb.mapSceneToView(ev.scenePos()).x())
+            except (AttributeError, TypeError, ValueError):
+                self._menu_t = None
+            raise_menu(ev)
+        vb.raiseContextMenu = raise_with_time
+
+    def set_procedure_menu_provider(self, fn) -> None:
+        """``fn(t) -> [(label, enabled, tooltip, callback(t))]`` (None removes the
+        submenu)."""
+        self._proc_menu_provider = fn
+        if self._proc_menu is not None:
+            self._proc_menu.menuAction().setVisible(fn is not None)
+
+    def procedure_menu_entries(self, t=None) -> list:
+        """The submenu's entries for a click at ``t`` (default: the last one)."""
+        fn = self._proc_menu_provider
+        if fn is None:
+            return []
+        t = self._menu_t if t is None else t
+        if t is None:
+            t = time.time()
+        return list(fn(float(t)) or [])
+
+    def _fill_procedure_menu(self) -> None:
+        menu = self._proc_menu
+        if menu is None:
+            return
+        menu.clear()
+        t = self._menu_t if self._menu_t is not None else time.time()
+        entries = self.procedure_menu_entries(t)
+        if not entries:
+            menu.addAction("(no procedure with a manual trigger)").setEnabled(False)
+            return
+        for label, enabled, tip, cb in entries:
+            act = menu.addAction(label)
+            act.setEnabled(bool(enabled))
+            if tip:
+                act.setToolTip(tip)
+            if cb is not None:
+                act.triggered.connect(lambda _=False, cb=cb, t=t: cb(t))
 
     def _fire_zoom(self):
         if self.on_zoom is None:

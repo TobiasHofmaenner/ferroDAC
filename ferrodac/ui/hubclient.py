@@ -32,6 +32,7 @@ class HubController(QObject):
     # emitted from worker threads → slots run on the GUI thread (queued)
     _catalog = Signal(str, object)        # event_type, pb.DeviceDescriptor
     _tag = Signal(object)                 # an incoming Marker from the hub
+    _sample = Signal(object)              # an incoming Sample from the hub (§18.2)
     _project = Signal(object)             # an incoming project record (dict) from the hub
     _doc_seed = Signal(str, bool, str)    # doc_id, should_seed, text — collab session start
     _doc_update = Signal(str, str)        # doc_id, update_b64 — an incoming Yjs update
@@ -75,6 +76,9 @@ class HubController(QObject):
         self._agent = None
         self._viewer = None
         self._tagsync = None
+        self._samplesync = None          # hub sample sync (auto-published, like tags)
+        self._samples = None             # the app's SampleStore (set_samples)
+        self._samples_wired = False
         self._promptwatch = None         # viewer-side WatchPrompts client (interaction §7.3)
         self._projsync = None            # hub project sync (opt-in, role-independent)
         self._docsync = None             # live collab-editing relay (role-independent)
@@ -104,6 +108,7 @@ class HubController(QObject):
         # directly on the worker thread → Qt-off-GUI-thread → heap corruption.
         self._catalog.connect(self._on_catalog_gui, Qt.QueuedConnection)
         self._tag.connect(self._on_tag_gui, Qt.QueuedConnection)
+        self._sample.connect(self._on_sample_gui, Qt.ConnectionType.QueuedConnection)
         self._project.connect(self._on_project_gui, Qt.QueuedConnection)
         self._doc_seed.connect(self._on_doc_seed_gui, Qt.QueuedConnection)
         self._doc_update.connect(self._on_doc_update_gui, Qt.QueuedConnection)
@@ -118,6 +123,19 @@ class HubController(QObject):
         after it builds the manager). `on_change` refreshes the Projects UI."""
         self._project_mgr = project_mgr
         self._on_projects = on_change
+
+    def set_samples(self, store) -> None:
+        """Wire hub sample sync to the app's SampleStore (core.samples). Samples
+        sync like tags: the whole catalog is pushed on connect, local edits are
+        published, incoming ones merged with ``SampleStore.upsert``."""
+        sync = self._samplesync
+        if sync is not None:
+            self._unwire_samples()
+        self._samples = store
+        if sync is not None and store is not None:
+            self._wire_samples()
+            for smp in store.snapshot():
+                sync.publish(smp)
 
     def publish_project(self, record: dict) -> None:
         """Push a project record up (opt-in: an 'on hub' create / edit / share)."""
@@ -266,8 +284,21 @@ class HubController(QObject):
                                    on_state=self._state_cb("tags"))
         self._tagsync.start()
         self._wire_tags()
-        for m in self.dashboard.markers.snapshot():   # push our current tags up
-            self._tagsync.publish(m)
+        markers = self.dashboard.markers
+        for m in markers.snapshot():                  # push our current tags up
+            if not markers.is_local_only(m.id):       # (local-only tags stay here)
+                self._tagsync.publish(m)
+        # Samples ride their own channel and sync exactly like tags (§18.2): the
+        # whole catalog, tombstones included, goes up on connect.
+        if self._samples is not None:
+            from ..net.samples import HubSampleSync
+            self._samplesync = HubSampleSync(
+                addr, agent_id=aid, on_sample=lambda smp: self._sample.emit(smp),
+                on_state=self._state_cb("samples"))
+            self._samplesync.start()
+            self._wire_samples()
+            for smp in self._samples.snapshot():
+                self._samplesync.publish(smp)
         # Projects ride their own channel too, but are OPT-IN — we just watch +
         # publish on demand; we never auto-push local projects (DESIGN §8.1).
         if self._project_mgr is not None:
@@ -355,6 +386,7 @@ class HubController(QObject):
         except (TypeError, RuntimeError):
             pass
         self._unwire_tags()
+        self._unwire_samples()
         if self._resolver is not None:
             self._resolver.clear_remote()
         self._backup_client = None
@@ -372,19 +404,21 @@ class HubController(QObject):
         if self._videosync is not None:
             self._videosync.stop()
             self._videosync = None
-        # The six hub stream clients stop in two phases: every one is asked to stop
+        # The hub stream clients stop in two phases: every one is asked to stop
         # first, then all are waited for against ONE shared 2 s deadline, so this
         # GUI-thread call is bounded at 2 s however many are slow to end (each
         # used to get its own 3 s, one after another). One still running at the
         # deadline is logged and left to exit on its own (a daemon thread).
         clients = [c for c in (self._agent, self._viewer, self._promptwatch,
-                               self._tagsync, self._projsync, self._docsync)
+                               self._tagsync, self._samplesync, self._projsync,
+                               self._docsync)
                    if c is not None]
         if clients:
             from ..net.session import stop_all
             stop_all(clients, timeout=2.0)
         self._agent = self._viewer = self._promptwatch = None
         self._tagsync = self._projsync = self._docsync = None
+        self._samplesync = None
         self._doc_bridges.clear()
         if self._project_mgr is not None:
             self._project_mgr.clear_hub()        # hub projects aren't offline
@@ -427,8 +461,8 @@ class HubController(QObject):
     def _publish_tag(self, mid: str) -> None:
         """A local tag changed — push it up. raw() so a just-deleted tag's
         tombstone is publishable (get() hides it)."""
-        if self._tagsync is None:
-            return
+        if self._tagsync is None or self.dashboard.markers.is_local_only(mid):
+            return                                    # local-only: never published
         marker = self.dashboard.markers.raw(mid)
         if marker is not None:
             self._tagsync.publish(marker)
@@ -437,6 +471,31 @@ class HubController(QObject):
         """An incoming tag from the hub (GUI thread). upsert() merges LWW and
         emits only `changed` — it never re-fires tag_changed, so no echo."""
         self.dashboard.markers.upsert(marker)
+
+    # -- sample sync (role-independent, like tags) ---------------------------
+    def _wire_samples(self) -> None:
+        if self._samples_wired or self._samples is None:
+            return
+        self._samples.add_listener(self._publish_sample)
+        self._samples_wired = True
+
+    def _unwire_samples(self) -> None:
+        if not self._samples_wired:
+            return
+        if self._samples is not None:
+            self._samples.remove_listener(self._publish_sample)
+        self._samples_wired = False
+
+    def _publish_sample(self, sample, local: bool) -> None:
+        """A sample changed (GUI thread). Only LOCAL edits go up — a merged peer
+        record (upsert, local=False) is never echoed back to the hub."""
+        if local and self._samplesync is not None:
+            self._samplesync.publish(sample)
+
+    def _on_sample_gui(self, sample) -> None:
+        """An incoming sample from the hub (GUI thread): merge it LWW."""
+        if self._samples is not None:
+            self._samples.upsert(sample)
 
     def _on_project_gui(self, record) -> None:
         """An incoming project record from the hub (GUI thread). Materialise it into

@@ -28,7 +28,8 @@ def assert_json_able(value):
 
 
 _FULL_KEYS = {"id", "name", "path", "description", "is_hub",
-              "git_remote", "version", "created", "modified"}
+              "git_remote", "version", "created", "modified",
+              "span_t0", "span_t1", "span"}   # the campaign span (DESIGN §8.3)
 
 
 def _cfg_device():

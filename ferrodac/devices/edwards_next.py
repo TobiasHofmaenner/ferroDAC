@@ -74,7 +74,9 @@ from ..core.device import (
     RateMode,
     Source,
 )
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
+from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
+                                   probe_claimed)
+from ..core.serial_connect import port_busy
 from ..core.tag import ORIGIN_DEVICE, Marker, color_for
 
 try:
@@ -177,14 +179,20 @@ UDEV_HINT = ('give your user access to the pump\'s USB bridge, e.g. a udev rule 
 # Other hardware - Edwards nEXT Turbo Pump" + "Edwards USB Serial Interface"); a box
 # that cannot fetch drivers from Windows Update needs it installed by hand.
 PNP_CHECK_S = 30.0             # how often discovery asks Windows about driverless devices
+# The one signed package (verified 2026-12-01: it holds BOTH halves, Edwardsbus.inf for
+# the USB bridge and Edwardsport.inf for the COM port; sha256 021d0b8d…).
+DRIVER_CAB = ("https://catalog.s.download.windowsupdate.com/c/msdownload/update/driver/"
+              "drvs/2016/09/20930100_d2ec43a569af5108ad41e5023e98f2c5306687e0.cab")
 DRIVER_HINT = (
     "Windows has no working driver for it, so no COM port appears and the pump cannot "
-    "be reached. Edwards publishes the driver on Windows Update: in Device Manager "
+    "be reached. Edwards publishes the driver on Windows Update only: in Device Manager "
     "right-click the device > Update driver > 'Search automatically' (needs internet "
-    "access), or download 'Edwards Ltd - Other hardware - Edwards nEXT Turbo Pump' and "
-    "'Edwards USB Serial Interface' from catalog.update.microsoft.com, extract the .cab "
-    "and point Update driver > 'Browse my computer' at that folder. A 'USB Serial Port "
-    "(COMn)' then appears and ferroDAC finds the pump on its next discovery pass.")
+    "access). Offline: download 'Edwards nEXT Turbo Pump' from "
+    "catalog.update.microsoft.com (the package is " + DRIVER_CAB + "), then as "
+    "administrator `expand -F:* <file>.cab C:\\EdwardsDriver` and `pnputil /add-driver "
+    "C:\\EdwardsDriver\\*.inf /install` (or Update driver > 'Browse my computer' > that "
+    "folder). A 'USB Serial Port (COMn)' then appears and ferroDAC finds the pump on "
+    "its next discovery pass.")
 PNP_PROBLEMS = {1: "not configured", 10: "device cannot start", 22: "disabled",
                 28: "no driver installed", 43: "reported a problem (code 43)",
                 52: "driver not signed / blocked"}
@@ -760,6 +768,8 @@ def probe(cand: Candidate) -> _Verdict:
     except TransportBusy as exc:
         return _Verdict("busy", detail=str(exc))
     except Exception as exc:  # noqa: BLE001  # silent-ok: an unopenable candidate is retried after SILENT_RETRY_S
+        if port_busy(exc):     # pyserial's Windows "Access is denied" is no PermissionError
+            return _Verdict("denied", detail=str(exc))
         return _Verdict("silent", detail=f"open failed: {exc}")
     try:
         time.sleep(0.05)                                  # the bridge settles after open
@@ -860,6 +870,7 @@ class EdwardsNextDevice(BaseDevice):
             manufacturer="Edwards",
         )
         self._firmware = ident.software or None
+        self._port_claim = PortClaim(info.candidate.key)   # held while connected (arbiter)
         self._transport = None
         self._pump: Optional[NextPump] = None
         self._snap: Optional[dict] = None
@@ -888,14 +899,11 @@ class EdwardsNextDevice(BaseDevice):
             due = [c for k, c in present.items()
                    if k not in cls._active_ports
                    and (k not in cls._cache or now >= cls._cache[k].retry_at)]
-        for cand in due:
-            if not cls._claim(cand.key):                  # a device took it meanwhile
-                continue
-            try:
-                verdict = probe(cand)                     # slow work outside the lock
-            finally:
-                cls._release(cand.key)
-            cls._remember(cand, verdict)
+        for cand in due:                                  # slow work outside the lock,
+            ran, verdict = probe_claimed(                 # under a claim (serial_arbiter)
+                cand.key, lambda _key, c=cand: probe(c), who="edwards_next")
+            if ran and verdict is not None:               # not run: a device took it meanwhile
+                cls._remember(cand, verdict)
         with cls._cls_lock:
             infos = [v.info for k, v in cls._cache.items()
                      if v.kind == "pump" and v.info is not None and k not in cls._active_ports]
@@ -919,31 +927,16 @@ class EdwardsNextDevice(BaseDevice):
         with cls._cls_lock:
             cls._cache[cand.key] = verdict
 
-    @classmethod
-    def _claim(cls, key: str) -> bool:
-        with cls._cls_lock:
-            if key in cls._active_ports:
-                return False
-            cls._active_ports.add(key)
-            return True
-
-    @classmethod
-    def _release(cls, key: str) -> None:
-        with cls._cls_lock:
-            cls._active_ports.discard(key)
-
     # -- lifecycle -------------------------------------------------------------------
     def _connect(self) -> None:
         key = self._candidate.key
-        deadline = time.monotonic() + 3.0                 # a discovery probe may hold it
-        while not type(self)._claim(key):
-            if time.monotonic() >= deadline:
-                raise OSError(f"{self._candidate.where} is in use")
-            time.sleep(0.05)
+        # claim before opening: waits for a discovery probe in flight (PortBusy after
+        # CONNECT_CLAIM_WAIT_S); kept while connected, released if the connect fails
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
         try:
             transport = open_transport(self._candidate.kind, self._candidate.where)
         except Exception:
-            type(self)._release(key)
+            self._port_claim.release()
             raise
         try:
             pump = NextPump(NextLink(transport, self._slave))
@@ -955,7 +948,7 @@ class EdwardsNextDevice(BaseDevice):
             pump.load_scaling()
         except Exception:
             transport.close()
-            type(self)._release(key)
+            self._port_claim.release()
             raise
         self._transport, self._pump = transport, pump
         self._firmware = ident.software or self._firmware
@@ -966,7 +959,7 @@ class EdwardsNextDevice(BaseDevice):
 
     def _disconnect(self) -> None:
         self._drop_link(None)
-        type(self)._release(self._candidate.key)
+        self._port_claim.release()
 
     def _drop_link(self, msg: Optional[str]) -> None:
         """Close the link (after a transport failure the supervisor reopens it)."""

@@ -340,6 +340,51 @@ place (`TagOrigin.DEVICE`/`PROCESSOR`, `origin_id`, `scope`, `severity`, open
 all follow as pure tag-stream consumers with no new plumbing. Leaning: a generic
 threshold/alarm processor first (reusable spine), the RGA case as one instance.
 
+## Decided: measurement campaigns + portable projects (2026-12-02)
+
+The first user request after 1.0 was a backup story: *export a project and reimport it
+on another PC — the exact same thing: data, tags, layouts.* Resolved in three steps, see
+[DESIGN.md §8.3](DESIGN.md): **(1) a project owns a campaign span** (built — the
+Campaign dialog, `project.set_span`, the navigator rows, the timeline band; switching
+to a finished campaign lands on it), **(2) export = the backup zip + a `data.zarr`
+slice of exactly that span** (export dialog; next), **(3) open an export by mounting
+its store as a read tier**, never merging it into the working store (after that).
+
+## Built: procedures — analysis scripts that write the report (2026-12-02)
+
+User request 7: the FAC measurements on glovebox systems are the same handful every
+time (pump-down time, leak rate, …). A **procedure** is a Python file that reacts to a
+tag, a threshold, a closed recording or a predicate, reads the stored data in data
+time, renders a chart, files a result tag and writes a templated block under a
+heading of the project report ([DESIGN.md §18.4](DESIGN.md),
+[procedures.md](procedures.md)). Built: the Qt-free core (triggers, run log, managed
+report blocks, Jinja2 templates, the pump-down example) and the app side (the
+Procedures dock, procedure sink ports, the chart's *Procedures ▸* menu, Build report,
+the doc write through an open editor, the shared plot render queue, the
+`procedure.*` verbs). Next: a leak-rate procedure from real data; deciding whether
+procedures may chain on each other's results (today a result tag is aimed at its own
+instance, so another instance's `on_tag("result")` never fires on it).
+
+## Built: serial port claims — the Windows "access denied" report (2026-12-02)
+
+Field report from the Windows lab box (TPG 256 A, LSC, Edwards nEXT, Modbus
+temperature): COM ports "often" fail with *access denied* until the device is removed
+and re-added. Reproduced against a fake with Windows open semantics (a second open of a
+port fails, even from the same process): discovery probes and device connects opened
+the same port at once (only edwards_next claimed a port before opening it), a busy port
+was cached as "not mine" until a restart, and a first connect that failed was never
+retried. Built: a claim API in `core.serial_arbiter` (probe and connect both claim
+before they open; a closed port stays claimed 0.1 s), every serial driver on it, a busy
+open is no probe verdict, and the manager retries a connect on a busy port for ~12 s
+([writing-a-driver.md](writing-a-driver.md), "Serial ports: claim before you open").
+To verify on the Windows box, the run log's lines (the same section lists them):
+`INFO manager <iid>: port busy, retry n/6 …` followed by a connected device is the fix
+working; `WARNING manager <iid>: connect failed: … PermissionError(13, …)` after the
+retries means another program holds the port; `… is in use (claimed by a discovery
+probe or another device)` would be ferroDAC's own arbiter (report it); the
+`INFO manager discovery: <Driver> took N s` lines bound how long a probe holds a port.
+Unconfirmed: whether that box's adapters need more than the 0.1 s settle.
+
 ## Explicitly deferred (designed, not built yet)
 
 Tag **emitter API** (`emit_tag` for devices/processors — see above) · control ·

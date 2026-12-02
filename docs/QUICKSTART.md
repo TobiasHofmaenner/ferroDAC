@@ -63,6 +63,11 @@ In the **Project** menu choose **＋ Project** and pick a folder. The project
 folder collects what belongs to an experiment: its recordings, notes, photos and
 tags. You can record without a project; a project is what you archive and share.
 
+A new project opens a **campaign**: it remembers from when its measurements run. When
+the experiment is over, end the campaign (right-click the project ▸ **Campaign…**, or
+**Project ▸ Campaign…**). Switching back to a finished campaign later lands the
+timeline on its data, however long ago that was.
+
 ## 5. Record
 
 - **● Record** in the toolbar starts a recording; the same button becomes
@@ -99,6 +104,55 @@ charts, and the pencil edits a tag's label, comment, type, severity and colour.
 
 **📄 Docs** opens the project's Markdown notes. Plots of a recording can be
 exported straight into a document, so the lab book and the data stay together.
+
+## 8. Procedures: measurements that write the report
+
+A procedure is a short Python file that waits for a tag or a condition in your data,
+works out a result, renders a chart and writes a paragraph under a heading of the
+project's README. The pump-down time is built in:
+
+1. **View ▸ Procedures**, then **＋ Add procedure…** ▸ *Pump-down time* ▸ **Add**.
+   Say yes to "Trust and run this procedure?" if you trust the file.
+2. In **Sources**, open the pressure gauge's routing menu and route it into
+   *Pump-down time · Chamber pressure*. The card's badge now reads **1/1 routed**.
+3. Switch the card **on** ("runs on this machine").
+4. When the pumps start, set a tag of type *pumpdown* (**＋ Tag**, the type list
+   names the procedure), or right-click the chart at that moment ▸ **Procedures ▸
+   Pump-down time**, or use the card's **▶ Run at…**.
+
+Once the pressure is below the threshold, the README gets a *Pumpdown* section with
+the time and the chart, and the result is filed as a tag. **⚙** sets the threshold,
+the heading and the watch window; **Build report** runs every trigger over the
+campaign that has no finished run yet (new, failed or interrupted ones) and lists
+the rest as skipped — use the card's **Run over window…** to recompute everything,
+for example after changing ⚙ params. The full guide: [procedures.md](procedures.md).
+
+## 9. Samples
+
+A **sample** is the physical thing you measure: a wafer, a die, a chip in the
+cryostat. Samples are a lab-wide catalog, the same under every project. Add one with
+**＋ Add sample…** in the **Samples** section of the Workspace tree; double-click a
+sample to edit its name, description, the samples it came from (a die from its
+wafer) and free fields such as a lot number.
+
+The **Sample:** chooser at the top of the Events dock says which sample is mounted
+*now*. Choosing one drops a `sample` span tag at the current time and ends the
+previous one; **none** ends it. Every tag made while a span is open (by you, a
+device or a procedure) carries that sample, and a tag placed in the past gets the
+sample whose span covered that time. The Workspace tree marks the current sample,
+and right-clicking a sample there can make it current too. The current sample is
+**per machine**: on a shared hub every setup mounts its own, so choosing a sample
+here never ends the span another setup opened (their spans still show on the
+charts, and still filter, as lab data).
+
+To look at one sample's tags, open **Filters** in the Events dock, set *Group by*
+to **Sample** and untick the others; **No sample** is the group of tags made with
+nothing mounted.
+
+**Forgot to switch?** The span is an ordinary tag on the charts: drag its start
+(or, once it has ended, either edge of the band) to when you really swapped the
+sample. Tags made from then on follow the corrected span; tags already made keep
+the sample they were given.
 
 ## Connecting to the lab hub
 

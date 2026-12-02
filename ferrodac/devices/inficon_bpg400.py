@@ -50,7 +50,8 @@ from ..core.device import (
     SinkKind,
     Source,
 )
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
+from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
+                                   probe_claimed)
 from ..core.serial_connect import posix_exclusive_kwargs
 from ..core.tag import ORIGIN_DEVICE, Marker, color_for
 from .uncertainty_specs import gauge_uncertainty
@@ -434,7 +435,7 @@ class BPG400Device(BaseDevice):
         )
         self._firmware = info.firmware
         self._gauge: Optional[BPG400] = None
-        self._claimed = False                   # this device holds its port in the arbiter
+        self._port_claim = PortClaim(info.port)   # held while connected (arbiter contract)
         self._frame: Optional[Frame] = None
         self._frame_at = -math.inf
         self._prev: Optional[Frame] = None      # last frame, for tag transitions
@@ -454,12 +455,11 @@ class BPG400Device(BaseDevice):
             due = [p for p in ports if p not in cls._active_ports
                    and (p not in cls._cache or now >= cls._cache[p].retry_at)]
         for port in due:
-            if not cls._claim(port):                      # a device took it meanwhile
+            # slow work outside the lock, under a claim re-checked at this moment: a
+            # device that took the port meanwhile, or a probe of another driver, wins
+            ran, verdict = probe_claimed(port, listen, who=cls.driver)
+            if not ran or verdict is None:
                 continue
-            try:
-                verdict = listen(port)                    # slow work outside the lock
-            finally:
-                cls._release(port)
             if verdict.info is not None:
                 pinfo = ports[port]
                 verdict.info.usb_serial = getattr(pinfo, "serial_number", None) or ""
@@ -476,41 +476,24 @@ class BPG400Device(BaseDevice):
                      if v.kind == "gauge" and v.info is not None and p not in cls._active_ports]
         return [cls(info) for info in infos]
 
-    @classmethod
-    def _claim(cls, port: str) -> bool:
-        with cls._cls_lock:
-            if port in cls._active_ports:
-                return False
-            cls._active_ports.add(port)
-            return True
-
-    @classmethod
-    def _release(cls, port: str) -> None:
-        with cls._cls_lock:
-            cls._active_ports.discard(port)
-
     # -- lifecycle ---------------------------------------------------------------------
     def _connect(self) -> None:
         if not HAVE_SERIAL:
             raise RuntimeError("pyserial not available")
         self._drop_link(None)                             # reconnect without a leak
-        if not self._claimed:
-            deadline = time.monotonic() + CLAIM_WAIT_S
-            while not type(self)._claim(self._port):
-                if time.monotonic() >= deadline:
-                    raise OSError(f"{self._port} is in use")
-                time.sleep(0.05)
-            self._claimed = True
+        # claim before opening (waits for a discovery probe in flight, up to
+        # CLAIM_WAIT_S); kept while connected, released if the connect fails
+        self._port_claim.acquire(CLAIM_WAIT_S, should_stop=lambda: self._stop_requested)
         try:
             gauge = BPG400(_open_serial(self._port), self._info.sensor_type)
         except Exception:
-            self._unclaim()
+            self._port_claim.release()
             raise
         try:
             frame = gauge.latest(CONNECT_TIMEOUT_S)
         except Exception as exc:
             gauge.close()
-            self._unclaim()
+            self._port_claim.release()
             if isinstance(exc, NoFrame):
                 raise NoFrame(f"no data from the BPG400 on {self._port} "
                               "(gauge powered? RS232 TxD on pin 13?)") from exc
@@ -526,12 +509,7 @@ class BPG400Device(BaseDevice):
     def _disconnect(self) -> None:
         # Leave degas and the unit as they are: degas ends by itself after 3 minutes.
         self._drop_link(None)
-        self._unclaim()
-
-    def _unclaim(self) -> None:
-        if self._claimed:
-            self._claimed = False
-            type(self)._release(self._port)
+        self._port_claim.release()
 
     def _drop_link(self, msg: Optional[str]) -> None:
         if msg is not None:
@@ -557,7 +535,7 @@ class BPG400Device(BaseDevice):
         with self._guard():
             if self._gauge is not None:
                 return CheckResult(True, f"{self._summary(self._frame)} · {n} sources", n)
-            active = self._claimed
+            active = self._port_claim.held
             try:
                 self._connect()
             except Exception as exc:  # noqa: BLE001  # silent-ok: the failure IS the result, shown in the config GUI

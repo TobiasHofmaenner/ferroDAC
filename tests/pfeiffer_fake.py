@@ -218,17 +218,20 @@ class FakePort:
     Hands out ``fake`` (re-opened) when the host opens it at ``baud`` (``None``: any
     baud) and a ``MuteSerial`` at any other rate, the way a wrong baud rate leaves
     the host hearing nothing it can parse. ``opens`` logs every ``(port, baud)``
-    attempt; set ``fail = True`` to make opening raise, as for an unplugged port.
+    attempt; set ``fail = True`` to make opening raise, as for an unplugged port, or
+    to an exception instance to raise that (e.g. ``winserial_fake.access_denied``).
     """
 
     def __init__(self, fake: FakeLineSerial, baud: Optional[int] = None):
         self.fake = fake
         self.baud = baud
-        self.fail = False
+        self.fail: "bool | BaseException" = False
         self.opens: list = []
 
     def __call__(self, port: str, baud: int, timeout: float = 0.6):
         self.opens.append((port, baud))
+        if isinstance(self.fail, BaseException):
+            raise self.fail
         if self.fail:
             raise OSError(f"could not open port {port!r}")
         if self.baud is not None and baud != self.baud:

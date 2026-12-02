@@ -13,7 +13,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, cast
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
@@ -60,6 +60,7 @@ from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
 from ..core.tag import color_for as tag_color
+from ..core.tag import NO_SAMPLE
 
 
 # --------------------------------------------------------------------------- #
@@ -1302,7 +1303,8 @@ class SourcesPanel(QWidget):
 
     def _signature(self):
         """Structural identity of every card this panel would build — keys, labels,
-        routing, online state, and the sink set that drives the route menu — but NOT
+        routing, online state, and the sink set (with its names: a renamed procedure
+        instance renames its sinks) that drives the route menu — but NOT
         live values (those update via update_live). A device flapping a sink-VALUE
         readback fires the global active_changed → ports_changed every ~2 s; this
         signature stays identical, so the panel doesn't churn its cards."""
@@ -1311,7 +1313,7 @@ class SourcesPanel(QWidget):
                 tuple((p.key, p.name, p.origin, p.online, p.dtype, p.unit, p.kind,
                        getattr(p, "proc_id", ""), tuple(sorted(d.routed(p.key))))
                       for p in d.visible_source_ports()),
-                tuple((s.key, s.unit, tuple(sorted(s.accepts)), s.online)
+                tuple((s.key, s.name, s.unit, tuple(sorted(s.accepts)), s.online)
                       for s in d.sink_ports()))
 
     def _rebuild(self):
@@ -1512,7 +1514,8 @@ class SinksPanel(QWidget):
         self._last_sig = sig
         clear_layout(self._layout)
         self._cards = {}
-        ports = self.dashboard.sink_ports()
+        # procedure sinks live on their instance's card in the Procedures dock (§18.4)
+        ports = [p for p in self.dashboard.sink_ports() if p.kind != "procedure"]
         if self._hide_offline.isChecked():
             ports = [p for p in ports if getattr(p, "online", True)]
         for port in ports:
@@ -1605,7 +1608,8 @@ class _MarkerDialog(QDialog):
     until the user picks one; "Auto" makes it follow again."""
 
     def __init__(self, label="", comment="", parent=None, *, kind=TAG,
-                 severity="info", color=None, kinds=(), lock_kind=False):
+                 severity="info", color=None, kinds=(), lock_kind=False,
+                 proc_kinds=()):
         super().__init__(parent)
         self.setWindowTitle("Tag")
         self.setMinimumWidth(380)
@@ -1622,6 +1626,12 @@ class _MarkerDialog(QDialog):
             if k and k not in opts and (lock_kind or k not in (RECORDING, MEDIA)):
                 opts.append(k)
         self._kind.addItems(opts)
+        # the trigger kinds of enabled procedures, labelled with their names (§18.4):
+        # the item's text names the procedure, its data is the kind itself
+        if not lock_kind:
+            for k, names in proc_kinds:
+                if k and k not in (RECORDING, MEDIA):
+                    self._kind.addItem(f"{k}  ▶ {names}", k)
         self._kind.setCurrentText(kind)
         self._kind.setEnabled(not lock_kind)
         self._kind.setToolTip("Event type: pick one or type a new one.\n"
@@ -1688,7 +1698,10 @@ class _MarkerDialog(QDialog):
         self._paint()
 
     def kind(self) -> str:
-        return self._kind.currentText().strip() or TAG
+        text = self._kind.currentText()
+        idx = self._kind.findText(text)
+        data = self._kind.itemData(idx) if idx >= 0 else None
+        return str(data) if data else (text.strip() or TAG)
 
     def severity(self) -> str:
         return self._sev.currentText()
@@ -1777,7 +1790,8 @@ class EventsPanel(QWidget):
         super().__init__(parent)
         self.markers = markers
         self.clock = clock
-        self._names_provider = names_provider           # () -> {origin_id: device name}
+        self._names_provider = names_provider           # (axis) -> {value: display name}
+        self.procedure_kinds = lambda: []               # () -> [(kind, procedure names)]
         self._filters = None                            # the Filters group, built on demand
         self._filter_axis = "label"                     # the GROUP_AXES key it lists
         self._filter_sig = None                         # what its rows render
@@ -1867,7 +1881,7 @@ class EventsPanel(QWidget):
         self._dirty = False
         in_lens = self.markers.visible(include_hidden=True)     # the lens, by time
         show_hidden = self._hidden_btn.isChecked()
-        names = self._names()
+        names = self._names("device")
         q = self._search.text().strip().lower()
         ms = [m for m in in_lens
               if (show_hidden or self.markers.hidden_reason(m) is None)
@@ -1931,8 +1945,22 @@ class EventsPanel(QWidget):
                             else f"Events  ({len(ms)})")
 
     # -- the Filters section ---------------------------------------------------
-    def _names(self) -> dict:
-        return self._names_provider() if self._names_provider is not None else {}
+    def _names(self, axis: str = "device") -> dict:
+        """{value: display name} for one group axis (device ids -> device names,
+        sample ids -> sample names), from the app's ``names_provider(axis)``."""
+        return self._names_provider(axis) if self._names_provider is not None else {}
+
+    def refresh_names(self) -> None:
+        """The names behind an axis changed (a sample renamed, added or deleted):
+        re-sync, so the Filters rows show the new names."""
+        self._refresh()
+
+    def set_sample_chooser(self, widget) -> None:
+        """Put the current-sample chooser (ui.samples.SampleChooser) under the
+        panel's header row (DESIGN §18.2)."""
+        lay = self.layout()
+        if isinstance(lay, QVBoxLayout):
+            lay.insertWidget(1, widget)
 
     @staticmethod
     def _matches(m, q: str, names: dict) -> bool:
@@ -1948,6 +1976,8 @@ class EventsPanel(QWidget):
             return names.get(value) or value or "(unknown device)"
         if axis == "label" and not value:
             return "(no label)"
+        if axis == "sample":
+            return "No sample" if value == NO_SAMPLE else (names.get(value) or value)
         return value
 
     def _sync_filters(self, in_lens, names):
@@ -1992,10 +2022,12 @@ class EventsPanel(QWidget):
             fl.addWidget(self._unhide_btn, 0, Qt.AlignmentFlag.AlignLeft)
             grp.set_widgets([host])
         axis = self._filter_axis
+        if axis != "device":                    # names per axis (sample ids -> names)
+            names = self._names(axis)
         counts = self.markers.group_counts(axis, in_lens)
         rows = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
         sig = (axis, tuple(rows),
-               tuple(sorted(names.items())) if axis == "device" else ())
+               tuple(sorted(names.items())) if axis in ("device", "sample") else ())
         if sig != self._filter_sig:
             self._filter_sig = sig
             while self._filter_list.count():
@@ -2252,7 +2284,7 @@ class EventsPanel(QWidget):
             axis_title = (dict(GROUP_AXES).get(axis) or axis).lower()
             eye.setText("⊘")
             eye.setToolTip(f"Hidden with the {axis_title} group "
-                           f"“{self._group_title(axis, value, self._names())}”."
+                           f"“{self._group_title(axis, value, self._names(axis))}”."
                            "\nClick to show that group again.")
             eye.clicked.connect(
                 lambda _=False, k=hidden: self.markers.set_group_hidden(k, False))
@@ -2318,7 +2350,8 @@ class EventsPanel(QWidget):
             return
         dlg = _MarkerDialog(m.label, m.comment, self, kind=m.kind,
                             severity=m.severity, color=m.color, kinds=self._kinds(),
-                            lock_kind=m.kind in (RECORDING, MEDIA))
+                            lock_kind=m.kind in (RECORDING, MEDIA),
+                            proc_kinds=self.procedure_kinds())
         if dlg.exec():
             f = dlg.fields()
             self.markers.update(mid, label=f["label"] or m.label, comment=f["comment"],
@@ -2335,7 +2368,6 @@ class EventsPanel(QWidget):
         m = self.markers.get(mid)
         if m is None:
             return None
-        names = self._names()
         in_lens = self.markers.visible(include_hidden=True)
         keys = group_keys(m)
         menu = QMenu(self)
@@ -2348,7 +2380,7 @@ class EventsPanel(QWidget):
             hidden = self.markers.is_group_hidden(key)
             act = menu.addAction(
                 f"{'Show' if hidden else 'Hide'} all with {title.lower()} "
-                f"“{self._group_title(axis, value, names)}”  ({n})")
+                f"“{self._group_title(axis, value, self._names(axis))}”  ({n})")
             if act is not None:
                 act.triggered.connect(
                     lambda _=False, k=key, h=hidden: self.markers.set_group_hidden(k, not h))
@@ -2999,6 +3031,16 @@ class ProjectActions:
     edit: Callable = field(default=lambda *a: None)            # (verb, payload) dispatcher
     label_for: Callable = field(default=lambda key: key)       # (key) -> device-qualified
     #                                                            channel label (live+historic)
+    procedure_rows: Callable = field(default=lambda: [])       # () -> [(text, payload, tip)]
+    add_procedure: Callable = field(default=lambda *a: None)   # the Add procedure dialog
+    # samples (DESIGN §18.2): the lab-wide catalog, shown under every project
+    sample_store: Callable = field(default=lambda: None)       # () -> SampleStore | None
+    current_sample: Callable = field(default=lambda: None)     # () -> sample id mounted now
+    add_sample: Callable = field(default=lambda *a: None)      # () new sample dialog
+    edit_sample: Callable = field(default=lambda *a: None)     # (sid) edit dialog
+    set_current_sample: Callable = field(default=lambda *a: None)    # (sid)
+    clear_current_sample: Callable = field(default=lambda *a: None)  # ()
+    remove_sample: Callable = field(default=lambda *a: None)   # (sid) confirms first
 
 
 class ProjectNavigator(QWidget):
@@ -3009,7 +3051,8 @@ class ProjectNavigator(QWidget):
     unchanged ProjectManager/Project model — it scans disk fresh on every refresh,
     keeping no mirrored index. Replaces the old Projects + Project Explorer panels."""
 
-    SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks")
+    SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks",
+                "Procedures", "Samples")
 
     def __init__(self, manager, actions=None, parent=None):
         super().__init__(parent)
@@ -3084,11 +3127,17 @@ class ProjectNavigator(QWidget):
             on = aid is not None and p.id == aid
             pit = QTreeWidgetItem(self._tree)
             badge = "☁ " if getattr(p, "is_hub", False) else ""
-            pit.setText(0, ("●  " if on else "○  ") + badge + p.name)
+            # the campaign span (WHEN this project's data was taken, DESIGN §8.3)
+            # sits on the row: a project opened years later says when it happened
+            span = getattr(p, "span_text", "")
+            pit.setText(0, ("●  " if on else "○  ") + badge + p.name
+                        + (f"   ·   {span}" if span else ""))
             pit.setData(0, Qt.UserRole, {"t": "project", "id": p.id})
             if on:
                 f = pit.font(0); f.setBold(True); pit.setFont(0, f)
             tip = p.description or ""
+            if span:
+                tip = (tip + "  ·  " if tip else "") + f"campaign {span}"
             if getattr(p, "is_hub", False):
                 tip = (tip + "  ·  " if tip else "") + "on the hub"
             if tip:
@@ -3107,6 +3156,9 @@ class ProjectNavigator(QWidget):
         self._section(pit, "Recordings", self._recording_rows(p))
         self._section(pit, "Docs", self._doc_rows(p))
         self._section(pit, "Bookmarks", self._bookmark_rows(p))
+        rows = getattr(self.actions, "procedure_rows", None)
+        self._section(pit, "Procedures", list(rows() or []) if rows is not None else [])
+        self._section(pit, "Samples", self._sample_rows(p))
 
     def _section(self, pit, name, rows):
         sit = QTreeWidgetItem(pit)
@@ -3178,6 +3230,27 @@ class ProjectNavigator(QWidget):
             rows.append((name, {"t": "bookmark", "name": name, "t0": t0, "t1": t1}, sub))
         return rows
 
+    def _sample_rows(self, _p):
+        """The lab-wide sample catalog (not per project): by name, the one mounted
+        now marked "(current)"; the tooltip has the description and the lineage."""
+        acts = self._acts()
+        store = acts.sample_store()
+        if store is None:
+            return []
+        from .samples import lineage_text
+        cur = acts.current_sample()
+        rows = []
+        for s in store.visible():
+            on = cur is not None and s.id == cur
+            text = ("● " if on else "") + (s.name or s.id[:8]) + ("  (current)" if on else "")
+            tip = "  ·  ".join(b for b in (s.description, lineage_text(store, s.id)) if b)
+            rows.append((text, {"t": "sample", "id": s.id, "current": on}, tip))
+        return rows
+
+    def _acts(self) -> ProjectActions:
+        """``self.actions``, typed: the checker sees QWidget.actions() there."""
+        return cast(ProjectActions, self.actions)
+
     # -- interaction: single click selects/switches, double click opens ------
     def _on_clicked(self, item, _col=0):
         pay = item.data(0, Qt.UserRole) or {}
@@ -3192,8 +3265,11 @@ class ProjectNavigator(QWidget):
 
     def _on_double_clicked(self, item, _col=0):
         pay = item.data(0, Qt.UserRole) or {}
-        if pay.get("t") in ("layout", "recording", "doc", "bookmark"):
+        if pay.get("t") in ("layout", "recording", "doc", "bookmark", "procedure"):
             QTimer.singleShot(0, lambda d=dict(pay): self._open_item(d))
+        elif pay.get("t") == "sample":                  # open = edit the sample
+            sid = pay.get("id")
+            QTimer.singleShot(0, lambda: self._acts().edit_sample(sid))
 
     def _open_item(self, pay):
         t = pay.get("t")
@@ -3207,6 +3283,10 @@ class ProjectNavigator(QWidget):
                 cb(pay["path"])
         elif t == "bookmark" and self.actions.jump_window and pay.get("t0") and pay.get("t1"):
             self.actions.jump_window(pay["t0"], pay["t1"])
+        elif t == "procedure":
+            edit = getattr(self.actions, "edit", None)
+            if edit is not None:
+                edit("open_procedure", dict(pay))
 
     def _actions_for(self, pay) -> list:
         """[(label, callback|None)] — the action/edit set for a node, used by BOTH the
@@ -3220,6 +3300,11 @@ class ProjectNavigator(QWidget):
             if p is None:
                 return out
             out.append(("✎ Rename", lambda d=dict(pay): e("rename_project", d)))
+            out.append(("🗓 Campaign…", lambda d=dict(pay): e("edit_span", d)))
+            t0, t1 = getattr(p, "span", (None, None))
+            jump = getattr(self.actions, "jump_window", None)
+            if t0 and t1 and jump is not None:                  # finished → land on it
+                out.append(("⌖ Jump to campaign", lambda a=t0, b=t1, j=jump: j(a, b)))
             if not getattr(p, "is_hub", False):
                 if self.actions.share is not None:
                     out.append(("☁ Share", (lambda pid=p.id: self.actions.share(pid))
@@ -3233,7 +3318,10 @@ class ProjectNavigator(QWidget):
             adders = {"Layouts": (self.actions.add_layout, "＋ Add layout"),
                       "Channels": (self.actions.curate, "✔ Curate…"),
                       "Docs": (self.actions.add_doc, "＋ Add doc…"),
-                      "Bookmarks": (self.actions.add_bookmark, "＋ Add bookmark")}
+                      "Bookmarks": (self.actions.add_bookmark, "＋ Add bookmark"),
+                      "Procedures": (getattr(self.actions, "add_procedure", None),
+                                     "＋ Add procedure…"),
+                      "Samples": (self._acts().add_sample, "＋ Add sample…")}
             cb, label = adders.get(pay.get("name"), (None, ""))
             if cb is not None:
                 out.append((label, lambda cb=cb: cb()))
@@ -3262,6 +3350,19 @@ class ProjectNavigator(QWidget):
             out.append(("✎ Rename", lambda d=dict(pay): e("rename_bookmark", d)))
             if self.actions.remove_bookmark:
                 out.append(("✕ Delete", lambda name=pay.get("name"): self.actions.remove_bookmark(name)))
+        elif t == "procedure":
+            out.append(("▶ Run at head", lambda d=dict(pay): e("run_procedure", d)))
+            out.append(("⏻ On / off", lambda d=dict(pay): e("toggle_procedure", d)))
+            out.append(("↗ Open file", lambda d=dict(pay): e("open_procedure", d)))
+            out.append(("✕ Remove", lambda d=dict(pay): e("remove_procedure", d)))
+        elif t == "sample":
+            sid, acts = pay.get("id"), self._acts()
+            if pay.get("current"):
+                out.append(("○ Unmount", lambda: acts.clear_current_sample()))
+            else:
+                out.append(("◉ Make current", lambda: acts.set_current_sample(sid)))
+            out.append(("✎ Edit…", lambda: acts.edit_sample(sid)))
+            out.append(("✕ Delete", lambda: acts.remove_sample(sid)))
         return out
 
     def _context_menu(self, pos):

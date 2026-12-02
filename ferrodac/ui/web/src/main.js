@@ -702,6 +702,55 @@ function applyTextToYText(ytext, newText) {
   }, "reload");
 }
 
+// -- procedure report blocks (DESIGN §18.4 "The doc write") -----------------
+// A procedure run upserts its block INSIDE an open editor instead of writing the
+// file under it: Qt asks for the current text, upserts its block, and hands the
+// result back here. Collaborating, it lands as one minimal-diff Yjs transaction (so
+// it rides the CRDT to every peer); solo, as one editor change saved at once (so the
+// editor's next autosave cannot overwrite it). Both return the text that results.
+function applyTextToEditor(newText) {
+  if (!editor) { setEditorText(newText); return; }
+  const old = editor.state.doc.toString();
+  if (old === newText) return;
+  const m = Math.min(old.length, newText.length);
+  let s = 0;
+  while (s < m && old[s] === newText[s]) s++;
+  let e = 0;
+  while (e < m - s && old[old.length - 1 - e] === newText[newText.length - 1 - e]) e++;
+  editor.dispatch({ changes: { from: s, to: old.length - e,
+                               insert: newText.slice(s, newText.length - e) } });
+}
+
+// A collaborating view that has not received the room's state yet holds an EMPTY
+// Y.Doc: reading it would hand Python "" and writing into it would merge a second
+// copy of the document into the shared CRDT. Both calls answer this sentinel then,
+// and applyText leaves the ytext untouched; the doc write service asks again later.
+const NOT_READY = { notReady: true };
+
+function collabNotReady() {
+  return collabActive && (!collabReady || !ydoc);
+}
+
+function currentText() {
+  if (collabNotReady()) return NOT_READY;
+  if (collabActive) return ydoc.getText("md").toString();
+  return text();
+}
+
+function applyText(newText) {
+  if (collabNotReady()) return NOT_READY;
+  if (collabActive) {
+    applyTextToYText(ydoc.getText("md"), newText);   // broadcast like any local edit
+    return currentText();
+  }
+  applyTextToEditor(newText);
+  renderPreview();
+  saveNow();                                        // the editor's own save, now
+  return currentText();
+}
+
+window.__ferrodac = { currentText, applyText };
+
 function setMode(m) {
   mode = m;
   document.body.dataset.mode = m;               // CSS shows/hides the panes

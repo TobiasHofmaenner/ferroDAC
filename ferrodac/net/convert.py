@@ -8,6 +8,7 @@ Reading keys on the device **instance_id**, so the agent supplies the uuid.
 from __future__ import annotations
 
 import numbers
+from typing import Any
 
 import numpy as np
 from google.protobuf import json_format
@@ -15,9 +16,13 @@ from ferrodac_contract.v1 import data_plane_pb2 as pb
 
 from ..core.device import DeviceDescriptor, Option, Param, Sink, SinkKind
 from ..core.reading import Reading
+from ..core.samples import Sample
 from ..core.tag import (Marker, ORIGIN_USER, ORIGIN_DEVICE, ORIGIN_PROCESSOR,
-                        ORIGIN_SYSTEM)
+                        ORIGIN_SYSTEM, ORIGIN_PROCEDURE, full_refs, split_refs)
 from ..core.trace import Trace
+
+# the generated module has no type stubs; new code reaches it through this alias
+_pb: Any = pb
 
 _DTYPE_TO_PROTO = {
     "float": pb.SCALAR, "bool": pb.BOOLEAN, "trace": pb.TRACE,
@@ -223,6 +228,7 @@ def reading_from_proto(m: pb.Reading, origin: str = "hub") -> Reading:
 _ORIGIN_TO_PROTO = {
     ORIGIN_USER: pb.TAG_ORIGIN_USER, ORIGIN_DEVICE: pb.TAG_ORIGIN_DEVICE,
     ORIGIN_PROCESSOR: pb.TAG_ORIGIN_PROCESSOR, ORIGIN_SYSTEM: pb.TAG_ORIGIN_SYSTEM,
+    ORIGIN_PROCEDURE: _pb.TAG_ORIGIN_PROCEDURE,
 }
 _ORIGIN_FROM_PROTO = {v: k for k, v in _ORIGIN_TO_PROTO.items()}
 _SEVERITY_TO_PROTO = {
@@ -245,7 +251,10 @@ def tag_to_proto(m: Marker) -> pb.Tag:
     # payload values go on the wire as strings (map<string,string>)
     for k, v in (m.payload or {}).items():
         t.payload[str(k)] = v if isinstance(v, str) else str(v)
+    # membership (DESIGN §18.2): `projects` for old peers, and the FULL typed list
+    # (project: refs first, then sample:/procedure:) under `refs`
     t.projects.extend(m.projects or [])
+    t.refs.extend(full_refs(m))
     return t
 
 
@@ -259,7 +268,10 @@ def tag_from_proto(t: pb.Tag) -> Marker:
         origin_id=t.origin_id, scope=t.scope or "global",
         severity=_SEVERITY_FROM_PROTO.get(t.severity, "info"),
         payload=dict(t.payload), projects=list(t.projects),
-        version=int(t.version), deleted=bool(t.deleted))
+        version=int(t.version), deleted=bool(t.deleted),
+        # `projects` is authoritative for the project dimension (an old peer edits
+        # only it); `refs` contributes everything else
+        refs=split_refs(list(t.refs))[1])
 
 
 # --- project (shared experiment index, §8.1) -------------------------------- #
@@ -276,3 +288,23 @@ def project_from_proto(p: pb.Project) -> dict:
     rec.setdefault("version", int(p.version) or 1)   # guarantee the keys the
     rec["deleted"] = bool(p.deleted)             # client's LWW/materialise needs
     return rec
+
+
+# --- sample (lab-wide catalog, §18.2) ---------------------------------------- #
+def sample_to_proto(s: Sample) -> Any:
+    """A Sample as a wire ``pb.Sample`` (fields: str -> str)."""
+    w = _pb.Sample(id=s.id, name=s.name or "", description=s.description or "",
+                   created=s.created or "", modified=s.modified or "",
+                   origin_id=s.origin_id or "", version=int(s.version),
+                   deleted=bool(s.deleted))
+    w.parents.extend(str(p) for p in (s.parents or []))
+    for k, v in (s.fields or {}).items():
+        w.fields[str(k)] = v if isinstance(v, str) else str(v)
+    return w
+
+
+def sample_from_proto(w: Any) -> Sample:
+    return Sample(id=w.id, name=w.name, description=w.description,
+                  parents=list(w.parents), fields=dict(w.fields),
+                  created=w.created, modified=w.modified, origin_id=w.origin_id,
+                  version=int(w.version), deleted=bool(w.deleted))

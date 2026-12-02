@@ -95,6 +95,24 @@ def test_local_project_round_trips_through_hub():
     assert [(w["name"], w["t0"], w["t1"]) for w in back.windows()] == [("interesting", 5.0, 9.0)]
 
 
+def test_campaign_span_round_trips_through_hub():
+    """The campaign span (DESIGN §8.3) rides the record: a finished span comes back
+    exactly; an open one travels as span_t1 = 0 and lands as 'open' (None)."""
+    src = Project.create(os.path.join(tempfile.mkdtemp(), "exp"), "Campaign")
+    src.set_span(1700000000.0, 1700003600.0)
+    d = tempfile.mkdtemp()
+    hub = Hub(projects_dir=d)
+    hub.publish_project(json_format.ParseDict(src.to_record(), pb.Project()))
+    assert Project(os.path.join(d, src.id)).span == (1700000000.0, 1700003600.0)
+    src.set_span(1700000000.0)                                  # reopened
+    hub.publish_project(json_format.ParseDict(dict(src.to_record(), version=2), pb.Project()))
+    assert Project(os.path.join(d, src.id)).span == (1700000000.0, None)
+    # the hub reloads it from the folder with the span intact
+    again = Hub(projects_dir=d)
+    rec = again.project_snapshot()[0]
+    assert (rec.span_t0, rec.span_t1) == (1700000000.0, 0.0)
+
+
 def test_no_dir_is_in_memory_only():
     h = Hub()                                    # no projects_dir configured
     assert h.publish_project(_rec("x", "ram", version=1))

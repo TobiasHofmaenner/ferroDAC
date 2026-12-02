@@ -181,7 +181,8 @@ class FakePort:
     Hands out ``fake`` (re-opened) when the host opens it at ``baud`` / ``parity``
     (``None``: any) and a ``MuteSerial`` otherwise, the way a wrong line setting
     leaves the host hearing nothing it can parse. ``opens`` logs every
-    ``(port, baud, parity)``; set ``fail = True`` to make opening raise.
+    ``(port, baud, parity)``; set ``fail = True`` to make opening raise, or to an
+    exception instance to raise that (e.g. ``winserial_fake.access_denied``).
     """
 
     def __init__(self, fake: FakeModbusSerial, baud: Optional[int] = None,
@@ -189,11 +190,13 @@ class FakePort:
         self.fake = fake
         self.baud = baud
         self.parity = parity
-        self.fail = False
+        self.fail: "bool | BaseException" = False
         self.opens: list = []
 
     def __call__(self, port: str, baud: int, parity: str = "N", timeout: float = 0.6):
         self.opens.append((port, baud, parity))
+        if isinstance(self.fail, BaseException):
+            raise self.fail
         if self.fail:
             raise OSError(f"could not open port {port!r}")
         if (self.baud is not None and baud != self.baud) or \

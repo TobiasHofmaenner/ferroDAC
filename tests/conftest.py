@@ -1,5 +1,5 @@
 """Shared fixtures for control-surface verb tests, plus an autouse reset of the
-``errors.report`` counters.
+``errors.report`` counters and an autouse zero of the serial arbiter's close settle.
 
 `control_surface` builds ferrodac.ui.appcontrol.build_control_surface against a REAL
 offscreen MainWindow (built by the root conftest's make_window factory), so a
@@ -20,6 +20,17 @@ def _fresh_report_counts():
     Every test starts with the counters empty."""
     from ferrodac.core.errors import _reset_counts
     _reset_counts()
+    yield
+
+
+@pytest.fixture(autouse=True)
+def _no_serial_close_settle(monkeypatch):
+    """The serial arbiter keeps a closed port claimed CLOSE_SETTLE_S (0.1 s, real time)
+    before releasing it, after every probe and every device disconnect. The driver
+    tests probe and disconnect hundreds of times against fakes that need no settling:
+    zero it. Tests of the settle itself set it back."""
+    from ferrodac.core import serial_arbiter
+    monkeypatch.setattr(serial_arbiter, "CLOSE_SETTLE_S", 0.0)
     yield
 
 

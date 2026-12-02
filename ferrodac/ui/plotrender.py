@@ -42,15 +42,21 @@ class OffscreenPlotRender:
     """Off-screen copies of `panels`, drawn over [t0, t1] from a private timeline."""
 
     def __init__(self, dashboard, panels, t0: float, t1: float, *, resolver, reads,
-                 runner=None, gui_pump=None, parent=None):
+                 runner=None, gui_pump=None, parent=None, prebuilt: bool = False,
+                 sources=None):
+        """``prebuilt=True``: ``panels`` are bare charts the caller built on the GUI
+        thread for this render (a procedure's ``ctx.plot``, DESIGN §18.4) — they are
+        rendered as they are (no copy, no processors) and deleted by ``close()``.
+        ``sources`` (``() -> [keys]``) limits the private re-stream; the default is
+        the dashboard's own replay sources."""
         self._dashboard = dashboard
         self.window = (float(t0), float(t1))
-        self.procs = dashboard.processor_copies()
+        self.procs = {} if prebuilt else dashboard.processor_copies()
         self._failed: set = set()               # processor copies that raised (logged once)
         self.copies: list = []                  # [(original panel, off-screen copy)]
         for p in panels:
             try:
-                cp = dashboard.offscreen_copy(p, self.procs)
+                cp = p if prebuilt else dashboard.offscreen_copy(p, self.procs)
             except Exception:                    # noqa: BLE001 — one panel, not the export
                 log.warning("plot export: panel %s could not be copied", p.panel_id,
                             exc_info=True)
@@ -60,13 +66,14 @@ class OffscreenPlotRender:
             cp.setAttribute(Qt.WA_DontShowOnScreen, True)
             cp.setAttribute(Qt.WA_ShowWithoutActivating, True)
             size = p.size()                      # the on-screen aspect (height 0 keeps it)
-            ok = size.width() > 50 and size.height() > 50
+            ok = not prebuilt and size.width() > 50 and size.height() > 50
             cp.resize(size if ok else _FALLBACK_SIZE)
             cp.show()                            # lays the plot out; never on screen
             self.copies.append((p, cp))
         self.tc = TimeContext(width=max(1e-3, self.window[1] - self.window[0]))
         self.replay = ReplayController(
-            None, resolver, self.tc, sources=dashboard.replay_source_keys,
+            None, resolver, self.tc,
+            sources=sources if sources is not None else dashboard.replay_source_keys,
             on_reset=self._reset, reader=resolver, runner=runner, gui_pump=gui_pump,
             exclusive="plot-render")
         self.feed = ChartFeed(panels=self._panels, resolver=lambda: resolver,

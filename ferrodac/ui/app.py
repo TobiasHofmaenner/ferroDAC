@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import time
+from typing import Any
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
@@ -165,7 +166,8 @@ class MainWindow(QMainWindow):
         self._prefetch_redraw_pending = False   # coalesce prefetch-fill chart redraws
         self.time_context = None
         self.replay = None
-        self._plot_render = None           # the in-flight recording plot export (one)
+        self._plot_render = None           # the in-flight off-screen plot render (one)
+        self._render_queue: list = []      # renders waiting behind it (FIFO, §18.4)
         # historic-catalog resolve cache — must exist BEFORE the Dashboard is
         # constructed (its _rebuild_device_ports walks _historic_sources on a
         # store that already holds sources). A provenance edit marks it STALE
@@ -417,12 +419,9 @@ class MainWindow(QMainWindow):
         self._pending_share: dict = {}      # pid -> local path: push its history once the
         #                                     hub provisions a repo (git_remote arrives)
         # tags are GLOBAL — autosaved to tags.json on any change (own debounce)
-        self._tags_clean_load = False      # tags.json parsed cleanly at startup → the
-        #                                    session's first save backs it up to .bak
-        self._tags_backed_up = False       # that once-per-session .bak copy is done
+        self._tags_file = None             # DurableJson for tags.json (made on first use:
+        #                                    .bak after a clean load, quarantine, fsync)
         self._tags_save_warned = False     # a failed save logs once per session
-        self._tags_save_blocked = False    # unreadable tags.json could not be moved
-        #                                    aside → never save over it this session
         self._tags_problem = None          # the load problem reported to the user
         self._tag_save_timer = QTimer(self)
         self._tag_save_timer.setSingleShot(True)
@@ -527,6 +526,8 @@ class MainWindow(QMainWindow):
         self.navigator_dock.setWidget(self.navigator)
         self.navigator_dock.setMinimumWidth(240)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.navigator_dock)
+        self._setup_procedures()             # §18.4: before any layout restore
+        self._setup_sample_ui()        # the chooser, navigator Samples, filter names
 
         # transport player: control the shared replay head from the main window
         # (without opening the Timeline). The app owns the clock heartbeat below
@@ -586,6 +587,9 @@ class MainWindow(QMainWindow):
         self._setup_control_api()
         if self._restore_last:
             self._init_session_persistence()    # restores markers, then recovers
+            # the clock starts LIVE (sessions do not persist it): a finished campaign
+            # as the last-active project lands on its data instead (DESIGN §8.3)
+            self._land_on_campaign(self._project_mgr.active)
 
     def _build_menus(self):
         filemenu = self.menuBar().addMenu("&File")
@@ -605,6 +609,7 @@ class MainWindow(QMainWindow):
         projmenu.addAction("Checkpoint…", self._checkpoint)
         projmenu.addAction("History…", self._open_history)
         projmenu.addAction("Git identity…", self._set_git_identity)
+        projmenu.addAction("Campaign…", self._edit_campaign)   # the span (DESIGN §8.3)
 
         view = self.menuBar().addMenu("&View")
         view.addAction(self.navigator_dock.toggleViewAction())
@@ -613,6 +618,8 @@ class MainWindow(QMainWindow):
         view.addAction(self.sinks_dock.toggleViewAction())
         view.addAction(self.events_dock.toggleViewAction())
         view.addAction(self.requests_dock.toggleViewAction())
+        if getattr(self, "procedures_dock", None) is not None:
+            view.addAction(self.procedures_dock.toggleViewAction())
         view.addAction(self.docs_dock.toggleViewAction())
         if getattr(self, "player_dock", None) is not None:
             view.addAction(self.player_dock.toggleViewAction())
@@ -720,6 +727,7 @@ class MainWindow(QMainWindow):
         # scrub-to-preview backfill: a hub-only instant pulls its segment (§9.3 ph3)
         self._timeline_win.set_video_backfill(self.hub.video_backfill)
         self._timeline_win.set_pin_handler(self._pin_window)   # §12.1 pin-to-local
+        self._timeline_win.set_campaign(self._campaign())      # §8.3 the span band
         self._timeline_win.show()
         self._timeline_win.raise_()
         self._timeline_win.activateWindow()
@@ -779,6 +787,9 @@ class MainWindow(QMainWindow):
         """Open `path` in the user's CONFIGURED editor command (e.g.
         ``konsole -e nvim {file}``) — run directly, no OS app-chooser. Falls back to
         the OS default when no command is set."""
+        if path.lower().endswith((".py", ".pyw")):     # never the OS "open" verb:
+            self._open_code_file(path)                 # Windows would RUN the file
+            return
         cmd = app_settings().value("editor/command", "", type=str) or ""
         if cmd.strip():
             import subprocess
@@ -788,6 +799,56 @@ class MainWindow(QMainWindow):
             except Exception as exc:                   # noqa: BLE001
                 self.statusBar().showMessage(f"Editor command failed: {exc}", 7000)
         self._reveal_path(path)                        # OS default (the .md handler)
+
+    @staticmethod
+    def _code_editor_argvs(path: str, cmd: str, env=None, platform=None,
+                           which=shutil.which) -> list:
+        """The editors to try, in order, for a code file (a procedure ``.py``): the
+        configured editor command, then a plain text editor — notepad.exe on
+        Windows, ``open -t`` on macOS, else $VISUAL / $EDITOR, then xdg-open (which
+        maps text/x-python to a text editor). Never the OS "open" verb for the file
+        itself: on Windows that RUNS a .py with the system Python, outside the
+        per-file trust gate."""
+        import shlex
+        import sys
+        env = os.environ if env is None else env
+        platform = sys.platform if platform is None else platform
+        out = []
+        if cmd.strip():
+            out.append(_editor_args(cmd, path))
+        if platform == "win32":
+            out.append(["notepad.exe", path])
+        elif platform == "darwin":
+            out.append(["open", "-t", path])
+        else:
+            for var in ("VISUAL", "EDITOR"):
+                ed = (env.get(var) or "").strip()
+                if ed:
+                    try:
+                        out.append(shlex.split(ed) + [path])
+                    except ValueError:         # silent-ok: an unparsable $EDITOR
+                        continue               # is skipped; the next one is tried
+            if which("xdg-open"):
+                out.append(["xdg-open", path])
+        return [a for a in out if a]
+
+    def _open_code_file(self, path: str) -> None:
+        """Open a code file in an editor (see ``_code_editor_argvs``); when none
+        starts, show its folder and say how to set an editor command."""
+        import subprocess
+        cmd = str(app_settings().value("editor/command", "", type=str) or "")
+        for argv in self._code_editor_argvs(path, cmd):
+            try:
+                subprocess.Popen(argv, start_new_session=True)
+                return
+            except (OSError, ValueError) as exc:
+                logging.getLogger("ferrodac").info("editor %s did not start: %s",
+                                                   argv[0], exc)
+        self._reveal_path(os.path.dirname(path))
+        self.statusBar().showMessage(
+            f"No editor started for {os.path.basename(path)} — its folder is shown. "
+            "Set an editor command (the ⚙ beside ↗ Open externally in the Docs "
+            "view) to open procedure files directly.", 12000)
 
     def _configure_editor(self) -> None:
         s = app_settings()
@@ -1087,7 +1148,8 @@ class MainWindow(QMainWindow):
             self.hub.connect_to_hub(addr, agent, viewer)
 
     def _add_tag(self):
-        dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds())
+        dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds(),
+                            proc_kinds=self._procedure_trigger_kinds())
         if dlg.exec():
             f = dlg.fields()
             self.dashboard.markers.add(time.time(), label=f["label"], comment=f["comment"],
@@ -1313,6 +1375,7 @@ class MainWindow(QMainWindow):
         self._apply_tag_lens()
         self._apply_source_lens()                         # the project's channel lens
         self._load_global_tags()
+        self._setup_samples()
         self._load_tag_view()
         self._update_project_title()
 
@@ -1632,6 +1695,17 @@ class MainWindow(QMainWindow):
     def _global_tags_path(self) -> str:
         return os.path.join(self._app_dir(), "tags.json")
 
+    def _tags_durable(self):
+        """The tags.json file helper (core.recordkind.DurableJson), for the current
+        app dir; it carries the session's clean-load / .bak / save-blocked state."""
+        from ..core.recordkind import DurableJson
+        path = self._global_tags_path()
+        f = self._tags_file
+        if f is None or f.path != path:
+            f = self._tags_file = DurableJson(path, label="Tag catalog", noun="tag",
+                                              on_save_error=self._warn_tag_save)
+        return f
+
     def _load_global_tags(self) -> None:
         """Load tags.json into the catalog without ever losing it to a bad file.
 
@@ -1644,28 +1718,15 @@ class MainWindow(QMainWindow):
           taken and the user is told.
         * Clean: marks the load clean, so the session's first save backs the file
           up to ``tags.json.bak``.
+
+        The file handling is core.recordkind.DurableJson (DESIGN §18.2).
         """
         markers = self.dashboard.markers
-        path = self._global_tags_path()
-        if os.path.exists(path):
-            try:
-                with open(path, encoding="utf-8") as fh:
-                    n, bad = markers.from_list(json.load(fh))
-            except (OSError, ValueError, RecursionError) as exc:  # JSONDecodeError ⊂ ValueError
-                self._quarantine_global_tags(path, exc)
-                return
-            if bad:
-                try:
-                    copy = self._aside_path(path, "partial")
-                    shutil.copy2(path, copy)
-                    where = f"original copied to {os.path.basename(copy)}"
-                except OSError as exc:
-                    where = f"could not copy the original: {exc}"
-                self._report_tags_problem(
-                    f"Tag catalog {path}: {n} loaded, {len(bad)} unreadable kept "
-                    f"as-is ({where}).")
-            else:
-                self._tags_clean_load = True
+        _value, status = self._tags_durable().load(
+            lambda raw: (None, *markers.from_list(raw)))
+        if status.message:
+            self._report_tags_problem(status.message)
+        if status.state != "missing":
             return
         # one-time migration (no tags.json yet): lift markers embedded in a legacy
         # session / working layout into the global tag store.
@@ -1685,41 +1746,131 @@ class MainWindow(QMainWindow):
                     self._save_global_tags()
                     return
 
-    @staticmethod
-    def _aside_path(path: str, kind: str) -> str:
-        """``<path>.<kind>-<YYYYmmddTHHMMSS>``, suffixed -1, -2… if it exists, so
-        an earlier set-aside copy is never overwritten."""
-        base = f"{path}.{kind}-{time.strftime('%Y%m%dT%H%M%S')}"
-        out, i = base, 1
-        while os.path.exists(out):
-            out, i = f"{base}-{i}", i + 1
-        return out
+    # -- samples (DESIGN §18.2): <app dir>/samples.json, synced like tags ------
+    def _setup_samples(self) -> None:
+        """Load the sample catalog, save it (debounced) on every change, sync it
+        through the hub like tags, and stamp new tags with the sample whose span
+        covers their time (core.samples.current_sample_at)."""
+        import socket
 
-    def _quarantine_global_tags(self, path: str, err: Exception) -> None:
-        """An unreadable tags.json: move it aside (so no save can overwrite it),
-        restore the catalog from tags.json.bak if that parses, and report."""
-        aside = self._aside_path(path, "corrupt")
-        try:
-            os.replace(path, aside)
-            note = f"moved aside to {os.path.basename(aside)}"
-        except OSError as exc:
-            self._tags_save_blocked = True          # it stays at `path`: never save over it
-            note = (f"could not be moved aside ({exc}); tag autosave is off for "
-                    f"this session so it is not overwritten")
-        bak = path + ".bak"
-        if os.path.exists(bak):
-            try:
-                with open(bak, encoding="utf-8") as fh:
-                    n, bad = self.dashboard.markers.from_list(json.load(fh))
-                restored = f"Restored {n} tag(s) from {os.path.basename(bak)}"
-                if bad:
-                    restored += f" ({len(bad)} unreadable kept as-is)"
-            except (OSError, ValueError, RecursionError) as exc:
-                restored = f"The backup {os.path.basename(bak)} is unreadable too ({exc})"
-        else:
-            restored = f"No {os.path.basename(bak)} to restore from"
-        self._report_tags_problem(
-            f"Tag catalog {path} is unreadable ({err}); {note}. {restored}.")
+        from ..core.samples import SampleStore, current_sample_at, samples_path
+        store = SampleStore(samples_path(self._app_dir()),
+                            origin_id=f"ferrodac@{socket.gethostname()}",
+                            on_save_error=self._warn_sample_save)
+        status = store.load()                        # problems are logged by the store
+        self.samples = store
+        self._samples_problem = None                 # the load problem shown, if any
+        if status.message:                           # …and shown, like tags.json's
+            self._report_samples_problem(status.message)
+        self._sample_save_timer = QTimer(self)
+        self._sample_save_timer.setSingleShot(True)
+        self._sample_save_timer.setInterval(1000)
+        self._sample_save_timer.timeout.connect(self._save_samples)
+        store.add_listener(lambda _s, _local: self._sample_save_timer.start())
+        markers = self.dashboard.markers
+        origin = store.origin_id                     # the current sample is PER MACHINE
+        markers.set_sample_resolver(lambda t: current_sample_at(markers, t, origin))
+        self.hub.set_samples(store)
+
+    def _save_samples(self) -> None:
+        store = getattr(self, "samples", None)
+        if store is not None:
+            store.save()
+
+    def _report_samples_problem(self, msg: str) -> None:
+        """A samples.json load problem (quarantined / partly read / restored from
+        .bak): kept in ``_samples_problem`` and shown in a non-modal box on the next
+        event-loop turn, like a tags.json problem. The store already logged it."""
+        self._samples_problem = msg
+        QTimer.singleShot(0, self._show_samples_problem)
+
+    def _show_samples_problem(self) -> None:
+        box = QMessageBox(QMessageBox.Icon.Warning, "Sample catalog",
+                          self._samples_problem or "",
+                          QMessageBox.StandardButton.Ok, self)
+        box.setModal(False)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        box.show()
+
+    def _setup_sample_ui(self) -> None:
+        """The sample UI (DESIGN §18.2): the "Sample:" chooser in the Events dock,
+        the navigator's Samples section and its verbs, and the Events filter's
+        sample names. Runs once the navigator exists. A deleted sample mounted on
+        this machine is unmounted (its span closed; see _on_sample_record)."""
+        from .samples import SampleChooser
+        store = self.samples
+        self._sample_ui_timer = QTimer(self)          # coalesce a burst (a hub snapshot)
+        self._sample_ui_timer.setSingleShot(True)
+        self._sample_ui_timer.setInterval(50)
+        self._sample_ui_timer.timeout.connect(self._on_samples_changed_ui)
+        store.add_listener(self._on_sample_record)    # before the chooser's listener
+        self.sample_chooser = SampleChooser(
+            store, self.dashboard.markers,
+            on_current_changed=lambda _sid: self._sample_ui_timer.start())
+        self.events_panel.set_sample_chooser(self.sample_chooser)
+        from typing import cast
+        a = cast(ProjectActions, self.navigator.actions)
+        a.sample_store = lambda: getattr(self, "samples", None)
+        a.current_sample = self.current_sample
+        a.add_sample = self._add_sample
+        a.edit_sample = lambda sid: self._navigator_edit("edit_sample", {"id": sid})
+        a.remove_sample = lambda sid: self._navigator_edit("remove_sample", {"id": sid})
+        a.set_current_sample = self.set_current_sample
+        a.clear_current_sample = lambda: self.set_current_sample(None)
+        self.navigator.refresh()
+
+    def _on_sample_record(self, s, local: bool) -> None:
+        """Every sample change (local or a peer's): unmount a deleted sample that
+        THIS machine has mounted, then refresh the sample views (coalesced).
+
+        Only this machine's own span is ever closed (spans are per machine), so
+        each span has one writer and no two machines race to close it with their
+        own t_end. A peer's tombstone closes a legacy span (one with no origin_id,
+        shared by every machine) only on the machine that deleted the sample:
+        the others receive that edit through tag sync."""
+        if s.deleted:
+            from ..core.samples import close_current, current_span_at
+            from ..core.tag import REF_SAMPLE, ref_ids
+            markers = self.dashboard.markers
+            origin = self.samples.origin_id
+            now = time.time()
+            span = current_span_at(markers, now, origin)
+            if (span is not None and s.id in ref_ids(span, REF_SAMPLE)
+                    and (local or span.origin_id == origin)):
+                close_current(markers, now, origin)
+        timer = getattr(self, "_sample_ui_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _on_samples_changed_ui(self) -> None:
+        self._refresh_explorer()
+        self.events_panel.refresh_names()
+
+    def current_sample(self) -> "str | None":
+        """The sample mounted now ON THIS MACHINE (from its ``sample`` span tags;
+        a peer's spans are data, not this setup's mount), or None."""
+        from ..core.samples import current_sample_at
+        store = getattr(self, "samples", None)
+        origin = store.origin_id if store is not None else None
+        return current_sample_at(self.dashboard.markers, time.time(), origin)
+
+    def set_current_sample(self, sid: "str | None") -> "str | None":
+        """Mount ``sid`` now (None = unmount): opens/closes the ``sample`` span
+        tags. Returns the new span tag's id, or None. ValueError for a sample
+        that is not live."""
+        from .samples import set_current
+        tag = set_current(self.dashboard.markers, self.samples, sid)
+        chooser = getattr(self, "sample_chooser", None)
+        if chooser is not None:
+            chooser.refresh()
+        return tag
+
+    def _add_sample(self) -> None:
+        from .samples import SampleDialog
+        dlg = SampleDialog(self.samples, None, self)
+        if dlg.exec() and dlg.sample_id:
+            self.statusBar().showMessage(
+                f"Sample “{self.samples.name_of(dlg.sample_id)}” added", 4000)
 
     def _report_tags_problem(self, msg: str) -> None:
         """Record a tag-catalog load problem (``_tags_problem``), log it as a
@@ -1746,33 +1897,24 @@ class MainWindow(QMainWindow):
         load first copies the existing tags.json to tags.json.bak. Each failure
         is shown in the status bar; it is logged as a warning (with the
         traceback) once per session."""
-        if self._tags_save_blocked:
-            return
-        path = self._global_tags_path()
-        if self._tags_clean_load and not self._tags_backed_up:
-            self._tags_backed_up = True
-            try:
-                if os.path.exists(path):
-                    shutil.copy2(path, path + ".bak")
-            except Exception:                        # noqa: BLE001
-                self._warn_tag_save(path)
-        try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp = path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(self.dashboard.markers.to_list(), fh)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(tmp, path)                    # atomic
-        except Exception:                            # noqa: BLE001
-            self._warn_tag_save(path)
+        self._tags_durable().save(self.dashboard.markers.to_list())
 
     # -- the tag view: hidden tags / groups + the 'All projects' lens ----------
     def _tag_view_path(self) -> str:
         return os.path.join(self._app_dir(), "tag_view.json")
 
-    def _tag_device_names(self) -> dict:
-        """origin_id → device name, for the Events list's device filter and search."""
+    def _tag_device_names(self, axis: str = "device") -> dict:
+        """{value: display name} for one Events filter axis: origin_id → device
+        name (the device filter and the search), sample id → sample name ("(deleted
+        sample)" / "(unknown sample)" for a dangling ref); other axes show values."""
+        if axis == "sample":
+            store = getattr(self, "samples", None)
+            if store is None:
+                return {}
+            return {sid: store.name_of(sid)
+                    for sid in self.dashboard.markers.sample_ids()}
+        if axis != "device":
+            return {}
         return {d.data_id: d.name for d in self.manager.active_devices()}
 
     def _load_tag_view(self) -> None:
@@ -1814,6 +1956,15 @@ class MainWindow(QMainWindow):
             logging.getLogger("ferrodac").warning(
                 "could not save the tag catalog to %s", path, exc_info=True)
 
+    def _warn_sample_save(self, path: str) -> None:
+        """A failed samples.json save (called inside DurableJson's except block):
+        visible in the status bar, logged with the traceback once per session."""
+        self.statusBar().showMessage("Sample catalog NOT saved — see the log", 10000)
+        if not getattr(self, "_samples_save_warned", False):
+            self._samples_save_warned = True
+            logging.getLogger("ferrodac").warning(
+                "could not save the sample catalog to %s", path, exc_info=True)
+
     def _migrate_legacy_session(self) -> None:
         """Carry an existing global session.json into the Default project's
         working layout, so upgrading users keep their dashboard (zero migration)."""
@@ -1827,8 +1978,80 @@ class MainWindow(QMainWindow):
 
     def _update_project_title(self) -> None:
         p = self._project_mgr.active
-        self.setWindowTitle(f"ferroDAC — {p.name}" if p else "ferroDAC")
+        title = "ferroDAC"
+        if p is not None:
+            title += f" — {p.name}"
+            if p.span_text:                     # WHEN this project's data was taken (§8.3)
+                title += f"  ·  {p.span_text}"
+        self.setWindowTitle(title)
         self._refresh_explorer()
+        self._push_campaign()
+        if getattr(self, "procedures", None) is not None:
+            self.procedures.refresh_project()       # the span bounds the watch windows
+
+    # -- campaign span (DESIGN §8.3) ------------------------------------------
+    def _campaign(self, p=None):
+        """``(t0, t1 | None, name)`` of a project's campaign span (the active one by
+        default), or None when it has none (a project from before the field)."""
+        p = p if p is not None else self._project_mgr.active
+        if p is None:
+            return None
+        t0, t1 = p.span
+        return (t0, t1, p.name) if t0 else None
+
+    def _land_on_campaign(self, p) -> None:
+        """A FINISHED campaign parks the shared clock on its span and frames the
+        charts, so a project opened years later lands on its data instead of the
+        live tail. An open one (still measuring) or none leaves the clock live: when
+        the clock is still on the park an earlier landing made (the user has not
+        navigated since — ``nav`` unchanged), it goes back to live with the window
+        it had before that landing, so Run at… / ▶ Run at head never use another
+        project's span. A park the user made is left alone."""
+        tc = self.time_context
+        if tc is None:
+            return
+        c = self._campaign(p)
+        land: dict = getattr(self, "_landing", None) or {}
+        on_landing = bool(land) and not tc.following and tc.nav == land.get("nav")
+        if c is None or c[1] is None:
+            self._landing = None
+            if on_landing:
+                tc.width, tc.anchor = land["width"], land["anchor"]
+                tc.follow_now()
+            return
+        t0, t1, _name = c
+        prior = land if on_landing else {"width": tc.width, "anchor": tc.anchor}
+        tc.park_window(t0, t1)
+        self.dashboard.zoom_to(t0, t1)
+        self._landing = {"nav": tc.nav, "width": prior["width"],
+                         "anchor": prior["anchor"]}
+
+    def _push_campaign(self) -> None:
+        """Hand the active span to the Timeline's ribbon band, if it is open."""
+        win = getattr(self, "_timeline_win", None)
+        if win is not None:
+            win.set_campaign(self._campaign())
+
+    def _edit_campaign(self, pid=None) -> None:
+        """Project ▸ Campaign… / the navigator's 🗓: edit when a project's measurements
+        ran. Editing the ACTIVE project's span re-lands on it when it is finished."""
+        mgr = self._project_mgr
+        p = mgr.get(pid) if pid else mgr.active
+        if p is None:
+            return
+        from .campaign import CampaignDialog
+        tc = self.time_context
+        dlg = CampaignDialog(p.name, *p.span, parent=self,
+                             window_fn=(lambda: tc.window) if tc is not None else None)
+        if not dlg.exec():
+            return
+        t0, t1 = dlg.values()
+        if not p.set_span(t0, t1):
+            return
+        self._update_project_title()               # title + navigator + ribbon band
+        self._republish_if_hub(p)                  # THIS project, active or not
+        if mgr.active is not None and mgr.active.id == p.id:
+            self._land_on_campaign(p)
 
     def _add_project(self) -> None:
         """Pick a folder. If it IS already a project, adopt it in place. Otherwise
@@ -1961,6 +2184,14 @@ class MainWindow(QMainWindow):
         if getattr(p, "is_hub", False):
             self.hub.publish_project(p.bump())
 
+    def _republish_if_hub(self, p) -> None:
+        """A local edit to project ``p`` (active or not): when it is a hub project,
+        bump its version and push THAT record up. Without it an edit to a
+        non-active hub project stays in its hub_cache folder and the next hub
+        snapshot (same version) silently reverts it."""
+        if p is not None and getattr(p, "is_hub", False):
+            self.hub.publish_project(p.bump())
+
     def _clone_hub_project(self, pid: str) -> None:
         """Check out a shared (hub) project: clone its git repo to a local folder, adopt
         it as your working copy, and switch to it (§8.2 — your clone IS the checkout)."""
@@ -2090,6 +2321,71 @@ class MainWindow(QMainWindow):
             self._republish_active_if_hub()
 
     # -- navigator edit actions (rename / delete / duplicate / …) -------------
+    # -- procedures (DESIGN §18.4) --------------------------------------------
+    def _setup_procedures(self) -> None:
+        """The ProcedureHost (instances of the active project, the runner, the
+        services), the Procedures dock, and the hooks the chart menu, the tag dialog
+        and the navigator read. Built before any layout restore so the procedure
+        ports exist before a layout's routes loop."""
+        from .procedures_dock import ProceduresPanel
+        from .procedures_host import ProcedureHost
+        self.procedures = ProcedureHost(self, parent=self)
+        tc = self.time_context
+        self.procedures_panel = ProceduresPanel(
+            self.procedures,
+            head=(lambda: tc.head) if tc is not None else None,
+            window=(lambda: tc.window) if tc is not None else None,
+            reveal=self._reveal_path)
+        self.procedures_dock = QDockWidget("Procedures", self)
+        self.procedures_dock.setObjectName("ProceduresDock")
+        self.procedures_dock.setWidget(self.procedures_panel)
+        self.procedures_dock.setMinimumWidth(280)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.procedures_dock)
+        self.tabifyDockWidget(self.events_dock, self.procedures_dock)
+        self.events_dock.raise_()
+        self.sources_dock.raise_()
+        self.events_panel.procedure_kinds = self._procedure_trigger_kinds
+        acts: Any = self.navigator.actions               # the ProjectActions bundle
+        acts.procedure_rows = self.procedures.navigator_rows
+        acts.add_procedure = self.procedures_panel.add
+        self._proc_nav_timer = QTimer(self)
+        self._proc_nav_timer.setSingleShot(True)
+        self._proc_nav_timer.setInterval(250)
+        self._proc_nav_timer.timeout.connect(self._refresh_explorer)
+        self.procedures.instances_changed.connect(self._proc_nav_timer.start)
+        self.procedures.state_changed.connect(lambda _pid: self._proc_nav_timer.start())
+        self._refresh_explorer()
+
+    def _procedure_trigger_kinds(self) -> list:
+        """``[(kind, procedure names)]`` for the tag dialog's Type list."""
+        host = getattr(self, "procedures", None)
+        return host.trigger_kinds() if host is not None else []
+
+    def _procedure_nav(self, verb: str, pay: dict) -> None:
+        """The navigator's Procedures rows: open the file, run at the head, switch
+        on/off, remove."""
+        from ..procedures import ProcedureError
+        host = self.procedures
+        pid = pay.get("id", "")
+        if host.entry(pid) is None:
+            return
+        try:
+            if verb == "open_procedure":
+                self._open_doc_external(host.path(pid))
+            elif verb == "run_procedure":
+                tc = self.time_context
+                host.run_at(pid, tc.head if tc is not None else time.time())
+                self.statusBar().showMessage("Procedure run queued", 4000)
+            elif verb == "toggle_procedure":
+                st = host.state(pid)
+                host.set_enabled(pid, not (st is not None and st.enabled))
+            elif verb == "remove_procedure":
+                name = (host.entry(pid) or {}).get("name", pid)
+                if self._confirm(f"Remove the procedure “{name}” from this project?"):
+                    host.remove(pid)
+        except ProcedureError as exc:
+            self.statusBar().showMessage(f"Procedure: {exc}", 8000)
+
     def _confirm(self, text: str) -> bool:
         return QMessageBox.question(self, "ferroDAC", text) == QMessageBox.Yes
 
@@ -2101,6 +2397,9 @@ class MainWindow(QMainWindow):
         """One dispatcher for the workspace navigator's edit verbs. Confirms
         destructive ops, applies them via the Project model, then refreshes."""
         mgr = self._project_mgr
+        if verb.endswith("_procedure"):
+            self._procedure_nav(verb, pay)
+            return
         if verb == "rename_project":
             proj = mgr.get(pay.get("id"))
             if proj is None:
@@ -2109,7 +2408,10 @@ class MainWindow(QMainWindow):
                                             text=proj.name)
             if ok and proj.rename(name):
                 self._update_project_title()           # title + refresh
-                self._republish_active_if_hub()
+                self._republish_if_hub(proj)           # the renamed one, active or not
+            return
+        if verb == "edit_span":
+            self._edit_campaign(pay.get("id"))
             return
         if verb == "remove_project":
             proj = mgr.get(pay.get("id"))
@@ -2124,6 +2426,9 @@ class MainWindow(QMainWindow):
                 if rest:
                     self._switch_project(rest[0].id)
             self._refresh_explorer()
+            return
+        if verb in ("edit_sample", "remove_sample"):    # lab-wide, not per project
+            self._sample_edit(verb, str(pay.get("id") or ""))
             return
 
         p = mgr.active
@@ -2177,6 +2482,21 @@ class MainWindow(QMainWindow):
             self._refresh_explorer()
             self._republish_active_if_hub()
 
+    def _sample_edit(self, verb: str, sid: str) -> None:
+        """The navigator's sample verbs: edit (the sample dialog) and remove
+        (confirmed; tags that reference it keep the ref and show "(deleted
+        sample)"; a mounted sample is unmounted)."""
+        store = getattr(self, "samples", None)
+        if store is None or store.get(sid) is None:
+            return
+        if verb == "edit_sample":
+            from .samples import SampleDialog
+            SampleDialog(store, sid, self).exec()
+        elif verb == "remove_sample" and self._confirm(
+                f"Delete sample “{store.name_of(sid)}”?\nTags that reference it keep "
+                "the reference and show it as a deleted sample."):
+            store.remove(sid)
+
     def _switch_project(self, pid: str) -> None:
         """Make `pid` active: persist the current project's working layout, then
         swap the dashboard to the target's (devices stay — they're global). The
@@ -2198,6 +2518,8 @@ class MainWindow(QMainWindow):
         self.dashboard.markers.default_projects = [pid]   # new tags file here
         self._apply_tag_lens()                            # and the view filters to it
         self._apply_source_lens()                         # follow the channel lens too
+        if getattr(self, "procedures", None) is not None:  # §18.4: its instances +
+            self.procedures.set_project(mgr.active)       # ports, before the import
         p = mgr.active
         names = p.layouts()
         path = p.layout_path(names[0]) if names else p.layout_path("Default")
@@ -2234,6 +2556,7 @@ class MainWindow(QMainWindow):
             self._active_layout_path = path        # the open layout is live (autosaves to it)
             self._remember(path)
         self._wire_doc_panels()                    # macro services for any doc panels
+        self._land_on_campaign(p)                  # a finished campaign parks the clock on it
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:
@@ -2728,57 +3051,142 @@ class MainWindow(QMainWindow):
         It exports once the copies' window draws and the re-stream have landed
         (two polls in a row, 50 ms apart, so queued deliveries and autoranges
         settle). After `timeout_s` it exports what it has, says the plots may be
-        incomplete, and logs a warning. One export runs at a time: another one is
-        refused at once with on_done([]).
+        incomplete, and logs a warning. One render runs at a time: a render asked
+        for while another runs waits its turn in the render FIFO
+        (`_render_offscreen`, shared with procedure plots, DESIGN §18.4).
 
-        When it refuses (another export running, no durable store) or cannot
-        start, the reason is shown in the status bar AFTER on_done([]), so a
-        caller's own "no files" message does not hide it."""
+        When it refuses (no durable store) or cannot start, the reason is shown in
+        the status bar AFTER on_done([]), so a caller's own "no files" message does
+        not hide it."""
         done = on_done or (lambda files: None)
+        m = self.dashboard.markers.get(rec_id)
+        if m is None or m.t_end is None:
+            done([])
+            return
+        def charts() -> list:
+            return [p for p in self.dashboard.panels()
+                    if getattr(p, "export_item", None) and p.export_item() is not None]
+        if not charts():
+            done([])
+            return
+        # the charts are looked up when the job STARTS: it may wait in the FIFO
+        # behind another render while a layout open or a project switch deletes
+        # the panels that are on the dashboard now
+        self._render_offscreen(charts, m.t, m.t_end, dest_dir, spec, done,
+                               timeout_s=timeout_s, label="Recording plots")
+
+    def _render_offscreen(self, panels, t0: float, t1: float, dest_dir: str, spec=None,
+                          on_done=None, *, timeout_s: float = 60.0,
+                          prebuilt: bool = False, sources=None,
+                          label: str = "Plots") -> dict:
+        """Queue an off-screen render of `panels` over [t0, t1] into `dest_dir`
+        (`<panel_id>.png` each) behind ONE FIFO on the GUI thread: recording exports
+        and procedure plots (DESIGN §18.4) share it, one render at a time.
+        `on_done([{name, abspath, kind}])` runs when this job finished (or was
+        refused / cancelled, with []). `prebuilt=True` renders bare charts the
+        caller built (see OffscreenPlotRender); they are deleted afterwards, also
+        when the job never starts. `panels` may be a callable returning the panels,
+        resolved when the job starts (live dashboard panels can be deleted while it
+        waits). Returns the job: set ``job["cancelled"] = True`` to drop it while it
+        still waits."""
+        cb = on_done or (lambda files: None)
+        called: list = []
+
+        def done_once(files) -> None:          # a refusal that raised, then the
+            if not called:                     # FIFO's guard: one callback per job
+                called.append(True)
+                cb(files)
+        job = {"panels": panels if callable(panels) else list(panels),
+               "t0": float(t0), "t1": float(t1),
+               "dest": dest_dir, "spec": spec, "done": done_once,
+               "timeout_s": float(timeout_s), "prebuilt": bool(prebuilt),
+               "sources": sources, "label": label, "cancelled": False}
+        self._render_queue.append(job)
+        if self._plot_render is not None:
+            self.statusBar().showMessage(
+                f"{label}: queued behind the plot render already running", 5000)
+        self._pump_render_queue()
+        return job
+
+    @staticmethod
+    def _drop_prebuilt(job) -> None:
+        if job.get("prebuilt") and not callable(job.get("panels")):
+            for p in job.get("panels") or ():
+                try:
+                    p.deleteLater()
+                except RuntimeError:               # silent-ok: already deleted by Qt
+                    pass
+
+    def _pump_render_queue(self) -> None:
+        """Start the next queued render when none is running (GUI thread)."""
+        while self._plot_render is None and self._render_queue:
+            job = self._render_queue.pop(0)
+            if job.get("cancelled"):
+                self._drop_prebuilt(job)
+                job["done"]([])
+                continue
+            try:
+                self._start_offscreen(job)
+            except Exception:                  # noqa: BLE001 — never strand the queue
+                logging.getLogger("ferrodac").warning(
+                    "%s: the render could not start", job.get("label", "Plots"),
+                    exc_info=True)
+                self._plot_render = None
+                self._drop_prebuilt(job)
+                try:
+                    job["done"]([])
+                except Exception:              # noqa: BLE001 — the next job still runs
+                    logging.getLogger("ferrodac").warning(
+                        "render job callback failed", exc_info=True)
+
+    def _start_offscreen(self, job) -> None:
+        done = job["done"]
+        timeout_s = job["timeout_s"]
+        dest_dir = job["dest"]
+        spec = job["spec"]
+        label = job["label"]
 
         def refuse(message: str, ms: int) -> None:
+            self._drop_prebuilt(job)
             try:
                 done([])
             finally:                           # shown last: the reason, not the
                 self.statusBar().showMessage(message, ms)   # caller's "no files"
 
-        m = self.dashboard.markers.get(rec_id)
-        if m is None or m.t_end is None:
-            done([])
-            return
-        if self._plot_render is not None:
-            refuse("Plot export already running", 5000)
-            return
-        charts = [p for p in self.dashboard.panels()
-                  if getattr(p, "export_item", None) and p.export_item() is not None]
-        if not charts:
-            done([])
-            return
         if self.resolver is None or self.replay is None:
             refuse("Durable store unavailable — plot export disabled", 6000)
             return
-        os.makedirs(dest_dir, exist_ok=True)
-        from .plotrender import OffscreenPlotRender
-        job = None
         try:
-            job = OffscreenPlotRender(self.dashboard, charts, m.t, m.t_end,
-                                      resolver=self.resolver, reads=self.reads,
-                                      runner=self._tasks,
-                                      gui_pump=self._gui_bridge.post_and_wait,
-                                      parent=self)
-            job.start()                        # private park: query draws + re-stream
+            os.makedirs(dest_dir, exist_ok=True)
+        except OSError as exc:
+            refuse(f"{label}: cannot create {dest_dir} ({exc})", 8000)
+            return
+        panels = job["panels"]() if callable(job["panels"]) else job["panels"]
+        if not panels:
+            refuse(f"{label}: no charts to export", 6000)
+            return
+        from .plotrender import OffscreenPlotRender
+        render = None
+        try:
+            render = OffscreenPlotRender(self.dashboard, panels, job["t0"],
+                                         job["t1"], resolver=self.resolver,
+                                         reads=self.reads, runner=self._tasks,
+                                         gui_pump=self._gui_bridge.post_and_wait,
+                                         parent=self, prebuilt=job["prebuilt"],
+                                         sources=job["sources"])
+            render.start()                     # private park: query draws + re-stream
         except Exception:                      # noqa: BLE001 — report, never wedge
             logging.getLogger("ferrodac").warning(
-                "recording plot export could not start", exc_info=True)
-            if job is not None:
-                job.close()
+                "off-screen plot render could not start", exc_info=True)
+            if render is not None:
+                render.close()
             refuse("Plot export failed — see the log", 6000)
             return
         timer = QTimer(self)
         timer.setInterval(50)
         state = {"ready": 0, "deadline": time.monotonic() + float(timeout_s)}
-        self._plot_render = (job, timer, done)
-        self.statusBar().showMessage("Rendering recording plots…")
+        self._plot_render = (render, timer, done)
+        self.statusBar().showMessage(f"Rendering {label.lower()}…")
 
         def finish(complete: bool) -> None:
             timer.stop()
@@ -2788,11 +3196,11 @@ class MainWindow(QMainWindow):
             try:
                 if not complete:
                     logging.getLogger("ferrodac").warning(
-                        "recording plot export: data still loading after %g s — "
-                        "exporting what has landed", timeout_s)
-                out = self._export_offscreen_plots(job, dest_dir, spec)
+                        "%s: data still loading after %g s — exporting what has "
+                        "landed", label, timeout_s)
+                out = self._export_offscreen_plots(render, dest_dir, spec)
             finally:
-                job.close()
+                render.close()
             if complete:
                 self.statusBar().clearMessage()
             try:
@@ -2800,11 +3208,12 @@ class MainWindow(QMainWindow):
             finally:
                 if not complete:               # shown last: the caller's message
                     self.statusBar().showMessage(   # must not hide it
-                        f"Recording plots: data still loading after {timeout_s:g} s "
+                        f"{label}: data still loading after {timeout_s:g} s "
                         "— the plots may be incomplete", 10000)
+                QTimer.singleShot(0, self._pump_render_queue)   # the next in line
 
         def poll() -> None:
-            if job.ready():
+            if render.ready():
                 state["ready"] += 1
                 if state["ready"] >= 2:
                     finish(True)
@@ -2848,8 +3257,17 @@ class MainWindow(QMainWindow):
         return out
 
     def _cancel_plot_render(self) -> None:
-        """Drop an in-flight recording plot export (the window is closing): stop its
-        poll, delete its off-screen copies, and answer its caller with no files."""
+        """Drop the in-flight off-screen render and every queued one (the window is
+        closing): stop its poll, delete its off-screen copies, and answer each
+        caller with no files."""
+        queued, self._render_queue = list(self._render_queue), []
+        for q in queued:
+            self._drop_prebuilt(q)
+            try:
+                q["done"]([])
+            except Exception:                      # noqa: BLE001 — closing anyway
+                logging.getLogger("ferrodac").debug("plot export callback failed",
+                                                    exc_info=True)
         if self._plot_render is None:
             return
         job, timer, done = self._plot_render
@@ -4223,6 +4641,9 @@ class MainWindow(QMainWindow):
             toast.reposition()                    # keep the request banner top-right
 
     def closeEvent(self, event):  # noqa: N802
+        if getattr(self, "procedures", None) is not None:
+            self.procedures.shutdown()      # cancel runs (bounded join) before the
+            #                                 render FIFO, the tags save and git stop
         if getattr(self, "_localapi", None) is not None:
             self._localapi.stop()                 # close the control-API port cleanly
         if getattr(self, "_companion", None) is not None:
@@ -4234,8 +4655,10 @@ class MainWindow(QMainWindow):
         if self._autosave_on:
             self._do_autosave()
             self._save_global_tags()        # flush the global tag catalog
+            self._save_samples()            # …and the sample catalog
         self.hub.disconnect()
-        if getattr(self, "_plot_render", None) is not None:
+        if (getattr(self, "_plot_render", None) is not None
+                or getattr(self, "_render_queue", None)):
             self._cancel_plot_render()      # its off-screen copies + private re-stream
         if self.replay is not None:
             self.replay.stop()              # unsubscribe the playback bus (+ cancel

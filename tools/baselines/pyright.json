@@ -127,11 +127,6 @@
   "reportAttributeAccessIssue": 1,
   "reportOptionalMemberAccess": 2
  },
- "ferrodac/net/projects.py": {
-  "reportAttributeAccessIssue": 4,
-  "reportIncompatibleMethodOverride": 1,
-  "reportOptionalMemberAccess": 3
- },
  "ferrodac/net/prompts.py": {
   "reportAttributeAccessIssue": 4,
   "reportIncompatibleMethodOverride": 1,
@@ -148,11 +143,6 @@
   "reportAttributeAccessIssue": 3,
   "reportOptionalMemberAccess": 2,
   "reportPossiblyUnboundVariable": 11
- },
- "ferrodac/net/tags.py": {
-  "reportAttributeAccessIssue": 4,
-  "reportIncompatibleMethodOverride": 1,
-  "reportOptionalMemberAccess": 3
  },
  "ferrodac/net/videosync.py": {
   "reportAttributeAccessIssue": 8,
@@ -295,7 +285,7 @@
  },
  "ferrodac/ui/workspace.py": {
   "reportArgumentType": 9,
-  "reportAttributeAccessIssue": 17,
+  "reportAttributeAccessIssue": 16,
   "reportPrivateImportUsage": 1
  },
  "ferrodac/vision/detector.py": {
@@ -311,7 +301,7 @@
  },
  "server/hub/core.py": {
   "reportArgumentType": 1,
-  "reportAttributeAccessIssue": 83,
+  "reportAttributeAccessIssue": 78,
   "reportReturnType": 2
  },
  "server/hub/gitea.py": {
