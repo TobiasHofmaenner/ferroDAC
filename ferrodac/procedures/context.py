@@ -262,6 +262,14 @@ class Context:
                 if pred(float(vv)):
                     return tt, float(vv)
             if hi < now:                          # history left to read: move on
+                if deadline is not None and hi > deadline:
+                    # the chunk covered everything up to the deadline and nothing
+                    # matched: a re-run of an old event must not walk the rest of
+                    # the store to the present (a year of empty reads) before
+                    # saying so
+                    raise Timeout(f"{name}: condition not reached by the deadline",
+                                  what=name, after=after, deadline=deadline,
+                                  timeout=timeout)
                 if cursor < hi:                   # nothing at hi itself, or it was read
                     cursor, seen_at_cursor = hi, 0
                 continue

@@ -94,6 +94,22 @@ def test_wait_until_timeout_in_closed_window_and_live(tmp_path):
         ctx.wait_until("pressure", lambda p: p < 1e-9, timeout=500)
 
 
+def test_wait_until_history_stops_at_the_deadline_without_walking_to_now(tmp_path):
+    """A re-run of an old event whose condition never held must not read the whole
+    store up to the present: the walk ends at the data-time deadline."""
+    svc = FakeServices()
+    decay(svc, n=10)                                       # a few samples at T0
+    svc.clock.set(T0 + 400 * 86400)                        # the present: 400 days later
+    reads = []
+    inner = svc.read_raw
+    svc.read_raw = lambda *a: (reads.append(a[1:3]) or inner(*a))
+    ctx = make_ctx(tmp_path, svc)
+    with pytest.raises(Timeout) as ei:
+        ctx.wait_until("pressure", lambda p: p < 1e-9, timeout=50)
+    assert ei.value.deadline == T0 + 50
+    assert len(reads) <= 2, reads                          # not 9600 hourly chunks
+
+
 def test_wait_until_deadline_capped_at_window_end(tmp_path):
     svc = FakeServices()
     decay(svc, n=300)
