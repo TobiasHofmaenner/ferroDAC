@@ -415,3 +415,72 @@ def test_tag_add_takes_kind_severity_refs_payload_and_t_end(qapp, control_surfac
         s.dispatch("tag.add", {"label": "x", "refs": ["bogus:1"]})
     with pytest.raises(ControlError):
         s.dispatch("tag.add", {"label": "x", "severity": "loud"})
+
+
+# -- review follow-ups ---------------------------------------------------------------
+def test_a_broken_file_keeps_its_bindings_until_it_loads_again(qapp, make_window):
+    """A procedure file that does not parse registers no ports; the coalesced
+    ports_changed must not read that as "unrouted" and erase instances.json."""
+    w = make_window()
+    host, pid = _add_pumpdown(w)
+    sk = w.dashboard.procedure_sink_key(pid, "pressure")
+    path = host.path(pid)
+    with open(path, encoding="utf-8") as fh:
+        good = fh.read()
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("def broken(:\n")
+    host._reload(pid)
+    assert host.meta(pid).error and sk not in w.dashboard._sinks
+    for _ in range(20):
+        qapp.processEvents()
+    assert host.entry(pid)["bindings"] == {"pressure": KEY}
+    with open(host.instances_path(), encoding="utf-8") as fh:
+        assert json.load(fh)["instances"][0]["bindings"] == {"pressure": KEY}
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(good)
+    host._reload(pid)
+    for _ in range(20):
+        qapp.processEvents()
+    assert host.entry(pid)["bindings"] == {"pressure": KEY}
+    assert w.dashboard.procedure_bindings() == {sk: KEY}
+    # a clean file that no longer declares the sink does drop it
+    host._metas[pid] = replace_meta(host.meta(pid), sinks={})
+    host._on_ports_changed()
+    assert host.entry(pid)["bindings"] == {}
+
+
+def replace_meta(meta, **kw):
+    from dataclasses import replace
+    return replace(meta, **kw)
+
+
+def test_a_wrongly_shaped_instances_file_is_set_aside_not_raised(qapp, make_window):
+    w = make_window()
+    host = w.procedures
+    path = host.instances_path()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump({"instances": [{"id": "a", "params": "x", "bindings": []},
+                                 {"id": "b", "name": ["no"], "bindings": {"s": 3}},
+                                 5, {"name": "no id"}]}, fh)
+    host.set_project(w._project_mgr.active)          # must not raise
+    got = {e["id"]: e for e in host.entries()}
+    assert set(got) == {"a", "b"}
+    assert got["a"]["params"] == {} and got["a"]["bindings"] == {}
+    assert got["b"]["name"] == "b" and got["b"]["bindings"] == {}
+    folder = os.path.dirname(path)
+    assert any(n.startswith("instances.json.bad-") for n in os.listdir(folder))
+    assert "wrong shape" in w.statusBar().currentMessage()
+    # not JSON at all: nothing loaded, the original kept aside, no exception
+    for n in os.listdir(folder):
+        if n.startswith("instances.json.bad-"):
+            os.remove(os.path.join(folder, n))
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write("{nope")
+    host.set_project(w._project_mgr.active)
+    assert host.entries() == []
+    assert any(n.startswith("instances.json.bad-") for n in os.listdir(folder))
+
+
+# -- the doc write service: never the file under an open editor ----------------------
+# -- the procedure file opens in an editor, never through the OS "open" verb ---------

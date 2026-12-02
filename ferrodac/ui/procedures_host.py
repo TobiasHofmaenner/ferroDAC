@@ -185,10 +185,11 @@ class ProcedureHost(QObject):
         """Follow the active project: drop the old instances' ports, load the new
         project's instances, project their ports (before any layout import's routes
         loop) and hand the runner the new set. Runs in flight are not cancelled."""
+        entries = self._read_entries(project) if project is not None else []
         for e in self._entries:
             self.app.dashboard.remove_procedure_ports(e["id"])
         self._project = project
-        self._entries = self._read_entries(project) if project is not None else []
+        self._entries = entries
         self._metas = {}
         self._states = {pid: st for pid, st in self._states.items()
                         if any(e["id"] == pid for e in self._entries)}
@@ -207,32 +208,93 @@ class ProcedureHost(QObject):
             self.instances_changed.emit()
 
     def _read_entries(self, project) -> list:
+        """The project's instances. A file of the wrong shape (not JSON, no instance
+        list, an entry without an id or with wrongly typed fields) never raises: what
+        can be read is used, the original is copied aside (``instances.json.bad-…``,
+        so the next save does not lose it) and the status bar says so."""
         path = self.instances_path(project)
+        problems: list = []
         try:
             with open(path, encoding="utf-8") as fh:
                 data = json.load(fh)
         except FileNotFoundError:
             return []
-        except (OSError, ValueError):
+        except ValueError:
+            data = None
+            problems.append("it is not valid JSON")
+        except OSError as exc:
             log.warning("procedures: unreadable %s — no instances loaded (the file is "
                         "left as it is)", path, exc_info=True)
+            self._say(f"Procedures: {path} could not be read ({exc}) — no instances "
+                      "loaded", 12000)
             return []
         raw = data.get("instances") if isinstance(data, dict) else data
+        if data is not None and not isinstance(raw, list):
+            problems.append("it holds no instance list")
         out = []
         for e in raw if isinstance(raw, list) else []:
-            if not isinstance(e, dict) or not e.get("id"):
+            if not isinstance(e, dict) or not e.get("id") \
+                    or not isinstance(e["id"], (str, int)):
+                problems.append("an entry without an id was skipped")
                 continue
-            out.append({
-                "id": str(e["id"]), "name": str(e.get("name") or e["id"]),
-                "template": str(e.get("template") or ""),
-                "file": str(e.get("file") or ""),
-                "params": dict(e.get("params") or {}),
-                "watch": normalise_watch(e.get("watch", "campaign")),
-                "heading": str(e.get("heading") or ""), "doc": str(e.get("doc") or ""),
-                "bindings": {str(k): str(v) for k, v in (e.get("bindings") or {}).items()
-                             if v},
-            })
+            out.append(self._clean_entry(e, problems))
+        if problems:
+            self._set_aside(path, problems)
         return out
+
+    @staticmethod
+    def _clean_entry(e: dict, problems: list) -> dict:
+        """One instances.json entry with every field of the type the host expects
+        (a wrongly typed field takes its default and is noted in ``problems``)."""
+        pid = str(e["id"])
+
+        def mapping(name: str) -> dict:
+            v = e.get(name)
+            if v is None:
+                return {}
+            if not isinstance(v, dict):
+                problems.append(f"{pid}: {name} is not a mapping (reset)")
+                return {}
+            return v
+
+        def text(name: str, default: str = "") -> str:
+            v = e.get(name)
+            if v is None or v == "":
+                return default
+            if not isinstance(v, (str, int, float)):
+                problems.append(f"{pid}: {name} is not text (reset)")
+                return default
+            return str(v)
+
+        return {
+            "id": pid, "name": text("name", pid), "template": text("template"),
+            "file": text("file"), "params": {str(k): v for k, v in
+                                             mapping("params").items()},
+            "watch": normalise_watch(e.get("watch", "campaign")),
+            "heading": text("heading"), "doc": text("doc"),
+            "bindings": {str(k): str(v) for k, v in mapping("bindings").items()
+                         if isinstance(v, str) and v},
+        }
+
+    def _set_aside(self, path: str, problems: list) -> None:
+        import shutil
+        aside = f"{path}.bad-{time.strftime('%Y%m%d-%H%M%S')}"
+        try:
+            shutil.copy2(path, aside)
+        except OSError:
+            log.warning("procedures: could not copy %s aside", path, exc_info=True)
+            aside = ""
+        why = "; ".join(problems[:5]) + (" …" if len(problems) > 5 else "")
+        log.warning("procedures: %s has the wrong shape (%s)%s", path, why,
+                    f" — the original is kept as {aside}" if aside else "")
+        self._say(f"Procedures: {os.path.basename(path)} had the wrong shape ({why})"
+                  + (f" — the original is kept as {os.path.basename(aside)}"
+                     if aside else ""), 15000)
+
+    def _say(self, msg: str, ms: int = 8000) -> None:
+        bar = getattr(self.app, "statusBar", None)
+        if bar is not None:
+            bar().showMessage(msg, ms)
 
     def _save_entries(self) -> None:
         if self._project is None:
@@ -708,20 +770,10 @@ class ProcedureHost(QObject):
         self.state_changed.emit(pid)
 
     def _on_ports_changed(self) -> None:
+        if self._closed:                      # a teardown never rewrites instances.json
+            return
         self._refresh_units()
-        dash = self.app.dashboard
-        snap = dash.procedure_bindings()
-        changed = []
-        for e in self._entries:
-            meta = self._metas.get(e["id"])
-            b = {}
-            for sink in (meta.sinks if meta is not None else {}):
-                key = snap.get(dash.procedure_sink_key(e["id"], sink))
-                if key:
-                    b[sink] = key
-            if b != (e.get("bindings") or {}) and not self._applying:
-                e["bindings"] = b
-                changed.append(e["id"])
+        changed = [] if self._applying else self._adopt_routes()
         if changed:
             self._save_entries()
             for pid in changed:
@@ -732,6 +784,40 @@ class ProcedureHost(QObject):
             if self._badges.get(e["id"]) != badge or e["id"] in changed:
                 self._badges[e["id"]] = badge
                 self.state_changed.emit(e["id"])
+
+    def _adopt_routes(self) -> list:
+        """Fold the dashboard's routes into the instances' bindings; returns the ids
+        whose bindings changed. The stored bindings are MERGED, never replaced: only
+        a sink with a projected port takes the dashboard's state, and a binding of a
+        sink without a port is kept — its file may not parse right now (a syntax
+        error, a missing file) and the binding must survive until it does. A binding
+        is dropped only when the file loaded cleanly and no longer declares the sink.
+        """
+        dash = self.app.dashboard
+        snap = dash.procedure_bindings()
+        changed = []
+        for e in self._entries:
+            meta = self._metas.get(e["id"])
+            if meta is None or getattr(meta, "error", ""):
+                continue                      # unreadable file: leave its bindings be
+            old = dict(e.get("bindings") or {})
+            b = dict(old)
+            for sink in list(b):
+                if sink not in meta.sinks:
+                    b.pop(sink)               # the file dropped that sink
+            for sink in meta.sinks:
+                sk = dash.procedure_sink_key(e["id"], sink)
+                if sk not in dash._sinks:
+                    continue                  # no port (yet): keep what is stored
+                key = snap.get(sk)
+                if key:
+                    b[sink] = key
+                else:
+                    b.pop(sink, None)
+            if b != old:
+                e["bindings"] = b
+                changed.append(e["id"])
+        return changed
 
     def _refresh_units(self) -> None:
         self._units = {p.key: p.unit or "" for p in self.app.dashboard.source_ports()}
