@@ -35,8 +35,9 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..core.base import BaseDevice
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
-from ..core.serial_connect import TruncatedLine, read_line
+from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
+                                   probe_claimed)
+from ..core.serial_connect import TruncatedLine, port_busy, read_line
 from .uncertainty_specs import keithley_current_uncertainty
 from ..core.device import (
     Interface,
@@ -247,12 +248,16 @@ def _parse_idn(idn: str) -> Optional[tuple[str, str, str]]:
 
 
 def probe_port(port: str) -> Optional[ProbeResult]:
-    """Identify a 6221 on a port; opens, identifies and *closes* (never holds it)."""
+    """Identify a 6221 on a port; opens, identifies and *closes* (never holds it). None
+    when it is not one, or cannot be opened; an open that fails because the port is
+    busy (``port_busy``) raises instead, so discovery caches no verdict."""
     if not HAVE_SERIAL:
         return None
     try:
         k = Keithley6221(port, timeout=0.6).open()
-    except Exception:
+    except Exception as exc:
+        if port_busy(exc):
+            raise                            # held by someone else: no verdict yet
         return None
     try:
         parsed = _parse_idn(k.idn())
@@ -314,6 +319,7 @@ class Keithley6221Device(BaseDevice):
         )
         self._firmware = probe.firmware or None
         self._k: Optional[Keithley6221] = None
+        self._port_claim = PortClaim(probe.port)   # held while connected (arbiter)
         # _io_lock is provided by BaseDevice (re-entrant, platform-serialized)
 
     # -- discovery ----------------------------------------------------------- #
@@ -329,8 +335,10 @@ class Keithley6221Device(BaseDevice):
                 del cls._cache[p]
             to_probe = [p for p in present
                         if p not in cls._cache and p not in cls._active_ports]
-        for p in to_probe:
-            res = probe_port(p)                       # slow work outside the lock
+        for p in to_probe:                            # slow work outside the lock, under a claim
+            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            if not ran:
+                continue                              # claimed or busy: no verdict, next pass
             if res is not None:
                 res.usb_serial = usb_serials.get(p, "")
             with cls._cls_lock:
@@ -349,7 +357,14 @@ class Keithley6221Device(BaseDevice):
                 self._k.close()
             finally:
                 self._k = None
-        k = Keithley6221(self._port).open()
+        # claim before opening (waits for a discovery probe in flight); kept while
+        # connected, released if the connect fails
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
+        try:
+            k = Keithley6221(self._port).open()
+        except BaseException:
+            self._port_claim.release()
+            raise
         try:
             parsed = _parse_idn(k.idn())
             if parsed is None:
@@ -364,12 +379,14 @@ class Keithley6221Device(BaseDevice):
             self._sink_values["current"] = k.get_current()
             self._sink_values["compliance"] = k.get_compliance()
             self._sink_values["range_auto"] = k.get_range_auto()
-        except Exception:
-            k.close()
+        except BaseException:
+            try:
+                k.close()
+            finally:
+                self._port_claim.release()
             raise
         self._k = k
         with type(self)._cls_lock:
-            type(self)._active_ports.add(self._port)
             type(self)._cache.pop(self._port, None)   # we hold it now
 
     def _disconnect(self) -> None:
@@ -379,8 +396,7 @@ class Keithley6221Device(BaseDevice):
             if self._k is not None:
                 self._k.close()
                 self._k = None
-        with type(self)._cls_lock:
-            type(self)._active_ports.discard(self._port)
+        self._port_claim.release()
 
     # -- control ------------------------------------------------------------- #
     def write(self, sink_id: str, value=None) -> None:

@@ -19,6 +19,7 @@ from qtpy.QtCore import QObject, QThread, Signal
 
 from .device import Device, DeviceDescriptor, SinkKind, sink_schema_errors
 from .serial_arbiter import port_scan
+from .serial_connect import port_busy
 from .devicelane import (FAILED, MERGE_NONE, MERGE_SETPOINT, MERGE_TAIL, DeviceLane,
                          LaneOp)
 from .identity import DeviceRegistry, Fingerprint
@@ -241,6 +242,15 @@ _EXIT_REAP_FORCED = 3   # process exit code: forced exit, parked thread did not 
 # its instance_id (a removed or replaced instance) to drain and close, i.e. for
 # their disconnect to release the port. It then connects anyway, with a warning.
 RETIRE_WAIT_S = 10.0
+
+# A connect that fails because its port is busy (serial_connect.port_busy: a discovery
+# probe still in it, a handle Windows has not freed yet, another program) is tried
+# again after each of these delays before the failure is reported: ~12 s in all,
+# longer than the slowest discovery probe holds a port (QMS 200: 7.95 s per baud
+# rate), each try itself waiting up to serial_arbiter.CONNECT_CLAIM_WAIT_S for the
+# port's claim. Any other failure is reported at once.
+CONNECT_BUSY_RETRY_S = (0.25, 0.5, 1.0, 2.0, 4.0, 4.0)
+_BACKOFF_POLL_S = 0.05     # how often a backoff looks whether the device was removed
 
 
 def _park_thread(t) -> None:
@@ -649,8 +659,12 @@ class DeviceManager(QObject):
         connects: the work queued behind it is cancelled (none of it could apply to a
         device that never connected; the disconnect alone still runs) and it returns.
         Otherwise it connects (lifecycle 'connecting'; 'failed' and re-raised on an
-        error) and starts streaming ('active'). A removal during the connect skips the
-        streaming; the work queued behind this op, then the disconnect, run as usual."""
+        error) and starts streaming ('active'). A connect that fails because the port is
+        busy (port_busy) is tried again after each CONNECT_BUSY_RETRY_S delay, logged at
+        INFO, the device shown connecting meanwhile; only the last failure is raised. A
+        removal during such a backoff ends it like a removal before the connect. A
+        removal during the connect skips the streaming; the work queued behind this op,
+        then the disconnect, run as usual."""
         deadline = time.monotonic() + RETIRE_WAIT_S
         for old in prior:
             if not old.closed_event.wait(max(0.0, deadline - time.monotonic())):
@@ -660,17 +674,42 @@ class DeviceManager(QObject):
             lane.cancel(lambda o: o.kind != "disconnect")
             return
         lane.lifecycle = "connecting"
-        try:
-            device.connect()
-        except Exception:
-            lane.lifecycle = "failed"
-            raise
+        retries = len(CONNECT_BUSY_RETRY_S)
+        for attempt in range(retries + 1):
+            try:
+                device.connect()
+                break
+            except Exception as exc:
+                if attempt == retries or lane.stop_requested or not port_busy(exc):
+                    lane.lifecycle = "failed"
+                    raise
+                delay = CONNECT_BUSY_RETRY_S[attempt]
+                log.info("%s: port busy, retry %d/%d in %g s (%s)",
+                         lane.name, attempt + 1, retries, delay, exc)
+            mark = getattr(device, "mark_connecting", None)
+            if mark is not None:
+                mark()                   # still connecting, not failed (yet)
+            if self._backoff(lane, delay):
+                lane.cancel(lambda o: o.kind != "disconnect")
+                return                   # removed during the backoff: never connects
         if lane.stop_requested:
             return                       # removed during the connect: never stream
         if self._engine is not None:
             self._engine.start_device(device)
         if not lane.stop_requested:
             lane.lifecycle = "active"
+
+    @staticmethod
+    def _backoff(lane: DeviceLane, seconds: float) -> bool:
+        """Wait ``seconds`` on the lane thread; True (at once) when the device is
+        removed meanwhile (``lane.stop_requested``)."""
+        deadline = time.monotonic() + seconds
+        while not lane.stop_requested:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(_BACKOFF_POLL_S, left))
+        return True
 
     def _stop_and_disconnect(self, device, _op) -> None:
         """A disconnect op, on the device's lane: stop streaming, close the link."""

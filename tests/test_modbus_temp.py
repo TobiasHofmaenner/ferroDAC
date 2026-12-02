@@ -14,10 +14,12 @@ import pytest
 
 from faults import fake_clock
 from modbus_fake import ChattySerial, FakeModbusSerial, FakePort, MuteSerial
+from winserial_fake import access_denied
 
 import ferrodac.devices.modbus_temp as mod
+from ferrodac.core import serial_arbiter
 from ferrodac.core.device import Status
-from ferrodac.core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK
+from ferrodac.core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, is_claimed, try_claim
 from ferrodac.devices.modbus_temp import (
     REG_CALIBRATED,
     REG_RAW,
@@ -312,3 +314,68 @@ def test_discover_without_pyserial_is_empty(monkeypatch):
     monkeypatch.setattr(mod, "HAVE_SERIAL", False)
     assert ModbusTempDevice.discover() == []
     assert mod.list_ports() == []
+
+
+def test_discover_holds_a_port_only_while_probing_and_skips_one_claimed_mid_sweep(
+        module, monkeypatch):
+    """Each port is claimed for the length of its probe only; a port a device claims
+    while the sweep is on another one is left alone (B1) and probed on the next pass
+    once it is free again."""
+    _ports(monkeypatch, (PORT, "", None), ("COM_LATE", "", None))
+    real_probe = mod.probe_port
+    seen: list = []
+    late: list = []
+
+    def probe(p):
+        seen.append((p, is_claimed(p)))
+        if not late:                                     # a device starts connecting
+            late.append(({PORT, "COM_LATE"} - {p}).pop())
+            assert try_claim(late[0])
+        return real_probe(p)
+    monkeypatch.setattr(mod, "probe_port", probe)
+    try:
+        assert len(ModbusTempDevice.discover()) == 1
+        assert seen == [(seen[0][0], True)]              # claimed while probing, once
+        assert not is_claimed(seen[0][0])                # released after
+        assert late[0] not in ModbusTempDevice._cache    # never probed, no verdict
+    finally:
+        serial_arbiter.release(late[0])
+    assert len(ModbusTempDevice.discover()) == 2         # free again: probed now
+    assert [p for p, _ in seen] == [seen[0][0], late[0]]
+
+
+def test_a_busy_port_is_not_cached_and_is_found_on_the_next_pass(module, monkeypatch):
+    """An open refused with 'Access is denied' is no verdict (B4: it used to cache the
+    port as 'not a module' until a restart): the port is probed again next pass."""
+    _ports(monkeypatch, (PORT, "", None))
+    module.port.fail = access_denied(PORT)
+    with pytest.raises(Exception, match="Access is denied"):
+        mod.probe_port(PORT)                             # a busy open raises, never None
+    assert ModbusTempDevice.discover() == []
+    assert PORT not in ModbusTempDevice._cache and not is_claimed(PORT)
+    module.port.fail = False
+    assert [d.instance_id for d in ModbusTempDevice.discover()] == [f"modbus_temp:{PORT}"]
+
+
+def test_the_supervisor_reconnect_waits_for_a_probe_holding_the_port(module, monkeypatch):
+    """A dropped link releases the port; a discovery probe may claim it before the
+    supervisor reconnects. The reconnect then waits for the claim (PortBusy after
+    CONNECT_CLAIM_WAIT_S, still ERROR, retried next cycle) instead of opening over it."""
+    monkeypatch.setattr(serial_arbiter, "CONNECT_CLAIM_WAIT_S", 0.05)
+    dev = _device(module)
+    _ports(monkeypatch, (PORT, "", None))
+    module.fake.drop_next(3)
+    _read(dev)
+    dev._supervise()                                     # link down: ERROR + release
+    assert dev.status == Status.ERROR and not is_claimed(PORT)
+    opens = len(module.port.opens)
+    assert try_claim(PORT)                               # a probe takes it
+    try:
+        dev._supervise()
+        assert dev.status == Status.ERROR and "in use" in dev.describe().last_error
+        assert len(module.port.opens) == opens           # never opened over the probe
+    finally:
+        serial_arbiter.release(PORT)
+    dev._throttle_at.clear()                             # skip the reconnect backoff
+    dev._supervise()
+    assert dev.status == Status.CONNECTED and is_claimed(PORT)

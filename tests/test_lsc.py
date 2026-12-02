@@ -692,20 +692,35 @@ def test_disconnect_releases_port_even_if_close_raises(fake, monkeypatch):
         PORTS_IN_USE.discard("/dev/ttyUSB9")
 
 
-def test_discover_releases_vanished_port_from_arbiter(monkeypatch):
-    """discover() drops a no-longer-present port from the shared arbiter (the #6 backstop)."""
-    import ferrodac.devices.lsc as m
-    from ferrodac.core.serial_arbiter import PORTS_IN_USE
-    monkeypatch.setattr(m, "HAVE_SERIAL", True)
-    monkeypatch.setattr(m.serial.tools.list_ports, "comports", lambda: [])   # nothing present
-    monkeypatch.setattr(m, "probe_port", lambda p: None)
-    m.LSCDevice._cache.pop("/dev/ghost", None)
-    PORTS_IN_USE.add("/dev/ghost")                        # a port stuck in the arbiter
+def test_discover_releases_only_an_lsc_claim_on_a_vanished_port(fake, monkeypatch):
+    """discover() drops an LSC's own claim on a port that is no longer present (the #6
+    backstop), and nothing else: another driver's port (a TPG mid-USB-re-enumeration,
+    an Edwards 'usb:' key) is that driver's to release (B6: dropping a TPG's entry let
+    probes open its port under it, and its card kept the 'Access is denied'). The LSC
+    device whose claim was dropped then frees nothing on its disconnect: a probe may
+    hold that port by then."""
+    from ferrodac.core.serial_arbiter import is_claimed, release, try_claim
+    monkeypatch.setattr(LSCDevice, "_held", {})
+    dev = LSCDevice(ProbeResult(port="/dev/ghost", serial="0007", firmware="d",
+                                product="P", schema=json.loads(json.dumps(SCHEMA))))
+    dev._connect()
+    fake.devices.append(dev)
+    assert LSCDevice._held == {"/dev/ghost": dev._port_claim} and is_claimed("/dev/ghost")
+    others = ("COM_TPG", "usb:3-3")
+    for key in others:
+        assert try_claim(key)
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports", lambda: [])   # all gone
+    monkeypatch.setattr(mod, "probe_port", lambda p: None)
     try:
-        m.LSCDevice.discover()
-        assert "/dev/ghost" not in PORTS_IN_USE
+        LSCDevice.discover()
+        assert not is_claimed("/dev/ghost") and LSCDevice._held == {}
+        assert all(is_claimed(key) for key in others)
+        assert try_claim("/dev/ghost")                    # the port is back, a probe holds it
+        dev._disconnect()
+        assert is_claimed("/dev/ghost")                   # not the LSC's to free any more
     finally:
-        PORTS_IN_USE.discard("/dev/ghost")
+        for key in others + ("/dev/ghost",):
+            release(key)
 
 
 def test_discover_reprobes_a_failed_port_after_cooldown(monkeypatch):
@@ -1100,3 +1115,83 @@ def test_on_response_returns_fast_even_with_io_lock_held(fake):
         release.set()
     poller.join(2.0)
     assert _spin(lambda: fake.responded == ["RESPOND 7 1"])  # the answer still reaches the wire
+
+
+def _ports(monkeypatch, *names):
+    rows = [type("P", (), {"device": n})() for n in names]
+    monkeypatch.setattr(mod.serial.tools.list_ports, "comports", lambda: list(rows))
+
+
+@pytest.fixture
+def lsc_state(monkeypatch):
+    """The LSC driver's class-level discovery state, empty for the test."""
+    monkeypatch.setattr(mod, "HAVE_SERIAL", True)
+    for attr in ("_cache", "_probe_cooldown", "_held"):
+        monkeypatch.setattr(LSCDevice, attr, {})
+
+
+def test_discover_holds_a_port_only_while_probing_and_skips_one_claimed_mid_sweep(
+        lsc_state, monkeypatch):
+    """Each port is claimed for the length of its probe only; a port a device claims
+    while the sweep is on another one is left alone (B1) and gets no failed-probe
+    cooldown: it is probed on the next pass once it is free again."""
+    from ferrodac.core.serial_arbiter import is_claimed, release, try_claim
+    _ports(monkeypatch, "/dev/probe1", "/dev/probe2")
+    seen: list = []
+    late: list = []
+
+    def probe(p):
+        seen.append((p, is_claimed(p)))
+        if not late:                                      # a device starts connecting
+            late.append(({"/dev/probe1", "/dev/probe2"} - {p}).pop())
+            assert try_claim(late[0])
+        return None
+    monkeypatch.setattr(mod, "probe_port", probe)
+    try:
+        LSCDevice.discover()
+        assert seen == [(seen[0][0], True)] and not is_claimed(seen[0][0])
+        assert late[0] not in LSCDevice._cache and late[0] not in LSCDevice._probe_cooldown
+    finally:
+        release(late[0])
+    LSCDevice.discover()
+    assert [p for p, _ in seen] == [seen[0][0], late[0]]
+
+
+def test_the_cooldown_reprobe_skips_a_claimed_port(lsc_state, monkeypatch):
+    """B2: the 30 s re-probe of a failed port must not open it while a device of any
+    driver holds it (it collided with an Add, and wrote *IDN? at 1 Mbaud into it)."""
+    from ferrodac.core.serial_arbiter import release, try_claim
+    _ports(monkeypatch, "/dev/probe1")
+    calls: list = []
+    monkeypatch.setattr(mod, "probe_port", lambda p: calls.append(p))
+    LSCDevice.discover()                                  # fails → cached + cooldown
+    LSCDevice._probe_cooldown["/dev/probe1"] = 0.0        # the cooldown is over…
+    assert try_claim("/dev/probe1")                       # …but a TPG connected there
+    try:
+        LSCDevice.discover()
+        assert calls == ["/dev/probe1"]                   # not re-probed
+    finally:
+        release("/dev/probe1")
+    LSCDevice.discover()
+    assert calls == ["/dev/probe1", "/dev/probe1"]        # free again: re-probed
+
+
+def test_a_busy_port_is_not_cached_and_is_found_on_the_next_pass(fake, lsc_state,
+                                                                  monkeypatch):
+    """An open refused with 'Access is denied' is no verdict: no cache entry, no
+    failed-probe cooldown; the port is probed again on the next pass."""
+    from winserial_fake import access_denied
+
+    from ferrodac.core.serial_arbiter import is_claimed
+    _ports(monkeypatch, "/dev/ttyUSB0")
+
+    def refuse(port, *a, **k):
+        raise access_denied(port)
+    monkeypatch.setattr(mod.serial, "Serial", refuse)
+    with pytest.raises(Exception, match="Access is denied"):
+        probe_port("/dev/ttyUSB0")                        # a busy open raises, never None
+    assert LSCDevice.discover() == []
+    assert LSCDevice._cache == {} and LSCDevice._probe_cooldown == {}
+    assert not is_claimed("/dev/ttyUSB0")
+    monkeypatch.setattr(mod.serial, "Serial", lambda *a, **k: fake)
+    assert [d.instance_id for d in LSCDevice.discover()] == ["lsc:0001"]

@@ -23,7 +23,9 @@ third-party author wouldn't know to do):
     driver's link-reopen (or any retry) is rate-limited without a hand-rolled
     timestamp per driver.
   * Serial drivers additionally share ONE cross-driver port registry
-    (core.serial_arbiter) so two drivers can't grab the same physical port.
+    (core.serial_arbiter) so two drivers can't grab the same physical port: a
+    discovery probe and a ``_connect`` both claim a port there BEFORE opening it
+    (on Windows a second open fails with "Access is denied"); see its docstring.
 
 A ``_read`` that raises never ends the poll loop: that source's reading for the
 cycle is NaN with status 1, and the failure is reported to the log (rate-limited

@@ -41,8 +41,9 @@ import numpy as np
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from ..core.base import BaseDevice
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
-from ..core.serial_connect import TruncatedLine, read_line
+from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
+                                   probe_claimed)
+from ..core.serial_connect import TruncatedLine, port_busy, read_line
 from ..core.reading import Reading
 from ..core.device import (
     Interface,
@@ -340,11 +341,15 @@ def list_ports() -> list:
 
 
 def probe_port(port: str, baudrates=PROBE_BAUDRATES):
-    """Identify a QMG analyzer on a port (CMO ,1 → SQA); open/identify/close."""
+    """Identify a QMG analyzer on a port (CMO ,1 → SQA); open/identify/close. None when
+    it is not one, or cannot be opened; an open that fails because the port is busy
+    (``port_busy``) raises instead, so discovery caches no verdict."""
     for baud in baudrates:
         try:
             ser = _open_serial(port, baud)
-        except Exception:
+        except Exception as exc:
+            if port_busy(exc):
+                raise                        # held by someone else: no verdict yet
             return None
         try:
             time.sleep(0.15)
@@ -437,6 +442,7 @@ class QMS200Device(BaseDevice):
             options=options,
         )
         self._link = None
+        self._port_claim = PortClaim(probe.port)   # held while connected (arbiter)
         # _io_lock is provided by BaseDevice (re-entrant, platform-serialized)
         self._last_reopen = 0.0
         # Control writes (_ControlCmd) and option changes are queued by the writer (the
@@ -488,8 +494,10 @@ class QMS200Device(BaseDevice):
                 del cls._cache[p]
             to_probe = [p for p in present
                         if p not in cls._cache and p not in cls._active_ports]
-        for p in to_probe:
-            res = probe_port(p)
+        for p in to_probe:                      # slow work outside the lock, under a claim
+            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            if not ran:
+                continue                        # claimed or busy: no verdict, next pass
             if res is not None:
                 res.serial = serials.get(p, "")
                 res.usb_interface = ifaces.get(p, "")
@@ -776,15 +784,26 @@ class QMS200Device(BaseDevice):
     def _connect(self) -> None:
         if not HAVE_SERIAL:
             raise RuntimeError("pyserial not available")
-        self._open_link()
+        # claim before opening (waits for a discovery probe in flight); kept while
+        # connected, released if the connect fails
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
         try:
-            self._firmware = self._link.query("SQA")  # analyzer-type echo
-        except ProtocolError:
-            self._firmware = None
-        self._configure_scan()
-        self._read_control_state()
+            self._open_link()
+            try:
+                self._firmware = self._link.query("SQA")  # analyzer-type echo
+            except ProtocolError:
+                self._firmware = None
+            self._configure_scan()
+            self._read_control_state()
+        except BaseException:
+            link, self._link = self._link, None   # a failed connect keeps no open handle
+            try:
+                if link is not None:
+                    link.close()
+            finally:
+                self._port_claim.release()
+            raise
         with type(self)._cls_lock:
-            type(self)._active_ports.add(self._port)
             type(self)._cache.pop(self._port, None)
 
     def stop(self) -> None:
@@ -803,8 +822,7 @@ class QMS200Device(BaseDevice):
                     pass
                 self._link.close()
                 self._link = None
-        with type(self)._cls_lock:
-            type(self)._active_ports.discard(self._port)
+        self._port_claim.release()
 
     def _open_link(self) -> None:
         self._link = _Link(_open_serial(self._port, self._baud), self._port, self._baud)

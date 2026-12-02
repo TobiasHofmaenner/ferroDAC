@@ -17,8 +17,9 @@ module itself); one module per adapter, the way the lab wires them.
 Production notes
   - **No pymodbus.** Function 0x03 plus CRC-16 is forty lines; a dependency that has
     renamed its slave-id keyword three times is not worth carrying for that.
-  - **Discovery follows tpg256a**: each serial port is probed at most once and never
-    while any driver holds it (the shared serial arbiter); verdicts are cached. The
+  - **Discovery follows tpg256a**: each serial port is probed at most once, under a
+    claim in the shared serial arbiter and never while anyone holds it; verdicts are
+    cached, except for a port that was busy (probed again next pass). The
     probe is one register read at the default line settings — a port that answers a
     well-formed frame with the right slave, function and CRC is a module. A module
     re-addressed away from slave 1 is not discovered; the slave address is an option
@@ -48,7 +49,9 @@ from ..core.device import (
     RateMode,
     Source,
 )
-from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, discovery_ports
+from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
+                                   probe_claimed)
+from ..core.serial_connect import port_busy
 from .uncertainty_specs import MODBUS_TEMP
 
 try:
@@ -256,10 +259,13 @@ def probe_port(port: str, baud: int = DEFAULT_BAUD, parity: str = DEFAULT_PARITY
     """Identify a module on ``port`` at the default line settings: open, read the
     raw temperature register once (two tries: the first frame after opening an
     adapter is sometimes lost), *close*. None when the port cannot be opened or
-    nothing speaking this protocol answers."""
+    nothing speaking this protocol answers; an open that fails because the port is
+    busy (``port_busy``) raises instead, so discovery caches no verdict."""
     try:
         ser = _open_serial(port, baud, parity)
-    except Exception:  # noqa: BLE001  # silent-ok: a port that will not open is not ours; discovery tries every port
+    except Exception as exc:  # noqa: BLE001 — a port that will not open is not ours…
+        if port_busy(exc):
+            raise                           # …unless someone holds it: no verdict yet
         return None
     link = _RtuLink(ser, port, baud, parity)
     try:
@@ -355,6 +361,7 @@ class ModbusTempDevice(BaseDevice):
             model="Modbus RTU temperature module",
         )
         self._link: Optional[_RtuLink] = None
+        self._port_claim = PortClaim(info.port)   # held while connected (arbiter)
 
     # -- discovery -----------------------------------------------------------
     @classmethod
@@ -370,8 +377,10 @@ class ModbusTempDevice(BaseDevice):
                 del cls._cache[p]
             to_probe = [p for p in present
                         if p not in cls._cache and p not in cls._active_ports]
-        for p in to_probe:
-            res = probe_port(p)                 # slow work outside the lock
+        for p in to_probe:                      # slow work outside the lock, under a claim
+            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            if not ran:
+                continue                        # claimed or busy: no verdict, next pass
             if res is not None:
                 res.serial = serials.get(p, "")
                 res.usb_interface = ifaces.get(p, "")
@@ -386,10 +395,16 @@ class ModbusTempDevice(BaseDevice):
     def _connect(self) -> None:
         if not HAVE_SERIAL:
             raise RuntimeError("pyserial not available")
-        ser = _open_serial(self._port, self._baud, self._parity)
+        # claim before opening (waits for a discovery probe in flight); kept while
+        # connected, released if the open fails
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
+        try:
+            ser = _open_serial(self._port, self._baud, self._parity)
+        except BaseException:
+            self._port_claim.release()
+            raise
         self._link = _RtuLink(ser, self._port, self._baud, self._parity)
         with type(self)._cls_lock:
-            type(self)._active_ports.add(self._port)
             type(self)._cache.pop(self._port, None)   # we hold it now
 
     def _disconnect(self) -> None:
@@ -397,8 +412,7 @@ class ModbusTempDevice(BaseDevice):
             if self._link is not None:
                 self._link.close()
                 self._link = None
-        with type(self)._cls_lock:
-            type(self)._active_ports.discard(self._port)
+        self._port_claim.release()
 
     def _drop_link(self, msg: str) -> None:
         """Close the link after a transport failure (the supervisor reopens it). Logged

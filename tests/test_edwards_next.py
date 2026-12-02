@@ -682,6 +682,53 @@ def test_discovery_skips_held_ports_and_holds_a_port_only_while_probing(env, mon
     assert seen == [True] and "COM5" not in PORTS_IN_USE
 
 
+def test_a_windows_access_denied_com_port_is_a_denied_verdict(env, caplog):
+    """pyserial's Windows open failure is a SerialException whose text carries
+    'PermissionError(13, ...)', not a PermissionError (B7): it used to read as a silent
+    pump (re-probed after 15 s); it is the 'denied' verdict (30 s, warned once)."""
+    from winserial_fake import access_denied
+    serial_pump(env, "COM5")
+    env.open_errors["COM5"] = access_denied("COM5")
+    with caplog.at_level(logging.WARNING, logger="devices.edwards_next"):
+        assert discover(env) == []
+    verdict = EdwardsNextDevice._cache["COM5"]
+    assert verdict.kind == "denied" and "Access is denied" in verdict.detail
+    assert any("cannot be opened" in r.getMessage() for r in caplog.records)
+    del env.open_errors["COM5"]                     # the other program let go
+    env.clock.advance(mod.SILENT_RETRY_S + 1)
+    assert discover(env) == []                      # still inside the 30 s back-off
+    env.clock.advance(mod.DENIED_RETRY_S)
+    assert len(discover(env)) == 1
+
+
+def test_a_connect_waits_for_the_port_claim_and_releases_on_failure(env, monkeypatch):
+    """The device claims its port before opening (serial_arbiter.PortClaim): PortBusy
+    when a probe keeps it; a failed open releases the claim; a failed device's
+    disconnect frees nothing it does not hold."""
+    from ferrodac.core import serial_arbiter
+    from ferrodac.core.serial_connect import PortBusy
+    monkeypatch.setattr(serial_arbiter, "CONNECT_CLAIM_WAIT_S", 0.05)
+    serial_pump(env, "COM5")
+    (dev,) = discover(env)
+    opens = len(env.opens)
+    assert serial_arbiter.try_claim("COM5")         # a discovery probe holds it
+    try:
+        with pytest.raises(PortBusy):
+            dev.connect()
+        assert len(env.opens) == opens
+        dev.disconnect()
+        assert "COM5" in PORTS_IN_USE               # the probe's claim survives
+    finally:
+        serial_arbiter.release("COM5")
+    env.open_errors["COM5"] = OSError("could not open port 'COM5'")
+    with pytest.raises(OSError):
+        dev.connect()
+    assert "COM5" not in PORTS_IN_USE
+    del env.open_errors["COM5"]
+    connected(env, dev)
+    assert "COM5" in PORTS_IN_USE
+
+
 def test_an_unplugged_port_is_forgotten(env):
     serial_pump(env, "COM5")
     assert len(discover(env)) == 1

@@ -63,13 +63,121 @@ platform hook, not a driver one. Build the `Marker` with `origin_kind=ORIGIN_DEV
 `origin_id=self.data_id`, a `severity`, and `immutable=True` (an emitted fact); see
 `LSCDevice._event_to_tag`.
 
+## Serial ports: claim before you open
+
+On Windows a serial port opens exclusively: a second open fails with "Access is denied",
+even from another thread of the same process. Discovery probes every port with every
+serial driver while devices connect, so ferroDAC's own opens must never overlap. Every
+open therefore goes through a claim in `core.serial_arbiter`, whose one claim set is
+`PORTS_IN_USE` (a port in it is claimed: by a probe while it probes, by a device while it
+is connected). The module docstring holds the full contract; in a driver:
+
+- **Probe under a claim.** In `discover()`, run each probe through
+  `probe_claimed(port, probe_port, who=cls.driver)`. It claims the port at the moment of
+  probing (a port a device claimed after your sweep began is skipped), runs the probe,
+  keeps the claim `CLOSE_SETTLE_S` (0.1 s) after the probe closed the port, and releases
+  it in a `finally`. `(False, None)` means "no verdict": cache nothing, the next pass tries
+  again.
+- **Probe closes the port** — `discover` must not hold it open.
+- **A busy port is not a verdict.** In `probe_port`, an open that fails with
+  `serial_connect.port_busy(exc)` (Windows "Access is denied" in any language, POSIX
+  EACCES / EBUSY, a failed exclusive lock) must raise, not return `None`; `None` is cached
+  as "not my instrument" until the port is unplugged.
+- **Connect under a claim.** Give the device a `PortClaim(port)`. `_connect` calls
+  `acquire()` BEFORE opening (it waits up to `CONNECT_CLAIM_WAIT_S`, 3 s, for a probe in
+  flight, then raises `PortBusy`), keeps the claim on success and calls `release()` on any
+  failure; `_disconnect` calls `release()` after closing. A `PortClaim` frees only what it
+  holds, so never `discard` from `PORTS_IN_USE` yourself, and never another driver's port.
+- **Let a busy connect raise.** The manager retries a connect whose failure is
+  `port_busy` (0.25, 0.5, 1, 2, 4, 4 s, then it reports the last failure); any other
+  failure is reported at once.
+
+```python
+from ..core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports, probe_claimed
+from ..core.serial_connect import port_busy
+
+def probe_port(port):
+    try:
+        ser = _open_serial(port)
+    except Exception as exc:
+        if port_busy(exc):
+            raise                      # held by someone else: no verdict yet
+        return None                    # cannot open: not ours
+    try:
+        ...                            # identify, then close
+    finally:
+        ser.close()
+
+class MyDevice(BaseDevice):
+    _cache: dict = {}
+    _active_ports = PORTS_IN_USE
+    _cls_lock = SERIAL_LOCK
+
+    def __init__(self, probe):
+        ...
+        self._port_claim = PortClaim(probe.port)
+
+    @classmethod
+    def discover(cls):
+        present = {p.device for p in discovery_ports()}
+        with cls._cls_lock:
+            to_probe = [p for p in present if p not in cls._cache and p not in cls._active_ports]
+        for p in to_probe:
+            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            if not ran:
+                continue               # claimed or busy: next pass
+            with cls._cls_lock:
+                if p not in cls._active_ports:
+                    cls._cache[p] = res
+        ...
+
+    def _connect(self):
+        self._port_claim.acquire(should_stop=lambda: self._stop_requested)
+        try:
+            self._ser = _open_serial(self._port)
+            ...                        # identify
+        except BaseException:
+            ...                        # close what was opened
+            self._port_claim.release()
+            raise
+
+    def _disconnect(self):
+        ...                            # close
+        self._port_claim.release()
+```
+
+`lsa31.py` is the shortest complete example (a `BaseSerialDevice` helper to own this is a
+planned cleanup — `AUDIT-2026-07`). The Windows-exclusive fake in
+`tests/winserial_fake.py` runs a driver's real `discover()` / `_connect()` against these
+rules (`tests/test_device_threading.py`).
+
+### Reading a field report ("access denied", a device that will not connect)
+
+Which lines of the run log (`ferrodac.log`, `<time> <LEVEL> <logger> <message>`) settle it:
+
+- `WARNING manager <iid>: connect failed: <error>` (also in the status bar) is the final
+  failure, after the retries. `<error>` tells who held the port:
+  `COM3 is in use (claimed by a discovery probe or another device)` is ferroDAC's own
+  arbiter for the whole budget (a bug: report it with the log); `could not open port
+  'COM3': PermissionError(13, ...)` is another program (or a handle Windows never freed)
+  for the whole budget: close that program; `FileNotFoundError(2, ...)` is a port that is
+  gone.
+- `INFO manager <iid>: port busy, retry n/6 in x s (<error>)` is a connect that met a
+  busy port and is retrying; it should end in a connected device. Seen once or twice
+  after a hot-plug or at startup: harmless. On every connect: the settle
+  (`CLOSE_SETTLE_S`) is too short for that adapter.
+- `INFO ferrodac.core.serial_arbiter discovery: COM3 busy for <driver> (<error>); not
+  cached, probed again next pass` (once per driver and port) is a probe that found the
+  port held outside ferroDAC's claims: another program, or a handle not yet freed.
+- `INFO manager discovery: <Driver> took N s` (at 1 s and more) and `INFO manager
+  discovery pass took N s` time the sweep: a probe holds a port for at most about that
+  long.
+- `WARNING devices.edwards_next edwards_next: an Edwards USB device at COM5 cannot be
+  opened: ...` (once per port) is the Edwards driver's "denied" verdict, retried every
+  30 s.
+
 ## Serial specifics
 
-- **Discovery** uses a shared arbiter so two drivers never open the same port at once:
-  `PORTS_IN_USE` / `SERIAL_LOCK` from `core.serial_arbiter`, plus a per-class `_cache`.
-  Copy the `discover()` shape from `lsa31.py`/`lsc.py` (a `BaseSerialDevice` helper to own
-  this is a planned cleanup — `AUDIT-2026-07`).
-- **Probe closes the port** — `discover` must not hold it open.
 - **Know your hardware's hazards.** Example: on a SAM3X/Arduino-Due, opening the port at
   **1200 baud triggers the bootloader** and resets the instrument — the `LSC`/`LSA31`
   constructors reject 1200 outright (defence in depth). Encode such rules in the controller.
@@ -90,5 +198,6 @@ platform owns start/stop/poll and the io-lock — you never spawn the poll threa
 - [ ] `_write` raises on refusal.
 - [ ] `_disconnect` leaves outputs untouched.
 - [ ] Events go through `self.emit_tag(...)`.
-- [ ] Serial: shared arbiter, probe closes the port, hardware hazards encoded.
+- [ ] Serial: probe and connect under a claim (`probe_claimed`, `PortClaim`), a busy open
+      raises instead of caching `None`, probe closes the port, hardware hazards encoded.
 - [ ] Tests against a fake link cover the decode, error, and interleave paths (see `tests/test_lsc.py`).

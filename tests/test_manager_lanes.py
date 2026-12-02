@@ -27,11 +27,19 @@ The sync verbs (DW-6): write_sync and set_option_sync run on the device's lane, 
 order with the UI/routed writes (a barrier, never merged); inline when called from
 the lane thread itself; a driver error comes back as (False, why); a wait past
 SYNC_TIMEOUT_S, or past a remote command's ttl, withdraws the op ('not applied').
+
+A connect that fails on a busy port (the Windows "Access is denied" a discovery probe
+or a not-yet-freed handle causes) is retried with a bounded backoff before it is
+reported; any other connect failure is reported at once (``_BusyDev``).
 """
 import logging
 import threading
 import time
 
+import pytest
+from winserial_fake import access_denied
+
+from ferrodac.core import manager as manager_mod
 from ferrodac.core.base import BaseDevice
 from ferrodac.core.device import Interface, Option, Sink, SinkKind, Source, Status
 from ferrodac.core.engine import Engine
@@ -1129,4 +1137,117 @@ def test_write_sync_ttl_bounds_the_wait_and_never_applies_late(qapp):
         assert log == [0.0, 8.0]
     finally:
         gate.set()
+        mgr.stop()
+
+
+# -- a connect on a busy port is retried (the Windows "Access is denied") ------------ #
+
+class _BusyDev(_Dev):
+    """_connect fails ``busy`` times with ``error`` (default: pyserial's Windows "Access
+    is denied"), then succeeds. ``calls`` counts the tries."""
+
+    def __init__(self, busy, error=None):
+        super().__init__("busy:COM9")
+        self.busy = busy
+        self.error = error
+        self.calls = 0
+
+    def _connect(self):
+        self.calls += 1
+        if self.calls <= self.busy:
+            raise self.error if self.error is not None else access_denied("COM9")
+
+
+@pytest.fixture
+def fast_retry(monkeypatch):
+    """CONNECT_BUSY_RETRY_S cut to 10 ms steps (same count: six retries)."""
+    monkeypatch.setattr(manager_mod, "CONNECT_BUSY_RETRY_S", (0.01,) * 6)
+
+
+def _failures(mgr) -> list:
+    got: list = []
+    mgr.device_op_failed.connect(lambda iid, what, err: got.append((iid, what, err)))
+    return got
+
+
+def test_a_busy_port_is_retried_until_the_connect_succeeds(qapp, fast_retry, caplog):
+    engine = Engine()
+    mgr = DeviceManager([], engine=engine, registry=None)
+    failed = _failures(mgr)
+    d = _BusyDev(busy=2)
+    try:
+        with caplog.at_level(logging.INFO, logger="manager"):
+            mgr.add_user_device(d, user=False)
+            assert _spin(qapp, lambda: d.status == Status.CONNECTED and d._streaming)
+            _spin(qapp, lambda: False, timeout=0.1)
+        assert d.calls == 3 and failed == []
+        assert d.describe().last_error is None
+        retries = [r.getMessage() for r in caplog.records if "port busy" in r.getMessage()]
+        assert len(retries) == 2
+        assert retries[0].startswith("busy:COM9: port busy, retry 1/6 in 0.01 s (")
+        assert "Access is denied" in retries[0] and "retry 2/6" in retries[1]
+        assert all(r.levelno == logging.INFO for r in caplog.records
+                   if "port busy" in r.getMessage())
+    finally:
+        mgr.stop()
+        engine.shutdown()
+
+
+def test_a_port_that_stays_busy_fails_once_after_the_whole_budget(qapp, fast_retry, caplog):
+    mgr = DeviceManager([], engine=None, registry=None)
+    failed = _failures(mgr)
+    d = _BusyDev(busy=99)
+    try:
+        with caplog.at_level(logging.INFO, logger="manager"):
+            mgr.add_user_device(d, user=False)
+            assert _spin(qapp, lambda: failed)
+            _spin(qapp, lambda: False, timeout=0.1)
+        assert d.calls == 7                               # the first try + six retries
+        assert len(failed) == 1 and failed[0][:2] == ("busy:COM9", "connect")
+        assert "Access is denied" in failed[0][2]
+        assert d.status == Status.ERROR and "Access is denied" in d.describe().last_error
+        warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert [r.getMessage()[:28] for r in warnings] == ["busy:COM9: connect failed: c"]
+        assert mgr.is_active(d.instance_id)               # still listed: add / remove
+    finally:
+        mgr.stop()
+
+
+def test_any_other_connect_failure_is_reported_at_once(qapp, fast_retry, caplog):
+    mgr = DeviceManager([], engine=None, registry=None)
+    failed = _failures(mgr)
+    d = _BusyDev(busy=99, error=RuntimeError("not an LSC on this port"))
+    try:
+        with caplog.at_level(logging.INFO, logger="manager"):
+            mgr.add_user_device(d, user=False)
+            assert _spin(qapp, lambda: failed)
+            _spin(qapp, lambda: False, timeout=0.1)
+        assert d.calls == 1
+        assert failed == [("busy:COM9", "connect", "not an LSC on this port")]
+        assert not [r for r in caplog.records if "port busy" in r.getMessage()]
+    finally:
+        mgr.stop()
+
+
+def test_a_remove_during_the_backoff_stops_the_retries(qapp, monkeypatch):
+    monkeypatch.setattr(manager_mod, "CONNECT_BUSY_RETRY_S", (0.01, 30.0, 30.0, 30.0, 30.0, 30.0))
+    mgr = DeviceManager([], engine=None, registry=None)
+    failed = _failures(mgr)
+    d = _BusyDev(busy=99)
+    disconnected = threading.Event()
+    real_disconnect = d._disconnect
+    d._disconnect = lambda: (real_disconnect(), disconnected.set())
+    try:
+        mgr.add_user_device(d, user=False)
+        assert _spin(qapp, lambda: d.calls == 2)          # inside the 30 s backoff
+        assert d.status == Status.CONNECTING              # shown connecting, not failed
+        t0 = time.monotonic()
+        mgr.remove(d.instance_id)
+        assert disconnected.wait(2)
+        assert time.monotonic() - t0 < 1.0                # the backoff ended at once
+        assert _spin(qapp, lambda: not mgr._retiring)
+        _spin(qapp, lambda: False, timeout=0.1)
+        assert d.calls == 2 and failed == []              # no more tries, nothing reported
+        assert d.status == Status.DISCONNECTED
+    finally:
         mgr.stop()
