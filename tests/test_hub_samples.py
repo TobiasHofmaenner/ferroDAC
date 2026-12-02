@@ -364,6 +364,12 @@ def test_hubsamplesync_against_a_real_hub_without_the_samples_service():
 
 
 # -- the client channel: HubSampleSync against a real in-process hub ----------------
+# integration: a real grpc.aio server on the asyncio.run() loop. On Windows a late
+# completion for one of its calls can reach the closed Proactor loop and kill
+# grpc's poller for the rest of the process, so the Windows data-plane job (-m "not
+# ui and not integration") must not run it; the Linux job (-m "not ui") does. The
+# channel logic is covered on every platform by the fake-stub tests above.
+@pytest.mark.integration
 def test_hubsamplesync_round_trip_through_a_real_hub():
     pytest.importorskip("grpc")
     from hub.main import build_server
@@ -395,8 +401,10 @@ def test_hubsamplesync_round_trip_through_a_real_hub():
             assert any(x.id == "s1" and x.deleted for x in b_got), b_got
             assert hub.samples.get("s1").deleted
         finally:
-            a.stop()
-            b.stop()
+            # off the server's loop: a blocking stop() would stall the server
+            # while the clients tear down (cf. test_net_resilience)
+            await asyncio.to_thread(a.stop)
+            await asyncio.to_thread(b.stop)
             await server.stop(grace=0.5)
 
     asyncio.run(run())
@@ -427,3 +435,19 @@ def test_app_wires_the_sample_store(make_window, tmp_path):
     assert m.get(m.add(1500.0, "x")).refs == [f"sample:{local.id}"]
     w.hub._unwire_samples()
     w.hub._samplesync = None
+
+
+def test_every_real_server_test_here_is_marked_integration():
+    """Guard for the Windows data-plane job: a test in this file that starts a real
+    grpc.aio server must carry @pytest.mark.integration (see above)."""
+    import inspect
+    import sys
+    mod = sys.modules[__name__]
+    me = test_every_real_server_test_here_is_marked_integration
+    real = [f for n, f in vars(mod).items() if n.startswith("test_") and callable(f)
+            and f is not me and ("build_server(" in inspect.getsource(f)
+                 or "grpc.aio.server(" in inspect.getsource(f))]
+    assert len(real) >= 2
+    for f in real:
+        marks = {m.name for m in getattr(f, "pytestmark", [])}
+        assert "integration" in marks, f.__name__
