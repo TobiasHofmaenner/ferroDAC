@@ -13,7 +13,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable
+from typing import Callable, cast
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
@@ -3017,6 +3017,14 @@ class ProjectActions:
     edit: Callable = field(default=lambda *a: None)            # (verb, payload) dispatcher
     label_for: Callable = field(default=lambda key: key)       # (key) -> device-qualified
     #                                                            channel label (live+historic)
+    # samples (DESIGN §18.2): the lab-wide catalog, shown under every project
+    sample_store: Callable = field(default=lambda: None)       # () -> SampleStore | None
+    current_sample: Callable = field(default=lambda: None)     # () -> sample id mounted now
+    add_sample: Callable = field(default=lambda *a: None)      # () new sample dialog
+    edit_sample: Callable = field(default=lambda *a: None)     # (sid) edit dialog
+    set_current_sample: Callable = field(default=lambda *a: None)    # (sid)
+    clear_current_sample: Callable = field(default=lambda *a: None)  # ()
+    remove_sample: Callable = field(default=lambda *a: None)   # (sid) confirms first
 
 
 class ProjectNavigator(QWidget):
@@ -3027,7 +3035,7 @@ class ProjectNavigator(QWidget):
     unchanged ProjectManager/Project model — it scans disk fresh on every refresh,
     keeping no mirrored index. Replaces the old Projects + Project Explorer panels."""
 
-    SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks")
+    SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks", "Samples")
 
     def __init__(self, manager, actions=None, parent=None):
         super().__init__(parent)
@@ -3131,6 +3139,7 @@ class ProjectNavigator(QWidget):
         self._section(pit, "Recordings", self._recording_rows(p))
         self._section(pit, "Docs", self._doc_rows(p))
         self._section(pit, "Bookmarks", self._bookmark_rows(p))
+        self._section(pit, "Samples", self._sample_rows(p))
 
     def _section(self, pit, name, rows):
         sit = QTreeWidgetItem(pit)
@@ -3202,6 +3211,27 @@ class ProjectNavigator(QWidget):
             rows.append((name, {"t": "bookmark", "name": name, "t0": t0, "t1": t1}, sub))
         return rows
 
+    def _sample_rows(self, _p):
+        """The lab-wide sample catalog (not per project): by name, the one mounted
+        now marked "(current)"; the tooltip has the description and the lineage."""
+        acts = self._acts()
+        store = acts.sample_store()
+        if store is None:
+            return []
+        from .samples import lineage_text
+        cur = acts.current_sample()
+        rows = []
+        for s in store.visible():
+            on = cur is not None and s.id == cur
+            text = ("● " if on else "") + (s.name or s.id[:8]) + ("  (current)" if on else "")
+            tip = "  ·  ".join(b for b in (s.description, lineage_text(store, s.id)) if b)
+            rows.append((text, {"t": "sample", "id": s.id, "current": on}, tip))
+        return rows
+
+    def _acts(self) -> ProjectActions:
+        """``self.actions``, typed: the checker sees QWidget.actions() there."""
+        return cast(ProjectActions, self.actions)
+
     # -- interaction: single click selects/switches, double click opens ------
     def _on_clicked(self, item, _col=0):
         pay = item.data(0, Qt.UserRole) or {}
@@ -3218,6 +3248,9 @@ class ProjectNavigator(QWidget):
         pay = item.data(0, Qt.UserRole) or {}
         if pay.get("t") in ("layout", "recording", "doc", "bookmark"):
             QTimer.singleShot(0, lambda d=dict(pay): self._open_item(d))
+        elif pay.get("t") == "sample":                  # open = edit the sample
+            sid = pay.get("id")
+            QTimer.singleShot(0, lambda: self._acts().edit_sample(sid))
 
     def _open_item(self, pay):
         t = pay.get("t")
@@ -3262,7 +3295,8 @@ class ProjectNavigator(QWidget):
             adders = {"Layouts": (self.actions.add_layout, "＋ Add layout"),
                       "Channels": (self.actions.curate, "✔ Curate…"),
                       "Docs": (self.actions.add_doc, "＋ Add doc…"),
-                      "Bookmarks": (self.actions.add_bookmark, "＋ Add bookmark")}
+                      "Bookmarks": (self.actions.add_bookmark, "＋ Add bookmark"),
+                      "Samples": (self._acts().add_sample, "＋ Add sample…")}
             cb, label = adders.get(pay.get("name"), (None, ""))
             if cb is not None:
                 out.append((label, lambda cb=cb: cb()))
@@ -3291,6 +3325,14 @@ class ProjectNavigator(QWidget):
             out.append(("✎ Rename", lambda d=dict(pay): e("rename_bookmark", d)))
             if self.actions.remove_bookmark:
                 out.append(("✕ Delete", lambda name=pay.get("name"): self.actions.remove_bookmark(name)))
+        elif t == "sample":
+            sid, acts = pay.get("id"), self._acts()
+            if pay.get("current"):
+                out.append(("○ Unmount", lambda: acts.clear_current_sample()))
+            else:
+                out.append(("◉ Make current", lambda: acts.set_current_sample(sid)))
+            out.append(("✎ Edit…", lambda: acts.edit_sample(sid)))
+            out.append(("✕ Delete", lambda: acts.remove_sample(sid)))
         return out
 
     def _context_menu(self, pos):

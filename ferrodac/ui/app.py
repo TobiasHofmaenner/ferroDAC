@@ -524,6 +524,7 @@ class MainWindow(QMainWindow):
         self.navigator_dock.setWidget(self.navigator)
         self.navigator_dock.setMinimumWidth(240)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.navigator_dock)
+        self._setup_sample_ui()        # the chooser, navigator Samples, filter names
 
         # transport player: control the shared replay head from the main window
         # (without opening the Timeline). The app owns the clock heartbeat below
@@ -1696,8 +1697,11 @@ class MainWindow(QMainWindow):
         from ..core.samples import SampleStore, current_sample_at, samples_path
         store = SampleStore(samples_path(self._app_dir()),
                             origin_id=f"ferrodac@{socket.gethostname()}")
-        store.load()                                 # problems are logged by the store
+        status = store.load()                        # problems are logged by the store
         self.samples = store
+        self._samples_problem = None                 # the load problem shown, if any
+        if status.message:                           # …and shown, like tags.json's
+            self._report_samples_problem(status.message)
         self._sample_save_timer = QTimer(self)
         self._sample_save_timer.setSingleShot(True)
         self._sample_save_timer.setInterval(1000)
@@ -1711,6 +1715,85 @@ class MainWindow(QMainWindow):
         store = getattr(self, "samples", None)
         if store is not None:
             store.save()
+
+    def _report_samples_problem(self, msg: str) -> None:
+        """A samples.json load problem (quarantined / partly read / restored from
+        .bak): kept in ``_samples_problem`` and shown in a non-modal box on the next
+        event-loop turn, like a tags.json problem. The store already logged it."""
+        self._samples_problem = msg
+        QTimer.singleShot(0, self._show_samples_problem)
+
+    def _show_samples_problem(self) -> None:
+        box = QMessageBox(QMessageBox.Icon.Warning, "Sample catalog",
+                          self._samples_problem or "",
+                          QMessageBox.StandardButton.Ok, self)
+        box.setModal(False)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        box.show()
+
+    def _setup_sample_ui(self) -> None:
+        """The sample UI (DESIGN §18.2): the "Sample:" chooser in the Events dock,
+        the navigator's Samples section and its verbs, and the Events filter's
+        sample names. Runs once the navigator exists. A deleted sample that is
+        mounted now is unmounted (its span closed), whoever deleted it."""
+        from .samples import SampleChooser
+        store = self.samples
+        self._sample_ui_timer = QTimer(self)          # coalesce a burst (a hub snapshot)
+        self._sample_ui_timer.setSingleShot(True)
+        self._sample_ui_timer.setInterval(50)
+        self._sample_ui_timer.timeout.connect(self._on_samples_changed_ui)
+        store.add_listener(self._on_sample_record)    # before the chooser's listener
+        self.sample_chooser = SampleChooser(
+            store, self.dashboard.markers,
+            on_current_changed=lambda _sid: self._sample_ui_timer.start())
+        self.events_panel.set_sample_chooser(self.sample_chooser)
+        from typing import cast
+        a = cast(ProjectActions, self.navigator.actions)
+        a.sample_store = lambda: getattr(self, "samples", None)
+        a.current_sample = self.current_sample
+        a.add_sample = self._add_sample
+        a.edit_sample = lambda sid: self._navigator_edit("edit_sample", {"id": sid})
+        a.remove_sample = lambda sid: self._navigator_edit("remove_sample", {"id": sid})
+        a.set_current_sample = self.set_current_sample
+        a.clear_current_sample = lambda: self.set_current_sample(None)
+        self.navigator.refresh()
+
+    def _on_sample_record(self, s, _local: bool) -> None:
+        """Every sample change (local or a peer's): unmount a deleted current
+        sample, then refresh the sample views (coalesced)."""
+        if s.deleted and self.current_sample() == s.id:
+            from ..core.samples import close_current
+            close_current(self.dashboard.markers, time.time())
+        timer = getattr(self, "_sample_ui_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _on_samples_changed_ui(self) -> None:
+        self._refresh_explorer()
+        self.events_panel.refresh_names()
+
+    def current_sample(self) -> "str | None":
+        """The sample mounted now (from the ``sample`` span tags), or None."""
+        from ..core.samples import current_sample_at
+        return current_sample_at(self.dashboard.markers, time.time())
+
+    def set_current_sample(self, sid: "str | None") -> "str | None":
+        """Mount ``sid`` now (None = unmount): opens/closes the ``sample`` span
+        tags. Returns the new span tag's id, or None. ValueError for a sample
+        that is not live."""
+        from .samples import set_current
+        tag = set_current(self.dashboard.markers, self.samples, sid)
+        chooser = getattr(self, "sample_chooser", None)
+        if chooser is not None:
+            chooser.refresh()
+        return tag
+
+    def _add_sample(self) -> None:
+        from .samples import SampleDialog
+        dlg = SampleDialog(self.samples, None, self)
+        if dlg.exec() and dlg.sample_id:
+            self.statusBar().showMessage(
+                f"Sample “{self.samples.name_of(dlg.sample_id)}” added", 4000)
 
     def _report_tags_problem(self, msg: str) -> None:
         """Record a tag-catalog load problem (``_tags_problem``), log it as a
@@ -2164,6 +2247,9 @@ class MainWindow(QMainWindow):
                     self._switch_project(rest[0].id)
             self._refresh_explorer()
             return
+        if verb in ("edit_sample", "remove_sample"):    # lab-wide, not per project
+            self._sample_edit(verb, str(pay.get("id") or ""))
+            return
 
         p = mgr.active
         if p is None:
@@ -2215,6 +2301,21 @@ class MainWindow(QMainWindow):
             self._apply_source_lens()
             self._refresh_explorer()
             self._republish_active_if_hub()
+
+    def _sample_edit(self, verb: str, sid: str) -> None:
+        """The navigator's sample verbs: edit (the sample dialog) and remove
+        (confirmed; tags that reference it keep the ref and show "(deleted
+        sample)"; a mounted sample is unmounted)."""
+        store = getattr(self, "samples", None)
+        if store is None or store.get(sid) is None:
+            return
+        if verb == "edit_sample":
+            from .samples import SampleDialog
+            SampleDialog(store, sid, self).exec()
+        elif verb == "remove_sample" and self._confirm(
+                f"Delete sample “{store.name_of(sid)}”?\nTags that reference it keep "
+                "the reference and show it as a deleted sample."):
+            store.remove(sid)
 
     def _switch_project(self, pid: str) -> None:
         """Make `pid` active: persist the current project's working layout, then
