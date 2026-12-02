@@ -19,6 +19,8 @@ import uuid as _uuid
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QObject, QTimer, Signal
 
+from .recordkind import accepts_record
+
 # Re-export the Qt-free entity + constants so `from ..core.markers import …`
 # (Marker, RECORDING, ORIGIN_*, …) keeps resolving exactly as before.
 from .tag import (  # noqa: F401
@@ -167,15 +169,12 @@ class MarkerModel(QObject):
 
     # -- remote merge (hub-sync glue; LWW, no re-publish) --------------------
     def upsert(self, m: Marker) -> bool:
-        """Merge a tag from a peer. Last-write-wins on ``version`` (ties accept
-        the incoming write). Returns True if it changed our state. Emits only
+        """Merge a tag from a peer. Last-write-wins on ``version``
+        (``recordkind.accepts``: a same-version write is taken unless both are
+        live). Returns True if it changed our state. Emits only
         ``changed`` (never ``tag_changed``) so it does not echo back to the hub."""
-        cur = self._markers.get(m.id)
-        if cur is not None and m.version < cur.version:
-            return False                         # stale — ignore
-        if cur is not None and m.version == cur.version and not m.deleted \
-                and not cur.deleted:
-            return False                         # idempotent same-version upsert
+        if not accepts_record(self._markers.get(m.id), m):
+            return False                         # stale, or a same-version re-send
         self._markers[m.id] = m
         self._notify()
         return True
@@ -188,12 +187,8 @@ class MarkerModel(QObject):
         ``upsert``, which is for tags merged FROM a peer and stays silent to avoid
         echoing them back. LWW-guarded like ``upsert`` so a stray re-emit of the
         same id can't clobber a newer edit. Returns True if it changed our state."""
-        cur = self._markers.get(m.id)
-        if cur is not None and m.version < cur.version:
-            return False                         # stale — ignore
-        if cur is not None and m.version == cur.version and not m.deleted \
-                and not cur.deleted:
-            return False                         # idempotent same-version re-emit
+        if not accepts_record(self._markers.get(m.id), m):
+            return False                         # stale, or a same-version re-emit
         self._markers[m.id] = m
         self._local(m.id)                        # bump + changed + tag_changed → publish
         return True
