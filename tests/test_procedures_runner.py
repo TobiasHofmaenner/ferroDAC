@@ -369,7 +369,8 @@ def test_threshold_live_with_unit_conversion_and_window(rig):
     runner.feed_readings([(KEY, T0 + i * 4, v, True) for i, v in enumerate(pa)])
     assert runner.wait_idle()
     # the first crossing (t=T0+8) lies before the window start: not fired
-    assert calls() == [("tag", f"thr:pressure:{round((T0 + 28) * 1000)}", T0 + 28, 0.5)]
+    assert calls() == [("tag", f"thr:pressure:below1:h2:{round((T0 + 28) * 1000)}",
+                        T0 + 28, 0.5)]
     st = runner.state("A")
     assert st.status in (Status.OK, Status.ARMED)
 
@@ -482,8 +483,9 @@ def test_build_report_replays_the_window(rig):
         by.setdefault(o.instance_id, []).append(o)
     assert [o.event_id for o in by["A"]] == ["w1", f"span:{round(T0 * 1000)}-"
                                                    f"{round((T0 + 200) * 1000)}"]
-    assert [o.event_id for o in by["B"]] == [f"thr:pressure:{round((T0 + 20) * 1000)}",
-                                             f"thr:pressure:{round((T0 + 100) * 1000)}"]
+    assert [o.event_id for o in by["B"]] == [
+        f"thr:pressure:below1:h2:{round((T0 + 20) * 1000)}",
+        f"thr:pressure:below1:h2:{round((T0 + 100) * 1000)}"]
     assert "C" not in by
     assert by["A"][0].block == docsection.HEADING_CREATED
     assert calls("span") == [("span", "A", T0, T0 + 200)]
@@ -546,3 +548,71 @@ def test_other_projects_tags_never_fire_or_show(rig):
     assert sorted(o.event_id for o in out if o.instance_id == "B" and o.status == "done") \
         == ["free", "mine"]
     assert sorted(c[1] for c in calls()) == ["free", "mine"]
+
+
+TWO_THR = '''\
+ID = "two"
+SINKS = {"pressure": {"unit": "mbar"}}
+from ferrodac.procedures import on_threshold
+import procedures_fakes as F
+
+@on_threshold("pressure", below=1e-2)
+def rough(ctx, ev):
+    F.CALLS.append(("rough", ev.id))
+    ctx.report(text="rough {{ event.id }}")
+
+@on_threshold("pressure", below=1e-3)
+def high(ctx, ev):
+    F.CALLS.append(("high", ev.id))
+    ctx.report(text="high {{ event.id }}")
+'''
+
+
+def test_two_thresholds_on_one_sink_run_their_own_handler(rig):
+    """One sample crossing both levels runs both handlers, each with its own event
+    (two blocks); Run again on a crossing only one level saw runs only that one."""
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "two.py", TWO_THR)
+    start(runner, [spec(proj, path, watch={"t0": T0 - 10, "t1": None})], enable=["A"])
+    runner.feed_readings([(KEY, T0, 1.0, True), (KEY, T0 + 1, 1e-4, True)])
+    assert runner.wait_idle()
+    assert sorted(c[0] for c in F.CALLS) == ["high", "rough"]
+    doc = open(os.path.join(proj, "README.md"), encoding="utf-8").read()
+    assert doc.count("ferrodac:block id=") == 2
+    # back up, then a crossing only the rough level sees
+    runner.feed_readings([(KEY, T0 + 2, 1.0, True), (KEY, T0 + 3, 5e-3, True)])
+    assert runner.wait_idle()
+    rough_only = [c[1] for c in F.CALLS if c[0] == "rough"][-1]
+    assert len(F.CALLS) == 3
+    rid = runner.rerun("A", rough_only)
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+    assert [c[0] for c in F.CALLS[3:]] == ["rough"]
+
+
+KEYED = '''\
+ID = "keyed"
+SINKS = {"pressure": {"unit": "mbar"}}
+from ferrodac.procedures import on_event
+import procedures_fakes as F
+
+@on_event(lambda view, ev: "batch-42" if getattr(ev, "value", 99) < 1 else None)
+def run(ctx, ev):
+    F.CALLS.append(("tag", ev.id, ev.t))
+    ctx.report(text="batch at {{ event.t }}")
+'''
+
+
+def test_keyed_predicate_does_not_rerun_after_a_rearm(rig):
+    proj, svc, runner, _path = rig
+    path = write_proc(proj, "keyed.py", KEYED)
+    start(runner, [spec(proj, path, watch={"t0": T0 - 10, "t1": None})], enable=["A"])
+    runner.feed_readings([(KEY, T0 + i, v, True) for i, v in enumerate([5, 0.5, 0.4])])
+    assert runner.wait_idle()
+    assert [c[1:] for c in calls()] == [("evt:run:batch-42", T0 + 1)]
+    doc = open(os.path.join(proj, "README.md"), encoding="utf-8").read()
+    runner.set_enabled("A", False)                                   # a re-arm
+    runner.set_enabled("A", True)
+    runner.feed_readings([(KEY, T0 + 10 + i, v, True) for i, v in enumerate([5, 0.3])])
+    assert runner.wait_idle()
+    assert len(calls()) == 1                                         # deduped on the key
+    assert open(os.path.join(proj, "README.md"), encoding="utf-8").read() == doc

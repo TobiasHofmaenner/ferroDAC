@@ -1520,13 +1520,17 @@ per-instance settings** with the file's constants as defaults.
   - `on_threshold(sink, below=None, above=None, hold_s=0)` — a small state machine:
     the state starts *unknown*; the first sample only sets it and never fires; the
     condition must hold for every sample until the first sample with `t ≥ t_cross +
-    hold_s`, which fires with event time `t_cross` and id `thr:<sink>:<t_cross ms>`;
+    hold_s`, which fires with event time `t_cross` and id
+    `thr:<sink>:<below|above><level>[:h<hold_s>]:<t_cross ms>` (the trigger is in the
+    id, so two levels on one sink crossed by the same sample are two events, and
+    *Run again* runs exactly the handler that saw the crossing);
     a gap longer than `GAP_MIN_S` resets the state; re-arming requires the opposite
     condition to hold for `hold_s` (hysteresis by construction).
   - `on_recording()` — a recording closed; event = its tag.
   - `on_event(fn)` with `fn(view, event) -> bool | key` — the general case, **edge-
     triggered** per instance (a False→True transition fires once; a returned key
-    dedupes on that key). `view` is restricted (the event, params, last values per
+    fires as event `evt:<handler>:<key>` and dedupes on that key alone, without the
+    time, so a key that already ran never runs again after a restart or re-arm). `view` is restricted (the event, params, last values per
     sink): no reads, no waits. Predicates receive only readings of the instance's
     routed sinks and never the instance's own result or error tags; each call is
     timed, and an instance whose predicate raises or stalls repeatedly is disabled

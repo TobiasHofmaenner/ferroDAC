@@ -30,7 +30,7 @@ from typing import Callable
 
 from ..store.intervals import GAP_MIN_S
 from .contract import RecordingTrigger, TagTrigger, ThresholdTrigger
-from .events import ThresholdEvent, ms
+from .events import PredicateEvent, ThresholdEvent, ms
 
 ORIGIN_PROCEDURE = "procedure"
 REF_PROCEDURE = "procedure"
@@ -197,7 +197,9 @@ class ThresholdDetector:
                 t_cross, v_cross = self._pending
                 self.state, self._pending = _TRUE, None
                 return ThresholdEvent(sink=self.trig.sink, key=self.key,
-                                      t_cross=t_cross, value=v_cross)
+                                      t_cross=t_cross, value=v_cross,
+                                      below=self.trig.below, above=self.trig.above,
+                                      hold_s=float(self.trig.hold_s or 0.0))
             return None
         # state TRUE: wait for the opposite condition to hold for hold_s
         if c:
@@ -270,6 +272,12 @@ class EdgeDetector:
 
 
 def dedupe_key(instance_id: str, event) -> str:
-    """The run log key ``(instance, event id, event time, t_end)`` as one string."""
+    """The run log key ``(instance, event id, event time, t_end)`` as one string.
+    A keyed predicate event leaves the times out: its key is its identity, so a
+    key that already ran is not run again after a restart or re-arm, nor by a
+    Build report whose window starts later (the run log still records the real
+    event time)."""
+    if isinstance(event, PredicateEvent) and event.keyed:
+        return f"{instance_id}|{event.id}||"
     te = getattr(event, "t_end", None)
     return f"{instance_id}|{event.id}|{ms(event.t)}|{'' if te is None else ms(te)}"

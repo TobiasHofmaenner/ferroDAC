@@ -353,6 +353,16 @@ class _Job:
     outcomes: list = field(default_factory=list)
 
 
+@dataclass
+class _Skipped:
+    """A trigger matched while its instance could not run it: the event, the
+    handlers it matched (so *Run again* runs exactly those) and, for a dropped
+    manual run, the trigger tag it was to create."""
+    event: Any
+    handlers: tuple = ()
+    create_tag: "dict | None" = None
+
+
 class _Inst:
     def __init__(self, spec: InstanceSpec, meta: ProcedureMeta):
         self.spec = spec
@@ -370,7 +380,7 @@ class _Inst:
         self.cancel: "threading.Event | None" = None
         self.status_text = ""
         self.last_result: "dict | None" = None
-        self.skipped: OrderedDict = OrderedDict()   # run_key -> event
+        self.skipped: OrderedDict = OrderedDict()   # run_key -> _Skipped
         self.orphaned: set = set()
         self.edited: dict = {}             # block_id -> block record
         self.multiple_headings = False
@@ -796,7 +806,7 @@ class ProcedureRunner:
             for j in dropped:
                 inst.queue.remove(j)
                 j.done.set()
-            for k in [k for k, ev in inst.skipped.items() if ev.id == tag_id]:
+            for k in [k for k, sk in inst.skipped.items() if sk.event.id == tag_id]:
                 del inst.skipped[k]
             if inst.spec.id in hit:
                 inst.orphaned.add(tag_id)
@@ -881,14 +891,18 @@ class ProcedureRunner:
             return
         if not inst.enabled:
             if key not in inst.skipped:
-                inst.skipped[key] = ev
-                while len(inst.skipped) > SKIPPED_KEEP:
-                    inst.skipped.popitem(last=False)
+                self._skip(inst, key, _Skipped(ev, tuple(names)))
                 self._publish(inst)
             return
         self._enqueue(inst, _Job(run_id=uuid.uuid4().hex, pid=inst.spec.id, kind="event",
                                  spec=inst.spec, event=ev, handlers=tuple(names),
                                  window_end=self._window_end(inst, ev)))
+
+    @staticmethod
+    def _skip(inst: _Inst, key: str, sk: _Skipped) -> None:
+        inst.skipped[key] = sk
+        while len(inst.skipped) > SKIPPED_KEEP:
+            inst.skipped.popitem(last=False)
 
     # ----------------------------------------------------- dispatcher: jobs --
     def _enqueue(self, inst: _Inst, job: _Job) -> None:
@@ -977,21 +991,25 @@ class ProcedureRunner:
         inst = self._insts.get(pid)
         if inst is None:
             raise ProcedureError(f"no procedure instance {pid!r}")
-        ev = None
-        for k, sev in list(inst.skipped.items()):
-            if sev.id == event_id:
-                ev = sev
+        ev, names, create = None, (), None
+        for k, sk in list(inst.skipped.items()):
+            if sk.event.id == event_id:
+                ev, names, create = sk.event, sk.handlers, sk.create_tag
                 del inst.skipped[k]
                 break
         if ev is None:
             for _k, rec in reversed(self._log(inst.spec.project_path).entries(pid)):
                 if (rec.get("event") or {}).get("id") == event_id:
                     ev = event_from_dict(rec["event"], self._tags.get)
+                    names = tuple(rec.get("handlers") or ())
+                    if rec.get("create_tag") and self._tags.get(event_id) is None:
+                        create = dict(rec["create_tag"])     # a dropped manual run
                     break
         if ev is None:
             raise ProcedureError(f"no run of {inst.spec.name} for event {event_id!r}")
         job = _Job(run_id=uuid.uuid4().hex, pid=pid, kind="event", spec=inst.spec,
-                   event=ev, force=True, window_end=self._window_end(inst, ev))
+                   event=ev, handlers=tuple(names), force=True, create_tag=create,
+                   window_end=self._window_end(inst, ev))
         self._enqueue(inst, job)
         return job.run_id
 
@@ -1094,8 +1112,8 @@ class ProcedureRunner:
             return hit or [h for h in loaded.handlers
                            if any(isinstance(t, TagTrigger) for t in h.triggers)]
         if isinstance(src, ThresholdEvent):
-            return [h for h in loaded.handlers if any(
-                isinstance(t, ThresholdTrigger) and t.sink == src.sink for t in h.triggers)]
+            return [h for h in loaded.handlers
+                    if any(_detected_by(t, src) for t in h.triggers)]
         if isinstance(src, SpanEvent):
             return loaded.handlers_for(SpanTrigger)
         return []
@@ -1118,7 +1136,7 @@ class ProcedureRunner:
         rl.start(key, {"instance": spec.id, "status": "started",
                        "started": float(self._clock()), "ended": None,
                        "event": event_to_dict(event), "outputs": {}, "error": "",
-                       "run_id": job.run_id})
+                       "run_id": job.run_id, "handlers": list(names or ())})
         self._set_status_text(spec.id, "running")
         ctx = None
         error = ""
@@ -1371,8 +1389,8 @@ class ProcedureRunner:
             enabled=inst.enabled, routed=routed, required=required, sinks=sinks,
             last_result=dict(last) if last else None, running=inst.current is not None,
             queued=len(inst.queue), skipped=len(inst.skipped),
-            skipped_events=[dict(event_to_dict(ev), run_key=k)
-                            for k, ev in inst.skipped.items()],
+            skipped_events=[dict(event_to_dict(sk.event), run_key=k)
+                            for k, sk in inst.skipped.items()],
             orphaned=sorted(inst.orphaned), edited_blocks=sorted(inst.edited),
             multiple_headings=inst.multiple_headings,
             error=inst.load_error or meta.error or inst.error,
@@ -1394,6 +1412,17 @@ class ProcedureRunner:
             self._s.notify(inst.spec.id, st)
         except Exception:
             log.warning("procedures: notify failed", exc_info=True)
+
+
+def _detected_by(trig, ev: ThresholdEvent) -> bool:
+    """Whether threshold ``trig`` is the one that produced ``ev`` (an event logged
+    without its trigger matches every threshold on its sink)."""
+    if not isinstance(trig, ThresholdTrigger) or trig.sink != ev.sink:
+        return False
+    if ev.below is None and ev.above is None:
+        return True
+    return (trig.below == ev.below and trig.above == ev.above
+            and float(trig.hold_s or 0.0) == float(ev.hold_s or 0.0))
 
 
 def _result_of(rec: dict) -> dict:
