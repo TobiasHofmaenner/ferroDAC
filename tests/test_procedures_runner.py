@@ -500,6 +500,28 @@ def test_timeout_is_a_warning_result_with_ok_false_report(rig):
     assert "not reached within 1 min 00 s" in doc
 
 
+def test_a_report_not_placed_is_a_warning_with_the_reason(rig):
+    """The doc service could not place the block: the run is not a plain 'ok' — a
+    warning whose problems say where the report was meant to go."""
+    proj, svc, runner, path = rig
+    svc.not_placed = True
+    start(runner, [spec(proj, path)], enable=["A"])
+    feed(runner, make_tag("n1", T0, "probe"))
+    st = runner.state("A")
+    assert st.status == Status.WARNING and st.last_result["result"] == "warning"
+    assert any("report not placed in README.md under 'Probes'" in p
+               for p in st.last_result["problems"])
+    rec = [r for r in runlog(proj)["runs"].values() if r["event"]["id"] == "n1"][0]
+    assert rec["result"] == "warning" and rec["outputs"]["problems"]
+    svc.not_placed = False
+    with open(os.path.join(proj, "README.md"), "w", encoding="utf-8") as fh:
+        fh.write("# Notes\n\n```\ntyping\n")                       # an open fence
+    feed(runner, make_tag("n2", T0 + 1, "probe"))
+    st = runner.state("A")
+    assert st.last_result["result"] == "warning"
+    assert any("unclosed code fence" in p for p in st.last_result["problems"])
+
+
 BROKEN = '''\
 ID = "broken"
 from ferrodac.procedures import on_tag

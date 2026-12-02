@@ -1654,7 +1654,11 @@ per-instance settings** with the file's constants as defaults.
   the editor's own save instead of being overwritten by the next keystroke (the two
   new bridge calls, `currentText` and `applyText`, and the rebuilt `dist/` ship with
   this). After writing, the service checks the block is present and otherwise marks
-  the run "report not placed". A doc write refused on Windows (the file held open) is
+  the run "report not placed": the run's result is a *warning* (never a plain "ok")
+  whose problems name the doc and heading, in the run log and on the card. A doc
+  that ends inside an unclosed code fence (someone mid-typing) is not written into —
+  an appended heading would vanish into the fence and every re-run would add
+  another — and counts as not placed with that reason. A doc write refused on Windows (the file held open) is
   retried briefly.
 - **Plots come from the app's renderer through one FIFO on the GUI thread** that
   recording exports share. `ctx.plot(sinks, t0, t1, title=None, name="plot",

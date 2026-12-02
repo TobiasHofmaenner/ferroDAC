@@ -55,6 +55,7 @@ from .contract import (Cancelled, EventTrigger, LoadedProcedure, ProcedureError,
                        load_module)
 from .events import (PredicateEvent, ReadingEvent, SpanEvent, TagEvent, ThresholdEvent,
                      event_from_dict, event_to_dict)
+from .services import NOT_PLACED
 from .templates import duration
 from .triggers import (REF_PROCEDURE, EdgeDetector, PredicateView, ThresholdDetector,
                        dedupe_key, in_project, in_window, is_own, resolve_window,
@@ -1332,6 +1333,15 @@ class ProcedureRunner:
                 except Timeout as e:
                     self._timeout_result(ctx, e)
             oc.status, oc.result = "done", ("warning" if ctx.warned else "ok")
+            missed = [b for b in ctx.outputs["blocks"] if b.get("action") == NOT_PLACED]
+            for b in missed:
+                # §18.4: a block the doc service could not place marks the run
+                # "report not placed" — never a plain "ok" on the card
+                why = f" ({b['reason']})" if b.get("reason") else ""
+                ctx.problems.append(f"report not placed in {b.get('doc')} under "
+                                    f"{b.get('heading')!r}{why}")
+            if missed and oc.result == "ok":
+                oc.result = "warning"
         except Cancelled:
             if job.cancel_reason or self._closing:
                 oc.status, oc.result = "interrupted", "interrupted"
@@ -1382,6 +1392,7 @@ class ProcedureRunner:
             log.warning("procedure %s: timeout report not placed", ctx.instance.name,
                         exc_info=True)
             ctx.log(f"report not placed: {type(re).__name__}: {re}")
+            ctx.problems.append(f"report not placed: {type(re).__name__}: {re}")
 
     def _error_tag(self, spec: InstanceSpec, event, e: BaseException, rl: RunLog) -> None:
         kind = type(e).__name__

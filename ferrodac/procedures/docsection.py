@@ -24,6 +24,11 @@ Rules, all line-based:
   by blank lines. A missing heading is appended at the end of the document as
   ``## Heading``. An ``anchor`` (``<!-- ferrodac:anchor id="…" -->`` on its own
   line) overrides the heading: blocks then stack below the anchor.
+* **Never write into an open code fence.** A doc that ends inside an unclosed
+  fence (someone is typing in the editor) would swallow an appended heading and
+  block as code — invisible to the next run, which would append another. Such an
+  insertion is refused (``not_placed``, with the reason) instead; replacing an
+  existing block outside the fence still works.
 * **Never touch other text.** Lines outside the markers are kept byte for byte
   (each keeps its own line ending); new lines use the document's dominant ending
   (CRLF when the text has any), and a missing final newline stays missing.
@@ -49,6 +54,8 @@ INSERTED = "inserted"
 REPLACED = "replaced"
 KEPT_EDITED = "kept_edited"
 HEADING_CREATED = "heading_created"
+NOT_PLACED = "not_placed"
+OPEN_FENCE = "the doc ends inside an unclosed code fence"
 
 
 @dataclass(frozen=True)
@@ -63,6 +70,7 @@ class Outcome:
     sha: str = ""
     changed: bool = False
     anchor_found: "bool | None" = None
+    reason: str = ""                       # why a block was not placed
 
     def as_dict(self) -> dict:
         return asdict(self)
@@ -124,6 +132,7 @@ class _Scan:
     headings: list      # [(idx, level, normalised)]
     blocks: list        # [BlockInfo]
     anchors: dict       # id -> idx
+    open_fence: "int | None" = None    # the opener of a fence still open at EOF
 
 
 def _scan(lines: list) -> _Scan:
@@ -133,7 +142,7 @@ def _scan(lines: list) -> _Scan:
     outside fences and outside blocks — a heading inside a block belongs to the
     rendered snippet, not to the document's outline."""
     fenced = [False] * len(lines)
-    fence = None                           # (char, length) of the open fence
+    fence = None                           # (char, length, opener idx) of the open fence
     for i, (content, _e) in enumerate(lines):
         m = _FENCE.match(content)
         if fence is not None:
@@ -143,7 +152,7 @@ def _scan(lines: list) -> _Scan:
                 fence = None
         elif m:
             fenced[i] = True
-            fence = (m.group(1)[0], len(m.group(1)))
+            fence = (m.group(1)[0], len(m.group(1)), i)
     blocks, inside = [], [False] * len(lines)
     open_block = None                      # (idx, id, sha)
     for i, (content, _e) in enumerate(lines):
@@ -171,7 +180,7 @@ def _scan(lines: list) -> _Scan:
         hm = _HEADING.match(content)
         if hm:
             headings.append((i, len(hm.group(1)), normalise_heading(hm.group(2) or "")))
-    return _Scan(headings, blocks, anchors)
+    return _Scan(headings, blocks, anchors, fence[2] if fence is not None else None)
 
 
 def _block_lines(block_id: str, body: str, nl: str) -> "tuple[list, str]":
@@ -245,6 +254,13 @@ def upsert_block(text: str, heading: str, block_id: str, body: str, *,
         out = _join(lines)
         return out, Outcome(REPLACED, block_id, heading, multiple, b.start + 1, sha,
                             out != text)
+    def fenced_at(at: int) -> bool:
+        return scan.open_fence is not None and at > scan.open_fence
+
+    def refuse(found=None):
+        return text, Outcome(NOT_PLACED, block_id, heading, multiple, 0, sha, False, found,
+                             OPEN_FENCE)
+
     anchor_found = None
     if anchor is not None:
         idx = scan.anchors.get(anchor)
@@ -259,6 +275,8 @@ def upsert_block(text: str, heading: str, block_id: str, body: str, *,
                     j = at
                 else:
                     j += 1
+            if fenced_at(at):
+                return refuse(True)
             first = _insert(lines, at, new, nl, blank_before=True,
                             blank_after=at < len(lines) and not _is_blank(lines[at]))
             return _join(lines), Outcome(INSERTED, block_id, heading, multiple, first + 1,
@@ -271,11 +289,15 @@ def upsert_block(text: str, heading: str, block_id: str, body: str, *,
             if not _is_blank(lines[k]):
                 last = k
         at = last + 1
+        if fenced_at(at):
+            return refuse(anchor_found)
         first = _insert(lines, at, new, nl, blank_before=True,
                         blank_after=at < len(lines) and not _is_blank(lines[at]))
         return _join(lines), Outcome(INSERTED, block_id, heading, multiple, first + 1, sha,
                                      True, anchor_found)
     # no such heading: append "## Heading" and the block at the end
+    if fenced_at(len(lines)):
+        return refuse(anchor_found)
     title = heading.strip().lstrip("#").strip() or "Report"
     if not lines:
         lines = [[f"## {title}", nl], ["", nl]]

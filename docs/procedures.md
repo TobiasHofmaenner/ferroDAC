@@ -311,6 +311,10 @@ The snippet lands in the doc between two invisible markers:
   you edit the text inside a block, the next run leaves it alone and the card offers
   *Replace* / *Keep*; Build report lists such blocks.
 - Nothing outside the markers is ever changed.
+- **Not placed.** If the block could not be written (the doc was held open on
+  Windows, the editor did not confirm it, or the doc ends inside an unclosed
+  ```` ``` ```` code fence), the run finishes as a *warning* and the card says
+  "report not placed" with the doc and heading. Fix the cause and *Run again*.
 
 ## Results as tags
 

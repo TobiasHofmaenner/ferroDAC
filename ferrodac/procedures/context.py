@@ -500,7 +500,8 @@ class Context:
                .replace(os.sep, "/"), "heading": head, "anchor": anchor,
                "action": getattr(outcome, "action", outcome if isinstance(outcome, str)
                                  else NOT_PLACED),
-               "multiple": bool(getattr(outcome, "multiple", False)), "body": snippet}
+               "multiple": bool(getattr(outcome, "multiple", False)),
+               "reason": str(getattr(outcome, "reason", "") or ""), "body": snippet}
         self.outputs["blocks"].append(rec)
         return snippet
 

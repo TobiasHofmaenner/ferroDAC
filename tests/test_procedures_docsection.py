@@ -105,6 +105,31 @@ def test_headings_inside_fences_and_blocks_do_not_count():
     assert ds.find_block(fenced, "i:z") is None
 
 
+def test_an_unclosed_fence_refuses_instead_of_stacking_headings():
+    """A doc ending inside an open fence (someone is typing) would swallow the
+    appended heading and block as code, and every re-run would append another:
+    the insertion is refused (not_placed, with the reason) and the text is kept."""
+    doc = "# Notes\n\n```\nsome code\n"
+    for _ in range(3):
+        new, out = ds.upsert_block(doc, "Pumpdown", "A:t1", "body")
+        assert out.action == ds.NOT_PLACED and out.reason == ds.OPEN_FENCE
+        assert new == doc
+    sect = "# Notes\n\n## Pumpdown\n\ntext\n\n```\nopen\n"         # section runs into it
+    new, out = ds.upsert_block(sect, "Pumpdown", "A:t1", "body")
+    assert out.action == ds.NOT_PLACED and new == sect
+    # a heading BEFORE the open fence, whose section ends before it, still works
+    ok = "## Pumpdown\n\ntext\n\n## Code\n\n```\nopen\n"
+    new, out = ds.upsert_block(ok, "Pumpdown", "A:t1", "body")
+    assert out.action == ds.INSERTED and new.index("A:t1") < new.index("## Code")
+    # an existing block outside the fence is still replaced
+    placed, _ = ds.upsert_block("## Pumpdown\n", "Pumpdown", "A:t1", "v1")
+    new, out = ds.upsert_block(placed + "\n```\nopen\n", "Pumpdown", "A:t1", "v2")
+    assert out.action == ds.REPLACED and "v2" in new
+    # once the fence is closed, the block goes in
+    new, out = ds.upsert_block(doc + "```\n", "Pumpdown", "A:t1", "body")
+    assert out.action == ds.HEADING_CREATED
+
+
 def test_multiple_matches_first_wins_and_reported():
     doc = "## Pumpdown\n\nA\n\n## 2 pumpdown\n\nB\n"
     out, oc = ds.upsert_block(doc, "Pumpdown", "i:a", "x")
