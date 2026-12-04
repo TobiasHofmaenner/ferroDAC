@@ -9,7 +9,7 @@ Tags are cheap and reversible — annotate freely. Add at `now` during a live ru
 
 ## Steps
 1. `tag.add {label, comment, t?}` — add a marker. Omit `t` to tag NOW; pass a unix `t` to mark a past event (tag.add defaults to now, NOT the replay head). Keep the returned `id`.
-2. `tag.list` — review every marker (id, t, label, severity).
+2. `tag.list` — review every marker (id, t, label, severity); narrow it with `kind`, a window `t0`/`t1`, a `ref` (`sample:<id>`, `procedure:<instance>`), a `project`, or `include_deleted: false`.
 3. `tag.update {id, label?, comment?, severity?, color?}` — refine a marker; severity is one of the allowed set. The tag's TIME is immutable.
 4. Reviewing a past event? `time.seek {t}` scrubs the replay head there to inspect context, then `tag.add {label, t}` marks that exact instant.
 5. `tag.remove {id}` — tombstone a mistaken tag (destructive: needs admin scope + confirm=true; the delete propagates over hub sync).
