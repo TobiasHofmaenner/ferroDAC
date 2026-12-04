@@ -650,6 +650,21 @@ class ProcedureRunner:
         forced rewrite (returns its run id); Keep forgets the warning."""
         return self._call(lambda: self._resolve_edited(pid, block_id, replace_block))
 
+    @property
+    def closing(self) -> bool:
+        """True once ``shutdown`` started (a waiting caller stops waiting)."""
+        return self._closing
+
+    def has_run(self, run_id: str) -> bool:
+        """Whether ``run_id`` is a run this runner queued this session (and still
+        remembers: the newest 500 are kept), so ``wait_run`` can answer for it."""
+        return run_id in self._runs
+
+    def run_history(self, project_path: str, pid: "str | None" = None) -> list:
+        """``[(run_key, record)]`` from that project's run log (``local.json``) for
+        ``pid`` (every instance for None), oldest first — the records are copies."""
+        return self._log(project_path).entries(pid)
+
     def wait_run(self, run_id: str, timeout: "float | None" = None) -> "list | None":
         """The outcomes of run ``run_id`` once it finished, None on timeout."""
         job = self._runs.get(run_id)

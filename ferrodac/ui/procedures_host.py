@@ -373,6 +373,16 @@ class ProcedureHost(QObject):
     def path(self, pid: str) -> str:
         return self._abs(self._need(pid))
 
+    def has_library(self, pid: str) -> bool:
+        """Whether the user library (or the built-in set) has a procedure with this
+        instance's ID, i.e. whether *Update from library* can do anything."""
+        return loader.library_counterpart(self._abs(self._need(pid))) is not None
+
+    def run_history(self, pid: "str | None" = None) -> list:
+        """``[(run_key, record)]`` of this machine's run log for the active project
+        (``pid``'s runs, or every instance's), oldest first."""
+        return self.runner.run_history(self._require_project().path, pid)
+
     def library_differs(self, pid: str) -> bool:
         return bool(self._lib_differs.get(pid))
 

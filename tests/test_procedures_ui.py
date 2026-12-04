@@ -717,17 +717,17 @@ def test_import_refuses_a_duplicate_id_and_asks_before_replacing(
 
 
 def test_params_keep_their_declared_type(qapp):
-    from ferrodac.ui.procedures_dock import SettingsDialog, _parse_param
-    assert _parse_param("3*3600", 10800) == 10800
-    assert isinstance(_parse_param("3*3600", 10800), int)
-    assert _parse_param("1e-3", 1e-4) == pytest.approx(1e-3)
-    assert _parse_param("2", 1.5) == 2.0 and isinstance(_parse_param("2", 1.5), float)
-    assert _parse_param("no", True) is False and _parse_param("on", False) is True
-    assert _parse_param("abc", "x") == "abc" and _parse_param("'q'", "x") == "q"
+    from ferrodac.ui.procedures_dock import SettingsDialog, parse_param
+    assert parse_param("3*3600", 10800) == 10800
+    assert isinstance(parse_param("3*3600", 10800), int)
+    assert parse_param("1e-3", 1e-4) == pytest.approx(1e-3)
+    assert parse_param("2", 1.5) == 2.0 and isinstance(parse_param("2", 1.5), float)
+    assert parse_param("no", True) is False and parse_param("on", False) is True
+    assert parse_param("abc", "x") == "abc" and parse_param("'q'", "x") == "q"
     for bad, default in (("1e-3 mbar", 1e-3), ("3 * x", 10800), ("1.5", 3),
                          ("maybe", True), ("__import__('os')", 1.0)):
         with pytest.raises(ValueError):
-            _parse_param(bad, default)
+            parse_param(bad, default)
 
     class Meta:
         params = {"threshold": {"value": 1e-3, "label": "Threshold", "unit": "mbar"}}

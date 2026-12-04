@@ -183,9 +183,15 @@ def _scan(lines: list) -> _Scan:
     return _Scan(headings, blocks, anchors, fence[2] if fence is not None else None)
 
 
-def _block_lines(block_id: str, body: str, nl: str) -> "tuple[list, str]":
+def check_block_id(block_id: str) -> None:
+    """Raise ValueError when ``block_id`` cannot sit in a begin marker (a quote, a
+    line break or ``--``, which would end the HTML comment)."""
     if '"' in block_id or "\n" in block_id or "\r" in block_id or "--" in block_id:
         raise ValueError(f"block id {block_id!r} cannot sit in a marker")
+
+
+def _block_lines(block_id: str, body: str, nl: str) -> "tuple[list, str]":
+    check_block_id(block_id)
     text = _norm_body(body)
     sha = body_sha(text)
     lines = [[f'<!-- ferrodac:block id="{block_id}" sha="{sha}" -->', nl]]
