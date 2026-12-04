@@ -1787,7 +1787,17 @@ runner, context); the app adapts it through an injected services object.
   `procedure.list` (with each sink's key, label, unit and bound source),
   `procedure.add`, `procedure.remove`, `procedure.enable`, `procedure.run {id, t |
   t0,t1}` (queues and returns `{run_id}` at once), `procedure.status`; `tag.add` gains
-  `kind`, `severity`, `t_end`, `payload` and `refs`.
+  `kind`, `severity`, `t_end`, `payload` and `refs`. Every card action has a verb
+  too: `procedure.configure` (⚙), `procedure.run_again`, `procedure.resolve_block`,
+  `procedure.trust`, `procedure.import`, `procedure.library_diff` (read) and
+  `procedure.update_from_library` (destructive). `procedure.wait {run_id}` (read)
+  and `procedure.build_report {t0?, t1?}` WAIT on the caller's thread, never the
+  GUI's (their GUI-confined reads hop over; `runner.build_report`'s one deadline
+  and `busy` / `timeout` outcomes apply); `procedure.runs` (read) lists the run log.
+  `doc.upsert_block` (scope control) places a managed block through the host's doc
+  write (it applies inside an open editor). `tag.list` takes `kind`, `t0`/`t1`,
+  `ref`, `project`, `include_deleted` filters (none = the whole catalog as before);
+  `sample.current` takes a data time `t`.
 
 #### Not in this step
 

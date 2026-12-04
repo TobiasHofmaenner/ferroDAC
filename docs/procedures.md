@@ -141,7 +141,23 @@ library*.
   `procedure.enable {id, on}`, `procedure.run {id, t | t0, t1}` (returns
   `{run_id}` at once) and `procedure.status {id?}`. A file this machine has not
   trusted runs through a verb only with `"trust": true`. `tag.add` takes `kind`,
-  `severity`, `t_end`, `payload` and `refs` too.
+  `severity`, `t_end`, `payload` and `refs` too. The card's other actions:
+  `procedure.configure {id, name?, params?, heading?, doc?, watch?}` (⚙; params
+  typed like the dialog, `null` resets one; watch `"campaign"` | `"live"` |
+  `{t0, t1|null}`), `procedure.run_again {id, event_id?, trust?}`,
+  `procedure.resolve_block {id, block_id, replace}` (Replace / Keep for a
+  hand-edited block), `procedure.trust {id}`, `procedure.import {path, replace?}`,
+  `procedure.library_diff {id}` (read) and `procedure.update_from_library {id}`
+  (destructive: `confirm`). The waits block the caller, never the GUI:
+  `procedure.wait {run_id, timeout?}` (read; ≤ 300 s) returns a run's outcomes,
+  `procedure.build_report {t0?, t1?, timeout?}` builds the report over the
+  campaign span or a window (≤ 600 s, one deadline: a busy instance gets `busy`, a
+  job still queued at the deadline `timeout`). `procedure.runs {id?, limit?}`
+  (read) is this machine's run history. `doc.upsert_block {heading, block_id,
+  body, name?, force?, anchor?}` (scope `control`) writes a managed block of your
+  own through the same doc service; `tag.list` filters by `kind`, `t0`/`t1`,
+  `ref`, `project` and `include_deleted`; `sample.current {t?}` answers for a
+  past data time.
 
 ## Triggers
 
