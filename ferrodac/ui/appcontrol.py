@@ -22,7 +22,7 @@ from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import ACKNOWLEDGE, CHOICE, CONFIRM
 from ..core.media import MediaError
 from ..core.sinkvalue import SinkValueError
-from ..core.tag import REF_DIMS, SEVERITIES, marker_to_dict
+from ..core.tag import REF_DIMS, SAMPLE_KIND, SEVERITIES, marker_to_dict
 from .tasks import GuiTimeout
 
 
@@ -53,6 +53,8 @@ def _coerce_answer(prompt, answer):
 # The photo categories a companion (phone) upload can be filed under — a fixed,
 # closed set ('generic' is the catch-all). Shared with the companion server.
 MEDIA_CATEGORIES = ("setup", "sample", "result", "generic")
+
+RUNS_CAP = 1000              # procedure.runs answers at most this many records
 
 
 # -- serializers (verbs must return JSON-able results) ----------------------
@@ -201,6 +203,177 @@ def _tag_add_fields(p: dict) -> dict:
     return kw
 
 
+def _json_safe(v):
+    """``v`` with every non-finite float as None and tuples/sets as lists, all the
+    way down — JSON has no NaN/Infinity and Starlette's JSONResponse refuses one."""
+    if isinstance(v, float):
+        return v if math.isfinite(v) else None
+    if isinstance(v, dict):
+        return {str(k): _json_safe(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple, set, frozenset)):
+        return [_json_safe(x) for x in v]
+    return v
+
+
+def _opt_number(verb: str, p: dict, key: str) -> "float | None":
+    """``p[key]`` as a finite float, None when absent/null; a ControlError naming the
+    verb otherwise (a bool is not a number here)."""
+    v = p.get(key)
+    if v is None:
+        return None
+    if isinstance(v, bool):
+        raise ControlError(f"{verb}: {key!r} must be a number, not {v!r}")
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise ControlError(f"{verb}: {key!r} must be a number, not {v!r}") from None
+    if not math.isfinite(f):
+        raise ControlError(f"{verb}: {key!r} must be a finite number")
+    return f
+
+
+def _opt_bool(verb: str, p: dict, key: str, default: "bool | None" = None):
+    """``p[key]`` as a strict boolean (``default`` when absent/null) — a connector's
+    ``"no"`` string must not read as true."""
+    v = p.get(key)
+    if v is None:
+        return default
+    if not isinstance(v, bool):
+        raise ControlError(f"{verb}: {key!r} must be true or false, not {v!r}")
+    return v
+
+
+def _wait_seconds(verb: str, p: dict, default: float, cap: float) -> float:
+    """The ``timeout`` param of a waiting verb: seconds >= 0, ``default`` when
+    omitted, clamped to ``cap``."""
+    t = _opt_number(verb, p, "timeout")
+    if t is None:
+        return default
+    if t < 0:
+        raise ControlError(f"{verb}: 'timeout' must be >= 0 seconds")
+    return min(t, cap)
+
+
+def _param_value(pname: str, value, default):
+    """A ``procedure.configure`` param value typed like the ⚙ dialog types it: a
+    string goes through the dialog's own parser (``"3 * 3600"`` for an int, ``"no"``
+    for a bool); a JSON value must already have the declared type (the default's;
+    an int is fine for a float, a whole float for an int)."""
+    verb = "procedure.configure"
+    if isinstance(value, str) and not isinstance(default, str):
+        from .procedures_dock import parse_param
+        try:
+            return parse_param(value, default)
+        except ValueError as exc:
+            raise ControlError(f"{verb}: param {pname!r} {exc}") from None
+    num = (float(value) if isinstance(value, (int, float)) and not isinstance(value, bool)
+           else None)
+    if isinstance(default, bool):
+        if isinstance(value, bool):
+            return value
+        raise ControlError(f"{verb}: param {pname!r} expects true or false")
+    if isinstance(default, int):
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value                      # exact, however large
+        if num is not None and math.isfinite(num) and num.is_integer():
+            return int(num)
+        raise ControlError(f"{verb}: param {pname!r} expects a whole number")
+    if isinstance(default, float):
+        if num is not None and math.isfinite(num):
+            return num
+        raise ControlError(f"{verb}: param {pname!r} expects a finite number")
+    if isinstance(default, str):
+        return value                         # a str (the branch above took the rest)
+    if default is None:
+        return value
+    if isinstance(default, tuple) and isinstance(value, list):
+        value = tuple(value)
+    if not isinstance(value, type(default)):
+        raise ControlError(
+            f"{verb}: param {pname!r} expects a {type(default).__name__}")
+    return value
+
+
+def _watch_value(w):
+    """``procedure.configure``'s ``watch``, validated (``normalise_watch`` would turn
+    anything it cannot read into "campaign" without a word)."""
+    verb = "procedure.configure"
+    if isinstance(w, str) and w in ("campaign", "live"):
+        return w
+    if isinstance(w, dict):
+        extra = sorted(set(w) - {"t0", "t1"})
+        if extra:
+            raise ControlError(f"{verb}: watch takes only 't0' and 't1', not {extra}")
+        t0 = _opt_number(verb, w, "t0")
+        t1 = _opt_number(verb, w, "t1")
+        if t0 is None:
+            raise ControlError(f"{verb}: a watch window needs 't0' (unix seconds)")
+        if t1 is not None and t1 <= t0:
+            raise ControlError(f"{verb}: the watch window needs t0 < t1")
+        return {"t0": t0, "t1": t1}
+    raise ControlError(f'{verb}: watch must be "campaign", "live" or '
+                       f'{{"t0": T, "t1": T|null}}, not {w!r}')
+
+
+def _template_dict(i) -> dict:
+    """procedure.templates' entry for a TemplateInfo."""
+    return {"id": i.id, "title": i.title, "source": i.source, "path": i.path,
+            "doc": i.doc, "error": i.error}
+
+
+def _tag_list_filter(p: dict):
+    """tag.list's optional filters, validated, as a predicate over marker dicts; None
+    when no filter is given (tag.list then answers exactly what it always did).
+
+    ``kind``: equal; ``t0``/``t1``: the tag's [t, t_end] (a point tag's t; an OPEN
+    ``sample`` span runs on) overlaps [t0, t1]; ``ref``: ``"<dim>:<id>"`` is in its
+    full refs (``project:`` refs included); ``project``: in its projects;
+    ``include_deleted`` false drops tombstones."""
+    verb = "tag.list"
+    kind = p.get("kind")
+    if kind is not None and not isinstance(kind, str):
+        raise ControlError(f"{verb}: 'kind' must be a string")
+    t0 = _opt_number(verb, p, "t0")
+    t1 = _opt_number(verb, p, "t1")
+    if t0 is not None and t1 is not None and t1 < t0:
+        raise ControlError(f"{verb}: needs t0 <= t1")
+    ref = p.get("ref")
+    if ref is not None:
+        dim, _, rid = str(ref).partition(":")
+        if dim not in REF_DIMS or not rid:
+            raise ControlError(f"{verb}: bad ref {ref!r} — '<dim>:<id>' with dim one "
+                               f"of {list(REF_DIMS)}")
+        ref = str(ref)
+    project = p.get("project")
+    if project is not None:
+        project = str(project)
+    deleted = _opt_bool(verb, p, "include_deleted", True)
+    if (kind is None and t0 is None and t1 is None and ref is None
+            and project is None and deleted):
+        return None
+
+    def keep(d: dict) -> bool:
+        if not deleted and d.get("deleted"):
+            return False
+        if kind is not None and d.get("kind") != kind:
+            return False
+        if ref is not None and ref not in (d.get("refs") or ()):
+            return False
+        if project is not None and project not in (d.get("projects") or ()):
+            return False
+        if t0 is not None or t1 is not None:
+            start = float(d.get("t") or 0.0)
+            end = d.get("t_end")
+            if end is None:
+                end = math.inf if d.get("kind") == SAMPLE_KIND else start
+            if t1 is not None and start > t1:
+                return False
+            if t0 is not None and float(end) < t0:
+                return False
+        return True
+    return keep
+
+
 def _procedure_dict(host, e: dict) -> dict:
     """procedure.list's entry: the instance, its sinks (key, label, unit, bound
     source) and its state."""
@@ -226,11 +399,14 @@ def _procedure_state(st) -> "dict | None":
     return d
 
 
-def _register_procedure_verbs(s, app, gui) -> None:
+def _register_procedure_verbs(s, app, gui, on_gui) -> None:
     """procedure.* (DESIGN §18.4): scope ``admin`` for everything that adds, enables
     or runs code. A file this machine has not trusted is only run with
-    ``trust: true`` (the verb then records the trust, as the GUI's question does)."""
-    from ..procedures import ProcedureError
+    ``trust: true`` (the verb then records the trust, as the GUI's question does).
+    ``procedure.wait`` and ``procedure.build_report`` block the CALLER's thread
+    (never the GUI's); every other verb runs on the GUI thread."""
+    from ..procedures import Cancelled, ProcedureError
+    from .procedures_host import PAUSED_TEXT
 
     def host():
         h = getattr(app, "procedures", None)
@@ -248,13 +424,14 @@ def _register_procedure_verbs(s, app, gui) -> None:
         def run(p):
             try:
                 return fn(p)
-            except ProcedureError as exc:
+            except (ProcedureError, OSError) as exc:
                 raise ControlError(str(exc)) from exc
+            except Cancelled as exc:             # a BaseException: never let it out
+                raise ControlError("procedures are shutting down") from exc
         return gui(run)
 
     def _templates(_):
-        return [{"id": i.id, "title": i.title, "source": i.source, "path": i.path,
-                 "doc": i.doc, "error": i.error} for i in host().templates()]
+        return [_template_dict(i) for i in host().templates()]
     s.query("procedure.templates", wrap(_templates),
             description="The procedure templates this project can add (project, your "
                         "library, built in; one per ID), with their docstrings.",
@@ -326,7 +503,8 @@ def _register_procedure_verbs(s, app, gui) -> None:
                description="Run an instance now and return {run_id} at once (it queues): "
                            "'t' places its trigger tag (aimed at this instance) at that "
                            "data time (default now); 't0','t1' replay that window through "
-                           "its triggers, then on_span. See procedure.status.",
+                           "its triggers, then on_span. procedure.wait {run_id} "
+                           "gives its outcomes; procedure.status the card's state.",
                params={"id": {"type": "string", "required": True},
                        "t": {"type": "number"}, "t0": {"type": "number"},
                        "t1": {"type": "number"}, "trust": {"type": "boolean"}},
@@ -340,10 +518,303 @@ def _register_procedure_verbs(s, app, gui) -> None:
     s.query("procedure.status", wrap(_status),
             description="An instance's state (or every instance's, keyed by id): status, "
                         "status text, enabled, routed/required, last result, queued, "
-                        "skipped events, orphaned runs, hand-edited blocks, error.",
+                        "skipped events (procedure.run_again {event_id}), orphaned "
+                        "runs, hand-edited blocks (procedure.resolve_block), error. "
+                        "A run's outcomes: procedure.wait; the history: procedure.runs.",
             params={"id": {"type": "string"}},
             returns="{id, name, status, status_text, enabled, routed, required, sinks, "
                     "last_result, running, queued, skipped, …} (or {id: …})")
+
+    # -- the card's other actions (⚙, Run again, Replace/Keep, Trust…, Import,
+    #    Update from library) and the waits (outcomes, Build report) -----------
+    def _configure(p):
+        pid = need(p)
+        h = host()
+        kw: dict = {}
+        if p.get("name") is not None:
+            name = p["name"]
+            if not isinstance(name, str) or not name.strip():
+                raise ControlError("procedure.configure: 'name' must be a non-empty string")
+            kw["name"] = name
+        if p.get("params") is not None:
+            given = p["params"]
+            if not isinstance(given, dict):
+                raise ControlError("procedure.configure: 'params' must be an object "
+                                   "{param: value}")
+            meta = h.meta(pid)
+            declared = dict(getattr(meta, "params", None) or {})
+            unknown = sorted(str(k) for k in given if k not in declared)
+            if unknown:
+                raise ControlError(f"procedure.configure: {unknown} not declared by the "
+                                   f"template (its params: {sorted(declared)})")
+            cur = dict(h.entry(pid).get("params") or {})
+            for k, v in given.items():
+                default = (declared[k] or {}).get("value")
+                if v is None:                         # back to the template's default
+                    cur.pop(k, None)
+                    continue
+                v = _param_value(k, v, default)
+                if v == default:
+                    cur.pop(k, None)
+                else:
+                    cur[k] = v
+            kw["params"] = cur
+        for k in ("heading", "doc"):
+            if p.get(k) is not None:
+                if not isinstance(p[k], str):
+                    raise ControlError(f"procedure.configure: {k!r} must be a string")
+                kw[k] = p[k]
+        if kw.get("doc", "").strip():
+            doc = kw["doc"].strip()
+            if os.path.isabs(doc) or h.project is None:
+                raise ControlError("procedure.configure: 'doc' is a path relative to "
+                                   "the project folder (e.g. README.md)")
+            _doc_path(h.project, doc)                 # ControlError on an escape
+        if p.get("watch") is not None:
+            kw["watch"] = _watch_value(p["watch"])
+        if not kw:
+            raise ControlError("procedure.configure: nothing to change (give name, "
+                               "params, heading, doc or watch)")
+        h.update(pid, **kw)
+        return _procedure_dict(h, h.entry(pid))
+    s.register("procedure.configure", wrap(_configure), scope="admin",
+               description="The card's ⚙ settings: rename, set params (only those the "
+                           "template declares; a value is typed like the dialog types "
+                           "it — a JSON value of the declared type, or a string such as "
+                           "\"3 * 3600\"; null resets one to the template's default; "
+                           "params not named keep their value), the report heading and "
+                           "doc (project-relative), and the watch window: \"campaign\", "
+                           "\"live\" or {\"t0\": T, \"t1\": T|null}.",
+               params={"id": {"type": "string", "required": True},
+                       "name": {"type": "string"}, "params": {"type": "object"},
+                       "heading": {"type": "string"}, "doc": {"type": "string"},
+                       "watch": {"type": ["string", "object"],
+                                 "description": "\"campaign\" | \"live\" | "
+                                                "{\"t0\": T, \"t1\": T|null}"}},
+               returns="the instance (as procedure.list)")
+
+    def _run_again(p):
+        pid = need(p)
+        ev = p.get("event_id")
+        if ev is not None and (not isinstance(ev, str) or not ev):
+            raise ControlError("procedure.run_again: 'event_id' must be a non-empty "
+                               "string (an id from procedure.status' skipped_events)")
+        try:
+            run_id = host().run_again(pid, ev or None,
+                                      trust=_opt_bool("procedure.run_again", p, "trust",
+                                                      False))
+        except ProcedureError as exc:
+            raise ControlError(f"procedure.run_again: {exc}") from exc
+        return {"run_id": run_id}
+    s.register("procedure.run_again", wrap(_run_again), scope="admin",
+               description="Run again: re-run the instance's last event, or 'event_id' "
+                           "(e.g. one of procedure.status' skipped_events[].id), "
+                           "bypassing the dedupe. Returns {run_id} at once; "
+                           "procedure.wait gives the outcomes. An untrusted file needs "
+                           "'trust': true.",
+               params={"id": {"type": "string", "required": True},
+                       "event_id": {"type": "string"}, "trust": {"type": "boolean"}},
+               returns="{run_id}")
+
+    def _resolve_block(p):
+        pid = need(p)
+        bid = p.get("block_id")
+        if not isinstance(bid, str) or not bid:
+            raise ControlError("procedure.resolve_block: 'block_id' must be a string")
+        replace = p.get("replace")
+        if not isinstance(replace, bool):
+            raise ControlError("procedure.resolve_block: 'replace' must be true "
+                               "(rewrite the block) or false (keep the hand edit)")
+        h = host()
+        st = h.state(pid)
+        edited = list(getattr(st, "edited_blocks", None) or [])
+        if bid not in edited:
+            raise ControlError(f"procedure.resolve_block: {bid!r} is not a hand-edited "
+                               f"block of {pid!r} (hand-edited: {edited or 'none'})")
+        run_id = h.resolve_edited(pid, bid, replace)
+        return {"ok": True, "block_id": bid, "replace": replace, "run_id": run_id}
+    s.register("procedure.resolve_block", wrap(_resolve_block), scope="admin",
+               description="The card's Replace / Keep for a report block a person "
+                           "edited (procedure.status' edited_blocks): 'replace': true "
+                           "queues a forced rewrite (its run_id; see procedure.wait), "
+                           "false keeps the edit and forgets the warning (run_id null).",
+               params={"id": {"type": "string", "required": True},
+                       "block_id": {"type": "string", "required": True},
+                       "replace": {"type": "boolean", "required": True}},
+               returns="{ok, block_id, replace, run_id|null}")
+
+    def _trust(p):
+        pid = need(p)
+        if not host().trust(pid, trust=True):
+            raise ControlError("procedure.trust: the trust could not be recorded on "
+                               "this machine (see the app log)")
+        return {"ok": True, "id": pid, "trusted": True}
+    s.register("procedure.trust", wrap(_trust), scope="admin",
+               description="Trust the instance's file (and its report templates) as "
+                           "they are now on THIS machine — the card's Trust… — and "
+                           "re-arm an enabled instance that waits as 'untrusted' (a "
+                           "changed file, e.g. after a git pull). The file is Python "
+                           "that runs with the app's full rights.",
+               params={"id": {"type": "string", "required": True}},
+               returns="{ok, id, trusted: true}")
+
+    def _import(p):
+        path = p.get("path")
+        if not isinstance(path, str) or not os.path.isabs(path):
+            raise ControlError("procedure.import: 'path' must be an absolute path to a "
+                               ".py file on this machine")
+        if not path.endswith(".py") or not os.path.isfile(path):
+            raise ControlError(f"procedure.import: no procedure file {path!r} (a .py "
+                               "file on this machine)")
+        from .procedures_host import ImportConflict
+        try:
+            info = host().import_file(
+                path, replace=_opt_bool("procedure.import", p, "replace", False))
+        except ImportConflict as exc:
+            raise ControlError(f"procedure.import: {exc} — pass 'replace': true to "
+                               "replace it") from exc
+        return _template_dict(info)
+    s.register("procedure.import", wrap(_import), scope="admin",
+               description="Copy a procedure file (and its report templates) from "
+                           "anywhere on this machine into the project's procedures/ "
+                           "folder; returns the copy as a template ready for "
+                           "procedure.add. A different file of that name already there "
+                           "is refused unless 'replace': true (it is kept as "
+                           "<name>.bak); a file whose ID another project file has is "
+                           "refused. Nothing is run.",
+               params={"path": {"type": "string", "required": True},
+                       "replace": {"type": "boolean"}},
+               returns="{id, title, source, path, doc, error} (as procedure.templates)")
+
+    def _library_diff(p):
+        pid = need(p)
+        h = host()
+        has = h.has_library(pid)
+        return {"has_library": has, "differs": h.library_differs(pid),
+                "files": h.library_update_files(pid) if has else []}
+    s.query("procedure.library_diff", wrap(_library_diff),
+            description="Whether the user library (or the built-in set) has this "
+                        "instance's procedure, whether it differs from the project's "
+                        "copy, and the project files procedure.update_from_library "
+                        "would overwrite (each kept as <name>.bak).",
+            params={"id": {"type": "string", "required": True}},
+            returns="{has_library, differs, files: [project-relative path]}")
+
+    def _update_from_library(p):
+        pid = need(p)
+        backups = host().update_from_library(pid)
+        return {"ok": True, "id": pid, "backups": list(backups)}
+    s.register("procedure.update_from_library", wrap(_update_from_library),
+               scope="admin", destructive=True,
+               description="Replace the project's copy of the procedure with the "
+                           "library version (edits to the project copy are replaced; "
+                           "each overwritten file is kept beside it as <name>.bak). "
+                           "See procedure.library_diff first.",
+               params={"id": {"type": "string", "required": True}},
+               returns="{ok, id, backups: [project-relative path]}")
+
+    def _runs(p):
+        h = host()
+        limit = p.get("limit", 50)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ControlError("procedure.runs: 'limit' must be a whole number >= 1")
+        pid = p.get("id")
+        rows = h.run_history(str(pid) if pid else None)
+        return [_json_safe({**rec, "run_key": k})
+                for k, rec in rows[-min(limit, RUNS_CAP):]]
+    s.query("procedure.runs", wrap(_runs),
+            description="This machine's run history of the active project's "
+                        "procedures (procedures/local.json): one instance's runs "
+                        "('id'; also one that was removed) or every instance's, the "
+                        f"newest 'limit' (default 50, at most {RUNS_CAP}), oldest first.",
+            params={"id": {"type": "string"}, "limit": {"type": "integer"}},
+            returns="[{run_key, instance, status, started, ended, event, result, "
+                    "error, outputs, …}]")
+
+    # -- the waits: NOT gui()-wrapped. They block the caller's thread (like
+    #    project.backup); their GUI-confined reads hop over with on_gui.
+    def _wait(p):
+        verb = "procedure.wait"
+        run_id = p.get("run_id")
+        if not isinstance(run_id, str) or not run_id:
+            raise ControlError(f"{verb}: 'run_id' must be a string (from "
+                               "procedure.run / run_again / resolve_block)")
+        timeout = _wait_seconds(verb, p, 30.0, 300.0)
+        runner = host().runner
+        if not runner.has_run(run_id):
+            raise ControlError(f"{verb}: no run {run_id!r} in this session (a run_id "
+                               "from procedure.run / run_again / resolve_block)")
+        end = time.monotonic() + timeout
+        out = runner.wait_run(run_id, 0)
+        while out is None and not runner.closing:
+            left = end - time.monotonic()
+            if left <= 0:
+                break
+            out = runner.wait_run(run_id, min(left, 0.25))
+        return {"run_id": run_id, "done": out is not None,
+                "outcomes": (None if out is None
+                             else [_json_safe(o.as_dict()) for o in out])}
+    s.query("procedure.wait", _wait,
+            description="Wait up to 'timeout' seconds (default 30, at most 300) for a "
+                        "run to finish and return its outcomes (status done | failed | "
+                        "cancelled | interrupted | skipped, result, report blocks, "
+                        "tags, files, problems). done false = still running (call "
+                        "again); the run itself goes on either way.",
+            params={"run_id": {"type": "string", "required": True},
+                    "timeout": {"type": "number"}},
+            returns="{run_id, done, outcomes: [{instance_id, name, run_id, run_key, "
+                    "event_id, event_t, status, result, block, blocks, tags, files, "
+                    "error, problems}] | null}")
+
+    def _build_report(p):
+        verb = "procedure.build_report"
+        t0 = _opt_number(verb, p, "t0")
+        t1 = _opt_number(verb, p, "t1")
+        timeout = _wait_seconds(verb, p, 120.0, 600.0)
+        h = host()
+
+        def prepare():
+            if h.paused:
+                raise ControlError(f"{verb}: {PAUSED_TEXT}")
+            if t0 is None:
+                if t1 is not None:
+                    raise ControlError(f"{verb}: 't1' needs 't0'")
+                span = h.campaign_span()
+                if span is None:
+                    raise ControlError(f"{verb}: the active project has no campaign "
+                                       "span — pass 't0' (and 't1') for the window, or "
+                                       "set the span with project.set_span")
+            else:                          # an open end runs to now, as the span's does
+                span = (t0, t1 if t1 is not None else time.time())
+            n = sum(1 for e in h.entries()
+                    if getattr(h.state(e["id"]), "enabled", False))
+            return span, n
+        span, n = on_gui(prepare, effect=False)
+        if not span[1] > span[0]:
+            raise ControlError(f"{verb}: the window needs t0 < t1")
+        runner = h.runner
+        try:
+            outs = runner.build_report(span, timeout=timeout,
+                                       cancelled=lambda: runner.closing)
+        except Cancelled as exc:
+            raise ControlError(f"{verb}: the app is closing") from exc
+        except ProcedureError as exc:
+            raise ControlError(f"{verb}: {exc}") from exc
+        return {"t0": span[0], "t1": span[1], "instances": n,
+                "outcomes": [_json_safe(o.as_dict()) for o in outs]}
+    s.register("procedure.build_report", _build_report, scope="admin",
+               description="Build report: replay a window (default the active "
+                           "project's campaign span, an open span ending now; or "
+                           "'t0'..'t1', t1 default now) through EVERY enabled "
+                           "instance's triggers, then on_span, and wait for all of it "
+                           "(one deadline: 'timeout', default 120 s, at most 600). An "
+                           "instance busy with a live run gets a 'busy' outcome "
+                           "instead of queueing behind it; a job still queued at the "
+                           "deadline is dropped and listed as 'timeout' (a running one "
+                           "finishes on its card). Blocks the caller, not the GUI.",
+               params={"t0": {"type": "number"}, "t1": {"type": "number"},
+                       "timeout": {"type": "number"}},
+               returns="{t0, t1, instances (enabled), outcomes: [as procedure.wait]}")
 
 
 def build_control_surface(app) -> ControlSurface:
@@ -412,10 +883,31 @@ def build_control_surface(app) -> ControlSurface:
         return {"t0": t0, "t1": t1, "mode": getattr(tc.mode, "value", str(tc.mode))}
     s.query("time.window", _time_window, description="The current replay time window + mode.")
 
-    # gui()-wrapped: MarkerModel is GUI-confined — the (threadpool) localapi caller
-    # must not read it directly (same discipline as tag.add / tag.update / tag.remove).
-    s.query("tag.list", gui(lambda _: app.dashboard.markers.to_list(include_unparsed=False)),
-            description="All tags/markers.")
+    # MarkerModel is GUI-confined — the (threadpool) localapi caller must not read it
+    # directly (same discipline as tag.add / tag.update / tag.remove): the filters are
+    # validated here, the catalog is read (and filtered) on the GUI thread.
+    def _tag_list(p):
+        keep = _tag_list_filter(p)
+
+        def read():
+            rows = app.dashboard.markers.to_list(include_unparsed=False)
+            return rows if keep is None else [d for d in rows if keep(d)]
+        return on_gui(read, effect=False)
+    s.query("tag.list", _tag_list,
+            description="All tags/markers by time, tombstones included (deleted: true) "
+                        "— or those matching every filter given: 'kind'; 't0'/'t1' "
+                        "(unix s; a tag matches when its t, or its [t, t_end] region, "
+                        "overlaps the window — an open 'sample' span runs on); 'ref' "
+                        "('project:<id>', 'sample:<id>' or 'procedure:<instance>'); "
+                        "'project' (a project id in its projects); "
+                        "'include_deleted': false drops the tombstones.",
+            params={"kind": {"type": "string"}, "t0": {"type": "number"},
+                    "t1": {"type": "number"}, "ref": {"type": "string"},
+                    "project": {"type": "string"},
+                    "include_deleted": {"type": "boolean"}},
+            returns="[{id, t, kind, label, comment, color, t_end, run_dir, origin_kind, "
+                    "origin_id, scope, severity, payload, projects, version, deleted, "
+                    "immutable, refs}]")
 
     def _hub_status(_):
         hub = app.hub
@@ -756,9 +1248,9 @@ def build_control_surface(app) -> ControlSurface:
                params={"id": {"type": "string", "required": True}},
                returns="{ok, id}", destructive=True)
 
-    _register_procedure_verbs(s, app, gui)
+    _register_procedure_verbs(s, app, gui, on_gui)
     # -- samples (DESIGN §18.2): the lab-wide catalog + the mounted one ------
-    _register_sample_verbs(s, app, gui)
+    _register_sample_verbs(s, app, gui, on_gui)
 
     # -- docs (project lab-journal + docs/ references; file-as-truth) --------
     # NOT gui()-wrapped: no Qt objects, just (possibly-blocking) disk I/O — like
@@ -822,6 +1314,79 @@ def build_control_surface(app) -> ControlSurface:
                params={"text": {"type": "string", "required": True},
                        "name": {"type": "string"}},
                returns="{ok, name}")
+
+    # NOT gui()-wrapped: host.write_doc waits for the GUI-thread doc service (it
+    # applies inside an open editor, or writes the file), so it must be called from
+    # the caller's thread; waiting on the GUI thread would deadlock.
+    def _doc_upsert_block(p):
+        from ..procedures import NOT_PLACED, Cancelled, ProcedureError, docsection
+        verb = "doc.upsert_block"
+        for k in ("heading", "block_id", "body"):
+            if not isinstance(p.get(k), str):
+                raise ControlError(f"{verb}: {k!r} must be a string")
+        heading, block_id, body = p["heading"], p["block_id"], p["body"]
+        if not heading.strip():
+            raise ControlError(f"{verb}: 'heading' must not be empty")
+        if not block_id:
+            raise ControlError(f"{verb}: 'block_id' must not be empty")
+        try:
+            docsection.check_block_id(block_id)
+        except ValueError as exc:
+            raise ControlError(f"{verb}: {exc} (no quote, line break or '--')") from None
+        anchor = p.get("anchor")
+        if anchor is not None and not isinstance(anchor, str):
+            raise ControlError(f"{verb}: 'anchor' must be a string")
+        force = bool(_opt_bool(verb, p, "force", False))
+        host = getattr(app, "procedures", None)
+        if host is None:
+            raise ControlError(f"{verb}: procedures are not available")
+        project = _active_project(app)
+        name = p.get("name")
+        if name:
+            path = _doc_path(project, str(name))
+            if not path.lower().endswith((".md", ".markdown")):
+                raise ControlError(f"{verb}: {name!r} is not a markdown (.md) document")
+        else:
+            path = project.ensure_readme() or project.readme_path   # lab-journal default
+        rel = os.path.relpath(path, project.path).replace(os.sep, "/")
+
+        def mutate(text):
+            return docsection.upsert_block(text, heading, block_id, body,
+                                           anchor=anchor, force=force)
+        try:
+            outcome = host.write_doc(path, mutate)
+        except Cancelled as exc:
+            raise ControlError(f"{verb}: the app is closing") from exc
+        except ProcedureError as exc:
+            if "was not done within" in str(exc):
+                raise ControlTimeout(f"{verb}: {exc}", may_yet_apply=True) from exc
+            raise ControlError(f"{verb}: {exc}") from exc
+        if not isinstance(outcome, docsection.Outcome):     # the bare NOT_PLACED
+            raise ControlError(f"{verb}: the block was not placed in {rel} (the file "
+                               "could not be written, or its open editor did not take "
+                               "the change)")
+        if outcome.action == NOT_PLACED:
+            raise ControlError(f"{verb}: not placed in {rel}: {outcome.reason}")
+        return {**outcome.as_dict(), "name": rel}
+    s.register("doc.upsert_block", _doc_upsert_block,
+               description="Write a MANAGED block (the same block a procedure report "
+                           "uses) under a heading of a project markdown doc (default "
+                           "the README, created if missing): created at the end of the "
+                           "heading's section (the heading is appended when missing; "
+                           "'anchor' places it below <!-- ferrodac:anchor id=... -->), or "
+                           "replaced in place on a later call with the same block_id. "
+                           "A block a person edited is kept (action 'kept_edited', not "
+                           "an error) unless 'force': true. Goes through the doc "
+                           "service, so an editor open on the doc gets the change. A "
+                           "doc ending inside an open code fence is refused.",
+               params={"heading": {"type": "string", "required": True},
+                       "block_id": {"type": "string", "required": True},
+                       "body": {"type": "string", "required": True},
+                       "name": {"type": "string"}, "force": {"type": "boolean"},
+                       "anchor": {"type": "string"}},
+               returns="{action: inserted|replaced|heading_created|kept_edited, "
+                       "block_id, heading, multiple, line, sha, changed, anchor_found, "
+                       "reason, name}")
 
     # -- devices: get / remove / config / rename / rate ----------------------
     def _device_get(p):
@@ -1691,7 +2256,7 @@ def _sample_changes(verb: str, p: dict) -> dict:
     return out
 
 
-def _register_sample_verbs(s: ControlSurface, app, gui) -> None:
+def _register_sample_verbs(s: ControlSurface, app, gui, on_gui) -> None:
     """sample.list / get / add / update / remove / current / set_current. Every
     verb runs on the GUI thread (the store and the tag catalog live there)."""
     from ..core.samples import sample_to_dict
@@ -1767,14 +2332,25 @@ def _register_sample_verbs(s: ControlSurface, app, gui) -> None:
                params={"id": {"type": "string", "required": True}},
                returns="{ok, id}", destructive=True)
 
-    def _current(_):
-        store = _sample_store(app)
-        sid = app.current_sample()
-        return {"id": sid, "name": store.name_of(sid) if sid else None}
-    s.query("sample.current", gui(_current),
-            description="The sample mounted now on THIS machine (from its 'sample' "
-                        "span tags; each setup on a hub mounts its own).",
-            returns="{id|null, name|null}")
+    def _current(p):
+        from ..core.samples import current_sample_at
+        t = _opt_number("sample.current", p, "t")
+
+        def read():
+            store = _sample_store(app)
+            if t is None:
+                at, sid = time.time(), app.current_sample()
+            else:                        # the same per-machine origin current_sample uses
+                at = t
+                sid = current_sample_at(app.dashboard.markers, t, store.origin_id)
+            return {"id": sid, "name": store.name_of(sid) if sid else None, "t": at}
+        return on_gui(read, effect=False)
+    s.query("sample.current", _current,
+            description="The sample mounted on THIS machine now — or at data time 't' "
+                        "(unix s) — from its 'sample' span tags (each setup on a hub "
+                        "mounts its own).",
+            params={"t": {"type": "number"}},
+            returns="{id|null, name|null, t (the time asked about; now when omitted)}")
 
     def _set_current(p):
         sid = p.get("id")
