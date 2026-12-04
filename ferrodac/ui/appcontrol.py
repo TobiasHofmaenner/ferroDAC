@@ -233,14 +233,22 @@ def _opt_number(verb: str, p: dict, key: str) -> "float | None":
 
 
 def _opt_bool(verb: str, p: dict, key: str, default: "bool | None" = None):
-    """``p[key]`` as a strict boolean (``default`` when absent/null) — a connector's
-    ``"no"`` string must not read as true."""
+    """``p[key]`` as a boolean (``default`` when absent/null): a JSON bool, or the
+    strings a ``GET /query/<verb>?key=false`` hands over ("true"/"false", "1"/"0",
+    "yes"/"no", any case) — anything else is refused (a connector's ``"nope"`` must
+    not read as true)."""
     v = p.get(key)
     if v is None:
         return default
-    if not isinstance(v, bool):
-        raise ControlError(f"{verb}: {key!r} must be true or false, not {v!r}")
-    return v
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        low = v.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise ControlError(f"{verb}: {key!r} must be true or false, not {v!r}")
 
 
 def _wait_seconds(verb: str, p: dict, default: float, cap: float) -> float:
@@ -715,7 +723,11 @@ def _register_procedure_verbs(s, app, gui, on_gui) -> None:
 
     def _runs(p):
         h = host()
-        limit = p.get("limit", 50)
+        limit = p.get("limit")
+        if limit is None:
+            limit = 50
+        elif isinstance(limit, str) and limit.strip().isdigit():   # GET /query string
+            limit = int(limit)
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ControlError("procedure.runs: 'limit' must be a whole number >= 1")
         pid = p.get("id")
@@ -750,6 +762,10 @@ def _register_procedure_verbs(s, app, gui, on_gui) -> None:
             left = end - time.monotonic()
             if left <= 0:
                 break
+            if not runner.has_run(run_id):      # evicted unfinished (500 newer runs):
+                raise ControlError(             # wait_run would answer None at once
+                    f"{verb}: the runner no longer remembers run {run_id!r} (only the "
+                    "newest 500 runs are kept) — procedure.runs has its record")
             out = runner.wait_run(run_id, min(left, 0.25))
         return {"run_id": run_id, "done": out is not None,
                 "outcomes": (None if out is None
@@ -1320,6 +1336,7 @@ def build_control_surface(app) -> ControlSurface:
     # the caller's thread; waiting on the GUI thread would deadlock.
     def _doc_upsert_block(p):
         from ..procedures import NOT_PLACED, Cancelled, ProcedureError, docsection
+        from .procedures_host import WaitTimeout
         verb = "doc.upsert_block"
         for k in ("heading", "block_id", "body"):
             if not isinstance(p.get(k), str):
@@ -1348,18 +1365,24 @@ def build_control_surface(app) -> ControlSurface:
                 raise ControlError(f"{verb}: {name!r} is not a markdown (.md) document")
         else:
             path = project.ensure_readme() or project.readme_path   # lab-journal default
-        rel = os.path.relpath(path, project.path).replace(os.sep, "/")
+        # _doc_path answers a realpath: name the file relative to the REAL project
+        # folder (behind a symlink the plain relpath would read "../../…"), and write
+        # through the plain project path, the form a procedure's own report uses (the
+        # doc service queues per path).
+        rel = os.path.relpath(os.path.realpath(path),
+                              os.path.realpath(project.path)).replace(os.sep, "/")
+        path = os.path.join(project.path, *rel.split("/"))
 
         def mutate(text):
             return docsection.upsert_block(text, heading, block_id, body,
                                            anchor=anchor, force=force)
         try:
-            outcome = host.write_doc(path, mutate)
+            outcome = host.write_doc(path, mutate, what="the block")
         except Cancelled as exc:
             raise ControlError(f"{verb}: the app is closing") from exc
+        except WaitTimeout as exc:              # the open editor may still apply it
+            raise ControlTimeout(f"{verb}: {exc}", may_yet_apply=True) from exc
         except ProcedureError as exc:
-            if "was not done within" in str(exc):
-                raise ControlTimeout(f"{verb}: {exc}", may_yet_apply=True) from exc
             raise ControlError(f"{verb}: {exc}") from exc
         if not isinstance(outcome, docsection.Outcome):     # the bare NOT_PLACED
             raise ControlError(f"{verb}: the block was not placed in {rel} (the file "

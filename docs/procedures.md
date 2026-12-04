@@ -144,7 +144,7 @@ library*.
   `severity`, `t_end`, `payload` and `refs` too. The card's other actions:
   `procedure.configure {id, name?, params?, heading?, doc?, watch?}` (⚙; params
   typed like the dialog, `null` resets one; watch `"campaign"` | `"live"` |
-  `{t0, t1|null}`), `procedure.run_again {id, event_id?}`,
+  `{t0, t1|null}`), `procedure.run_again {id, event_id?, trust?}`,
   `procedure.resolve_block {id, block_id, replace}` (Replace / Keep for a
   hand-edited block), `procedure.trust {id}`, `procedure.import {path, replace?}`,
   `procedure.library_diff {id}` (read) and `procedure.update_from_library {id}`

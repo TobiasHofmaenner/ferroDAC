@@ -190,7 +190,7 @@ def test_run_again_wait_runs_and_resolve_block(qapp, control_surface, tmp_path):
     with pytest.raises(ControlError, match="no run of"):
         s.dispatch("procedure.run_again", {"id": pid, "event_id": "never-happened"})
     with pytest.raises(ControlError, match="trust"):
-        s.dispatch("procedure.run_again", {"id": pid, "trust": "yes"})
+        s.dispatch("procedure.run_again", {"id": pid, "trust": "maybe"})
     _idle(qapp, w)
     # a run again re-uses its event's record (one per event): a second event adds one
     assert len(s.dispatch("procedure.runs", {"id": pid})) == 1
@@ -217,9 +217,12 @@ def test_run_again_wait_runs_and_resolve_block(qapp, control_surface, tmp_path):
         s.dispatch("procedure.resolve_block", {"id": pid, "block_id": "x:y"})
 
 
-def test_resolve_block_keeps_a_hand_edited_block(qapp, control_surface, tmp_path,
+def test_resolve_block_forwards_keep_and_replace(qapp, control_surface, tmp_path,
                                                  monkeypatch):
-    """A block on the instance's edited list: Keep forgets it (run_id null)."""
+    """The verb's gate and forwarding (the runner is stubbed here; its own Keep /
+    Replace behaviour is covered by the procedures core tests): a block on the
+    instance's edited list is accepted, Keep (replace false) is forwarded and answers
+    run_id null, Replace is forwarded and answers the rewrite's run id."""
     from dataclasses import replace
     w, s = control_surface
     pid, _src = _tiny(qapp, w, s, tmp_path)
@@ -275,7 +278,7 @@ def test_import_and_update_from_library(qapp, control_surface, tmp_path):
         with pytest.raises(ControlError, match=match):
             s.dispatch("procedure.import", {"path": bad})
     with pytest.raises(ControlError, match="replace"):
-        s.dispatch("procedure.import", {"path": str(other), "replace": "yes"})
+        s.dispatch("procedure.import", {"path": str(other), "replace": "maybe"})
 
     # tiny has no library copy
     assert s.dispatch("procedure.library_diff", {"id": pid}, scope="read") == \
@@ -382,7 +385,7 @@ def test_tag_list_filters(control_surface):
     assert [x["id"] for x in s.dispatch("tag.list", {"ref": f"sample:{smp}"})] == [span]
     for bad, match in (({"ref": "bogus:1"}, "bad ref"), ({"ref": "sample:"}, "bad ref"),
                        ({"t0": 5, "t1": 1}, "t0 <= t1"), ({"t0": "x"}, "number"),
-                       ({"kind": 3}, "string"), ({"include_deleted": "no"}, "true")):
+                       ({"kind": 3}, "string"), ({"include_deleted": "nope"}, "true")):
         with pytest.raises(ControlError, match=match):
             s.dispatch("tag.list", bad, scope="read")
 
@@ -442,9 +445,39 @@ def test_doc_upsert_block(qapp, control_surface):
                        ({"body": 5}, "'body' must be a string"),
                        ({"name": "../x.md"}, "escapes project"),
                        ({"name": "data.csv"}, "not a markdown"),
-                       ({"force": "yes"}, "true or false")):
+                       ({"force": "maybe"}, "true or false")):
         p = {"heading": "H", "block_id": "ok", "body": "b", **bad}
         with pytest.raises(ControlError, match=match):
             upsert(**p)
     with pytest.raises(ControlError, match="missing required param 'body'"):
         s.dispatch("doc.upsert_block", {"heading": "H", "block_id": "x"})
+
+
+def test_query_params_may_arrive_as_strings(control_surface):
+    """``GET /query/<verb>?k=v`` hands every param to the verb as a str (the local API
+    builds the payload from the query string): the typed read params accept their
+    string forms — and still refuse anything that is not one."""
+    from ferrodac.core.control import ControlError
+    w, s = control_surface
+    live = s.dispatch("tag.add", {"label": "live"}, scope="control")["id"]
+    gone = s.dispatch("tag.add", {"label": "gone"}, scope="control")["id"]
+    s.dispatch("tag.remove", {"id": gone}, scope="admin", confirm=True)
+
+    def ids(rows):
+        return {d["id"] for d in rows}
+    assert gone in ids(s.dispatch("tag.list", {"include_deleted": "true"}, scope="read"))
+    assert ids(s.dispatch("tag.list", {"include_deleted": "false"}, scope="read")) == \
+        ids(s.dispatch("tag.list", {"include_deleted": False}, scope="read"))
+    assert gone not in ids(s.dispatch("tag.list", {"include_deleted": "FALSE"},
+                                      scope="read"))
+    assert live in ids(s.dispatch("tag.list", {"t0": "0", "t1": str(time.time() + 1)},
+                                  scope="read"))
+    with pytest.raises(ControlError, match="include_deleted"):
+        s.dispatch("tag.list", {"include_deleted": "nope"}, scope="read")
+    assert s.dispatch("procedure.runs", {"limit": "1"}, scope="read") == []
+    assert s.dispatch("procedure.runs", {"limit": None}, scope="read") == []
+    for bad in ("0", "x", 0, 1.5, True):
+        with pytest.raises(ControlError, match="limit"):
+            s.dispatch("procedure.runs", {"limit": bad}, scope="read")
+    t = str(int(time.time()))
+    assert s.dispatch("sample.current", {"t": t}, scope="read")["t"] == float(t)
