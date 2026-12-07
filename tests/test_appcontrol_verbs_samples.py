@@ -9,6 +9,13 @@ pytest.importorskip("pyqtgraph")
 pytestmark = pytest.mark.ui
 
 
+def _cur(s, **p):
+    """sample.current's {id, name} (its 't' is checked separately)."""
+    out = s.dispatch("sample.current", p, scope="read")
+    assert isinstance(out["t"], float)
+    return {"id": out["id"], "name": out["name"]}
+
+
 def test_sample_verbs_round_trip(control_surface):
     from ferrodac.core.control import ControlError, ScopeError
     w, s = control_surface
@@ -34,10 +41,10 @@ def test_sample_verbs_round_trip(control_surface):
     with pytest.raises(ControlError):
         s.dispatch("sample.add", {"name": "x", "parents": "nope"}, scope="control")
 
-    assert s.dispatch("sample.current", scope="read") == {"id": None, "name": None}
+    assert _cur(s) == {"id": None, "name": None}
     r = s.dispatch("sample.set_current", {"id": die["id"]}, scope="control")
     assert r["id"] == die["id"] and r["tag"]
-    assert s.dispatch("sample.current", scope="read") == {"id": die["id"], "name": "Die"}
+    assert _cur(s) == {"id": die["id"], "name": "Die"}
     with pytest.raises(ControlError):
         s.dispatch("sample.set_current", {"id": "nope"}, scope="control")
 
@@ -46,7 +53,7 @@ def test_sample_verbs_round_trip(control_surface):
     assert s.dispatch("sample.remove", {"id": die["id"]}, scope="control",
                       confirm=True) == {"ok": True, "id": die["id"]}
     # the deleted sample was current: it is unmounted, and gone from list/get
-    assert s.dispatch("sample.current", scope="read") == {"id": None, "name": None}
+    assert _cur(s) == {"id": None, "name": None}
     assert w.sample_chooser.current() is None
     with pytest.raises(ControlError):
         s.dispatch("sample.get", {"id": die["id"]}, scope="read")
@@ -59,3 +66,39 @@ def test_sample_verbs_round_trip(control_surface):
     assert verbs["sample.remove"]["destructive"] is True
     assert verbs["sample.list"]["kind"] == "query"
     assert all(verbs[n]["description"] for n in verbs if n.startswith("sample."))
+
+
+def test_sample_current_at_a_data_time(control_surface):
+    """sample.current {t}: which sample was mounted on THIS machine at t — before the
+    mount nothing, during it the sample; a peer's span is never this machine's."""
+    import json
+    import time
+
+    from ferrodac.core.control import ControlError
+    w, s = control_surface
+    a = s.dispatch("sample.add", {"name": "A"}, scope="control")
+    b = s.dispatch("sample.add", {"name": "B"}, scope="control")
+    before = time.time() - 0.5
+    s.dispatch("sample.set_current", {"id": a["id"]}, scope="control")
+    mid = time.time()
+    time.sleep(0.01)
+    s.dispatch("sample.set_current", {"id": b["id"]}, scope="control")
+    after = time.time() + 0.5
+    assert s.dispatch("sample.current", {"t": before}, scope="read") == \
+        {"id": None, "name": None, "t": before}
+    assert s.dispatch("sample.current", {"t": mid}, scope="read") == \
+        {"id": a["id"], "name": "A", "t": mid}
+    out = s.dispatch("sample.current", {"t": after}, scope="read")
+    assert out == {"id": b["id"], "name": "B", "t": after}
+    json.dumps(out, allow_nan=False)
+    # a peer machine's open span (another origin) is data, not this machine's mount
+    from ferrodac.core.samples import open_current
+    open_current(w.dashboard.markers, a["id"], after + 10, name="A",
+                 origin="ferrodac@elsewhere")
+    assert _cur(s, t=after + 20)["id"] == b["id"]
+    for bad in ("soon", float("nan"), True):
+        with pytest.raises(ControlError, match="sample.current"):
+            s.dispatch("sample.current", {"t": bad}, scope="read")
+    verbs = {v["name"]: v for v in s.describe()["verbs"]}
+    assert "t" in verbs["sample.current"]["params"]
+    assert "t" in verbs["sample.current"]["returns"]

@@ -145,7 +145,7 @@ _TRUE = ("true", "yes", "on", "1")
 _FALSE = ("false", "no", "off", "0")
 
 
-def _parse_param(text: str, default):
+def parse_param(text: str, default):
     """A param edit's text → a value of the DECLARED type (the default's): a bool
     from true/false/yes/no/on/off/1/0, an int or float from a number or simple
     arithmetic (``3 * 3600``), a str as typed; other defaults (lists, dicts, None)
@@ -269,7 +269,7 @@ class SettingsDialog(QDialog):
         errors = []
         for pname, (edit, default) in self.params.items():
             try:
-                _parse_param(edit.text(), default)
+                parse_param(edit.text(), default)
                 edit.setStyleSheet("")
             except ValueError as exc:
                 edit.setStyleSheet("border:1px solid #ff6b6b;")
@@ -293,7 +293,7 @@ class SettingsDialog(QDialog):
     def values(self) -> dict:
         params = {}
         for pname, (edit, default) in self.params.items():
-            v = _parse_param(edit.text(), default)
+            v = parse_param(edit.text(), default)
             if v != default:
                 params[pname] = v
         mode = self.watch.currentData()

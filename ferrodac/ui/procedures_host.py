@@ -82,6 +82,11 @@ STATUS_COLOR = {
 _CLOSED = object()           # a bridged call that found the host shut down
 
 
+class WaitTimeout(ProcedureError):
+    """A GUI-thread wait (``write_doc``, a plot) passed its deadline; the posted work
+    was abandoned, but a doc change an open editor already took may still apply."""
+
+
 class ImportConflict(ProcedureError):
     """``import_file``: a different file of that name is already in the project."""
 
@@ -372,6 +377,16 @@ class ProcedureHost(QObject):
 
     def path(self, pid: str) -> str:
         return self._abs(self._need(pid))
+
+    def has_library(self, pid: str) -> bool:
+        """Whether the user library (or the built-in set) has a procedure with this
+        instance's ID, i.e. whether *Update from library* can do anything."""
+        return loader.library_counterpart(self._abs(self._need(pid))) is not None
+
+    def run_history(self, pid: "str | None" = None) -> list:
+        """``[(run_key, record)]`` of this machine's run log for the active project
+        (``pid``'s runs, or every instance's), oldest first."""
+        return self.runner.run_history(self._require_project().path, pid)
 
     def library_differs(self, pid: str) -> bool:
         return bool(self._lib_differs.get(pid))
@@ -1084,9 +1099,12 @@ class ProcedureHost(QObject):
         return str(self._wait_gui(lambda box, ev: self._start_plot(job, box, ev),
                                   PLOT_TIMEOUT_S, job.cancel, "the plot"))
 
-    def write_doc(self, path: str, mutate):
+    def write_doc(self, path: str, mutate, what: str = "the report"):
+        """Apply ``mutate(text) -> (new_text, outcome)`` to the doc at ``path`` through
+        the GUI-thread doc service (inside an open editor, or the file); ``what``
+        names the wait in its errors (``WaitTimeout`` past ``DOC_TIMEOUT_S``)."""
         return self._wait_gui(lambda box, ev: self._start_doc(path, mutate, box, ev),
-                              DOC_TIMEOUT_S, None, "the report")
+                              DOC_TIMEOUT_S, None, what)
 
     def schedule_commit(self, project_path: str, message: str) -> None:
         if self._closed:
@@ -1154,7 +1172,7 @@ class ProcedureHost(QObject):
                 if time.monotonic() > deadline:
                     box["cancelled"] = True
                     self._bridge.post(lambda: self._abandon(box))
-                    raise ProcedureError(f"{what} was not done within {timeout:g} s")
+                    raise WaitTimeout(f"{what} was not done within {timeout:g} s")
             if self._closed and "value" not in box:
                 raise Cancelled()
             if "error" in box:
