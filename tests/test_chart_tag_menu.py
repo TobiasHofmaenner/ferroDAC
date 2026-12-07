@@ -78,6 +78,15 @@ def test_chart_entry_heads_the_menu_names_the_time_and_calls_back(qapp):
         chart.deleteLater()
 
 
+def test_clock_text_rounds_to_the_second():
+    """A right-click mapped scene→view lands a few 100 µs off the whole second it
+    means (CI's offscreen geometry showed 22:13:19 for 22:13:20): the stamp rounds."""
+    from ferrodac.ui._common import clock_text
+    t = 1_700_000_000.0
+    assert clock_text(t - 0.0004) == clock_text(t) == clock_text(t + 0.0004)
+    assert clock_text(t + 0.6) == clock_text(t + 1.0)
+
+
 def test_right_click_records_x_on_a_chart_and_y_on_a_waterfall(qapp):
     from ferrodac.ui.panels import ChartPanel, SpectrumWaterfallPanel, WaterfallPanel
     t = 1_700_000_000.0

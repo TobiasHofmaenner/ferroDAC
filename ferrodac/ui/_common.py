@@ -77,8 +77,10 @@ def app_settings():
 
 def clock_text(t: float, ref: "float | None" = None) -> str:
     """A wall-clock stamp: the time of day when `t` is on `ref`'s day (default:
-    today), day and month earlier in that year, the full date otherwise."""
-    lt = time.localtime(t)
+    today), day and month earlier in that year, the full date otherwise. Rounded
+    to the second (a click mapped back through a view lands a few 100 µs off the
+    time it means; truncation would show the second before)."""
+    lt = time.localtime(round(t))
     now = time.localtime(time.time() if ref is None else ref)
     if lt[:3] == now[:3]:
         return time.strftime("%H:%M:%S", lt)
