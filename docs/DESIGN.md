@@ -1781,7 +1781,11 @@ runner, context); the app adapts it through an injected services object.
   waterfall do not in this step. Since 2026-12-07 (a user request after v1.2.0)
   the same menu is headed by **Add tag at <time>…**: the toolbar's tag dialog,
   the tag placed at the clicked time instead of "now" (`Dashboard.set_tag_handler`
-  wires the app's dialog into every chart; off-screen copies stay unwired).
+  wires the app's dialog into every chart and waterfall — `_TagMenuEntry`, the y
+  under the cursor on a waterfall; off-screen copies stay unwired). The Timeline's
+  ribbon and previews (ViewBox menu off) offer the same entry on a right-click,
+  and an event card's menu offers it at that event's time (the dock's background:
+  a tag stamped now).
 - The navigator shows a *Procedures* section under the active project; opening a
   procedure uses the editor command, else a plain text editor (Notepad on Windows,
   `$VISUAL`/`$EDITOR`/`xdg-open`), else reveals its folder — a `.py` is never handed

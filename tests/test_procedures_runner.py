@@ -846,7 +846,9 @@ def test_project_switch_keeps_a_running_run_reachable(rig):
     runner.set_instances([])                                         # switched away
     runner.set_instances([spec(proj, path)])                         # and back
     runner.feed_tag(make_tag("r2", T0 + 1, "probe"), True)
-    assert wait_for(lambda: runner.state("A").queued == 1)
+    # the state is gone between the two posts above (seen on Windows CI): poll
+    # None-safely until the re-armed instance reports the queued firing
+    assert wait_for(lambda: (st := runner.state("A")) is not None and st.queued == 1)
     assert runner.state("A").status == Status.RUNNING
     assert len(_procedure_threads("A")) == 1
     runner.remove("A")

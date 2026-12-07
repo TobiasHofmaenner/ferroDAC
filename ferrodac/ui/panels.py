@@ -217,6 +217,64 @@ class _MarkerRewindow:
         self.timer.start()
 
 
+class _TagMenuEntry:
+    """*Add tag at <time>…* at the head of a ViewBox's right-click menu: the data
+    time under the cursor — x on a time chart (``axis`` 0), y on a waterfall (1) —
+    is recorded on ``owner._menu_t`` as the menu is raised (ChartPanel's
+    *Procedures ▸* submenu reads the same stamp) and handed to
+    ``owner.on_add_tag(t)``, the app's tag dialog (a user request: tag the moment
+    you see on the curve, not "now"). The entry stays hidden until that hook is
+    wired — its text and visibility refresh as the menu opens, so a plain attribute
+    assignment is enough — and an off-screen copy, which never is, shows
+    pyqtgraph's menu unchanged."""
+
+    def __init__(self, owner, vb, axis: int = 0):
+        self.owner = owner
+        self.axis = axis
+        self.action = None
+        self.sep = None
+        menu = getattr(vb, "menu", None)
+        if vb is None or menu is None:
+            return
+        first = menu.actions()[0] if menu.actions() else None
+        self.action = menu.addAction("Add tag here…")
+        self.action.triggered.connect(self.trigger)
+        menu.insertAction(first, self.action)        # moved before pyqtgraph's View All
+        self.sep = menu.insertSeparator(first)
+        menu.aboutToShow.connect(self.refresh)
+        self.refresh()
+        raise_menu = vb.raiseContextMenu
+
+        def raise_with_time(ev, raise_menu=raise_menu, vb=vb):
+            try:
+                p = vb.mapSceneToView(ev.scenePos())
+                owner._menu_t = float(p.y() if axis else p.x())
+            except (AttributeError, TypeError, ValueError):
+                owner._menu_t = None
+            raise_menu(ev)
+        vb.raiseContextMenu = raise_with_time
+
+    def time(self) -> float:
+        """The last right-click's data time (now, before any)."""
+        t = getattr(self.owner, "_menu_t", None)
+        return float(t) if t is not None else time.time()
+
+    def refresh(self) -> None:
+        act, sep = self.action, self.sep
+        if act is None or sep is None:
+            return
+        wired = getattr(self.owner, "on_add_tag", None) is not None
+        act.setVisible(wired)
+        sep.setVisible(wired)
+        if wired:
+            act.setText(f"Add tag at {clock_text(self.time())}…")
+
+    def trigger(self) -> None:
+        cb = getattr(self.owner, "on_add_tag", None)
+        if cb is not None:
+            cb(self.time())
+
+
 class Panel(Widget):
     """Base class for a BUILT-IN display panel = the public `Widget` contract plus
     any ferroDAC-internal conveniences. Built-ins subclass this; third-party widget
@@ -556,63 +614,26 @@ class ChartPanel(Panel):
     def _init_procedure_menu(self) -> None:
         """Two entries added to the ViewBox's right-click menu, both acting at the
         right-click's TIME (the x under the cursor, absolute epoch seconds on the
-        DateAxis), recorded as the menu is raised: *Add tag at <time>…* heads the
-        menu and opens the app's tag dialog through ``on_add_tag(t)`` (a user
-        request: tag the moment you see on the curve, not "now"); a *Procedures ▸*
-        submenu is filled on open from the Dashboard-level provider. Each is hidden
-        until the app wires it (off-screen copies never are)."""
+        DateAxis), recorded on ``_menu_t`` as the menu is raised: *Add tag at
+        <time>…* heads the menu (``_TagMenuEntry``: the app's tag dialog through
+        ``on_add_tag(t)``) and a *Procedures ▸* submenu is filled on open from the
+        Dashboard-level provider. Each is hidden until the app wires it (off-screen
+        copies never are)."""
         self._proc_menu_provider = None
         self._menu_t = None                   # data time of the last right-click
         self._proc_menu = None
         self.on_add_tag = None                # callback(t): the app's tag dialog at t
-        self._tag_action = None
-        self._tag_sep = None
+        self._tag_menu = None
         vb = getattr(self._pi, "vb", None)
         menu = getattr(vb, "menu", None)
         if vb is None or menu is None:
             return
-        first = menu.actions()[0] if menu.actions() else None
-        self._tag_action = menu.addAction("Add tag here…")
-        self._tag_action.triggered.connect(self._add_tag_here)
-        menu.insertAction(first, self._tag_action)      # moved before pyqtgraph's View All
-        self._tag_sep = menu.insertSeparator(first)
-        menu.aboutToShow.connect(self._refresh_tag_action)
-        self._refresh_tag_action()
+        self._tag_menu = _TagMenuEntry(self, vb, axis=0)   # records _menu_t when raised
         self._proc_menu = QMenu("Procedures", menu)
         self._proc_menu.setToolTipsVisible(True)
         self._proc_menu.aboutToShow.connect(self._fill_procedure_menu)
         menu.addMenu(self._proc_menu)
         self._proc_menu.menuAction().setVisible(False)
-        raise_menu = vb.raiseContextMenu
-
-        def raise_with_time(ev, raise_menu=raise_menu, vb=vb):
-            try:
-                self._menu_t = float(vb.mapSceneToView(ev.scenePos()).x())
-            except (AttributeError, TypeError, ValueError):
-                self._menu_t = None
-            raise_menu(ev)
-        vb.raiseContextMenu = raise_with_time
-
-    def _refresh_tag_action(self) -> None:
-        """The entry names the time it would tag; shown only once ``on_add_tag`` is
-        wired (refreshed as the menu opens, so a plain attribute assignment is
-        enough)."""
-        act, sep = self._tag_action, self._tag_sep
-        if act is None or sep is None:
-            return
-        wired = self.on_add_tag is not None
-        act.setVisible(wired)
-        sep.setVisible(wired)
-        if wired:
-            t = self._menu_t if self._menu_t is not None else time.time()
-            act.setText(f"Add tag at {clock_text(t)}…")
-
-    def _add_tag_here(self) -> None:
-        cb = self.on_add_tag
-        if cb is None:
-            return
-        t = self._menu_t if self._menu_t is not None else time.time()
-        cb(float(t))
 
     def set_procedure_menu_provider(self, fn) -> None:
         """``fn(t) -> [(label, enabled, tooltip, callback(t))]`` (None removes the
@@ -1717,6 +1738,9 @@ class WaterfallPanel(Panel):
         # re-window the markers when a parked view leaves their span (see
         # _MarkerRewindow; own timer — ChartFeed.reconcile syncs waterfalls directly)
         self._rewindow = _MarkerRewindow(self, self.plot.getViewBox(), axis=1)
+        self.on_add_tag = None                # callback(t): the app's tag dialog at t
+        self._menu_t = None                   # data time (y) of the last right-click
+        self._tag_menu = _TagMenuEntry(self, self.plot.getViewBox(), axis=1)
 
     def config_fields(self):
         return super().config_fields() + [
@@ -2012,6 +2036,9 @@ class SpectrumWaterfallPanel(Panel):
         # re-window the markers when a parked view leaves their span (see
         # _MarkerRewindow; own timer — ChartFeed.reconcile syncs waterfalls directly)
         self._rewindow = _MarkerRewindow(self, self.p_wf.getViewBox(), axis=1)
+        self.on_add_tag = None                # callback(t): the app's tag dialog at t
+        self._menu_t = None                   # data time (y) of the last right-click
+        self._tag_menu = _TagMenuEntry(self, self.p_wf.getViewBox(), axis=1)
 
     # -- configuration -------------------------------------------------------
     def config_fields(self):

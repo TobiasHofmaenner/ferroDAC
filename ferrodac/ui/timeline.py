@@ -11,12 +11,13 @@ Scalar sources for now; the prototype proved the rest of the modalities.
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 
 import numpy as np
 import pyqtgraph as pg
 from qtpy import QtCore, QtGui, QtWidgets
 
-from ._common import app_settings, color_for
+from ._common import app_settings, clock_text, color_for
 
 _BG = "#161620"
 _PANEL = "#1e1e2a"
@@ -193,6 +194,48 @@ class DateJumpDialog(QtWidgets.QDialog):
         t0 = QtCore.QDateTime(d0, QtCore.QTime(0, 0)).toSecsSinceEpoch()
         t1 = QtCore.QDateTime(d1.addDays(1), QtCore.QTime(0, 0)).toSecsSinceEpoch()
         return float(t0), float(t1)
+
+
+class _TagMenu(QtCore.QObject):
+    """*Add tag at <time>…* on a right-click over a Timeline plot (the ribbon, a
+    preview): their ViewBox menus are off, so the click is taken from the scene
+    and a one-entry menu is shown for the x under the cursor. The entry calls
+    ``owner.on_add_tag(t)`` — the app's tag dialog — and nothing is shown until
+    the app wires it (the window is also built in tests without an app)."""
+
+    def __init__(self, plot, owner):
+        super().__init__(plot)
+        self.plot = plot
+        self.owner = owner
+        plot.scene().sigMouseClicked.connect(self._click)
+
+    def time_at(self, scene_pos) -> float:
+        return float(self.plot.getPlotItem().getViewBox().mapSceneToView(scene_pos).x())
+
+    def menu(self, t: float):
+        """The menu for data time ``t`` (None while unwired)."""
+        cb = getattr(self.owner, "on_add_tag", None)
+        if cb is None:
+            return None
+        menu = QtWidgets.QMenu(self.plot)
+        menu.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+        act = menu.addAction(f"Add tag at {clock_text(t)}…")
+        if act is not None:
+            act.triggered.connect(lambda _=False: cb(float(t)))
+        return menu
+
+    def _click(self, ev):
+        if ev.button() != QtCore.Qt.MouseButton.RightButton or ev.double():
+            return
+        try:
+            t = self.time_at(ev.scenePos())
+        except (AttributeError, TypeError, ValueError):
+            return
+        menu = self.menu(t)
+        if menu is None:
+            return
+        ev.accept()
+        menu.popup(ev.screenPos().toPoint())
 
 
 class Ribbon(pg.PlotWidget):
@@ -573,6 +616,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self.tc = time_context
         self.speed = 30.0
         self._charts: dict = {}
+        self.on_add_tag: "Callable[[float], object] | None" = None   # set by the app
+        self._tag_menus: list = []           # one _TagMenu per preview plot
         self._syncing = False                           # guard tc⇄ribbon feedback
 
         # The durable store's catalog, as last listed. Listing it is store I/O, so
@@ -888,6 +933,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
                              cameras=list(self._video_cover),
                              video_cover=self._video_cover)
         self.ribbon.setMinimumHeight(130)
+        self._ribbon_tag_menu = _TagMenu(self.ribbon, self)
         self.ribbon.getPlotItem().getViewBox().sigRangeChangedManually.connect(
             self._note_manual_range)                         # mouse pan/zoom
         self.ribbon.windowPreview.connect(self._on_preview)  # dragging → live preview
@@ -963,6 +1009,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
             p.setMouseEnabled(x=False, y=False)      # read-only; finder owns the window
             p.setMenuEnabled(False)
             p.hideButtons()
+            self._tag_menus.append(_TagMenu(p, self))
             if self._charts:
                 p.setXLink(next(iter(self._charts.values())))   # shared time axis
             if self.resolver.source_dtype(key) == "trace":      # spectrogram track

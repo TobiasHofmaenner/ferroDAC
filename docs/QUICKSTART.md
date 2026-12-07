@@ -74,9 +74,10 @@ timeline on its data, however long ago that was.
   **■ Stop**.
 - While recording, **＋ Tag** adds a timestamped note that shows up as a marker
   on every chart, and **📷 Photo** takes a still from a camera source into the
-  project's `media/` folder, also as a marker. Right-click a chart ▸ **Add tag
-  at …** places the same note at the time under the cursor, so a moment you
-  spot on the curve afterwards can still be tagged where it happened.
+  project's `media/` folder, also as a marker. Right-click a chart, a
+  waterfall or the Timeline ▸ **Add tag at …** places the same note at the time
+  under the cursor, so a moment you spot on the curve afterwards can still be
+  tagged where it happened; on an event card it offers that event's time.
 
 Data is written continuously whether you record or not; a recording marks the
 span that matters and keeps it from ever being pruned.
