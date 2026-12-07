@@ -314,6 +314,7 @@ class MainWindow(QMainWindow):
         self.dashboard.set_gap_provider(self._chart_coverage)
         self.dashboard.set_media_provider(self._resolve_media)   # photo tile (§9)
         self.dashboard.set_snapshot_handler(lambda key: self._snap([key]))
+        self.dashboard.set_tag_handler(self._add_tag_at)     # chart menu: Add tag at …
         # §9.3 ambient video: a segment store next to store.zarr + a rotation
         # service gated by each camera's mode + record state + a disk floor.
         try:
@@ -1148,11 +1149,18 @@ class MainWindow(QMainWindow):
             self.hub.connect_to_hub(addr, agent, viewer)
 
     def _add_tag(self):
+        self._add_tag_at(None)
+
+    def _add_tag_at(self, t=None):
+        """The toolbar's ＋ Tag (``t`` None: stamped "now" on OK) and a chart's
+        right-click *Add tag at …* (``t`` the time under the cursor): the same
+        dialog, the tag placed at ``t``."""
         dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds(),
-                            proc_kinds=self._procedure_trigger_kinds())
+                            proc_kinds=self._procedure_trigger_kinds(), t=t)
         if dlg.exec():
             f = dlg.fields()
-            self.dashboard.markers.add(time.time(), label=f["label"], comment=f["comment"],
+            self.dashboard.markers.add(time.time() if t is None else float(t),
+                                       label=f["label"], comment=f["comment"],
                                        kind=f["kind"], severity=f["severity"],
                                        color=f["color"])
             self.events_dock.raise_()

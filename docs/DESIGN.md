@@ -1778,7 +1778,10 @@ runner, context); the app adapts it through an injected services object.
   Procedure sinks do not appear as generic cards in the Sinks dock.
 - The **chart right-click menu** (a submenu added to the pyqtgraph ViewBox menu,
   the cursor time taken from the click) gets *Procedures ▸*; the Timeline and the
-  waterfall do not in this step.
+  waterfall do not in this step. Since 2026-12-07 (a user request after v1.2.0)
+  the same menu is headed by **Add tag at <time>…**: the toolbar's tag dialog,
+  the tag placed at the clicked time instead of "now" (`Dashboard.set_tag_handler`
+  wires the app's dialog into every chart; off-screen copies stay unwired).
 - The navigator shows a *Procedures* section under the active project; opening a
   procedure uses the editor command, else a plain text editor (Notepad on Windows,
   `$VISUAL`/`$EDITOR`/`xdg-open`), else reveals its folder — a `.py` is never handed

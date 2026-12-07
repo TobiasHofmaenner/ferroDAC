@@ -50,7 +50,7 @@ from ..core.plotbuffer import CurveBuffer
 from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
-from ._common import color_for, fmt
+from ._common import clock_text, color_for, fmt
 from .widget import WIDGET_TYPES, Widget
 
 # antialias=False (pyqtgraph's own default): curve AA is SOFTWARE rasterization on
@@ -552,19 +552,32 @@ class ChartPanel(Panel):
         self._pi.vb.sigRangeChangedManually.connect(lambda *_: self._zoom_timer.start())
         self._init_procedure_menu()
 
-    # -- the chart menu's Procedures ▸ submenu (DESIGN §18.4) ----------------
+    # -- the chart's right-click menu: Add tag at …, Procedures ▸ (DESIGN §18.4) --
     def _init_procedure_menu(self) -> None:
-        """A *Procedures ▸* submenu in the ViewBox's right-click menu, filled on
-        open from the Dashboard-level provider; the right-click's TIME (the x under
-        the cursor, absolute epoch seconds on the DateAxis) is recorded as the menu
-        is raised. Hidden until a provider is set (off-screen copies never get one)."""
+        """Two entries added to the ViewBox's right-click menu, both acting at the
+        right-click's TIME (the x under the cursor, absolute epoch seconds on the
+        DateAxis), recorded as the menu is raised: *Add tag at <time>…* heads the
+        menu and opens the app's tag dialog through ``on_add_tag(t)`` (a user
+        request: tag the moment you see on the curve, not "now"); a *Procedures ▸*
+        submenu is filled on open from the Dashboard-level provider. Each is hidden
+        until the app wires it (off-screen copies never are)."""
         self._proc_menu_provider = None
         self._menu_t = None                   # data time of the last right-click
         self._proc_menu = None
+        self.on_add_tag = None                # callback(t): the app's tag dialog at t
+        self._tag_action = None
+        self._tag_sep = None
         vb = getattr(self._pi, "vb", None)
         menu = getattr(vb, "menu", None)
         if vb is None or menu is None:
             return
+        first = menu.actions()[0] if menu.actions() else None
+        self._tag_action = menu.addAction("Add tag here…")
+        self._tag_action.triggered.connect(self._add_tag_here)
+        menu.insertAction(first, self._tag_action)      # moved before pyqtgraph's View All
+        self._tag_sep = menu.insertSeparator(first)
+        menu.aboutToShow.connect(self._refresh_tag_action)
+        self._refresh_tag_action()
         self._proc_menu = QMenu("Procedures", menu)
         self._proc_menu.setToolTipsVisible(True)
         self._proc_menu.aboutToShow.connect(self._fill_procedure_menu)
@@ -579,6 +592,27 @@ class ChartPanel(Panel):
                 self._menu_t = None
             raise_menu(ev)
         vb.raiseContextMenu = raise_with_time
+
+    def _refresh_tag_action(self) -> None:
+        """The entry names the time it would tag; shown only once ``on_add_tag`` is
+        wired (refreshed as the menu opens, so a plain attribute assignment is
+        enough)."""
+        act, sep = self._tag_action, self._tag_sep
+        if act is None or sep is None:
+            return
+        wired = self.on_add_tag is not None
+        act.setVisible(wired)
+        sep.setVisible(wired)
+        if wired:
+            t = self._menu_t if self._menu_t is not None else time.time()
+            act.setText(f"Add tag at {clock_text(t)}…")
+
+    def _add_tag_here(self) -> None:
+        cb = self.on_add_tag
+        if cb is None:
+            return
+        t = self._menu_t if self._menu_t is not None else time.time()
+        cb(float(t))
 
     def set_procedure_menu_provider(self, fn) -> None:
         """``fn(t) -> [(label, enabled, tooltip, callback(t))]`` (None removes the
