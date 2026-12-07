@@ -813,6 +813,30 @@ ground** (clone from it), measurements via the data plane, live text via the CRD
 transport everyone can reach," and the hub can *offer* itself as that ground when
 there's no other.
 
+**Automatic sync (built 2026-12-07, a user request).** Boundary commits were
+automatic from the start; publishing them and fetching the others' were not
+(the History dialog's Push/Pull), and the cache folder of a hub project had
+local history but no remote — so a procedure's plot embedded in a shared report
+stayed a broken image on every other machine while the text around it arrived
+live through the CRDT room. `ui/projectsync.ProjectSyncService` closes that
+gap for every hub project with a provisioned `git_remote`: it points the folder's
+origin at it (the cache becomes the clone this section always meant) and runs
+`ProjectRepo.sync` — commit pending, fetch, merge, push, in one serialised op on
+the project's git queue — after each boundary commit (debounced), when a document
+reports an image it cannot load (the doc view's `imageMissing` → a sync → its
+`assetsChanged` reloads the images), on activation, when the hub link comes up
+and every two minutes for the active project. **Conflict policy** (the
+"odd sync races"): the merge never leaves markers. Files the hub re-materialises
+from its record (`project.json`, `sources.json`, `layouts/*.json`) and every
+document (`*.md`, whose live text the collaboration room rewrites on the next
+open) keep OUR copy and the merge is committed; any other conflict undoes the
+merge (`merge --abort`) and is reported with the file names — the user's work is
+never auto-merged away. A push origin rejects because it moved meanwhile is
+retried once after another fetch+merge. Unrelated histories merge (every
+existing cache folder has its own). A failing project backs off five minutes
+and is reported once per reason. No hub change: the hub already provisions the
+repo and hands out the credential (`Projects.GetGitCredential`).
+
 ### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
 
 A project is a lens over the global store (§8.1) — but until now a lens with no time

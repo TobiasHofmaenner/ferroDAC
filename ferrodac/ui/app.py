@@ -779,6 +779,7 @@ class MainWindow(QMainWindow):
             list_cameras=self._doc_list_cameras,
             camera_shot=self._doc_camera_shot,
             list_media=self._doc_list_media,
+            asset_missing=self._doc_asset_missing,
             saved=lambda: self._schedule_project_commit("Edited documents")))
         self.docs_dock.setWidget(self._docs_view)
         self._open_active_doc()
@@ -900,6 +901,41 @@ class MainWindow(QMainWindow):
                                      self._doc_list_cameras,
                                      self._doc_camera_shot,
                                      self._doc_list_media)
+
+    def _doc_asset_missing(self, src: str) -> None:
+        """A document could not load a relative image: in a hub project the file may
+        still be on its way from the machine that made it — sync (DESIGN §8.2)."""
+        mgr = getattr(self, "_project_mgr", None)
+        sync = getattr(self, "_project_sync", None)
+        if mgr is not None and mgr.active is not None and sync is not None:
+            sync.asset_missing(mgr.active.id, src)
+
+    def _doc_views(self) -> list:
+        """Every live document view: the Documents dock's and the Document panels'."""
+        views = [self._docs_view] if getattr(self, "_docs_view", None) is not None else []
+        for panel in self.dashboard.panels():
+            v = getattr(panel, "_view", None)
+            if v is not None and hasattr(v, "assets_changed"):
+                views.append(v)
+        return views
+
+    def _on_project_synced(self, pid: str, files: list) -> None:
+        """A sync brought other machines' commits into project ``pid``: refresh what
+        shows its files — the navigator (layouts, reports, procedures), an open
+        History dialog and, for the active project, the documents' images (a plot
+        that was a broken picture a moment ago appears) and the procedure
+        instances when theirs changed."""
+        self._refresh_explorer()
+        if getattr(self, "_history_dialog", None) is not None:
+            self._history_dialog.refresh()
+        mgr = self._project_mgr
+        if mgr.active is None or mgr.active.id != pid:
+            return
+        for view in self._doc_views():
+            view.assets_changed()
+        if (any(f.startswith("procedures/") for f in files)
+                and getattr(self, "procedures", None) is not None):
+            self.procedures.set_project(mgr.active)
 
     def _active_readme(self) -> str | None:
         """The active project's README.md path, bootstrapping a starter if missing."""
@@ -1080,6 +1116,9 @@ class MainWindow(QMainWindow):
             self.hub_action.setToolTip(detail)
         if state == "connected":                # we genuinely linked → reconnect next launch
             app_settings().setValue("hub/autoconnect", True)
+        sync = getattr(self, "_project_sync", None)   # (the link signal predates the service)
+        if sync is not None:
+            sync.set_connected(state == "connected")
 
     def _ensure_ext_manager(self):
         """The injected ExtensionManager, or — when main() could not build one — a
@@ -1369,6 +1408,14 @@ class MainWindow(QMainWindow):
             legacy_root=os.path.join(self._app_dir(), "projects"))
         # hub projects sync through this manager (opt-in; the hub is authoritative)
         self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed)
+        # …and their FILES travel by git: this keeps a hub project's folder in step
+        # with its shared repo without anyone pressing Push or Pull (DESIGN §8.2)
+        from .projectsync import ProjectSyncService
+        self._project_sync = ProjectSyncService(
+            self._git_ops, self._project_mgr, self.hub, identity=self._git_identity,
+            parent=self)
+        self._project_sync.synced.connect(self._on_project_synced)
+        self._project_sync.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
         self._migrate_legacy_session()
         # new tags file under the active project; tags themselves stay GLOBAL
         self.dashboard.markers.default_projects = [self._project_mgr.active.id]
@@ -2256,6 +2303,9 @@ class MainWindow(QMainWindow):
         self._push_pending_shares()                       # a provisioned repo just echoed back?
         self._restore_pending_hub_project()               # land on the last-active hub project
         self._refresh_explorer()
+        sync = getattr(self, "_project_sync", None)       # the active project's record (and
+        if sync is not None and self._project_mgr.active is not None:   # repo URL) may have
+            sync.touch(self._project_mgr.active.id, "records")          # just arrived
 
     def _restore_pending_hub_project(self) -> None:
         """If a HUB project was the active one last session, it couldn't be restored during
@@ -2557,6 +2607,9 @@ class MainWindow(QMainWindow):
             self._remember(path)
         self._wire_doc_panels()                    # macro services for any doc panels
         self._land_on_campaign(p)                  # a finished campaign parks the clock on it
+        sync = getattr(self, "_project_sync", None)
+        if sync is not None:
+            sync.touch(pid, "activate")            # a hub project catches up with its repo
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:
@@ -4329,6 +4382,7 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage(f"✔ {message}  ({sha[:8]})", 4000)
                 if getattr(self, "_history_dialog", None) is not None:
                     self._history_dialog.refresh()
+                self._project_sync.after_commit(p.id)   # a hub project publishes it
             elif err:
                 self.statusBar().showMessage(f"Project history not saved: {err}", 8000)
 

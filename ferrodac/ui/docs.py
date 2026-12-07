@@ -111,6 +111,8 @@ class DocBridge(QObject):
 
     docChanged = Signal(str, str)        # (relpath, text) — Qt → JS (load / external edit)
     docContext = Signal(str)             # (doc_dir) — Qt → JS, for resolving local images
+    assetsChanged = Signal()             # Qt → JS: project files changed → reload local images
+    imageMissingReported = Signal(str)   # (src) — JS → Qt: a local image failed to load
     saveRequested = Signal(str)          # (text) — JS → Qt (autosave from the editor)
     jsReady = Signal()                   # the JS bridge handshake completed (page ready)
 
@@ -190,6 +192,12 @@ class DocBridge(QObject):
     @Slot(str)
     def save(self, text: str) -> None:
         self.saveRequested.emit(text)
+
+    @Slot(str)
+    def imageMissing(self, src: str) -> None:
+        """A relative image the page could not load — the file may not be on this
+        machine yet (a hub project's plot made elsewhere)."""
+        self.imageMissingReported.emit(src)
 
     # -- editor macros: JS → Qt --------------------------------------------
     @Slot()
@@ -281,6 +289,7 @@ class DocServices:
     list_cameras: Callable = field(default=lambda: [])           # -> [{key,label}] (§9 /cam)
     camera_shot: Callable = field(default=lambda *a: None)       # (key) -> {name,abspath}|{error}
     list_media: Callable = field(default=lambda: [])             # -> [{name,abspath,kind}] (§9 /cam)
+    asset_missing: Callable = field(default=lambda *a: None)     # (src) an image that failed to load
 
 
 class _DocPage(QWebEnginePage):
@@ -384,6 +393,7 @@ class DocView(QWidget):
             pass
         self.bridge = DocBridge(self)
         self.bridge.saveRequested.connect(self._write)   # in-app edits → the file
+        self.bridge.imageMissingReported.connect(self._on_image_missing)
         self.bridge.jsReady.connect(self._on_js_ready)    # gate collab on the JS handshake
         # Collaboration: the bridge↔hub wiring is STATIC (connected once); the doc_id
         # and controller are dynamic state, so switching docs never re-wires signals.
@@ -467,6 +477,21 @@ class DocView(QWidget):
         if (self._dir and os.path.isdir(self._dir)
                 and self._dir not in self._watcher.directories()):
             self._watcher.addPath(self._dir)
+
+    def _on_image_missing(self, src: str) -> None:
+        """The page could not load a relative image: tell the app (which syncs a hub
+        project, so a plot made on another machine arrives — DESIGN §8.2)."""
+        if self.services.asset_missing is None:
+            return
+        try:
+            self.services.asset_missing(src)
+        except Exception:                        # noqa: BLE001 — a hook must not break the view
+            report(log, "asset-missing hook", key=src)
+
+    def assets_changed(self) -> None:
+        """Project files changed on disk (a sync pulled them): the page reloads its
+        local images, so a plot that was a broken picture a moment ago appears."""
+        self.bridge.assetsChanged.emit()
 
     def _write(self, text: str) -> None:
         """Persist the in-app editor's text (the file stays truth). Records our own
