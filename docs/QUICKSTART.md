@@ -168,9 +168,10 @@ document shows an image that has not arrived yet, when you switch to the
 project, and every couple of minutes while connected. A plot a procedure made on
 another machine appears in the shared report a moment after that machine
 published it. If two machines edit the same file while apart, the sync keeps
-your copy for the files the hub re-materialises (project settings, layouts) and
-for documents (their live text lives in the collaboration room), and reports
-anything else in the status bar — **Project ▸ History…** is the manual path
+your copy for the files the hub re-materialises (project settings, layouts),
+for documents (their live text lives in the collaboration room) and for
+procedure outputs under `reports/` (the same run on two machines; both end with
+one copy), and reports anything else in the status bar — **Project ▸ History…** is the manual path
 (Push / Pull) for those.
 
 ## If something is off

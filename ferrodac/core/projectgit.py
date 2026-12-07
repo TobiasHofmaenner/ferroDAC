@@ -68,6 +68,28 @@ def hub_owned(relpath: str) -> bool:
     return rel.endswith(".md")
 
 
+def keep_ours(relpath: str) -> bool:
+    """The default conflict policy of ``ProjectRepo.sync``: a conflict in a file for
+    which this is True is resolved with OUR copy and the merge is committed; any
+    other conflict undoes the merge and is reported. True for the hub-owned files
+    (``hub_owned``) and for everything under ``reports/`` — procedure outputs
+    (``reports/procedures/<instance>/<event>/…``) are machine-produced from shared
+    data and re-runnable (*Run again*), and two machines that ran the same
+    instance on the same event (a *Build report* on both, two users clicking the
+    same tag) must not block every later sync of the project. The side that
+    merges last wins there and the other side fast-forwards to it, so both end
+    with the same copy."""
+    if hub_owned(relpath):
+        return True
+    rel = relpath.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel.startswith("reports/")
+
+
+_DEFAULT_KEEP = keep_ours        # sync()'s parameter of the same name shadows the function
+
+
 @dataclass
 class SyncResult:
     """What ``ProjectRepo.sync`` did: ``pulled`` lists the paths origin's commits
@@ -502,13 +524,14 @@ class ProjectRepo:
         origin rejects because it moved meanwhile is retried once after a fresh
         fetch + merge.
 
-        Conflicts: a file for which ``keep_ours(relpath)`` is True (default
-        ``hub_owned``) is resolved with OUR version — the hub re-materialises it
+        Conflicts: a file for which ``keep_ours(relpath)`` is True (default: the
+        module's ``keep_ours`` — the hub-owned files, every document and the
+        procedure outputs under ``reports/``) is resolved with OUR version — the hub re-materialises it
         from its record, or the collaboration room rewrites it on the next open —
         and the merge is committed; any other conflict undoes the merge
         (``merge --abort``) and is reported with the file names, the working copy
         left exactly as it was, never with conflict markers. Never raises."""
-        keep = hub_owned if keep_ours is None else keep_ours
+        keep = _DEFAULT_KEEP if keep_ours is None else keep_ours
         if self.in_conflict():
             return SyncResult(False, "Unresolved merge — resolve it with git first; "
                                      "nothing synced.")
@@ -589,7 +612,7 @@ class ProjectRepo:
                                "with git."), remote_head
             return False, (f"Not synced: your changes and the hub's both edit {named}. "
                            "Nothing was changed."), remote_head
-        for f in files:                                  # all hub-owned: keep our copy
+        for f in files:                                  # all keep-ours: keep our copy
             if self._git("checkout", "--ours", "--", f, check=False).returncode == 0:
                 self._git("add", "--", f)
             else:                                        # no copy of ours: we deleted it

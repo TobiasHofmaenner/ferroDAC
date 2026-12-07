@@ -1,6 +1,7 @@
 """ProjectRepo.sync — the one-call integrate-and-publish behind the automatic hub
 project sync (DESIGN §8.2): commit pending, fetch, merge, push; hub-owned files
-keep OUR copy in a conflict, anything else aborts and is reported."""
+keep OUR copy in a conflict (so do procedure outputs under reports/), anything
+else aborts and is reported."""
 
 import os
 import subprocess
@@ -59,6 +60,15 @@ def test_hub_owned_names_the_record_files_the_layouts_and_every_document():
     assert not hub_owned("procedures/instances.json")
 
 
+def test_keep_ours_adds_the_procedure_outputs_to_the_hub_owned_files():
+    from ferrodac.core.projectgit import keep_ours
+    assert keep_ours("project.json") and keep_ours("docs/notes.md")
+    assert keep_ours("reports/procedures/inst-1/ev-1/plot.png")
+    assert keep_ours(".\\reports\\run_1\\table.csv")
+    assert not keep_ours("procedures/instances.json") and not keep_ours("notes.txt")
+    assert not keep_ours("media/reports/x.png") and not keep_ours("data.csv")
+
+
 def test_sync_pushes_pulls_and_lists_what_arrived(tmp_path, git_isolated):
     bare = _bare(tmp_path)
     a, ra = _repo(tmp_path, "a", bare, {"project.json": "{}\n", "README.md": "# a\n"})
@@ -110,6 +120,31 @@ def test_sync_keeps_our_copy_of_hub_owned_files_and_reports_other_conflicts(
     assert (a / "notes.txt").read_text() == "a notes\n"
     assert not ra.in_conflict() and not ra.is_dirty()           # (the edit was committed)
     assert ra.log()[0]["message"] == "Synced with hub"
+
+
+def test_sync_keeps_our_copy_of_a_report_both_machines_produced(tmp_path, git_isolated):
+    """Build report on two machines (or two users running the same instance on the
+    same tag) writes the same reports/procedures/<instance>/<event>/ paths with
+    different bytes: the sync keeps the local copy, commits the merge and the other
+    machine fast-forwards to it — nothing blocks, both end with one copy."""
+    bare = _bare(tmp_path)
+    a, ra = _repo(tmp_path, "a", bare, {"project.json": "{}\n"})
+    assert ra.sync().ok
+    b, rb = _clone(tmp_path, "b", bare)
+    _write(b, "reports/procedures/inst-1/ev-1/plot.png", "PNG from b\n")
+    _write(b, "reports/procedures/inst-1/ev-1/result.json", '{"by": "b"}\n')
+    assert rb.sync().ok
+    _write(a, "reports/procedures/inst-1/ev-1/plot.png", "PNG from a\n")
+    _write(a, "reports/procedures/inst-1/ev-1/result.json", '{"by": "a"}\n')
+    res = ra.sync(author=("Ada", "ada@example.com"))
+    assert res.ok and res.pushed and "kept this copy" in res.message, res
+    assert (a / "reports/procedures/inst-1/ev-1/plot.png").read_text() == "PNG from a\n"
+    assert not ra.in_conflict() and not ra.is_dirty()
+    res = rb.sync()
+    assert res.ok and not res.pushed, res
+    assert (b / "reports/procedures/inst-1/ev-1/plot.png").read_text() == "PNG from a\n"
+    assert "reports/procedures/inst-1/ev-1/plot.png" in res.pulled
+    assert ra.head() == rb.head()
 
 
 def test_sync_merges_a_folder_that_had_its_own_history_before_the_remote(

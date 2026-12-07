@@ -829,7 +829,12 @@ and every two minutes for the active project. **Conflict policy** (the
 "odd sync races"): the merge never leaves markers. Files the hub re-materialises
 from its record (`project.json`, `sources.json`, `layouts/*.json`) and every
 document (`*.md`, whose live text the collaboration room rewrites on the next
-open) keep OUR copy and the merge is committed; any other conflict undoes the
+open) keep OUR copy and the merge is committed; so does everything under
+`reports/` — procedure outputs are machine-produced from shared data and
+re-runnable, and a *Build report* on two machines (or two users clicking the same
+tag) writes the same `reports/procedures/<instance>/<event>/` paths, which must
+not block every later sync (the last merger wins, the other side fast-forwards to
+it). Any other conflict undoes the
 merge (`merge --abort`) and is reported with the file names — the user's work is
 never auto-merged away. A push origin rejects because it moved meanwhile is
 retried once after another fetch+merge. Unrelated histories merge (every
