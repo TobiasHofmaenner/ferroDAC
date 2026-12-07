@@ -164,6 +164,19 @@ computer to it: devices on other machines appear under *Available on other
 clients*, and tags, projects and documents are shared live. Ask whoever runs the
 hub for its address.
 
+A hub project's **files** travel too: its folder is a clone of the project's
+shared repository, and the app keeps it in step on its own — after every
+boundary commit (a run, a report block, a photo, settled document edits), when a
+document shows an image that has not arrived yet, when you switch to the
+project, and every couple of minutes while connected. A plot a procedure made on
+another machine appears in the shared report a moment after that machine
+published it. If two machines edit the same file while apart, the sync keeps
+your copy for the files the hub re-materialises (project settings, layouts),
+for documents (their live text lives in the collaboration room) and for
+procedure outputs under `reports/` (the same run on two machines; both end with
+one copy), and reports anything else in the status bar — **Project ▸ History…** is the manual path
+(Push / Pull) for those.
+
 ## If something is off
 
 - *A device shows NaN or an error badge*: open 🔌 Devices; the device's row

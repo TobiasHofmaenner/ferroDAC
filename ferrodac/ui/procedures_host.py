@@ -1373,7 +1373,13 @@ class ProcedureHost(QObject):
             return
         msg = msgs[0] if len(msgs) == 1 else f"{msgs[0]} (+{len(msgs) - 1} more)"
         ident = getattr(self.app, "_git_identity", None)
-        ops.commit(project_path, msg, author=ident() if ident is not None else None)
+        sync = getattr(self.app, "_project_sync", None)   # a hub project publishes the
+
+        def done(sha, _err, path=project_path):           # run's plot + block + tags
+            if sha and sync is not None:
+                sync.after_commit_path(path)
+        ops.commit(project_path, msg, author=ident() if ident is not None else None,
+                   on_done=done)
 
     # ----------------------------------------------------------- lifecycle --
     def _require_project(self):

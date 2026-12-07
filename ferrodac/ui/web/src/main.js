@@ -152,7 +152,33 @@ async function renderPreview() {
   const top = doc.scrollTop;                        // replacing innerHTML resets scroll
   doc.innerHTML = html;
   doc.scrollTop = top;                              // …so put the reader back where they were
+  watchLocalImages(doc);
   await renderMermaid(doc, seq);
+}
+
+// A relative image that fails to load is reported to Qt: in a hub project the file
+// may simply not have arrived on this machine yet (a plot a procedure made
+// elsewhere); the app syncs the project and, when files land, assetsChanged
+// reloads every local image (a fresh query string defeats the cache).
+function watchLocalImages(root) {
+  for (const img of root.querySelectorAll("img[data-rel]")) {
+    img.addEventListener("error", () => {
+      if (bridge) bridge.imageMissing(img.dataset.rel);
+    }, { once: true });
+  }
+}
+
+function reloadLocalImages() {
+  const doc = $("doc");
+  if (!doc || !docDir) return;
+  watchLocalImages(doc);
+  for (const img of doc.querySelectorAll("img[data-rel]")) {
+    try {
+      const u = new URL(img.dataset.rel, "file://" + docDir + "/");
+      u.searchParams.set("v", String(Date.now()));
+      img.src = u.href;
+    } catch (e) { /* keep what is there */ }
+  }
 }
 
 // Fix up the rendered HTML before it goes live. A <template> parses inertly (no image
@@ -173,6 +199,7 @@ function postProcess(html) {
       if (!src || /^(https?:|data:|file:|blob:|\/\/)/i.test(src)) continue;
       try {
         img.setAttribute("src", new URL(src, "file://" + docDir + "/").href);
+        img.dataset.rel = src;                        // kept: reloads + missing-file reports
       } catch (e) { /* leave the original src */ }
     }
   }
@@ -834,6 +861,7 @@ function connect() {
   new QWebChannel(qt.webChannelTransport, (channel) => {
     bridge = channel.objects.bridge;
     bridge.docContext.connect((dir) => { docDir = dir || ""; renderPreview(); });
+    bridge.assetsChanged.connect(reloadLocalImages);
     bridge.docChanged.connect(onIncoming);
     bridge.recordingsAvailable.connect((j) => {
       try { recordingsCache = JSON.parse(j) || []; } catch (e) { recordingsCache = []; }

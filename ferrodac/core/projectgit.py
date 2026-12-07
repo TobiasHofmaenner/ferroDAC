@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import getpass
 import logging
+from dataclasses import dataclass, field
 import os
 import re
 import subprocess
@@ -43,6 +44,60 @@ _IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
 _LOCK_STALE_S = 900
 
 _UNRESOLVED = "unresolved merge — resolve it with git first"
+
+# a push origin refused because it moved meanwhile (someone else pushed first)
+_REJECTED = re.compile(r"\[rejected\]|non-fast-forward|fetch first|failed to push some refs")
+# a fetch of a branch the remote does not have yet (a just-provisioned, empty repo)
+_NO_REMOTE_REF = re.compile(r"couldn't find remote ref", re.IGNORECASE)
+
+
+def hub_owned(relpath: str) -> bool:
+    """Files a hub project does not own itself: ``project.json``, ``sources.json``
+    and the named layouts are re-materialised from the hub's record (LWW by
+    version), and every document's live text lives in its collaboration room,
+    which rewrites the file on the next open. In a sync's merge conflict OUR copy
+    of such a file is kept and the merge goes on; anything else is the user's
+    work and a conflict there is reported, never auto-resolved."""
+    rel = relpath.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if rel in ("project.json", "sources.json"):
+        return True
+    if rel.startswith("layouts/") and rel.endswith(".json") and rel.count("/") == 1:
+        return True
+    return rel.endswith(".md")
+
+
+def keep_ours(relpath: str) -> bool:
+    """The default conflict policy of ``ProjectRepo.sync``: a conflict in a file for
+    which this is True is resolved with OUR copy and the merge is committed; any
+    other conflict undoes the merge and is reported. True for the hub-owned files
+    (``hub_owned``) and for everything under ``reports/`` — procedure outputs
+    (``reports/procedures/<instance>/<event>/…``) are machine-produced from shared
+    data and re-runnable (*Run again*), and two machines that ran the same
+    instance on the same event (a *Build report* on both, two users clicking the
+    same tag) must not block every later sync of the project. The side that
+    merges last wins there and the other side fast-forwards to it, so both end
+    with the same copy."""
+    if hub_owned(relpath):
+        return True
+    rel = relpath.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel.startswith("reports/")
+
+
+_DEFAULT_KEEP = keep_ours        # sync()'s parameter of the same name shadows the function
+
+
+@dataclass
+class SyncResult:
+    """What ``ProjectRepo.sync`` did: ``pulled`` lists the paths origin's commits
+    changed here, ``pushed`` says whether origin received anything."""
+    ok: bool
+    message: str
+    pulled: list = field(default_factory=list)
+    pushed: bool = False
 
 # The ferroDAC-managed block of a project's .gitignore: everything between these marker
 # lines is rewritten by ensure_ignore (the user's own lines around it are kept).
@@ -451,6 +506,132 @@ class ProjectRepo:
         last = msg.splitlines()[-1] if msg else ""
         return False, (f"Not pulled: the merge did not complete ({last}). "
                        "Nothing was changed.")
+
+    def head(self) -> str:
+        """HEAD's sha, or "" before the first commit (or without a repo)."""
+        if not self.is_repo():
+            return ""
+        out = self._git("rev-parse", "-q", "--verify", "HEAD", check=False)
+        return out.stdout.strip() if out.returncode == 0 else ""
+
+    def sync(self, cred=None, *, keep_ours=None, author=None,
+             message: str = "Synced with hub") -> SyncResult:
+        """Integrate with origin and publish, in one go: commit pending work (so the
+        merge starts from a clean tree and nothing uncommitted can be lost), fetch,
+        merge origin's branch (fast-forward when possible, else a merge commit — no
+        rebase, no editor; unrelated histories are allowed, because a hub project's
+        cache folder has history from before it had a remote), then push. A push
+        origin rejects because it moved meanwhile is retried once after a fresh
+        fetch + merge.
+
+        Conflicts: a file for which ``keep_ours(relpath)`` is True (default: the
+        module's ``keep_ours`` — the hub-owned files, every document and the
+        procedure outputs under ``reports/``) is resolved with OUR version — the hub re-materialises it
+        from its record, or the collaboration room rewrites it on the next open —
+        and the merge is committed; any other conflict undoes the merge
+        (``merge --abort``) and is reported with the file names, the working copy
+        left exactly as it was, never with conflict markers. Never raises."""
+        keep = _DEFAULT_KEEP if keep_ours is None else keep_ours
+        if self.in_conflict():
+            return SyncResult(False, "Unresolved merge — resolve it with git first; "
+                                     "nothing synced.")
+        if not self.remote_url():
+            return SyncResult(False, "No remote set — add one first.")
+        try:
+            self.init()
+            self._clear_stale_lock()
+            if self.is_dirty():
+                if self.commit(message, author=author) is None and self.last_error:
+                    return SyncResult(False, f"Not synced: {self.last_error}")
+            before = self.head()
+            pulled: list = []
+            note = ""                                    # a conflict the merge resolved
+            for attempt in (1, 2):
+                ok, msg, remote_head = self._integrate(cred, keep, author)
+                if not ok:
+                    return SyncResult(False, msg, self._changed_since(before))
+                if msg.startswith("Merged (kept"):
+                    note = msg
+                pulled = self._changed_since(before)
+                if remote_head and remote_head == self.head():
+                    return SyncResult(True, note or "Up to date.", pulled, False)
+                if not self.head():                      # nothing here, nothing there
+                    return SyncResult(True, "Nothing to sync yet.", pulled, False)
+                ok, msg = self._remote_op("push", "-u", "origin", self.current_branch(),
+                                          ok_msg="Pushed.", cred=cred)
+                if ok:
+                    return SyncResult(True, f"{note} Pushed.".strip(), pulled, True)
+                if attempt == 1 and _REJECTED.search(msg):
+                    continue                             # origin moved: merge it, push again
+                return SyncResult(False, f"Not pushed: {msg}", pulled, False)
+            return SyncResult(False, "Not pushed: origin kept moving.", pulled, False)
+        except FileNotFoundError:
+            return SyncResult(False, "git is not installed")
+        except subprocess.TimeoutExpired:
+            return SyncResult(False, "Not synced: git timed out.")
+        except Exception as exc:                # noqa: BLE001 — never break the app
+            log.warning("project sync failed in %s: %s", self.path, exc)
+            return SyncResult(False, f"Not synced: {exc}")
+
+    def _integrate(self, cred, keep, author):
+        """fetch + merge origin's branch; (ok, message, origin's head or "" when the
+        remote has no such branch yet)."""
+        branch = self.current_branch()
+        ok, msg = self._remote_op("fetch", "origin", branch, ok_msg="Fetched.", cred=cred)
+        if not ok:
+            if _NO_REMOTE_REF.search(msg):
+                return True, "Remote is empty.", ""
+            return False, f"Not synced: {msg}", ""
+        remote_head = self._git("rev-parse", "-q", "--verify", "FETCH_HEAD",
+                                check=False).stdout.strip()
+        if not self.head():                              # nothing committed here yet:
+            ok, msg = self._remote_op("pull", "--ff-only", "--no-rebase", "origin", branch,
+                                      ok_msg="Up to date.", cred=cred)   # git fills the branch
+            return ok, (msg if ok else f"Not synced: {msg}"), remote_head
+        pre = []
+        if author and author[0] and author[1]:
+            pre = ["-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}"]
+        r = self._git(*pre, "merge", "--ff", "--no-edit", "--allow-unrelated-histories",
+                      "FETCH_HEAD", check=False)
+        if r.returncode == 0:
+            return True, "Merged.", remote_head
+        if not self.in_conflict():
+            lines = [ln for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
+            last = lines[-1].strip() if lines else "unknown reason"
+            return False, (f"Not synced: the merge did not complete ({last}). "
+                           "Nothing was changed."), remote_head
+        files = self.conflicted_files()
+        theirs = [f for f in files if not keep(f)]
+        if theirs or not files:
+            self._git("merge", "--abort", check=False)
+            named = ", ".join(theirs or files)
+            if self.in_conflict():
+                return False, ("The sync stopped on a conflict" +
+                               (f" in {named}" if named else "") +
+                               " and it could not be undone automatically — resolve it "
+                               "with git."), remote_head
+            return False, (f"Not synced: your changes and the hub's both edit {named}. "
+                           "Nothing was changed."), remote_head
+        for f in files:                                  # all keep-ours: keep our copy
+            if self._git("checkout", "--ours", "--", f, check=False).returncode == 0:
+                self._git("add", "--", f)
+            else:                                        # no copy of ours: we deleted it
+                self._git("rm", "-q", "-f", "--", f, check=False)
+        self._git(*pre, "commit", "-q", "--no-edit", check=False)
+        if self.in_conflict():
+            self._git("merge", "--abort", check=False)
+            return False, ("Not synced: the merge could not be completed. "
+                           "Nothing was changed."), remote_head
+        return True, f"Merged (kept this copy of {', '.join(files)}).", remote_head
+
+    def _changed_since(self, before: str) -> list:
+        """Paths that differ between commit `before` ("" = nothing) and HEAD."""
+        head = self.head()
+        if not head or head == before:
+            return []
+        args = ("diff", "--name-only", before, head) if before else ("ls-files",)
+        out = self._git(*args, check=False).stdout
+        return [ln for ln in out.splitlines() if ln.strip()]
 
     def _remote_op(self, *args, ok_msg="", cred=None):
         if not self.remote_url():
