@@ -627,6 +627,8 @@ class Dashboard(QObject):
         if hasattr(panel, "set_procedure_menu_provider"):     # chart menu (§18.4)
             panel.set_procedure_menu_provider(
                 getattr(self, "_procedure_menu_provider", None))
+        if hasattr(panel, "on_add_tag"):                      # chart menu: Add tag at …
+            panel.on_add_tag = getattr(self, "_tag_handler", None)
 
         if isinstance(panel, GroupPanel):
             panel.area.on_configure = self._configure_panel
@@ -1499,6 +1501,15 @@ class Dashboard(QObject):
         for panel in self._panels.values():
             if hasattr(panel, "set_procedure_menu_provider"):
                 panel.set_procedure_menu_provider(fn)
+
+    def set_tag_handler(self, fn) -> None:
+        """Wire the app's tag dialog into every chart's right-click *Add tag at …*
+        entry, existing and future: ``fn(t)`` opens it for the right-clicked time.
+        Off-screen copies leave it unset."""
+        self._tag_handler = fn
+        for panel in self._panels.values():
+            if hasattr(panel, "on_add_tag"):
+                panel.on_add_tag = fn
 
     # -- procedure ports (DESIGN §18.4: the host owns instances; we project ports) --
     @staticmethod

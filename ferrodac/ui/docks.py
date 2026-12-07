@@ -55,7 +55,7 @@ from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
-from ._common import STATUS_COLORS, clear_layout, color_for, fmt
+from ._common import STATUS_COLORS, clear_layout, clock_text, color_for, fmt
 from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
@@ -1605,15 +1605,23 @@ class _MarkerDialog(QDialog):
     The type is an open vocabulary (`kinds` lists the ones in use, after the usual
     suggestions) and the Events list filters by it. A recording's or a photo's type
     is fixed: it decides how the tag is drawn. The colour follows type and severity
-    until the user picks one; "Auto" makes it follow again."""
+    until the user picks one; "Auto" makes it follow again.
+
+    ``t`` (epoch seconds) names the time the tag is placed at — a chart's
+    right-click *Add tag at …* — and is shown as the first row; without it the
+    dialog says nothing about time (the toolbar's ＋ Tag stamps "now" on OK)."""
 
     def __init__(self, label="", comment="", parent=None, *, kind=TAG,
                  severity="info", color=None, kinds=(), lock_kind=False,
-                 proc_kinds=()):
+                 proc_kinds=(), t=None):
         super().__init__(parent)
         self.setWindowTitle("Tag")
         self.setMinimumWidth(380)
         form = QFormLayout(self)
+        if t is not None:
+            when = QLabel(_clock_text(t))
+            when.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(t)))
+            form.addRow("Time", when)
         self._label = QLineEdit(label)
         self._comment = QLineEdit(comment)
         form.addRow("Label", self._label)
@@ -1734,16 +1742,7 @@ _SMALL_BTN_QSS = ("QToolButton { color:#8b95a4; font-size:11px; border:none;"
                   " padding:3px 4px; } QToolButton:hover { color:#c7d0db; }")
 
 
-def _clock_text(t: float, ref: "float | None" = None) -> str:
-    """A wall-clock stamp: the time of day when `t` is on `ref`'s day (default:
-    today), day and month earlier in that year, the full date otherwise."""
-    lt = time.localtime(t)
-    now = time.localtime(time.time() if ref is None else ref)
-    if lt[:3] == now[:3]:
-        return time.strftime("%H:%M:%S", lt)
-    if lt[0] == now[0]:
-        return time.strftime("%d.%m. %H:%M:%S", lt)
-    return time.strftime("%Y-%m-%d %H:%M:%S", lt)
+_clock_text = clock_text        # the Events list's stamp (shared with the chart menu)
 
 
 def _duration_text(seconds: float) -> str:
@@ -1786,10 +1785,11 @@ class EventsPanel(QWidget):
     def __init__(self, markers, clock, on_zoom=None, on_export_csv=None,
                  on_export_plots=None, on_lens=None, projects_provider=None,
                  on_jump=None, on_open_media=None, media_resolver=None,
-                 names_provider=None, parent=None):
+                 names_provider=None, on_add_tag=None, parent=None):
         super().__init__(parent)
         self.markers = markers
         self.clock = clock
+        self._on_add_tag = on_add_tag                   # (t | None) -> the app's tag dialog
         self._names_provider = names_provider           # (axis) -> {value: display name}
         self.procedure_kinds = lambda: []               # () -> [(kind, procedure names)]
         self._filters = None                            # the Filters group, built on demand
@@ -1859,6 +1859,9 @@ class EventsPanel(QWidget):
         self._layout.setSpacing(6)
         self._layout.addStretch(1)
         scroll.setWidget(host)
+        host.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        host.customContextMenuRequested.connect(
+            lambda pos, h=host: self._exec_menu(self._background_menu(), h.mapToGlobal(pos)))
         root.addWidget(scroll, 1)
         markers.changed.connect(self._refresh)          # coalesced per loop turn
         self._refresh()
@@ -2358,19 +2361,42 @@ class EventsPanel(QWidget):
                                 kind=f["kind"], severity=f["severity"], color=f["color"])
 
     def _card_menu(self, mid, gpos):
-        menu = self._group_menu(mid)
+        self._exec_menu(self._group_menu(mid), gpos)
+
+    @staticmethod
+    def _exec_menu(menu, gpos) -> None:
         if menu is not None:
             menu.exec(gpos)
 
+    def _background_menu(self):
+        """Right-click between the cards: a new tag, stamped now (the toolbar's
+        ＋ Tag). Nothing until the app wires ``on_add_tag``."""
+        cb = self._on_add_tag
+        if cb is None:
+            return None
+        menu = QMenu(self)
+        act = menu.addAction("Add tag…")
+        if act is not None:
+            act.triggered.connect(lambda _=False, cb=cb: cb(None))
+        return menu
+
     def _group_menu(self, mid):
-        """Right-click on a card: hide (or show) every tag that shares this one's
-        label, device, type, severity or origin, with the count, plus Edit."""
+        """Right-click on a card: *Add tag at <this event's time>…* (a note at the
+        moment a device event or another tag marks), then hide (or show) every tag
+        that shares this one's label, device, type, severity or origin, with the
+        count, plus Edit."""
         m = self.markers.get(mid)
         if m is None:
             return None
         in_lens = self.markers.visible(include_hidden=True)
         keys = group_keys(m)
         menu = QMenu(self)
+        cb = self._on_add_tag
+        if cb is not None:
+            add = menu.addAction(f"Add tag at {_clock_text(m.t)}…")
+            if add is not None:
+                add.triggered.connect(lambda _=False, cb=cb, t=float(m.t): cb(t))
+            menu.addSeparator()
         for axis, title in GROUP_AXES:
             key = next((k for k in keys if k.startswith(axis + ":")), None)
             if key is None:

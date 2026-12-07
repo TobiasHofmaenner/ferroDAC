@@ -3,6 +3,8 @@ and the shell."""
 
 from __future__ import annotations
 
+import time
+
 from ..core.device import Status
 
 CHANNEL_COLORS = [
@@ -71,3 +73,17 @@ def app_settings():
     from qtpy.QtCore import QSettings
     return QSettings(QSettings.defaultFormat(), QSettings.Scope.UserScope,
                      "ferroDAC", "ferroDAC")
+
+
+def clock_text(t: float, ref: "float | None" = None) -> str:
+    """A wall-clock stamp: the time of day when `t` is on `ref`'s day (default:
+    today), day and month earlier in that year, the full date otherwise. Rounded
+    to the second (a click mapped back through a view lands a few 100 µs off the
+    time it means; truncation would show the second before)."""
+    lt = time.localtime(round(t))
+    now = time.localtime(time.time() if ref is None else ref)
+    if lt[:3] == now[:3]:
+        return time.strftime("%H:%M:%S", lt)
+    if lt[0] == now[0]:
+        return time.strftime("%d.%m. %H:%M:%S", lt)
+    return time.strftime("%Y-%m-%d %H:%M:%S", lt)

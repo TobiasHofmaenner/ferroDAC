@@ -314,6 +314,7 @@ class MainWindow(QMainWindow):
         self.dashboard.set_gap_provider(self._chart_coverage)
         self.dashboard.set_media_provider(self._resolve_media)   # photo tile (§9)
         self.dashboard.set_snapshot_handler(lambda key: self._snap([key]))
+        self.dashboard.set_tag_handler(self._add_tag_at)     # chart menu: Add tag at …
         # §9.3 ambient video: a segment store next to store.zarr + a rotation
         # service gated by each camera's mode + record state + a disk floor.
         try:
@@ -462,6 +463,7 @@ class MainWindow(QMainWindow):
             on_export_plots=self._export_plots, on_lens=self._set_tag_lens_all,
             on_jump=self._jump_to_tag, on_open_media=self._open_media_tag,
             media_resolver=self._resolve_media, names_provider=self._tag_device_names,
+            on_add_tag=self._add_tag_at,
             projects_provider=lambda: [(p.id, p.name)
                                        for p in self._project_mgr.projects()]
             if getattr(self, "_project_mgr", None) else [])
@@ -723,6 +725,7 @@ class MainWindow(QMainWindow):
                                  markers=self.dashboard.markers,
                                  video_store=self._video_store)
             win.destroyed.connect(lambda: setattr(self, "_timeline_win", None))
+            win.on_add_tag = self._add_tag_at          # right-click ▸ Add tag at …
             self._timeline_win = win
         # scrub-to-preview backfill: a hub-only instant pulls its segment (§9.3 ph3)
         self._timeline_win.set_video_backfill(self.hub.video_backfill)
@@ -1148,11 +1151,19 @@ class MainWindow(QMainWindow):
             self.hub.connect_to_hub(addr, agent, viewer)
 
     def _add_tag(self):
+        self._add_tag_at(None)
+
+    def _add_tag_at(self, t=None):
+        """The toolbar's ＋ Tag and the Events dock's background entry (``t`` None:
+        stamped "now" on OK); the right-click *Add tag at …* of a chart, a
+        waterfall, the Timeline or an event card (``t`` the time under the cursor
+        or the card's): the same dialog, the tag placed at ``t``."""
         dlg = _MarkerDialog(parent=self, kinds=self.events_panel._kinds(),
-                            proc_kinds=self._procedure_trigger_kinds())
+                            proc_kinds=self._procedure_trigger_kinds(), t=t)
         if dlg.exec():
             f = dlg.fields()
-            self.dashboard.markers.add(time.time(), label=f["label"], comment=f["comment"],
+            self.dashboard.markers.add(time.time() if t is None else float(t),
+                                       label=f["label"], comment=f["comment"],
                                        kind=f["kind"], severity=f["severity"],
                                        color=f["color"])
             self.events_dock.raise_()

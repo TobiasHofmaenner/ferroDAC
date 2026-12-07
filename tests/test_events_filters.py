@@ -167,9 +167,9 @@ def test_cards_carry_the_wall_clock_time_type_and_severity(qapp):
         assert info.toolTip().startswith("t=10.0s")
     finally:
         _dispose(qapp, p)
-    # the stamp's three forms: today, this year, another year
+    # the stamp's three forms: today, this year, another year (rounded to the second)
     now = time.time()
-    assert _clock_text(now) == time.strftime("%H:%M:%S", time.localtime(now))
+    assert _clock_text(now) == time.strftime("%H:%M:%S", time.localtime(round(now)))
     jan1 = time.mktime((time.localtime(now).tm_year, 1, 1, 9, 30, 0, 0, 0, -1))
     if time.localtime(now)[:3] != time.localtime(jan1)[:3]:
         assert _clock_text(jan1) == "01.01. 09:30:00"
