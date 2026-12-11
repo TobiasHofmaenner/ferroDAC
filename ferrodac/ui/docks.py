@@ -84,10 +84,11 @@ class SourceCard(QFrame):
     """One source port (device output or virtual input), with a Route dropdown
     listing datatype-compatible sinks."""
 
-    def __init__(self, port, color, sinks, routed, on_route, on_config=None,
+    def __init__(self, port, color, sinks, routed, on_route, on_settings=None,
                  parent=None):
         super().__init__(parent)
         self.key = port.key
+        self.settings_button = None
         self.unit = port.unit or ""
         self.dtype = port.dtype
         self.online = getattr(port, "online", True)
@@ -108,6 +109,10 @@ class SourceCard(QFrame):
         swatch.setStyleSheet(f"background:{color}; border-radius:5px;")
         name = QLabel(port.name)
         name.setStyleSheet("font-weight:700;")
+        given = getattr(port, "given", "")
+        if given:                                     # relabelled by the project
+            name.setToolTip(f"Device name: {given}")
+        self.name_label = name
         top.addWidget(swatch)
         top.addWidget(name)
         top.addStretch(1)
@@ -134,14 +139,16 @@ class SourceCard(QFrame):
             a.setEnabled(False)
         route.setMenu(menu)
         top.addWidget(route)
-        # ⚙ jump to the owning device's config/control section — for real devices
-        # (local or hub-remote), not virtual/derived/display ports.
-        if on_config is not None and port.kind in ("device", "remote"):
+        # ⚙ the channel's OWN settings (the name this project shows for it) — for
+        # device, hub-remote and stored channels; a virtual input is named by its
+        # panel. The device's config/control ⚙ sits on the device header above.
+        if on_settings is not None and port.kind in ("device", "remote", "historic"):
             cfg = QToolButton()
             cfg.setText("⚙")
-            cfg.setToolTip("Open this device's config / control")
-            cfg.clicked.connect(lambda _=False, key=port.key: on_config(key))
+            cfg.setToolTip("Channel settings — the name this project shows for it")
+            cfg.clicked.connect(lambda _=False, key=port.key: on_settings(key))
             top.addWidget(cfg)
+            self.settings_button = cfg
         lay.addLayout(top)
 
         # the device (origin) on its own clear line — two devices' identically-named
@@ -1184,29 +1191,49 @@ class DevicesWindow(QMainWindow):
 #  Sources panel (right dock) — data outputs
 # --------------------------------------------------------------------------- #
 class CollapsibleGroup(QWidget):
-    """A titled, collapsible container — groups cards by what created them."""
+    """A titled, collapsible container — groups cards by what created them.
 
-    def __init__(self, title, count, collapsed, on_toggle, action=None, parent=None):
+    ``tools``: right-aligned (text, tooltip, callback) tool buttons on the header —
+    a device group's ⚙ (its config/control), the general settings next to the
+    per-card ⚙ (each channel's own). ``large``: a taller header in a brighter
+    colour, for a header that carries such tools (the Sources panel's devices)."""
+
+    def __init__(self, title, count, collapsed, on_toggle, action=None, parent=None,
+                 *, tools=(), large=False):
         super().__init__(parent)
         self._title = title
         self._on_toggle = on_toggle
+        self.tool_buttons: list = []
         v = QVBoxLayout(self)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(2)
+        size, pad = ("13px", "6px 4px") if large else ("11px", "3px 2px")
+        color, hover = ("#c7d0db", "#ffffff") if large else ("#8b95a4", "#c7d0db")
         self._btn = QToolButton()
         self._btn.setText(f"{title}  ({count})")
         self._btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self._btn.setArrowType(Qt.RightArrow if collapsed else Qt.DownArrow)
         self._btn.setCursor(Qt.PointingHandCursor)
         self._btn.setStyleSheet(
-            "QToolButton { color:#8b95a4; font-size:11px; font-weight:700;"
-            " border:none; padding:3px 2px; text-align:left; }"
-            "QToolButton:hover { color:#c7d0db; }")
+            f"QToolButton {{ color:{color}; font-size:{size}; font-weight:700;"
+            f" border:none; padding:{pad}; text-align:left; }}"
+            f"QToolButton:hover {{ color:{hover}; }}")
         self._btn.clicked.connect(self._toggle)
-        head = QHBoxLayout()                     # title + optional right-aligned action
+        head = QHBoxLayout()                     # title + optional right-aligned tools
         head.setContentsMargins(0, 0, 0, 0)
         head.addWidget(self._btn)
         head.addStretch(1)
+        for text, tip, cb in tools:
+            tb = QToolButton()
+            tb.setText(text)
+            tb.setToolTip(tip)
+            tb.setCursor(Qt.CursorShape.PointingHandCursor)
+            tb.setStyleSheet(
+                f"QToolButton {{ color:{color}; font-size:{size}; border:none;"
+                f" padding:{pad}; }} QToolButton:hover {{ color:{hover}; }}")
+            tb.clicked.connect(lambda _=False, cb=cb: cb())
+            head.addWidget(tb)
+            self.tool_buttons.append(tb)
         if action is not None:
             text, cb = action
             ab = QToolButton()
@@ -1251,15 +1278,23 @@ class CollapsibleGroup(QWidget):
 
 
 class SourcesPanel(QWidget):
+    """The right dock's channel list, grouped per device under a collapsible header.
+    Settings come in two levels, like a device's general and specific settings: the
+    header's ⚙ is the DEVICE (its config/control dialog), each card's ⚙ is that
+    CHANNEL (the name this project shows for it)."""
+
     def __init__(self, manager: DeviceManager, dashboard: Dashboard,
-                 on_curate=None, on_lens=None, on_config=None, parent=None):
+                 on_curate=None, on_lens=None, on_config=None, parent=None, *,
+                 on_settings=None):
         super().__init__(parent)
         self.manager = manager
         self.dashboard = dashboard
         self._on_curate = on_curate
         self._on_lens = on_lens
         self._on_config = on_config              # (source_key) -> open its device's config
+        self._on_settings = on_settings          # (source_key) -> the channel's own settings
         self._cards: dict[str, SourceCard] = {}
+        self._groups: dict[str, CollapsibleGroup] = {}   # origin -> its header group
         self._collapsed: set[str] = set()        # origins folded by the user
 
         root = QVBoxLayout(self)
@@ -1332,6 +1367,7 @@ class SourcesPanel(QWidget):
     def _rebuild_inner(self):
         clear_layout(self._layout)
         self._cards = {}
+        self._groups = {}
         visible = self.dashboard.visible_source_ports()   # the project's channel lens
         total = len(self.dashboard.source_ports())
         hiding = self._hide_offline.isChecked()
@@ -1362,15 +1398,25 @@ class SourcesPanel(QWidget):
             proc_id = next((p.proc_id for p in gports if getattr(p, "proc_id", "")), "")
             action = (("✕ Remove", lambda pid=proc_id: self.dashboard.remove_processor(pid))
                       if proc_id else None)
+            # the device's ⚙ (config / control) lives on ITS header — once per device,
+            # for a real device (local or hub-remote), not an input/derived group
+            tools = ()
+            dev = next((p for p in gports if p.kind in ("device", "remote")), None)
+            on_config = self._on_config
+            if on_config is not None and dev is not None:
+                tools = (("⚙", "Device config / control",
+                          lambda key=dev.key, cb=on_config: cb(key)),)
             grp = CollapsibleGroup(origin, len(gports), origin in self._collapsed,
-                                   self._on_group_toggle, action=action)
+                                   self._on_group_toggle, action=action,
+                                   tools=tools, large=True)
+            self._groups[origin] = grp
             for port in gports:
                 card = SourceCard(
                     port, color_for(port.key),
                     self.dashboard.compatible_sinks(port.key),
                     self.dashboard.routed(port.key),
                     lambda skey, on, key=port.key: self.dashboard.set_route(key, skey, on),
-                    on_config=self._on_config,
+                    on_settings=self._on_settings,
                 )
                 self._cards[port.key] = card
                 grp.add(card)
@@ -1388,6 +1434,66 @@ class SourcesPanel(QWidget):
             r = latest.get(key)
             if r is not None:
                 card.set_live(r.value)
+
+
+class SourceSettingsDialog(QDialog):
+    """A source card's ⚙: the name THIS PROJECT shows for the channel — a relabel
+    that travels with the project folder (source_names.json). The device keeps its
+    own name (`port.given` while relabelled; 'Use device name' returns to it), and
+    data, tags and routes stay keyed by the source key, so history never moves."""
+
+    def __init__(self, port, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Channel settings")
+        self.setMinimumWidth(400)
+        given = getattr(port, "given", "") or port.name
+        self._given = given
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+        title = QLabel(given)
+        title.setStyleSheet("font-size:15px; font-weight:700;")
+        lay.addWidget(title)
+        bits = [port.origin or "input", port.dtype]
+        if port.unit:
+            bits.append(port.unit)
+        info = QLabel("  ·  ".join(bits))
+        info.setStyleSheet("color:#8b95a4; font-size:11px;")
+        lay.addWidget(info)
+        form = QFormLayout()
+        self._name = QLineEdit(port.name if getattr(port, "given", "") else "")
+        self._name.setPlaceholderText(given)
+        self._name.setToolTip("Blank = the device's own name")
+        form.addRow("Display name", self._name)
+        lay.addLayout(form)
+        hint = QLabel("Shown in this project only — in the Sources panel, chart legends, "
+                      "the Timeline and exports — and shared with everyone on the "
+                      "project. The device keeps its own name; recorded data and tags "
+                      "stay with the channel.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#8b95a4; font-size:11px;")
+        lay.addWidget(hint)
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                               | QDialogButtonBox.StandardButton.Cancel)
+        reset = box.addButton("Use device name", QDialogButtonBox.ButtonRole.ResetRole)
+        assert reset is not None
+        reset.setEnabled(bool(getattr(port, "given", "")))
+        reset.clicked.connect(self._use_given)
+        self._reset = reset
+        box.accepted.connect(self.accept)
+        box.rejected.connect(self.reject)
+        lay.addWidget(box)
+        self._name.setFocus()
+        self._name.selectAll()
+
+    def _use_given(self) -> None:
+        self._name.clear()
+        self.accept()
+
+    def name(self) -> str:
+        """The relabel to store: "" when the channel is to carry the device's name
+        (a blank field, or the device's own name typed in)."""
+        text = self._name.text().strip()
+        return "" if text == self._given else text
 
 
 # --------------------------------------------------------------------------- #

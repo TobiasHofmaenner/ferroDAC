@@ -441,7 +441,8 @@ class MainWindow(QMainWindow):
         self.sources_panel = SourcesPanel(manager, self.dashboard,
                                           on_curate=self._curate_sources,
                                           on_lens=self._set_source_lens_all,
-                                          on_config=self._open_source_config)
+                                          on_config=self._open_source_config,
+                                          on_settings=self._open_source_settings)
         self.sources_dock = QDockWidget("Sources", self)
         self.sources_dock.setObjectName("SourcesDock")
         self.sources_dock.setWidget(self.sources_panel)
@@ -936,6 +937,8 @@ class MainWindow(QMainWindow):
             return
         for view in self._doc_views():
             view.assets_changed()
+        if "source_names.json" in files:              # a collaborator renamed channels
+            self._apply_source_names()
         if (any(f.startswith("procedures/") for f in files)
                 and getattr(self, "procedures", None) is not None):
             self.procedures.set_project(mgr.active)
@@ -1432,6 +1435,7 @@ class MainWindow(QMainWindow):
         self.dashboard.markers.default_projects = [self._project_mgr.active.id]
         self._apply_tag_lens()
         self._apply_source_lens()                         # the project's channel lens
+        self._apply_source_names()                        # …and its channel names
         self._load_global_tags()
         self._setup_samples()
         self._load_tag_view()
@@ -1465,6 +1469,34 @@ class MainWindow(QMainWindow):
     def _set_source_lens_all(self, show_all: bool) -> None:
         self._sources_show_all = bool(show_all)
         self._apply_source_lens()
+
+    # -- channel display names (the project's relabels) ----------------------
+    def _apply_source_names(self) -> None:
+        """Install the active project's channel names (source_names.json) in the
+        dashboard: every display shows them, data stays keyed by the source key."""
+        p = self._project_mgr.active
+        self.dashboard.set_display_names(p.source_names() if p is not None else {})
+
+    def _open_source_settings(self, source_key: str) -> None:
+        """A source card's ⚙ → the channel's settings: the display name this project
+        gives it. Stored in the project folder, applied at once, and nudged to the
+        hub project's collaborators through the file sync (DESIGN §8.2)."""
+        p = self._project_mgr.active
+        port = self.dashboard.source_port(source_key)
+        if p is None or port is None:
+            self.statusBar().showMessage("Open a project to name its channels", 5000)
+            return
+        from .docks import SourceSettingsDialog
+        dlg = SourceSettingsDialog(port, self)
+        if not dlg.exec():
+            return
+        name = dlg.name()
+        self.dashboard.set_display_name(source_key, name)
+        p.set_source_name(source_key, name)
+        self._refresh_explorer()                           # the Channels group shows it
+        sync = getattr(self, "_project_sync", None)
+        if sync is not None:
+            sync.touch(p.id, "channel names")
 
     def _on_device_tag(self, marker) -> None:
         """A device raised a tag (alarm/event) → merge it into the shared TagStore, from
@@ -2579,6 +2611,8 @@ class MainWindow(QMainWindow):
         self.dashboard.markers.default_projects = [pid]   # new tags file here
         self._apply_tag_lens()                            # and the view filters to it
         self._apply_source_lens()                         # follow the channel lens too
+        self._apply_source_names()                        # …and the channel names (before
+        #                                                   the import: legends read them)
         if getattr(self, "procedures", None) is not None:  # §18.4: its instances +
             self.procedures.set_project(mgr.active)       # ports, before the import
         p = mgr.active

@@ -834,7 +834,10 @@ open) keep OUR copy and the merge is committed; so does everything under
 re-runnable, and a *Build report* on two machines (or two users clicking the same
 tag) writes the same `reports/procedures/<instance>/<event>/` paths, which must
 not block every later sync (the last merger wins, the other side fast-forwards to
-it). Any other conflict undoes the
+it); and so do the channel display names (`source_names.json`, the project's
+relabel of its channels — key → name, its own file so a hub echo of the record
+cannot wipe it; two users renaming the same project must not block the sync, a
+lost label is typed again). Any other conflict undoes the
 merge (`merge --abort`) and is reported with the file names — the user's work is
 never auto-merged away. A push origin rejects because it moved meanwhile is
 retried once after another fetch+merge. Unrelated histories merge (every

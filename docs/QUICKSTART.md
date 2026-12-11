@@ -57,6 +57,13 @@ another program holds open.
 The chart shows live data immediately. The whole session (devices, panels,
 routes) is restored when you start the app again.
 
+**Naming channels.** A device names its channels the way its driver does
+(*Pirani*, *ch1*). To show your own name, click the **⚙** on the channel's card in
+**Sources** and type it. The name belongs to the project (everyone on the project
+sees it) and is used on charts, in the Timeline and in exports; the device keeps
+its own name, and recorded data and tags stay with the channel. The **⚙** on the
+device's header opens the device's configuration and controls.
+
 ## 4. Create a project
 
 In the **Project** menu choose **＋ Project** and pick a folder. The project
