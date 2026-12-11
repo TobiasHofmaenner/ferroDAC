@@ -52,7 +52,11 @@ another program holds open.
 2. On the new panel click **Route ▾** and tick the sources you want on it. A
    source can be on several panels at once.
 3. Arrange panels by dragging their title bars; **Edit layout** in the toolbar
-   locks and unlocks that so you do not move things while working.
+   (or **Ctrl+E**) locks and unlocks that so you do not move things while working.
+4. For a dashboard on the lab monitor, **View ▸ Full-screen workspace** (**F11**)
+   shows only the panels on the whole screen; **Esc** or **F11** brings the docks,
+   toolbar and menu back exactly as they were. **Ctrl+E** still edits the layout
+   in there.
 
 The chart shows live data immediately. The whole session (devices, panels,
 routes) is restored when you start the app again.
