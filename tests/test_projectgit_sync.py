@@ -67,6 +67,27 @@ def test_keep_ours_adds_the_procedure_outputs_to_the_hub_owned_files():
     assert keep_ours(".\\reports\\run_1\\table.csv")
     assert not keep_ours("procedures/instances.json") and not keep_ours("notes.txt")
     assert not keep_ours("media/reports/x.png") and not keep_ours("data.csv")
+    assert keep_ours("source_names.json") and keep_ours("./source_names.json")
+    assert not keep_ours("docs/source_names.json")
+
+
+def test_sync_keeps_our_channel_names_when_both_machines_renamed(tmp_path, git_isolated):
+    """Two users relabel channels of the same project: source_names.json conflicts
+    like a report does — kept ours, merge committed, the other side fast-forwards.
+    A lost label is typed again; a blocked sync would stall every later change."""
+    bare = _bare(tmp_path)
+    a, ra = _repo(tmp_path, "a", bare, {"project.json": "{}\n"})
+    assert ra.sync().ok
+    b, rb = _clone(tmp_path, "b", bare)
+    _write(b, "source_names.json", '{"names": {"dev/p": "Chamber (b)"}}\n')
+    assert rb.sync().ok
+    _write(a, "source_names.json", '{"names": {"dev/p": "Chamber (a)"}}\n')
+    res = ra.sync(author=("Ada", "ada@example.com"))
+    assert res.ok and res.pushed and "kept this copy" in res.message, res
+    assert "(a)" in (a / "source_names.json").read_text()
+    res = rb.sync()
+    assert res.ok and "source_names.json" in res.pulled, res
+    assert "(a)" in (b / "source_names.json").read_text() and ra.head() == rb.head()
 
 
 def test_sync_pushes_pulls_and_lists_what_arrived(tmp_path, git_isolated):

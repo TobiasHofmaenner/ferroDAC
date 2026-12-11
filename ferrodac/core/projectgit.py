@@ -78,13 +78,15 @@ def keep_ours(relpath: str) -> bool:
     instance on the same event (a *Build report* on both, two users clicking the
     same tag) must not block every later sync of the project. The side that
     merges last wins there and the other side fast-forwards to it, so both end
-    with the same copy."""
+    with the same copy. The channel display names (``source_names.json``, a
+    relabel two users may both edit) are kept the same way: a lost label is typed
+    again, a blocked sync is not."""
     if hub_owned(relpath):
         return True
     rel = relpath.replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]
-    return rel.startswith("reports/")
+    return rel.startswith("reports/") or rel == "source_names.json"
 
 
 _DEFAULT_KEEP = keep_ours        # sync()'s parameter of the same name shadows the function

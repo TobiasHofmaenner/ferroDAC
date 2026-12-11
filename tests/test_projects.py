@@ -51,6 +51,30 @@ def test_curated_sources_round_trip():
     assert Project(p.path).source_keys() == {"dev/p1", "dev/temp"}
 
 
+def test_source_names_round_trip():
+    """A project's channel display names: their own file (source_names.json), a
+    relabel keyed by source key, blank = back to the device's name, the file goes
+    with the last name, and a hub echo (apply_record) leaves them alone."""
+    d = tempfile.mkdtemp()
+    p = Project.create(os.path.join(d, "exp1"), "Experiment 1")
+    assert p.source_names() == {} and not os.path.exists(p.source_names_path)
+    assert p.set_source_name("dev/p1", " Chamber pressure ") == {"dev/p1": "Chamber pressure"}
+    p.set_source_name("dev/t", "Bake-out")
+    assert Project(p.path).source_names() == {"dev/p1": "Chamber pressure",
+                                              "dev/t": "Bake-out"}
+    assert "names" not in json.load(open(os.path.join(p.path, "project.json")))
+    p.set_source_name("dev/p1", "")                       # blank = the device's name again
+    assert p.source_names() == {"dev/t": "Bake-out"}
+    p.set_source_name("dev/t", None)
+    assert p.source_names() == {} and not os.path.exists(p.source_names_path)
+    p.set_source_name("dev/t", "Bake-out")
+    p.apply_record({"id": p.id, "name": "Experiment 1", "sources": ["dev/t"]})
+    assert p.source_names() == {"dev/t": "Bake-out"} and p.source_keys() == {"dev/t"}
+    with open(p.source_names_path, "w", encoding="utf-8") as fh:
+        fh.write('{"names": {"dev/t": 3, "dev/u": " ", "dev/v": "ok"}}')
+    assert p.source_names() == {"dev/v": "ok"}            # only real names survive a bad file
+
+
 def test_docs_scan():
     d = tempfile.mkdtemp()
     p = Project.create(os.path.join(d, "exp1"), "Experiment 1")

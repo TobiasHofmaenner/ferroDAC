@@ -85,9 +85,11 @@ class SourcePort:
     unit: str
     origin: str          # device name, or "input"
     kind: str            # "device" | "virtual"
-    panel: object = None
+    panel: Any = None    # the input panel of a virtual source (a slider…)
     online: bool = True   # False = referenced-but-absent placeholder
     proc_id: str = ""    # owning processor id, for processor OUTPUT sources
+    given: str = ""      # the name the device/store gave, when the project relabelled
+    #                      the channel (`name` is then the relabel); "" = not relabelled
 
     @property
     def label(self) -> str:
@@ -114,7 +116,7 @@ class SinkPort:
     single_bind: bool = False
     device_id: str = ""
     sink_id: str = ""
-    panel: object = None
+    panel: Any = None    # the display panel of a display sink
     smin: float = 0.0
     smax: float = 1.0
     online: bool = True   # False = referenced-but-absent placeholder
@@ -390,6 +392,8 @@ class Dashboard(QObject):
         self._devports_timer.timeout.connect(self._rebuild_device_ports)
         self._source_lens = None                # active project's channel selection
         #                                         (a filter for the Sources view; None=all)
+        self._display_names: dict[str, str] = {}   # the project's channel relabels
+        #                                            (key -> display name; data stays keyed)
         self._sources: dict[str, SourcePort] = {}
         self._sinks: dict[str, SinkPort] = {}
         self._routes: dict[str, set] = {}        # source_key -> set(sink_key)
@@ -1269,7 +1273,7 @@ class Dashboard(QObject):
         for key, port in new_src.items():
             if key not in self._sources or not self._sources[key].online:
                 returning_src.append(key)
-            self._sources[key] = port
+            self._sources[key] = self._named(port)
 
         # HISTORIC: recorded/remote channels with no live device become offline,
         # routable ports — route stored data into displays/processors for replay
@@ -1289,9 +1293,9 @@ class Dashboard(QObject):
             if key not in self._sources:
                 # origin = the device name from the store's provenance record, so the
                 # port device-qualifies its label and groups under its instrument.
-                self._sources[key] = SourcePort(
+                self._sources[key] = self._named(SourcePort(
                     key, channel or key.rsplit("/", 1)[-1], dtype, unit,
-                    device, "historic", online=False)
+                    device, "historic", online=False))
 
         # SINKS: same — a routed-into device sink that vanished stays as an
         # offline placeholder; a live port replaces it.
@@ -1373,10 +1377,10 @@ class Dashboard(QObject):
             existing = self._sources.get(key)
             if existing is not None and existing.kind == "remote":
                 existing.online = online
-                existing.name = sname
+                self._apply_name(existing, sname)
             else:
-                self._sources[key] = SourcePort(
-                    key, sname, dtype, unit, name, "remote", online=online)
+                self._sources[key] = self._named(SourcePort(
+                    key, sname, dtype, unit, name, "remote", online=online))
         for sk in sinks:                          # writable control ports, routed remotely
             key = f"{uuid}#{sk.id}"
             dt = _SINK_DTYPE.get(sk.kind, "float")
@@ -1445,6 +1449,73 @@ class Dashboard(QObject):
     # -- queries for the docks ----------------------------------------------
     def source_ports(self) -> list:
         return sorted(self._sources.values(), key=lambda p: (p.kind != "device", p.name))
+
+    # -- display names (the project's relabel of its channels) --------------
+    def source_port(self, key: str):
+        """The SourcePort for ``key`` (None if unknown)."""
+        return self._sources.get(key)
+
+    def display_names(self) -> dict:
+        """The relabels in force: key -> display name (a copy)."""
+        return dict(self._display_names)
+
+    def _apply_name(self, port: SourcePort, given: str) -> SourcePort:
+        """Name a port from the name its device/store gives it (``given``) and the
+        project's relabel for its key, if any: ``name`` is what every display shows,
+        ``given`` is kept only while a relabel is in force (the settings dialog
+        shows it, "use device name" returns to it)."""
+        want = self._display_names.get(port.key, "")
+        port.name = want or given
+        port.given = given if want else ""
+        return port
+
+    def _named(self, port: SourcePort) -> SourcePort:
+        """A freshly built port, relabelled if the project has a name for it."""
+        return self._apply_name(port, port.name)
+
+    def _refresh_name(self, key: str) -> None:
+        """Re-name an existing port after its relabel changed. Displays take a
+        source's name when it is routed, so each routed display drops and re-adds
+        the source (the same path a route toggle takes, backfill included) and its
+        legend follows; data, routes and tags are keyed and never move."""
+        port = self._sources.get(key)
+        if port is None:
+            return
+        self._apply_name(port, port.given or port.name)
+        for skey in list(self._routes.get(key, ())):
+            sink = self._sinks.get(skey)
+            if sink is None or sink.kind != "display" or sink.panel is None:
+                continue
+            sink.panel.remove_source(key)
+            if self._apply_route(key, skey) is not False and self._on_display is not None:
+                self._on_display(key, sink.panel)       # backfill history (#8)
+
+    def set_display_names(self, names) -> None:
+        """Install a project's channel relabels (key -> name), replacing the set in
+        force — a project switch. Ports whose name changes are re-named and their
+        displays re-bound; a no-op switch does not touch a single port."""
+        new = {str(k): str(v).strip() for k, v in dict(names or {}).items()
+               if isinstance(v, str) and v.strip()}
+        changed = [k for k in set(new) | set(self._display_names)
+                   if new.get(k, "") != self._display_names.get(k, "")]
+        self._display_names = new
+        for key in changed:
+            self._refresh_name(key)
+        if changed:
+            self._emit_ports()
+
+    def set_display_name(self, key: str, name: str) -> None:
+        """Relabel ONE channel for this project; a blank name returns the channel
+        to the name its device gives it."""
+        name = (name or "").strip()
+        if self._display_names.get(key, "") == name:
+            return
+        if name:
+            self._display_names[key] = name
+        else:
+            self._display_names.pop(key, None)
+        self._refresh_name(key)
+        self._emit_ports()
 
     # -- channel lens (filter the Sources VIEW to the project's selection) ---
     def set_source_lens(self, keys) -> None:

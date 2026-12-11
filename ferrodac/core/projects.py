@@ -359,6 +359,51 @@ class Project:
         except Exception:
             pass
 
+    # -- display names: the project's relabel of its channels ------------------
+    @property
+    def source_names_path(self) -> str:
+        return os.path.join(self.path, "source_names.json")
+
+    def source_names(self) -> dict:
+        """key -> the display name this project gives a channel ({} when none). A
+        RELABEL only: data, tags and routes stay keyed by the source key, so a name
+        can change without touching history. Its own file, not part of the hub
+        record (apply_record never writes it, so a hub echo cannot wipe it); it
+        reaches collaborators with the folder (the git sync, DESIGN §8.2)."""
+        try:
+            with open(self.source_names_path, encoding="utf-8") as fh:
+                names = json.load(fh).get("names", {})
+        except (OSError, ValueError, AttributeError):   # absent, unreadable, not JSON
+            return {}                                     # or JSON that is not an object
+        if not isinstance(names, dict):
+            return {}
+        return {str(k): v.strip() for k, v in names.items()
+                if isinstance(v, str) and v.strip()}
+
+    def set_source_name(self, key: str, name: str) -> dict:
+        """Give channel ``key`` the display name ``name``; blank = back to the name
+        the device gives it. Returns the names in force afterwards. The file goes
+        when the last name does, so an unused project stays as it was."""
+        names = self.source_names()
+        name = (name or "").strip()
+        if name:
+            names[key] = name
+        else:
+            names.pop(key, None)
+        try:
+            if not names:
+                if os.path.exists(self.source_names_path):
+                    os.remove(self.source_names_path)
+                return names
+            tmp = self.source_names_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"names": names}, fh, indent=2, sort_keys=True)
+            os.replace(tmp, self.source_names_path)  # atomic
+        except OSError as exc:
+            logging.getLogger("ferrodac").warning(
+                "project %s: could not save the channel names: %s", self.name, exc)
+        return names
+
     @property
     def reports_dir(self) -> str:
         return self.subdir("reports")
