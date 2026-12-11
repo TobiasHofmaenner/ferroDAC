@@ -20,7 +20,7 @@ from typing import Any
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from qtpy.QtCore import QByteArray, QStandardPaths, Qt, QTimer, Signal
-from qtpy.QtGui import QColor, QIcon, QPalette
+from qtpy.QtGui import QColor, QIcon, QKeySequence, QPalette
 from qtpy.QtWidgets import (
     QApplication,
     QDockWidget,
@@ -648,6 +648,25 @@ class MainWindow(QMainWindow):
         self.edit_action.toggled.connect(self.dashboard.set_edit_mode)
         self.edit_action.toggled.connect(self._lock_chrome)
         self._lock_chrome(False)                    # Player/Log start locked too
+        # Full-screen workspace: only the panels, on the whole screen (F11; Esc leaves) —
+        # the dashboard on the lab monitor. The shortcuts live on the WINDOW (addAction),
+        # so they work while the menu bar and toolbar are hidden; Ctrl+E keeps the
+        # layout editable in there.
+        self.edit_action.setShortcut(QKeySequence("Ctrl+E"))
+        self.addAction(self.edit_action)
+        self._fullscreen = None                     # the stashed chrome while it is on
+        self._fs_hint = None
+        self.fullscreen_action = view.addAction("Full-screen workspace")
+        self.fullscreen_action.setCheckable(True)
+        self.fullscreen_action.setShortcut(QKeySequence("F11"))
+        self.fullscreen_action.setStatusTip(
+            "Only the panels, on the whole screen — Esc or F11 brings everything back")
+        self.fullscreen_action.toggled.connect(self._set_fullscreen)
+        self.addAction(self.fullscreen_action)
+        self._fs_escape = self.addAction("Leave full screen", QKeySequence("Escape"))
+        self._fs_escape.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self._fs_escape.setEnabled(False)           # Esc means nothing outside full screen
+        self._fs_escape.triggered.connect(lambda: self.fullscreen_action.setChecked(False))
         view.addAction("Export defaults…", self.dashboard.configure_export_default)
         view.addSeparator()
         view.addAction("Benchmark…", self._open_benchmark)   # measure the real paths
@@ -999,6 +1018,79 @@ class MainWindow(QMainWindow):
             dock = getattr(self, name, None)
             if dock is not None:
                 dock.setFeatures(feats)
+
+    # -- full-screen workspace -----------------------------------------------
+    def _outer_docks(self) -> list:
+        """The main window's own docks (Workspace, Sources, Sinks, Events, Requests,
+        Docs, Player, Log…) — not the panels' docks inside the workspace, which
+        belong to its nested QMainWindow."""
+        return [d for d in self.findChildren(QDockWidget) if d.parentWidget() is self]
+
+    def _set_fullscreen(self, on: bool) -> None:
+        """View ▸ Full-screen workspace (F11; Esc leaves): only the panels, on the
+        whole screen — a lab monitor showing the dashboard. The outer chrome (docks,
+        toolbar, menu, status bar) is hidden and the dock arrangement + geometry
+        stashed, so leaving brings the exact layout back; while it is on, the working
+        session keeps saving the STASHED arrangement, never the hidden one (a restart
+        would otherwise come up with every dock gone, or full screen with the chrome
+        showing). Edit layout (Ctrl+E) still works inside."""
+        on = bool(on)
+        if on == (self._fullscreen is not None):
+            return
+        if on:
+            self._fullscreen = {"state": self.saveState(), "geometry": self.saveGeometry(),
+                                "maximized": self.isMaximized()}
+            for dock in self._outer_docks():
+                dock.hide()
+            self.menuBar().hide()
+            self.main_toolbar.hide()
+            self.statusBar().hide()
+            self.showFullScreen()
+            self._fs_escape.setEnabled(True)
+            self._show_fullscreen_hint()
+        else:
+            stash = dict(self._fullscreen or {})
+            self._fullscreen = None
+            self._fs_escape.setEnabled(False)
+            self._hide_fullscreen_hint()
+            self.menuBar().show()
+            self.main_toolbar.show()
+            self.statusBar().show()
+            if stash.get("maximized"):
+                self.showMaximized()
+            else:
+                self.showNormal()
+            state = stash.get("state")
+            if state is not None:
+                self.restoreState(state)               # the docks come back as they were
+        if self.fullscreen_action.isChecked() != on:
+            self.fullscreen_action.setChecked(on)      # a direct call keeps the menu in step
+
+    def _show_fullscreen_hint(self) -> None:
+        """A pill over the workspace for a few seconds: how to get back."""
+        hint = self._fs_hint
+        if hint is None:
+            hint = self._fs_hint = QLabel(
+                "Full screen   ·   Esc or F11 brings everything back   ·   "
+                "Ctrl+E edits the layout", self.workspace)
+            hint.setStyleSheet(
+                "background:#1f2733; color:#c7d0db; border:1px solid #3a4454;"
+                " border-radius:12px; padding:6px 14px; font-size:12px;")
+            hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        hint.adjustSize()
+        hint.show()
+        hint.raise_()
+        QTimer.singleShot(0, self._place_fullscreen_hint)   # once the window has the screen
+        QTimer.singleShot(5000, self._hide_fullscreen_hint)
+
+    def _place_fullscreen_hint(self) -> None:
+        hint = self._fs_hint
+        if hint is not None and hint.isVisible():
+            hint.move(max(0, (self.workspace.width() - hint.width()) // 2), 10)
+
+    def _hide_fullscreen_hint(self) -> None:
+        if self._fs_hint is not None:
+            self._fs_hint.hide()
 
     def _on_hub_status(self, msg: str) -> None:
         self.statusBar().showMessage(msg, 6000)
@@ -4104,13 +4196,14 @@ class MainWindow(QMainWindow):
         "active_layout", the stem of the named layout open now (one in the active
         project's layouts/ folder) or None, so a project switch or a restart re-binds
         only a layout that was really open (_relink_active_layout)."""
+        fs = getattr(self, "_fullscreen", None)    # full screen on: save the STASHED chrome
         data = {
             "version": 1,
             "devices": self.manager.export_active(),
             "layout": self.dashboard.export_layout(),
             "dock": {
-                "geometry": self._b64(self.saveGeometry()),
-                "window": self._b64(self.saveState()),
+                "geometry": self._b64(fs["geometry"] if fs else self.saveGeometry()),
+                "window": self._b64(fs["state"] if fs else self.saveState()),
                 "workspace": self._b64(self.workspace.saveState()),
             },
         }
@@ -4704,6 +4797,8 @@ class MainWindow(QMainWindow):
         toast = getattr(self, "_requests_toast", None)
         if toast is not None and toast.isVisible():
             toast.reposition()                    # keep the request banner top-right
+        if getattr(self, "_fs_hint", None) is not None:
+            self._place_fullscreen_hint()         # the full-screen hint stays centred
 
     def closeEvent(self, event):  # noqa: N802
         if getattr(self, "procedures", None) is not None:
