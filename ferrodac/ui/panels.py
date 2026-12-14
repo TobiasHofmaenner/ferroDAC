@@ -53,7 +53,7 @@ from ..core.reading import status_text
 from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
-from ._common import clock_text, color_for, fmt
+from ._common import FLAG_COLOR, clock_text, color_for, fmt
 from .widget import WIDGET_TYPES, Widget
 
 # antialias=False (pyqtgraph's own default): curve AA is SOFTWARE rasterization on
@@ -1396,11 +1396,6 @@ class ChartPanel(Panel):
         for key, buf in self._buf.items():
             if buf.trim(x_min):
                 self._set_curve_data(key)
-
-
-# An instrument-reported condition (status_text: "Underrange", "Sensor off", …) is
-# drawn in amber where the value would be: a state of the gauge, not a number.
-FLAG_COLOR = "#f0b429"
 
 
 class _FlagFace(QFrame):
@@ -3031,12 +3026,16 @@ class _BarsView(QWidget):
         self.plot.addItem(self._bars)
         self._err = pg.ErrorBarItem(pen=pg.mkPen("#c7d0db"))
         self.plot.addItem(self._err)
+        self._flag_items: list = []      # amber condition words, reused (set_bars)
         lay.addWidget(self.plot)
 
-    def set_bars(self, labels, heights, errors=None, title="", ylabel=None):
+    def set_bars(self, labels, heights, errors=None, title="", ylabel=None, flags=None):
         """``errors`` is a per-bar sequence for symmetric ±err, or an ``(lo, hi)``
         pair of sequences for asymmetric errors (e.g. the gas fit's folded
-        bootstrap, §19.7). NaN (no information) draws no whisker."""
+        bootstrap, §19.7). NaN (no information) draws no whisker. ``flags`` is a
+        per-bar condition word ("Underrange", or "" for none), written in amber
+        upright in that bar's slot: the tick label stays the bar's own name, so
+        two bars in the same condition are still told apart."""
         n = len(labels)
         x = np.arange(n, dtype=float)
         h = np.asarray(heights, dtype=float) if n else np.array([])
@@ -3055,13 +3054,38 @@ class _BarsView(QWidget):
             self._err.setData(x=np.array([]), y=np.array([]))
         short = [s if len(s) <= 18 else s[:17] + "…" for s in labels]
         self.plot.getAxis("bottom").setTicks([list(zip(x.tolist(), short))])
+        self._set_flags(x.tolist(), flags or ())
         if ylabel:
             self.plot.setLabel("left", ylabel)
         self.plot.setTitle(title)
 
+    def _set_flags(self, xs, flags):
+        words = [(xi, f) for xi, f in zip(xs, flags, strict=False) if f]
+        while len(self._flag_items) < len(words):
+            # standing up from y=0 where the (heightless) bar would be; not part of
+            # the autorange, so a word never rescales the value axis
+            item = pg.TextItem(color=FLAG_COLOR, anchor=(0, 0.5), angle=90)
+            pi = self.plot.getPlotItem()
+            if pi is not None:                       # typed Optional; always set
+                pi.addItem(item, ignoreBounds=True)
+            self._flag_items.append(item)
+        for item, (xi, word) in zip(self._flag_items, words, strict=False):
+            if item.toPlainText() != word:
+                item.setText(word)
+            item.setPos(xi, 0.0)
+            item.setVisible(True)
+        for item in self._flag_items[len(words):]:
+            item.setVisible(False)
+
+    def flag_words(self) -> list:
+        """(x, word) of each condition word shown, in bar order."""
+        return [(item.pos().x(), item.toPlainText())
+                for item in self._flag_items if item.isVisible()]
+
     def clear(self):
         self._bars.setOpts(x=[0], height=[0])
         self._err.setData(x=np.array([]), y=np.array([]))
+        self._set_flags([], ())
         self.plot.setTitle("")
 
 
@@ -3121,11 +3145,12 @@ class BarsPanel(Panel):
         self._last_t.clear()                 # the head jumped: the next slice may be older
 
     def _redraw(self):
-        # a bar the instrument reports a condition for (no height) names it first
-        labels = [f"{self._flags[k]} · {self._labels[k]}" if self._flags.get(k)
-                  else self._labels[k] for k in self._order]
+        labels = [self._labels[k] for k in self._order]
         heights = [self._vals.get(k, 0.0) for k in self._order]
-        self._view.set_bars(labels, heights)
+        # a bar its instrument reports a condition for (no height) shows the word
+        # in its slot; its tick label stays the channel's name
+        flags = [self._flags.get(k, "") for k in self._order]
+        self._view.set_bars(labels, heights, flags=flags)
 
 
 class CompositionPanel(Panel):

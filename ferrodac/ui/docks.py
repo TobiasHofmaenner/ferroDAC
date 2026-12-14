@@ -56,7 +56,7 @@ from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
-from ._common import STATUS_COLORS, clear_layout, clock_text, color_for, fmt
+from ._common import FLAG_COLOR, STATUS_COLORS, clear_layout, clock_text, color_for, fmt
 from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
@@ -93,6 +93,8 @@ class SourceCard(QFrame):
         self.unit = port.unit or ""
         self.dtype = port.dtype
         self.online = getattr(port, "online", True)
+        self._color = color
+        self._flagged = False            # value_label shows a condition, in amber
         self.setObjectName("SourceCard")
         border = "#232a38" if self.online else "#3a2f24"
         self.setStyleSheet(
@@ -201,12 +203,25 @@ class SourceCard(QFrame):
                 self.value_label.setText("▆ trace")
         elif self.dtype == "string":
             self.value_label.setText(str(value) if value not in (None, "") else "—")
-        elif word := status_text(status):
-            self.value_label.setText(word)
-        elif isinstance(value, bool):
-            self.value_label.setText("on" if value else "off")
-        else:
-            self.value_label.setText(fmt(value, self.unit))
+        else:                                         # a scalar
+            word = status_text(status)
+            self._set_flagged(bool(word))
+            if word:
+                self.value_label.setText(word)
+            elif isinstance(value, bool):
+                self.value_label.setText("on" if value else "off")
+            else:
+                self.value_label.setText(fmt(value, self.unit))
+
+    def _set_flagged(self, on: bool) -> None:
+        """The value in amber while it names a condition (as every other display
+        draws one), the channel's colour otherwise. Restyled only when that
+        changes: set_live runs on every live tick."""
+        if on != self._flagged:
+            self._flagged = on
+            self.value_label.setStyleSheet(
+                f"color:{FLAG_COLOR if on else self._color}; font-family:monospace;"
+                " font-size:15px;")
 
 
 # --------------------------------------------------------------------------- #

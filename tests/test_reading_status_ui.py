@@ -12,8 +12,8 @@ import pytest
 
 pytest.importorskip("qtpy")
 
-from ferrodac.core.reading import (STATUS_FAILED, STATUS_INVALID, STATUS_SENSOR_OFF,  # noqa: E402
-                                   STATUS_UNDERRANGE, Reading)
+from ferrodac.core.reading import (STATUS_FAILED, STATUS_INVALID, STATUS_OK,  # noqa: E402
+                                   STATUS_SENSOR_OFF, STATUS_UNDERRANGE, Reading)
 
 pytestmark = pytest.mark.ui
 
@@ -93,9 +93,13 @@ def test_the_word_fits_a_small_readout_and_never_widens_it(qapp):
         assert ro.flag.width() <= panel.width()
         img = ro.flag.grab().toImage()
         assert _amber_pixels(ro.flag) > 5
-        # shrunk to fit: nothing painted in the outermost columns (the word is whole)
-        edge = [img.pixelColor(x, y) for y in range(img.height()) for x in (0, img.width() - 1)]
-        assert not any(_is_amber(c) for c in edge)
+        # shrunk to fit: the word ends inside the content rect with room to spare.
+        # (drawText clips to that rect, so an unshrunk word would run right up to
+        # its edges, cut, rather than spill onto the frame.)
+        cols = [x for x in range(img.width())
+                if any(_is_amber(img.pixelColor(x, y)) for y in range(img.height()))]
+        cr = ro.flag.contentsRect()
+        assert cols and min(cols) > cr.left() + 1 and max(cols) < cr.right() - 1
     finally:
         panel.close()
         panel.deleteLater()
@@ -124,20 +128,49 @@ def test_the_gauge_writes_the_condition_where_the_value_goes(qapp):
         g.deleteLater()
 
 
-def test_a_bar_names_the_condition(qapp, monkeypatch):
+def test_a_bar_names_the_condition_in_its_slot_and_keeps_its_own_label(qapp):
+    """Two gauges in the same condition (the case the word is for) stay told
+    apart: the axis labels are the channels' names (what the axis really draws,
+    after its 18-character cut), the word stands in amber in each bar's slot."""
+    from ferrodac.ui._common import FLAG_COLOR
     from ferrodac.ui.panels import BarsPanel
     bars = BarsPanel()
-    seen = []
-    monkeypatch.setattr(bars._view, "set_bars", lambda labels, *a, **k: seen.append(labels))
-    bars.add_source(KEY, SRC)
-    bars.feed([_reading(T, float("nan"), STATUS_UNDERRANGE)])
-    assert seen[-1] == ["Underrange · TPG · CH5 FullRange CC"]
-    bars.feed([_reading(T + 1, float("nan"), STATUS_FAILED)])
-    assert seen[-1] == ["TPG · CH5 FullRange CC"]
-    bars.deleteLater()
+    keys = ["tpg:COM7/ch1", "tpg:COM7/ch2"]
+    for i, key in enumerate(keys, 1):
+        bars.add_source(key, types.SimpleNamespace(name=f"CH{i} Pirani",
+                                                   label=f"CH{i} Pirani"))
+
+    def feed(t, *statuses):
+        bars.feed([Reading("tpg:COM7", f"ch{i}", t, float("nan") if s else 1e-3, s)
+                   for i, s in enumerate(statuses, 1)])
+
+    def ticks():
+        return [label for _, label in bars._view.plot.getAxis("bottom")._tickLevels[0]]
+
+    try:
+        feed(T, STATUS_SENSOR_OFF, STATUS_SENSOR_OFF)
+        assert ticks() == ["CH1 Pirani", "CH2 Pirani"]
+        assert bars._view.flag_words() == [(0.0, "Sensor off"), (1.0, "Sensor off")]
+        item = bars._view._flag_items[0]
+        assert item.textItem.defaultTextColor().name() == FLAG_COLOR
+
+        feed(T + 1, STATUS_OK, STATUS_UNDERRANGE)       # one back in range
+        assert ticks() == ["CH1 Pirani", "CH2 Pirani"]
+        assert bars._view.flag_words() == [(1.0, "Underrange")]
+
+        feed(T + 2, STATUS_FAILED, STATUS_OK)           # a failed read names nothing
+        assert bars._view.flag_words() == []
+
+        feed(T + 3, STATUS_UNDERRANGE, STATUS_OK)
+        assert bars._view.flag_words() == [(0.0, "Underrange")]
+        bars.remove_source(keys[0])                     # unrouted: its word goes too
+        assert ticks() == ["CH2 Pirani"] and bars._view.flag_words() == []
+    finally:
+        bars.deleteLater()
 
 
 def test_a_sources_card_shows_the_condition_instead_of_a_dash(qapp):
+    from ferrodac.ui._common import FLAG_COLOR
     from ferrodac.ui.docks import SourceCard, SourcesPanel
     from ferrodac.ui.workspace import SourcePort
     port = SourcePort(KEY, "CH5 FullRange CC", "float", "mbar", "TPG 256 A", "device")
@@ -148,9 +181,11 @@ def test_a_sources_card_shows_the_condition_instead_of_a_dash(qapp):
         SourcesPanel.update_live(fake_dock, {KEY: _reading(T, float("nan"),
                                                            STATUS_UNDERRANGE)})
         assert card.value_label.text() == "Underrange"
+        assert f"color:{FLAG_COLOR}" in card.value_label.styleSheet()   # amber, a state
         SourcesPanel.update_live(fake_dock, {KEY: _reading(T + 1, float("nan"),
                                                            STATUS_FAILED)})
         assert card.value_label.text() == "—"
+        assert "color:#4fc3f7" in card.value_label.styleSheet()        # its own colour
         card.set_live(2.5e-10, 0)
         assert card.value_label.text() == "2.500e-10 mbar"
     finally:

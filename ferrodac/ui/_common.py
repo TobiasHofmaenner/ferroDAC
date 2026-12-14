@@ -20,6 +20,11 @@ STATUS_COLORS = {
     Status.DISCONNECTED: "#7f8a99",
 }
 
+# An instrument-reported condition (core.reading.status_text: "Underrange",
+# "Sensor off", …) is drawn in this amber wherever the value would be — a readout,
+# gauge, bar or Sources card: a state of the gauge, not a number.
+FLAG_COLOR = "#f0b429"
+
 # Stable colour per channel key so a card, a chart curve and an LCD all match.
 _COLOR_MAP: dict[str, str] = {}
 
