@@ -320,6 +320,7 @@ class ConfigDialog(QDialog):
         self._setpoint_labels: dict[str, tuple] = {}
         self._setpoint_edits: dict[str, QLineEdit] = {}   # sink_id -> SETPOINT entry
         self._sink_widgets: dict[str, QWidget] = {}       # TOGGLE/ENUM widgets only
+        self._option_edits: dict[str, QLineEdit] = {}     # key -> text-option entry
         self._saved_card = None            # "Saved outputs (not applied)", if any pending
         self._saved_names: dict[str, str] = {}   # sink_id -> name of the last apply
         self._info = QLabel()
@@ -381,9 +382,10 @@ class ConfigDialog(QDialog):
                     if kind == "secret":
                         edit.setEchoMode(QLineEdit.Password)
                     edit.setPlaceholderText(opt.name)
+                    if kind == "text":
+                        self._option_edits[opt.key] = edit
                     edit.editingFinished.connect(
-                        lambda e=edit, key=opt.key:
-                        self.manager.set_option(self.instance_id, key, e.text().strip())
+                        lambda e=edit, key=opt.key: self._set_text_option(key, e)
                     )
                     orow.addWidget(edit, 1)
                 else:                                # a dropdown over choices
@@ -447,6 +449,22 @@ class ConfigDialog(QDialog):
         btnrow.addWidget(close)
         root.addLayout(btnrow)
         self._update_info(desc)
+
+    def _option_text(self, key: str) -> str | None:
+        """The text the device's option ``key`` shows (as the edit is filled), or
+        None when the device or the option is gone."""
+        desc = self.manager.descriptor(self.instance_id)
+        opt = next((o for o in desc.options if o.key == key), None) if desc else None
+        return None if opt is None else str(opt.value or "")
+
+    def _set_text_option(self, key: str, edit: QLineEdit) -> None:
+        """A text/secret entry's editingFinished: set the option. A text option is not
+        set again to the value it holds (editingFinished also fires when focus merely
+        leaves the entry); _refresh keeps its entry on the device's value."""
+        text = edit.text().strip()
+        if key in self._option_edits and text == self._option_text(key):
+            return
+        self.manager.set_option(self.instance_id, key, text)
 
     def _edit_meta(self) -> None:
         win = self.parent()
@@ -639,6 +657,13 @@ class ConfigDialog(QDialog):
         self._refresh_saved_card()
         if getattr(self, "_driver_panel", None) is not None:
             self._driver_panel.refresh(desc)
+        for opt in desc.options:            # the device's value (e.g. read back after a
+            edit = self._option_edits.get(opt.key)    # set), unless it is being typed
+            text = str(opt.value or "")
+            if edit is not None and not edit.hasFocus() and edit.text() != text:
+                edit.blockSignals(True)
+                edit.setText(text)
+                edit.blockSignals(False)
         for s in desc.sinks:
             w = self._sink_widgets.get(s.id)
             if s.kind == SinkKind.SETPOINT and s.id in self._setpoint_labels:

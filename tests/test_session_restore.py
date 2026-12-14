@@ -180,3 +180,24 @@ def test_apply_saved_outputs_subset_and_discard(qapp):
         assert [s for s, _v, _t in writes] == ["voltage"]
     finally:
         mgr.stop()
+
+
+def test_restore_sets_options_through_restore_option(qapp):
+    """A restore sets each saved option through the device's restore_option (a driver
+    whose set writes non-volatile memory overrides it); an operator's set_option does
+    not. BaseDevice.restore_option is set_option, so the option still lands."""
+    mgr = DeviceManager([], registry=DeviceRegistry())
+    dev = _active_psu(mgr, [])
+    calls: list = []
+    real = dev.restore_option
+    dev.restore_option = lambda key, value: (calls.append((key, value)), real(key, value))
+    entry = {**_entry(dev, {}), "options": {"mode": "b"}}
+    try:
+        mgr.request_devices([entry])
+        assert _spin(qapp, lambda: dev._option_values["mode"] == "b")
+        assert calls == [("mode", "b")]
+        mgr.set_option(dev.instance_id, "mode", "a")          # the operator's change
+        assert _spin(qapp, lambda: dev._option_values["mode"] == "a")
+        assert calls == [("mode", "b")]
+    finally:
+        mgr.stop()

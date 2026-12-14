@@ -21,7 +21,8 @@ rear UART's line buffer (firmware v0.12.0) is the binding one.
     OUTP ON|OFF    -> "OK" | 'ERR,4,"..."' (refused, e.g. battery critical)
     CONF:PUMP:SENS <S> / CONF:FILT <n>     pump sensitivity / averaging window (RAM)
     CAL?           -> "ch=curr;offset=<n>;sens=<A/count>;...;date=<d>;..."  (the record)
-    CAL:STOR       -> "OK"  commit the WHOLE RAM record (calibration + settings) to EEPROM
+    CAL:STOR       -> "OK"  commit identity + the WHOLE RAM record (calibration + settings)
+                            to EEPROM
 
 SAFETY (from the manual, §3.1): NEVER open the USB port at 1200 baud — on this
 hardware a 1200-baud open is the bootloader-activation signal and resets the
@@ -30,6 +31,7 @@ instrument into firmware-update mode. This driver only ever opens at 115200.
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from dataclasses import dataclass
@@ -65,6 +67,8 @@ except Exception:  # pragma: no cover
     serial = None
     HAVE_SERIAL = False
 
+log = logging.getLogger(__name__)
+
 BAUD = 115200        # NEVER 1200 — that is the bootloader trigger (manual §3.1)
 TERM = b"\n"
 
@@ -80,6 +84,12 @@ MAX_LINE = 23
 # "CONF:PUMP:SENS <v>" holds MAX_LINE - 15 = 8 characters.
 SENS_DIGITS = 4
 _SENS_CMD = "CONF:PUMP:SENS "
+
+# The pump sensitivities the host sends, in mbar/A. The firmware (v0.12.0) takes any
+# number strtod reads and holds it as a 32-bit float, so a short form such as 1e39 or
+# 1e-50 would turn into inf or 0 on the instrument; real pumps lie decades inside.
+SENS_MIN = 1e-6
+SENS_MAX = 1e6
 
 # *TST? failure bits (manual §6.1)
 TST_ID_CORRUPT = 0x01    # identity block in EEPROM present but corrupt
@@ -109,11 +119,14 @@ def _sens_arg(mbar_per_a: float) -> str:
     significant digits, in the shorter of its plain and exponent forms (0.01763,
     27000, 1.2e-5, 1e6; the firmware's strtod reads them all). Raises LSA31Error
     for a value that is not finite and > 0 (the firmware takes any number: 0 means
-    "no pump", and a negative or absurd one would be applied as is), or one whose
-    form does not fit the command line."""
+    "no pump", and a negative or absurd one would be applied as is), one outside
+    SENS_MIN..SENS_MAX, or one whose form does not fit the command line."""
     v = float(mbar_per_a)
     if not math.isfinite(v) or v <= 0:
         raise LSA31Error(f"pump sensitivity must be a finite number > 0 mbar/A, not {v:g}")
+    if not SENS_MIN <= v <= SENS_MAX:
+        raise LSA31Error(f"pump sensitivity {v:g} mbar/A is out of range "
+                         f"({SENS_MIN:g} to {SENS_MAX:g} mbar/A)")
     sci = f"{v:.{SENS_DIGITS - 1}e}"                     # '1.763e-02'
     mant, _, exp = sci.partition("e")
     if "." in mant:
@@ -311,11 +324,11 @@ class LSA31:
 
     # -- configuration ----------------------------------------------------------- #
     # CONF:* change the instrument's RAM only; store() (CAL:STOR) makes them survive a
-    # power cycle, and persist_*() do both and read the value back.
+    # power cycle. apply_*() set a value and read it back; persist_*() then store it.
     def set_sensitivity(self, mbar_per_a: float) -> float:
         """Set the pump sensitivity in RAM -> the value as sent (rounded to SENS_DIGITS
         significant digits). Raises LSA31Error, before sending, for a value that is not
-        finite and > 0 or does not fit the command line (_sens_arg)."""
+        finite and > 0, is out of range or does not fit the command line (_sens_arg)."""
         text = _sens_arg(mbar_per_a)
         self.command(_SENS_CMD + text)
         return float(text)
@@ -349,14 +362,15 @@ class LSA31:
         """Commit the instrument's RAM record to its EEPROM (CAL:STOR), so the settings
         survive a power cycle.
 
-        CAL:STOR writes the WHOLE record from RAM (identity, the current calibration
-        and its fit statistics, HV gain, calibration date/reference, pump sensitivity
-        and reference, filter window) and always answers OK. So it first reads CAL?
-        and refuses, writing nothing (LSA31NotStored), when that record holds the
-        factory defaults (cal_record_is_default): the unit then has lost its
-        calibration (a blank or corrupt record at power-on, or CAL:DEF), and storing
-        would write the defaults over the EEPROM copy and make the loss permanent.
-        After the commit, *TST? must report the stored record intact (bit 1 clear)."""
+        CAL:STOR writes the identity block and the WHOLE record from RAM (the current
+        calibration and its fit statistics, HV gain, calibration date/reference, pump
+        sensitivity and reference, filter window) and always answers OK. So it first
+        refuses, writing nothing (LSA31NotStored), when RAM holds a loss that storing
+        would make permanent: the record holds the factory defaults
+        (cal_record_is_default; the unit lost its calibration: a blank or corrupt
+        record at power-on, or CAL:DEF), or the identity block in EEPROM is corrupt
+        (*TST? bit 0; RAM then holds a blank identity, *IDN? serial UNSET). After the
+        commit, *TST? must report both stored blocks intact (bits 0 and 1 clear)."""
         rec = self.cal_record()
         if cal_record_is_default(rec):
             raise LSA31NotStored(
@@ -366,34 +380,58 @@ class LSA31:
                 "storing would overwrite the stored calibration with them. The setting "
                 "is applied until the instrument is switched off; have the unit "
                 "recalibrated, then set it again")
+        if self.self_test() & TST_ID_CORRUPT:
+            raise LSA31NotStored(
+                "not stored to the instrument's EEPROM: its identity block there is "
+                "corrupt (*TST? bit 0), so storing would overwrite it with the blank "
+                "identity the instrument runs on. The setting is applied until the "
+                "instrument is switched off; have the unit re-provisioned, then set it "
+                "again")
         self.command("CAL:STOR")
-        if self.self_test() & TST_CAL_CORRUPT:
-            raise LSA31Error("CAL:STOR answered OK but the stored calibration record "
-                             "fails its check (*TST? bit 1): the EEPROM copy is corrupt")
+        bad = self.self_test() & (TST_ID_CORRUPT | TST_CAL_CORRUPT)
+        if bad:
+            blocks = " and ".join(name for bit, name in (
+                (TST_ID_CORRUPT, "identity (*TST? bit 0)"),
+                (TST_CAL_CORRUPT, "calibration (*TST? bit 1)")) if bad & bit)
+            raise LSA31Error(f"CAL:STOR answered OK but the stored {blocks} block fails "
+                             "its check: the EEPROM copy is corrupt")
 
-    def persist_sensitivity(self, mbar_per_a: float) -> float:
-        """Set the pump sensitivity, store it (store()) and read it back -> the value
-        the instrument now holds. Raises LSA31NotStored when the store is refused (the
-        value is then live in RAM only) and LSA31Error when the read-back value is not
-        the one sent."""
+    def apply_sensitivity(self, mbar_per_a: float) -> float:
+        """Set the pump sensitivity in RAM and read it back -> the value the instrument
+        holds. Raises LSA31Error when that is not the value sent (one the instrument
+        could not hold, or a digit the line garbled that strtod still read)."""
         sent = self.set_sensitivity(mbar_per_a)
-        self.store()
         got = self.get_sensitivity()
         if not math.isclose(got, sent, rel_tol=1e-5):
             raise LSA31Error(f"pump sensitivity reads back {got:g} mbar/A, not the "
-                             f"{sent:g} just set and stored")
+                             f"{sent:g} just set; nothing was stored")
+        return got
+
+    def apply_filter(self, n: int) -> int:
+        """Set the averaging window in RAM and read it back -> the window the
+        instrument holds (raises like apply_sensitivity)."""
+        n = int(n)
+        self.set_filter(n)
+        got = self.get_filter()
+        if got != n:
+            raise LSA31Error(f"averaging window reads back {got}, not the {n} just set; "
+                             "nothing was stored")
+        return got
+
+    def persist_sensitivity(self, mbar_per_a: float) -> float:
+        """apply_sensitivity, then store() -> the value the instrument now holds and has
+        stored. The read-back comes first, so a value the instrument did not take as
+        sent never reaches its EEPROM. Raises LSA31NotStored when the store is refused
+        (the value is then live in RAM only)."""
+        got = self.apply_sensitivity(mbar_per_a)
+        self.store()
         return got
 
     def persist_filter(self, n: int) -> int:
-        """Set the averaging window, store it (store()) and read it back -> the window
-        the instrument now holds (raises like persist_sensitivity)."""
-        n = int(n)
-        self.set_filter(n)
+        """apply_filter, then store() -> the window the instrument now holds and has
+        stored (raises like persist_sensitivity)."""
+        got = self.apply_filter(n)
         self.store()
-        got = self.get_filter()
-        if got != n:
-            raise LSA31Error(f"averaging window reads back {got}, not the {n} just "
-                             "set and stored")
         return got
 
 
@@ -501,11 +539,14 @@ class LSA31Device(BaseDevice):
                  value=False),
         ]
         options = [
-            # Both are applied, stored to the instrument's EEPROM (CAL:STOR) and read
-            # back (_on_option); they show the instrument's value, the sensitivity
-            # empty while no pump is paired (pressure is nan until then). The
-            # sensitivity is checked here (finite, > 0: the firmware takes any
-            # number), the window by the instrument (1..16, else ERR,3).
+            # Both live on the instrument. An operator's set is applied, read back and
+            # stored to its EEPROM (CAL:STOR; _on_option). A restore (app start,
+            # project switch, layout open, hub restore) never stores, and the value
+            # the instrument holds wins over the session's (restore_option). They
+            # show the instrument's value, the sensitivity empty while no pump is
+            # paired (pressure is nan until then). The sensitivity is checked here
+            # (finite, SENS_MIN..SENS_MAX: the firmware takes any number), the window
+            # by the instrument (1..16, else ERR,3).
             Option("pump_sens", "Pump sensitivity (mbar/A)", kind="text"),
             Option("filter", "Averaging window (1–16)", kind="text"),
         ]
@@ -666,8 +707,8 @@ class LSA31Device(BaseDevice):
     def set_option(self, key: str, value) -> None:
         """BaseDevice.set_option, and after a set that failed the option is read back
         from the instrument: BaseDevice puts the value from before the attempt back,
-        but the instrument may hold another one (a set whose store was refused is live
-        in RAM, a read-back mismatch left a third value)."""
+        but the instrument may hold another one (a set whose store was refused, or
+        that read back another value, is live in RAM)."""
         try:
             super().set_option(key, value)
         except Exception:
@@ -690,23 +731,63 @@ class LSA31Device(BaseDevice):
                 return
 
     def _on_option(self, key: str, value) -> None:
-        """Apply, store (EEPROM) and read back a setting (LSA31.persist_*); the option
-        then shows the value read back. Empty text leaves the instrument alone."""
+        """An operator's set: apply, read back and store (EEPROM) a setting
+        (LSA31.persist_*); the option then shows the value read back. Text that sets
+        nothing (empty, or a pump sensitivity of 0, which is how an unpaired pump used
+        to show) leaves the instrument alone and shows its value: clearing the field
+        does not unpair the pump."""
         with self._io_lock:
             lsa = self._lsa
             if lsa is None:
                 raise RuntimeError("LSA3.1 link is down")
             text = str(value).strip()
-            if not text:
-                return
             if key == "pump_sens":
-                v = _option_number(text, "pump sensitivity", float)
-                if v == 0 and not _sens_text(lsa.get_sensitivity()):
-                    # a saved "0" (how an unpaired pump showed before) on a unit that
-                    # still has none: nothing to set or store
-                    self._option_values[key] = ""
+                v = _option_number(text, "pump sensitivity", float) if text else 0.0
+                if v == 0:
+                    self._option_values[key] = _sens_text(lsa.get_sensitivity())
                     return
                 self._option_values[key] = _sens_text(lsa.persist_sensitivity(v))
             elif key == "filter":
+                if not text:
+                    self._option_values[key] = str(lsa.get_filter())
+                    return
                 n = _option_number(text, "averaging window", int)
                 self._option_values[key] = str(lsa.persist_filter(n))
+
+    def restore_option(self, key: str, value) -> None:
+        """A restore's set (app start, project switch, layout open, hub restore; the
+        manager calls this, not set_option). It runs without an operator action, so it
+        never stores to the instrument's EEPROM, and a value the instrument holds wins
+        over the session's: a stale project, or one a collaborator shares through hub
+        sync, must not replace what was set and stored on the unit. Only a sensitivity
+        the unit lacks (no pump paired) is filled from the session, in RAM only, as
+        every restore did before settings were stored. The option shows the
+        instrument's value."""
+        if key not in ("pump_sens", "filter"):
+            super().restore_option(key, value)
+            return
+        try:
+            with self._io_lock:
+                lsa = self._lsa
+                if lsa is None:
+                    raise RuntimeError("LSA3.1 link is down")
+                text = str(value).strip()
+                held = (str(lsa.get_filter()) if key == "filter"
+                        else _sens_text(lsa.get_sensitivity()))
+                if held:                          # str(window) is never empty
+                    if text and text != held:
+                        log.info("%s: %s %s kept as the instrument holds it; the saved %s "
+                                 "is not applied", self.instance_id, key, held, text)
+                    self._option_values[key] = held
+                    return
+                v = _option_number(text, "pump sensitivity", float) if text else 0.0
+                if v != 0:
+                    held = _sens_text(lsa.apply_sensitivity(v))
+                    log.warning("%s: the instrument stores no pump sensitivity; the saved "
+                                "%s mbar/A is applied until it is switched off. Set it in "
+                                "the device settings to store it on the instrument",
+                                self.instance_id, held)
+                self._option_values[key] = held
+        except Exception:
+            self._resync_option(key)
+            raise
