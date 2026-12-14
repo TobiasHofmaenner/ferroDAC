@@ -392,6 +392,11 @@ markers) — so dragging a marker never re-serialises a long run.
   visible. The grouping and the label sides are redone together per marker
   re-sync, on a zoom or resize, and when a pan carries a line across a view edge
   or the earliest-edge band; any other pan lays nothing out.
+  A tag line is context, not data: thin, faint and sparsely dashed, and on a
+  chart drawn behind the curves (a waterfall keeps it over its opaque heatmap)
+  while every label stays on top of them, so a label is its line's sibling in
+  the ViewBox rather than its child (`panels._TagLabel`); the hovered tag's line
+  comes to the front, opaque and solid.
 
 ### 7.2 Historic plane: reimport, replay & the query interface (decided 2026-06-15)
 

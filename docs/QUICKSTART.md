@@ -94,7 +94,9 @@ timeline on its data, however long ago that was.
   together for each label to be read, only the newest one's shows, followed by
   **+N** for the others; hover that label to list them all, or zoom in to spread
   them out. A label too long for the plot is shortened with "…", so the **+N**
-  always shows.
+  always shows. The tag lines themselves are thin and faint and run behind a
+  chart's curves; hovering a tag's card in the **Events** dock brings its line
+  to the front.
 
 Data is written continuously whether you record or not; a recording marks the
 span that matters and keeps it from ever being pruned.

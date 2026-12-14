@@ -261,7 +261,7 @@ def test_recolouring_a_hovered_tag_without_a_label_completes_the_sync(qapp):
         line = p._marker_lines[old][0]                   # still highlighted, in
         assert line.pen.color() == QColor("#00ff00")     # the new colour
         assert line.pen.widthF() == pytest.approx(p._HL_WIDTH)
-        assert p._hl_base[old][0].color() == QColor("#00ff00")
+        assert p._hl_base[old][0].color().name() == "#00ff00"     # the faint base
     finally:
         p.close()
 
@@ -405,5 +405,195 @@ def test_waterfall_long_labels_fit_the_width_and_hang_on_the_right_side(qapp, ki
         bbox = _scene_box(bottom.label)                       # above its line
         assert _shown(bottom.label)
         assert bbox.bottom() <= bottom.mapToScene(QPointF(0, 0)).y() + 1.0
+    finally:
+        p.close()
+
+
+# -- tag lines behind the curves, labels on top, a subtle pen -----------------
+# User request (2026-12-14): "the lines tags generate should be behind the chart
+# lines, and maybe a little more decent".
+
+def _qt():
+    from qtpy.QtCore import Qt
+    return Qt
+
+
+def _drawn_above(a, b) -> bool:
+    """Whether scene item ``a`` is painted over ``b``: Qt's stacking order, as the
+    scene lists its items topmost first (z only orders siblings, and a child is
+    stacked with its parent, so the z values alone do not tell)."""
+    items = a.scene().items(_qt().SortOrder.DescendingOrder)
+    return items.index(a) < items.index(b)
+
+
+def _curve_items(p):
+    return [c.curve for c in p._curves.values()]          # the drawn PlotCurveItems
+
+
+def _add_curve(qapp, p, key, y):
+    p.add_source(key, types.SimpleNamespace(name=key, label=key, unit="", dtype="float"))
+    p.set_window_curve(key, T + np.arange(0, 100, 0.1), y)
+    qapp.processEvents()
+
+
+def _drag(qapp, p, t0, t1, y):
+    """Drag with the mouse along the chart from (t0, y) to (t1, y), view coordinates:
+    hover first (pyqtgraph picks the drag item from the hover), then press, move,
+    release, 20 ms apart (pyqtgraph drops mouse moves closer than its rate limit)."""
+    from qtpy.QtCore import QEvent, QPointF
+    from qtpy.QtGui import QMouseEvent
+    Qt = _qt()
+    view, vb = p.plot, p._pi.vb
+    vp = view.viewport()
+
+    def at(t):
+        return QPointF(view.mapFromScene(vb.mapViewToScene(QPointF(t, y))))
+
+    def send(kind, pos, button, buttons):
+        qapp.sendEvent(vp, QMouseEvent(kind, pos, view.mapToGlobal(pos), button, buttons,
+                                       Qt.KeyboardModifier.NoModifier))
+        _pump(qapp, 0.02)
+
+    none, left = Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton
+    a, b = at(t0), at(t1)
+    send(QEvent.Type.MouseMove, a, none, none)
+    send(QEvent.Type.MouseButtonPress, a, left, left)
+    for i in range(1, 11):
+        send(QEvent.Type.MouseMove, a + (b - a) * (i / 10), none, left)
+    send(QEvent.Type.MouseButtonRelease, b, left, none)
+
+
+@pytest.mark.parametrize("curves_first", [True, False])
+def test_tag_lines_lie_behind_the_curves_and_their_labels_on_top(qapp, curves_first):
+    """Every curve is drawn over every tag line, and every tag label over every
+    curve, whichever came first (pyqtgraph stacks equal z by insertion order, so
+    a tag added after its curves lay on top of them). A line behind a curve still
+    drags to retime its tag, also where the curve crosses it."""
+    p = _chart(qapp)                                      # a flat curve at y = 1
+    try:
+        p.plot.setXRange(T, T + 100, padding=0)
+        if curves_first:
+            _add_curve(qapp, p, "dev/b", np.linspace(0.5, 1.5, 1000))
+        mm, (a, b) = _attach(qapp, p, [(T + 30, "pump on"), (T + 60, "valve open")])
+        if not curves_first:
+            _add_curve(qapp, p, "dev/b", np.linspace(0.5, 1.5, 1000))
+        _settled(qapp, p)
+        for mid in (a, b):
+            line = p._marker_lines[mid][0]
+            assert _shown(line.label)
+            for curve in _curve_items(p):
+                assert _drawn_above(curve, line), "a tag line over a curve"
+                assert _drawn_above(line.label, curve), "a curve over a tag label"
+        p.plot.setYRange(0, 2, padding=0)
+        _drag(qapp, p, T + 30, T + 40, 1.0)                # where dev/a crosses it
+        assert _process_until(qapp, lambda: abs(mm.get(a).t - (T + 40)) < 0.5)
+    finally:
+        p.close()
+
+
+def test_hovering_a_tag_brings_its_line_over_the_curves_and_back(qapp):
+    """The Events card hover lifts the tag's line over the curves and the other
+    labels (opaque, solid, 3 px) and its label over its line; leaving the card puts
+    the faint dashed line back behind the curves."""
+    p = _chart(qapp)
+    try:
+        p.plot.setXRange(T, T + 100, padding=0)
+        mm, (a, b) = _attach(qapp, p, [(T + 30, "pump on"), (T + 34, "valve open")])
+        _settled(qapp, p)
+        line, other = p._marker_lines[a][0], p._marker_lines[b][0]
+        base = _pen_look(line.pen)
+        _assert_subtle(line.pen, "#ffd54f")
+        curves = _curve_items(p)
+        mm.set_highlight(a)
+        assert line.pen.widthF() == pytest.approx(p._HL_WIDTH)
+        assert line.pen.style() == _qt().PenStyle.SolidLine
+        assert line.pen.color().alpha() == 255
+        assert all(_drawn_above(line, c) for c in curves)
+        assert _drawn_above(line, other.label)              # over its neighbour's label
+        assert _drawn_above(line.label, line)               # its own label over it
+        mm.set_highlight("")
+        assert _pen_look(line.pen) == base                   # the subtle pen restored
+        assert all(_drawn_above(c, line) for c in curves)
+        assert all(_drawn_above(line.label, c) for c in curves)
+    finally:
+        p.close()
+
+
+def _pen_look(pen):
+    """What a pen draws (pyqtgraph sets the join style of a line's pen as it paints)."""
+    return (pen.widthF(), pen.color().rgba(), pen.style(), list(pen.dashPattern()))
+
+
+def _assert_subtle(pen, rgb):
+    Qt = _qt()
+    assert pen.color().name() == rgb                         # the tag's own colour
+    assert pen.widthF() <= 1.0
+    assert 0.45 * 255 <= pen.color().alpha() <= 0.65 * 255   # about half opaque
+    assert pen.style() == Qt.PenStyle.CustomDashLine
+    dash, gap = pen.dashPattern()
+    assert gap >= dash                                       # sparser than DashLine (4, 2)
+
+
+@pytest.mark.parametrize("kind", ["chart", "waterfall", "specwf"])
+def test_tag_lines_are_thin_faint_and_sparsely_dashed(qapp, kind):
+    """A thin, half-transparent, sparsely dashed line in the tag's colour, also
+    after a colour edit; the label's text stays opaque. On a waterfall the line
+    stays over the heatmap (an opaque image would hide it), its label over it."""
+    from qtpy.QtGui import QColor
+    if kind == "chart":
+        p = _chart(qapp)
+        mm, (a,) = _attach(qapp, p, [(T + 50, "pump on")])
+        line = p._marker_lines[a][0]
+    else:
+        p, _vb = _waterfall(qapp, kind)
+        mm, (a,) = _wf_attach(qapp, p, [(T + 50, "pump on")])
+        line = p._marker_lines[a]
+    try:
+        _assert_subtle(line.pen, "#ffd54f")
+        mm.update(a, color="#4dabf7")
+        assert _process_until(qapp, lambda: line.pen.color().name() == "#4dabf7")
+        _assert_subtle(line.pen, "#4dabf7")
+        assert line.label.textItem.defaultTextColor() == QColor("#4dabf7")
+        if kind != "chart":
+            assert _drawn_above(line, p.img) and _drawn_above(line.label, line)
+    finally:
+        p.close()
+
+
+def test_folded_labels_stay_on_top_and_go_with_their_lines(qapp):
+    """The label is its line's sibling now (so it can be drawn over the curves
+    while the line is behind them): it still folds into "+N", follows its line when
+    a re-sync retimes it (signals blocked), and leaves the plot with it."""
+    from qtpy.QtCore import QPointF
+    p = _chart(qapp)
+    try:
+        p.plot.setXRange(T, T + 100, padding=0)
+        mm, (a, b, c, far) = _attach(qapp, p, [
+            (T + 50.0, "valve A"), (T + 50.2, "valve B"), (T + 50.4, "valve C"),
+            (T + 80.0, "far away")])
+        _add_curve(qapp, p, "dev/late", np.linspace(0.5, 1.5, 1000))   # after the tags
+        _settled(qapp, p)
+        la, lb, lc, lfar = (_label(p, m) for m in (a, b, c, far))
+        assert _shown(lc) and lc.format == "valve C +2"
+        assert not la.isVisible() and not lb.isVisible()
+        assert "valve A" in lc.toolTip()
+        assert _shown(lfar) and lfar.format == "far away"
+        for lab in (lc, lfar):
+            assert all(_drawn_above(lab, cv) for cv in _curve_items(p))
+
+        def beside(mid):                       # the label's edge at its line's x
+            line = p._marker_lines[mid][0]
+            box = _scene_box(line.label)
+            return abs(box.right() - line.mapToScene(QPointF(0, 0)).x()) < 1.5
+
+        assert beside(far)
+        mm.move(far, T + 70.0)                 # a re-sync retimes the reused line
+        assert _process_until(qapp, lambda: abs(_label(p, far).line.value()
+                                                - (T + 70.0)) < 1e-6)
+        assert _label(p, far) is lfar and beside(far)
+        mm.set_hidden(c)                       # the shown label's tag goes away:
+        assert _process_until(qapp, lambda: c not in p._marker_lines)
+        assert lc.scene() is None              # its label left with its line
+        assert _shown(lb) and lb.format == "valve B +1"
     finally:
         p.close()
