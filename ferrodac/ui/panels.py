@@ -3146,7 +3146,10 @@ class BarsPanel(Panel):
 
     def _redraw(self):
         labels = [self._labels[k] for k in self._order]
-        heights = [self._vals.get(k, 0.0) for k in self._order]
+        # a reading without a value (a failed read, a condition) is NaN: draw it as an
+        # empty slot, since one NaN height stops the plot from autoranging the others
+        heights = [v if math.isfinite(v) else 0.0
+                   for v in (self._vals.get(k, 0.0) for k in self._order)]
         # a bar its instrument reports a condition for (no height) shows the word
         # in its slot; its tick label stays the channel's name
         flags = [self._flags.get(k, "") for k in self._order]

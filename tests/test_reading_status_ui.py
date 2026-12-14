@@ -8,6 +8,7 @@ A failed read (status 1) and a flagged-invalid value (2) keep the old look."""
 
 import types
 
+import numpy as np
 import pytest
 
 pytest.importorskip("qtpy")
@@ -165,6 +166,28 @@ def test_a_bar_names_the_condition_in_its_slot_and_keeps_its_own_label(qapp):
         assert bars._view.flag_words() == [(0.0, "Underrange")]
         bars.remove_source(keys[0])                     # unrouted: its word goes too
         assert ticks() == ["CH2 Pirani"] and bars._view.flag_words() == []
+    finally:
+        bars.deleteLater()
+
+
+def test_a_bar_without_a_value_leaves_the_others_scaled(qapp):
+    """A flagged bar has no value (NaN). It must not reach the bar item as NaN:
+    one NaN height stops pyqtgraph from autoranging, so every other bar would sit
+    in a stale [-0.5, 0.5] view and look flat."""
+    from ferrodac.ui.panels import BarsPanel
+    bars = BarsPanel()
+    for i in (1, 2):
+        bars.add_source(f"tpg:COM7/ch{i}", types.SimpleNamespace(name=f"CH{i}",
+                                                                 label=f"CH{i}"))
+    try:
+        bars.feed([Reading("tpg:COM7", "ch1", T, float("nan"), STATUS_UNDERRANGE),
+                   Reading("tpg:COM7", "ch2", T, 40.0, STATUS_OK)])
+        heights = np.asarray(bars._view._bars.opts["height"], dtype=float)
+        assert np.isfinite(heights).all() and heights.tolist() == [0.0, 40.0]
+        vb = bars._view.plot.getPlotItem().vb
+        vb.autoRange()
+        assert vb.viewRange()[1][1] >= 40.0             # the real bar is in view
+        assert bars._view.flag_words() == [(0.0, "Underrange")]
     finally:
         bars.deleteLater()
 
