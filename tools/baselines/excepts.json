@@ -53,8 +53,8 @@
   "S110": 1
  },
  "ferrodac/devices/lsa31.py": {
-  "BLE001": 5,
-  "S110": 2
+  "BLE001": 3,
+  "S110": 1
  },
  "ferrodac/devices/lsc.py": {
   "BLE001": 9,

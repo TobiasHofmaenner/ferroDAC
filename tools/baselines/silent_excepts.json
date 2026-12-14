@@ -94,8 +94,6 @@
  "ferrodac/devices/lsa31.py": [
   "<module>#0",
   "LSA31.open#0",
-  "LSA31Device._connect#0",
-  "LSA31Device._connect#1",
   "LSA31Device._read#0"
  ],
  "ferrodac/devices/lsc.py": [
