@@ -391,8 +391,12 @@ def test_waterfall_long_labels_fit_the_width_and_hang_on_the_right_side(qapp, ki
     p, vb = _waterfall(qapp, kind, width=260, height=500)
     try:
         long = "bake-out started, heaters 1-4 on, valve C open"
+        # "at the bottom" sits ~1 px above the view's earliest edge (the frame is
+        # T-5 s..T+105 s): inside one label thickness for any font. At T+0.3 s it was
+        # ~22 px up, which is within a 25 px Noto Sans label but not within the
+        # thinner label of CI's default font, so the label rightly hung below there.
         _mm, ids = _wf_attach(qapp, p, [(T + 50.0, "short"), (T + 50.2, long),
-                                        (T + 0.3, "at the bottom")])
+                                        (T - 4.7, "at the bottom")])
         _settled(qapp, p)
         lab = p._marker_lines[ids[1]].label
         assert lab.format.endswith("… +1")                   # cut, the +N kept
