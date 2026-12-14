@@ -277,21 +277,60 @@ def test_curate_dialog_includes_video_sources(qapp):
     dlg.deleteLater()
 
 
-def test_remote_added_fires_once_for_a_new_hub_device(qapp):
-    """Workspace.remote_added fires on a hub device's FIRST appearance (drives the app's
-    remote auto-curate) — and not again when it merely re-announces/refreshes."""
+def test_only_a_hub_device_this_client_asked_for_is_announced_for_curation(qapp):
+    """HubController.remote_device_added (the app's remote auto-curate) fires for a hub
+    device THIS client asked to onboard (request_add_remote), once it is active, and
+    never for the catalog's other devices: the snapshot on connect lists every bench's
+    devices, and curating them all would undo the project's curation. A refused
+    request is forgotten, so the device turning up later (its bench adds it) is not
+    announced either."""
+    import time
     from ferrodac.core.engine import Engine
     from ferrodac.core.manager import DeviceManager
+    from ferrodac.ui.hubclient import HubController
     from ferrodac.ui.workspace import Dashboard, WorkspaceArea
 
-    dash = Dashboard(WorkspaceArea(), Engine(),
-                     DeviceManager([], engine=Engine(), registry=None))
+    engine = Engine()
+    mgr = DeviceManager([], engine=engine, registry=None)
+    dash = Dashboard(WorkspaceArea(), engine, mgr)
+    hub = HubController(dash, engine, mgr)
+    sent = []
+
+    class _Viewer:
+        def add_remote_device(self, agent_id, instance_id, on_result=None):
+            sent.append((agent_id, instance_id, on_result))
+
+    hub._viewer = _Viewer()
     seen = []
-    dash.remote_added.connect(seen.append)
-    dash.add_remote_device("cam-uuid", "Rig Cam", [("frame", "Video", "image", "")])
-    dash.add_remote_device("cam-uuid", "Rig Cam",
-                           [("frame", "Video", "image", "")])   # re-announce → no re-fire
-    assert seen == ["cam-uuid"]                       # first appearance only
+    hub.remote_device_added.connect(seen.append)
+
+    def catalog(etype, uuid, iid, agent="ferrodac@bench-b"):
+        hub._on_catalog_gui(etype, pb.DeviceDescriptor(
+            uuid=uuid, instance_id=iid, name="LSC", agent_id=agent, online=True,
+            sources=[pb.SourcePort(id="p1", name="P1", dtype=pb.SCALAR)]))
+
+    catalog("ADDED", "u-other", "lsc:COM3")              # the connect snapshot
+    assert "u-other/p1" in {sp.key for sp in dash.source_ports()}   # shown, but…
+    assert seen == []                                    # …not ours to curate
+    hub.request_add_remote("ferrodac@bench-b", "lsc:COM6")
+    assert [s[:2] for s in sent] == [("ferrodac@bench-b", "lsc:COM6")]
+    catalog("ADDED", "u-c6", "lsc:COM6", agent="ferrodac@bench-c")   # same iid, other bench
+    assert seen == []
+    catalog("ADDED", "u-ours", "lsc:COM6")               # the one we asked for, active
+    assert seen == ["u-ours"]
+    catalog("UPDATED", "u-ours", "lsc:COM6")             # a re-announce: once only
+    assert seen == ["u-ours"]
+    hub.request_add_remote("ferrodac@bench-b", "lsc:COM7")
+    sent[-1][2](False, "no such available device")       # refused (the viewer's loop)
+    deadline = time.time() + 2.0
+    while ("ferrodac@bench-b", "lsc:COM7") in hub._requested_adds \
+            and time.time() < deadline:
+        qapp.processEvents()
+    catalog("ADDED", "u-later", "lsc:COM7")              # its bench adds it later
+    assert seen == ["u-ours"]
+    hub._viewer = None
+    dash.deleteLater()
+    hub.deleteLater()
 
 
 def test_remote_sink_becomes_a_writable_port_routed_over_the_hub(qapp):

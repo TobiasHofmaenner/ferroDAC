@@ -1896,6 +1896,11 @@ _SMALL_BTN_QSS = ("QToolButton { color:#8b95a4; font-size:11px; border:none;"
 _clock_text = clock_text        # the Events list's stamp (shared with the chart menu)
 
 
+def _events(n: int) -> str:
+    """'1 event' / 'N events'."""
+    return f"{n} event" if n == 1 else f"{n} events"
+
+
 def _duration_text(seconds: float) -> str:
     if seconds < 60:
         return f"{seconds:.0f} s"
@@ -1936,7 +1941,8 @@ class EventsPanel(QWidget):
     def __init__(self, markers, clock, on_zoom=None, on_export_csv=None,
                  on_export_plots=None, on_lens=None, projects_provider=None,
                  on_jump=None, on_open_media=None, media_resolver=None,
-                 names_provider=None, on_add_tag=None, parent=None):
+                 names_provider=None, on_add_tag=None, on_device_lens=None,
+                 parent=None):
         super().__init__(parent)
         self.markers = markers
         self.clock = clock
@@ -1958,6 +1964,7 @@ class EventsPanel(QWidget):
         self._on_export_csv = on_export_csv
         self._on_export_plots = on_export_plots
         self._on_lens = on_lens
+        self._on_device_lens = on_device_lens           # (curated only: bool) -> the app
         self._projects_provider = projects_provider     # () -> [(id, name)]
         self._collapsed: set = {"Filters"}              # folded sections
         self._cap = 300                                 # cards per section before
@@ -1987,11 +1994,21 @@ class EventsPanel(QWidget):
         self._hidden_btn.toggled.connect(lambda _on: self._refresh())
         self._hidden_btn.setVisible(False)
         head.addWidget(self._hidden_btn)
+        root.addLayout(head)
+        lenses = QHBoxLayout()                      # the two lenses, on their own row
+        #                                             (one row with the title is wider
+        #                                             than the dock's minimum width)
         self._all = QCheckBox("All projects")       # off = active project lens
         self._all.setToolTip("Show tags from every project, not just the active one")
         self._all.toggled.connect(lambda on: self._on_lens and self._on_lens(on))
-        head.addWidget(self._all)
-        root.addLayout(head)
+        lenses.addWidget(self._all)
+        self._devices = QCheckBox("Only curated devices")   # on (default) = device lens
+        self._devices.setChecked(True)
+        self._devices_tip = ""                      # the tooltip it shows (skip no-ops)
+        self._devices.toggled.connect(self._on_devices_toggled)
+        lenses.addWidget(self._devices)
+        lenses.addStretch(1)
+        root.addLayout(lenses)
         self._search = QLineEdit()                  # narrows the LIST, not the charts
         self._search.setPlaceholderText("Search tags: label, comment, type, device")
         self._search.setClearButtonEnabled(True)
@@ -2066,6 +2083,8 @@ class EventsPanel(QWidget):
         n_hidden = self.markers.hidden_count()
         self._hidden_btn.setText(f"Hidden ({n_hidden})")
         self._hidden_btn.setVisible(n_hidden > 0 or show_hidden)
+        n_out = self._n_outside()
+        self._sync_devices_tip(n_out)
         if not ms:
             if self._placeholder is None:
                 self._placeholder = QLabel()
@@ -2076,8 +2095,12 @@ class EventsPanel(QWidget):
             elif in_lens:
                 text = ("Every tag here is hidden.\nOpen Filters, or list them with "
                         f"“Hidden ({n_hidden})”.")
+            elif n_out:
+                text = (f"Not shown: {_events(n_out)} from devices this project "
+                        "doesn't curate.\nUntick “Only curated devices” to show them, "
+                        "or curate those devices' channels (Sources ▸ ✔ Curate).")
             elif self.markers.lens is not None:
-                text = "No events here.\nUntick “All projects” to widen the lens."
+                text = "No events here.\nTick “All projects” to widen the lens."
             else:
                 text = "No events.\nDrop a tag with “＋ Tag”, or hit ● Record."
             self._placeholder.setText(text)
@@ -2098,6 +2121,32 @@ class EventsPanel(QWidget):
         self._label.setText(f"Events  ({len(ms)}/{total})" if len(ms) != total
                             else f"Events  ({len(ms)})")
 
+    def _n_outside(self) -> int:
+        """The events 'Only curated devices' alone keeps off the list: what
+        unticking it would list (hidden ones count only in the Hidden mode)."""
+        return self.markers.outside_device_lens(
+            include_hidden=self._hidden_btn.isChecked())
+
+    def _on_devices_toggled(self, on: bool) -> None:
+        if self._on_device_lens:
+            self._on_device_lens(on)
+        # the lens may not change (a project that curates nothing: no lens either
+        # way), so no re-render would refresh the tooltip: do it here
+        self._sync_devices_tip(self._n_outside())
+
+    def _sync_devices_tip(self, n_out: int) -> None:
+        """The 'Only curated devices' tooltip: what it does, and how many events
+        it keeps out of view right now (or that it has nothing to narrow)."""
+        tip = ("Show device events only from the devices this project curates (a "
+               "channel in Sources ▸ ✔ Curate). Your own tags are always shown.")
+        if n_out:
+            tip += f"\n{_events(n_out)} from other devices out of view now."
+        elif self._devices.isChecked() and self.markers.device_lens is None:
+            tip += "\nThis project curates no channels, so every device's events show."
+        if tip != self._devices_tip:
+            self._devices_tip = tip
+            self._devices.setToolTip(tip)
+
     # -- the Filters section ---------------------------------------------------
     def _names(self, axis: str = "device") -> dict:
         """{value: display name} for one group axis (device ids -> device names,
@@ -2111,10 +2160,10 @@ class EventsPanel(QWidget):
 
     def set_sample_chooser(self, widget) -> None:
         """Put the current-sample chooser (ui.samples.SampleChooser) under the
-        panel's header row (DESIGN §18.2)."""
+        panel's header rows, above the search box (DESIGN §18.2)."""
         lay = self.layout()
         if isinstance(lay, QVBoxLayout):
-            lay.insertWidget(1, widget)
+            lay.insertWidget(max(lay.indexOf(self._search), 0), widget)
 
     @staticmethod
     def _matches(m, q: str, names: dict) -> bool:
@@ -2230,6 +2279,13 @@ class EventsPanel(QWidget):
         self._all.blockSignals(True)
         self._all.setChecked(bool(on))
         self._all.blockSignals(False)
+
+    def set_curated_only(self, on: bool) -> None:
+        """Reflect a restored 'Only curated devices' lens without re-announcing it."""
+        self._devices.blockSignals(True)
+        self._devices.setChecked(bool(on))
+        self._devices.blockSignals(False)
+        self._sync_devices_tip(self._n_outside())
 
     def _on_card_hover(self, mid: str) -> None:
         self.markers.set_highlight(mid)

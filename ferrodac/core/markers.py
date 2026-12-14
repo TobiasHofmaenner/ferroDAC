@@ -29,7 +29,7 @@ from .tag import (  # noqa: F401
     REF_DIMS, REF_PROJECT, REF_SAMPLE, REF_PROCEDURE, SAMPLE_KIND, NO_SAMPLE,
     SEVERITIES, GROUP_AXES, SUGGESTED_KINDS, Marker, Tag, color_for, group_key,
     group_keys, is_movable, marker_from_dict, marker_to_dict, make_ref, parse_ref,
-    ref_ids, split_refs, full_refs,
+    ref_ids, split_refs, full_refs, in_device_lens,
     _KIND_LABEL, _SEVERITY_COLOR, _KIND_COLOR)
 
 
@@ -95,6 +95,9 @@ class MarkerModel(QObject):
         #                                      active project) unless add() overrides
         self._lens: "set | None" = None      # project-id filter for the views;
         #                                      None = show all (no lens)
+        self._device_lens: "frozenset | None" = None   # the curated device ids:
+        #                                      unfiled device events of others are
+        #                                      kept off the views; None = no lens
         self._hidden: set = set()            # tag ids hidden one by one
         self._hidden_groups: set = set()     # "axis:value" keys (tag.group_keys)
         self._highlight = ""                 # the hovered tag id ("" = none)
@@ -261,17 +264,48 @@ class MarkerModel(QObject):
     def lens(self):
         return None if self._lens is None else set(self._lens)
 
+    def set_device_lens(self, device_ids) -> None:
+        """Keep the UNFILED device events of devices outside ``device_ids`` (the
+        active project's curated devices, tag.curated_device_ids) off the views;
+        None = no device lens. Like the project lens it filters the views, never
+        the catalog. Re-applying the same set is a no-op (no re-render)."""
+        lens = frozenset(device_ids) if device_ids is not None else None
+        if lens != self._device_lens:
+            self._device_lens = lens
+            self._notify()
+
+    @property
+    def device_lens(self) -> "frozenset | None":
+        return self._device_lens
+
     def visible(self, include_hidden: bool = False) -> list[Marker]:
         """Tags the views render, by time: the active lens (everything when there
-        is none; else the lens's projects plus UNFILED tags, which are global)
-        minus the hidden tags and hidden groups. ``include_hidden`` keeps the
-        hidden ones (the Events list's 'Hidden' mode, the editor's /rec macro)."""
+        is none; else the lens's projects plus UNFILED tags, which are global),
+        narrowed by the device lens (tag.in_device_lens), minus the hidden tags
+        and hidden groups. ``include_hidden`` keeps the hidden ones (the Events
+        list's 'Hidden' mode, the editor's /rec macro)."""
         ms = self.all()
         if self._lens is not None:
             ms = [m for m in ms if not m.projects or (set(m.projects) & self._lens)]
+        if self._device_lens is not None:
+            ms = [m for m in ms if in_device_lens(m, self._device_lens)]
         if include_hidden or not (self._hidden or self._hidden_groups):
             return ms
         return [m for m in ms if self.hidden_reason(m) is None]
+
+    def outside_device_lens(self, include_hidden: bool = True) -> int:
+        """Tags the device lens keeps off the views: the events of devices the
+        active project does not curate (0 without a device lens). Only an
+        UNFILED tag can fail it, and an unfiled tag is in every project lens, so
+        this is also what it hides from the project lens's view.
+        ``include_hidden=False`` leaves out the ones the hide state keeps off the
+        views anyway: what dropping the device lens would bring into view."""
+        lens = self._device_lens
+        if lens is None:
+            return 0
+        return sum(1 for m in self._markers.values()
+                   if not m.deleted and not in_device_lens(m, lens)
+                   and (include_hidden or self.hidden_reason(m) is None))
 
     # -- show / hide (a view preference: per machine, never synced) ----------
     def set_hidden(self, mid: str, hidden: bool = True) -> None:

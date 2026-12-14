@@ -121,6 +121,19 @@ narrows the list only. Hiding is a view setting on this computer: the tags stay 
 the catalog and on the hub. Hovering a card thickens that tag's line in the
 charts, and the pencil edits a tag's label, comment, type, severity and colour.
 
+The Events dock shows the active project's tags (tick **All projects** for every
+project's) and, of the events devices raise, only those of the devices the
+project curates: a device whose channels are in **Sources ▸ ✔ Curate**. Another
+bench's alarms stay off the list and the charts; untick **Only curated devices**
+to see every device's events. Your own tags always show, and a project that
+curates no channels shows every device's events.
+
+A device you add joins the curated project's channels, including one you add
+from another bench over the hub; the devices other benches have on the hub do
+not. Versions up to 1.3.0 curated every bench's hub devices into the active
+project when they connected, so an older curated project may list channels of
+benches you don't use: remove them once in **Sources ▸ ✔ Curate**.
+
 ## 7. Notes
 
 **📄 Docs** opens the project's Markdown notes. Plots of a recording can be
