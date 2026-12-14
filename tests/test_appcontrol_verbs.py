@@ -12,7 +12,7 @@ import os
 import pytest
 
 from ferrodac.core.control import ControlError, ScopeError
-from ferrodac.core.reading import Reading
+from ferrodac.core.reading import STATUS_FAILED, STATUS_UNDERRANGE, Reading
 from ferrodac.ui.workspace import SourcePort
 
 
@@ -50,7 +50,8 @@ def test_source_read_joins_value_with_meta_and_guards_non_scalars(control_surfac
 
     empty = assert_json_able(s.dispatch("source.read", {"key": "dev0/temp"}, scope="read"))
     assert empty == {"key": "dev0/temp", "name": "Temp", "unit": "K",
-                     "dtype": "float", "value": None, "t": None}
+                     "dtype": "float", "value": None, "t": None,
+                     "status": None, "status_text": ""}
 
     # Reading(device, source, t, value) -> key "device/source"
     w.dashboard.engine.publish(Reading("dev0", "temp", 123.0, 3.5))
@@ -60,6 +61,7 @@ def test_source_read_joins_value_with_meta_and_guards_non_scalars(control_surfac
     one = assert_json_able(s.dispatch("source.read", {"key": "dev0/temp"}, scope="read"))
     assert one["value"] == 3.5 and one["t"] == 123.0
     assert one["unit"] == "K" and one["dtype"] == "float"
+    assert one["status"] == 0 and one["status_text"] == ""
 
     # an image source's Reading.value is NOT JSON-able — the verb must return a type
     # descriptor, never the raw payload; assert_json_able proves nothing leaked
@@ -88,6 +90,29 @@ def test_source_read_nan_reads_as_null_not_a_crash(control_surface):
     w.dashboard.engine.publish(Reading("dev0", "t", 101.0, float("inf")))
     w.dashboard.engine.bus.drain()
     assert s.dispatch("source.read", {"key": "dev0/t"}, scope="read")["value"] is None
+
+
+@pytest.mark.ui
+def test_source_read_says_why_a_reading_has_no_value(control_surface):
+    # a gauge below its range (TPG 256 A PRx status 1) vs. a failed read: both read
+    # as null, and status / status_text tell an assistant which one it is
+    w, s = control_surface
+    w.dashboard._sources["tpg/ch5"] = SourcePort(
+        "tpg/ch5", "CH5", "float", "mbar", "TPG 256 A", "device")
+    w.dashboard._sources["tpg/ch1"] = SourcePort(
+        "tpg/ch1", "CH1", "float", "mbar", "TPG 256 A", "device")
+    w.dashboard.engine.publish(Reading("tpg", "ch5", 100.0, float("nan"), STATUS_UNDERRANGE))
+    w.dashboard.engine.publish(Reading("tpg", "ch1", 100.0, float("nan"), STATUS_FAILED))
+    w.dashboard.engine.bus.drain()
+    ch5 = assert_json_able(s.dispatch("source.read", {"key": "tpg/ch5"}, scope="read"))
+    assert ch5["value"] is None
+    assert ch5["status"] == STATUS_UNDERRANGE and ch5["status_text"] == "Underrange"
+    ch1 = assert_json_able(s.dispatch("source.read", {"key": "tpg/ch1"}, scope="read"))
+    assert ch1["value"] is None and ch1["status"] == 1 and ch1["status_text"] == ""
+    allv = {e["key"]: e for e in s.dispatch("source.read", scope="read")}
+    assert allv["tpg/ch5"]["status_text"] == "Underrange"
+    verb = next(v for v in s.describe("read")["verbs"] if v["name"] == "source.read")
+    assert "status_text" in verb["returns"]
 
 
 # -- layout routing ----------------------------------------------------------

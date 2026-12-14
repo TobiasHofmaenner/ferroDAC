@@ -45,7 +45,7 @@ from qtpy.QtWidgets import (QDockWidget, QFrame, QLabel, QMainWindow, QToolButto
 from ..core import units
 from ..core.device import Sink, SinkKind
 from ..core.markers import MarkerModel, SessionClock
-from ..core.reading import Reading
+from ..core.reading import Reading, status_text
 from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
 from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
@@ -1886,9 +1886,10 @@ class Dashboard(QObject):
                          "follow it", key)
         elif key not in self._invalid_sources:
             self._invalid_sources.add(key)
+            word = status_text(status)
             log.warning("control route %s: reading cannot drive a control (value=%r, "
-                        "status=%r); its device sinks hold their last value", key,
-                        value, status)
+                        "status=%r%s); its device sinks hold their last value", key,
+                        value, status, f" {word}" if word else "")
 
     def _on_control_batch(self, batch):
         """Engine sink: route RAW + manual source values to device control sinks.

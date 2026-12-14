@@ -38,6 +38,14 @@ drivers are auto-found. Set `discoverable = False` for minted-only devices (e.g.
 - `status` is `0` for a good reading, **non-zero for "no reading this cycle"** (with
   `value = NaN`). Return `(math.nan, 1)` for an invalid/unavailable/out-of-range sample —
   never a bogus number.
+- When the instrument itself names the reason it has no value, return the matching code
+  from `ferrodac/core/reading.py` instead of `1`: `STATUS_UNDERRANGE`, `STATUS_OVERRANGE`,
+  `STATUS_SENSOR_OFF`, `STATUS_SENSOR_ERROR`, `STATUS_NO_SENSOR` or `STATUS_IDENT_ERROR`
+  (the TPG 256 A maps its `PRx` status this way). It is still no data (never stored, a
+  gap on a chart), but the readouts and the `source.read` verb show the word
+  (`status_text()`: "Underrange") where a failed read shows "----". Keep `1`
+  (`STATUS_FAILED`) for a failed read (link down, timeout, unparseable reply) and `2`
+  (`STATUS_INVALID`) for a value the instrument flags invalid without saying why.
 - `_read` runs on the device's poll thread under the platform's per-device lock (`_guard()`).
   Keep one acquisition instant shared across a cycle's sources (query the instrument once,
   cache for at most half a poll period — see `LSCDevice._fresh_meas`).

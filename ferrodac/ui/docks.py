@@ -51,6 +51,7 @@ from qtpy.QtWidgets import (
 
 from ..core.manager import DeviceManager
 from ..core.device import DeviceDescriptor, RateMode, SinkKind
+from ..core.reading import status_text
 from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
@@ -182,7 +183,9 @@ class SourceCard(QFrame):
     def set_value(self, text: str) -> None:
         self.value_label.setText(text)
 
-    def set_live(self, value) -> None:
+    def set_live(self, value, status: int = 0) -> None:
+        """Show the latest reading; a scalar whose instrument reports a condition
+        (status_text, e.g. "Underrange") shows that word instead of "—"."""
         if not self.online:
             return
         if self.dtype == "image":
@@ -198,6 +201,8 @@ class SourceCard(QFrame):
                 self.value_label.setText("▆ trace")
         elif self.dtype == "string":
             self.value_label.setText(str(value) if value not in (None, "") else "—")
+        elif word := status_text(status):
+            self.value_label.setText(word)
         elif isinstance(value, bool):
             self.value_label.setText("on" if value else "off")
         else:
@@ -1433,7 +1438,7 @@ class SourcesPanel(QWidget):
         for key, card in self._cards.items():
             r = latest.get(key)
             if r is not None:
-                card.set_live(r.value)
+                card.set_live(r.value, r.status)
 
 
 class SourceSettingsDialog(QDialog):
