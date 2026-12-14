@@ -181,6 +181,13 @@ message Reading {
   double t = 3;                  // timestamp, unix epoch seconds
   Status status = 4;
   bool partial = 5;              // a still-filling trace frame (not yet complete)
+  // WHY a reading whose status is not OK has no value: the app's Reading.status
+  // (ferrodac/core/reading.py: 1 a failed read, 2 flagged invalid, 10 underrange,
+  // 11 overrange, 12 sensor off, 13 sensor error, 14 no sensor, 15 ident error).
+  // 0 = unspecified (an OK reading, or a peer that predates the field: read it as
+  // a failed read). Additive: an older peer ignores it, and the hub forwards the
+  // Reading it received unchanged, so the code reaches the viewers either way.
+  int32 code = 6;
   oneof payload {                // modality-tagged value
     double scalar = 10;
     bool boolean = 11;
