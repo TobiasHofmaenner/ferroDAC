@@ -89,6 +89,10 @@ timeline on its data, however long ago that was.
   waterfall or the Timeline ▸ **Add tag at …** places the same note at the time
   under the cursor, so a moment you spot on the curve afterwards can still be
   tagged where it happened; on an event card it offers that event's time.
+- A tag's label is written down along its line on a chart (across the line on a
+  waterfall). Where tags sit too close together for each label to be read, only
+  the newest one's shows, followed by **+N** for the others; hover that label to
+  list them all, or zoom in to spread them out.
 
 Data is written continuously whether you record or not; a recording marks the
 span that matters and keeps it from ever being pruned.

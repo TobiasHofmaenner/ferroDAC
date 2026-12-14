@@ -383,6 +383,11 @@ markers) — so dragging a marker never re-serialises a long run.
   `InfiniteLine`) against a single session clock, so they stay **synced across all
   graphs**. Tags are session/run metadata: saved with the layout, auto-appended to
   `log.md` (§10), and (later) jump-to points on the replay timeline.
+  A label lies along its line (top-down beside a chart's vertical line), on the
+  earlier-time side so the newest tag at the live edge is never clipped. Tags
+  closer on screen than a label is thick show one label, the newest tag's, as
+  "label +N" with the whole group in its tooltip (`ui/taglabels.py`, pure); the
+  grouping is redone per marker re-sync and on a zoom or resize, never on a pan.
 
 ### 7.2 Historic plane: reimport, replay & the query interface (decided 2026-06-15)
 
