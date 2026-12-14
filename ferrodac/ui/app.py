@@ -39,6 +39,7 @@ from ..core.manager import DeviceManager
 from ..core.markers import ORIGIN_DEVICE, RECORDING
 from ..core.projects import ProjectManager
 from ..core.registry import load_builtin_drivers
+from ..core.tag import curated_device_ids
 from ._common import app_settings, color_for, fmt
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import PendingInteractions, RequestsPanel, RequestToast
@@ -403,6 +404,9 @@ class MainWindow(QMainWindow):
         self.manager.device_prompt_withdrawn.connect(
             self._on_device_prompt_withdrawn, Qt.QueuedConnection)
         self.manager.device_removed.connect(self._on_device_removed)
+        # the device lens matches a tag to its device by either of the device's ids
+        # (uuid / instance_id): rebuild it when the set of active devices changes
+        self.manager.active_changed.connect(self._on_active_devices_for_tag_lens)
         # a session restore REMEMBERED saved sink values (it never writes them) → tell the
         # operator once, after the restore's own status message (see _note_saved_outputs)
         self._saved_notice_ids: list = []
@@ -429,8 +433,9 @@ class MainWindow(QMainWindow):
         self._tag_save_timer.setInterval(1000)
         self._tag_save_timer.timeout.connect(self._save_global_tags)
         self.dashboard.markers.changed.connect(self._schedule_tag_save)
-        # the tag VIEW (hidden tags and groups, the 'All projects' lens) is a per-
-        # machine preference: tag_view.json, debounced like the catalog, never synced
+        # the tag VIEW (hidden tags and groups, the 'All projects' and 'Only curated
+        # devices' lenses) is a per-machine preference: tag_view.json, debounced like
+        # the catalog, never synced
         self._tag_view_timer = QTimer(self)
         self._tag_view_timer.setSingleShot(True)
         self._tag_view_timer.setInterval(1000)
@@ -458,10 +463,13 @@ class MainWindow(QMainWindow):
         self.sinks_dock.setMinimumWidth(280)
         self.addDockWidget(Qt.RightDockWidgetArea, self.sinks_dock)
         self._tags_show_all = False
+        self._tags_curated_only = True      # the device lens: on unless the user unticks it
+        self._tag_lens_aliases: frozenset = frozenset()  # (uuid, instance_id) it was built on
         self.events_panel = EventsPanel(
             self.dashboard.markers, self.dashboard.clock,
             on_zoom=self._zoom_recording, on_export_csv=self._export_recording_csv,
             on_export_plots=self._export_plots, on_lens=self._set_tag_lens_all,
+            on_device_lens=self._set_tag_curated_only,
             on_jump=self._jump_to_tag, on_open_media=self._open_media_tag,
             media_resolver=self._resolve_media, names_provider=self._tag_device_names,
             on_add_tag=self._add_tag_at,
@@ -958,6 +966,8 @@ class MainWindow(QMainWindow):
             view.assets_changed()
         if "source_names.json" in files:              # a collaborator renamed channels
             self._apply_source_names()
+        if "sources.json" in files:                   # …or curated: the Events follow
+            self._apply_tag_device_lens()
         if (any(f.startswith("procedures/") for f in files)
                 and getattr(self, "procedures", None) is not None):
             self.procedures.set_project(mgr.active)
@@ -1534,14 +1544,58 @@ class MainWindow(QMainWindow):
         self._update_project_title()
 
     def _apply_tag_lens(self) -> None:
-        """Show all projects' tags, or just the active one's (the clutter fix)."""
+        """Show all projects' tags, or just the active one's (the clutter fix), and
+        of the device events only those of the project's curated devices."""
         p = self._project_mgr.active
         self.dashboard.markers.set_lens(
             None if (self._tags_show_all or p is None) else [p.id])
+        self._apply_tag_device_lens()
 
     def _set_tag_lens_all(self, show_all: bool) -> None:
         self._tags_show_all = bool(show_all)
         self._apply_tag_lens()
+        self._tag_view_timer.start()
+
+    # -- device lens (only the curated devices' events) ----------------------
+    def _active_device_aliases(self) -> frozenset:
+        """(uuid, instance_id) of every active local device: the two ids one
+        device's tags and channel keys may carry (tag.curated_device_ids). Hub
+        devices are not aliased: their one id is the agent's data id, and an
+        instance_id need not be unique across machines."""
+        return frozenset((getattr(d, "uuid", None) or "", d.instance_id)
+                         for d in self.manager.active_devices())
+
+    def _tag_device_lens(self) -> "frozenset | None":
+        """The device ids whose unfiled events the views show: the devices behind
+        the active project's curated channels; None (no device lens) when the user
+        unticked 'Only curated devices' or the project curates nothing (the same
+        rule as the source lens: no curation shows everything)."""
+        if not self._tags_curated_only:
+            return None
+        keys = self._curated_source_keys()
+        if not keys:
+            return None
+        return curated_device_ids(keys, self._tag_lens_aliases)
+
+    def _apply_tag_device_lens(self) -> None:
+        """(Re)apply the device lens: on a project switch, any curation change
+        (Curate, uncurate, a new device's channels, a collaborator's) and when the
+        active devices change. A no-op when the set is unchanged."""
+        if getattr(self, "_project_mgr", None) is None:
+            return
+        self._tag_lens_aliases = self._active_device_aliases()
+        self.dashboard.markers.set_device_lens(self._tag_device_lens())
+
+    def _on_active_devices_for_tag_lens(self) -> None:
+        """active_changed also fires on every sink write: re-apply only when the
+        active devices themselves (their ids) changed."""
+        if self._active_device_aliases() != getattr(self, "_tag_lens_aliases", None):
+            self._apply_tag_device_lens()
+
+    def _set_tag_curated_only(self, on: bool) -> None:
+        """The Events dock's 'Only curated devices' toggle (a persisted view choice)."""
+        self._tags_curated_only = bool(on)
+        self._apply_tag_device_lens()
         self._tag_view_timer.start()
 
     # -- source lens (the project's curated channels) ------------------------
@@ -1557,6 +1611,7 @@ class MainWindow(QMainWindow):
         keys = self._curated_source_keys()
         self.dashboard.set_source_lens(
             None if (self._sources_show_all or not keys) else keys)
+        self._apply_tag_device_lens()          # the device events follow the curation
 
     def _set_source_lens_all(self, show_all: bool) -> None:
         self._sources_show_all = bool(show_all)
@@ -2081,7 +2136,7 @@ class MainWindow(QMainWindow):
         traceback) once per session."""
         self._tags_durable().save(self.dashboard.markers.to_list())
 
-    # -- the tag view: hidden tags / groups + the 'All projects' lens ----------
+    # -- the tag view: hidden tags / groups + the two lens toggles -------------
     def _tag_view_path(self) -> str:
         return os.path.join(self._app_dir(), "tag_view.json")
 
@@ -2118,9 +2173,14 @@ class MainWindow(QMainWindow):
             self._tags_show_all = bool(data["show_all"])
             self.events_panel.set_show_all(self._tags_show_all)
             self._apply_tag_lens()
+        if "curated_only" in data and getattr(self, "events_panel", None) is not None:
+            self._tags_curated_only = bool(data["curated_only"])   # absent = on
+            self.events_panel.set_curated_only(self._tags_curated_only)
+            self._apply_tag_device_lens()
 
     def _save_tag_view(self) -> None:
-        data = dict(self.dashboard.markers.view_state(), show_all=self._tags_show_all)
+        data = dict(self.dashboard.markers.view_state(), show_all=self._tags_show_all,
+                    curated_only=self._tags_curated_only)
         path = self._tag_view_path()
         try:
             os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -2438,6 +2498,7 @@ class MainWindow(QMainWindow):
         self._push_pending_shares()                       # a provisioned repo just echoed back?
         self._restore_pending_hub_project()               # land on the last-active hub project
         self._refresh_explorer()
+        self._apply_tag_device_lens()                     # its curation may have changed
         sync = getattr(self, "_project_sync", None)       # the active project's record (and
         if sync is not None and self._project_mgr.active is not None:   # repo URL) may have
             sync.touch(self._project_mgr.active.id, "records")          # just arrived

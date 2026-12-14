@@ -156,6 +156,59 @@ def group_keys(m) -> tuple:
     return tuple(keys)
 
 
+# -- the curated-devices lens (the Events dock's "Only curated devices") -------
+# Device events are filed under no project (a driver does not know one), so the
+# project lens lets every device's events through in every project. This lens
+# keeps the device events of the devices the active project CURATES: those with a
+# channel in its curated list. One id names a device everywhere: a driver stamps
+# ``origin_id = data_id`` (the uuid once onboarded, else the instance_id), its
+# Readings, and so its channel keys ``"<data_id>/<source>"``, use the same id, and
+# a hub device's id on a viewer is the agent's data_id too (net.convert).
+
+
+def tag_device_id(m) -> str:
+    """The device a DEVICE-origin tag came from: its ``origin_id``, else the
+    device named by its scope (``device:<id>``, ``source:<id>/<channel>``). ""
+    for a tag of any other origin, or a device tag that names no device."""
+    if getattr(m, "origin_kind", "") != ORIGIN_DEVICE:
+        return ""
+    if m.origin_id:
+        return str(m.origin_id)
+    dim, _sep, rest = str(m.scope or "").partition(":")
+    if dim == "device":
+        return rest
+    if dim == "source":
+        return rest.split("/", 1)[0]
+    return ""
+
+
+def curated_device_ids(source_keys, aliases=()) -> frozenset:
+    """The ids of the devices behind curated channel keys
+    (``"<device id>/<channel>"``). ``aliases`` are ``(uuid, instance_id)`` pairs
+    of devices this app knows: when either id of a pair is curated, both count,
+    so a tag stamped with the other id (one emitted before the device was
+    onboarded, or a channel curated before it was) still matches."""
+    ids = {str(k).split("/", 1)[0] for k in source_keys or () if k}
+    ids.discard("")
+    for pair in aliases or ():
+        names = {str(x) for x in pair if x}
+        if names & ids:
+            ids |= names
+    return frozenset(ids)
+
+
+def in_device_lens(m, device_ids) -> bool:
+    """Whether ``m`` passes the curated-devices lens ``device_ids`` (None = no
+    lens: everything passes). Only an UNFILED device event can fail it: a tag of
+    any other origin (user, procedure, processor, system), a device tag filed in
+    a project (the project lens decides those) and a device tag that names no
+    device always pass; the rest pass when their device is curated."""
+    if device_ids is None or m.projects:
+        return True
+    dev = tag_device_id(m)
+    return not dev or dev in device_ids
+
+
 # -- typed membership refs (DESIGN §18.2) --------------------------------------
 def parse_ref(ref: str) -> "tuple[str, str]":
     """``"<dim>:<id>"`` -> ``(dim, id)``; split at the FIRST colon (an id may hold
