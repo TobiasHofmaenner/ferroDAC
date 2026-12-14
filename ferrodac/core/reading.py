@@ -7,6 +7,42 @@ from dataclasses import dataclass
 
 import numpy as np
 
+# -- Reading.status vocabulary ------------------------------------------------ #
+# 0 is a measurement. ANY other status is not data: the store never persists it,
+# charts draw a gap, procedures and history count it as bad. The non-zero codes
+# only say WHY there is no value, so a display can tell "below range" from
+# "cable unplugged".
+STATUS_OK = 0
+STATUS_FAILED = 1           # a failed read: link down, timeout, unparseable reply
+STATUS_INVALID = 2          # the instrument flags its value invalid (no reason given)
+# The instrument answered and named the condition (e.g. a TPG 256 A's PRx status).
+STATUS_UNDERRANGE = 10      # below the gauge's measuring range
+STATUS_OVERRANGE = 11       # above the gauge's measuring range
+STATUS_SENSOR_OFF = 12      # the sensor is switched off
+STATUS_SENSOR_ERROR = 13    # the instrument reports a sensor fault
+STATUS_NO_SENSOR = 14       # nothing connected on that channel
+STATUS_IDENT_ERROR = 15     # a sensor the instrument cannot identify
+
+_STATUS_TEXT = {
+    STATUS_UNDERRANGE: "Underrange",
+    STATUS_OVERRANGE: "Overrange",
+    STATUS_SENSOR_OFF: "Sensor off",
+    STATUS_SENSOR_ERROR: "Sensor error",
+    STATUS_NO_SENSOR: "No sensor",
+    STATUS_IDENT_ERROR: "Ident error",
+}
+
+
+def status_text(status) -> str:
+    """The short label a display shows for an instrument-reported condition
+    ("Underrange", "Sensor off", …); "" for a measurement (0), a generic failure
+    (1, 2), an unknown code or anything that is not an integer. Never raises."""
+    try:
+        code = int(status)
+    except (TypeError, ValueError, OverflowError):
+        return ""
+    return _STATUS_TEXT.get(code, "")
+
 
 @dataclass(frozen=True)
 class Reading:
@@ -14,7 +50,7 @@ class Reading:
     source: str        # source id within the device
     t: float           # wall-clock timestamp (seconds)
     value: float
-    status: int = 0    # 0 = ok
+    status: int = 0    # 0 = ok; anything else is no data (STATUS_* above)
     partial: bool = False  # preview frame (e.g. a partially-scanned spectrum):
     #                        live displays render it, but recorders / waterfall /
     #                        cursor extraction ignore it and wait for the complete.

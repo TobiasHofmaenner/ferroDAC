@@ -51,11 +51,12 @@ from qtpy.QtWidgets import (
 
 from ..core.manager import DeviceManager
 from ..core.device import DeviceDescriptor, RateMode, SinkKind
+from ..core.reading import status_text
 from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
-from ._common import STATUS_COLORS, clear_layout, clock_text, color_for, fmt
+from ._common import FLAG_COLOR, STATUS_COLORS, clear_layout, clock_text, color_for, fmt
 from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
@@ -92,6 +93,8 @@ class SourceCard(QFrame):
         self.unit = port.unit or ""
         self.dtype = port.dtype
         self.online = getattr(port, "online", True)
+        self._color = color
+        self._flagged = False            # value_label shows a condition, in amber
         self.setObjectName("SourceCard")
         border = "#232a38" if self.online else "#3a2f24"
         self.setStyleSheet(
@@ -182,7 +185,9 @@ class SourceCard(QFrame):
     def set_value(self, text: str) -> None:
         self.value_label.setText(text)
 
-    def set_live(self, value) -> None:
+    def set_live(self, value, status: int = 0) -> None:
+        """Show the latest reading; a scalar whose instrument reports a condition
+        (status_text, e.g. "Underrange") shows that word instead of "—"."""
         if not self.online:
             return
         if self.dtype == "image":
@@ -198,10 +203,25 @@ class SourceCard(QFrame):
                 self.value_label.setText("▆ trace")
         elif self.dtype == "string":
             self.value_label.setText(str(value) if value not in (None, "") else "—")
-        elif isinstance(value, bool):
-            self.value_label.setText("on" if value else "off")
-        else:
-            self.value_label.setText(fmt(value, self.unit))
+        else:                                         # a scalar
+            word = status_text(status)
+            self._set_flagged(bool(word))
+            if word:
+                self.value_label.setText(word)
+            elif isinstance(value, bool):
+                self.value_label.setText("on" if value else "off")
+            else:
+                self.value_label.setText(fmt(value, self.unit))
+
+    def _set_flagged(self, on: bool) -> None:
+        """The value in amber while it names a condition (as every other display
+        draws one), the channel's colour otherwise. Restyled only when that
+        changes: set_live runs on every live tick."""
+        if on != self._flagged:
+            self._flagged = on
+            self.value_label.setStyleSheet(
+                f"color:{FLAG_COLOR if on else self._color}; font-family:monospace;"
+                " font-size:15px;")
 
 
 # --------------------------------------------------------------------------- #
@@ -1433,7 +1453,7 @@ class SourcesPanel(QWidget):
         for key, card in self._cards.items():
             r = latest.get(key)
             if r is not None:
-                card.set_live(r.value)
+                card.set_live(r.value, r.status)
 
 
 class SourceSettingsDialog(QDialog):

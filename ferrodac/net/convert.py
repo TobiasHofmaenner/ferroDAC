@@ -15,7 +15,7 @@ from google.protobuf import json_format
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 
 from ..core.device import DeviceDescriptor, Option, Param, Sink, SinkKind
-from ..core.reading import Reading
+from ..core.reading import STATUS_FAILED, Reading
 from ..core.samples import Sample
 from ..core.tag import (Marker, ORIGIN_USER, ORIGIN_DEVICE, ORIGIN_PROCESSOR,
                         ORIGIN_SYSTEM, ORIGIN_PROCEDURE, full_refs, split_refs)
@@ -167,6 +167,25 @@ def _status_to_proto(status: int):
     return pb.OK if not status else pb.ERROR
 
 
+def _code_to_proto(status) -> int:
+    """A non-OK Reading.status as the wire's int32 ``code`` (field 6): the status
+    itself, or 1 (a failed read) for one that is not an int32."""
+    try:
+        code = int(status)
+    except (TypeError, ValueError, OverflowError):
+        return STATUS_FAILED
+    return code if -2**31 <= code < 2**31 else STATUS_FAILED
+
+
+def _status_from_proto(m) -> int:
+    """The app's Reading.status of a wire Reading: 0 when OK; else WHY it has no
+    value — the ``code`` the sending app set (underrange, sensor off, …), or a
+    failed read (1) when it is 0: a peer that predates the field."""
+    if m.status in (pb.OK, pb.STATUS_UNSPECIFIED):
+        return 0
+    return int(m.code) or STATUS_FAILED
+
+
 class FramePayload:
     """A live video frame as plain bytes — the Qt-free wire form (DESIGN §9).
     The AGENT encodes a QImage into one of these before the net layer sees it;
@@ -184,7 +203,8 @@ class FramePayload:
 
 def reading_to_proto(r: Reading, device_uuid: str) -> pb.Reading:
     m = pb.Reading(device_uuid=device_uuid, source_id=r.source, t=float(r.t),
-                   status=_status_to_proto(r.status), partial=bool(r.partial))
+                   status=_status_to_proto(r.status), partial=bool(r.partial),
+                   code=_code_to_proto(r.status) if r.status else 0)   # why no value
     v = r.value
     if isinstance(v, Trace):
         m.trace.CopyFrom(trace_to_proto(v))
@@ -219,9 +239,9 @@ def reading_from_proto(m: pb.Reading, origin: str = "hub") -> Reading:
         value = m.text
     else:
         value = float("nan")
-    status = 0 if m.status in (pb.OK, pb.STATUS_UNSPECIFIED) else 1
     return Reading(device=m.device_uuid, source=m.source_id, t=m.t,
-                   value=value, status=status, partial=m.partial, origin=origin)
+                   value=value, status=_status_from_proto(m), partial=m.partial,
+                   origin=origin)
 
 
 # --- tag (own reliable channel, §7.3) --------------------------------------- #

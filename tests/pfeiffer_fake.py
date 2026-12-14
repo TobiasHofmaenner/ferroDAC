@@ -296,7 +296,9 @@ class TPGResponder(PfeifferResponder):
     ``states``: the six SEN states (0 cannot switch, 1 off, 2 on); ``SEN,a,..,f``
     applies 1/2 requests to switchable channels and answers the new states.
     ``readings``: channel -> (status, value) answered by ``PRn`` as
-    ``"status,value"``.
+    ``"status,value"``. The status is the manual's (BG 805 186 BE p.87): 0 a
+    measurement, 1 underrange, 2 overrange, 3 sensor error, 4 sensor off,
+    5 no sensor, 6 identification error.
     """
 
     def __init__(self, idents=("TPR", "IKR9", "noSen", "CMR", "PKR", "noIdent"),

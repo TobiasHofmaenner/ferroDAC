@@ -10,7 +10,8 @@ from __future__ import annotations
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from qtpy.QtCore import QPointF, QRect, QRectF, QTimer, Qt
-from qtpy.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient
+from qtpy.QtGui import (QColor, QFont, QFontMetricsF, QImage, QPainter, QPalette, QPen, QPixmap,
+                        QPolygonF, QRadialGradient)
 from qtpy.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -33,6 +34,7 @@ from qtpy.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSpinBox,
+    QStackedWidget,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -48,10 +50,11 @@ import pyqtgraph as pg
 from ..core import units
 from ..core.markers import MEDIA, RECORDING, is_movable
 from ..core.plotbuffer import CurveBuffer
+from ..core.reading import status_text
 from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
-from ._common import clock_text, color_for, fmt
+from ._common import FLAG_COLOR, clock_text, color_for, fmt
 from .taglabels import (
     cluster_labels,
     cluster_suffix,
@@ -1759,6 +1762,47 @@ class ChartPanel(Panel):
                 self._set_curve_data(key)
 
 
+class _FlagFace(QFrame):
+    """Shown in a 7-seg readout's place, in the LCD's frame, while the instrument
+    reports a condition (a QLCDNumber draws digits only). Painted, so the word
+    scales with the widget as the LCD's digits do and stays whole in a small panel
+    (the app stylesheet's font-size would override a QLabel's setFont); the Ignored
+    policy keeps a long word from pushing the panel wider."""
+
+    def __init__(self, like: QFrame | None = None, parent=None):
+        super().__init__(parent)
+        self.text = ""
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
+        if like is not None:                         # the same box as the LCD's
+            self.setFrameShape(like.frameShape())
+            self.setFrameShadow(like.frameShadow())
+            self.setLineWidth(like.lineWidth())
+
+    def set_text(self, text: str) -> None:
+        if text != self.text:
+            self.text = text
+            self.setToolTip(f"The instrument reports: {text}" if text else "")
+            self.update()
+
+    def paintEvent(self, event):                                     # noqa: N802
+        super().paintEvent(event)                    # the frame
+        if not self.text:
+            return
+        r = QRectF(self.contentsRect())
+        font = QFont(self.font())
+        font.setBold(True)
+        font.setPixelSize(max(8, int(r.height() * 0.55)))
+        width = QFontMetricsF(font).horizontalAdvance(self.text)
+        if width > r.width() * 0.92:                 # too wide: shrink to fit
+            font.setPixelSize(max(6, int(font.pixelSize() * r.width() * 0.92 / width)))
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        p.setFont(font)
+        p.setPen(QColor(FLAG_COLOR))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, self.text)
+        p.end()
+
+
 class _Readout(QFrame):
     def __init__(self, source, color: str, parent=None):
         super().__init__(parent)
@@ -1778,16 +1822,30 @@ class _Readout(QFrame):
         pal = self.lcd.palette()
         pal.setColor(QPalette.WindowText, QColor(color))
         self.lcd.setPalette(pal)
-        lay.addWidget(self.lcd)
+        # the LCD, or the condition's word in its place (set_value)
+        self.flag = _FlagFace(like=self.lcd)
+        self._face = QStackedWidget()
+        self._face.addWidget(self.lcd)
+        self._face.addWidget(self.flag)
+        lay.addWidget(self._face)
         u = QLabel(self.unit)
         u.setStyleSheet("color:#7f8a99; font-size:10px;")
         lay.addWidget(u)
 
     def set_value(self, value, status):
+        """Show one reading: its number; the instrument's condition when it names
+        one (status_text, e.g. "Underrange"); else "----" (a failed read)."""
+        word = status_text(status)
+        self.flag.set_text(word)
+        self._face.setCurrentWidget(self.flag if word else self.lcd)
         if status == 0 and isinstance(value, (int, float)) and value == value:
             self.lcd.display(f"{value:.4g}")
         else:
             self.lcd.display("----")
+
+    def flagged(self) -> str:
+        """The condition shown instead of the digits, or "" while they show."""
+        return self.flag.text if self._face.currentWidget() is self.flag else ""
 
 
 class NumericPanel(Panel):
@@ -3350,12 +3408,16 @@ class _BarsView(QWidget):
         self.plot.addItem(self._bars)
         self._err = pg.ErrorBarItem(pen=pg.mkPen("#c7d0db"))
         self.plot.addItem(self._err)
+        self._flag_items: list = []      # amber condition words, reused (set_bars)
         lay.addWidget(self.plot)
 
-    def set_bars(self, labels, heights, errors=None, title="", ylabel=None):
+    def set_bars(self, labels, heights, errors=None, title="", ylabel=None, flags=None):
         """``errors`` is a per-bar sequence for symmetric ±err, or an ``(lo, hi)``
         pair of sequences for asymmetric errors (e.g. the gas fit's folded
-        bootstrap, §19.7). NaN (no information) draws no whisker."""
+        bootstrap, §19.7). NaN (no information) draws no whisker. ``flags`` is a
+        per-bar condition word ("Underrange", or "" for none), written in amber
+        upright in that bar's slot: the tick label stays the bar's own name, so
+        two bars in the same condition are still told apart."""
         n = len(labels)
         x = np.arange(n, dtype=float)
         h = np.asarray(heights, dtype=float) if n else np.array([])
@@ -3374,13 +3436,38 @@ class _BarsView(QWidget):
             self._err.setData(x=np.array([]), y=np.array([]))
         short = [s if len(s) <= 18 else s[:17] + "…" for s in labels]
         self.plot.getAxis("bottom").setTicks([list(zip(x.tolist(), short))])
+        self._set_flags(x.tolist(), flags or ())
         if ylabel:
             self.plot.setLabel("left", ylabel)
         self.plot.setTitle(title)
 
+    def _set_flags(self, xs, flags):
+        words = [(xi, f) for xi, f in zip(xs, flags, strict=False) if f]
+        while len(self._flag_items) < len(words):
+            # standing up from y=0 where the (heightless) bar would be; not part of
+            # the autorange, so a word never rescales the value axis
+            item = pg.TextItem(color=FLAG_COLOR, anchor=(0, 0.5), angle=90)
+            pi = self.plot.getPlotItem()
+            if pi is not None:                       # typed Optional; always set
+                pi.addItem(item, ignoreBounds=True)
+            self._flag_items.append(item)
+        for item, (xi, word) in zip(self._flag_items, words, strict=False):
+            if item.toPlainText() != word:
+                item.setText(word)
+            item.setPos(xi, 0.0)
+            item.setVisible(True)
+        for item in self._flag_items[len(words):]:
+            item.setVisible(False)
+
+    def flag_words(self) -> list:
+        """(x, word) of each condition word shown, in bar order."""
+        return [(item.pos().x(), item.toPlainText())
+                for item in self._flag_items if item.isVisible()]
+
     def clear(self):
         self._bars.setOpts(x=[0], height=[0])
         self._err.setData(x=np.array([]), y=np.array([]))
+        self._set_flags([], ())
         self.plot.setTitle("")
 
 
@@ -3401,6 +3488,7 @@ class BarsPanel(Panel):
         lay.addWidget(self._view)
         self._labels: dict = {}              # key -> bar label
         self._vals: dict = {}                # key -> latest value
+        self._flags: dict = {}               # key -> the condition its gauge reports
         self._last_t: dict = {}              # key -> t of that value (time guard)
         self._order: list = []               # routed keys, in routing order
 
@@ -3415,6 +3503,7 @@ class BarsPanel(Panel):
     def remove_source(self, key):
         self._labels.pop(key, None)
         self._vals.pop(key, None)
+        self._flags.pop(key, None)
         self._last_t.pop(key, None)
         if key in self._order:
             self._order.remove(key)
@@ -3429,6 +3518,7 @@ class BarsPanel(Panel):
                     and not r.t < self._last_t.get(r.key, float("-inf"))):
                 self._last_t[r.key] = r.t
                 self._vals[r.key] = float(r.value)
+                self._flags[r.key] = status_text(getattr(r, "status", 0))
                 changed = True
         if changed:
             self._redraw()
@@ -3438,8 +3528,14 @@ class BarsPanel(Panel):
 
     def _redraw(self):
         labels = [self._labels[k] for k in self._order]
-        heights = [self._vals.get(k, 0.0) for k in self._order]
-        self._view.set_bars(labels, heights)
+        # a reading without a value (a failed read, a condition) is NaN: draw it as an
+        # empty slot, since one NaN height stops the plot from autoranging the others
+        heights = [v if math.isfinite(v) else 0.0
+                   for v in (self._vals.get(k, 0.0) for k in self._order)]
+        # a bar its instrument reports a condition for (no height) shows the word
+        # in its slot; its tick label stays the channel's name
+        flags = [self._flags.get(k, "") for k in self._order]
+        self._view.set_bars(labels, heights, flags=flags)
 
 
 class CompositionPanel(Panel):
@@ -3799,6 +3895,8 @@ class _DialFace(QWidget):
         self.decimals = 1
         self.value: float | None = None  # the needle, or None = no data
         self.stale = False               # the last reading was flagged (status != 0)
+        self.flag = ""                   # the condition the instrument reports
+        #                                  (status_text, e.g. "Underrange"), or ""
         self.setMinimumSize(140, 140)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
@@ -3869,7 +3967,10 @@ class _DialFace(QWidget):
         p.drawText(QRectF(-90, 56, 180, 20), center, self.title)
         font.setPointSizeF(12)
         p.setFont(font)
-        if self.value is None:
+        if self.flag:                    # a condition, not a number: say which
+            p.setPen(QColor(FLAG_COLOR))
+            text = self.flag
+        elif self.value is None:
             p.setPen(QColor(_DIAL_MUTED))
             text = "no data"
         else:
@@ -3927,7 +4028,7 @@ class GaugePanel(Panel):
         if key == self._key:
             self._key = None
             self._last_t = float("-inf")
-            self._face.value, self._face.unit = None, ""
+            self._face.value, self._face.unit, self._face.flag = None, "", ""
             self._face.setToolTip("")
             self._face.update()
 
@@ -3940,11 +4041,13 @@ class GaugePanel(Panel):
                 continue                 # another source, or older than what is shown
             self._last_t = r.t
             v = r.value
+            status = getattr(r, "status", 0)
             if isinstance(v, (bool, int, float)) and math.isfinite(float(v)):
                 self._face.value = float(v)
-                self._face.stale = bool(getattr(r, "status", 0))
+                self._face.stale = bool(status)
             else:
                 self._face.value = None
+            self._face.flag = status_text(status)
             changed = True
         if changed:
             self._face.update()
