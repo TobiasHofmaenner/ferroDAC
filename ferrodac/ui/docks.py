@@ -1960,8 +1960,7 @@ class EventsPanel(QWidget):
         self._devices = QCheckBox("Only curated devices")   # on (default) = device lens
         self._devices.setChecked(True)
         self._devices_tip = ""                      # the tooltip it shows (skip no-ops)
-        self._devices.toggled.connect(
-            lambda on: self._on_device_lens and self._on_device_lens(on))
+        self._devices.toggled.connect(self._on_devices_toggled)
         lenses.addWidget(self._devices)
         lenses.addStretch(1)
         root.addLayout(lenses)
@@ -2039,7 +2038,7 @@ class EventsPanel(QWidget):
         n_hidden = self.markers.hidden_count()
         self._hidden_btn.setText(f"Hidden ({n_hidden})")
         self._hidden_btn.setVisible(n_hidden > 0 or show_hidden)
-        n_out = self.markers.outside_device_lens()
+        n_out = self._n_outside()
         self._sync_devices_tip(n_out)
         if not ms:
             if self._placeholder is None:
@@ -2076,6 +2075,19 @@ class EventsPanel(QWidget):
         total = len(self.markers.all())
         self._label.setText(f"Events  ({len(ms)}/{total})" if len(ms) != total
                             else f"Events  ({len(ms)})")
+
+    def _n_outside(self) -> int:
+        """The events 'Only curated devices' alone keeps off the list: what
+        unticking it would list (hidden ones count only in the Hidden mode)."""
+        return self.markers.outside_device_lens(
+            include_hidden=self._hidden_btn.isChecked())
+
+    def _on_devices_toggled(self, on: bool) -> None:
+        if self._on_device_lens:
+            self._on_device_lens(on)
+        # the lens may not change (a project that curates nothing: no lens either
+        # way), so no re-render would refresh the tooltip: do it here
+        self._sync_devices_tip(self._n_outside())
 
     def _sync_devices_tip(self, n_out: int) -> None:
         """The 'Only curated devices' tooltip: what it does, and how many events
@@ -2228,6 +2240,7 @@ class EventsPanel(QWidget):
         self._devices.blockSignals(True)
         self._devices.setChecked(bool(on))
         self._devices.blockSignals(False)
+        self._sync_devices_tip(self._n_outside())
 
     def _on_card_hover(self, mid: str) -> None:
         self.markers.set_highlight(mid)

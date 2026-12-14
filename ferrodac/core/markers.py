@@ -293,16 +293,19 @@ class MarkerModel(QObject):
             return ms
         return [m for m in ms if self.hidden_reason(m) is None]
 
-    def outside_device_lens(self) -> int:
+    def outside_device_lens(self, include_hidden: bool = True) -> int:
         """Tags the device lens keeps off the views: the events of devices the
         active project does not curate (0 without a device lens). Only an
         UNFILED tag can fail it, and an unfiled tag is in every project lens, so
-        this is also what it hides from the project lens's view."""
+        this is also what it hides from the project lens's view.
+        ``include_hidden=False`` leaves out the ones the hide state keeps off the
+        views anyway: what dropping the device lens would bring into view."""
         lens = self._device_lens
         if lens is None:
             return 0
         return sum(1 for m in self._markers.values()
-                   if not m.deleted and not in_device_lens(m, lens))
+                   if not m.deleted and not in_device_lens(m, lens)
+                   and (include_hidden or self.hidden_reason(m) is None))
 
     # -- show / hide (a view preference: per machine, never synced) ----------
     def set_hidden(self, mid: str, hidden: bool = True) -> None:

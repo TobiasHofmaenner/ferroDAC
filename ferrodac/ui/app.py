@@ -968,8 +968,8 @@ class MainWindow(QMainWindow):
             view.assets_changed()
         if "source_names.json" in files:              # a collaborator renamed channels
             self._apply_source_names()
-        if "sources.json" in files:                   # …or curated: the Events follow
-            self._apply_tag_device_lens()
+        if "sources.json" in files:                   # …or curated: Sources + Events
+            self._follow_curation()                   # follow it
         if (any(f.startswith("procedures/") for f in files)
                 and getattr(self, "procedures", None) is not None):
             self.procedures.set_project(mgr.active)
@@ -1614,6 +1614,18 @@ class MainWindow(QMainWindow):
         self.dashboard.set_source_lens(
             None if (self._sources_show_all or not keys) else keys)
         self._apply_tag_device_lens()          # the device events follow the curation
+
+    def _follow_curation(self) -> None:
+        """The active project's curation may have changed under us (a synced
+        sources.json, a hub project record): re-apply the Sources lens when its key
+        set differs (else no Sources re-render) and the device lens (a no-op when
+        unchanged), so the Sources panel and the Events never disagree."""
+        keys = self._curated_source_keys()
+        lens = None if (self._sources_show_all or not keys) else keys
+        if lens != self.dashboard.source_lens:
+            self._apply_source_lens()                 # (re-applies the device lens)
+        else:
+            self._apply_tag_device_lens()
 
     def _set_source_lens_all(self, show_all: bool) -> None:
         self._sources_show_all = bool(show_all)
@@ -2501,7 +2513,7 @@ class MainWindow(QMainWindow):
         self._push_pending_shares()                       # a provisioned repo just echoed back?
         self._restore_pending_hub_project()               # land on the last-active hub project
         self._refresh_explorer()
-        self._apply_tag_device_lens()                     # its curation may have changed
+        self._follow_curation()                           # its curation may have changed
         sync = getattr(self, "_project_sync", None)       # the active project's record (and
         if sync is not None and self._project_mgr.active is not None:   # repo URL) may have
             sync.touch(self._project_mgr.active.id, "records")          # just arrived
@@ -4914,6 +4926,9 @@ class MainWindow(QMainWindow):
             self._do_autosave()
             self._save_global_tags()        # flush the global tag catalog
             self._save_samples()            # …and the sample catalog
+        if self._tag_view_timer.isActive():  # a view change still in its debounce
+            self._tag_view_timer.stop()      # (a lens toggle, a hide) → write it now,
+            self._save_tag_view()            # or a quick quit forgets it
         self.hub.disconnect()
         if (getattr(self, "_plot_render", None) is not None
                 or getattr(self, "_render_queue", None)):

@@ -201,6 +201,41 @@ def test_panel_says_why_it_is_empty_and_how_to_show_them(qapp):
 
 
 @pytest.mark.ui
+def test_panel_tooltip_follows_the_toggle_when_the_lens_does_not_change(qapp):
+    # a project that curates nothing: no device lens either way, so no re-render
+    m, _ids = _catalog()
+    p = _panel(qapp, m, on_device_lens=lambda on: None)
+    try:
+        assert "curates no channels" in p._devices.toolTip()
+        p._devices.setChecked(False)
+        assert "curates no channels" not in p._devices.toolTip()
+        p.set_curated_only(True)                             # a restore
+        assert "curates no channels" in p._devices.toolTip()
+    finally:
+        _dispose(qapp, p)
+
+
+@pytest.mark.ui
+def test_panel_hint_counts_only_what_unticking_would_show(qapp):
+    # dev-b's events are outside the lens AND in a hidden Filters group: unticking
+    # would not list them, so the hint must not promise it
+    m = MarkerModel()
+    for i in range(3):
+        m.add(T + i, label="Vent closed", origin_kind=ORIGIN_DEVICE, origin_id="dev-b")
+    m.set_group_hidden("device:dev-b")
+    m.set_device_lens({"dev-a"})
+    assert m.outside_device_lens() == 3
+    assert m.outside_device_lens(include_hidden=False) == 0
+    p = _panel(qapp, m)
+    try:
+        assert _process_until(qapp, lambda: p._placeholder is not None)
+        assert "Only curated devices" not in p._placeholder.text()
+        assert "out of view now" not in p._devices.toolTip()
+    finally:
+        _dispose(qapp, p)
+
+
+@pytest.mark.ui
 def test_a_chart_drops_the_events_the_list_drops(qapp):
     from ferrodac.core.markers import SessionClock
     from ferrodac.ui.panels import ChartPanel
@@ -281,6 +316,12 @@ def test_app_device_lens_follows_the_project_switch(qapp, make_window):
         other.set_sources([{"key": "dev-a/p1"}, {"key": "dev-b/p1"}])
         w._on_project_synced(other.id, ["sources.json"])
         assert _shown(w) == {ids["a"], ids["b"]}
+        assert w.dashboard.source_lens == {"dev-a/p1", "dev-b/p1"}   # Sources agree
+        # …or with the hub project record (the hub sync rewrites sources.json)
+        other.set_sources([{"key": "dev-b/p1"}])
+        w._on_hub_projects_changed()
+        assert _shown(w) == {ids["b"]}
+        assert w.dashboard.source_lens == {"dev-b/p1"}
         w._switch_project(home.id)
         assert _shown(w) == {ids["a"], ids["note"]}
     finally:
@@ -367,5 +408,21 @@ def test_app_persists_the_toggle_in_the_tag_view(qapp, make_window, tmp_path):
         w2._project_mgr.active.set_sources([{"key": "dev-a/p1"}])
         w2._apply_source_lens()
         assert w2.dashboard.markers.device_lens is None        # the choice holds
+    finally:
+        w2.close()
+
+
+@pytest.mark.ui
+def test_app_quit_right_after_the_toggle_keeps_it(qapp, make_window, tmp_path):
+    # the tag view saves 1 s after a change; closing inside that second flushes it
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.events_panel._devices.setChecked(False)
+    assert w._tag_view_timer.isActive()
+    w.close()
+    w2 = make_window(app_dir=app_dir)
+    try:
+        assert not w2._tags_curated_only
+        assert not w2.events_panel._devices.isChecked()
     finally:
         w2.close()
