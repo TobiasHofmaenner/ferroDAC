@@ -389,9 +389,11 @@ class MainWindow(QMainWindow):
         # a device the USER adds → its channels join the active project's curated lens
         # (so a curated project doesn't silently hide a device you just plugged in)
         self.manager.device_added.connect(self._curate_new_device)
-        # a hub device that arrives → auto-curate it too (local devices get this via
-        # device_added, but remote ones are injected straight into the dashboard)
-        self.dashboard.remote_added.connect(self._curate_remote_device)
+        # a hub device THIS client asked to onboard → auto-curate it too (the remote twin
+        # of device_added). Not every hub device that appears: the catalog snapshot on
+        # connect lists every bench's devices, and curating them all would undo the
+        # curation (and let every bench's events past the Events device lens).
+        self.hub.remote_device_added.connect(self._curate_remote_device)
         # a device raising a tag (alarm / event / gas-detected) → the shared TagStore
         # (DESIGN §7.3). Emitted from the device's poll thread, so marshal to the GUI.
         self.manager.device_tag.connect(self._on_device_tag, Qt.QueuedConnection)
@@ -1890,9 +1892,10 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(0, apply)
 
     def _curate_remote_device(self, uuid: str) -> None:
-        """A hub device just appeared → auto-curate its channels too. Local devices get
-        this via manager.device_added; remote ones are injected into the dashboard, so
-        the Workspace.remote_added signal drives it. Its ports already exist here."""
+        """A hub device this client asked to onboard (Devices ▸ another client's device,
+        or the control API) is active → auto-curate its channels, like a local add
+        (manager.device_added). HubController.remote_device_added drives it once the
+        device's ports exist here; another bench's devices are never curated this way."""
         self._curate_dev_id(uuid)
 
     def _curate_dev_id(self, dev_id: str) -> None:

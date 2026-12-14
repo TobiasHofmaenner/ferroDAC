@@ -46,6 +46,11 @@ class HubController(QObject):
     link_state = Signal(str, str)         # REAL gRPC link: connecting|connected|error|
     #                                       offline + detail (drives the button colour)
     remote_available_changed = Signal()   # other clients' available/active devices changed (Devices menu)
+    # a hub device THIS client asked to onboard (request_add_remote) is active now (uuid)
+    # → the app auto-curates its channels. Never for the catalog's other devices: the
+    # snapshot on connect and other benches' adds would curate every bench's devices
+    # into the active project (and so let their events past the Events device lens).
+    remote_device_added = Signal(str)
     # interaction §7.3 hub relay — emitted from worker threads, the app connects QueuedConnection:
     remote_prompt_opened = Signal(object)  # a remote OPEN prompt (pb.WirePrompt) → inject into the inbox
     remote_prompt_closed = Signal(str)     # a remote prompt resolved (id) → withdraw from the inbox
@@ -56,6 +61,7 @@ class HubController(QObject):
     remote_prompt_answer_acked = Signal(str, object, str)
     _do_add = Signal(str)                 # marshal manager.add(instance_id) to the GUI thread
     _do_remove = Signal(str)              # marshal manager.remove(instance_id) to the GUI thread
+    _add_refused = Signal(str, str)       # (agent_id, instance_id): our add request failed
 
     def __init__(self, dashboard, engine, manager, parent=None, store=None,
                  resolver=None, video_store=None, reads=None):
@@ -100,6 +106,8 @@ class HubController(QObject):
         # display DeviceDescriptor}), and whether WE advertise ours (opt-out, default on).
         self._remote_available: dict = {}
         self._remote_active: dict = {}   # uuid -> (agent_id, display DeviceDescriptor) — active remotes
+        self._requested_adds: set = set()  # (agent_id, instance_id) WE asked to onboard,
+        #                                    until it turns up active (remote_device_added)
         self._share_devices = True
         self.addr = ""
         # These signals are emitted from raw (non-QThread) gRPC worker threads;
@@ -117,6 +125,8 @@ class HubController(QObject):
         self._sources_loaded.connect(self._on_sources_gui, Qt.QueuedConnection)
         self._do_add.connect(self._gui_add_device, Qt.QueuedConnection)
         self._do_remove.connect(self._gui_remove_device, Qt.QueuedConnection)
+        self._add_refused.connect(self._forget_requested_add,
+                                  Qt.ConnectionType.QueuedConnection)
 
     def set_projects(self, project_mgr, on_change) -> None:
         """Wire hub-project sync to the client ProjectManager (called by the app
@@ -430,6 +440,7 @@ class HubController(QObject):
         if self._remote_available:               # drop other clients' available devices
             self._remote_available = {}
             self.remote_available_changed.emit()
+        self._requested_adds.clear()             # an add in flight is not ours to finish
         self._link = {}
         if self.addr:
             self.status.emit("ferroDAC Cloud: disconnected")
@@ -801,10 +812,19 @@ class HubController(QObject):
         then appears as an active remote device."""
         if self._viewer is None:
             return
+        key = (str(agent_id), str(instance_id))
+        self._requested_adds.add(key)            # → remote_device_added when it is active
 
-        def on_result(ok, detail):
+        def on_result(ok, detail):               # (the viewer's loop thread)
             self.status.emit("✓ device added" if ok else f"⚠ add failed: {detail}")
+            if not ok:
+                self._add_refused.emit(*key)
         self._viewer.add_remote_device(agent_id, instance_id, on_result=on_result)
+
+    def _forget_requested_add(self, agent_id: str, instance_id: str) -> None:
+        """A refused add is no request any more: the device turning up active later
+        (its own bench onboarding it) must not curate it here."""
+        self._requested_adds.discard((agent_id, instance_id))
 
     def _on_agent_add_device(self, instance_id):
         """Another client asked us to onboard one of OUR available devices → marshal
@@ -925,6 +945,10 @@ class HubController(QObject):
             self._remote_active[dev.uuid] = (dev.agent_id or "?",
                                              self._display_descriptor(dev))
             self.remote_available_changed.emit()   # refresh the Devices panel's remote list
+            requested = (dev.agent_id or "?", dev.instance_id)
+            if requested in self._requested_adds:  # the device WE asked for is active:
+                self._requested_adds.discard(requested)   # its ports exist now →
+                self.remote_device_added.emit(dev.uuid)   # the app curates it
         elif etype == "REMOVED":
             self.dashboard.set_remote_offline(dev.uuid)
             if self._remote_active.pop(dev.uuid, None) is not None:

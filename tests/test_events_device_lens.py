@@ -287,6 +287,36 @@ def test_app_device_lens_follows_the_project_switch(qapp, make_window):
         w.close()
 
 
+def _hub_catalog_added(w, uuid, iid, agent="ferrodac@bench-b"):
+    """A hub WatchCatalog ADDED event for another bench's active device (the snapshot
+    on connect sends one for every active device on every bench)."""
+    pb = pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
+    w.hub._on_catalog_gui("ADDED", pb.DeviceDescriptor(
+        uuid=uuid, instance_id=iid, name="LSC", agent_id=agent, online=True,
+        sources=[pb.SourcePort(id="p1", name="P1", dtype=pb.SCALAR)]))
+
+
+@pytest.mark.ui
+def test_app_another_benchs_hub_device_stays_out_of_the_curation(qapp, make_window):
+    """Connecting to the hub lists every bench's active devices; the app must not
+    curate them (the old auto-curate did, on every start), or the device lens would
+    let every bench's events through again."""
+    w = make_window()
+    try:
+        ids = _add_events(w)
+        w._project_mgr.active.set_sources([{"key": "dev-a/p1"}])
+        w._apply_source_lens()
+        _hub_catalog_added(w, "dev-b", "lsc:COM6")             # another bench's device
+        qapp.processEvents()
+        assert "dev-b/p1" in {sp.key for sp in w.dashboard.source_ports()}
+        assert w._project_mgr.active.source_keys() == {"dev-a/p1"}
+        assert w.dashboard.markers.device_lens == {"dev-a"}
+        assert ids["b"] not in _shown(w)
+        assert ids["b"] not in _cards(qapp, w)
+    finally:
+        w.close()
+
+
 @pytest.mark.ui
 def test_app_device_lens_follows_an_added_device_and_its_ids(qapp, make_window,
                                                             monkeypatch):
@@ -296,9 +326,14 @@ def test_app_device_lens_follows_an_added_device_and_its_ids(qapp, make_window,
         w._project_mgr.active.set_sources([{"key": "dev-a/p1"}])
         w._apply_source_lens()
         assert ids["b"] not in _shown(w)
-        # a hub device arrives: the app curates its channels, the events follow
-        w.dashboard.add_remote_device("dev-b", "Remote LSC", [("p1", "P1", "float", "")])
+        # this client asks another bench to onboard its LSC (Devices ▸ hub device):
+        # once it is active the app curates its channels, and its events follow
+        w.hub._viewer = types.SimpleNamespace(add_remote_device=lambda *a, **k: None)
+        w.hub.request_add_remote("ferrodac@bench-b", "lsc:COM6")
+        w.hub._viewer = None
+        _hub_catalog_added(w, "dev-b", "lsc:COM6")
         assert _process_until(qapp, lambda: ids["b"] in _shown(w))
+        assert w._project_mgr.active.source_keys() == {"dev-a/p1", "dev-b/p1"}
         assert w.dashboard.markers.device_lens == {"dev-a", "dev-b"}
         # a local device curated under its uuid emitted a tag under its instance_id
         mid = w.dashboard.markers.add(T + 5, label="old", origin_kind=ORIGIN_DEVICE,
