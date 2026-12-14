@@ -10,7 +10,7 @@ from __future__ import annotations
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from qtpy.QtCore import QPointF, QRect, QRectF, QTimer, Qt
-from qtpy.QtGui import QColor, QFont, QImage, QPainter, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient
+from qtpy.QtGui import QColor, QFont, QFontMetricsF, QImage, QPainter, QPalette, QPen, QPixmap, QPolygonF, QRadialGradient
 from qtpy.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -40,6 +40,7 @@ from qtpy.QtWidgets import (
 
 import math
 import time
+from bisect import bisect_left, bisect_right
 
 import numpy as np
 import pyqtgraph as pg
@@ -51,7 +52,12 @@ from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
 from ._common import clock_text, color_for, fmt
-from .taglabels import cluster_labels, cluster_suffix, cluster_tooltip
+from .taglabels import (
+    cluster_labels,
+    cluster_suffix,
+    cluster_tooltip,
+    label_on_later_side,
+)
 from .widget import WIDGET_TYPES, Widget
 
 # antialias=False (pyqtgraph's own default): curve AA is SOFTWARE rasterization on
@@ -167,16 +173,19 @@ class _TagLabel(pg.InfLineLabel):
 
     On a chart's vertical line the text runs TOP-DOWN along the line, starting
     near the top of the plot; on a waterfall's horizontal line it lies along the
-    line, centred. It sits on the EARLIER-time side of its line (left of a chart
+    line, centred. Which side of its line it sits on is set by _TagLabels at each
+    layout (``present``), never per frame: the EARLIER-time side (left of a chart
     line, below a waterfall line), so the newest tag at the live edge is never
-    clipped, except within one label thickness of the view's earliest edge, where
-    it moves to the other side to stay readable. The anchor is re-picked in
-    updatePosition, which pyqtgraph already runs on every view change; it is only
-    a comparison, the text is never re-laid out there.
+    clipped, or the later one within one label thickness of the view's earliest
+    edge (taglabels.label_on_later_side). Deciding it with the grouping keeps the
+    two consistent: a side flip on a pan could otherwise slide a label onto its
+    neighbour's.
 
     ``base`` is the tag's own label, ``suffix`` the " +N" of the cluster it
-    represents, ``collapsed`` whether a newer tag of its cluster shows the label
-    instead (_TagLabels). The text is shown verbatim: pyqtgraph's own label
+    represents, ``collapsed`` whether its label is hidden (a newer tag of its
+    cluster shows it, or the line is off screen). A label longer than the plot
+    has room for along the line is cut with "…" before the suffix, so a "+N"
+    always shows. The text is shown verbatim: pyqtgraph's own label
     str.format()s it with the line's {value}, so a tag label holding braces
     raised and broke the whole marker sync."""
 
@@ -185,12 +194,13 @@ class _TagLabel(pg.InfLineLabel):
         self.base = text
         self.suffix = ""
         self.collapsed = False
-        self._axis = 0 if vertical else 1        # the time axis of the line's view
+        self.later = False                       # on the later-time side of the line
+        self._room = None                        # px along the line for the text
         if vertical:
             # angle -90: text runs top-down. In the text's own frame x points down
             # the screen and y to the left, so anchor (0, 0) = the text starts at
             # the label position (near the top) and lies LEFT of the line; (0, 1)
-            # = right of it.
+            # = right of it. It runs from 98 % of the plot height to the bottom.
             position, angle = 0.98, -90
             self._sides = ((0.0, 0.0), (0.0, 1.0))
         else:
@@ -198,8 +208,9 @@ class _TagLabel(pg.InfLineLabel):
             # line (earlier time: a waterfall's time grows upwards), (0.5, 1) above
             position, angle = 0.5, 0
             self._sides = ((0.5, 0.0), (0.5, 1.0))
+        self.room_fraction = position if vertical else 1.0
         super().__init__(line, text=text, position=position,
-                         anchors=list(self._sides), color=color,
+                         anchors=[self._sides[0], self._sides[0]], color=color,
                          fill=_TAG_LABEL_FILL, angle=angle)
 
     def valueChanged(self):
@@ -209,50 +220,56 @@ class _TagLabel(pg.InfLineLabel):
         self.updatePosition()
 
     def updatePosition(self):
-        if not self.isVisible():                 # a collapsed label is repositioned
-            return                               # when it is shown again
-        side = self._sides[1 if self._at_earliest_edge() else 0]
-        self.anchors = [side, side]
-        super().updatePosition()
+        if self.isVisible():                     # a collapsed label is repositioned
+            super().updatePosition()             # when it is shown again
 
     def thickness(self) -> float:
         """The label's extent across its line, px (its text height incl. margins)."""
         return float(self.textItem.boundingRect().height())
 
-    def _at_earliest_edge(self) -> bool:
-        vb = self.getViewBox()
-        if not isinstance(vb, pg.ViewBox):
-            return False
-        lo, hi = vb.viewRange()[self._axis]
-        ext = vb.width() if self._axis == 0 else vb.height()
-        if not hi > lo or ext <= 0:
-            return False
-        return (self.line.value() - lo) / (hi - lo) * ext < self.thickness()
-
     def set_base(self, text: str) -> None:
-        """The tag's label was edited: show it (with the cluster's suffix)."""
-        text = text or ""
-        if text != self.base:
-            self.base = text
-            self._show_text(text + self.suffix)
+        """The tag's label was edited; the layout that ends every re-sync shows it."""
+        self.base = text or ""
+
+    def _fitted(self) -> str:
+        """base + suffix, the base cut with "…" when the plot is too short for
+        both (the suffix must stay readable: it is the only sign of a cluster)."""
+        full = self.base + self.suffix
+        if self._room is None:
+            return full
+        fm = QFontMetricsF(self.textItem.font())
+        avail = self._room - 2.0 * self.textItem.document().documentMargin() - 2.0
+        if fm.horizontalAdvance(full) <= avail:
+            return full
+        base = fm.elidedText(self.base, Qt.TextElideMode.ElideRight,
+                             max(avail - fm.horizontalAdvance(self.suffix), 0.0))
+        return (base + self.suffix) if base else (self.suffix.strip() or base)
 
     def _show_text(self, text: str) -> None:
         if self.format != text:                  # setFormat relayouts the text
             self.setFormat(text)
 
     def collapse(self) -> None:
-        """A newer tag of the cluster shows the label: hide this one."""
+        """Hide the label (a newer tag of its cluster shows it, or off screen)."""
         if not self.collapsed:
             self.collapsed = True
             self.setVisible(False)
 
-    def present(self, suffix: str, tip: str) -> None:
-        """Show the label as its cluster's representative; touches only what
-        changed (the text first, so a label being re-shown lays out once)."""
+    def present(self, suffix: str, tip: str, later: bool = False,
+                room: float | None = None) -> None:
+        """Show the label as its cluster's representative, on the ``later`` side
+        of its line, fitted to ``room`` px along it; touches only what changed
+        (the text first, so a label being re-shown lays out once)."""
         self.suffix = suffix
-        self._show_text(self.base + suffix)
+        self._room = room
+        self._show_text(self._fitted())
         if self.toolTip() != tip:
             self.setToolTip(tip)
+        if later != self.later:
+            self.later = later
+            side = self._sides[1 if later else 0]
+            self.anchors = [side, side]
+            self.updatePosition()
         if self.collapsed:
             self.collapsed = False
             self.setVisible(True)
@@ -272,15 +289,21 @@ class _TagLabels:
     """Collapses a panel's overlapping tag labels: tags closer on screen than a
     label is thick show ONE label, the newest tag's, as "label +N", with every
     tag of the cluster in its hover tooltip (ui/taglabels.py). All the lines stay
-    drawn; only the folded labels are hidden.
+    drawn; only the folded labels, and those of lines off screen, are hidden.
 
     ``layout()`` runs at the end of every marker re-sync (the set, a label or a
     colour changed, or the materialized window moved) and, throttled (120 ms,
     start-if-idle, so a continuously changing view cannot starve it), when the
-    time axis' SCALE (px per second: a zoom or a resize) moved more than 1 % since
-    the last layout. Pure panning, the live autorange scroll included, leaves
-    every pixel distance as it was and lays nothing out. Only the labels whose
-    visibility, text or tooltip changes are touched."""
+    view changed in a way that changes the grouping or the labels:
+      * the time axis' SCALE (px per second: a zoom or a resize) moved > 1 %;
+      * the plot's size ACROSS the time axis changed (the room a label has along
+        its line, so where a long one is cut);
+      * a labelled line crossed the view's edges or the earliest-edge band in
+        which its label switches side (the layout caches the lines' sorted times
+        and bisects them per view change: O(log n)).
+    Any other pan, the live autorange scroll included, keeps every pixel
+    distance and every side as they were and lays nothing out. Only the labels
+    whose visibility, text, tooltip or side changes are touched."""
 
     _TOL = 0.01          # relative scale change that re-lays the labels out
     _INTERVAL_MS = 120
@@ -290,6 +313,10 @@ class _TagLabels:
         self._axis = axis                    # 0 = X (charts), 1 = Y (waterfalls)
         self._lines_fn = lines_fn            # () -> the materialized tag lines
         self._scale = None                   # px per second at the last layout
+        self._across = None                  # px across the time axis, ditto
+        self._vals: list = []                # sorted labelled line times, ditto
+        self._band_s = 0.0                   # the side-switch band, seconds
+        self._bands = (0, 0, 0)              # _crossings() at the last layout
         self.timer = QTimer(panel)
         self.timer.setSingleShot(True)
         self.timer.setInterval(self._INTERVAL_MS)
@@ -299,24 +326,37 @@ class _TagLabels:
         vb.sigResized.connect(self._on_view_changed)
 
     def _view(self):
-        """(earliest visible time, px per second), or (None, None) without geometry."""
+        """(earliest, latest visible time, px per second, px across the time axis),
+        or None without geometry."""
         try:
             lo, hi = self._vb.viewRange()[self._axis]
         except Exception:                    # noqa: BLE001 — no view yet
-            return None, None
-        ext = self._vb.width() if self._axis == 0 else self._vb.height()
+            return None
+        w, h = float(self._vb.width()), float(self._vb.height())
+        ext, across = (w, h) if self._axis == 0 else (h, w)
         if not hi > lo or ext <= 0:
-            return None, None
-        return float(lo), float(ext) / float(hi - lo)
+            return None
+        return float(lo), float(hi), ext / float(hi - lo), across
+
+    def _crossings(self, lo: float, hi: float) -> tuple:
+        """How many labelled lines lie before the view, before the end of the
+        earliest-edge band, and up to the view's latest edge."""
+        v = self._vals
+        return (bisect_left(v, lo), bisect_left(v, lo + self._band_s),
+                bisect_right(v, hi))
 
     def _on_view_changed(self, *_a) -> None:
         if self.timer.isActive():
             return
-        _lo, scale = self._view()
-        last = self._scale
-        if scale is None or (last is not None and abs(scale - last) <= self._TOL * last):
+        view = self._view()
+        if view is None:
             return
-        self.timer.start()
+        lo, hi, scale, across = view
+        last = self._scale
+        if (last is None or abs(scale - last) > self._TOL * last
+                or self._across is None or abs(across - self._across) > 0.5
+                or self._crossings(lo, hi) != self._bands):
+            self.timer.start()
 
     def flush(self) -> None:
         """Lay out now what the throttle timer still holds (an image export)."""
@@ -328,21 +368,32 @@ class _TagLabels:
         lines = sorted((ln for ln in self._lines_fn()
                         if isinstance(getattr(ln, "label", None), _TagLabel)),
                        key=lambda ln: ln.value())
-        lo, scale = self._view()
-        self._scale = scale
+        view = self._view()
+        self._vals = [float(ln.value()) for ln in lines]
+        self._scale = self._across = None
+        if view is None:                     # no geometry yet: every label as it is;
+            for ln in lines:                 # the first resize lays out
+                ln.label.present("", "", ln.label.later, None)
+            return
+        lo, hi, scale, across = view
+        self._scale, self._across = scale, across
+        size = max((ln.label.thickness() for ln in lines), default=0.0)
+        self._band_s = size / scale
+        self._bands = self._crossings(lo, hi)
         if not lines:
             return
-        if lo is None or scale is None:      # no geometry yet: every label as it is;
-            groups = [[i] for i in range(len(lines))]   # the first resize lays out
-        else:
-            size = max(ln.label.thickness() for ln in lines)
-            groups = cluster_labels([(ln.value() - lo) * scale for ln in lines], size)
+        pos = [(v - lo) * scale for v in self._vals]
+        groups = cluster_labels(pos, size, extent=(hi - lo) * scale)
+        shown = {g[-1] for g in groups}
+        for i, ln in enumerate(lines):       # folded, or the line is off screen
+            if i not in shown:
+                ln.label.collapse()
         for group in groups:
-            for i in group[:-1]:
-                lines[i].label.collapse()
-            rep = lines[group[-1]].label
-            members = [(float(lines[i].value()), lines[i].label.base) for i in group]
-            rep.present(cluster_suffix(len(group)), cluster_tooltip(members))
+            i = group[-1]
+            rep = lines[i].label
+            members = [(self._vals[j], lines[j].label.base) for j in group]
+            rep.present(cluster_suffix(len(group)), cluster_tooltip(members),
+                        label_on_later_side(pos[i], size), across * rep.room_fraction)
 
 
 class _MarkerRewindow:

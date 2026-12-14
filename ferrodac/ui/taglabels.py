@@ -9,10 +9,13 @@ such tags; the panel then shows ONE label per group, the newest tag's, followed
 by ``" +N"`` (``cluster_suffix``), keeps every tag's line drawn, and puts the whole
 group in the label's hover tooltip (``cluster_tooltip``, oldest first).
 
-Geometry shared with the panels' label item (panels._TagLabel): a label sits on
-the EARLIER-time side of its line, so the newest tag at a live chart's leading
-edge is never clipped; a line within one label thickness of the view's earliest
-edge has its label on the later side instead, so it is not clipped there either.
+Geometry shared with the panels' label item (panels._TagLabel), which takes its
+side from ``label_on_later_side`` at each layout: a label sits on the
+EARLIER-time side of its line, so the newest tag at a live chart's leading edge
+is never clipped; a line within one label thickness of the view's earliest edge
+has its label on the later side instead, so it is not clipped there either. A
+line outside the view shows no label at all (a label beside a line you cannot
+see belongs to nothing on screen).
 """
 
 from __future__ import annotations
@@ -22,35 +25,49 @@ from collections.abc import Sequence
 from ._common import clock_text
 
 LABEL_GAP_PX = 2.0      # clear space wanted between two shown labels
+TOOLTIP_HEAD = 4        # a long group's tooltip lists its oldest few tags ...
+TOOLTIP_TAIL = 15       # ... and its newest ones, with "… K more" between
+
+
+def label_on_later_side(p: float, size: float) -> bool:
+    """Whether the label of a line ``p`` px from the view's earliest edge sits on
+    the line's LATER-time side: only within one label thickness of that edge."""
+    return p < size
 
 
 def _box(p: float, size: float) -> tuple[float, float]:
     """The px span a label occupies across the time axis (see the module doc)."""
-    return (p, p + size) if p < size else (p - size, p)
+    return (p, p + size) if label_on_later_side(p, size) else (p - size, p)
 
 
 def cluster_labels(positions: Sequence[float], size: float,
+                   extent: float | None = None,
                    gap: float = LABEL_GAP_PX) -> list[list[int]]:
     """Group tags whose labels would overlap on screen.
 
     ``positions``: each tag line's screen position in px along the time axis,
     measured from the view's EARLIEST-time edge (so it grows with time; 0 = that
     edge). ``size``: a label's thickness across the axis in px (its text height).
+    ``extent``: the view's length along the time axis in px; a line outside
+    ``[0, extent]`` is off screen and belongs to NO group (its label stays
+    hidden, it adds nothing to a "+N"). None: every line counts.
 
-    Greedy from the newest tag: it keeps its label; each older tag whose label
-    would come within ``gap`` px of that shown label joins its group (label
+    Greedy from the newest in-view tag: it keeps its label; each older tag whose
+    label would come within ``gap`` px of that shown label joins its group (label
     hidden); the first older tag clear of it shows its own label and anchors the
-    next group. Shown labels therefore never overlap, and the newest tag's label
-    is always the one shown (a tag just added on a live chart is never the one
-    folded into "+N"). Ties keep the input order (the later one counts as newer).
+    next group. Shown labels therefore never overlap, and the newest in-view
+    tag's label is always the one shown (a tag just added on a live chart is
+    never the one folded into "+N"). Ties keep the input order (the later one
+    counts as newer).
 
     Returns the groups in time order, each a list of indices into ``positions``
     in time order; a group's LAST index is the tag whose label is shown."""
-    n = len(positions)
-    if n == 0:
-        return []
     s = max(float(size), 0.0)
-    order = sorted(range(n), key=lambda i: positions[i])
+    order = sorted(range(len(positions)), key=lambda i: positions[i])
+    if extent is not None:
+        order = [i for i in order if 0.0 <= positions[i] <= extent]
+    if not order:
+        return []
     groups: list[list[int]] = []
     head = order[-1]
     cur = [head]
@@ -77,8 +94,22 @@ def cluster_suffix(count: int) -> str:
 def cluster_tooltip(entries: Sequence[tuple[float, str]]) -> str:
     """The hover text of a group: one line per tag, ``(t, label)`` pairs in time
     order (oldest first, so the shown, newest tag is last). Empty for a lone tag.
-    The fixed first line keeps Qt from reading a label as rich text."""
-    if len(entries) <= 1:
+    A long group (a procedure tagging every step, seen zoomed out) lists only its
+    oldest ``TOOLTIP_HEAD`` and newest ``TOOLTIP_TAIL`` tags with "… K more"
+    between, so the tooltip still fits on a screen. The fixed first line keeps Qt
+    from reading a label as rich text."""
+    n = len(entries)
+    if n <= 1:
         return ""
-    rows = [f"{clock_text(t)}  {label or '(no label)'}" for t, label in entries]
-    return "\n".join([f"{len(entries)} tags here, oldest first:", *rows])
+
+    def row(entry: tuple[float, str]) -> str:
+        t, label = entry
+        return f"{clock_text(t)}  {label or '(no label)'}"
+
+    if n > TOOLTIP_HEAD + TOOLTIP_TAIL + 1:
+        rows = [*map(row, entries[:TOOLTIP_HEAD]),
+                f"… {n - TOOLTIP_HEAD - TOOLTIP_TAIL} more",
+                *map(row, entries[n - TOOLTIP_TAIL:])]
+    else:
+        rows = [row(e) for e in entries]
+    return "\n".join([f"{n} tags here, oldest first:", *rows])

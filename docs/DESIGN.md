@@ -384,10 +384,14 @@ markers) — so dragging a marker never re-serialises a long run.
   graphs**. Tags are session/run metadata: saved with the layout, auto-appended to
   `log.md` (§10), and (later) jump-to points on the replay timeline.
   A label lies along its line (top-down beside a chart's vertical line), on the
-  earlier-time side so the newest tag at the live edge is never clipped. Tags
-  closer on screen than a label is thick show one label, the newest tag's, as
-  "label +N" with the whole group in its tooltip (`ui/taglabels.py`, pure); the
-  grouping is redone per marker re-sync and on a zoom or resize, never on a pan.
+  earlier-time side so the newest tag at the live edge is never clipped (the
+  later side within one label thickness of the earliest edge); a line off screen
+  shows no label. Tags closer on screen than a label is thick show one label, the
+  newest in-view tag's, as "label +N" with the whole group in its tooltip
+  (`ui/taglabels.py`, pure), the base cut with "…" to the plot so "+N" stays
+  visible. The grouping and the label sides are redone together per marker
+  re-sync, on a zoom or resize, and when a pan carries a line across a view edge
+  or the earliest-edge band; any other pan lays nothing out.
 
 ### 7.2 Historic plane: reimport, replay & the query interface (decided 2026-06-15)
 
