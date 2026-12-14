@@ -463,19 +463,20 @@ def _drag(qapp, p, t0, t1, y):
     send(QEvent.Type.MouseButtonRelease, b, left, none)
 
 
-@pytest.mark.parametrize("curves_first", [True, False])
-def test_tag_lines_lie_behind_the_curves_and_their_labels_on_top(qapp, curves_first):
+@pytest.mark.parametrize("ramp_before_tags", [True, False])
+def test_tag_lines_lie_behind_the_curves_and_their_labels_on_top(qapp, ramp_before_tags):
     """Every curve is drawn over every tag line, and every tag label over every
     curve, whichever came first (pyqtgraph stacks equal z by insertion order, so
-    a tag added after its curves lay on top of them). A line behind a curve still
-    drags to retime its tag, also where the curve crosses it."""
+    a tag added after its curves lay on top of them): the chart's flat curve is
+    added before the tags, the ramp before or after them. A line behind a curve
+    still drags to retime its tag, also where the curve crosses it."""
     p = _chart(qapp)                                      # a flat curve at y = 1
     try:
         p.plot.setXRange(T, T + 100, padding=0)
-        if curves_first:
+        if ramp_before_tags:
             _add_curve(qapp, p, "dev/b", np.linspace(0.5, 1.5, 1000))
         mm, (a, b) = _attach(qapp, p, [(T + 30, "pump on"), (T + 60, "valve open")])
-        if not curves_first:
+        if not ramp_before_tags:
             _add_curve(qapp, p, "dev/b", np.linspace(0.5, 1.5, 1000))
         _settled(qapp, p)
         for mid in (a, b):
@@ -524,11 +525,16 @@ def _pen_look(pen):
     return (pen.widthF(), pen.color().rgba(), pen.style(), list(pen.dashPattern()))
 
 
-def _assert_subtle(pen, rgb):
+def _assert_subtle(pen, rgb, opaque=False):
+    """Thin and sparsely dashed in the tag's colour; about half opaque, or opaque
+    (``opaque``: a waterfall's line, over its heatmap)."""
     Qt = _qt()
     assert pen.color().name() == rgb                         # the tag's own colour
     assert pen.widthF() <= 1.0
-    assert 0.45 * 255 <= pen.color().alpha() <= 0.65 * 255   # about half opaque
+    if opaque:
+        assert pen.color().alpha() == 255
+    else:
+        assert 0.45 * 255 <= pen.color().alpha() <= 0.65 * 255   # about half opaque
     assert pen.style() == Qt.PenStyle.CustomDashLine
     dash, gap = pen.dashPattern()
     assert gap >= dash                                       # sparser than DashLine (4, 2)
@@ -538,7 +544,8 @@ def _assert_subtle(pen, rgb):
 def test_tag_lines_are_thin_faint_and_sparsely_dashed(qapp, kind):
     """A thin, half-transparent, sparsely dashed line in the tag's colour, also
     after a colour edit; the label's text stays opaque. On a waterfall the line
-    stays over the heatmap (an opaque image would hide it), its label over it."""
+    stays over the heatmap (an opaque image would hide it), its label over it,
+    and is opaque: a translucent line there blends into the bright bands."""
     from qtpy.QtGui import QColor
     if kind == "chart":
         p = _chart(qapp)
@@ -549,10 +556,10 @@ def test_tag_lines_are_thin_faint_and_sparsely_dashed(qapp, kind):
         mm, (a,) = _wf_attach(qapp, p, [(T + 50, "pump on")])
         line = p._marker_lines[a]
     try:
-        _assert_subtle(line.pen, "#ffd54f")
+        _assert_subtle(line.pen, "#ffd54f", opaque=kind != "chart")
         mm.update(a, color="#4dabf7")
         assert _process_until(qapp, lambda: line.pen.color().name() == "#4dabf7")
-        _assert_subtle(line.pen, "#4dabf7")
+        _assert_subtle(line.pen, "#4dabf7", opaque=kind != "chart")
         assert line.label.textItem.defaultTextColor() == QColor("#4dabf7")
         if kind != "chart":
             assert _drawn_above(line, p.img) and _drawn_above(line.label, line)
@@ -595,5 +602,63 @@ def test_folded_labels_stay_on_top_and_go_with_their_lines(qapp):
         assert _process_until(qapp, lambda: c not in p._marker_lines)
         assert lc.scene() is None              # its label left with its line
         assert _shown(lb) and lb.format == "valve B +1"
+    finally:
+        p.close()
+
+
+def test_recording_span_edges_are_drawn_like_tag_lines(qapp):
+    """A finished recording's span on a chart (its tint behind the curves) has the
+    tag lines' thin, faint, sparse edges in the tag's colour, also after a colour
+    edit: they were the loudest tag-made lines on the chart, opaque and densely
+    dashed, and a live recording's faint line turned into them as it ended."""
+    from ferrodac.core.markers import MarkerModel, SessionClock
+    from ferrodac.core.tag import RECORDING
+    p = _chart(qapp)
+    try:
+        mm = MarkerModel()
+        rec = mm.add(T + 30, kind=RECORDING, label="REC", t_end=T + 60)
+        p.attach_session(SessionClock(), mm)
+        assert _process_until(qapp, lambda: rec in p._marker_lines)
+        reg, kind = p._marker_lines[rec]
+        assert kind == "region"
+        for edge in reg.lines:
+            _assert_subtle(edge.pen, "#ff6b6b")             # a recording's colour
+        mm.update(rec, color="#4dabf7")
+        assert _process_until(qapp, lambda: all(e.pen.color().name() == "#4dabf7"
+                                                for e in reg.lines))
+        assert p._marker_lines[rec][0] is reg               # restyled in place
+        for edge in reg.lines:
+            _assert_subtle(edge.pen, "#4dabf7")
+    finally:
+        p.close()
+
+
+def test_a_tag_hidden_while_hovered_comes_back_unhighlighted(qapp):
+    """Hover a tag's card, hide the tag, leave the card, show the tag again and
+    edit its colour: its line is the plain faint one behind the curves. The hover
+    kept the removed line's base pen, and the colour edit took the line for a
+    hovered one: 3 px, opaque and solid on top, with nothing hovered."""
+    p = _chart(qapp)
+    try:
+        p.plot.setXRange(T, T + 100, padding=0)
+        mm, (a, b) = _attach(qapp, p, [(T + 30, "pump on"), (T + 60, "vent")])
+        _settled(qapp, p)
+        mm.set_highlight(a)
+        assert p._marker_lines[a][0].pen.widthF() == pytest.approx(p._HL_WIDTH)
+        mm.set_hidden(a)
+        assert _process_until(qapp, lambda: a not in p._marker_lines)
+        mm.set_highlight("")
+        mm.set_hidden(a, False)
+        assert _process_until(qapp, lambda: a in p._marker_lines)
+        mm.update(a, color="#4dabf7")
+        line = p._marker_lines[a][0]
+        assert _process_until(qapp, lambda: line.pen.color().name() == "#4dabf7")
+        _settled(qapp, p)
+        _assert_subtle(line.pen, "#4dabf7")
+        assert p._hl_mid == "" and p._hl_base == {}
+        other = p._marker_lines[b][0]                       # never hovered
+        assert (line.zValue(), line.label.zValue()) == (other.zValue(),
+                                                        other.label.zValue())
+        assert all(_drawn_above(c, line) for c in _curve_items(p))
     finally:
         p.close()

@@ -146,9 +146,13 @@ def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
 # lines, and maybe a little more decent"): thin, faint and sparsely dashed in the
 # tag's colour, and on a chart drawn BEHIND the curves; its label stays opaque and
 # on top of them (_TagLabel). 150/255 of #ffd54f on the #11151c plot background
-# still reads as a clear amber line; the hover highlight is opaque and solid.
+# still reads as a clear amber line; the hover highlight is opaque and solid. A
+# waterfall's line lies ON its heatmap (an opaque image it cannot go behind), where
+# a translucent line blends into the bright bands: opaque there, still thin and
+# sparse. A recording span's edges on a chart use the same pen as a tag line.
 _TAG_PEN_WIDTH = 1.0
 _TAG_PEN_ALPHA = 150             # of the tag colour's own alpha, /255 (~60 %)
+_TAG_PEN_ALPHA_ON_IMAGE = 255    # a waterfall's line, over the heatmap
 _TAG_DASH = (3.0, 4.0)           # dash, gap in px (Qt's DashLine is a dense 4, 2)
 # Z inside a ViewBox (pyqtgraph puts the curves at 0): a chart's tag lines lie
 # above recording regions (-10) and uncertainty bands (-20) and below the curves;
@@ -162,11 +166,12 @@ _TAG_HL_LINE_Z = 1000.0
 _TAG_HL_LABEL_Z = 1001.0
 
 
-def _tag_pen(color) -> QPen:
-    """A tag line's pen (see _TAG_PEN_WIDTH): the tag colour at _TAG_PEN_ALPHA,
-    1 px, _TAG_DASH."""
+def _tag_pen(color, alpha: int = _TAG_PEN_ALPHA) -> QPen:
+    """A tag line's pen (see _TAG_PEN_WIDTH): the tag colour at ``alpha``
+    (_TAG_PEN_ALPHA on a chart, _TAG_PEN_ALPHA_ON_IMAGE on a waterfall), 1 px,
+    _TAG_DASH."""
     c = pg.mkColor(color)
-    c.setAlpha(round(c.alpha() * _TAG_PEN_ALPHA / 255))
+    c.setAlpha(round(c.alpha() * alpha / 255))
     pen = pg.mkPen(c, width=_TAG_PEN_WIDTH)
     pen.setDashPattern(list(_TAG_DASH))
     return pen
@@ -176,7 +181,7 @@ def _recolor_line(line, color) -> bool:
     """Bring a materialized tag line (and its label) to the tag's current colour.
     The items are reused across re-syncs, so an edit of the colour must restyle
     them in place; returns True when something changed."""
-    pen = _tag_pen(color)
+    pen = _tag_pen(color, getattr(line, "pen_alpha", _TAG_PEN_ALPHA))
     if line.pen.color() == pen.color():
         return False
     line.setPen(pen)
@@ -187,12 +192,12 @@ def _recolor_line(line, color) -> bool:
 
 
 def _recolor_region(reg, color) -> None:
-    """A recording region's boundary lines follow the tag's colour (the fill stays
-    the kind's tint)."""
-    want = QColor(color)
+    """A chart's recording region's boundary lines follow the tag's colour, in a
+    tag line's pen (_tag_pen; the fill stays the kind's tint)."""
+    pen = _tag_pen(color)
     for ln in getattr(reg, "lines", ()):
-        if ln.pen.color() != want:
-            ln.setPen(pg.mkPen(color, width=1, style=Qt.PenStyle.DashLine))
+        if ln.pen.color() != pen.color():
+            ln.setPen(pen)
 
 
 _TAG_LABEL_FILL = (10, 14, 19, 180)
@@ -356,7 +361,10 @@ class _TagLabel(pg.InfLineLabel):
 class _TagLine(pg.InfiniteLine):
     """A tag's line. Its label (``.label``, a _TagLabel; an unlabeled line has
     none) is its sibling, not its child, so the line carries it along: to its
-    parent (into and out of the plot), to its position, and hidden with it."""
+    parent (into and out of the plot), to its position, and hidden with it.
+    ``pen_alpha`` is its _tag_pen's alpha, kept for a colour edit."""
+
+    pen_alpha = _TAG_PEN_ALPHA
 
     def itemChange(self, change, value):
         ret = super().itemChange(change, value)
@@ -371,10 +379,13 @@ class _TagLine(pg.InfiniteLine):
         return ret
 
 
-def _tag_line(pos, angle: int, movable: bool, color, label) -> pg.InfiniteLine:
-    """A tag's line (_tag_pen), with a _TagLabel unless ``label`` is None (a line
-    without a label has NO ``.label`` attribute, like pyqtgraph's own)."""
-    line = _TagLine(pos=pos, angle=angle, movable=movable, pen=_tag_pen(color))
+def _tag_line(pos, angle: int, movable: bool, color, label,
+              alpha: int = _TAG_PEN_ALPHA) -> pg.InfiniteLine:
+    """A tag's line (_tag_pen at ``alpha``), with a _TagLabel unless ``label`` is
+    None (a line without a label has NO ``.label`` attribute, like pyqtgraph's
+    own)."""
+    line = _TagLine(pos=pos, angle=angle, movable=movable, pen=_tag_pen(color, alpha))
+    line.pen_alpha = alpha
     if label is not None:
         line.label = _TagLabel(line, label, color, vertical=angle == 90)
     return line
@@ -1097,6 +1108,7 @@ class ChartPanel(Panel):
         for mid in list(self._marker_lines):
             if mid not in current:
                 self.plot.removeItem(self._marker_lines.pop(mid)[0])
+                self._hl_base.pop(mid, None)      # a hovered item's base goes with it
         for mid, m in current.items():
             want = "region" if (m.kind == RECORDING and m.t_end is not None) else "line"
             entry = self._marker_lines.get(mid)
@@ -1108,6 +1120,7 @@ class ChartPanel(Panel):
                              is not None) != wl)):        # NO .label attribute)
                 self.plot.removeItem(entry[0])
                 self._marker_lines.pop(mid, None)
+                self._hl_base.pop(mid, None)
                 entry = None
             if want == "region":
                 self._sync_region(mid, m, entry)
@@ -1138,6 +1151,10 @@ class ChartPanel(Panel):
             self._style_marker(self._hl_mid, True)
 
     def _style_marker(self, mid: str, on: bool) -> None:
+        """``_hl_base`` keeps the hovered line's own (pen, z) to restore. Only a
+        materialized line has an entry: _sync_markers drops it with its item, else
+        a tag hidden while hovered kept a stale one, and its line, shown again and
+        recoloured, came back highlighted with nothing hovered."""
         entry = self._marker_lines.get(mid)
         if entry is None:
             return
@@ -1199,10 +1216,9 @@ class ChartPanel(Panel):
     def _sync_region(self, mid, m, entry):
         x0, x1 = self._x(m.t), self._x(m.t_end)
         if entry is None:
-            reg = pg.LinearRegionItem(
+            reg = pg.LinearRegionItem(              # its edges: a tag line's pen
                 values=[x0, x1], movable=is_movable(m),
-                brush=pg.mkBrush(255, 107, 107, 38),
-                pen=pg.mkPen(m.color, width=1, style=Qt.DashLine))
+                brush=pg.mkBrush(255, 107, 107, 38), pen=_tag_pen(m.color))
             reg.setZValue(-10)
             reg.sigRegionChangeFinished.connect(
                 lambda _=None, mid=mid: self._on_region_drag(mid))
@@ -2281,7 +2297,8 @@ class WaterfallPanel(Panel):
                     if item is not None:
                         self.plot.removeItem(item)
                     item = _tag_line(m.t, 0, is_movable(m),   # drag to retime the tag
-                                     m.color, m.label or "")
+                                     m.color, m.label or "",
+                                     alpha=_TAG_PEN_ALPHA_ON_IMAGE)
                     item.setZValue(11)            # over the opaque heatmap (_TAG_LINE_Z)
                     item.sigPositionChangeFinished.connect(
                         lambda _=None, mid=mid: self._on_marker_drag(mid))
@@ -2624,7 +2641,8 @@ class SpectrumWaterfallPanel(Panel):
                     if item is not None:
                         self.p_wf.removeItem(item)
                     item = _tag_line(m.t, 0, is_movable(m),   # drag to retime the tag
-                                     m.color, m.label or "")
+                                     m.color, m.label or "",
+                                     alpha=_TAG_PEN_ALPHA_ON_IMAGE)
                     item.setZValue(11)            # over the opaque heatmap (_TAG_LINE_Z)
                     item.sigPositionChangeFinished.connect(
                         lambda _=None, mid=mid: self._on_marker_drag(mid))
