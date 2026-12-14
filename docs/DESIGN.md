@@ -383,6 +383,22 @@ markers) — so dragging a marker never re-serialises a long run.
   `InfiniteLine`) against a single session clock, so they stay **synced across all
   graphs**. Tags are session/run metadata: saved with the layout, auto-appended to
   `log.md` (§10), and (later) jump-to points on the replay timeline.
+  A label lies along its line (top-down beside a chart's vertical line), on the
+  earlier-time side so the newest tag at the live edge is never clipped (the
+  later side within one label thickness of the earliest edge); a line off screen
+  shows no label. Tags closer on screen than a label is thick show one label, the
+  newest in-view tag's, as "label +N" with the whole group in its tooltip
+  (`ui/taglabels.py`, pure), the base cut with "…" to the plot so "+N" stays
+  visible. The grouping and the label sides are redone together per marker
+  re-sync, on a zoom or resize, and when a pan carries a line across a view edge
+  or the earliest-edge band; any other pan lays nothing out.
+  A tag line is context, not data: thin, faint and sparsely dashed, and on a
+  chart drawn behind the curves (a recording span's edges likewise) while every
+  label stays on top of them, so a label is its line's sibling in the ViewBox
+  rather than its child (`panels._TagLabel`); the hovered tag's line comes to
+  the front, opaque and solid. A waterfall keeps its lines over its opaque
+  heatmap, and opaque there (still thin and sparse): a faint line would blend
+  into the bright bands.
 
 ### 7.2 Historic plane: reimport, replay & the query interface (decided 2026-06-15)
 

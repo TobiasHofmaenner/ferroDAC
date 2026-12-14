@@ -42,6 +42,7 @@ from qtpy.QtWidgets import (
 
 import math
 import time
+from bisect import bisect_left, bisect_right
 
 import numpy as np
 import pyqtgraph as pg
@@ -54,6 +55,12 @@ from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
 from ._common import FLAG_COLOR, clock_text, color_for, fmt
+from .taglabels import (
+    cluster_labels,
+    cluster_suffix,
+    cluster_tooltip,
+    label_on_later_side,
+)
 from .widget import WIDGET_TYPES, Widget
 
 # antialias=False (pyqtgraph's own default): curve AA is SOFTWARE rasterization on
@@ -138,14 +145,49 @@ def _budget_markers(markers, plot, axis=0, cap=150) -> dict:
     return current
 
 
+# A tag line is context, not data (user request 2026-12-14: "behind the chart
+# lines, and maybe a little more decent"): thin, faint and sparsely dashed in the
+# tag's colour, and on a chart drawn BEHIND the curves; its label stays opaque and
+# on top of them (_TagLabel). 150/255 of #ffd54f on the #11151c plot background
+# still reads as a clear amber line; the hover highlight is opaque and solid. A
+# waterfall's line lies ON its heatmap (an opaque image it cannot go behind), where
+# a translucent line blends into the bright bands: opaque there, still thin and
+# sparse. A recording span's edges on a chart use the same pen as a tag line.
+_TAG_PEN_WIDTH = 1.0
+_TAG_PEN_ALPHA = 150             # of the tag colour's own alpha, /255 (~60 %)
+_TAG_PEN_ALPHA_ON_IMAGE = 255    # a waterfall's line, over the heatmap
+_TAG_DASH = (3.0, 4.0)           # dash, gap in px (Qt's DashLine is a dense 4, 2)
+# Z inside a ViewBox (pyqtgraph puts the curves at 0): a chart's tag lines lie
+# above recording regions (-10) and uncertainty bands (-20) and below the curves;
+# every tag label lies above curves, regions and lines (a waterfall keeps its lines
+# at 11, ABOVE the opaque heatmap at 0, which would otherwise hide them); the
+# hovered tag's line comes to 1000 and its label just above it. The legend is a
+# child of the ViewBox itself, so it stays above all of these.
+_TAG_LINE_Z = -5.0
+_TAG_LABEL_Z = 50.0
+_TAG_HL_LINE_Z = 1000.0
+_TAG_HL_LABEL_Z = 1001.0
+
+
+def _tag_pen(color, alpha: int = _TAG_PEN_ALPHA) -> QPen:
+    """A tag line's pen (see _TAG_PEN_WIDTH): the tag colour at ``alpha``
+    (_TAG_PEN_ALPHA on a chart, _TAG_PEN_ALPHA_ON_IMAGE on a waterfall), 1 px,
+    _TAG_DASH."""
+    c = pg.mkColor(color)
+    c.setAlpha(round(c.alpha() * alpha / 255))
+    pen = pg.mkPen(c, width=_TAG_PEN_WIDTH)
+    pen.setDashPattern(list(_TAG_DASH))
+    return pen
+
+
 def _recolor_line(line, color) -> bool:
     """Bring a materialized tag line (and its label) to the tag's current colour.
     The items are reused across re-syncs, so an edit of the colour must restyle
     them in place; returns True when something changed."""
-    want = QColor(color)
-    if line.pen.color() == want:
+    pen = _tag_pen(color, getattr(line, "pen_alpha", _TAG_PEN_ALPHA))
+    if line.pen.color() == pen.color():
         return False
-    line.setPen(pg.mkPen(color, width=1.2, style=Qt.PenStyle.DashLine))
+    line.setPen(pen)
     label = getattr(line, "label", None)
     if label is not None:
         label.setColor(color)
@@ -153,12 +195,314 @@ def _recolor_line(line, color) -> bool:
 
 
 def _recolor_region(reg, color) -> None:
-    """A recording region's boundary lines follow the tag's colour (the fill stays
-    the kind's tint)."""
-    want = QColor(color)
+    """A chart's recording region's boundary lines follow the tag's colour, in a
+    tag line's pen (_tag_pen; the fill stays the kind's tint)."""
+    pen = _tag_pen(color)
     for ln in getattr(reg, "lines", ()):
-        if ln.pen.color() != want:
-            ln.setPen(pg.mkPen(color, width=1, style=Qt.PenStyle.DashLine))
+        if ln.pen.color() != pen.color():
+            ln.setPen(pen)
+
+
+_TAG_LABEL_FILL = (10, 14, 19, 180)
+
+
+class _TagLabel(pg.InfLineLabel):
+    """A tag line's label (charts and waterfalls; geometry: ui/taglabels.py).
+
+    On a chart's vertical line the text runs TOP-DOWN along the line, starting
+    near the top of the plot; on a waterfall's horizontal line it lies along the
+    line, centred. Which side of its line it sits on is set by _TagLabels at each
+    layout (``present``), never per frame: the EARLIER-time side (left of a chart
+    line, below a waterfall line), so the newest tag at the live edge is never
+    clipped, or the later one within one label thickness of the view's earliest
+    edge (taglabels.label_on_later_side). Deciding it with the grouping keeps the
+    two consistent: a side flip on a pan could otherwise slide a label onto its
+    neighbour's.
+
+    ``base`` is the tag's own label, ``suffix`` the " +N" of the cluster it
+    represents, ``collapsed`` whether its label is hidden (a newer tag of its
+    cluster shows it, or the line is off screen). A label longer than the plot
+    has room for along the line is cut with "…" before the suffix, so a "+N"
+    always shows. The text is shown verbatim: pyqtgraph's own label
+    str.format()s it with the line's {value}, so a tag label holding braces
+    raised and broke the whole marker sync.
+
+    Unlike pyqtgraph's, the label does not stay a child of its line: Qt stacks a
+    child with its parent, and a chart draws its tag lines behind the curves
+    (_TAG_LINE_Z) while their labels must stay readable on top of them. Once the
+    line is in a plot the label is its SIBLING, in the line's parent (the
+    ViewBox's child group) at _TAG_LABEL_Z, placed in that parent's (= view)
+    coordinates from the view range (updatePosition); the line (_TagLine)
+    carries it along: into and out of the plot, to every new position (also a
+    re-sync's move with the line's signals blocked) and hidden with it. No extra
+    scene item per tag."""
+
+    def __init__(self, line, text: str, color, vertical: bool):
+        text = text or ""
+        self.base = text
+        self.suffix = ""
+        self.collapsed = False
+        self.later = False                       # on the later-time side of the line
+        self._room = None                        # px along the line for the text
+        self._vertical = vertical
+        self._shown = True                       # the explicit visibility last set
+        if vertical:
+            # angle -90: text runs top-down. In the text's own frame x points down
+            # the screen and y to the left, so anchor (0, 0) = the text starts at
+            # the label position (near the top) and lies LEFT of the line; (0, 1)
+            # = right of it. It runs from 98 % of the plot height to the bottom.
+            position, angle = 0.98, -90
+            self._sides = ((0.0, 0.0), (0.0, 1.0))
+        else:
+            # horizontal text, centred along the line: (0.5, 0) hangs below the
+            # line (earlier time: a waterfall's time grows upwards), (0.5, 1) above
+            position, angle = 0.5, 0
+            self._sides = ((0.5, 0.0), (0.5, 1.0))
+        self.room_fraction = position if vertical else 1.0
+        super().__init__(line, text=text, position=position,
+                         anchors=[self._sides[0], self._sides[0]], color=color,
+                         fill=_TAG_LABEL_FILL, angle=angle)
+        # pyqtgraph moves it on the line's signal and made it the line's child:
+        # the line drives it through _TagLine.itemChange instead, and moves it to
+        # its own parent as it is added to a plot (class doc)
+        line.sigPositionChanged.disconnect(self.valueChanged)
+        self.setZValue(_TAG_LABEL_Z)
+        self.follow_line()
+
+    def valueChanged(self):
+        if not self.isVisible():
+            return
+        self.setText(self.format)                # verbatim (setText skips a no-op)
+        self.updatePosition()
+
+    def updatePosition(self):
+        """At ``orthoPos`` of the view along the line, in the coordinates of the
+        parent it shares with the line (the view's). A hidden label is placed
+        when it is shown again."""
+        if not self.isVisible() or self.parentItem() is None:
+            return
+        vb = self.line.getViewBox()
+        if not isinstance(vb, pg.ViewBox):
+            return
+        (x0, x1), (y0, y1) = vb.viewRange()
+        at, f = self.line.pos(), self.orthoPos   # (value, 0) vertical, (0, value) not
+        self.setPos(QPointF(at.x(), y0 + f * (y1 - y0)) if self._vertical
+                    else QPointF(x0 + f * (x1 - x0), at.y()))
+        self.setAnchor(self.anchors[0])
+
+    def follow_line(self) -> None:
+        """Live in the line's parent; leave the scene when the line has none (it
+        was removed from its plot)."""
+        parent = self.line.parentItem()
+        if parent is None:
+            scene = self.scene()
+            if scene is not None:
+                scene.removeItem(self)           # also detaches it from its parent
+        elif parent is not self.parentItem():
+            self.setParentItem(parent)
+            self.updatePosition()
+
+    def apply_visible(self) -> None:
+        """Shown unless collapsed or its line is hidden."""
+        want = not self.collapsed and self.line.isVisible()
+        if want != self._shown:
+            self._shown = want
+            self.setVisible(want)
+
+    def thickness(self) -> float:
+        """The label's extent across its line, px (its text height incl. margins)."""
+        return float(self.textItem.boundingRect().height())
+
+    def set_base(self, text: str) -> None:
+        """The tag's label was edited; the layout that ends every re-sync shows it."""
+        self.base = text or ""
+
+    def _fitted(self) -> str:
+        """base + suffix, the base cut with "…" when the plot is too short for
+        both (the suffix must stay readable: it is the only sign of a cluster)."""
+        full = self.base + self.suffix
+        if self._room is None:
+            return full
+        fm = QFontMetricsF(self.textItem.font())
+        avail = self._room - 2.0 * self.textItem.document().documentMargin() - 2.0
+        if fm.horizontalAdvance(full) <= avail:
+            return full
+        base = fm.elidedText(self.base, Qt.TextElideMode.ElideRight,
+                             max(avail - fm.horizontalAdvance(self.suffix), 0.0))
+        return (base + self.suffix) if base else (self.suffix.strip() or base)
+
+    def _show_text(self, text: str) -> None:
+        if self.format != text:                  # setFormat relayouts the text
+            self.setFormat(text)
+
+    def collapse(self) -> None:
+        """Hide the label (a newer tag of its cluster shows it, or off screen)."""
+        if not self.collapsed:
+            self.collapsed = True
+            self.apply_visible()
+
+    def present(self, suffix: str, tip: str, later: bool = False,
+                room: float | None = None) -> None:
+        """Show the label as its cluster's representative, on the ``later`` side
+        of its line, fitted to ``room`` px along it; touches only what changed
+        (the text first, so a label being re-shown lays out once)."""
+        self.suffix = suffix
+        self._room = room
+        self._show_text(self._fitted())
+        if self.toolTip() != tip:
+            self.setToolTip(tip)
+        if later != self.later:
+            self.later = later
+            side = self._sides[1 if later else 0]
+            self.anchors = [side, side]
+            self.updatePosition()
+        if self.collapsed:
+            self.collapsed = False
+            self.apply_visible()
+
+
+class _TagLine(pg.InfiniteLine):
+    """A tag's line. Its label (``.label``, a _TagLabel; an unlabeled line has
+    none) is its sibling, not its child, so the line carries it along: to its
+    parent (into and out of the plot), to its position, and hidden with it.
+    ``pen_alpha`` is its _tag_pen's alpha, kept for a colour edit."""
+
+    pen_alpha = _TAG_PEN_ALPHA
+
+    def itemChange(self, change, value):
+        ret = super().itemChange(change, value)
+        label = getattr(self, "label", None)
+        if label is not None:
+            if change == self.GraphicsItemChange.ItemPositionHasChanged:
+                label.updatePosition()
+            elif change == self.GraphicsItemChange.ItemParentHasChanged:
+                label.follow_line()
+            elif change == self.GraphicsItemChange.ItemVisibleHasChanged:
+                label.apply_visible()
+        return ret
+
+
+def _tag_line(pos, angle: int, movable: bool, color, label,
+              alpha: int = _TAG_PEN_ALPHA) -> pg.InfiniteLine:
+    """A tag's line (_tag_pen at ``alpha``), with a _TagLabel unless ``label`` is
+    None (a line without a label has NO ``.label`` attribute, like pyqtgraph's
+    own)."""
+    line = _TagLine(pos=pos, angle=angle, movable=movable, pen=_tag_pen(color, alpha))
+    line.pen_alpha = alpha
+    if label is not None:
+        line.label = _TagLabel(line, label, color, vertical=angle == 90)
+    return line
+
+
+class _TagLabels:
+    """Collapses a panel's overlapping tag labels: tags closer on screen than a
+    label is thick show ONE label, the newest tag's, as "label +N", with every
+    tag of the cluster in its hover tooltip (ui/taglabels.py). All the lines stay
+    drawn; only the folded labels, and those of lines off screen, are hidden.
+
+    ``layout()`` runs at the end of every marker re-sync (the set, a label or a
+    colour changed, or the materialized window moved) and, throttled (120 ms,
+    start-if-idle, so a continuously changing view cannot starve it), when the
+    view changed in a way that changes the grouping or the labels:
+      * the time axis' SCALE (px per second: a zoom or a resize) moved > 1 %;
+      * the plot's size ACROSS the time axis changed (the room a label has along
+        its line, so where a long one is cut);
+      * a labelled line crossed the view's edges or the earliest-edge band in
+        which its label switches side (the layout caches the lines' sorted times
+        and bisects them per view change: O(log n)).
+    Any other pan, the live autorange scroll included, keeps every pixel
+    distance and every side as they were and lays nothing out. Only the labels
+    whose visibility, text, tooltip or side changes are touched."""
+
+    _TOL = 0.01          # relative scale change that re-lays the labels out
+    _INTERVAL_MS = 120
+
+    def __init__(self, panel, vb, axis: int, lines_fn):
+        self._vb = vb
+        self._axis = axis                    # 0 = X (charts), 1 = Y (waterfalls)
+        self._lines_fn = lines_fn            # () -> the materialized tag lines
+        self._scale = None                   # px per second at the last layout
+        self._across = None                  # px across the time axis, ditto
+        self._vals: list = []                # sorted labelled line times, ditto
+        self._band_s = 0.0                   # the side-switch band, seconds
+        self._bands = (0, 0, 0)              # _crossings() at the last layout
+        self.timer = QTimer(panel)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(self._INTERVAL_MS)
+        self.timer.timeout.connect(self.layout)
+        sig = vb.sigXRangeChanged if axis == 0 else vb.sigYRangeChanged
+        sig.connect(self._on_view_changed)
+        vb.sigResized.connect(self._on_view_changed)
+
+    def _view(self):
+        """(earliest, latest visible time, px per second, px across the time axis),
+        or None without geometry."""
+        try:
+            lo, hi = self._vb.viewRange()[self._axis]
+        except Exception:                    # noqa: BLE001 — no view yet
+            return None
+        w, h = float(self._vb.width()), float(self._vb.height())
+        ext, across = (w, h) if self._axis == 0 else (h, w)
+        if not hi > lo or ext <= 0:
+            return None
+        return float(lo), float(hi), ext / float(hi - lo), across
+
+    def _crossings(self, lo: float, hi: float) -> tuple:
+        """How many labelled lines lie before the view, before the end of the
+        earliest-edge band, and up to the view's latest edge."""
+        v = self._vals
+        return (bisect_left(v, lo), bisect_left(v, lo + self._band_s),
+                bisect_right(v, hi))
+
+    def _on_view_changed(self, *_a) -> None:
+        if self.timer.isActive():
+            return
+        view = self._view()
+        if view is None:
+            return
+        lo, hi, scale, across = view
+        last = self._scale
+        if (last is None or abs(scale - last) > self._TOL * last
+                or self._across is None or abs(across - self._across) > 0.5
+                or self._crossings(lo, hi) != self._bands):
+            self.timer.start()
+
+    def flush(self) -> None:
+        """Lay out now what the throttle timer still holds (an image export)."""
+        if self.timer.isActive():
+            self.timer.stop()
+            self.layout()
+
+    def layout(self) -> None:
+        lines = sorted((ln for ln in self._lines_fn()
+                        if isinstance(getattr(ln, "label", None), _TagLabel)),
+                       key=lambda ln: ln.value())
+        view = self._view()
+        self._vals = [float(ln.value()) for ln in lines]
+        self._scale = self._across = None
+        if view is None:                     # no geometry yet: every label as it is;
+            for ln in lines:                 # the first resize lays out
+                ln.label.present("", "", ln.label.later, None)
+            return
+        lo, hi, scale, across = view
+        self._scale, self._across = scale, across
+        size = max((ln.label.thickness() for ln in lines), default=0.0)
+        self._band_s = size / scale
+        self._bands = self._crossings(lo, hi)
+        if not lines:
+            return
+        pos = [(v - lo) * scale for v in self._vals]
+        groups = cluster_labels(pos, size, extent=(hi - lo) * scale)
+        shown = {g[-1] for g in groups}
+        for i, ln in enumerate(lines):       # folded, or the line is off screen
+            if i not in shown:
+                ln.label.collapse()
+        for group in groups:
+            i = group[-1]
+            rep = lines[i].label
+            members = [(self._vals[j], lines[j].label.base) for j in group]
+            rep.present(cluster_suffix(len(group)), cluster_tooltip(members),
+                        label_on_later_side(pos[i], size), across * rep.room_fraction)
 
 
 class _MarkerRewindow:
@@ -586,6 +930,10 @@ class ChartPanel(Panel):
             lambda *_a: self._marker_win_timer.start())
         self._rewindow = _MarkerRewindow(self, self._pi.vb, axis=0,
                                          timer=self._marker_win_timer)
+        # Tags closer on screen than a label is thick fold into one "label +N"
+        # (_TagLabels: re-laid out per re-sync and on a zoom/resize, not on a pan).
+        self._tag_labels = _TagLabels(self, self.plot.getViewBox(), axis=0,
+                                      lines_fn=self._tag_line_items)
         # Live curve redraws: appends always happen at drain rate (cheap), but each
         # redraw setData's the FULL buffer per touched curve (log remap + isfinite +
         # peak downsample over up to 120k points). feed() draws at once (per value)
@@ -763,6 +1111,7 @@ class ChartPanel(Panel):
         for mid in list(self._marker_lines):
             if mid not in current:
                 self.plot.removeItem(self._marker_lines.pop(mid)[0])
+                self._hl_base.pop(mid, None)      # a hovered item's base goes with it
         for mid, m in current.items():
             want = "region" if (m.kind == RECORDING and m.t_end is not None) else "line"
             entry = self._marker_lines.get(mid)
@@ -774,6 +1123,7 @@ class ChartPanel(Panel):
                              is not None) != wl)):        # NO .label attribute)
                 self.plot.removeItem(entry[0])
                 self._marker_lines.pop(mid, None)
+                self._hl_base.pop(mid, None)
                 entry = None
             if want == "region":
                 self._sync_region(mid, m, entry)
@@ -783,13 +1133,19 @@ class ChartPanel(Panel):
         if hl in current:                         # the hovered tag was (re)materialized
             self._style_marker(hl, True)
         self._rewindow.mark()                     # the span these were windowed to
+        self._tag_labels.layout()                 # fold labels that would overlap
+
+    def _tag_line_items(self) -> list:
+        """The materialized tag LINES (not recording regions), for _TagLabels."""
+        return [item for item, kind in self._marker_lines.values() if kind == "line"]
 
     # -- hover highlight: the Events list card under the pointer ---------------
     _HL_WIDTH = 3.0
 
     def _set_marker_highlight(self, mid: str) -> None:
-        """Thicken the hovered tag's line (solid, on top) and restore the previous
-        one. Only a materialized item can be styled; an off-window tag stays as is."""
+        """Thicken the hovered tag's line (opaque, solid, on top of the curves, its
+        label above it) and restore the previous one. Only a materialized item can
+        be styled; an off-window tag stays as is."""
         prev = getattr(self, "_hl_mid", "")
         if prev and prev != mid:
             self._style_marker(prev, False)
@@ -798,6 +1154,10 @@ class ChartPanel(Panel):
             self._style_marker(self._hl_mid, True)
 
     def _style_marker(self, mid: str, on: bool) -> None:
+        """``_hl_base`` keeps the hovered line's own (pen, z) to restore. Only a
+        materialized line has an entry: _sync_markers drops it with its item, else
+        a tag hidden while hovered kept a stale one, and its line, shown again and
+        recoloured, came back highlighted with nothing hovered."""
         entry = self._marker_lines.get(mid)
         if entry is None:
             return
@@ -805,25 +1165,29 @@ class ChartPanel(Panel):
         if kind == "line":
             base = self._hl_base.setdefault(mid, (item.pen, item.zValue()))
             if on:
-                item.setPen(pg.mkPen(base[0].color(), width=self._HL_WIDTH,
+                color = QColor(base[0].color())
+                color.setAlpha(255)                  # the faint base pen, opaque
+                item.setPen(pg.mkPen(color, width=self._HL_WIDTH,
                                      style=Qt.PenStyle.SolidLine))
-                item.setZValue(1000)
+                item.setZValue(_TAG_HL_LINE_Z)
             else:
                 item.setPen(base[0])
                 item.setZValue(base[1])
                 self._hl_base.pop(mid, None)
+            label = getattr(item, "label", None)     # its own item (_TagLabel)
+            if label is not None:
+                label.setZValue(_TAG_HL_LABEL_Z if on else _TAG_LABEL_Z)
         else:
             item.setBrush(pg.mkBrush(255, 107, 107, 90 if on else 38))
 
     def _sync_line(self, mid, m, entry, want_label=True):
         x = self._x(m.t)
         if entry is None:
-            line = pg.InfiniteLine(
-                pos=x, angle=90, movable=is_movable(m),
-                pen=pg.mkPen(m.color, width=1.2, style=Qt.DashLine),
-                label=m.label if want_label else None,
-                labelOpts={"position": 0.92, "color": m.color,
-                           "fill": (10, 14, 19, 180)})
+            # the label runs top-down along the line (_TagLabel); _TagLabels folds
+            # the ones that would overlap into "label +N" after the re-sync
+            line = _tag_line(x, 90, is_movable(m), m.color,
+                             m.label if want_label else None)
+            line.setZValue(_TAG_LINE_Z)      # behind the curves, its label on top
             line.sigPositionChangeFinished.connect(
                 lambda _=None, mid=mid: self._on_marker_drag(mid))
             # ignoreBounds: a tag is an annotation, not data — keep it out of "A"
@@ -836,18 +1200,18 @@ class ChartPanel(Panel):
                 line.blockSignals(True)
                 line.setValue(x)
                 line.blockSignals(False)
-            try:
-                if line.label.format != m.label:   # setFormat relayouts the label
-                    line.label.setFormat(m.label)  # TextItem even when unchanged —
-            except Exception:                      # per item, per re-sync (watchdog:
-                pass                               # 2.5 s across ~150 items × charts)
+            label = getattr(line, "label", None)   # an unlabeled line has none
+            if label is not None:                  # a no-op edit is skipped: setFormat
+                label.set_base(m.label)            # relayouts even unchanged text, per
+            #                                        item per re-sync (watchdog: 2.5 s
+            #                                        across ~150 items × charts)
             if mid in self._hl_base:               # hovered: restyle the base, keep the
                 base_pen, base_z = self._hl_base[mid]     # highlight on top
-                if base_pen.color() != QColor(m.color):
-                    self._hl_base[mid] = (pg.mkPen(m.color, width=1.2,
-                                                   style=Qt.PenStyle.DashLine), base_z)
-                    if line.label is not None:
-                        line.label.setColor(m.color)
+                pen = _tag_pen(m.color)
+                if base_pen.color() != pen.color():
+                    self._hl_base[mid] = (pen, base_z)
+                    if label is not None:
+                        label.setColor(m.color)
                     self._style_marker(mid, True)
             else:
                 _recolor_line(line, m.color)
@@ -855,10 +1219,9 @@ class ChartPanel(Panel):
     def _sync_region(self, mid, m, entry):
         x0, x1 = self._x(m.t), self._x(m.t_end)
         if entry is None:
-            reg = pg.LinearRegionItem(
+            reg = pg.LinearRegionItem(              # its edges: a tag line's pen
                 values=[x0, x1], movable=is_movable(m),
-                brush=pg.mkBrush(255, 107, 107, 38),
-                pen=pg.mkPen(m.color, width=1, style=Qt.DashLine))
+                brush=pg.mkBrush(255, 107, 107, 38), pen=_tag_pen(m.color))
             reg.setZValue(-10)
             reg.sigRegionChangeFinished.connect(
                 lambda _=None, mid=mid: self._on_region_drag(mid))
@@ -1251,6 +1614,7 @@ class ChartPanel(Panel):
         if self._flush_timer.isActive():
             self._flush_timer.stop()
             self._flush_dirty_curves()
+        self._tag_labels.flush()
 
     def _flush_dirty_curves(self):
         for key in self._dirty_curves:
@@ -1796,6 +2160,9 @@ class WaterfallPanel(Panel):
         # re-window the markers when a parked view leaves their span (see
         # _MarkerRewindow; own timer — ChartFeed.reconcile syncs waterfalls directly)
         self._rewindow = _MarkerRewindow(self, self.plot.getViewBox(), axis=1)
+        # tags closer in time than a label is tall fold into one "label +N"
+        self._tag_labels = _TagLabels(self, self.plot.getViewBox(), axis=1,
+                                      lines_fn=self._tag_line_items)
         self.on_add_tag = None                # callback(t): the app's tag dialog at t
         self._menu_t = None                   # data time (y) of the last right-click
         self._tag_menu = _TagMenuEntry(self, self.plot.getViewBox(), axis=1)
@@ -1899,6 +2266,7 @@ class WaterfallPanel(Panel):
         if t is not None and t.isActive():
             t.stop()
             self._do_render()
+        self._tag_labels.flush()
 
     def feed(self, batch):
         # EVERY complete scan in the batch (a replay batch carries many) — not
@@ -1986,12 +2354,10 @@ class WaterfallPanel(Panel):
                 if not isinstance(item, pg.InfiniteLine):
                     if item is not None:
                         self.plot.removeItem(item)
-                    item = pg.InfiniteLine(
-                        angle=0, movable=is_movable(m),        # drag to retime the tag
-                        pen=pg.mkPen(m.color, width=1.2, style=Qt.DashLine),
-                        label=m.label, labelOpts={"color": m.color,
-                                                  "fill": (10, 14, 19, 180)})
-                    item.setZValue(11)
+                    item = _tag_line(m.t, 0, is_movable(m),   # drag to retime the tag
+                                     m.color, m.label or "",
+                                     alpha=_TAG_PEN_ALPHA_ON_IMAGE)
+                    item.setZValue(11)            # over the opaque heatmap (_TAG_LINE_Z)
                     item.sigPositionChangeFinished.connect(
                         lambda _=None, mid=mid: self._on_marker_drag(mid))
                     self.plot.addItem(item, ignoreBounds=True)   # annotation, not data
@@ -2000,8 +2366,15 @@ class WaterfallPanel(Panel):
                     item.blockSignals(True)
                     item.setPos(m.t)
                     item.blockSignals(False)
+                item.label.set_base(m.label or "")    # an edited label lands in place
                 _recolor_line(item, m.color)      # an edited colour lands in place
         self._rewindow.mark()                     # the span these were windowed to
+        self._tag_labels.layout()                 # fold labels that would overlap
+
+    def _tag_line_items(self) -> list:
+        """The materialized tag LINES (not recording regions), for _TagLabels."""
+        return [it for it in self._marker_lines.values()
+                if isinstance(it, pg.InfiniteLine)]
 
     def _on_marker_drag(self, mid):
         item = self._marker_lines.get(mid)
@@ -2094,6 +2467,9 @@ class SpectrumWaterfallPanel(Panel):
         # re-window the markers when a parked view leaves their span (see
         # _MarkerRewindow; own timer — ChartFeed.reconcile syncs waterfalls directly)
         self._rewindow = _MarkerRewindow(self, self.p_wf.getViewBox(), axis=1)
+        # tags closer in time than a label is tall fold into one "label +N"
+        self._tag_labels = _TagLabels(self, self.p_wf.getViewBox(), axis=1,
+                                      lines_fn=self._tag_line_items)
         self.on_add_tag = None                # callback(t): the app's tag dialog at t
         self._menu_t = None                   # data time (y) of the last right-click
         self._tag_menu = _TagMenuEntry(self, self.p_wf.getViewBox(), axis=1)
@@ -2219,6 +2595,7 @@ class SpectrumWaterfallPanel(Panel):
         if t is not None and t.isActive():
             t.stop()
             self._do_render_wf()
+        self._tag_labels.flush()
 
     def feed(self, batch):
         show = None
@@ -2321,12 +2698,10 @@ class SpectrumWaterfallPanel(Panel):
                 if not isinstance(item, pg.InfiniteLine):
                     if item is not None:
                         self.p_wf.removeItem(item)
-                    item = pg.InfiniteLine(
-                        angle=0, movable=is_movable(m),        # drag to retime the tag
-                        pen=pg.mkPen(m.color, width=1.2, style=Qt.DashLine),
-                        label=m.label, labelOpts={"color": m.color,
-                                                  "fill": (10, 14, 19, 180)})
-                    item.setZValue(11)
+                    item = _tag_line(m.t, 0, is_movable(m),   # drag to retime the tag
+                                     m.color, m.label or "",
+                                     alpha=_TAG_PEN_ALPHA_ON_IMAGE)
+                    item.setZValue(11)            # over the opaque heatmap (_TAG_LINE_Z)
                     item.sigPositionChangeFinished.connect(
                         lambda _=None, mid=mid: self._on_marker_drag(mid))
                     self.p_wf.addItem(item, ignoreBounds=True)    # annotation, not data
@@ -2335,8 +2710,15 @@ class SpectrumWaterfallPanel(Panel):
                     item.blockSignals(True)
                     item.setPos(m.t)
                     item.blockSignals(False)
+                item.label.set_base(m.label or "")    # an edited label lands in place
                 _recolor_line(item, m.color)      # an edited colour lands in place
         self._rewindow.mark()                     # the span these were windowed to
+        self._tag_labels.layout()                 # fold labels that would overlap
+
+    def _tag_line_items(self) -> list:
+        """The materialized tag LINES (not recording regions), for _TagLabels."""
+        return [it for it in self._marker_lines.values()
+                if isinstance(it, pg.InfiniteLine)]
 
     def _on_marker_drag(self, mid):
         item = self._marker_lines.get(mid)
