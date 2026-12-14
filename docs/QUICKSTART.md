@@ -61,6 +61,13 @@ another program holds open.
 The chart shows live data immediately. The whole session (devices, panels,
 routes) is restored when you start the app again.
 
+A channel without a value right now shows *----* on a 7-seg display. When the
+instrument says why (a TPG 256 A gauge below or above its measuring range, or
+switched off), the display, gauge, bars and the channel's card in **Sources** show
+the reason instead: *Underrange*, *Overrange*, *Sensor off*, *Sensor error*,
+*No sensor* or *Ident error*. A chart shows a gap either way, and nothing is
+recorded for that moment.
+
 **Naming channels.** A device names its channels the way its driver does
 (*Pirani*, *ch1*). To show your own name, click the **⚙** on the channel's card in
 **Sources** and type it. The name belongs to the project (everyone on the project

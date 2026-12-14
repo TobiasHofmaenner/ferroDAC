@@ -18,6 +18,7 @@ from winserial_fake import access_denied
 
 import ferrodac.devices.tpg256a as mod
 from ferrodac.core import serial_arbiter
+from ferrodac.core import reading as rd
 from ferrodac.core.device import Status
 from ferrodac.core.serial_arbiter import PORTS_IN_USE, SERIAL_LOCK, is_claimed, try_claim
 from ferrodac.core.serial_connect import PortBusy
@@ -171,13 +172,37 @@ def test_read_returns_value_for_status_0(tpg):
     assert tpg.fake.sent[-2:] == ["PR1", "PR5"]
 
 
-@pytest.mark.parametrize("status", [1, 2, 3, 4, 5, 6])
-def test_read_maps_nonzero_status_to_nan_with_status(tpg, status):
+@pytest.mark.parametrize("status, code, text", [
+    (1, rd.STATUS_UNDERRANGE, "Underrange"), (2, rd.STATUS_OVERRANGE, "Overrange"),
+    (3, rd.STATUS_SENSOR_ERROR, "Sensor error"), (4, rd.STATUS_SENSOR_OFF, "Sensor off"),
+    (5, rd.STATUS_NO_SENSOR, "No sensor"), (6, rd.STATUS_IDENT_ERROR, "Ident error"),
+])
+def test_read_maps_the_gauge_status_to_the_named_condition(tpg, status, code, text):
+    # PRx status (manual p.87) -> the shared vocabulary; never 1, which is a failed read
     dev = _device(tpg)
     tpg.resp.readings[1] = (status, 1.0e-10)
     value, got = dev._read(_src(dev, "ch1"))
-    assert math.isnan(value) and got == status
+    assert math.isnan(value) and got == code and rd.status_text(got) == text
     assert dev._link is not None                      # a status is not a link fault
+
+
+def test_an_underrange_gauge_reads_underrange_not_a_failed_read(tpg):
+    # the field case: a 5th gauge below its measuring range answers "1,0.0000E+00"
+    dev = _device(tpg)
+    tpg.resp.readings[5] = (1, 0.0)
+    value, status = dev._read(_src(dev, "ch5"))
+    assert math.isnan(value) and status == rd.STATUS_UNDERRANGE != rd.STATUS_FAILED
+    assert rd.status_text(status) == "Underrange"
+    tpg.resp.readings[5] = (0, 2.5e-10)               # back in range: a value again
+    assert dev._read(_src(dev, "ch5")) == (2.5e-10, 0)
+
+
+def test_a_status_the_manual_does_not_list_is_invalid_not_a_condition(tpg):
+    dev = _device(tpg)
+    tpg.resp.readings[1] = (9, 1.0e-10)
+    value, status = dev._read(_src(dev, "ch1"))
+    assert math.isnan(value) and status == rd.STATUS_INVALID
+    assert rd.status_text(status) == "" and dev._link is not None
 
 
 def test_read_retries_a_transient_nak(tpg):
@@ -215,7 +240,8 @@ def test_three_failures_drop_link_and_reopen_is_throttled(tpg):
     opens = len(tpg.port.opens)
     tpg.resp.fail_next("PR1", 3)
     value, status = dev._read(ch1)
-    assert math.isnan(value) and status == 1
+    assert math.isnan(value) and status == rd.STATUS_FAILED == 1   # no reason: a failed read
+    assert rd.status_text(status) == ""
     assert dev._link is None and not tpg.fake.is_open  # link dropped and closed
     assert "PR1 failed after 3" in dev._last_error
 

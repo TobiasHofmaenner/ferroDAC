@@ -21,6 +21,7 @@ import time
 from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import ACKNOWLEDGE, CHOICE, CONFIRM
 from ..core.media import MediaError
+from ..core.reading import status_text
 from ..core.sinkvalue import SinkValueError
 from ..core.tag import REF_DIMS, SAMPLE_KIND, SEVERITIES, marker_to_dict
 from .tasks import GuiTimeout
@@ -106,6 +107,15 @@ def _reading_value(dtype: str, reading):
         # (a raw NaN would 500 the whole response) — a non-finite reading reads as null.
         return v if math.isfinite(v) else None
     return {"type": dtype or "unknown"}          # trace / image / action / unknown
+
+
+def _reading_status(reading):
+    """A reading's status as a JSON int (a numpy int isn't JSON-able); None before
+    the first reading, or for a status a driver returned that is not an integer."""
+    try:
+        return int(reading.status) if reading is not None else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 def _active_project(app):
@@ -1131,9 +1141,11 @@ def build_control_surface(app) -> ControlSurface:
 
     def _source_entry(key, sp, latest):
         r = latest.get(key)
+        status = _reading_status(r)
         return {"key": key, "name": sp.name, "unit": sp.unit, "dtype": sp.dtype,
                 "value": _reading_value(sp.dtype, r),
-                "t": (r.t if r is not None else None)}
+                "t": (r.t if r is not None else None),
+                "status": status, "status_text": status_text(status)}
 
     def _source_read(p):
         latest = _latest_readings()
@@ -1152,7 +1164,12 @@ def build_control_surface(app) -> ControlSurface:
                         "Omit 'key' for every scalar source's value; a trace/image "
                         "source returns a {'type': dtype} descriptor, not the raw payload.",
             params={"key": {"type": "string"}},
-            returns="{key,name,unit,dtype,value,t} — or a list when 'key' is omitted")
+            returns="{key,name,unit,dtype,value,t,status,status_text} — or a list when "
+                    "'key' is omitted. status: the reading's int status (0 = a "
+                    "measurement; anything else means no value; null before the first "
+                    "reading); status_text: the condition the instrument reports "
+                    "('Underrange', 'Overrange', 'Sensor off', 'Sensor error', "
+                    "'No sensor', 'Ident error'), '' otherwise")
 
     # -- layout routing ------------------------------------------------------
     def _set_route(p, on):

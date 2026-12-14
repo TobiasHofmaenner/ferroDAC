@@ -27,6 +27,9 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
 from ..core.base import BaseDevice
+from ..core.reading import (STATUS_FAILED, STATUS_IDENT_ERROR, STATUS_INVALID,
+                            STATUS_NO_SENSOR, STATUS_OK, STATUS_OVERRANGE,
+                            STATUS_SENSOR_ERROR, STATUS_SENSOR_OFF, STATUS_UNDERRANGE)
 from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
                                    probe_claimed)
 from ..core.serial_connect import TruncatedLine, port_busy, read_line
@@ -71,6 +74,14 @@ GAUGE_TYPES = {
 }
 # Gauge families whose emission can actually be switched on/off (SEN).
 SWITCHABLE = ("IKR", "PKR", "PBR", "IMR")
+
+# PRx reply status (manual BG 805 186 BE p.87) -> the shared Reading.status
+# vocabulary, so a display can say "Underrange" instead of a blank. 0 (a
+# measurement) maps to itself; a status this table lacks is STATUS_INVALID.
+PR_STATUS = {
+    1: STATUS_UNDERRANGE, 2: STATUS_OVERRANGE, 3: STATUS_SENSOR_ERROR,
+    4: STATUS_SENSOR_OFF, 5: STATUS_NO_SENSOR, 6: STATUS_IDENT_ERROR,
+}
 
 
 class ProtocolError(Exception):
@@ -426,19 +437,20 @@ class TPG256ADevice(BaseDevice):
         channel = int(source.id[2:])
         with self._io_lock:
             if not self._ensure_link():
-                return math.nan, 1
+                return math.nan, STATUS_FAILED
             try:
                 status, value = self._link.read_pressure(channel)
             except Exception as exc:
                 self._drop_link(str(exc))
-                return math.nan, 1
+                return math.nan, STATUS_FAILED
             if self._link_error is not None:    # the link works again: clear its error
                 if self._last_error == self._link_error:
                     self._last_error = None
                 self._link_error = None
         if status == 0:
-            return value, 0
-        return math.nan, status          # underrange/overrange/off/no-sensor
+            return value, STATUS_OK
+        # the gauge answered but has no value: say why (underrange, sensor off, …)
+        return math.nan, PR_STATUS.get(status, STATUS_INVALID)
 
     def _write(self, sink: Sink, value) -> None:
         channel = int(sink.id[3:])
