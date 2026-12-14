@@ -1,8 +1,12 @@
 """Ferrovac LSA3.1 ion-pump controller driver: the dependency-free LSA31
 controller plus the BaseDevice wrapper, exercised against a fake serial port
 that emulates the instrument's line protocol (115200/LF) — no hardware.
-Protocol reference: SWFWLSA3.1 docs/programming-manual.md rev A."""
+Protocol reference: SWFWLSA3.1 docs/programming-manual.md rev A; the fake follows
+firmware v0.12.0 (lib/core/protocol.cpp, src/main.cpp)."""
+import inspect
 import math
+import re
+import struct
 
 import pytest
 
@@ -23,23 +27,57 @@ from ferrodac.devices.lsa31 import (  # noqa: E402
 
 IDN = "Ferrovac,LSA3.1,LSA31-000042,0.7.0"
 
+# The current-calibration part of the record (CAL? order, up to hv_gain): a commissioned
+# unit's, and what calDefaults loads for a blank/corrupt record or CAL:DEF.
+COMMISSIONED = dict(offset=8123, sens=1.23456e-10, n=11, rmse=2.1e-12, r2=0.999998,
+                    sens_se=3.4e-15, offset_se=0.8, lo=-1e-6, hi=1e-4, hv_gain=17.6,
+                    date="2026-06-30", ref="K6221:SN4512345", pump_ref="")
+DEFAULTS = dict(offset=0, sens=1.0, n=0, rmse=0.0, r2=0.0, sens_se=0.0, offset_se=0.0,
+                lo=0.0, hi=0.0, hv_gain=17.6, date="", ref="", pump_ref="")
+_STATS = ("rmse", "r2", "sens_se", "offset_se", "lo", "hi", "hv_gain")
+# strtod's accepted prefix (protocol.cpp parses numbers with strtod / strtol)
+_STRTOD = re.compile(r"\s*[+-]?(?:nan|inf(?:inity)?|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)",
+                     re.IGNORECASE)
+
+
+def _f32(v: float) -> float:
+    """``v`` as the firmware's ``float`` holds it."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", v))[0]
+    except OverflowError:
+        return math.copysign(math.inf, v)
+
 
 class FakeSerial:
-    """Minimal LSA3.1 emulator: answers the commands the driver uses, one line
-    in → one line out (manual §4.1), LF-terminated."""
+    """Minimal LSA3.1 emulator after firmware v0.12.0: answers the commands the driver
+    uses, one line in → one line out (manual §4.1), LF-terminated. Lines are assembled
+    in the rear UART's 24-byte buffer as src/main.cpp does: past 23 characters the
+    buffer is dropped and reading goes on, so an over-long line's TAIL runs as a
+    command of its own. Settings live in RAM (``state``, ``cal``) until CAL:STOR
+    copies the whole record into ``eeprom``."""
+
+    LINE_CAP = 24                              # g_uartBuf (one byte is the NUL)
 
     def __init__(self, *a, idn=IDN, **k):
         self.state = {
-            "outp": 0, "sens": float("nan"), "filt": 4,
+            "outp": 0, "sens": 0.0, "filt": 4,  # pump_sens 0 = no pump paired (calDefaults)
             "curr": 8.9e-8, "hv": 5.002e3, "temp": 22.8, "vbat": 7.91,
             "status": 0x00, "refuse_outp": False,
         }
+        self.cal = dict(COMMISSIONED)          # RAM calibration record (a commissioned unit)
+        self.eeprom = None                     # the record as of the last CAL:STOR
+        self.tst = 0                           # *TST? answer
+        self.after_store = None                # hook run by CAL:STOR
+        self.after_set = None                  # hook run by a CONF:* set (read-back tests)
+        self.garble = None                     # line -> the line the firmware receives
         self._idn = idn
         self._out = b""
+        self._line = ""                        # the firmware's line-assembly buffer
         self.meas_count = 0                    # MEAS? transactions (cache test)
         self.is_open = True
         self.idn_fail = 0                      # first N *IDN? return ERR (first-connect #9)
         self.commands = []                     # every line the host sent (for asserts)
+        self.parsed = []                       # every line the firmware parsed
 
     # -- pyserial surface the controller touches --
     def reset_input_buffer(self):
@@ -52,8 +90,17 @@ class FakeSerial:
         self.is_open = False
 
     def write(self, data: bytes):
-        line = data.decode().strip()
-        self._out += (self._respond(line) + "\n").encode()
+        text = data.decode()
+        self.commands.append(text.strip())
+        for ch in text:                        # main.cpp pump(): one char at a time
+            if ch in "\r\n":
+                if self._line:
+                    line, self._line = self._line, ""
+                    self._out += (self._respond(line) + "\n").encode()
+            elif len(self._line) < self.LINE_CAP - 1:
+                self._line += ch
+            else:
+                self._line = ""                # overflow: drop, keep reading
         return len(data)
 
     def read_until(self, term):
@@ -62,10 +109,22 @@ class FakeSerial:
 
     # -- the instrument --
     def _num(self, v):
-        return f"{v:.5e}" if not math.isnan(v) else "nan"
+        return f"{_f32(v):.5e}" if not math.isnan(v) else "nan"   # fmtNum
+
+    def _cal_line(self) -> str:
+        c, s = self.cal, self.state
+        fields = [f"ch=curr;offset={c['offset']}", f"sens={self._num(c['sens'])}",
+                  f"n={c['n']}", *(f"{k}={self._num(c[k])}" for k in _STATS),
+                  f"pump_sens={self._num(s['sens'])}", f"date={c['date']}",
+                  f"ref={c['ref']}", f"pump_ref={c['pump_ref']}", f"filt={s['filt']}",
+                  "ver=2"]
+        return ";".join(fields)[:255]
 
     def _respond(self, line: str) -> str:
-        self.commands.append(line)
+        line = line.strip()
+        if self.garble:
+            line = self.garble(line)
+        self.parsed.append(line)
         cmd = line.upper()
         s = self.state
         if cmd == "*IDN?":
@@ -78,7 +137,7 @@ class FakeSerial:
         if cmd == "MEAS?":
             self.meas_count += 1
             status = s["status"] | (ST_HV_ON if s["outp"] else 0)
-            pres = s["curr"] * s["sens"] if not math.isnan(s["sens"]) else float("nan")
+            pres = s["curr"] * s["sens"] if s["sens"] > 0 else float("nan")
             return (f"{self._num(s['curr'])},{self._num(pres)},"
                     f"{self._num(s['hv'])},{self._num(s['temp'])},"
                     f"{self._num(s['vbat'])},0x{status:02x}")
@@ -90,7 +149,12 @@ class FakeSerial:
         if cmd == "OUTP?":
             return str(s["outp"])
         if cmd.startswith("CONF:PUMP:SENS "):
-            s["sens"] = float(line.split(" ", 1)[1])
+            m = _STRTOD.match(line[len("CONF:PUMP:SENS "):])
+            if not m:                              # only a non-number is refused
+                return 'ERR,3,"parameter out of range"'
+            s["sens"] = _f32(float(m.group(0)))
+            if self.after_set:
+                self.after_set()
             return "OK"
         if cmd == "CONF:PUMP:SENS?":
             return self._num(s["sens"])
@@ -99,11 +163,22 @@ class FakeSerial:
             if not 1 <= n <= 16:
                 return 'ERR,3,"Parameter out of range"'
             s["filt"] = n
+            if self.after_set:
+                self.after_set()
             return "OK"
         if cmd == "CONF:FILT?":
             return str(s["filt"])
         if cmd == "SYST:ERR?":
             return '0,"No error"'
+        if cmd == "CAL?":
+            return self._cal_line()
+        if cmd == "CAL:STOR":                      # Board::commit: the whole RAM record
+            self.eeprom = {**self.cal, "pump_sens": s["sens"], "filt": s["filt"]}
+            if self.after_store:
+                self.after_store()
+            return "OK"
+        if cmd == "*TST?":
+            return str(self.tst)
         return 'ERR,1,"Unknown command"'
 
 
@@ -155,6 +230,121 @@ def test_sensitivity_makes_pressure_live(fake):
         lsa.set_sensitivity(2.7e4)
         m = lsa.meas()
         assert m.pressure == pytest.approx(8.9e-8 * 2.7e4)
+
+
+# -- command line length (firmware v0.12.0: 24-byte rear-UART line buffer) ------------- #
+
+def test_the_fake_runs_an_over_long_lines_tail_like_the_firmware(fake):
+    """The field failure (fw 0.12.0, rear UART): the 27-character line the driver used
+    to send lost its head in the line buffer and its tail ran as a command."""
+    fake.write(b"CONF:PUMP:SENS 1.763000e-02\n")
+    assert fake.parsed == ["-02"]
+    assert fake.read_until(b"\n") == b'ERR,1,"Unknown command"\n'
+    assert fake.state["sens"] == 0.0
+
+
+def test_an_over_long_line_is_refused_before_it_is_written(fake):
+    with LSA31("/dev/ttyACM0") as lsa:
+        with pytest.raises(LSA31Error, match="at most 23"):
+            lsa.command("CONF:PUMP:SENS 1.763000e-02")
+    assert fake.commands == []
+
+
+def test_every_command_the_driver_sends_fits_the_line_buffer(fake):
+    """Every controller method that talks to the instrument, the sensitivity over a
+    wide range of magnitudes, against the 23-character limit; and every line reached
+    the firmware whole (none was cut by its buffer)."""
+    calls = {
+        "idn": (), "clear_status": (), "error": (), "meas": (), "output": (False,),
+        "get_output": (), "self_test": (), "set_sensitivity": (0.01763,),
+        "get_sensitivity": (), "set_filter": (16,), "get_filter": (), "cal_record": (),
+        "store": (), "apply_sensitivity": (1.234e-6,), "apply_filter": (2,),
+        "persist_sensitivity": (1.2e-5,), "persist_filter": (1,),
+    }
+    transport = {"open", "close", "query", "command"}   # framing only: no line of their own
+    methods = {n for n, _ in inspect.getmembers(LSA31, inspect.isfunction)
+               if not n.startswith("_")} - transport
+    assert methods == set(calls)                        # a new method needs a row here
+    with LSA31("/dev/ttyACM0") as lsa:
+        for name, args in calls.items():
+            getattr(lsa, name)(*args)
+        for exp in range(-12, 13):
+            for mant in (1.0, 1.234, 1.763, 9.9994):
+                v = mant * 10.0 ** exp
+                if not mod.SENS_MIN <= v <= mod.SENS_MAX:
+                    with pytest.raises(LSA31Error, match="out of range"):
+                        lsa.set_sensitivity(v)
+                    continue
+                lsa.set_sensitivity(v)                  # every value in range fits
+                assert fake.state["sens"] == pytest.approx(v, rel=5e-4)
+    assert max(len(c) for c in fake.commands) <= mod.MAX_LINE == FakeSerial.LINE_CAP - 1
+    assert fake.parsed == fake.commands                 # nothing was split by the buffer
+
+
+@pytest.mark.parametrize("value, text", [
+    (0.01763, "0.01763"), (1.763e-2, "0.01763"), (0.0176349, "0.01763"),
+    (1.2e-5, "1.2e-5"), (1.763e-4, "1.763e-4"), (2.7e4, "27000"), (1e6, "1e6"),
+    (1e-6, "1e-6"), (1.234e-6, "1.234e-6"), (999949, "999900"), (5, "5"),
+])
+def test_sensitivity_is_sent_compactly(value, text):
+    assert mod._sens_arg(value) == text
+    assert len("CONF:PUMP:SENS " + text) <= mod.MAX_LINE
+
+
+@pytest.mark.parametrize("value, match", [
+    (0.0, "finite number > 0"), (-0.01763, "finite number > 0"),
+    (float("nan"), "finite number > 0"), (float("inf"), "finite number > 0"),
+    (1.234e-10, "out of range"), (1.234e100, "out of range"),
+    # short forms the firmware's 32-bit float turns into inf / 0
+    (1e39, "out of range"), (1.763e42, "out of range"), (1.76e-42, "out of range"),
+    (1e-50, "out of range"), (9.9994e-7, "out of range"), (1.0001e6, "out of range"),
+])
+def test_an_invalid_sensitivity_never_reaches_the_instrument(fake, value, match):
+    """The firmware takes any number for CONF:PUMP:SENS (no range check in v0.12.0)
+    and holds it as a 32-bit float, so the host refuses one that is not finite and
+    > 0 or lies outside SENS_MIN..SENS_MAX."""
+    with LSA31("/dev/ttyACM0") as lsa:
+        with pytest.raises(LSA31Error, match=match):
+            lsa.persist_sensitivity(value)
+    assert fake.commands == [] and fake.state["sens"] == 0.0 and fake.eeprom is None
+
+
+def test_a_sensitivity_whose_form_does_not_fit_the_line_is_refused(fake, monkeypatch):
+    """The line-length guard behind the range check: with more digits than the value
+    field holds, a value is refused before anything is sent."""
+    monkeypatch.setattr(mod, "SENS_DIGITS", 8)
+    with LSA31("/dev/ttyACM0") as lsa:
+        with pytest.raises(LSA31Error, match="cannot be sent"):
+            lsa.set_sensitivity(1.2345678e-5)
+    assert fake.commands == []
+
+
+# -- CAL? record / CAL:STOR guard ----------------------------------------------------- #
+
+def test_parse_cal_record_reads_the_firmware_format():
+    parse_cal_record, cal_record_is_default = mod.parse_cal_record, mod.cal_record_is_default
+    v012 = ("ch=curr;offset=8123;sens=1.23456e-10;n=11;rmse=2.10000e-12;r2=9.99998e-01;"
+            "sens_se=3.40000e-15;offset_se=8.00000e-01;lo=-1.00000e-06;hi=1.00000e-04;"
+            "hv_gain=1.76000e+01;pump_sens=1.76300e-02;date=2026-06-30;"
+            "ref=K6221;date=x;pump_ref=;filt=8;ver=2")
+    rec = parse_cal_record(v012)
+    assert rec["offset"] == "8123" and rec["sens"] == "1.23456e-10"
+    assert rec["pump_sens"] == "1.76300e-02" and rec["filt"] == "8"
+    assert rec["date"] == "2026-06-30"                  # the free-text ref can't override it
+    assert rec["ref"] == "K6221" and rec["pump_ref"] == ""
+    assert not cal_record_is_default(rec)
+    defaults_v012 = ("ch=curr;offset=0;sens=1.00000e+00;n=0;rmse=0.00000e+00;"
+                     "r2=0.00000e+00;sens_se=0.00000e+00;offset_se=0.00000e+00;"
+                     "lo=0.00000e+00;hi=0.00000e+00;hv_gain=1.76000e+01;"
+                     "pump_sens=0.00000e+00;date=;ref=;pump_ref=;filt=8;ver=2")
+    assert cal_record_is_default(parse_cal_record(defaults_v012))
+    defaults_v04 = ("ch=curr;offset=0;sens=1;n=0;rmse=0;r2=0;sens_se=0;offset_se=0;lo=0;"
+                    "hi=0;hv_gain=17.6;pump_sens=0;date=;ref=;pump_ref=;ver=1")   # %g era
+    assert cal_record_is_default(parse_cal_record(defaults_v04))
+    undated = v012.replace("date=2026-06-30;", "date=;")
+    assert cal_record_is_default(parse_cal_record(undated))
+    with pytest.raises(LSA31Error, match="unparseable CAL"):
+        cal_record_is_default(parse_cal_record("garbage"))
 
 
 # -- identity / discovery ----------------------------------------------------- #
@@ -321,6 +511,178 @@ def test_options_apply_to_the_instrument(fake):
     assert fake.state["filt"] == 8
     with pytest.raises(LSA31Error):            # ERR,3 surfaces, never swallowed
         dev._on_option("filter", "99")
+
+
+def test_setting_the_sensitivity_stores_it_to_eeprom(fake):
+    """Set, read back, check the record and the identity block, store, verify the stored
+    copy — and the option shows the instrument's value."""
+    dev = _device(fake)
+    start = len(fake.parsed)
+    dev.set_option("pump_sens", "1.763e-2")
+    assert fake.parsed[start:] == ["CONF:PUMP:SENS 0.01763", "CONF:PUMP:SENS?", "CAL?",
+                                   "*TST?", "CAL:STOR", "*TST?"]
+    assert fake.eeprom["pump_sens"] == pytest.approx(0.01763)
+    assert fake.eeprom["offset"] == 8123 and fake.eeprom["date"] == "2026-06-30"
+    assert dev._option_values["pump_sens"] == "0.01763"
+
+
+def test_setting_the_filter_stores_it_to_eeprom(fake):
+    dev = _device(fake)
+    start = len(fake.parsed)
+    dev.set_option("filter", "8")
+    assert fake.parsed[start:] == ["CONF:FILT 8", "CONF:FILT?", "CAL?", "*TST?", "CAL:STOR",
+                                   "*TST?"]
+    assert fake.eeprom["filt"] == 8
+    assert dev._option_values["filter"] == "8"
+
+
+@pytest.mark.parametrize("record", [
+    DEFAULTS,                                            # blank/corrupt at power-on, CAL:DEF
+    {"date": ""},                                        # a fit, but never commissioned
+])
+@pytest.mark.parametrize("key, text, ram", [
+    ("pump_sens", "0.01763", ("sens", 0.01763)),
+    ("filter", "8", ("filt", 8)),
+])
+def test_store_is_refused_while_the_record_holds_defaults(fake, record, key, text, ram):
+    """CAL:STOR writes the whole RAM record: with a default calibration in RAM it would
+    make the loss permanent, so it is refused — the setting stays live in RAM only and
+    the option shows it."""
+    dev = _device(fake)
+    fake.cal.update(record)
+    with pytest.raises(mod.LSA31NotStored, match="factory defaults"):
+        dev.set_option(key, text)
+    assert "CAL:STOR" not in fake.parsed and fake.eeprom is None
+    assert fake.state[ram[0]] == pytest.approx(ram[1])   # applied: live in RAM
+    assert dev._option_values[key] == text                # …and shown as the instrument's
+
+
+@pytest.mark.parametrize("key, text, drift, shown", [
+    ("pump_sens", "0.01763", {"sens": 0.02}, "0.02"),
+    ("filter", "8", {"filt": 4}, "4"),
+])
+def test_a_read_back_mismatch_is_an_error_and_nothing_is_stored(fake, key, text, drift,
+                                                                 shown):
+    """The instrument holds another value than the one sent: raised before CAL:STOR,
+    so only RAM changed, and the option shows the instrument's real value."""
+    dev = _device(fake)
+    fake.after_set = lambda: fake.state.update(drift)
+    with pytest.raises(LSA31Error, match=f"reads back {shown}"):
+        dev.set_option(key, text)
+    assert "CAL:STOR" not in fake.parsed and fake.eeprom is None
+    assert dev._option_values[key] == shown
+
+
+def test_a_garbled_sensitivity_is_never_stored(fake):
+    """A digit garbled on the line that strtod still reads ('0.0176s' is 0.0176)."""
+    dev = _device(fake)
+    fake.garble = lambda line: line[:-1] + "s" if line.startswith("CONF:PUMP:SENS ") else line
+    with pytest.raises(LSA31Error, match="reads back 0.0176 mbar/A, not the 0.01763"):
+        dev.set_option("pump_sens", "0.01763")
+    assert "CAL:STOR" not in fake.parsed and fake.eeprom is None
+    assert dev._option_values["pump_sens"] == "0.0176"     # what the instrument holds
+
+
+def test_a_corrupt_stored_record_is_reported(fake):
+    dev = _device(fake)
+    fake.after_store = lambda: setattr(fake, "tst", mod.TST_CAL_CORRUPT)
+    with pytest.raises(LSA31Error, match="bit 1"):
+        dev.set_option("pump_sens", "0.01763")
+
+
+def test_store_is_refused_while_the_identity_block_is_corrupt(fake):
+    """CAL:STOR also writes the identity block from RAM, which holds a blank identity
+    while the stored one is corrupt (*TST? bit 0): storing would make that permanent."""
+    dev = _device(fake)
+    fake.tst = mod.TST_ID_CORRUPT
+    with pytest.raises(mod.LSA31NotStored, match="identity block"):
+        dev.set_option("pump_sens", "0.01763")
+    assert "CAL:STOR" not in fake.parsed and fake.eeprom is None
+    assert dev._option_values["pump_sens"] == "0.01763"   # applied: live in RAM
+
+
+def test_an_unpaired_pump_reads_as_not_set(fake):
+    """The firmware's 0 means no pump: the option is empty, not '0'. A '0' (what the
+    option used to show, so older projects hold it) sets nothing: the option shows
+    the instrument's value, paired or not, without an error."""
+    dev = _device(fake)
+    assert dev._option_values["pump_sens"] == ""
+    start = len(fake.parsed)
+    dev.set_option("pump_sens", "0")
+    assert fake.parsed[start:] == ["CONF:PUMP:SENS?"]
+    assert dev._option_values["pump_sens"] == ""
+    dev.set_option("pump_sens", "0.01763")
+    start = len(fake.parsed)
+    dev.set_option("pump_sens", "0")
+    assert fake.parsed[start:] == ["CONF:PUMP:SENS?"]
+    assert fake.state["sens"] == pytest.approx(0.01763)
+    assert dev._option_values["pump_sens"] == "0.01763"
+
+
+@pytest.mark.parametrize("key, held", [("pump_sens", "0.01763"), ("filter", "8")])
+def test_clearing_an_option_leaves_the_instrument_and_shows_its_value(fake, key, held):
+    """Empty text does not unpair the pump (or empty the window): nothing is sent and
+    the option keeps showing what the instrument holds."""
+    dev = _device(fake)
+    dev.set_option(key, held)
+    start, stored = len(fake.parsed), dict(fake.eeprom)
+    dev.set_option(key, "")
+    assert all(c.endswith("?") for c in fake.parsed[start:])   # queries only
+    assert dev._option_values[key] == held and fake.eeprom == stored
+
+
+@pytest.mark.parametrize("key, text, shown", [
+    ("pump_sens", "fast", ""), ("pump_sens", "-1", ""), ("pump_sens", "nan", ""),
+    ("pump_sens", "1e39", ""), ("pump_sens", "1.76e-42", ""), ("filter", "eight", "4"),
+    ("filter", "8.0", "4"),
+])
+def test_bad_option_text_is_a_clear_error_and_sends_nothing(fake, key, text, shown):
+    dev = _device(fake)
+    start = len(fake.parsed)
+    with pytest.raises(LSA31Error,
+                       match="not a number|not a whole number|finite number > 0|out of range"):
+        dev.set_option(key, text)
+    assert not [c for c in fake.parsed[start:] if not c.endswith("?")]   # queries only
+    assert dev._option_values[key] == shown and fake.eeprom is None
+
+
+# -- session restore (app start, project switch, layout open, hub restore) ------------ #
+
+@pytest.mark.parametrize("saved", ["0.02", "0", "", "fast"])
+def test_a_restore_keeps_the_sensitivity_the_instrument_holds(fake, saved):
+    """A stale project (or one shared through hub sync) never replaces the value set
+    and stored on the unit, and a restore never stores."""
+    fake.state["sens"] = _f32(0.01763)                    # loaded from EEPROM at power-on
+    dev = _device(fake)
+    start = len(fake.parsed)
+    dev.restore_option("pump_sens", saved)
+    assert fake.parsed[start:] == ["CONF:PUMP:SENS?"]
+    assert fake.state["sens"] == pytest.approx(0.01763) and fake.eeprom is None
+    assert dev._option_values["pump_sens"] == "0.01763"
+
+
+def test_a_restore_keeps_the_window_the_instrument_holds(fake):
+    dev = _device(fake)
+    start = len(fake.parsed)
+    dev.restore_option("filter", "8")
+    assert fake.parsed[start:] == ["CONF:FILT?"]
+    assert fake.state["filt"] == 4 and dev._option_values["filter"] == "4"
+
+
+def test_a_restore_fills_a_missing_sensitivity_in_ram_only(fake):
+    """No pump paired on the unit: the session's sensitivity is applied and read back,
+    as every restore did before settings were stored, but not stored."""
+    dev = _device(fake)
+    start = len(fake.parsed)
+    dev.restore_option("pump_sens", "0.01763")
+    assert fake.parsed[start:] == ["CONF:PUMP:SENS?", "CONF:PUMP:SENS 0.01763",
+                                   "CONF:PUMP:SENS?"]
+    assert fake.state["sens"] == pytest.approx(0.01763) and fake.eeprom is None
+    assert dev._option_values["pump_sens"] == "0.01763"
+    fake.state["sens"] = 0.0                              # unpaired again
+    with pytest.raises(LSA31Error, match="out of range"):
+        dev.restore_option("pump_sens", "1e39")
+    assert fake.state["sens"] == 0.0 and dev._option_values["pump_sens"] == ""
 
 
 # -- serial port claims (core.serial_arbiter) -------------------------------------- #

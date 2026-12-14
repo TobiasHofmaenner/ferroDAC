@@ -1042,12 +1042,13 @@ class DeviceManager(QObject):
             # Every step is attempted: a failing option does not stop the rest. Each
             # option's outcome is noted on the device like a UI change's
             # (_set_option_noted); the failures are raised together, so the op is
-            # reported once, as 'restore' (_on_op_result).
+            # reported once, as 'restore' (_on_op_result). Options go through the
+            # device's restore_option when it has one (BaseDevice.restore_option).
             errors: list[str] = []
             if hasattr(device, "set_option"):
                 for key, value in options.items():
                     try:
-                        self._set_option_noted(device, key, value)
+                        self._set_option_noted(device, key, value, restore=True)
                     except Exception as exc:        # noqa: BLE001 — collected, raised below
                         errors.append(f"option {key}: {str(exc) or type(exc).__name__}")
             if hz and hasattr(device, "set_rate_hz"):
@@ -1276,11 +1277,13 @@ class DeviceManager(QObject):
         DeviceManager._set_option_noted(device, op.key, op.value)
 
     @staticmethod
-    def _set_option_noted(device, key: str, value) -> None:
-        """Lane thread: device.set_option(key, value). A failure is noted on the device
+    def _set_option_noted(device, key: str, value, *, restore: bool = False) -> None:
+        """Lane thread: device.set_option(key, value), or for a ``restore`` the device's
+        restore_option when it has one. A failure is noted on the device
         ('option:<key>') and re-raised; a success clears that note."""
+        setter = getattr(device, "restore_option", None) if restore else None
         try:
-            device.set_option(key, value)
+            (setter or device.set_option)(key, value)
         except Exception as exc:
             _note_op_error(device, f"option:{key}", str(exc) or type(exc).__name__)
             raise

@@ -397,6 +397,14 @@ class BaseDevice(Device):
                     raise
                 return
 
+    def restore_option(self, key: str, value) -> None:
+        """Set option ``key`` from a saved session (app start, project switch, layout
+        open, hub restore): the manager calls this, not set_option, for a restore.
+        The default is set_option. A driver whose set makes a lasting change on the
+        instrument (writes its non-volatile memory) overrides it, since a restore runs
+        without an operator action."""
+        self.set_option(key, value)
+
     def _on_option(self, key: str, value) -> None:
         """Hook: react to an option change (e.g. reconfigure hardware). The manager
         never calls set_option on the GUI thread (a UI change or a restore runs on the

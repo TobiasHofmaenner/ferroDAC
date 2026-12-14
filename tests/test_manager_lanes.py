@@ -387,6 +387,44 @@ class _Cfg(_Dev):
             raise RuntimeError("host unreachable")
 
 
+class _Norm(_Dev):
+    """A device with one text option, 'host', that it stores lower-cased (as a driver
+    shows the value it read back); every set is recorded in ``sets``."""
+
+    def __init__(self):
+        BaseDevice.__init__(self, "norm:1", "Norm", Interface(kind="sim"),
+                            options=[Option("host", "Host", kind="text", value="a")])
+        self.sets: list = []
+
+    def _on_option(self, key, value):
+        self.sets.append(value)
+        self._option_values[key] = str(value).lower()
+
+
+def test_config_dialog_text_option_shows_the_device_value_and_skips_unchanged(qapp):
+    """The open dialog's text entry follows the device's value after a set (the value
+    read back, not what was typed), and an editingFinished with the text the option
+    holds already (focus merely left the entry) sets nothing."""
+    from ferrodac.ui.app import ConfigDialog
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Norm()
+    mgr._active[dev.instance_id] = dev
+    dlg = ConfigDialog(mgr, dev.instance_id)
+    try:
+        edit = dlg._option_edits["host"]
+        edit.editingFinished.emit()                  # unchanged "a": nothing to set
+        edit.setText("B")
+        edit.editingFinished.emit()
+        assert _spin(qapp, lambda: edit.text() == "b")
+        edit.editingFinished.emit()                  # "b" is the value: nothing again
+        _spin(qapp, lambda: False, timeout=0.1)
+        assert dev.sets == ["B"]
+    finally:
+        dlg.close()
+        dlg.deleteLater()
+        mgr.stop()
+
+
 def test_async_option_failure_is_reported_and_cleared(qapp):
     """An option change that raises (run on the device lane) is signalled as
     'option <key>' and shown in last_error; a later success of the same key clears
