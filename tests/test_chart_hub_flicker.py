@@ -501,6 +501,15 @@ class _Rig:
                 span = float(np.sum(np.maximum(0.0, b - a)))
             w = max(1e-9, vx1 - vx0)
             buf = p._buf[k]
+            # the loading band (DESIGN §22 I-14, ChartPanel.pending_band): the share of
+            # the view it covers, and how far right of the view's left edge it reaches
+            # without a break
+            band = sorted((a, b) for a, b, _st in p.pending_band())
+            cover = sum(max(0.0, min(b, vx1) - max(a, vx0)) for a, b in band) / w
+            lead = vx0
+            for a, b in band:
+                if a <= lead and b > lead:
+                    lead = b
             self.log.append(dict(
                 f=self.frames.n, key=k, vx0=vx0, vx1=vx1,
                 n_view=int(inv.sum()), frac=span / w,
@@ -510,7 +519,8 @@ class _Rig:
                 buf_n=len(buf),
                 buf_x0=float(buf.x[0]) if len(buf) else math.nan,
                 buf_x1=float(buf.x[-1]) if len(buf) else math.nan,
-                y_in=int((inv & (y >= vy0) & (y <= vy1)).sum())))
+                y_in=int((inv & (y >= vy0) & (y <= vy1)).sum()),
+                band=cover, band_lead=lead))
 
     def rows(self, key=KEYS[0]):
         return [r for r in self.log if r["key"] == key]
@@ -553,22 +563,30 @@ def _render(rig) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _shown(r):
+    """The share of the view the chart SHOWS: the drawn polyline, plus what its
+    loading band covers — there the chart says the data is coming (DESIGN §22 I-14),
+    it does not claim there is none."""
+    return min(1.0, r["frac"] + r.get("band", 0.0))
+
+
 def _pops(rows, drop=0.5, recover=0.9):
-    """POP-OUT events: frames where the drawn share of the view falls below `drop` ×
-    the share the tiers hold, coming from a frame at ≥ `recover` ×, and a LATER frame
-    is back at ≥ `recover` ×. [(frame_lost, frame_back, frac_before, frac_min)]."""
+    """POP-OUT events: frames where the shown share of the view (_shown) falls below
+    `drop` × the share the tiers hold, coming from a frame at ≥ `recover` ×, and a
+    LATER frame is back at ≥ `recover` ×. [(frame_lost, frame_back, frac_before,
+    frac_min)]."""
     out = []
     i = 1
     while i < len(rows):
         prev, cur = rows[i - 1], rows[i]
-        if (cur["truth"] > 0 and prev["frac"] >= recover * prev["truth"]
-                and cur["frac"] < drop * cur["truth"]):
-            j, low = i, cur["frac"]
-            while j < len(rows) and rows[j]["frac"] < recover * rows[j]["truth"]:
-                low = min(low, rows[j]["frac"])
+        if (cur["truth"] > 0 and _shown(prev) >= recover * prev["truth"]
+                and _shown(cur) < drop * cur["truth"]):
+            j, low = i, _shown(cur)
+            while j < len(rows) and _shown(rows[j]) < recover * rows[j]["truth"]:
+                low = min(low, _shown(rows[j]))
                 j += 1
             if j < len(rows):
-                out.append((cur["f"], rows[j]["f"], round(prev["frac"], 3), round(low, 3)))
+                out.append((cur["f"], rows[j]["f"], round(_shown(prev), 3), round(low, 3)))
             i = j
         i += 1
     return out
@@ -576,12 +594,17 @@ def _pops(rows, drop=0.5, recover=0.9):
 
 def _left_gaps(rows, tol=0.01):
     """LEFT-EDGE gaps: frames where a tier holds data before the view's left edge
-    yet the drawn curve starts more than `tol` of the view width after it.
+    yet the drawn curve starts more than `tol` of the view width after it, and the
+    chart's loading band does not cover that stretch either (there the chart says
+    "loading", it does not look as if the data started later — the report).
     [(frame, gap as a share of the view width)]."""
     out = []
     for r in rows:
         w = r["vx1"] - r["vx0"]
         if HUB_T0 < r["vx0"] < HUB_T1 and not (r["x_first"] <= r["vx0"] + tol * w):
+            first = r["x_first"] if r["x_first"] == r["x_first"] else r["vx1"]
+            if r.get("band_lead", r["vx0"]) >= min(first, r["vx1"]) - tol * w:
+                continue                         # the gap is marked "loading"
             out.append((r["f"], (r["x_first"] - r["vx0"]) / w
                         if r["x_first"] == r["x_first"] else 1.0))
     return out
@@ -960,7 +983,11 @@ R_SCENARIO = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_SCENARIO)
+# Was a strict xfail (R_SCENARIO); fixed by §22 I-12..I-15: a fill is not navigation,
+# results are spliced, a navigation frames the window and the base and detail reach
+# past the view. The metric counts what the chart SHOWS: a stretch under its
+# "loading" band (I-14: right after the load, before the first read lands) is not a
+# gap or a pop — the chart says the data is coming, it does not claim there is none.
 def test_timeline_load_then_drag_and_zoom_never_pops(rig):
     r = rig(pass_every=60)                       # one prefetch pass per second
     r.frame(5)

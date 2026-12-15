@@ -181,9 +181,14 @@ class ChartFeed:
         self._fails: dict[tuple[int, str, str], int] = {}
         self._retry_due: set[tuple[int, str, str]] = set()
         # PARKED: the base span each chart's curves were last asked for (the view's
-        # margin is grown from it, I-13), and the base spans the playback prefetcher
-        # keeps cached (rebound, never mutated: the prefetch worker reads it).
+        # margin is grown from it, I-13), the span of each slot's newest request and
+        # the spans its last read failed to serve (the loading band, I-14), and the
+        # base spans the playback prefetcher keeps cached (rebound, never mutated:
+        # the prefetch worker reads it).
         self._base_req: dict[int, tuple[float, float]] = {}
+        self._inflight: dict[tuple[int, str, str], tuple[float, float]] = {}
+        self._failed_spans: dict[tuple[int, str, str], list] = {}
+        self._served: dict[tuple[int, str, str], list] = {}
         self.prefetch_spans: tuple = ()
         # advance() pump (PLAYING slices, off the GUI thread): one read in flight
         # per generation; `_adv_range` accumulates what the playhead walked
@@ -209,6 +214,7 @@ class ChartFeed:
         recording plot export's off-screen copies)."""
         self._win_req.clear()
         self._retry_due.clear()
+        self._inflight.clear()
         self._gen += 1
 
     # -- feed streams (DESIGN §22 steps 3+4) ---------------------------------------
@@ -587,30 +593,36 @@ class ChartFeed:
         """Navigation (a reconcile that is forced or changes the mode): the details in
         flight are dropped at delivery, a scheduled retry is dropped when it fires,
         and the display spec + read state start over — the wanted views, the detail
-        spans, the base-drawn set and base spans, the failure counts and the load
-        labels (I-13)."""
+        spans, the base-drawn set and base spans, the failure counts, the load labels
+        and the loading bands (I-13)."""
         self._gen += 1
         self._win_req = {t: s for t, s in self._win_req.items() if t[2] != _DETAIL}
+        dropped = {(t[0], t[1]) for t in self._inflight if t[2] == _DETAIL}
+        self._inflight = {t: s for t, s in self._inflight.items() if t[2] != _DETAIL}
         self._retry_due.clear()
         self._view.clear()
         self._detail_span.clear()
         self._base_ok.clear()
         self._base_req.clear()
+        self._served.clear()
         self.prefetch_spans = ()
         marked = {(t[0], t[1]) for t in self._fails}
+        marked |= {(t[0], t[1]) for t in self._failed_spans}
         self._fails.clear()
-        if not marked:
+        self._failed_spans.clear()
+        if not marked and not dropped:
             return
         for panel in self._panels():
-            fn = getattr(panel, "set_load_state", None)
-            if fn is None:
-                continue
-            for pid, key in marked:
-                if pid == id(panel):
+            for pid, key in marked | dropped:
+                if pid != id(panel):
+                    continue
+                fn = getattr(panel, "set_load_state", None)
+                if fn is not None and (pid, key) in marked:
                     try:
                         fn(key, None)
                     except Exception:                # noqa: BLE001 — display-only
                         log.debug("load state not cleared", exc_info=True)
+                self._show_pending(panel, key)
 
     def _forget_curve(self, panel, key) -> None:
         """A route (re)drawn from scratch — a new route, or a re-route after a
@@ -624,6 +636,8 @@ class ChartFeed:
         self._base_ok.discard(pk)
         for slot in (_BASE, _DETAIL):
             self._fails.pop((*pk, slot), None)
+            self._failed_spans.pop((*pk, slot), None)
+            self._served.pop((*pk, slot), None)
 
     def _stored_keys(self, panel, resolver, replay) -> list:
         """The chart's STORED SCALAR curves, the ones the window/zoom queries draw:
@@ -765,13 +779,17 @@ class ChartFeed:
         for key in keys:
             self._query_window_curve(panel, key, a, b, mp, True, whole=False)
 
-    def _stamp(self, panel, key, slot):
+    def _stamp(self, panel, key, slot, span=None):
         """Issue the newest request id for (panel, key) in `slot` — I-13 (1). A retry
-        still scheduled for the slot is void: this request covers it."""
+        still scheduled for the slot is void: this request covers it. `span` is what
+        it asks for (the loading band shows it until it is served)."""
         self._seq += 1
         tag = (id(panel), key, slot)
         self._win_req[tag] = self._seq
         self._retry_due.discard(tag)
+        if span is not None:
+            self._inflight[tag] = (float(span[0]), float(span[1]))
+            self._show_pending(panel, key)
         return tag, self._seq
 
     def _settle(self, tag, seq) -> bool:
@@ -780,6 +798,7 @@ class ChartFeed:
         if self._win_req.get(tag) != seq:
             return False                             # superseded by a newer request
         del self._win_req[tag]
+        self._inflight.pop(tag, None)
         return True
 
     def _query_window_curve(self, panel, key, t0, t1, mp, owned, whole=True) -> None:
@@ -802,7 +821,7 @@ class ChartFeed:
             self._set_base_req(panel, t0, t1)
         tc = self._tc()
         bracket = tc is not None and self._spec_on(tc, owned)
-        tag, seq = self._stamp(panel, key, _BASE)
+        tag, seq = self._stamp(panel, key, _BASE, (t0, t1))
         ref = weakref.ref(panel)                     # weak: see the module docstring
 
         def draw(res, key=key, owned=owned):
@@ -812,6 +831,7 @@ class ChartFeed:
             if panel is None:
                 return                               # the panel is gone
             if owned and key not in getattr(panel, "_query_owned", ()):
+                self._show_pending(panel, key)
                 return                               # re-parked / gone live since submit
             x, y, failed = _unpack(res, t1, bracket)
             keep = list(failed)                      # I-14: a failed span keeps its drawing
@@ -825,7 +845,7 @@ class ChartFeed:
                                            span=None if whole else (t0, t1), keep=keep)
             except RuntimeError:                     # panel removed before delivery
                 return
-            self._outcome(panel, key, _BASE, failed,
+            self._outcome(panel, key, _BASE, failed, span=(t0, t1),
                           drawn=bool(np.isfinite(x).any()))
 
         def failed(exc, key=key):
@@ -834,21 +854,29 @@ class ChartFeed:
             log.debug("window query failed for %s: %s", key, exc)
             panel = ref()
             if panel is not None:
-                self._outcome(panel, key, _BASE, [(t0, t1)], drawn=False)
+                self._outcome(panel, key, _BASE, [(t0, t1)], drawn=False, span=(t0, t1))
         kw = {"bracket": True} if bracket else {}
         reads.query_display(key, t0, t1, mp, key=("chart-win", id(panel), key),
                             on_result=draw, on_error=failed, **kw)
 
     # -- read outcomes: retry, then "failed to load" (I-14) ---------------------------
-    def _outcome(self, panel, key, slot, failed, drawn) -> None:
-        """How a curve's read in `slot` ended. Served whole: the slot's failure count
-        resets, and a base records whether it drew data (refresh() redraws a base that
-        did not). A span failed: the drawing there was kept (I-14); a retry is
-        scheduled with backoff, and after the last one the curve is marked failed."""
+    def _outcome(self, panel, key, slot, failed, drawn, span=None) -> None:
+        """How a curve's read in `slot` over `span` ended. Served whole: the slot's
+        failure count resets, and a base records whether it drew data (refresh()
+        redraws a base that did not). A span failed: the drawing there was kept
+        (I-14); a retry is scheduled with backoff, and after the last one the curve is
+        marked failed. The loading band shows what of the failed spans this slot never
+        served in this generation (a retry that fails as a whole does not make the
+        parts an earlier read drew "missing")."""
         pk = (id(panel), key)
         tag = (*pk, slot)
+        if span is not None:
+            got = _minus((float(span[0]), float(span[1])), failed)
+            if got:
+                self._served[tag] = _merge(self._served.get(tag, []) + got)
         if not failed:
             self._fails.pop(tag, None)
+            self._failed_spans.pop(tag, None)
             if slot == _BASE:
                 if drawn:
                     self._base_ok.add(pk)
@@ -857,6 +885,9 @@ class ChartFeed:
         else:
             if slot == _BASE:
                 self._base_ok.discard(pk)
+            served = self._served.get(tag, [])
+            self._failed_spans[tag] = [p for a, b in failed
+                                       for p in _minus((float(a), float(b)), served)]
             n = self._fails.get(tag, 0) + 1
             self._fails[tag] = n
             if self._later is not None and n <= len(_RETRY_MS):
@@ -869,6 +900,28 @@ class ChartFeed:
                     self._retry_due.discard(tag)
                     log.debug("chart read retry not scheduled", exc_info=True)
         self._mark(panel, key)
+        self._show_pending(panel, key)
+
+    def _show_pending(self, panel, key) -> None:
+        """The curve's reads not served yet → its loading band (ChartPanel.set_pending):
+        "loading" over each slot's request in flight and over the spans a failed read
+        will retry, "failed" over the spans whose retries ran out."""
+        fn = getattr(panel, "set_pending", None)
+        if fn is None:
+            return
+        loading, failed = [], []
+        for slot in (_BASE, _DETAIL):
+            tag = (id(panel), key, slot)
+            span = self._inflight.get(tag)
+            if span is not None:
+                loading.append(span)
+            spans = self._failed_spans.get(tag)
+            if spans:
+                (failed if self._terminal(tag) and self._idle(tag) else loading).extend(spans)
+        try:
+            fn(key, loading, failed)
+        except Exception:                            # noqa: BLE001 — display-only
+            log.debug("loading band not shown", exc_info=True)
 
     def _terminal(self, tag) -> bool:
         """The slot's retries ran out (or there are none): its curve shows "failed to
@@ -923,7 +976,9 @@ class ChartFeed:
             return
         if tc.mode is Mode.PLAYING:                  # advance() draws while playing:
             self._fails.pop((id(panel), key, slot), None)   # no retry, no stale label
+            self._failed_spans.pop((id(panel), key, slot), None)
             self._mark(panel, key)
+            self._show_pending(panel, key)
             return
         owned = tc.mode is Mode.PARKED
         try:
@@ -1052,7 +1107,7 @@ class ChartFeed:
         span (I-12) — owned (PARKED) or under the live tail (LIVE, keep_newer)."""
         tc = self._tc()
         bracket = tc is not None and self._spec_on(tc, owned)
-        tag, seq = self._stamp(panel, key, _DETAIL)
+        tag, seq = self._stamp(panel, key, _DETAIL, (t0, t1))
         ref = weakref.ref(panel)                     # weak: see the module docstring
 
         def draw(res):
@@ -1064,6 +1119,7 @@ class ChartFeed:
             if (key in getattr(panel, "_query_owned", ())) != owned:
                 # owned: gone live / re-parked since submit; un-owned (a LIVE zoom):
                 # parked meanwhile, its owner redraws
+                self._show_pending(panel, key)
                 return
             x, y, failed = _unpack(res, t1, bracket)
             # I-12: a detail never overwrites a FINER one drawn in this generation (the
@@ -1082,7 +1138,7 @@ class ChartFeed:
             served = _minus((t0, t1), list(failed) + finer)
             if served:
                 self._detail_span[pk] = _pieces_after(pieces, served, sec)
-            self._outcome(panel, key, _DETAIL, failed, drawn=True)
+            self._outcome(panel, key, _DETAIL, failed, drawn=True, span=(t0, t1))
 
         def failed(exc):
             if not self._settle(tag, seq):
@@ -1090,7 +1146,8 @@ class ChartFeed:
             log.debug("zoom query failed for %s: %s", key, exc)
             panel = ref()
             if panel is not None:
-                self._outcome(panel, key, _DETAIL, [(t0, t1)], drawn=False)
+                self._outcome(panel, key, _DETAIL, [(t0, t1)], drawn=False,
+                              span=(t0, t1))
         kw = {"bracket": True} if bracket else {}
         self._reads().query_display(key, t0, t1, mp, key=("chart-zoom", id(panel), key),
                                     on_result=draw, on_error=failed, **kw)

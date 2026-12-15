@@ -967,6 +967,13 @@ class ChartPanel(Panel):
         self._zoom_timer.setInterval(150)
         self._zoom_timer.timeout.connect(self._zoom_tick)
         self._pi.vb.sigRangeChangedManually.connect(lambda *_: self._zoom_gesture())
+        # ChartFeed's reads not yet served, per curve (DESIGN §22 I-14): a hatched band
+        # BEHIND the curves over each pending span the curve has nothing drawn in —
+        # "loading", or "failed" once the retries ran out — and the line never bridges
+        # such a span (set_pending). Display only.
+        self._pending: dict = {}              # key -> (loading spans, failed spans)
+        self._band: list = []                 # the band drawn: [(a, b, state)]
+        self._pending_items: list = []        # the band's region items, reused
         self._init_procedure_menu()
 
     # -- the chart's right-click menu: Add tag at …, Procedures ▸ (DESIGN §18.4) --
@@ -1373,6 +1380,8 @@ class ChartPanel(Panel):
         self._curves[key].setData(x, y, connect="finite")
         if self._bands_on:
             self._update_band(key)
+        if self._pending or self._band:
+            self._update_pending_band()               # what is drawn moved the band
 
     # -- uncertainty bands (DESIGN §19.0) ------------------------------------
     def set_sigma_provider(self, fn) -> None:
@@ -1395,22 +1404,25 @@ class ChartPanel(Panel):
         draw from live coverage. All arrays get the break at the SAME positions, so a
         curve and its σ band (and the fill's paired subpaths) stay aligned."""
         fn = self._gap_provider
-        if fn is None or x.size < 2:
+        if x.size < 2:
             return (x, *ys)
-        try:
-            cov = fn(key)
-        except Exception:                              # coverage unavailable → no break
-            return (x, *ys)
-        if not cov or len(cov) < 2:
-            return (x, *ys)
-        from ..store.intervals import GAP_JOIN_EPS     # the ONE gap-join test (§22 I-10)
-        mids, prev_b = [], cov[0][1]
-        for a, b in cov[1:]:
-            if a > prev_b + GAP_JOIN_EPS:              # a genuine gap (same test query() uses)
-                mids.append(0.5 * (prev_b + a))
-            prev_b = max(prev_b, b)
+        mids = self._pending_breaks(key, x)            # never bridge a pending span
+        cov = None
+        if fn is not None:
+            try:
+                cov = fn(key)
+            except Exception:                          # coverage unavailable → no break
+                cov = None
+        if cov and len(cov) >= 2:
+            from ..store.intervals import GAP_JOIN_EPS  # the ONE gap-join test (§22 I-10)
+            prev_b = cov[0][1]
+            for a, b in cov[1:]:
+                if a > prev_b + GAP_JOIN_EPS:          # a genuine gap (same test query() uses)
+                    mids.append(0.5 * (prev_b + a))
+                prev_b = max(prev_b, b)
         if not mids:
             return (x, *ys)
+        mids.sort()
         mids = np.asarray(mids, dtype="f8")
         mids = mids[(mids > x[0]) & (mids < x[-1])]    # only gaps within the drawn window
         if mids.size == 0:
@@ -1567,6 +1579,8 @@ class ChartPanel(Panel):
         #                                           (feed() would keep ignoring the stale key)
         if self._load_state.pop(key, None) is not None:
             self._show_load_state()               # a removed curve leaves the load label
+        if self._pending.pop(key, None) is not None:
+            self._update_pending_band()           # …and the loading band
         if curve is None:
             return
         self.plot.removeItem(curve)
@@ -1768,6 +1782,98 @@ class ChartPanel(Panel):
                 buf.append(px, py, (plo, phi))
         self._set_curve_data(key)
 
+    # -- pending reads: the loading band (DESIGN §22 I-14) --------------------
+    def set_pending(self, key, loading=(), failed=()) -> None:
+        """ChartFeed's reads of ``key`` not served yet: ``loading`` spans (a read in
+        flight, or one that failed with a retry due) and ``failed`` spans (its retries
+        ran out). Where the curve has nothing drawn in such a span, a hatched band is
+        drawn behind the curves ("loading" grey, "failed" in the flag colour) and the
+        line is broken there instead of bridging it with a straight segment. A span
+        the curve still shows data in (I-12 keeps it) gets neither. Set by ChartFeed
+        only; display-only, never in an export."""
+        new = (tuple((float(a), float(b)) for a, b in loading),
+               tuple((float(a), float(b)) for a, b in failed))
+        old = self._pending.get(key, ((), ()))
+        if new == old:
+            return
+        buf = self._buf.get(key)
+        x = np.asarray(buf.x) if buf is not None else np.empty(0)
+        before = self._pending_breaks(key, x)
+        if new == ((), ()):
+            self._pending.pop(key, None)
+        else:
+            self._pending[key] = new
+        if buf is not None and self._pending_breaks(key, x) != before:
+            self._set_curve_data(key)                  # the line's breaks moved
+        else:
+            self._update_pending_band()
+
+    def pending_band(self) -> list:
+        """The band drawn now: [(a, b, "loading" | "failed")], in time order."""
+        return [(float(a), float(b), st) for a, b, st in self._band]
+
+    def _pending_breaks(self, key, x) -> list:
+        """Where the line must break for ``key``'s pending spans: the middle of each
+        one that holds no buffered sample yet lies inside the drawn extent."""
+        spans = self._pending.get(key)
+        if not spans or x.size < 2:
+            return []
+        out = []
+        for a, b in (*spans[0], *spans[1]):
+            if not (x[0] < 0.5 * (a + b) < x[-1]):
+                continue
+            i = int(np.searchsorted(x, a, side="left"))
+            if i >= x.size or x[i] > b:                # nothing drawn inside [a, b]
+                out.append(0.5 * (a + b))
+        return out
+
+    def _update_pending_band(self) -> None:
+        """Lay the band out from the pending spans and what each curve draws: the
+        whole span where the curve has no sample in it, else the parts beyond the
+        curve's drawn extent."""
+        from ..store.intervals import merge
+        parts: dict = {"loading": [], "failed": []}
+        for key, spans in self._pending.items():
+            buf = self._buf.get(key)
+            x = np.asarray(buf.x) if buf is not None else np.empty(0)
+            for state, lst in (("loading", spans[0]), ("failed", spans[1])):
+                for a, b in lst:
+                    if b <= a:
+                        continue
+                    i = int(np.searchsorted(x, a, side="left")) if x.size else 0
+                    if not x.size or i >= x.size or x[i] > b:
+                        parts[state].append((a, b))    # nothing drawn in the span
+                        continue
+                    if a < x[0]:
+                        parts[state].append((a, float(x[0])))
+                    if b > x[-1]:
+                        parts[state].append((float(x[-1]), b))
+        band = [(a, b, st) for st in ("loading", "failed") for a, b in merge(parts[st])]
+        self._band = band
+        for i, (a, b, st) in enumerate(band):
+            it = self._band_item(i)
+            it.setRegion((a, b))
+            c = QColor(FLAG_COLOR if st == "failed" else "#8b949e")
+            c.setAlpha(110 if st == "failed" else 90)
+            brush = pg.mkBrush(c)
+            brush.setStyle(Qt.BrushStyle.BDiagPattern)
+            it.setBrush(brush)
+            it.setHoverBrush(brush)
+            it.show()
+        for it in self._pending_items[len(band):]:
+            it.hide()
+
+    def _band_item(self, i):
+        """The i-th band region item (made on first use, then reused)."""
+        while len(self._pending_items) <= i:
+            none = pg.mkPen(None)
+            it = pg.LinearRegionItem(values=(0.0, 1.0), orientation="vertical",
+                                     movable=False, pen=none, hoverPen=none)
+            it.setZValue(-30)                          # behind the curves and σ bands
+            self.plot.getViewBox().addItem(it, ignoreBounds=True)   # never drives autorange
+            self._pending_items.append(it)
+        return self._pending_items[i]
+
     # -- load state (DESIGN §22 I-14) ----------------------------------------
     def set_load_state(self, key, state) -> None:
         """ChartFeed's word on a curve's last read: None (drawn), "loading" (a read
@@ -1839,6 +1945,9 @@ class ChartPanel(Panel):
         self._last_zoom_x = None                  #   stale viewRange and paints the wrong slice,
         #                                           and its shared key kills the fresh park query)
         self._query_owned = set()                 # go-live / new window → feed drives again
+        if self._pending:                         # ChartFeed re-sends what the new view is
+            self._pending.clear()                 # waiting for (its navigation)
+            self._update_pending_band()
         for key, buf in self._buf.items():
             buf.clear()
             self._curves[key].setData([], [])

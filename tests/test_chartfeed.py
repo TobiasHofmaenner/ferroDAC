@@ -1674,3 +1674,44 @@ def test_an_owned_bracketed_read_keeps_its_one_sample_past_the_window():
     assert list(cx[np.isfinite(cx)]) == [9.0, 10.0, 12.0, 12.0]
     cx, _ = _clip((x, y), 11.0)
     assert list(cx[np.isfinite(cx)]) == [9.0, 10.0]
+
+
+@pytest.mark.ui
+def test_the_loading_band_covers_what_a_read_in_flight_has_not_drawn(qapp):
+    """I-14: while a read is in flight, the span it asks for that the curve has nothing
+    drawn in carries a hatched "loading" band behind the curves; a detail refining a
+    drawn span shows none; a landed read takes its band away."""
+    st, tc, panel, reads, resolver, cf = _parked_rig()
+    assert panel.pending_band() == [(BASE - 50, BASE + 250, "loading")]
+    _deliver_all(reads, resolver)
+    assert panel.pending_band() == []
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)      # refines a drawn span
+    assert panel.pending_band() == []
+    _deliver_all(reads, resolver, since=len(reads.pending) - 1)
+    tc.park_window(BASE + 150, BASE + 250)
+    panel.clear_history()
+    cf.reconcile(force=True)                             # a new window: nothing drawn
+    assert panel.pending_band() == [(BASE + 50, BASE + 300, "loading")]
+
+
+@pytest.mark.ui
+def test_a_failed_span_is_banded_then_failed_and_never_bridged(qapp):
+    """I-14: a span a read failed to serve, with nothing drawn there, is banded
+    "loading" while its retries run and "failed" once they ran out, and the line
+    breaks there instead of drawing a straight segment across it."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _parked_rig(later=later)
+    s, q0, q1, mp, deliver = reads.pending[-1]
+    x, y, _ = resolver.query_display(s, q0, q1, mp, bracket=True)
+    hole = (np.asarray(x) > BASE + 100) & (np.asarray(x) < BASE + 120)
+    deliver((np.asarray(x)[~hole], np.asarray(y)[~hole], [(BASE + 100, BASE + 120)]))
+    assert panel.pending_band() == [(BASE + 100, BASE + 120, "loading")]
+    cx, cy = panel._curves["dev/a"].getData()
+    inside = (np.asarray(cx) > BASE + 100) & (np.asarray(cx) < BASE + 120)
+    assert np.isnan(np.asarray(cy)[inside]).any()        # broken, not bridged
+    for _ in range(3):                                   # the retries fail as well
+        later.fire()
+        s, q0, q1, mp, deliver = reads.pending[-1]
+        deliver((np.array([]), np.array([]), [(q0, q1)]))
+    assert panel.load_state("dev/a") == "failed"
+    assert panel.pending_band() == [(BASE + 100, BASE + 120, "failed")]
