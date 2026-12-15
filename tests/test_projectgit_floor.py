@@ -599,3 +599,19 @@ def test_an_unreadable_attributes_file_does_not_block_a_sync(tmp_path, git_isola
     assert ro.sync().ok
     ok, msg = ra.pull()
     assert ok and (a / "c.txt").exists(), msg
+
+
+def test_the_bundle_estimate_is_never_below_a_mebibyte(tmp_path, git_isolated, monkeypatch):
+    """count-objects reports whole KiB and, on Windows, a small repo's loose objects at
+    their file size: a tiny repo read as 0 KiB there and the free-space check never
+    refused (CI, data plane on Windows). The estimate is at least 1 MiB on every OS."""
+    from ferrodac.core.projectgit import _MIN_BUNDLE_ESTIMATE
+    bare = _bare(tmp_path)
+    _other, ro = _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+
+    class _R:
+        stdout = "count: 1\nsize: 0\nin-pack: 0\npacks: 0\nsize-pack: 0\n"
+        returncode = 0
+
+    monkeypatch.setattr(ro, "_git", lambda *a, **k: _R())
+    assert ro._bundle_estimate() == _MIN_BUNDLE_ESTIMATE == 1 << 20

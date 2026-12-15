@@ -86,6 +86,7 @@ _RESIDUE_KEEP = 2000            # residue paths kept in the watermark (the log h
 # .git/info/attributes between these marker lines; this version removes it.
 _ATTR_BEGIN = "# ferrodac begin"
 _ATTR_END = "# ferrodac end"
+_MIN_BUNDLE_ESTIMATE = 1 << 20     # bytes; the smallest bundle size the free-space check assumes
 
 
 def bench_id() -> str:
@@ -660,7 +661,10 @@ class ProjectRepo:
             key, _, value = ln.partition(":")
             if key.strip() in ("size", "size-pack") and value.strip().isdigit():
                 kib += int(value.strip())
-        return kib * 1024
+        # Never below 1 MiB: count-objects reports whole KiB, and on Windows a small
+        # repo's loose objects count at their file size (no block size), so a tiny
+        # repo reads as 0 KiB there and the free-space check would never bite.
+        return max(kib * 1024, _MIN_BUNDLE_ESTIMATE)
 
     def take_f1_backup(self, dest_dir: str, name: str = "", before=None,
                        keep_free: int = 0):
