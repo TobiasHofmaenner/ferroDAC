@@ -9,7 +9,8 @@ beside the cache folder): a record at or below that version that brings nothing 
 is not applied; a git_remote the hub sets at the same version (the deployed hub's
 create/share echo and its late Gitea URL) is still taken; the app's own optimistic
 apply does not count; and applying a record never deletes a layout file that changed
-here since the last record arrived.
+here since the last record arrived. A project.json a git pull brought is read into
+the copy, so this bench's next edit does not put what it had loaded back.
 """
 
 import json
@@ -148,6 +149,137 @@ def test_an_empty_git_remote_here_always_takes_the_hubs(tmp_path):
     assert _read(hp.layout_path("Overview")) == EDITED
 
 
+def test_an_empty_git_remote_from_the_hub_is_never_taken_at_the_same_version(
+        tmp_path):
+    """"" means "no URL known" to the hub too (a stale hub, one without Gitea): a
+    same-version record without a URL must not blank this copy's and stop its git
+    sync — after a record that carried one, and at the first contact (no note)."""
+    url = "https://git.example/org/h1.git"
+    mgr = _mgr(tmp_path)
+    hp = mgr.apply_hub_record(_rec(git_remote=url))
+    _git_edit(hp)
+    assert mgr.apply_hub_record(_rec(git_remote="")) is hp
+    assert hp.git_remote == url and Project(hp.path).git_remote == url
+    assert _read(hp.layout_path("Overview")) == EDITED
+    assert mgr.applied_record(PID)[1]["git_remote"] == url
+
+    cache = tmp_path / "upgraded" / "hub_cache"           # what 1.4.0 left, no note
+    Project(str(cache / PID)).apply_record(_rec(git_remote=url))
+    mgr2 = ProjectManager(str(tmp_path / "upgraded" / "projects.json"),
+                          hub_cache_dir=str(cache))
+    h2 = mgr2.get(PID)
+    assert mgr2.apply_hub_record(_rec(git_remote="")) is h2
+    assert h2.git_remote == url and Project(h2.path).git_remote == url
+
+
+# -- project.json as pulled ----------------------------------------------------------
+def _pull_meta(hp, **fields):
+    """What a git pull of a colleague's project.json does: it rewrites the file."""
+    meta = os.path.join(hp.path, "project.json")
+    with open(meta, encoding="utf-8") as fh:
+        disk = json.load(fh)
+    disk.update(fields)
+    with open(meta, "w", encoding="utf-8") as fh:
+        json.dump(disk, fh)
+
+
+def test_a_skipped_record_reads_project_json_as_pulled(tmp_path):
+    """A colleague renamed the project and set a bookmark, by git only. The
+    re-sent record is skipped, but the copy still held what it had loaded: this
+    bench's next edit saved that over the file and published it at a NEWER
+    version, so the colleague's name and bookmark were reverted for everyone. The
+    version and git_remote stay this machine's (the hub's records own them)."""
+    url = "https://git.example/org/h1.git"
+    mgr = _mgr(tmp_path)
+    hp = mgr.apply_hub_record(_rec(name="Bakeout", git_remote=url))
+    bm = [{"name": "leak test", "t0": 10.0, "t1": 20.0}]
+    _pull_meta(hp, name="Bakeout 2 (A)", favorites={"sources": [], "windows": bm},
+               version=1, git_remote="https://elsewhere.example/x.git")
+    assert mgr.apply_hub_record(_rec(name="Bakeout", git_remote=url)) is hp
+    assert hp.name == "Bakeout 2 (A)" and hp.windows() == bm
+    assert hp.version == 2 and hp.git_remote == url
+    hp.add_window("mine", 30.0, 40.0)                     # this bench's next edit
+    out = mgr.bump_hub(hp)
+    assert out["name"] == "Bakeout 2 (A)" and out["version"] == 3
+    assert [w["name"] for w in out["windows"]] == ["leak test", "mine"]
+    assert Project(hp.path).name == "Bakeout 2 (A)"
+
+
+def test_reread_meta_reads_a_pulled_project_json_and_never_a_foreign_one(tmp_path):
+    mgr = _mgr(tmp_path)
+    hp = mgr.apply_hub_record(_rec(name="Bakeout"))
+    _pull_meta(hp, name="From git")
+    mgr.reread_meta(PID)
+    assert hp.name == "From git" and hp.version == 2
+    for junk in ('{"id": "other", "name": "Foreign"}', "{half", "[]"):
+        with open(os.path.join(hp.path, "project.json"), "w", encoding="utf-8") as fh:
+            fh.write(junk)
+        mgr.reread_meta(PID)
+        assert hp.name == "From git" and hp.id == PID
+    mgr.reread_meta("nope")                                # unknown: nothing happens
+
+
+@pytest.mark.ui
+def test_the_apps_sync_and_manual_pull_read_a_pulled_project_json(
+        qapp, make_window, monkeypatch, git_isolated):
+    """The automatic sync (``synced``: project.json among the pulled paths) and the
+    History dialog's Pull read it into the project before anything else."""
+    w = make_window()
+    mgr = w._project_mgr
+    hp = mgr.apply_hub_record(_rec(name="Bakeout"))
+    _pull_meta(hp, name="Renamed by A")
+    w._on_project_synced(PID, ["layouts/Overview.json"])
+    assert hp.name == "Bakeout"                            # project.json not pulled
+    w._on_project_synced(PID, ["project.json"])
+    assert hp.name == "Renamed by A"
+
+    from ferrodac.ui import history_view
+    made = {}
+
+    class Dialog:
+        def __init__(self, *a, **k):
+            made.update(k)
+
+        finished = type("S", (), {"connect": lambda self, f: None})()
+
+        def show(self):
+            pass
+    monkeypatch.setattr(history_view, "HistoryDialog", Dialog)
+    w._switch_project(PID)
+    w._open_history()
+    _pull_meta(hp, name="Pulled by hand")
+    made["on_pulled"]()
+    assert hp.name == "Pulled by hand"
+
+
+@pytest.mark.ui
+def test_the_history_dialogs_pull_calls_on_pulled_once_it_succeeded(
+        qapp, tmp_path, git_isolated):
+    import types
+
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.history_view import HistoryDialog
+    (tmp_path / "p").mkdir()
+    calls, outcome = [], {"ok": True}
+
+    def run(path, fn, *, title, why="", on_done=None, on_error=None):
+        on_done(fn(types.SimpleNamespace(
+            last_error=None, remote_url=lambda: "",
+            pull=lambda cred: (outcome["ok"], "x"),
+            push=lambda cred: (True, "Pushed."))))
+    dlg = HistoryDialog(ProjectRepo(str(tmp_path / "p")), "P", None,
+                        git_ops=types.SimpleNamespace(run=run),
+                        on_pulled=lambda: calls.append("pulled"))
+    try:
+        dlg._push()
+        dlg._pull()
+        outcome["ok"] = False
+        dlg._pull()
+        assert calls == ["pulled"]
+    finally:
+        dlg.deleteLater()
+
+
 # -- the app's own optimistic apply -------------------------------------------------
 def test_an_optimistic_apply_does_not_count_as_taken_in(tmp_path):
     """Create and share render the app's own record before the hub answers. That
@@ -242,6 +374,26 @@ def test_a_layout_changed_here_since_the_last_record_is_never_deleted(tmp_path):
     assert mgr.kept_layouts(PID) == ["Edited", "FromGit", "Renamed"]
 
 
+def test_a_layout_file_that_is_no_readable_layout_is_kept_not_a_crash(tmp_path):
+    """A layout file that is JSON but not a layout the comparison reads (a hand
+    edit, a foreign or future tool: ``"panels": 5``; nesting too deep to parse)
+    made the arrival of every record that lacks it raise on the GUI thread: the
+    project stopped updating here. It is compared as text: changed here → kept,
+    byte for byte; still what the last record wrote → the hub's to delete."""
+    bad = '{"layout": {"panels": 5}}\n'
+    mgr = _mgr(tmp_path)
+    hp = mgr.apply_hub_record(_rec(layouts={"Overview": BASE, "Bad": BASE,
+                                            "Deep": BASE, "Theirs": bad}))
+    _git_edit(hp, "Bad", bad)                              # git brought these
+    _git_edit(hp, "Deep", "[" * 100000 + "]" * 100000)
+    raw = {n: open(hp.layout_path(n), "rb").read() for n in ("Bad", "Deep")}
+    assert mgr.apply_hub_record(_rec(version=3)) is hp     # lists only Overview
+    assert hp.version == 3 and mgr.applied_record(PID)[0] == 3
+    assert sorted(hp.layouts()) == ["Bad", "Deep", "Overview"]   # "Theirs" deleted
+    assert {n: open(hp.layout_path(n), "rb").read() for n in raw} == raw
+    assert mgr.kept_layouts(PID) == ["Bad", "Deep"]
+
+
 # -- before any note (an upgrade from 1.4.0), and an unreadable note ---------------
 def test_a_copy_from_before_the_note_keeps_its_git_edits(tmp_path):
     """A cache folder 1.4.0 left (no note): at its own version it is what 1.4.0
@@ -264,12 +416,36 @@ def test_a_copy_from_before_the_note_keeps_its_git_edits(tmp_path):
     assert hp.name == "v3" and _read(hp.layout_path("Overview")) == BASE
 
 
+def test_without_a_note_a_newer_record_keeps_unlisted_layouts_of_a_git_project(
+        tmp_path):
+    """The first record after the upgrade is often newer (colleagues published
+    while this bench was down) and the record before it is unknown. In a project
+    that syncs by git, a layout the record does not list may be a colleague's
+    git-only one: it stays (git carries a real deletion itself). Without git the
+    records are its only way in: the record's list stands, as in 1.4.0."""
+    url = "https://git.example/org/h1.git"
+    for remote, survives in ((url, True), ("", False)):
+        root = tmp_path / ("git" if remote else "nogit")
+        cache = root / "hub_cache"
+        Project(str(cache / PID)).apply_record(_rec(version=5, git_remote=remote))
+        mgr = ProjectManager(str(root / "projects.json"), hub_cache_dir=str(cache))
+        hp = mgr.get(PID)
+        _git_edit(hp, "FromGit", '{"new": true}\n')
+        assert mgr.apply_hub_record(_rec(version=6, name="v6", git_remote=remote)) is hp
+        assert hp.name == "v6" and _read(hp.layout_path("Overview")) == BASE
+        assert ("FromGit" in hp.layouts()) is survives, remote
+        assert mgr.kept_layouts(PID) == (["FromGit"] if survives else [])
+
+
 def test_an_unreadable_note_is_absent(tmp_path, caplog):
     mgr = _mgr(tmp_path)
     hp = mgr.apply_hub_record(_rec())
     _git_edit(hp)
     for junk in ("{not json", '{"version": 2, "record": []}',
-                 '{"version": 2, "record": {"layouts": "x"}}', "[]"):
+                 '{"version": 2, "record": {"layouts": "x"}}', "[]",
+                 '{"version": 2, "record": {"sources": 5}}',
+                 '{"version": 2, "record": {"windows": 5}}',
+                 '{"version": 2, "record": ' + "[" * 100000 + "]" * 100000 + "}"):
         with open(os.path.join(str(tmp_path / "hub_cache"), PID + ".applied"), "w",
                   encoding="utf-8") as fh:
             fh.write(junk)
@@ -317,10 +493,12 @@ def git_isolated(tmp_path, monkeypatch):
 def test_a_reconnect_no_longer_reverts_a_colleagues_chart_name(
         qapp, make_window, tmp_path, monkeypatch, git_isolated):
     """Bug #20 end to end. Bench B has the shared project open; bench A renames a
-    chart through git only (a local clone: no new record). B's sync pulls it. B
-    reconnects: the hub sends its snapshot, the record at the SAME version, and B
-    syncs the open project. 1.4.0 re-applied that record (the old chart name back
-    in B's folder) and pushed it over A's edit, for everyone. The name stays."""
+    chart (and the project) through git only (a local clone: no new record). B's
+    sync pulls it. B reconnects: the hub sends its snapshot, the record at the SAME
+    version, and B syncs the open project. 1.4.0 re-applied that record (the old
+    chart name back in B's folder) and pushed it over A's edit, for everyone. The
+    name stays — and B's next edit publishes A's project name, not the one B had
+    loaded before the pull."""
     pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
     from ferrodac_contract.v1 import data_plane_pb2 as pb
     from hub.core import Hub
@@ -361,16 +539,29 @@ def test_a_reconnect_no_longer_reverts_a_colleagues_chart_name(
     a = tmp_path / "A"                                     # bench A: git only
     ProjectRepo.clone(str(bare), str(a), allow_local=True)
     (a / "layouts" / "Overview.json").write_text(EDITED, encoding="utf-8")
+    meta = json.loads((a / "project.json").read_text(encoding="utf-8"))
+    meta["name"] = "Bakeout (A)"                           # …and renames the project
+    (a / "project.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     assert ProjectRepo(str(a)).sync(author=("A", "a@example.com")).ok
     sync.touch(pid, "test")                                # B pulls it
     settle()
     assert _read(hp.layout_path("Overview")) == EDITED
+    assert hp.name == "Bakeout (A)"
 
     for rec in _hub_records(hub):                          # B reconnects
         w.hub._on_project_gui(rec)
     settle()
     assert _read(hp.layout_path("Overview")) == EDITED
     assert origin("show", "main:layouts/Overview.json") == EDITED
+
+    published = []                                         # B's next edit publishes
+    monkeypatch.setattr(w.hub, "publish_project", published.append)   # A's name
+    hp.add_window("leak test", 10.0, 20.0)
+    w._republish_if_hub(hp)
+    assert [r["name"] for r in published] == ["Bakeout (A)"]
+    assert published[0]["layouts"]["Overview"] == EDITED
+    assert json.loads(_read(os.path.join(hp.path, "project.json")))["name"] == \
+        "Bakeout (A)"
 
 
 def test_a_late_gitea_url_at_the_same_version_reaches_every_bench(tmp_path, monkeypatch):

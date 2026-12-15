@@ -611,8 +611,9 @@ class HubController(QObject):
         silently: the copy's folder is committed first (``keep_offline``, so the
         offline state is in the project history), then the record is applied, a
         WARNING is logged and the status bar says what was replaced (a layout
-        changed here that the record does not list is kept, so not named). Records
-        for that project wait until the commit has run.
+        changed here that the record does not list is kept, so not named, and goes
+        up in a new record: the publish its save would have made). Records for
+        that project wait until the commit has run.
 
         A tombstone hides the copy (its folder stays); the user is told when it was
         the active project or held offline edits (then it is kept, offline).
@@ -663,6 +664,15 @@ class HubController(QObject):
             # a layout changed here since the last hub record is never deleted by
             # one that does not list it: it was kept, not replaced
             stayed = {f"layout “{n}”" for n in mgr.kept_layouts(pid)}
+            if (stayed & set(lost) and p is not None and getattr(p, "is_hub", False)
+                    and mgr.is_on_hub(pid)):
+                # …and, changed here while offline, it goes up now (the publish
+                # its save would have made): the record carries it to every bench,
+                # with or without git, and no bench re-applying the record deletes it
+                mgr.bump_hub(p)                  # published below (newer than record)
+                log.info("project %s (%s): layout(s) changed here offline kept and "
+                         "published at version %d: %s", p.id, p.name, p.version,
+                         ", ".join(mgr.kept_layouts(pid)))
             lost = [what for what in lost if what not in stayed]
             if lost and p is not None:
                 self._say_replaced(p, lost, kept, saved)

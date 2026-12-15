@@ -780,13 +780,18 @@ def _shared_layout(text: str):
     """A named layout file's shared content: the canonical layout of its session
     JSON (``canonical_layout``; its devices and window state are this machine's),
     else the text itself, line endings aside (a text-mode write on Windows turns
-    the record's \n into \r\n)."""
+    the record's \n into \r\n). Never raises: a file that is JSON but not a
+    layout ``canonical_layout`` reads (``"panels": 5``, a hand edit or a foreign
+    tool's; nesting too deep to parse) is compared as text."""
     try:
         data = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         data = None
     if isinstance(data, dict) and isinstance(data.get("layout"), dict):
-        key = canonical_layout(data["layout"])
+        try:
+            key = canonical_layout(data["layout"])
+        except (TypeError, ValueError, RecursionError):
+            key = None                               # not a layout it reads: as text
         if key is not None:
             return ("layout", key)
     return ("text", text.replace("\r\n", "\n"))
@@ -841,6 +846,11 @@ class ProjectManager:
     APPLIED_NOTE = ".applied"   # {"version": N, "at": t, "record": {…}}: the last hub
     #                             record this copy took in (``applied_record``);
     #                             version 0 = none since the app's own optimistic apply
+    # The applied note is a contract across app versions (a rollback reads what a later
+    # version wrote): "version" an int; "record" the hub's record exactly as received,
+    # every field (1.4.1 compares its content to skip a re-send: a shortened record
+    # would make it re-apply, and revert, at every snapshot); version 0 with an empty
+    # record = the app's own optimistic apply. Later versions keep writing that form.
 
     def __init__(self, registry_path: str, hub_cache_dir: str = None):
         self.registry_path = os.path.abspath(registry_path)
@@ -1004,12 +1014,14 @@ class ProjectManager:
                 note = json.load(fh)
             version = int(note.get("version") or 0)
             rec = note.get("record", {})
-            if not isinstance(rec, dict) or not isinstance(rec.get("layouts", {}),
-                                                           dict):
+            if (not isinstance(rec, dict)
+                    or not isinstance(rec.get("layouts") or {}, dict)
+                    or not isinstance(rec.get("sources") or [], list)
+                    or not isinstance(rec.get("windows") or [], list)):
                 raise TypeError("the note's record is not a record")
         except FileNotFoundError:
             return None
-        except (OSError, ValueError, TypeError, AttributeError):
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
             report(logging.getLogger("ferrodac"), "hub project applied-note read",
                    key=path)
             return None
@@ -1043,7 +1055,10 @@ class ProjectManager:
           content stays (1.4.0 re-applied that record at every connect, so what
           differs from it came by git since), and a git_remote that differs from
           the copy's is taken.
-        - An empty git_remote here always takes the hub's."""
+        - An empty git_remote here always takes the hub's. An EMPTY one from the
+          hub is never taken at the same version: to the hub too "" means "no URL
+          known" (a hub without Gitea, a stale one), and blanking the URL here
+          would stop the project's git sync."""
         version = int(rec.get("version") or 1)
         theirs = rec.get("git_remote") or ""
         if note is None:
@@ -1054,23 +1069,39 @@ class ProjectManager:
             if version > note[0] or record_news(note[1], rec):
                 return "apply"
             ref = note[1].get("git_remote") or ""
-        if theirs != ref or (theirs and not cur.git_remote):
+        if theirs and (theirs != ref or not cur.git_remote):
             return "git_remote"
         return "skip"
 
     @staticmethod
-    def _take_git_remote(p, url: str) -> None:
-        """Set copy ``p``'s git_remote to the hub's and change nothing else:
-        project.json is read again first (a git pull may have changed it since it
-        was loaded), so only that key changes in the file."""
+    def _reread_meta(p) -> None:
+        """Read copy ``p``'s project.json into ``p.meta`` again: a git pull may have
+        changed it since it was loaded (a colleague's project name, bookmarks,
+        campaign span …), and every edit here saves ``p.meta`` whole — a stale one
+        puts the old values back in the file, the git sync pushes them, and the
+        next record publishes them over everyone's (DESIGN §8.2). Nothing is
+        written. The record's bookkeeping stays as this machine has it: the
+        version (set by the hub's records; a skipped record may have raised it in
+        memory only) and git_remote (the hub's URL for this copy, never a pulled
+        one). A file that cannot be read, or that names another project, leaves
+        the loaded copy as it is."""
         try:
             with open(os.path.join(p.path, _META), encoding="utf-8") as fh:
                 disk = json.load(fh)
-            if isinstance(disk, dict) and disk.get("id") == p.id:
-                p.meta = disk
-        except (OSError, ValueError):
-            pass                                     # the copy loaded here stands
-        p.set_git_remote(url)
+        except (OSError, ValueError, RecursionError):
+            return                                   # the copy loaded here stands
+        if not isinstance(disk, dict) or disk.get("id") != p.id:
+            return
+        p.meta = {**disk, "version": p.version, "git_remote": p.git_remote}
+
+    def reread_meta(self, pid: str) -> None:
+        """A git pull changed ``pid``'s project.json: read it again into the copy the
+        sync works on (``get``: a local working copy, else the ☁ copy), so the
+        next edit here saves — and publishes — what the pull brought
+        (``_reread_meta``)."""
+        p = self.get(pid)
+        if p is not None:
+            self._reread_meta(p)
 
     @staticmethod
     def _layouts_to_keep(p, rec: dict, note) -> dict:
@@ -1087,14 +1118,27 @@ class ProjectManager:
         that only recorded what the record wrote, or this bench's arrangement, is
         no change). A layout that the last record listed with the same content is
         the hub's to delete (a colleague deleted it); one that record did not list
-        (or an optimistic apply's empty record) stays. Without a note the record
-        before is unknown and ``apply_record``'s rule stands.
+        (or an optimistic apply's empty record) stays.
+
+        Without a note (the first record after an upgrade from 1.4.0, or an
+        unreadable note) the record before is unknown. A project that syncs by
+        git (a git_remote here or in ``rec``) keeps every layout ``rec`` does not
+        list: git may have brought it, and git carries a real deletion itself (a
+        pull deletes a file nobody changed here). Without git the records are the
+        only way a layout arrives, so ``apply_record``'s rule stands.
+
+        A keep wins over a delete: a colleague's deletion (or rename) of a layout
+        kept here is undone once this bench publishes its next record (the layout
+        is back on every bench, nothing is lost; deleting it again sticks) —
+        losing a colleague's layout for everyone is the worse error.
 
         ``{name: the file's bytes}``: the caller lists them in the record it hands
-        ``apply_record`` (shared with the hub, so not changed), which then rewrites
-        rather than deletes them, and puts their exact bytes back."""
+        ``apply_record`` (a copy: the hub's ``rec`` is not changed), which then
+        rewrites rather than deletes them, and puts their exact bytes back."""
         if note is None:
-            return {}
+            if not (p.git_remote or rec.get("git_remote")):
+                return {}
+            note = (0, {})                           # unknown: none was the hub's
         last = {_safe(n): blob for n, blob in (note[1].get("layouts") or {}).items()}
         wanted = {_safe(n) for n in (rec.get("layouts") or {})}
         keep: dict = {}
@@ -1254,9 +1298,14 @@ class ProjectManager:
         if cur is not None and not force and not optimistic:
             how = self._taken_in(cur, rec, note)
             if how != "apply":                       # taken in already: the folder
-                theirs = rec.get("git_remote") or ""  # keeps its content
+                self._reread_meta(cur)               # keeps its content (as pulled)
+                theirs = rec.get("git_remote") or ""
+                logging.getLogger("ferrodac").debug(
+                    "project %s: version %d taken in already (note: %s); %s", pid,
+                    version, "none" if note is None else note[0],
+                    "the hub's git_remote taken" if how == "git_remote" else "skipped")
                 if how == "git_remote" and cur.git_remote != theirs:
-                    self._take_git_remote(cur, theirs)
+                    cur.set_git_remote(theirs)       # (over the content as pulled)
                 if how == "git_remote" or note is None:
                     self._note_applied(pid, rec)
                 if cur.version < version:            # never left below the hub's version

@@ -974,9 +974,13 @@ class MainWindow(QMainWindow):
         shows its files — the navigator (layouts, reports, procedures) and, for the
         active project, an open History dialog (it shows that project only), the
         documents' images (a plot that was a broken picture a moment ago appears)
-        and the procedure instances when theirs changed."""
-        self._refresh_explorer()
+        and the procedure instances when theirs changed. A pulled project.json is
+        read into the project first: the next edit here saves the whole of it, so
+        what was loaded before would put a colleague's name or bookmarks back."""
         mgr = self._project_mgr
+        if "project.json" in files:
+            mgr.reread_meta(pid)
+        self._refresh_explorer()
         if mgr.active is None or mgr.active.id != pid:
             return
         if getattr(self, "_history_dialog", None) is not None:
@@ -4917,11 +4921,14 @@ class MainWindow(QMainWindow):
             except (OSError, subprocess.SubprocessError):
                 return None
             return hub_credential_for(url, p.id, c)  # never the hub's token elsewhere
+        def pulled():                               # a manual Pull: read what it changed
+            self._project_mgr.reread_meta(pid)      # (project.json) like the auto sync
+            self._refresh_explorer()
         self._history_dialog = HistoryDialog(
             repo, self._project_mgr.active.name, self,
             on_remote_changed=on_remote_changed, author=self._git_identity(),
             cred=hub_cred, git_ops=self._git_ops,
-            sync_status=lambda: self._project_sync.describe(pid))
+            sync_status=lambda: self._project_sync.describe(pid), on_pulled=pulled)
         self._history_dialog.finished.connect(
             lambda _=0: setattr(self, "_history_dialog", None))
         self._history_dialog.show()

@@ -295,7 +295,9 @@ def test_the_hubs_newer_version_replacing_offline_edits_is_kept_and_said(
     — nothing logged, nothing shown. The hub's version still wins, but the offline
     state is committed to the project history first, a WARNING is logged and the
     status bar says what was replaced. The layout, made here after the last hub
-    record arrived, is not v5's to delete: it stays and is not named."""
+    record arrived, is not v5's to delete: it stays, is not named, and goes up at
+    once in a record on top of v5 (the publish its save would have made): it
+    reaches every bench, and no bench re-applying v5 deletes it."""
     import logging
     import os
     import subprocess
@@ -322,8 +324,11 @@ def test_the_hubs_newer_version_replacing_offline_edits_is_kept_and_said(
         w2.hub._on_project_gui(_rec("hubX", "Shared X (colleague)", version=5))
         assert os.path.exists(layout)                    # held until the commit ran
         assert _pump(qapp, lambda: hp.name == "Shared X (colleague)")
-    assert hp.version == 5 and "Bench_offline" in hp.layouts()
-    assert os.path.exists(layout) and sent == []
+    assert hp.version == 6 and "Bench_offline" in hp.layouts()
+    assert os.path.exists(layout)
+    # (the switch made "Default" here too, never published: it goes up with it)
+    assert [(r["version"], r["name"], sorted(r["layouts"])) for r in sent] == [
+        (6, "Shared X (colleague)", ["Bench_offline", "Default"])]
     assert mgr.offline_base("hubX") is None and mgr.is_on_hub("hubX")
     assert len(notices) == 1
     assert "replaced changes made here offline (name)" in notices[0]
@@ -342,7 +347,9 @@ def test_an_older_hub_version_from_a_colleague_also_wins_over_offline_edits(
     """Both sides edited, ours more often: the hub's (lower) version is no longer
     overwritten by ours on the hub (the colleague's edit lost there, silently);
     the hub wins here too, ours kept. With no commit possible (no keeper) the
-    replaced record is saved beside the folder instead, and the message says so."""
+    replaced record is saved beside the folder instead, and the message says so.
+    (The layout the switch made here, never published, is kept and goes up on top
+    of the hub's version.)"""
     import json
     app_dir = tmp_path / "app"
     w = make_window(app_dir=app_dir)
@@ -364,7 +371,9 @@ def test_an_older_hub_version_from_a_colleague_also_wins_over_offline_edits(
     w2.hub._keep_offline = None                          # no git: the fallback
     w2.hub._on_project_gui(_rec("hubX", "Colleague's", version=4))
     hp = mgr.get("hubX")
-    assert hp.name == "Colleague's" and hp.version == 4 and sent == []
+    assert hp.name == "Colleague's" and hp.version == 5
+    assert [(r["version"], r["name"], sorted(r["layouts"])) for r in sent] == [
+        (5, "Colleague's", ["Default"])]
     assert len(notices) == 1
     assert "replaced changes made here offline (name" in notices[0]
     saved = notices[0].split("saved in ", 1)[1].rstrip(".")
@@ -377,7 +386,7 @@ def test_an_older_hub_version_from_a_colleague_also_wins_over_offline_edits(
     w2.hub._projsync = _recording_sync(sent)
     w2.hub._viewer = _inert_hub_client()
     w2.hub._on_project_gui(_rec("hubX", "Colleague's", version=4))
-    assert [r["name"] for r in sent] == ["mine"] and hp.name == "mine"
+    assert [r["name"] for r in sent] == ["Colleague's", "mine"] and hp.name == "mine"
 
 
 @pytest.mark.ui
