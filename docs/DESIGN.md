@@ -2425,7 +2425,10 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   `clear_history` just emptied, or the pause redraw) and a new route's first draw
   replace a curve whole. A coarse window result never
   overwrites the span of a finer detail drawn since the navigation, and no result
-  overwrites a span its own read failed to serve.
+  overwrites a span its own read failed to serve. Keep means keep what is DRAWN: a
+  detail records only the sub-spans it served, a re-route (a fresh buffer: rename,
+  route toggle, display names synced in) forgets the curve's read state, and a keep
+  span that holds no buffered sample takes the result.
 - **I-13 The view is in the display spec; supersession is range-aware.** ChartFeed
   holds each chart's wanted view (the last settled pan/zoom). A curve has two
   request slots, BASE (the window envelope: navigation, route backfill, fill
@@ -2441,7 +2444,14 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   `query_strict` raise where `coverage` / `query` answer empty): a span a failing
   tier could not serve keeps what the curve showed there, the read is retried with
   bounded backoff (0.25 s, 1 s, 4 s) from the current spec, and then the curve is
-  marked "failed to load" (a label over the plot; the drawing is still kept). Every
+  marked "failed to load" (a label over the plot; the drawing is still kept). A
+  slot so marked gets one more attempt per prefetch fill (the base also per
+  gesture), its count kept: a success clears the label, a failure keeps it without
+  a new retry chain. The coverage half applies only to a series no LOCAL base tier
+  (RAM, the local store) holds — a locally recorded series is partitioned as
+  `query()` does, so an acquisition PC with its hub down shows no failure — and a
+  hub that sat on a GetCoverage deadline is asked again at most once a second, by
+  one read at a time (a hung hub must not hold both ReadService workers). Every
   other caller of `Resolver.query` / `HubReadTier.query` / `coverage` (exports,
   analysis, procedures, the Timeline preview) keeps the old contract: a failed tier
   reads as no data. A visible loading band over pending spans is phase B.
