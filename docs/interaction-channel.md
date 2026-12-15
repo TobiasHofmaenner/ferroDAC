@@ -54,8 +54,9 @@ channel mirrors it part-for-part:
 Answering is deliberately **non-blocking** (no hard app-modal that freezes the app):
 
 - **One shared store, first-responder-wins.** `PendingInteractions` is the single
-  source of truth the inbox, the arrival toast, the control surface and (future) the
-  hub all read + resolve. `resolve(id, answer, by=…)` invokes the stored `on_response`
+  source of truth the inbox, the arrival toast, the control surface and the hub relay
+  all read + resolve. `resolve(id, answer, by=…)` checks the answer against the
+  prompt's kind (see *Typed answers* below), invokes the stored `on_response`
   **exactly once**, records **who** answered + **when**, drops the prompt, and signals.
   A second answer (a race between two surfaces) is a no-op.
 - **A persistent Requests inbox** (its own dock, tabbed with Events) with an
@@ -84,12 +85,75 @@ through the same store (so it is still first-responder-wins):
 - **`device.prompts`** (read scope) — list open requests as JSON, each with the `kind`
   that says how to answer.
 - **`device.respond {id, answer}`** (control scope) — resolve one. `answer` matches the
-  kind (bool for confirm, an option for choice, a string for text, `true` for
-  acknowledge). The verb **validates the answer against the kind** before it reaches the
-  driver (a non-bool confirm or an out-of-`options` choice is rejected with an error, not
-  passed through) — the GUI can only produce well-typed answers, but a connector posts
-  free JSON, and a wrong-typed answer must never drive hardware. The resolving connector's
-  name is recorded on the provenance tag (`answered by connector:<name>`).
+  kind (bool for confirm, an option for choice, a non-blank string for text, `true` for
+  acknowledge). A wrong-typed answer is refused with an error (`answer refused: …`) and
+  the request stays open — the GUI can only produce well-typed answers, but a connector
+  posts free JSON, and a wrong-typed answer must never drive hardware. The resolving
+  connector's name is recorded on the provenance tag (`answered by connector:<name>`).
+
+## Typed answers (G12)
+
+Every answer, from every surface — the inbox and toast, the local API, a hub viewer — is
+checked against the prompt's `kind` **once, in the store** (`PendingInteractions.respond`,
+with the Qt-free `core.interaction.coerce_answer`), before the driver's `on_response`
+sees it:
+
+| kind | accepted (the driver gets) | refused |
+|------|----------------------------|---------|
+| `confirm` | `true` / `false` (a bool) | anything else: `"yes"`, `"no"`, `1`, a trigger, no value |
+| `choice` | one of `options` (a string naming an option is that option: the hub carries options as text) | anything else |
+| `text` | a non-blank string | blank, a number, a bool, no value |
+| `acknowledge`, a `choice` without options, an unknown kind (all render a single OK) | `true`, or the wire's bare trigger → `true` | `false`, any other value, no value |
+
+A refused answer is **never read as True**: the prompt stays open, the driver is not
+called, no provenance tag is written, the store logs a WARNING and emits `refused`, and
+the app says it on the status line ("Answer refused — …; the request is still open").
+The local API returns the reason as its error. A driver's own timeout default goes
+through the same check (a mistyped default is not given; the prompt stays pending). A
+critical prompt still never proceeds by itself. The reason is bounded (at most 300
+characters; a long answer is elided in it), as it is sent on to every viewer; the agent
+also cuts a hub answerer's label (`by`) to 120 characters.
+
+**A remote card of a kind this build does not know.** On a viewer, a remote card's answer
+is relayed to the owning agent, which checks it again with its own build. For a known kind
+the viewer checks it too (as above); for a kind the viewer does not know, only the owner
+(a newer build) can judge it, so the viewer passes any value but none on unchanged
+(`coerce_answer(..., relayed=True)`), as 1.4.0's local API did. A new kind must still be
+answerable from benches at the release floor: their inbox shows it as a single OK
+(`true`), and only their local API can send another value.
+
+**Hub answers.** The agent hands a viewer's `PromptResponse` on exactly as it came —
+`boolean` → a bool, `text` → a string, a bare `trigger` → `TRIGGER`, no value →
+`NO_ANSWER` (both falsy sentinels) — and the store does the check (before this, a trigger
+or a value-less response arrived as `True`). The hub (v1.2.1, as deployed) acks
+`RespondPrompt` as soon as it queues the answer and has no way to carry a refusal back to
+the viewer. So for a refused hub answer the agent **closes the prompt on the hub** with
+`answer_text = "refused: <reason>"` and **opens the same question again under a new hub
+id** (`HubAgent.reissue_prompt`): every viewer, 1.4.0 included, sees the card go and come
+back, answerable. An answer to the old id that reaches the hub after the close is refused
+there (ok=false). One the hub had already queued (and acked) reaches the agent after the
+re-ask: it answers the same, still open question, so the agent maps it to the prompt
+(the original id and the newest 32 ids it was re-asked away from) and the store checks and
+counts it like any other — first responder wins, nothing is dropped unseen. Locally
+nothing changes: the store, the driver and the provenance tag keep the prompt's own id;
+the agent's open-prompt mirror maps it to the id the hub knows (also for re-announces,
+the reconnect replay and the final close). A bench that is agent and viewer at once (the
+default) gets its own prompt events echoed back; it ignores the echo of its re-asked
+prompts (the old id's close, the new id's open), and a close of any of its own still-open
+prompts, so its card stays put and no duplicate "remote" card appears. (The same guard
+keeps its prompts when the hub closes them for a dropped agent session; the agent
+re-publishes them on reconnect.)
+
+**Re-asks are paced** (`ui.interactions.HubReasks`): at most one per prompt per second.
+Refusals inside that window fold into one re-ask at its end, with the latest reason, so
+a client that keeps sending wrong answers (the hub has no authentication, G8) cannot make
+every viewer's card, toast and — for a critical prompt — Requests dock come and go faster
+than that; an answer meanwhile still counts, and an answered prompt is not re-asked. The
+bench remembers the newest 32 hub ids per prompt for the echo guard. G8 itself is not
+closed by this: any hub client can still open prompts of its own on every viewer.
+
+**The LSC.** A confirm `RESPOND`s the affirmative option only for the bool `True`; any
+other answer that somehow reached the driver is the negative option, never a truthy yes.
 
 ## Safety model — an answer is intent, not a bypass
 
@@ -113,9 +177,13 @@ concrete guarantees back this up:
 
 ## Deliberately deferred
 
-- **Hub relay of prompts to a remote operator.** The store, the Qt-free `Prompt`, and
-  the verbs were all built so a remote operator can answer over the hub, but the actual
-  hub relay (publishing open prompts and routing an answer back to the owning client) is
-  a follow-up — the same shape as the §5.3 remote-command leg.
+- **Who may answer.** Any hub viewer and any paired local-API connector may answer any
+  prompt (first responder wins); answers are typed, not yet authorised. Restricting
+  control answers to the controller bench needs operator identity on the wire, a hub
+  change (planned with RBAC).
+- **A refusal reason on the viewer.** A viewer only sees the card close and come back.
+  The reason travels in `PromptClosed.answer_text`, but neither the deployed hub nor any
+  viewer records or shows it yet; it is logged (WARNING) and shown only on the owning
+  bench.
 - Toast/banner visual polish (positioning, stacking multiple arrivals) is intentionally
   minimal; the surface is functional and offscreen-constructible for review.

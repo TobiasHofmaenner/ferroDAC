@@ -878,6 +878,15 @@ class HubController(QObject):
         if self._agent is not None:
             self._agent.close_prompt(str(prompt_id), str(answer_text), str(by))
 
+    def reissue_prompt(self, prompt_id, answer_text="", by=""):
+        """AGENT: a viewer's answer to one of OUR prompts was refused (G12) → close it on the
+        hub with ``answer_text`` ("refused: <reason>") and ask the same question again
+        under a new hub id, so every viewer gets the card back (HubAgent.reissue_prompt).
+        Returns the new hub id; None when not an agent or the prompt was never published."""
+        if self._agent is None:
+            return None
+        return self._agent.reissue_prompt(str(prompt_id), str(answer_text), str(by))
+
     def respond_remote_prompt(self, prompt_id, answer, by="") -> None:
         """VIEWER: answer a hub-relayed prompt → routed to the owning agent, which resolves it
         and drives the device (first-responder-wins). The RespondPrompt Ack surfaces on

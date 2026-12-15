@@ -4,9 +4,11 @@ The Qt half of the interaction channel (the tag-store analogue of ``markers.py``
 
   * :class:`PendingInteractions` — a QObject store of OPEN prompts (id → prompt + its
     driver ``on_response`` callback + who/when answered). It is the SINGLE source of
-    truth the inbox, the arrival toast, the control surface and (future) the hub all
-    read + resolve, so answering is first-responder-wins: ``resolve`` invokes the
-    stored callback exactly once, records the responder, drops the prompt, and signals.
+    truth the inbox, the arrival toast, the control surface and the hub relay all
+    read + resolve, so answering is first-responder-wins: ``resolve`` checks the answer
+    against the prompt's kind (``core.interaction.coerce_answer``: a value-less or
+    mismatched answer is refused, the prompt stays open), invokes the stored callback
+    exactly once, records the responder, drops the prompt, and signals.
   * :func:`build_answer_controls` — the answer widgets AUTO-GENERATED from a prompt's
     ``kind`` (confirm→[Yes]/[No], choice→option buttons, text→field+submit,
     acknowledge→[OK]). The structured prompt IS the UI spec, so a new device's new
@@ -16,6 +18,8 @@ The Qt half of the interaction channel (the tag-store analogue of ``markers.py``
   * :class:`RequestToast` — a non-blocking arrival banner, answerable inline, that
     auto-tucks into the inbox after a few seconds (a CRITICAL one is sticky, and a
     routine arrival never displaces it).
+  * :class:`HubReasks` — an owning bench's paced re-ask of a prompt on the hub after a
+    viewer's answer to it was refused (G12).
 
 Threading: a prompt arrives on the manager's ``device_prompt`` signal (QueuedConnection),
 so everything here runs on the GUI thread; the driver's ``on_response`` runs here too and
@@ -43,7 +47,7 @@ from qtpy.QtWidgets import (
 )
 
 from ..core.interaction import (
-    ABORT, CHOICE, CONFIRM, STAY, TEXT, prompt_to_dict)
+    ABORT, CHOICE, CONFIRM, STAY, TEXT, AnswerRefused, coerce_answer, prompt_to_dict)
 
 log = logging.getLogger("interaction")
 
@@ -59,9 +63,10 @@ _MAX_OPEN_PER_DEVICE = 64
 class _Open:
     """One open prompt + its driver callback + the answer bookkeeping (who/when)."""
 
-    def __init__(self, prompt, on_response):
+    def __init__(self, prompt, on_response, relayed=False):
         self.prompt = prompt
         self.on_response = on_response
+        self.relayed = relayed        # answers go on to the owning agent over the hub
         self.answer = None
         self.answered_by = None       # "operator" | "connector:<name>" | "timeout:*"
         self.answered_at = None       # epoch seconds
@@ -76,11 +81,14 @@ class PendingInteractions(QObject):
       * ``added``     — a NEW prompt arrived (the Prompt) → the arrival toast pops.
       * ``resolved``  — a prompt was answered (the :class:`_Open` record: prompt + answer
                         + answered_by/at) → the app auto-emits the provenance tag.
+      * ``refused``   — an answer did not fit the prompt's kind (prompt, by, reason); the
+                        prompt stays open → the app says so (and re-asks a hub viewer).
     """
 
     changed = Signal()
     added = Signal(object)
     resolved = Signal(object)
+    refused = Signal(object, str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -88,11 +96,13 @@ class PendingInteractions(QObject):
         self._timers: dict[str, QTimer] = {}
 
     # -- mutations -----------------------------------------------------------
-    def add(self, prompt, on_response=None) -> str:
+    def add(self, prompt, on_response=None, *, relayed: bool = False) -> str:
         """File a device-raised prompt. Idempotent by id (a re-delivered prompt is
         ignored). Arms the timeout timer if the prompt declares one. A device that
         floods the store past _MAX_OPEN_PER_DEVICE open prompts is throttled (the new
-        prompt is dropped + logged) so a driver bug can't melt the inbox."""
+        prompt is dropped + logged) so a driver bug can't melt the inbox. ``relayed``:
+        a viewer's remote card, whose ``on_response`` relays the answer to the owning
+        agent, which checks it again (see ``coerce_answer``'s ``relayed``)."""
         if prompt.id in self._open:
             return prompt.id
         if sum(1 for e in self._open.values()
@@ -100,7 +110,7 @@ class PendingInteractions(QObject):
             log.warning("device %s already has %d open prompts — dropping %s (flood guard)",
                         prompt.device_id, _MAX_OPEN_PER_DEVICE, prompt.id)
             return prompt.id
-        self._open[prompt.id] = _Open(prompt, on_response)
+        self._open[prompt.id] = _Open(prompt, on_response, relayed)
         if prompt.timeout and prompt.timeout > 0:
             t = QTimer(self)
             t.setSingleShot(True)
@@ -112,10 +122,36 @@ class PendingInteractions(QObject):
         return prompt.id
 
     def resolve(self, pid: str, answer, by: str = "operator") -> bool:
-        """Answer prompt ``pid`` with ``answer`` (recording WHO via ``by``). The FIRST
-        caller wins: if it is already gone (answered by another surface) this is a no-op
-        returning False. Invokes the driver's ``on_response(answer)`` once, drops the
-        prompt, and emits ``resolved`` + ``changed``. Runs on the GUI thread."""
+        """Answer prompt ``pid`` with ``answer`` (recording WHO via ``by``): True once
+        answered, False if it was already gone. See :meth:`respond`; raises
+        :class:`~ferrodac.core.interaction.AnswerRefused` like it."""
+        return self.respond(pid, answer, by) is not None
+
+    def respond(self, pid: str, answer, by: str = "operator"):
+        """Answer prompt ``pid`` with ``answer`` (recording WHO via ``by``) → the typed
+        answer the driver got. The FIRST caller wins: if it is already gone (answered by
+        another surface) this is a no-op returning None. The answer is checked against
+        the prompt's kind first, here and only here for every surface
+        (``core.interaction.coerce_answer``): one that does not fit is REFUSED — logged,
+        ``refused`` emitted, :class:`AnswerRefused` raised, the prompt left open and the
+        driver not called. Otherwise invokes the driver's ``on_response(answer)`` once,
+        drops the prompt, and emits ``resolved`` + ``changed``. Runs on the GUI thread."""
+        entry = self._open.get(pid)
+        if entry is None:
+            return None                      # already answered — first-responder wins
+        try:
+            typed = coerce_answer(entry.prompt, answer, relayed=entry.relayed)
+        except AnswerRefused as exc:         # the reason names the answer, bounded
+            log.warning("prompt %s: answer from %.120s refused — %s; the request stays open",
+                        pid, by, exc)
+            self.refused.emit(entry.prompt, str(by), str(exc))
+            raise
+        self._deliver(pid, typed, by)
+        return typed
+
+    def _deliver(self, pid: str, answer, by: str) -> bool:
+        """Settle prompt ``pid`` with an answer that needs no kind check (a typed one, or
+        a timeout policy's): the driver's ``on_response(answer)`` once, drop, signal."""
         entry = self._open.pop(pid, None)
         if entry is None:
             return False                     # already answered — first-responder wins
@@ -139,7 +175,9 @@ class PendingInteractions(QObject):
 
     def _timed_out(self, pid: str) -> None:
         """Apply the prompt's on_timeout policy. A CRITICAL prompt never silently
-        proceeds: only an explicit ABORT is honoured, else it stays pending."""
+        proceeds: only an explicit ABORT is honoured, else it stays pending. A default
+        answer that does not fit the prompt's kind is not given either (it stays
+        pending, logged): a driver's mistyped default must not read as yes."""
         entry = self._open.get(pid)
         if entry is None:
             return
@@ -149,9 +187,14 @@ class PendingInteractions(QObject):
         if entry.prompt.is_critical and policy != ABORT:
             return                           # critical never auto-answers on a default
         if policy == ABORT:
-            self.resolve(pid, None, by="timeout:abort")
-        else:
-            self.resolve(pid, policy, by="timeout")   # a literal default answer
+            self._deliver(pid, None, by="timeout:abort")   # the policy, not an answer
+            return
+        try:
+            default = coerce_answer(entry.prompt, policy)  # a literal default answer
+        except AnswerRefused as exc:         # the reason names the default, bounded
+            log.warning("prompt %s: timeout default not given — %s; it stays open", pid, exc)
+            return
+        self._deliver(pid, default, by="timeout")
 
     def withdraw(self, *device_ids) -> int:
         """Drop every OPEN prompt raised by one of these device ids WITHOUT invoking
@@ -220,6 +263,97 @@ class PendingInteractions(QObject):
 
 
 # --------------------------------------------------------------------------- #
+#  The owning bench's re-ask of a prompt whose hub answer was refused (G12)
+# --------------------------------------------------------------------------- #
+REASK_MIN_S = 1.0     # at most one re-ask per prompt per this many seconds
+REASK_KEEP = 32       # the newest hub ids per prompt remembered as ours (the echo guard)
+_now = time.monotonic   # the pacing clock (a test sets it)
+
+
+class HubReasks(QObject):
+    """AGENT: asks a prompt again on the hub after a viewer's answer to it was refused.
+
+    The deployed hub acks a RespondPrompt as soon as it queues it and has no way to carry
+    a refusal back, so the owning bench closes the prompt on the hub with
+    ``answer_text`` "refused: <reason>" and opens the same question under a new hub id —
+    ``reissue(prompt_id, answer_text, by) → new hub id | None`` (HubController.
+    reissue_prompt → HubAgent.reissue_prompt): every viewer, 1.4.0 included, gets the
+    card back. The local prompt keeps its id.
+
+    Paced: at most one re-ask per prompt per REASK_MIN_S. A refusal inside that window is
+    folded into a single re-ask at its end (with the latest reason), so a client that
+    keeps sending wrong answers (the hub has no authentication, G8) cannot make every
+    viewer's card, toast and — for a critical prompt — Requests dock come and go faster
+    than that. An answer to the prompt's current hub id in the meantime is checked and
+    counted as usual; a refused answer's viewer waits at most REASK_MIN_S for its card.
+
+    :meth:`owns` — a hub id one of our prompts was re-asked under (the newest REASK_KEEP
+    per prompt; ids of answered prompts are dropped on the next re-ask). A bench that is
+    agent and viewer gets those back on its own viewer stream; they are not another
+    bench's prompts."""
+
+    def __init__(self, store, reissue, parent=None):
+        super().__init__(parent)
+        self._store = store
+        self._reissue = reissue
+        self._ids: dict = {}        # hub id -> local prompt id, oldest first
+        self._last: dict = {}       # local prompt id -> _now() of its last re-ask
+        self._due: dict = {}        # local prompt id -> (answer_text, by) awaiting its window
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._flush)
+
+    def refused(self, prompt_id, answer_text: str, by: str) -> None:
+        """A hub answer to ``prompt_id`` was refused (the store already said so): re-ask
+        it now, or at the end of its window when it was re-asked less than REASK_MIN_S
+        ago."""
+        if self._wait(prompt_id) <= 0:
+            self._due.pop(prompt_id, None)
+            self._reask(prompt_id, answer_text, by)
+            return
+        self._due[prompt_id] = (answer_text, by)
+        self._arm()
+
+    def owns(self, hub_id) -> bool:
+        return hub_id in self._ids
+
+    def _wait(self, prompt_id) -> float:
+        last = self._last.get(prompt_id)
+        return 0.0 if last is None else REASK_MIN_S - (_now() - last)
+
+    def _reask(self, prompt_id, answer_text, by) -> None:
+        if self._store.get(prompt_id) is None:
+            return                  # answered or withdrawn meanwhile: nothing to ask again
+        self._last[prompt_id] = _now()
+        new_id = self._reissue(prompt_id, answer_text, by)
+        is_open = self._store.get
+        self._ids = {h: pid for h, pid in self._ids.items() if is_open(pid) is not None}
+        self._last = {pid: t for pid, t in self._last.items() if is_open(pid) is not None}
+        if not new_id:
+            return                  # not an agent (any more): nothing went to the hub
+        self._ids[new_id] = prompt_id
+        mine = [h for h, pid in self._ids.items() if pid == prompt_id]
+        for h in mine[:-REASK_KEEP]:
+            del self._ids[h]
+
+    def _arm(self) -> None:
+        if not self._due:
+            self._timer.stop()
+            return
+        wait = min(self._wait(pid) for pid in self._due)
+        self._timer.start(max(0, int(wait * 1000) + 1))
+
+    def _flush(self) -> None:
+        for pid, (answer_text, by) in list(self._due.items()):
+            if self._store.get(pid) is None:
+                del self._due[pid]
+            elif self._wait(pid) <= 0:
+                del self._due[pid]
+                self._reask(pid, answer_text, by)
+        self._arm()
+
+
+# --------------------------------------------------------------------------- #
 #  Answer controls — AUTO-GENERATED from the prompt's kind (the UI spec)
 # --------------------------------------------------------------------------- #
 def build_answer_controls(prompt, respond) -> list:
@@ -253,6 +387,16 @@ def build_answer_controls(prompt, respond) -> list:
         return [edit, submit]
     # ACKNOWLEDGE (and any unknown kind) — a single OK
     return [_ack_button(respond)]
+
+
+def _answer(store, pid, answer, by: str = "operator") -> bool:
+    """A UI responder: answer through the shared store. The controls only build typed
+    answers, but a refusal must never raise out of a Qt slot: the store has logged it
+    and emitted ``refused`` (the app says it), and the request stays open."""
+    try:
+        return store.resolve(pid, answer, by=by)
+    except AnswerRefused:
+        return False
 
 
 def _ack_button(respond) -> QPushButton:
@@ -387,7 +531,7 @@ class RequestsPanel(QWidget):
     def _responder(self, pid):
         # resolve through the shared store so the inbox, the toast and the control
         # surface all race into ONE answer book (first-responder-wins).
-        return lambda answer: self.store.resolve(pid, answer, by="operator")
+        return lambda answer: _answer(self.store, pid, answer)
 
 
 # --------------------------------------------------------------------------- #
@@ -473,8 +617,7 @@ class RequestToast(QFrame):
         # they answer only while their content is still the shown one
         for w in build_answer_controls(
                 prompt, lambda answer, pid=prompt.id, c=content: (
-                    c is self._content
-                    and self.store.resolve(pid, answer, by="operator"))):
+                    c is self._content and _answer(self.store, pid, answer))):
             row.addWidget(w)
         row.addStretch(1)
         later = QToolButton()          # tuck it away NOW without answering (it stays in the inbox)
