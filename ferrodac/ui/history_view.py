@@ -22,10 +22,13 @@ def _ago(ts: int) -> str:
 
 class HistoryDialog(QDialog):
     def __init__(self, repo, project_name, parent=None, on_remote_changed=None,
-                 author=None, cred=None, git_ops=None, sync_status=None):
+                 author=None, cred=None, git_ops=None, sync_status=None,
+                 on_pulled=None):
         super().__init__(parent)
         self.repo = repo
         self._on_remote_changed = on_remote_changed   # app: persist URL + share if on hub
+        self._on_pulled = on_pulled                   # app: after a pull, read what it
+        #                                               changed (project.json) again
         self._author = author                         # (name, email) for commits, or None
         self._cred = cred                             # () -> (user, pass)|None: ephemeral
         #                                               hub git credential for push/pull
@@ -153,7 +156,7 @@ class HistoryDialog(QDialog):
                 if repo.last_error:
                     return False, f"Not pulled: {repo.last_error}"
             return repo.pull(self._git_cred())
-        self._sync(op, "Pulling…")
+        self._sync(op, "Pulling…", after=self._on_pulled)
 
     def _git_cred(self):
         """The ephemeral hub credential for this project (a provisioned repo has no
@@ -161,10 +164,11 @@ class HistoryDialog(QDialog):
         fresh on the worker via _sync, so it never sits in the dialog."""
         return self._cred() if self._cred is not None else None
 
-    def _sync(self, op, busy):
+    def _sync(self, op, busy, after=None):
         # push/pull hit the network → off the GUI thread (no processEvents freeze).
         # op(repo) runs on a worker: queued on the app's git queue when given (one
         # git at a time per repo), else on the exclusive "project-git-sync" lane.
+        # ``after()`` runs on the GUI thread once the op succeeded.
         from .tasks import run_task
         self._result.setText(busy)
 
@@ -173,6 +177,8 @@ class HistoryDialog(QDialog):
         def show(res):
             finished.append(True)
             ok, msg = res
+            if ok and after is not None:
+                after()                             # first: the dialog may be closed
             try:
                 self._result.setText(("✔ " if ok else "✕ ") + (msg or ""))
                 self.refresh()
