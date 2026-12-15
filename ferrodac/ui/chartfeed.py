@@ -20,11 +20,15 @@ wanted view, the last settled pan/zoom, which ChartFeed holds per chart). A
 window/zoom query result that lands after its submit (ReadService → GUI thread) is
 applied only if:
 
-1. it is the NEWEST request issued in ITS slot for that (panel, key) — checked on the
-   GUI thread at delivery (`_seq`/`_win_req`), not only on the read worker. A request
-   supersedes only its own slot (the ReadService key is per slot too), so a coarse
-   base never cancels a finer detail; a navigation (a reconcile that is forced or
-   changes the mode) starts a new generation and drops every detail in flight;
+1. it is the current request of ITS slot for that (panel, key) — checked on the GUI
+   thread at delivery (`_seq`/`_win_req`), not only on the read worker. A request
+   affects only its own slot (the ReadService key is per slot too), so a coarse base
+   never cancels a finer detail. In the BASE slot the newest request wins. In the
+   DETAIL slot one read is in flight per curve: a newer request waits as the slot's
+   next (a newer one replaces it) and is sent when the one in flight lands or fails,
+   so a drag on a slow hub still lands its reads (spliced over their own spans). A
+   navigation (a reconcile that is forced or changes the mode) starts a new
+   generation and drops every detail in flight or waiting;
 2. an UN-OWNED result (LIVE reset, PLAYING backdrop, LIVE/PLAYING route backfill,
    LIVE zoom) never overwrites samples newer than its own last sample: buffered
    samples past the envelope's end (the live tail, or advance() slices that landed
@@ -64,10 +68,13 @@ a hub coverage not known) keeps what the curve showed there, and the read is ret
 with backoff (`later`, the app's QTimer.singleShot) from the CURRENT spec — the base
 span for a base, the wanted view for a detail. After the last retry the curve is
 marked "failed to load" (ChartPanel.set_load_state), its drawing still kept; a slot
-so marked gets ONE more attempt on each prefetch fill (and its base on each gesture),
-a success clearing the mark. A prefetch fill is not navigation: `refresh()`
-re-requests only curves whose base draw is not complete (never drawn, empty, failed)
-and leaves drawn curves alone. Each slot's request in flight and the spans a failed
+so marked gets ONE more attempt on each prefetch fill (and its base on a gesture's
+first step), a success clearing the mark. One retry read is in flight per feed (a
+hung hub keeps at most one read worker on retries). A prefetch fill is not
+navigation: `refresh(filled)` re-requests a base only where the fill can change it
+(never drawn, failed, drawn empty with its source filled, or drawn with filled data
+it does not show — _base_stale) and leaves the other curves alone. Each slot's
+request in flight (less what it already served) and the spans a failed
 read did not serve reach the panel as its loading band (ChartPanel.set_pending):
 "loading", then "failed" once the retries ran out, only where nothing is drawn. Only
 a span a read FAILED to serve breaks the line; a request in flight never does (I-12:

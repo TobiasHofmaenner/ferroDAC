@@ -2440,17 +2440,32 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   min(window start, view left − one view width); a chart following on autorange,
   and every other panel, at the window start. A held chart therefore buffers like
   the grow mode until 'A' or a navigation releases its X (bounded by the
-  CurveBuffer cap and its in-place decimation) — by design, not a leak.
+  CurveBuffer cap and its in-place decimation) — by design, not a leak. A parked
+  chart's details accumulate in its buffer the same way; a splice appends in pieces
+  of at most half the cap, so a buffer at its cap coarsens in place (its left edge
+  pinned) instead of dropping its oldest samples — one batch near the cap kept only
+  its own newest samples, or never returned.
 - **I-13 The view is in the display spec; supersession is range-aware.** ChartFeed
   holds each chart's wanted view (the last settled pan/zoom). A curve has two
   request slots, BASE (the window envelope: navigation, route backfill, fill
   refresh, retries) and DETAIL (the wanted view), with separate request tags and
   ReadService keys, so a request supersedes only its own slot — a coarse base can
-  never cancel or overwrite a finer detail. Results are dropped only when a
-  navigation (a forced or mode-changing reconcile) started a new generation, the
-  key left the owned set, or a newer request of the same slot is in flight. A
-  prefetch fill is NOT navigation: `ChartFeed.refresh()` re-requests only curves
-  whose window draw is missing, empty or failed, and leaves drawn curves alone.
+  never cancel or overwrite a finer detail. In the DETAIL slot ONE read is in
+  flight per curve: a newer request does not cancel it, it waits as the slot's next
+  (a newer one replacing it) and is sent when the read in flight lands or fails;
+  the read that lands is drawn, spliced over its own span (newest-cancels left a
+  drag on a hub slower than the 150 ms throttle with no detail landing at all). In
+  the BASE slot the newest request wins (a navigation's window replaces the old).
+  Results are dropped only when a navigation (a forced or mode-changing reconcile)
+  started a new generation, the key left the owned set, or (BASE) a newer request
+  of the slot is in flight. A prefetch fill is NOT navigation: `ChartFeed.
+  refresh(filled)` re-requests a base, spliced, only for a curve never drawn or
+  failed, drawn empty when a fill brought its source data in its base span, or
+  drawn when a fill brought its source data there that the curve draws nothing
+  near (data the hub received after the base read); `filled` is where the fills
+  brought data (`PlaybackPrefetcher.take_filled`: the sample extents of the
+  chunks fetched with data). A drawn curve the fill holds nothing new for is left
+  alone, and a re-read over a span its slot already served is not banded.
   The PARKED spec (phase B): a navigation FRAMES each chart on exactly the window
   (`ChartPanel.frame_window`: no padding, Y keeps autoranging — also for bookmarks,
   jump-to-tag, zoom-to-recording and a campaign landing, through
@@ -2461,7 +2476,12 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   the base when the view comes within half a view width of the span the base was
   asked for — park, fill, retry, route and gesture all read the same spec. The zoom
   re-query is a leading + trailing 150 ms THROTTLE (the restart-debounce asked only
-  once a drag stopped). A gesture re-queries only the charts it MOVED (phase C): the
+  once a drag stopped); a gesture whose view is still inside the chart's last detail
+  request (half a view width to spare each side, its width within 25 %, none of its
+  detail reads failed) asks no new detail. A drag faster than about one view width
+  per hub round trip outruns the detail reads: the part of the view no read has
+  reached yet shows the loading band until they catch up. A gesture re-queries
+  only the charts it MOVED (phase C): the
   chart the user moved and, with View ▸ Link time axes on, the siblings the X-link
   moved with it (`Dashboard._chart_zoomed` passes `linked`) — re-querying every
   chart wrote one chart's range into its unmoved siblings' wanted view. LIVE and
@@ -2476,24 +2496,33 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   its edges too. Entering PLAYING puts X back on autorange where it is still at the
   range `frame_window` last held (a navigation's frame, a pause, 'A'), so Play
   follows the playhead as before the parked frame; a view the user zoomed stays.
-  The prefetcher backfills the parked charts' base spans (`ChartFeed.
-  prefetch_spans`) after the window, only for the curves the charts draw there
-  (`prefetch_keys`: never a waterfall's trace or a gauge-only value) and the window
-  for the ROUTED sources, keeps them protected from eviction and stops before the
-  cache is full, so a window bigger than the cache settles instead of thrashing.
+  The prefetcher backfills, per parked chart, the window and the view with a
+  quarter view width each side — their union, never the base span's hull, which
+  made a drag away from the window backfill every hour in between at full
+  resolution (`ChartFeed.prefetch_spans`) — after the window, only for the curves
+  the charts draw there (`prefetch_keys`: never a waterfall's trace or a
+  gauge-only value) and the window for the ROUTED sources, keeps them protected
+  from eviction and stops before the cache is full, so a window bigger than the
+  cache settles instead of thrashing; a full cache of protected data is not
+  rebuilt by the eviction pass.
 - **I-14 Failure is not data.** The chart display reads through the opt-in
   `Resolver.query_display` → `(x, y, failed)` (the hub tier's `coverage_known` /
   `query_strict` raise where `coverage` / `query` answer empty): a span a failing
   tier could not serve keeps what the curve showed there, the read is retried with
   bounded backoff (0.25 s, 1 s, 4 s) from the current spec, and then the curve is
-  marked "failed to load" (a label over the plot; the drawing is still kept). A
-  slot so marked gets one more attempt per prefetch fill (the base also per
-  gesture), its count kept: a success clears the label, a failure keeps it without
-  a new retry chain. The coverage half applies only to a series no LOCAL base tier
+  marked "failed to load" (a label over the plot, elided to its width, the curve
+  names in legend order, "— pan or zoom to retry"; the drawing is still kept). One
+  chart retry read is in flight per feed: a retry due while another one's read is
+  on its way waits its delay again (each held a read worker for the RPC deadline on
+  a hung hub). A slot so marked gets one more attempt per prefetch fill (the base
+  also on a gesture's first step, never on its 150 ms throttle ticks), its count
+  kept: a success clears the label, a failure keeps it without a new retry chain.
+  The coverage half applies only to a series no LOCAL base tier
   (RAM, the local store) holds — a locally recorded series is partitioned as
   `query()` does, so an acquisition PC with its hub down shows no failure — and a
-  hub that sat on a GetCoverage deadline is asked again at most once a second, by
-  one read at a time (a hung hub must not hold both ReadService workers). Every
+  hub that sat on a GetCoverage deadline is asked again at most once a second (one
+  that failed fast at most every 0.2 s), by one read at a time (a hung hub must not
+  hold both ReadService workers). Every
   other caller of `Resolver.query` / `HubReadTier.query` / `coverage` (exports,
   analysis, procedures, the Timeline preview) keeps the old contract: a failed tier
   reads as no data. The LOADING BAND (phase B, `ChartPanel.set_pending`): where a
@@ -2605,6 +2634,25 @@ the past used to pop out on every 500 ms tick and back on every settle (I-12). A
 gesture re-queries only the charts it moved (I-13): since the splice (phase A)
 the unlinked re-query no longer blanked anything, but it kept the unmoved charts'
 spec wrong and cost a read per chart and curve on every gesture.
+
+Final review (2026-12-16): a parked chart's accumulated details could reach the
+CurveBuffer cap, where the splice's one-batch appends cut the curve's oldest hours
+or never returned (the GUI froze); the splice appends in pieces now (I-12). The
+fill refresh re-read every curve drawn empty on every prefetch pass (its band
+blinking over the chart) and never a drawn one (late hub data never shown): it
+follows where fills brought data now (I-13). Load fixes, each measured on the rig:
+the prefetcher backfills each chart's window and view instead of the base hull
+(I-13); a gesture inside the last detail asks nothing (28 → 8 detail reads per
+second of drag for four curves); one detail read in flight per curve, the newest
+view waiting (a 400 ms hub: 144 of 174 drag reads cancelled → none, the line under
+half drawn 45 → 5 frames); one chart retry read in flight and a failed base's extra
+attempt per gesture (I-14); the eviction pass skips a fully protected cache; a
+fast-failed hub coverage is re-asked at most every 0.2 s. Before tagging, a field
+check on helios with FERRODAC_UI_TRACE (Timeline load, then wheel and drag on a
+four-source dashboard): count hub Query timeouts and "Loading / Failed to load"
+labels against v1.4.0. Left as a follow-up: details accumulate in the buffer
+until the cap (a cost, ~4 ms per splice near it, not a leak); bringing the
+samples far outside the view back to base density would bound it lower.
 
 Not done, on purpose: absolute-time bucket anchoring (I-10 bucket timing — the
 envelope texture changes on every pan because each read re-buckets from its own
