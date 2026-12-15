@@ -1823,6 +1823,11 @@ def test_a_prefetch_fill_refreshes_and_never_navigates(qapp):
     tc.playing = True
     app_mod.MainWindow._flush_prefetch_redraw(app)
     assert len(calls) == 2 and fills == []               # playing: advance() draws
+    drained = []                                         # and a fill while playing is
+    app._prefetcher = types.SimpleNamespace(take_filled=lambda: drained.append(1))
+    app.reads, app._timeline_win = None, None            # dropped at once (the pause
+    app_mod.MainWindow._on_prefetch_filled(app)          # redraws the window)
+    assert drained == [1] and len(calls) == 2
 
 
 # -- §22 I-13/I-15 phase B: the view in the spec, the left edge (2026-12-15) ----------

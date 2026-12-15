@@ -1206,7 +1206,10 @@ class MainWindow(QMainWindow):
             return
         tc = self.time_context
         if tc is not None and tc.playing:
-            return                              # play: advance() draws it — don't re-query
+            pf = getattr(self, "_prefetcher", None)
+            if pf is not None:
+                pf.take_filled()                # play: advance() draws it, and the pause
+            return                              #   redraws the window — don't re-query
         if not self._prefetch_redraw_pending:   # parked: coalesce the full-window redraw
             self._prefetch_redraw_pending = True
             QTimer.singleShot(150, self._flush_prefetch_redraw)
