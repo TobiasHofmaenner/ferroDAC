@@ -919,6 +919,7 @@ class ChartPanel(Panel):
         # drawing is kept either way; a one-line label says so (set_load_state).
         self._load_state: dict = {}           # key -> "loading" | "failed"
         self._load_lbl = None                 # the label, made on first use
+        self._load_full = ""                  # its whole text (shown elided to the plot)
         self._bands: dict = {}                # key -> (lo, hi, fill)
         self._bands_on = False
         self._k = 1.0
@@ -2010,14 +2011,15 @@ class ChartPanel(Panel):
         return self._load_state.get(key)
 
     def load_text(self) -> str:
-        """The load label's text ("" while every curve is drawn)."""
+        """The load label's whole text ("" while every curve is drawn); the label shows
+        it elided to the plot's width."""
         lbl = self._load_lbl
-        return lbl.text() if lbl is not None and not lbl.isHidden() else ""
+        return self._load_full if lbl is not None and not lbl.isHidden() else ""
 
     def _show_load_state(self) -> None:
-        def names(want):
-            return [str(self._curves[k].name() or k) for k, st in self._load_state.items()
-                    if st == want and k in self._curves]
+        def names(want):                           # in the legend's (curve) order
+            return [str(self._curves[k].name() or k) for k in self._curves
+                    if self._load_state.get(k) == want]
         failed, loading = names("failed"), names("loading")
         lbl = self._load_lbl
         if not failed and not loading:
@@ -2032,26 +2034,32 @@ class ChartPanel(Panel):
                 vb.sigResized.connect(self._place_load_label)   # follow the plot area
         parts = []
         if failed:
-            parts.append("⚠ Failed to load " + ", ".join(failed))
+            parts.append("⚠ Failed to load " + ", ".join(failed) + " — pan or zoom to retry")
         if loading:
             parts.append("Loading " + ", ".join(loading) + " …")
         lbl.setStyleSheet(
             f"color: {FLAG_COLOR if failed else '#8b949e'};"
             " background-color: rgba(13, 17, 23, 200); padding: 1px 5px;"
             " border-radius: 3px;")
-        lbl.setText("   ".join(parts))
-        lbl.adjustSize()
+        self._load_full = "   ".join(parts)
         self._place_load_label()
         lbl.show()
         lbl.raise_()
 
     def _place_load_label(self, *_a) -> None:
-        """Pin the load label inside the plot area's bottom-left corner."""
+        """Pin the load label inside the plot area's bottom-left corner, its text elided
+        to the plot area's width (a dashboard tile with real curve names cut it
+        mid-word at the plot's right edge)."""
         lbl = self._load_lbl
         vb = getattr(self._pi, "vb", None)
         if lbl is None or vb is None:
             return
-        corner = self.plot.mapFromScene(vb.sceneBoundingRect().bottomLeft())
+        rect = vb.sceneBoundingRect()
+        room = max(60, int(rect.width()) - 12 - 14)    # the margins, the label's padding
+        lbl.setText(lbl.fontMetrics().elidedText(self._load_full,
+                                                 Qt.TextElideMode.ElideRight, room))
+        lbl.adjustSize()
+        corner = self.plot.mapFromScene(rect.bottomLeft())
         lbl.move(int(corner.x()) + 6, max(0, int(corner.y()) - lbl.height() - 6))
 
     def clear_history(self):

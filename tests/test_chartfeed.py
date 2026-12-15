@@ -1523,6 +1523,36 @@ def test_a_failed_read_keeps_the_drawing_retries_then_marks_failed_to_load(qapp)
 
 
 @pytest.mark.ui
+def test_the_load_label_fits_the_plot_and_lists_the_curves_in_legend_order(qapp):
+    """Review nits: on a dashboard tile with real curve names the label ran past the
+    plot's right edge, cut mid-word; its names came in the order the curves failed
+    (and could change between renders); "failed to load" gave no hint how to retry.
+    The label is elided to the plot area, names in curve order, with the hint."""
+    from qtpy.QtWidgets import QApplication
+    from ferrodac.ui.panels import ChartPanel
+    names = ["Chamber pressure (PKR 251)", "Foreline pressure (TPR 280)",
+             "Turbo speed (HiPace 300)", "Gauge 4 (CMR 361)"]
+    p = ChartPanel()
+    for i, n in enumerate(names):
+        p.add_source(f"lab/p{i + 1}", types.SimpleNamespace(unit="", name=n, label=n))
+    p.resize(420, 300)
+    p.show()
+    QApplication.processEvents()
+    for k in ("lab/p3", "lab/p2", "lab/p4", "lab/p1"):    # failing out of order
+        p.set_load_state(k, "failed")
+    QApplication.processEvents()
+    full = p.load_text()
+    assert full == ("⚠ Failed to load " + ", ".join(names) + " — pan or zoom to retry")
+    vb = p._pi.vb.sceneBoundingRect()
+    lbl = p._load_lbl
+    assert lbl.width() <= vb.width() and lbl.text().endswith("…")
+    p.resize(1600, 300)                                     # room enough: the whole text
+    QApplication.processEvents()
+    assert lbl.text() == full
+    p.close()
+
+
+@pytest.mark.ui
 def test_the_first_retry_is_quiet_and_navigation_cancels_retries(qapp):
     """I-14: one failure that heals on the first retry shows no label at all; a
     navigation drops a scheduled retry and clears the labels."""
