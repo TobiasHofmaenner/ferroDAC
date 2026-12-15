@@ -219,3 +219,78 @@ def test_layout_verbs_on_a_hub_project_publish_at_once(qapp, make_window):
     w._navigator_edit("delete_layout", {"path": p.layout_path(extra)})
     assert len(hub.published[w]) == 3
     assert sorted(hub.published[w][-1]["layouts"]) == ["Default"]
+
+
+def _session_on_disk(w, name):
+    p = w._project_mgr.get(PID)
+    with open(p.layout_path(name), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def _dock(w, pid):
+    return w.workspace._docks[w.dashboard.panel(pid)]
+
+
+def _shared_project(w, layouts=None):
+    """``w`` on hub project PID (v1 carrying ``layouts``), through the fake hub."""
+    hub = _ProjectsHub()
+    hub.attach(w)
+    hub.publish(None, {"id": PID, "name": "Shared", "version": 1, "deleted": False,
+                       "sources": [], "windows": [], "layouts": layouts or {}})
+    hub.deliver()
+    w._switch_project(PID)
+    return hub
+
+
+@pytest.mark.ui
+def test_an_arrangement_change_is_kept_in_the_hub_layout_without_a_republish(
+        qapp, make_window):
+    """Tabbing two charts changes no layout CONTENT: nothing is republished, but the
+    named layout still keeps the arrangement (and the devices) — reopening it after
+    another layout shows the charts tabbed, as before the patch."""
+    w = make_window()
+    hub = _shared_project(w)
+    c1 = w.dashboard.default_sink_id
+    c2 = w.dashboard.add_panel("chart")
+    w._do_autosave()                             # Default (two charts) goes up
+    hub.deliver()
+    sent = len(hub.published[w])
+    w._write_session(w._project_mgr.get(PID).layout_path("Other"))   # untabbed
+    before = _session_on_disk(w, "Default")["dock"]["workspace"]
+    w.workspace.tabifyDockWidget(_dock(w, c1), _dock(w, c2))
+    w._do_autosave()                             # what closeEvent runs
+    assert len(hub.published[w]) == sent         # an arrangement is not republished…
+    assert _session_on_disk(w, "Default")["dock"]["workspace"] != before   # …but kept
+    p = w._project_mgr.get(PID)
+    w._open_layout(p.layout_path("Other"))
+    assert _dock(w, c2) not in w.workspace.tabifiedDockWidgets(_dock(w, c1))
+    w._open_layout(p.layout_path("Default"))
+    assert _dock(w, c2) in w.workspace.tabifiedDockWidgets(_dock(w, c1))
+    assert len(hub.published[w]) == sent
+
+
+@pytest.mark.ui
+def test_an_older_hub_layout_file_is_kept_up_to_date_until_a_colleague_replaces_it(
+        qapp, make_window):
+    """A named layout an older version wrote loads into a dashboard whose layout
+    reads differently (the import fills in what the file lacked): it is still this
+    bench's file, so the autosave rewrites it (unpublished). Once a colleague's
+    layout has landed in it, it is theirs and is left alone."""
+    old = {"version": 1, "layout": {"panels": [{"id": "chart-1", "kind": "chart",
+                                                "title": "Old chart"}]}}
+    w = make_window()
+    hub = _shared_project(w, {"Default": json.dumps(old)})
+    assert w._active_layout_path == w._project_mgr.get(PID).layout_path("Default")
+    assert w.dashboard.export_layout() != old["layout"]   # the import filled it in
+    w._do_autosave()
+    assert hub.published[w] == []
+    on_disk = _session_on_disk(w, "Default")
+    assert on_disk["layout"] == w.dashboard.export_layout() and "dock" in on_disk
+    theirs = {"version": 1, "layout": {"panels": [{"id": "chart-1", "kind": "chart",
+                                                   "title": "Their chart"}]}}
+    hub.publish(None, {**hub.record, "version": 2,
+                       "layouts": {"Default": json.dumps(theirs)}})
+    hub.deliver()
+    w._do_autosave()
+    assert _session_on_disk(w, "Default") == theirs
+    assert hub.published[w] == []

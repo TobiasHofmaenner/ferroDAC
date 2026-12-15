@@ -387,6 +387,9 @@ class MainWindow(QMainWindow):
         # to the open named layout: a HUB project's autosave rewrites and republishes
         # the shared layout only when it differs (None = unknown → it counts as changed)
         self._layout_baseline = None
+        # (path, _canonical_layout) of the layout file this dashboard last loaded from
+        # or wrote to: an autosave may rewrite that file while it still holds it
+        self._layout_on_disk = None
         self._autosave_on = False
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -4340,6 +4343,8 @@ class MainWindow(QMainWindow):
         with open(tmp, "w", encoding="utf-8") as fh:   # working autosave; a crash mid-write
             json.dump(data, fh, indent=2)              # must not truncate & lose the layout
         os.replace(tmp, path)
+        if not working:                            # a layout file: what it now holds
+            self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
 
     @staticmethod
     def _norm_dir(path: str) -> str:
@@ -4403,13 +4408,17 @@ class MainWindow(QMainWindow):
         hub project). A failure is reported to the log (rate-limited) and shown in
         the status bar; the next autosave tries again.
 
-        On a HUB project the named layout is shared: it is rewritten and the record
-        republished only when this bench changed the layout's content since it was
-        loaded or last written (``_layout_baseline``). An autosave for anything
-        else — a device's ports re-emitted, the app closing, a window moved — must
-        not write this bench's (possibly stale) dashboard over a colleague's newer
-        version that a hub record already put on disk, nor bump-publish it over
-        theirs. The working layout (this bench's own session) is always written."""
+        On a HUB project the named layout is shared: the record is republished only
+        when this bench changed the layout's content since it was loaded or last
+        written (``_layout_baseline``). An autosave for anything else — a device's
+        ports re-emitted, the app closing, the panels re-arranged — must not
+        bump-publish this bench's (possibly stale) dashboard over a colleague's newer
+        version. Without a content change the named file is still rewritten (the
+        panel arrangement and the devices live in it too) while its layout on disk
+        is the one this dashboard shows or last loaded/wrote there
+        (``_named_layout_is_ours``); once a colleague's newer layout has landed in it
+        it is theirs and is left alone. The arrangement then goes out with the next
+        publish. The working layout (this bench's own session) is always written."""
         path = None                                 # the layout being written
         try:
             path = self._working_path()
@@ -4420,7 +4429,11 @@ class MainWindow(QMainWindow):
                 key = self._layout_content_key()
                 if (key is not None and key == self._layout_baseline
                         and getattr(self._project_mgr.active, "is_hub", False)):
-                    return                          # nothing shared changed here
+                    # nothing shared changed here: keep the arrangement + devices in
+                    # the file (not republished) unless a colleague's layout is in it
+                    if self._named_layout_is_ours(path, key):
+                        self._write_session(path)
+                    return
                 self._write_session(path)
                 self._layout_baseline = key
                 # …and if it's a HUB project, push the layout live (the named layout
@@ -4430,6 +4443,16 @@ class MainWindow(QMainWindow):
         except Exception:                           # noqa: BLE001 — reported + shown
             report(logging.getLogger("ferrodac"), "layout autosave", path=path)
             self.statusBar().showMessage("Layout NOT autosaved — see the log", 10000)
+
+    def _named_layout_is_ours(self, path: str, key: str) -> bool:
+        """Whether the layout in the named file ``path`` is this bench's: the same
+        content as the dashboard (``key``), or unchanged since this dashboard
+        loaded it from or wrote it to ``path`` (``_layout_on_disk``; an import may
+        normalise an older file). False when it cannot be read or a colleague's
+        different layout has landed in it (a hub record rewrote the file)."""
+        data = self._read_session_data(path)
+        disk = self._canonical_layout(data.get("layout", {})) if data else None
+        return disk is not None and (disk == key or self._layout_on_disk == (path, disk))
 
     def _layout_content_key(self) -> "str | None":
         """The live dashboard's layout as ``_canonical_layout``; None when it
@@ -4559,6 +4582,7 @@ class MainWindow(QMainWindow):
         restore_problems(), or, when import_layout itself raised, one problem naming
         the copy of `path` that _quarantine_session kept before any autosave can
         overwrite it."""
+        self._layout_on_disk = None
         try:
             self.dashboard.import_layout(layout)
             problems = self.dashboard.restore_problems()
@@ -4568,6 +4592,7 @@ class MainWindow(QMainWindow):
             self._layout_baseline = None
             return [f"layout import failed ({exc}); {self._quarantine_session(path)}"]
         self._layout_baseline = self._layout_content_key()   # what was loaded
+        self._layout_on_disk = (path, self._canonical_layout(layout))   # …from where
         return problems
 
     def _report_restore_problems(self, path: str, problems: list) -> None:

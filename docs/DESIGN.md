@@ -1440,13 +1440,19 @@ four-lens review):**
   peer edit); its loss is now said instead of the record silently coming back.
   Project send failures are reported like tags and samples. `MarkerModel.upsert`
   carries the never-synced `run_dir` and `immutable` over from the tag it replaces.
-  Stopgap until layouts merge: on a hub project the layout autosave rewrites the open
-  named layout and republishes the record only when the dashboard's layout content
-  (`MainWindow._canonical_layout`: the layout without the window-derived group dock
-  blobs; devices and window state are outside it) changed since it was loaded or
-  last written — a port re-emit or the app closing no longer puts a stale bench's
-  copy over a colleague's newer one. Renaming, duplicating or deleting a named layout
-  of a hub project now publishes at once. Not covered: an edit made while the app
+  Stopgap until layouts merge: on a hub project the layout autosave republishes the
+  record only when the dashboard's layout content (`MainWindow._canonical_layout`:
+  the layout without the window-derived group dock blobs; devices and the panel
+  arrangement are outside it) changed since it was loaded or last written — a port
+  re-emit or the app closing no longer puts a stale bench's copy over a colleague's
+  newer one. Without such a change the open named file is still rewritten (so the
+  arrangement and devices persist) while the layout in it is this bench's — the
+  dashboard's, or unchanged since this dashboard loaded or wrote it; a colleague's
+  layout that a hub record put there is left alone. An arrangement-only change is
+  therefore not shared until the next publish of the project, and a hub snapshot of
+  the same version puts the hub's copy back in the file until the next autosave.
+  Renaming, duplicating or deleting a named layout of a hub project now publishes at
+  once. Not covered: an edit made while the app
   was never connected that a peer then superseded at a HIGHER version is
   indistinguishable from an old copy without a per-record sync base (Phase 2).
 - *Built (procedures UI, 2026-12-02):* procedure result tags carry the trigger's
