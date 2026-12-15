@@ -2622,13 +2622,18 @@ view within a few notches, both curves with the cursor between them, while every
 curve's data is in the X view and the zoom re-queries landed: Y autorange is off
 from the first notch, so nothing brings the line back. That is pyqtgraph's gesture,
 not the data plane. So the mouse wheel over a time chart's PLOT zooms time only and
-Y keeps autoranging (`panels._TimeWheelViewBox`; docs/QUICKSTART.md §3): every
-curve stays in view. Y zooms with the wheel over the Y axis itself (pyqtgraph's
-axis wheel) or through the view box's right-click ▸ Y axis range; 'A' puts both
-axes back on auto. Left as pyqtgraph has it: a drag over the plot pans X and Y and
-turns Y autorange off as well, so a long drag along a pump-down can still carry a
-curve out of the frozen Y range (seen in a probe, not pinned) — a field check
-before changing a second gesture.
+Y keeps autoranging (`panels._TimeViewBox`; docs/QUICKSTART.md §3): every curve
+stays in view. The same goes for a left/middle drag over the plot (pyqtgraph's
+PanMode): pyqtgraph's pan moves X and Y, `translateBy` sets both ranges and turns Y
+autorange off, so after a wheel zoom a drag into the past along a pump-down froze Y
+at the zoomed fit and carried a curve out of it (the report's "dragging and
+zooming"; `test_a_drag_keeps_every_curve_in_the_y_view`, the rig driving the real
+`mouseDragEvent`); the chart's pan now moves time only. Y zooms or pans with the
+wheel or a drag over the Y axis itself (pyqtgraph's axis gestures, axis=1) or
+through the view box's right-click ▸ Y axis range; 'A' puts both axes back on
+auto. Left as pyqtgraph has them, deliberate two-axis gestures: the right-drag
+zoom and the rubber-band mouse mode (the menu's 1-button mode) set Y and turn its
+autorange off.
 
 Still open (a strict xfail marks it): the waterfall holding the scan before the
 window into its first rows (its scans come from the replay re-stream, which also

@@ -475,10 +475,10 @@ class _Rig:
 
     def drag(self, frac_per_frame, frames):
         """A left-button drag over the plot, one horizontal mouse move per frame,
-        through the chart view box's REAL mouseDragEvent (pyqtgraph's PanMode pans X
-        and Y — translateBy, which turns Y autorange off — then
-        sigRangeChangedManually). frac < 0 moves the view toward the PAST (the data
-        slides right)."""
+        through the chart view box's REAL mouseDragEvent (translateBy, then
+        sigRangeChangedManually): the chart's pans time only (panels._TimeViewBox);
+        pyqtgraph's pans X and Y and turns Y autorange off. frac < 0 moves the view
+        toward the PAST (the data slides right)."""
         import pyqtgraph as pg
         from qtpy.QtCore import QPointF, Qt
         vb = self.panel._pi.vb
@@ -501,7 +501,7 @@ class _Rig:
         """The REAL wheel over the plot (the chart view box's wheelEvent, one notch
         per frame) about the cursor: pyqtgraph's zooms X AND Y and turns Y autorange
         off at the first notch; the chart's zooms time only (panels.
-        _TimeWheelViewBox). ``at`` = the cursor in data coordinates (x, y as
+        _TimeViewBox). ``at`` = the cursor in data coordinates (x, y as
         painted: log10 on a log axis); default the view's centre in X and the first
         curve's painted y there — the user puts the cursor on the feature they zoom
         into."""
@@ -1167,7 +1167,7 @@ R_WHEEL_Y = (
 
 @pytest.mark.ui
 # Was a strict xfail (R_WHEEL_Y); fixed: the wheel over a chart's plot zooms time
-# only and Y keeps autoranging (panels._TimeWheelViewBox, DESIGN §22.3).
+# only and Y keeps autoranging (panels._TimeViewBox, DESIGN §22.3).
 @pytest.mark.parametrize("cursor", ["on_p1", "between"])
 def test_a_wheel_zoom_keeps_every_curve_in_the_y_view(rig, cursor):
     """The user wheels into a pump-down after a hub load, the cursor on the chamber
@@ -1214,7 +1214,8 @@ R_DRAG_Y = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_DRAG_Y)
+# Was a strict xfail (R_DRAG_Y); fixed: a left/middle drag over a chart's plot pans
+# time only and Y keeps autoranging (panels._TimeViewBox, DESIGN §22.3).
 def test_a_drag_keeps_every_curve_in_the_y_view(rig):
     """After a hub load the user wheels into a pump-down (4 notches) and drags the
     chart 1.8 view widths into the past, through the chart view box's REAL
