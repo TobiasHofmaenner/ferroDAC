@@ -916,6 +916,9 @@ class ChartPanel(Panel):
         # The 'A' (auto-range) button re-links: the Dashboard puts the linked siblings'
         # X back on autorange too, so 'A' undoes a linked pan the way the pan spread.
         self.on_x_autorange = None            # callback() — set by the Dashboard
+        # PARKED, ChartFeed's word on what 'A' frames (DESIGN §22 I-15): () -> the
+        # window (t0, t1), or None for the plain autorange (LIVE, PLAYING, no feed).
+        self.frame_target = None              # set by ChartFeed
         self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the
         # tag SET changes (markers.changed, coalesced), on a mode flip (ChartFeed.
@@ -2040,9 +2043,28 @@ class ChartPanel(Panel):
 
     def _emit_x_autorange(self, *_):
         """The 'A' button was clicked (pyqtgraph has already re-enabled this chart's
-        autorange) → tell the Dashboard so the linked siblings autorange their X too."""
+        autorange) → tell the Dashboard so the linked siblings autorange their X too.
+        PARKED (frame_target answers a window): X frames that window EXACTLY instead,
+        Y keeps autoranging — the plain autorange fit the whole buffer (the base's
+        margins past the window and whatever a pan drew) with padding, so the line
+        started mid-plot again (DESIGN §22 I-15)."""
+        self._frame_parked()
         if self.on_x_autorange is not None:
             self.on_x_autorange()
+
+    def _frame_parked(self) -> bool:
+        """Frame X on ChartFeed's parked window (frame_target), if it names one."""
+        fn = self.frame_target
+        if fn is None:
+            return False
+        try:
+            span = fn()
+        except Exception:                         # noqa: BLE001 — plain autorange then
+            return False
+        if not span:
+            return False
+        self.frame_window(*span)
+        return True
 
     def set_x_range(self, t0, t1):
         """Adopt a sibling chart's X (time) range (cross-panel link) — exact, no padding.
@@ -2058,8 +2080,10 @@ class ChartPanel(Panel):
 
     def set_x_autorange(self):
         """Put this chart's X back on autorange (a linked sibling's 'A' button) — it then
-        fits its OWN data; there is no common window across the linked charts."""
-        self.plot.enableAutoRange(x=True)
+        fits its OWN data; there is no common window across the linked charts. PARKED:
+        it frames ChartFeed's window exactly, as its own 'A' does."""
+        if not self._frame_parked():
+            self.plot.enableAutoRange(x=True)
 
     def zoom_time(self, t0, t1):
         self.plot.setXRange(t0, t1, padding=0.05)     # time is the X axis here

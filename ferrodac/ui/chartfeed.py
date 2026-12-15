@@ -496,6 +496,7 @@ class ChartFeed:
                 # read itself.
                 owned = (tc.mode is Mode.PARKED
                          and not self._is_derived(source_key))
+                self._hook_frame(panel)
                 if owned:
                     panel.set_query_owned(panel._query_owned | {source_key})
                 self._forget_curve(panel, source_key)                   # a new route
@@ -697,6 +698,7 @@ class ChartFeed:
         for panel in self._panels():
             if not hasattr(panel, "set_window_curve"):
                 continue                             # not a chart
+            self._hook_frame(panel)
             if frame and owned and self._view_spec:
                 fw = getattr(panel, "frame_window", None)
                 if fw is not None:
@@ -730,6 +732,27 @@ class ChartFeed:
     # -- the display spec: window, view, budget (I-13/I-15) -------------------------
     def _spec_on(self, tc, owned) -> bool:
         return self._view_spec and owned and tc.mode is Mode.PARKED
+
+    def _hook_frame(self, panel) -> None:
+        """Give a chart its 'A' frame (ChartPanel.frame_target), once: PARKED it frames
+        the window, any other time the plain autorange (_frame_target decides)."""
+        if self._view_spec and getattr(panel, "frame_target", False) is None:
+            ref = weakref.ref(panel)                 # weak: the panel holds the hook
+            panel.frame_target = lambda: self._frame_target(ref)
+
+    def _frame_target(self, ref):
+        """A chart's 'A' button (or a linked sibling's): PARKED, the window — the
+        chart frames it exactly and it becomes the chart's view (I-15; the window and
+        its margins are drawn since the navigation, so nothing is read); else None,
+        the plain autorange."""
+        tc, panel = self._tc(), ref()
+        if tc is None or panel is None or not self._spec_on(tc, True):
+            return None
+        t0, t1 = (float(v) for v in tc.window)
+        if not t1 > t0:
+            return None
+        self._view[id(panel)] = (t0, t1)
+        return t0, t1
 
     @staticmethod
     def _budget(panel) -> int:

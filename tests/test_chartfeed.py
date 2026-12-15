@@ -1820,3 +1820,75 @@ def test_the_export_preview_never_shows_the_loading_band(qapp, monkeypatch):
                                           {"width": 400, "height": 200})
     assert pix is not None and seen == [[False]]
     assert all(it.isVisible() for it in panel._pending_items)   # shown again
+
+
+# -- review of phase B: the view on pause, play and 'A' (2026-12-15) -------------------
+
+def _view_rig(n_panels=1):
+    """REAL ChartPanels over a 30 000 s / 1 Hz store, now = 30 000, LIVE with a
+    3600 s window and the reset draw delivered; hand-fired reads."""
+    from ferrodac.ui.panels import ChartPanel
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    t = BASE + np.arange(30_000.0)
+    st.add_source("dev/a", name="dev/a")
+    st.append("dev/a", t, 1.0 + 0.1 * np.sin(t / 300.0), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=3600.0, now_fn=lambda: BASE + 30_000)
+    panels = []
+    for _ in range(n_panels):
+        p = ChartPanel()
+        p.resize(900, 300)
+        p.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+        p.apply_config({"logy": False})
+        panels.append(p)
+    reads, resolver = _FakeReads(), Resolver([st])
+    cf = ChartFeed(panels=lambda: list(panels), resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    for p in panels:
+        p.clear_history()
+    cf.reconcile(force=True)                             # LIVE reset: the window's history
+    _deliver_all(reads, resolver)
+    for p in panels:
+        p._pi.vb.updateAutoRange()
+    return st, tc, panels, reads, resolver, cf
+
+
+def _navigate(tc, panels, cf, reads, resolver, a, b):
+    tc.park_window(a, b)
+    for p in panels:
+        p.clear_history()
+    cf.reconcile(force=True)
+    _deliver_all(reads, resolver, since=0)
+
+
+@pytest.mark.ui
+def test_the_auto_button_on_a_parked_chart_frames_the_window(qapp):
+    """Review of phase B: 'A' on a parked chart ran the plain autorange, which fits
+    the whole buffer — the base's margins past the window and whatever a pan drew —
+    with padding: about 3x the window, the line starting mid-plot again. PARKED, 'A'
+    frames the window exactly (Y keeps autoranging) and that becomes the chart's
+    view; a linked sibling's set_x_autorange does the same. LIVE: plain autorange."""
+    st, tc, panels, reads, resolver, cf = _view_rig(n_panels=2)
+    a, b = panels
+    _navigate(tc, panels, cf, reads, resolver, BASE + 10_000, BASE + 13_600)
+    for p in panels:
+        p.plot.getViewBox().setXRange(BASE + 11_000, BASE + 11_200, padding=0)
+    cf.on_chart_zoom(a, BASE + 11_000, BASE + 11_200)
+    _deliver_all(reads, resolver, since=0)
+    a._pi.autoBtn.clicked.emit(None)                     # the user clicks 'A' on chart A
+    b.set_x_autorange()                                  # the X-link: a linked sibling
+    for p in panels:
+        vb = p._pi.vb
+        assert vb.viewRange()[0] == pytest.approx([BASE + 10_000, BASE + 13_600], abs=1e-6)
+        assert not vb.autoRangeEnabled()[0] and vb.autoRangeEnabled()[1]
+        x = np.asarray(p._buf["dev/a"].x)
+        assert x[0] < BASE + 10_000 and x[-1] > BASE + 13_600   # drawn edge to edge
+    assert cf._view[id(a)] == (BASE + 10_000, BASE + 13_600)
+    tc.follow_now()
+    for p in panels:
+        p.clear_history()
+    cf.reconcile(force=True)
+    a.plot.getViewBox().setXRange(BASE + 29_000, BASE + 29_500, padding=0)
+    a._pi.autoBtn.clicked.emit(None)                     # LIVE: the plain autorange
+    assert a._pi.vb.autoRangeEnabled()[0]
