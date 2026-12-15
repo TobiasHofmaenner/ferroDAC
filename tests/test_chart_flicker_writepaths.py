@@ -311,3 +311,45 @@ def test_live_trim_removes_history_a_zoom_just_drew(rig):
     _require(_drawn(panel, 150, 199.9) > 0, "live re-query drew nothing")
     _live_tick(feed, tc)                               # the next live tick
     assert _drawn(panel, 150, 199.9) > 0, "history left of the live window popped out"
+
+
+@pytest.mark.ui
+def test_play_tick_trims_through_chartfeed_and_keeps_a_held_view(rig):
+    """The play tick slides the window like the live tick, through the REAL app glue
+    (MainWindow._tc_play_tick -> ChartFeed.trim_live, §22 I-6/I-12): a chart whose X
+    the user holds keeps the stretch it shows left of the window; a chart following
+    on autorange is cut at the window start."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui import app as app_mod
+    from ferrodac.ui.panels import ChartPanel
+    _tc, _panel, _feed, reads, resolver, _ = rig
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 1000)
+    tc.park_window(BASE + 100, BASE + 200)
+    tc.play()
+    _require(tc.mode is Mode.PLAYING, "not playing")
+    held, follow = ChartPanel(), ChartPanel()
+    for p in (held, follow):
+        p.add_source("dev/p", types.SimpleNamespace(unit="", name="p", label="p"))
+        p.apply_config({"logy": False})
+    feed = ChartFeed(panels=lambda: [held, follow], resolver=lambda: resolver,
+                     reads=lambda: reads, time_context=lambda: tc,
+                     replay=lambda: _Replay())
+    feed.reconcile()                                   # → PLAYING: the feed owns all
+    for p in (held, follow):                           # what Play swept so far
+        p.feed([Reading("dev", "p", BASE + t, 1.0) for t in range(201)])
+    held.plot.setXRange(BASE + 20, BASE + 60, padding=0)   # the user's zoom holds X
+    _require(held.held_x_range() is not None and follow.held_x_range() is None,
+             "the held/following setup did not take")
+    app = types.SimpleNamespace(
+        time_context=tc, chart_feed=feed, _play_wall=None,
+        dashboard=types.SimpleNamespace(set_time_window=lambda a, b: None))
+    app_mod.MainWindow._tc_play_tick(app)              # one 50 ms play frame
+    t0 = tc.window[0]
+    _require(t0 > BASE + 100, "the play tick did not slide the window")
+    hx = np.asarray(held._buf["dev/p"].x)
+    fx = np.asarray(follow._buf["dev/p"].x)
+    assert np.sum((hx >= BASE + 20) & (hx <= BASE + 60)) == 41, (
+        "the play tick trimmed the stretch a held chart shows")
+    assert len(fx) and fx[0] >= t0 and fx[-1] == BASE + 200, (
+        f"the following chart was not cut at the window start {t0 - BASE:.2f}: "
+        f"[{fx[0] - BASE:.2f}, {fx[-1] - BASE:.2f}]")
