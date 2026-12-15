@@ -91,7 +91,7 @@ class _InertSync:
     def join_worker(self, timeout=None):
         return True
 
-    def publish(self, *_a):
+    def publish(self, *_a, **_kw):
         pass
 
 
