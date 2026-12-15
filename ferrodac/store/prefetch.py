@@ -31,6 +31,7 @@ from .decimate import downsample as _downsample
 from .decimate import interleave as _interleave
 from .intervals import intersect as _intersect
 from .intervals import merge as _merge
+from .intervals import subtract as _subtract
 
 
 class PrefetchCache:
@@ -182,9 +183,15 @@ class PrefetchCache:
         self._keep_only_locked([(lo, hi)])
 
     def _keep_only_locked(self, spans) -> None:
-        """Keep only the data (and fetched coverage) inside ``spans``."""
+        """Keep only the data (and fetched coverage) inside ``spans``. A series whose
+        fetched coverage lies inside them already is left as it is, its arrays not
+        copied: the prefetcher calls this on every pass once the cache is nearly full
+        (evict_unprotected), and rebuilding a cache of protected data each time held
+        the lock the GUI thread's has()/coverage() take for tens of ms, 4x a second."""
         win = _merge(list(spans))
         for s in list(self._sc):
+            if not _subtract(self._cov.get(s, ()), win):
+                continue                                # nothing fetched outside
             t, v = self._sc[s]
             m = np.zeros(len(t), dtype=bool)
             for lo, hi in win:
@@ -192,6 +199,8 @@ class PrefetchCache:
             self._sc[s] = (t[m], v[m])
             self._cov[s] = _intersect(self._cov.get(s, ()), win)
         for s in list(self._tr):
+            if not _subtract(self._cov.get(s, ()), win):
+                continue
             self._tr[s] = [(bt, by, bx) for (bt, by, bx) in self._tr[s]
                            if len(bt) and any(bt[-1] >= lo and bt[0] <= hi
                                               for lo, hi in win)]

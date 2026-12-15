@@ -357,6 +357,25 @@ def test_eviction_keeps_what_the_charts_show_first():
     assert len(c.read_raw("s", 2000.0, 2120.0)[0]) > 0
 
 
+def test_a_full_cache_of_protected_data_is_not_rebuilt_on_every_pass():
+    """Once the cache is nearly full the prefetcher calls evict_unprotected() on every
+    pass (4x a second). With everything protected there is nothing to drop, and the
+    arrays are left as they are: rebuilding them (a boolean mask and a copy of every
+    cached series, under the lock the GUI thread's has()/coverage() take) cost tens of
+    ms per pass for a cache of a few hundred MiB."""
+    cache = PrefetchCache(max_bytes=8000, keep_s=1800.0)
+    pf, cache, _hub = _spec_wired(500.0, cache=cache, width=400.0)
+    for _ in range(4):
+        pf._pass()
+    assert cache.full()
+    arrays = {s: cache._sc[s] for s in cache._sc}
+    cov = {s: cache.coverage(s) for s in cache._sc}
+    for _ in range(3):
+        pf._pass()
+    assert arrays and all(cache._sc[s] is arrays[s] for s in arrays)   # not rebuilt
+    assert {s: cache.coverage(s) for s in cache._sc} == cov
+
+
 def test_pin_only_fetches_what_the_store_lacks_no_duplication(tmp_path):
     """Pin must subtract the durable coverage (idempotent, no boundary dup) — else
     an overlap duplicates every sample in the permanent record."""
