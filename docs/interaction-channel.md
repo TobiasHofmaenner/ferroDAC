@@ -110,7 +110,17 @@ called, no provenance tag is written, the store logs a WARNING and emits `refuse
 the app says it on the status line ("Answer refused — …; the request is still open").
 The local API returns the reason as its error. A driver's own timeout default goes
 through the same check (a mistyped default is not given; the prompt stays pending). A
-critical prompt still never proceeds by itself.
+critical prompt still never proceeds by itself. The reason is bounded (at most 300
+characters; a long answer is elided in it), as it is sent on to every viewer; the agent
+also cuts a hub answerer's label (`by`) to 120 characters.
+
+**A remote card of a kind this build does not know.** On a viewer, a remote card's answer
+is relayed to the owning agent, which checks it again with its own build. For a known kind
+the viewer checks it too (as above); for a kind the viewer does not know, only the owner
+(a newer build) can judge it, so the viewer passes any value but none on unchanged
+(`coerce_answer(..., relayed=True)`), as 1.4.0's local API did. A new kind must still be
+answerable from benches at the release floor: their inbox shows it as a single OK
+(`true`), and only their local API can send another value.
 
 **Hub answers.** The agent hands a viewer's `PromptResponse` on exactly as it came —
 `boolean` → a bool, `text` → a string, a bare `trigger` → `TRIGGER`, no value →
@@ -120,15 +130,27 @@ or a value-less response arrived as `True`). The hub (v1.2.1, as deployed) acks
 the viewer. So for a refused hub answer the agent **closes the prompt on the hub** with
 `answer_text = "refused: <reason>"` and **opens the same question again under a new hub
 id** (`HubAgent.reissue_prompt`): every viewer, 1.4.0 included, sees the card go and come
-back, answerable. An answer still in flight for the old id finds it closed on the hub
-(ok=false) and is dropped by the agent too. Locally nothing changes: the store, the
-driver and the provenance tag keep the prompt's own id; the agent's open-prompt mirror
-maps it to the id the hub knows (also for re-announces, the reconnect replay and the
-final close). A bench that is agent and viewer at once (the default) gets its own prompt
-events echoed back; it ignores the echo of its re-asked prompts (the old id's close, the
-new id's open), and a close of any of its own still-open prompts, so its card stays put
-and no duplicate "remote" card appears. (The same guard keeps its prompts when the hub
-closes them for a dropped agent session; the agent re-publishes them on reconnect.)
+back, answerable. An answer to the old id that reaches the hub after the close is refused
+there (ok=false). One the hub had already queued (and acked) reaches the agent after the
+re-ask: it answers the same, still open question, so the agent maps it to the prompt
+(the original id and the newest 32 ids it was re-asked away from) and the store checks and
+counts it like any other — first responder wins, nothing is dropped unseen. Locally
+nothing changes: the store, the driver and the provenance tag keep the prompt's own id;
+the agent's open-prompt mirror maps it to the id the hub knows (also for re-announces,
+the reconnect replay and the final close). A bench that is agent and viewer at once (the
+default) gets its own prompt events echoed back; it ignores the echo of its re-asked
+prompts (the old id's close, the new id's open), and a close of any of its own still-open
+prompts, so its card stays put and no duplicate "remote" card appears. (The same guard
+keeps its prompts when the hub closes them for a dropped agent session; the agent
+re-publishes them on reconnect.)
+
+**Re-asks are paced** (`ui.interactions.HubReasks`): at most one per prompt per second.
+Refusals inside that window fold into one re-ask at its end, with the latest reason, so
+a client that keeps sending wrong answers (the hub has no authentication, G8) cannot make
+every viewer's card, toast and — for a critical prompt — Requests dock come and go faster
+than that; an answer meanwhile still counts, and an answered prompt is not re-asked. The
+bench remembers the newest 32 hub ids per prompt for the echo guard. G8 itself is not
+closed by this: any hub client can still open prompts of its own on every viewer.
 
 **The LSC.** A confirm `RESPOND`s the affirmative option only for the bool `True`; any
 other answer that somehow reached the driver is the negative option, never a truthy yes.
@@ -159,8 +181,9 @@ concrete guarantees back this up:
   prompt (first responder wins); answers are typed, not yet authorised. Restricting
   control answers to the controller bench needs operator identity on the wire, a hub
   change (planned with RBAC).
-- **A refusal reason on the viewer.** A viewer only sees the card close and come back;
-  the reason travels in `PromptClosed.answer_text` (the hub log), but viewers do not show
-  it yet.
+- **A refusal reason on the viewer.** A viewer only sees the card close and come back.
+  The reason travels in `PromptClosed.answer_text`, but neither the deployed hub nor any
+  viewer records or shows it yet; it is logged (WARNING) and shown only on the owning
+  bench.
 - Toast/banner visual polish (positioning, stacking multiple arrivals) is intentionally
   minimal; the surface is functional and offscreen-constructible for review.

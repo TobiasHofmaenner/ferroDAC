@@ -22,6 +22,7 @@ open prompts — the ``PendingInteractions`` model — lives in ``ui/interaction
 
 from __future__ import annotations
 
+import reprlib
 import time
 import uuid as _uuid
 from dataclasses import dataclass, field
@@ -144,19 +145,40 @@ NO_ANSWER = _WireAnswer("NO_ANSWER")
 TRIGGER = _WireAnswer("TRIGGER")
 
 
+# A refusal reason travels far: the hub close every viewer gets ("refused: <reason>"),
+# the status line, the log. The answer in it comes from anyone who can reach the hub or
+# the local API, so each part of the reason is bounded and the whole is capped.
+_ANSWER_REPR = reprlib.Repr()
+_ANSWER_REPR.maxstring = _ANSWER_REPR.maxother = 60
+_ANSWER_REPR.maxlong = 40
+_OPTIONS_REPR = reprlib.Repr()
+_OPTIONS_REPR.maxlist = 6
+_OPTIONS_REPR.maxstring = 20
+MAX_REASON = 300        # characters; a reason is never longer
+
+
+def _clip(text: str, limit: int) -> str:
+    text = str(text)
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
 def _shown(answer) -> str:
-    """The refused answer as said in the reason."""
+    """The refused answer as said in the reason (bounded: a huge answer is elided)."""
     if answer is None or answer is NO_ANSWER:
         return "no value"
     if answer is TRIGGER:
         return "a bare trigger"
-    return repr(answer)
+    return _ANSWER_REPR.repr(answer)
 
 
-def coerce_answer(prompt, answer):
+def _refused(reason: str) -> AnswerRefused:
+    return AnswerRefused(_clip(reason, MAX_REASON))
+
+
+def coerce_answer(prompt, answer, *, relayed: bool = False):
     """``answer`` checked against ``prompt.kind`` → the typed answer the driver gets.
-    Raises :class:`AnswerRefused` (with the reason) when it does not fit. Pure and
-    idempotent: a typed answer passes unchanged.
+    Raises :class:`AnswerRefused` (with the reason, at most MAX_REASON characters) when
+    it does not fit. Pure and idempotent: a typed answer passes unchanged.
 
     * confirm — True or False (a bool, never ``"no"``, ``1`` or a trigger).
     * choice — one of ``options``. A string that names an option is that option (the
@@ -166,17 +188,23 @@ def coerce_answer(prompt, answer):
     * acknowledge, and any kind this build does not know (both render a single OK) —
       True, or the wire's bare trigger; the answer is True.
 
+    ``relayed``: the answer is not for a local driver but goes on over the hub to the
+    prompt's owning agent, which checks it again with its own build (a viewer's remote
+    card). For a kind THIS build does not know, that owner (a newer build) is the only
+    one who can judge it, so any value passes here unchanged, as 1.4.0's local API
+    passed it on; a known kind is checked here as everywhere.
+
     No value (None, a hub response with none) is refused for every kind. Timeout policy
     answers (ABORT's None) are not answers and never come through here."""
     kind = getattr(prompt, "kind", CONFIRM)
     options = list(getattr(prompt, "options", None) or [])
+    said = f"'{_clip(kind, 40)}'"
     if answer is None or answer is NO_ANSWER:
-        raise AnswerRefused(f"a '{kind}' request needs an answer, got {_shown(answer)}")
+        raise _refused(f"a {said} request needs an answer, got {_shown(answer)}")
     if kind == CONFIRM:
         if type(answer) is bool:
             return answer
-        raise AnswerRefused(
-            f"a 'confirm' request takes true or false, not {_shown(answer)}")
+        raise _refused(f"a 'confirm' request takes true or false, not {_shown(answer)}")
     if kind == CHOICE and options:
         for opt in options:              # bool is an int: True must not pick option 1
             if type(opt) is type(answer) and opt == answer:
@@ -185,15 +213,16 @@ def coerce_answer(prompt, answer):
             for opt in options:
                 if str(opt) == answer:
                     return opt
-        raise AnswerRefused(
-            f"a 'choice' request takes one of {[str(o) for o in options]}, "
-            f"not {_shown(answer)}")
+        raise _refused(
+            f"a 'choice' request takes one of "
+            f"{_OPTIONS_REPR.repr([str(o) for o in options])}, not {_shown(answer)}")
     if kind == TEXT:
         if isinstance(answer, str) and answer.strip():
             return answer
-        raise AnswerRefused(
-            f"a 'text' request takes a non-blank string, not {_shown(answer)}")
+        raise _refused(f"a 'text' request takes a non-blank string, not {_shown(answer)}")
     # acknowledge, a choice without options, an unknown kind: a single OK
     if answer is True or answer is TRIGGER:
         return True
-    raise AnswerRefused(f"a '{kind}' request takes true (OK), not {_shown(answer)}")
+    if relayed and kind not in KINDS:
+        return answer                    # the owning agent knows this kind; it checks
+    raise _refused(f"a {said} request takes true (OK), not {_shown(answer)}")

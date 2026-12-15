@@ -43,7 +43,7 @@ from ..core.registry import load_builtin_drivers
 from ..core.tag import curated_device_ids
 from ._common import app_settings, color_for, fmt
 from .hubclient import ConnectHubDialog, HubController
-from .interactions import PendingInteractions, RequestsPanel, RequestToast
+from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
 from .panels import PANEL_TYPES
 from .tasks import run_task
@@ -380,10 +380,6 @@ class MainWindow(QMainWindow):
         # answers relayed to an owning agent, awaiting their RespondPrompt Ack:
         # id -> Prompt, so a no-Ack failure can put the card back (nothing heard it)
         self._inflight_remote_answers: dict = {}
-        # our OWN prompts re-asked on the hub under a new id after a refused answer (G12):
-        # hub id -> local id, so our own viewer stream's echo of them is not taken for
-        # another bench's prompt (see _on_agent_prompt_answered)
-        self._reissued_prompt_ids: dict = {}
         self.hub.remote_prompt_opened.connect(self._on_remote_prompt_opened, Qt.QueuedConnection)
         self.hub.remote_prompt_closed.connect(self._on_remote_prompt_closed, Qt.QueuedConnection)
         self.hub.agent_prompt_answered.connect(self._on_agent_prompt_answered, Qt.QueuedConnection)
@@ -420,6 +416,12 @@ class MainWindow(QMainWindow):
         # answer through (first-responder-wins). Also from the device's poll/reader
         # thread → QueuedConnection. On resolve we auto-emit a provenance tag.
         self.interactions = PendingInteractions(self)
+        # AGENT (G12): a refused hub answer re-asks our prompt on the hub under a new id,
+        # paced; it also knows those ids, so our own viewer stream's echo of them is not
+        # taken for another bench's prompt (see _on_agent_prompt_answered)
+        self._hub_reasks = HubReasks(
+            self.interactions,
+            lambda pid, text, by: self.hub.reissue_prompt(pid, text, by), self)
         self.manager.device_prompt.connect(self._on_device_prompt, Qt.QueuedConnection)
         self.manager.device_prompt_withdrawn.connect(
             self._on_device_prompt_withdrawn, Qt.QueuedConnection)
@@ -1814,7 +1816,7 @@ class MainWindow(QMainWindow):
         """VIEWER: a device prompt raised on ANOTHER client (its owning agent) → surface it in
         OUR inbox; answering relays back to the owner over the hub. Idempotent by id (the store
         dedups a re-announce / snapshot)."""
-        if wire.id in self._reissued_prompt_ids:
+        if self._hub_reasks.owns(wire.id):
             return               # our own prompt, re-asked under a new hub id, echoed back
         if self.interactions.get(wire.id) is not None:
             # already in our inbox → our OWN published prompt echoed back to us (we're also a
@@ -1831,7 +1833,8 @@ class MainWindow(QMainWindow):
         self._remote_prompt_ids.add(prompt.id)
         self.interactions.add(
             prompt,
-            on_response=lambda answer, p=prompt: self._relay_remote_answer(p, answer))
+            on_response=lambda answer, p=prompt: self._relay_remote_answer(p, answer),
+            relayed=True)        # the owning agent checks the answer again (its kinds)
 
     def _relay_remote_answer(self, prompt, answer) -> None:
         """A remote card was answered on THIS viewer → relay it to the owning agent. The card
@@ -1871,7 +1874,7 @@ class MainWindow(QMainWindow):
         echo: the hub id it had before a refused answer re-asked it (G12), or the hub
         closing our prompts when our agent session dropped (the agent re-publishes them on
         reconnect). Our prompt stays open here; only we resolve it."""
-        if prompt_id in self._reissued_prompt_ids or (
+        if self._hub_reasks.owns(prompt_id) or (
                 prompt_id not in self._remote_prompt_ids
                 and self.interactions.get(prompt_id) is not None):
             return
@@ -1908,17 +1911,14 @@ class MainWindow(QMainWindow):
         refused one leaves the prompt open here (the store logged it, _on_prompt_refused
         says it); the hub already acked it to the viewer and cannot carry a refusal back,
         so the prompt is closed on the hub as "refused: <reason>" and the same question
-        asked again under a new hub id: every viewer, 1.4.0 included, gets the card back."""
+        asked again under a new hub id: every viewer, 1.4.0 included, gets the card back.
+        Paced to one re-ask per prompt per second (HubReasks); the new id is known to
+        HubReasks before our own viewer's echo of it is handled."""
         who = f"hub:{by}" if by else "hub"
         try:
             self.interactions.resolve(prompt_id, answer, by=who)
         except AnswerRefused as exc:
-            new_id = self.hub.reissue_prompt(prompt_id, f"refused: {exc}", who)
-            if new_id:          # known before our own viewer's echo of it is handled
-                self._reissued_prompt_ids = {
-                    h: local for h, local in self._reissued_prompt_ids.items()
-                    if self.interactions.get(local) is not None}
-                self._reissued_prompt_ids[new_id] = prompt_id
+            self._hub_reasks.refused(prompt_id, f"refused: {exc}", who)
 
     def _on_device_removed(self, ids) -> None:
         """A device was removed → withdraw its still-open requests (no answer, no callback

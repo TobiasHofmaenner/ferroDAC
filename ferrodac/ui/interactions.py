@@ -18,6 +18,8 @@ The Qt half of the interaction channel (the tag-store analogue of ``markers.py``
   * :class:`RequestToast` — a non-blocking arrival banner, answerable inline, that
     auto-tucks into the inbox after a few seconds (a CRITICAL one is sticky, and a
     routine arrival never displaces it).
+  * :class:`HubReasks` — an owning bench's paced re-ask of a prompt on the hub after a
+    viewer's answer to it was refused (G12).
 
 Threading: a prompt arrives on the manager's ``device_prompt`` signal (QueuedConnection),
 so everything here runs on the GUI thread; the driver's ``on_response`` runs here too and
@@ -61,9 +63,10 @@ _MAX_OPEN_PER_DEVICE = 64
 class _Open:
     """One open prompt + its driver callback + the answer bookkeeping (who/when)."""
 
-    def __init__(self, prompt, on_response):
+    def __init__(self, prompt, on_response, relayed=False):
         self.prompt = prompt
         self.on_response = on_response
+        self.relayed = relayed        # answers go on to the owning agent over the hub
         self.answer = None
         self.answered_by = None       # "operator" | "connector:<name>" | "timeout:*"
         self.answered_at = None       # epoch seconds
@@ -93,11 +96,13 @@ class PendingInteractions(QObject):
         self._timers: dict[str, QTimer] = {}
 
     # -- mutations -----------------------------------------------------------
-    def add(self, prompt, on_response=None) -> str:
+    def add(self, prompt, on_response=None, *, relayed: bool = False) -> str:
         """File a device-raised prompt. Idempotent by id (a re-delivered prompt is
         ignored). Arms the timeout timer if the prompt declares one. A device that
         floods the store past _MAX_OPEN_PER_DEVICE open prompts is throttled (the new
-        prompt is dropped + logged) so a driver bug can't melt the inbox."""
+        prompt is dropped + logged) so a driver bug can't melt the inbox. ``relayed``:
+        a viewer's remote card, whose ``on_response`` relays the answer to the owning
+        agent, which checks it again (see ``coerce_answer``'s ``relayed``)."""
         if prompt.id in self._open:
             return prompt.id
         if sum(1 for e in self._open.values()
@@ -105,7 +110,7 @@ class PendingInteractions(QObject):
             log.warning("device %s already has %d open prompts — dropping %s (flood guard)",
                         prompt.device_id, _MAX_OPEN_PER_DEVICE, prompt.id)
             return prompt.id
-        self._open[prompt.id] = _Open(prompt, on_response)
+        self._open[prompt.id] = _Open(prompt, on_response, relayed)
         if prompt.timeout and prompt.timeout > 0:
             t = QTimer(self)
             t.setSingleShot(True)
@@ -135,10 +140,10 @@ class PendingInteractions(QObject):
         if entry is None:
             return None                      # already answered — first-responder wins
         try:
-            typed = coerce_answer(entry.prompt, answer)
-        except AnswerRefused as exc:
-            log.warning("prompt %s: answer %r from %s refused — %s; the request stays open",
-                        pid, answer, by, exc)
+            typed = coerce_answer(entry.prompt, answer, relayed=entry.relayed)
+        except AnswerRefused as exc:         # the reason names the answer, bounded
+            log.warning("prompt %s: answer from %.120s refused — %s; the request stays open",
+                        pid, by, exc)
             self.refused.emit(entry.prompt, str(by), str(exc))
             raise
         self._deliver(pid, typed, by)
@@ -186,9 +191,8 @@ class PendingInteractions(QObject):
             return
         try:
             default = coerce_answer(entry.prompt, policy)  # a literal default answer
-        except AnswerRefused as exc:
-            log.warning("prompt %s: timeout default %r not given — %s; it stays open",
-                        pid, policy, exc)
+        except AnswerRefused as exc:         # the reason names the default, bounded
+            log.warning("prompt %s: timeout default not given — %s; it stays open", pid, exc)
             return
         self._deliver(pid, default, by="timeout")
 
@@ -256,6 +260,97 @@ class PendingInteractions(QObject):
     def to_list(self) -> list:
         """The open prompts as JSON-able dicts — what the control surface returns."""
         return [prompt_to_dict(p) for p in self.pending()]
+
+
+# --------------------------------------------------------------------------- #
+#  The owning bench's re-ask of a prompt whose hub answer was refused (G12)
+# --------------------------------------------------------------------------- #
+REASK_MIN_S = 1.0     # at most one re-ask per prompt per this many seconds
+REASK_KEEP = 32       # the newest hub ids per prompt remembered as ours (the echo guard)
+_now = time.monotonic   # the pacing clock (a test sets it)
+
+
+class HubReasks(QObject):
+    """AGENT: asks a prompt again on the hub after a viewer's answer to it was refused.
+
+    The deployed hub acks a RespondPrompt as soon as it queues it and has no way to carry
+    a refusal back, so the owning bench closes the prompt on the hub with
+    ``answer_text`` "refused: <reason>" and opens the same question under a new hub id —
+    ``reissue(prompt_id, answer_text, by) → new hub id | None`` (HubController.
+    reissue_prompt → HubAgent.reissue_prompt): every viewer, 1.4.0 included, gets the
+    card back. The local prompt keeps its id.
+
+    Paced: at most one re-ask per prompt per REASK_MIN_S. A refusal inside that window is
+    folded into a single re-ask at its end (with the latest reason), so a client that
+    keeps sending wrong answers (the hub has no authentication, G8) cannot make every
+    viewer's card, toast and — for a critical prompt — Requests dock come and go faster
+    than that. An answer to the prompt's current hub id in the meantime is checked and
+    counted as usual; a refused answer's viewer waits at most REASK_MIN_S for its card.
+
+    :meth:`owns` — a hub id one of our prompts was re-asked under (the newest REASK_KEEP
+    per prompt; ids of answered prompts are dropped on the next re-ask). A bench that is
+    agent and viewer gets those back on its own viewer stream; they are not another
+    bench's prompts."""
+
+    def __init__(self, store, reissue, parent=None):
+        super().__init__(parent)
+        self._store = store
+        self._reissue = reissue
+        self._ids: dict = {}        # hub id -> local prompt id, oldest first
+        self._last: dict = {}       # local prompt id -> _now() of its last re-ask
+        self._due: dict = {}        # local prompt id -> (answer_text, by) awaiting its window
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._flush)
+
+    def refused(self, prompt_id, answer_text: str, by: str) -> None:
+        """A hub answer to ``prompt_id`` was refused (the store already said so): re-ask
+        it now, or at the end of its window when it was re-asked less than REASK_MIN_S
+        ago."""
+        if self._wait(prompt_id) <= 0:
+            self._due.pop(prompt_id, None)
+            self._reask(prompt_id, answer_text, by)
+            return
+        self._due[prompt_id] = (answer_text, by)
+        self._arm()
+
+    def owns(self, hub_id) -> bool:
+        return hub_id in self._ids
+
+    def _wait(self, prompt_id) -> float:
+        last = self._last.get(prompt_id)
+        return 0.0 if last is None else REASK_MIN_S - (_now() - last)
+
+    def _reask(self, prompt_id, answer_text, by) -> None:
+        if self._store.get(prompt_id) is None:
+            return                  # answered or withdrawn meanwhile: nothing to ask again
+        self._last[prompt_id] = _now()
+        new_id = self._reissue(prompt_id, answer_text, by)
+        is_open = self._store.get
+        self._ids = {h: pid for h, pid in self._ids.items() if is_open(pid) is not None}
+        self._last = {pid: t for pid, t in self._last.items() if is_open(pid) is not None}
+        if not new_id:
+            return                  # not an agent (any more): nothing went to the hub
+        self._ids[new_id] = prompt_id
+        mine = [h for h, pid in self._ids.items() if pid == prompt_id]
+        for h in mine[:-REASK_KEEP]:
+            del self._ids[h]
+
+    def _arm(self) -> None:
+        if not self._due:
+            self._timer.stop()
+            return
+        wait = min(self._wait(pid) for pid in self._due)
+        self._timer.start(max(0, int(wait * 1000) + 1))
+
+    def _flush(self) -> None:
+        for pid, (answer_text, by) in list(self._due.items()):
+            if self._store.get(pid) is None:
+                del self._due[pid]
+            elif self._wait(pid) <= 0:
+                del self._due[pid]
+                self._reask(pid, answer_text, by)
+        self._arm()
 
 
 # --------------------------------------------------------------------------- #
