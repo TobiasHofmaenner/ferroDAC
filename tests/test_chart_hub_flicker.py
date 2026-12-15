@@ -383,6 +383,7 @@ class _Rig:
             sources_fn=lambda: list(KEYS), deliver=lambda fn: self.frames.after(1, fn),
             on_filled=app._on_prefetch_filled, now_fn=lambda: NOW,
             spans_fn=lambda: self.feed.prefetch_spans,
+            span_sources_fn=lambda: self.feed.prefetch_keys,
             display_sources_fn=lambda: list(KEYS))
         self.prefetch_on = False
         self.prefetch_passes = 0

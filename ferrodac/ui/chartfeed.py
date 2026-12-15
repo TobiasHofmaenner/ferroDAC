@@ -47,7 +47,8 @@ up to 3x the pixel budget, the DETAIL the view and one view width each side at t
 view's density, and a gesture re-asks the base when the view nears its span — so a
 drag past the window edge finds data drawn. The parked reads bracket their edges
 (the sample just outside each one, never across a real gap; _clip keeps it). The
-base spans are published as `prefetch_spans` for the playback prefetcher. LIVE and
+base spans are published as `prefetch_spans` for the playback prefetcher, with the
+curves they are drawn for (`prefetch_keys`: no trace, no gauge-only value). LIVE and
 PLAYING read exactly the window (a LIVE zoom its view). `view_spec=False` (the
 recording plot export) turns the parked spec and the loading band off: it draws
 exactly its window, as before.
@@ -200,13 +201,14 @@ class ChartFeed:
         # PARKED: the base span each chart's curves were last asked for (the view's
         # margin is grown from it, I-13), the span of each slot's newest request and
         # the spans its last read failed to serve (the loading band, I-14), and the
-        # base spans the playback prefetcher keeps cached (rebound, never mutated:
-        # the prefetch worker reads it).
+        # base spans the playback prefetcher keeps cached with the curves they are
+        # drawn for (rebound, never mutated: the prefetch worker reads them).
         self._base_req: dict[int, tuple[float, float]] = {}
         self._inflight: dict[tuple[int, str, str], tuple[float, float]] = {}
         self._failed_spans: dict[tuple[int, str, str], list] = {}
         self._served: dict[tuple[int, str, str], list] = {}
         self.prefetch_spans: tuple = ()
+        self.prefetch_keys: frozenset = frozenset()
         # advance() pump (PLAYING slices, off the GUI thread): one read in flight
         # per generation; `_adv_range` accumulates what the playhead walked
         # meanwhile; `_adv_trace` caches _is_trace per play session. _adv_reset()
@@ -633,6 +635,7 @@ class ChartFeed:
         self._base_req.clear()
         self._served.clear()
         self.prefetch_spans = ()
+        self.prefetch_keys = frozenset()
         marked = {(t[0], t[1]) for t in self._fails}
         marked |= {(t[0], t[1]) for t in self._failed_spans}
         self._fails.clear()
@@ -808,9 +811,12 @@ class ChartFeed:
         a, b = lo - w, min(hi + w, max(hi, self._now(tc)))
         return a, b, int(mp * (b - a) / w)
 
-    def _set_base_req(self, panel, a, b) -> None:
+    def _set_base_req(self, panel, key, a, b) -> None:
         """Record the base span `panel`'s curves were asked for; publish the parked
-        charts' base spans for the playback prefetcher (I-15)."""
+        charts' base spans, and the curves they are drawn for, for the playback
+        prefetcher (I-15): it backfills those spans for those curves only."""
+        if key not in self.prefetch_keys:
+            self.prefetch_keys = self.prefetch_keys | {key}
         if self._base_req.get(id(panel)) == (a, b):
             return
         self._base_req[id(panel)] = (a, b)
@@ -875,7 +881,7 @@ class ChartFeed:
                 log.debug("window query failed for %s", key, exc_info=True)
             return
         if owned:
-            self._set_base_req(panel, t0, t1)
+            self._set_base_req(panel, key, t0, t1)
         tc = self._tc()
         bracket = tc is not None and self._spec_on(tc, owned)
         tag, seq = self._stamp(panel, key, _BASE, (t0, t1))

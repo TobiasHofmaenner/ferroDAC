@@ -1597,6 +1597,7 @@ def test_a_parked_navigation_frames_the_window_and_draws_past_its_edges(qapp):
     mp1 = max(400, int(panel.plot.width()) * 2)
     assert (q0, q1, mp) == (BASE - 50, BASE + 250, 3 * mp1)
     assert cf.prefetch_spans == ((BASE - 50, BASE + 250),)
+    assert cf.prefetch_keys == frozenset({"dev/a"})       # the curves drawn over them
     deliver(resolver.query_display(s, q0, q1, mp, bracket=True))
     assert _in(panel, "dev/a", 0, 49) > 0 and _in(panel, "dev/a", 151, 250) > 0
     assert _view_of(panel) == pytest.approx((BASE + 50, BASE + 150), abs=1e-6)

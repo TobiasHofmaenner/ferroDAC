@@ -1142,9 +1142,10 @@ class MainWindow(QMainWindow):
                     and self.time_context is not None and self._prefetch_cache is not None)
         if want and self._prefetcher is None:
             from ..store import PlaybackPrefetcher
-            # the backfill follows what the parked charts show (their base spans,
-            # published by ChartFeed for this worker) and reads only the sources
-            # routed somewhere (DESIGN §22 I-15); the play runway keeps every source
+            # the backfill follows what the parked charts show (their base spans and
+            # the curves drawn over them, published by ChartFeed for this worker) and
+            # reads only the sources routed somewhere (DESIGN §22 I-15); the play
+            # runway keeps every source
             feed = self.chart_feed
             self._prefetcher = PlaybackPrefetcher(
                 resolver=self.resolver, hub=tier, cache=self._prefetch_cache,
@@ -1152,7 +1153,8 @@ class MainWindow(QMainWindow):
                 store=self.store_writer.store if self.store_writer is not None else None,
                 deliver=self._gui_bridge.post, on_filled=self._on_prefetch_filled,
                 spans_fn=lambda: feed.prefetch_spans if feed is not None else (),
-                display_sources_fn=self.dashboard.routed_source_keys)
+                display_sources_fn=self.dashboard.routed_source_keys,
+                span_sources_fn=lambda: feed.prefetch_keys if feed is not None else ())
             self._prefetcher.start()
             self.time_context.set_buffer_gate(self._prefetcher.buffered_until)
         elif not want and self._prefetcher is not None:

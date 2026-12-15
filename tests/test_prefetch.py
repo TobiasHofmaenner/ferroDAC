@@ -253,7 +253,7 @@ class _CountingHub(_FakeHub):
         return super().read_raw(s, t0, t1)
 
 
-def _spec_wired(head, spans=(), shown=None, cache=None, width=10.0):
+def _spec_wired(head, spans=(), shown=None, cache=None, width=10.0, charted=None):
     cache = cache if cache is not None else PrefetchCache()
     resolver = Resolver([])
     resolver.set_prefetch(cache)
@@ -263,7 +263,8 @@ def _spec_wired(head, spans=(), shown=None, cache=None, width=10.0):
                             tc=_fake_tc(head, width=width), sources_fn=lambda: ["s", "u"],
                             now_fn=lambda: 1000.0, chunk_s=10.0, per_pass=64,
                             spans_fn=lambda: spans,
-                            display_sources_fn=None if shown is None else (lambda: shown))
+                            display_sources_fn=None if shown is None else (lambda: shown),
+                            span_sources_fn=None if charted is None else (lambda: charted))
     return pf, cache, hub
 
 
@@ -287,6 +288,26 @@ def test_the_backfill_reads_only_the_routed_sources():
     lo_u = min(a for a, _b in cache.coverage("u"))
     assert lo_s <= 490.0                                 # the window: backfilled
     assert lo_u >= 500.0                                 # the runway only
+
+
+def test_the_chart_margins_are_backfilled_only_for_the_curves_the_charts_draw():
+    """Review of phase B: the margins past the window (the charts' base spans) are
+    backfilled only for the curves the parked charts draw there (ChartFeed.
+    prefetch_keys) — a trace on a waterfall (it bins only the window) or a gauge's
+    value reads the window, never the margins: a trace's margin was 2x the window's
+    trace data in extra hub reads, competing with the chart's own reads. If the
+    call fails, no margin is backfilled (the chart reads them itself)."""
+    pf, cache, hub = _spec_wired(500.0, spans=[(300.0, 520.0)], charted=["s"])
+    pf._pass()
+    assert min(a for a, _b in cache.coverage("s")) <= 300.0     # the chart's margin
+    assert min(a for a, _b in cache.coverage("u")) >= 490.0     # the window only
+    pf, cache, hub = _spec_wired(500.0, spans=[(300.0, 520.0)], charted=["s"])
+
+    def broken():
+        raise RuntimeError("gone")
+    pf.span_sources_fn = broken
+    pf._pass()
+    assert min(a for a, _b in cache.coverage("s")) >= 490.0     # the window only
 
 
 def test_the_backfill_falls_back_to_every_source_when_the_routes_are_unavailable():

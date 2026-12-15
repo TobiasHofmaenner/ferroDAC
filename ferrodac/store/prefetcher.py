@@ -11,7 +11,8 @@ head, so replay never blocks the GUI and never silently skips hub data (DESIGN
     next one re-targets a moved head; then what the parked charts show beyond it
     (their base spans: the window and the view with margins, `spans_fn`, DESIGN §22
     I-15), so a pan past the window edge is served locally. Phase 2 reads only the
-    sources routed somewhere (`display_sources_fn`), keeps what the charts show
+    sources routed somewhere (`display_sources_fn`) — past the window only the
+    curves those charts draw (`span_sources_fn`) — keeps what the charts show
     PROTECTED from eviction and stops before the cache is full, so a window bigger
     than the cache settles instead of thrashing. Both fetch only the hub-covered-
     but-not-yet-local sub-ranges (`subtract(intersect(hub_cov, target), local_cov)`).
@@ -50,17 +51,20 @@ class PlaybackPrefetcher:
                  deliver=None, on_filled=None, now_fn=_time.time,
                  buffer_realtime_s: float = 3.0, chunk_s: float = 60.0,
                  per_pass: int = 32, spans_fn: Callable[[], Iterable] | None = None,
-                 display_sources_fn: Callable[[], Iterable] | None = None):
+                 display_sources_fn: Callable[[], Iterable] | None = None,
+                 span_sources_fn: Callable[[], Iterable] | None = None):
         self.resolver = resolver          # local coverage (local_only) + tier host
         self.hub = hub                    # HubReadTier: coverage + read_raw[_trace]
         self.cache = cache                # PrefetchCache to fill
         self.tc = tc                      # TimeContext (window/head/playing/nav)
         self.sources_fn = sources_fn      # () -> [source keys] on screen / replayed
-        # () -> [(a, b)]: what the parked charts show (ChartFeed.prefetch_spans) and
-        # () -> [keys] the phase-2 backfill reads (Dashboard.routed_source_keys);
-        # None = the window only / every source (as before)
+        # () -> [(a, b)]: what the parked charts show (ChartFeed.prefetch_spans),
+        # () -> [keys] the phase-2 backfill reads (Dashboard.routed_source_keys) and
+        # () -> [keys] the charts draw over those spans (ChartFeed.prefetch_keys);
+        # None = the window only / every source / every phase-2 source
         self.spans_fn = spans_fn
         self.display_sources_fn = display_sources_fn
+        self.span_sources_fn = span_sources_fn
         self.store = store                # local ZarrStore (Phase 3 pin), optional
         self._deliver = deliver or (lambda fn: fn())
         self._on_filled = on_filled or (lambda: None)
@@ -161,10 +165,11 @@ class PlaybackPrefetcher:
         if self.cache.full():
             self.cache.evict_unprotected()       # e.g. a window no chart shows any more
         shown = self._shown_sources(sources)
+        charted = self._charted_sources(shown) if extra else []
         budget = [self._per_pass]
         back = False
-        for target in (window, extra):
-            for src in (shown if target else ()):
+        for target, srcs in ((window, shown), (extra, charted)):
+            for src in (srcs if target else ()):
                 if self.tc.nav != nav or budget[0] <= 0 or self.cache.full():
                     break
                 cov = hub_covs.get(src)
@@ -186,6 +191,20 @@ class PlaybackPrefetcher:
         except Exception:                             # noqa: BLE001 — every source
             log.debug("prefetch: display sources unavailable", exc_info=True)
             return sources
+
+    def _charted_sources(self, shown) -> list:
+        """The sources the charts' spans are backfilled for: those of `shown` the
+        parked charts draw (span_sources_fn), every one of them without it. A trace
+        on a waterfall or a value on a gauge reads the window only, never the chart
+        margins; if the call fails, no margin is backfilled (the chart reads them)."""
+        if self.span_sources_fn is None:
+            return shown
+        try:
+            keys = set(self.span_sources_fn() or ())
+        except Exception:                             # noqa: BLE001 — the window only
+            log.debug("prefetch: chart sources unavailable", exc_info=True)
+            return []
+        return [s for s in shown if s in keys]
 
     def _spec_spans(self, now) -> list:
         """The parked charts' base spans (spans_fn), never past now; [] without one."""
