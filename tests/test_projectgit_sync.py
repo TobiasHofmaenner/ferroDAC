@@ -219,13 +219,13 @@ def test_sync_retries_the_push_once_when_origin_moved_meanwhile(tmp_path, git_is
     orig = ra._remote_op
     pushes = []
 
-    def op(*args, ok_msg="", cred=None):
+    def op(*args, ok_msg="", cred=None, **kw):
         if args[0] == "push":
             pushes.append(1)
             if len(pushes) == 1:                                 # b slips in between
                 _write(b, "from_b.txt", "b\n")
                 assert rb.sync().ok
-        return orig(*args, ok_msg=ok_msg, cred=cred)
+        return orig(*args, ok_msg=ok_msg, cred=cred, **kw)
     monkeypatch.setattr(ra, "_remote_op", op)
     res = ra.sync()
     assert res.ok and res.pushed and len(pushes) == 2, res
@@ -245,3 +245,41 @@ def test_sync_refuses_without_a_remote_or_mid_merge(tmp_path, git_isolated):
     os.makedirs(d / ".git" / "rebase-merge", exist_ok=True)      # an unfinished rebase
     res = r.sync()
     assert not res.ok and "Unresolved merge" in res.message
+
+
+def test_sync_never_raises_when_git_is_missing(tmp_path, git_isolated, monkeypatch):
+    """Its docstring promises 'Never raises': without git, in_conflict()/remote_url()
+    used to run before the try, so a lab PC without git got FileNotFoundError
+    ('[WinError 2]') out of the worker instead of a result saying why."""
+    from ferrodac.core.gitbin import GIT_MISSING
+    bare = _bare(tmp_path)
+    d, r = _repo(tmp_path, "a", bare, {"project.json": "{}\n"})
+    empty = tmp_path / "no-git-here"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))                 # git is gone
+    res = r.sync()
+    assert not res.ok and res.message == GIT_MISSING
+    assert res.pulled == [] and res.pushed is False
+
+
+def test_sync_runs_unattended_no_credential_window(tmp_path, git_isolated, monkeypatch):
+    """The automatic sync's network gits carry GCM_INTERACTIVE=never: Git Credential
+    Manager (configured by Git for Windows and the bundled MinGit) must never open
+    a sign-in window for a background sync."""
+    from ferrodac.core import projectgit
+    bare = _bare(tmp_path)
+    d, r = _repo(tmp_path, "a", bare, {"project.json": "{}\n"})
+    seen = []
+    real = projectgit.ProjectRepo._git
+
+    def spy(self, *args, **kw):
+        if any(a in ("fetch", "push", "pull") for a in args):
+            seen.append(((kw.get("extra_env") or {}).get("GCM_INTERACTIVE"), args))
+        return real(self, *args, **kw)
+
+    monkeypatch.setattr(projectgit.ProjectRepo, "_git", spy)
+    assert r.sync().ok
+    assert seen and all(v == "never" for v, _ in seen), seen
+    seen.clear()
+    assert r.push()[0]                                    # a manual push may still ask
+    assert seen and seen[0][0] is None

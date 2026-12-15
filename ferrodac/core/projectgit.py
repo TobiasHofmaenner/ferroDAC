@@ -29,6 +29,7 @@ import subprocess
 import time
 import uuid
 
+from .gitbin import GIT_MISSING
 from .proc import run_hidden
 from .wirecheck import check_remote_url
 
@@ -49,6 +50,12 @@ _UNRESOLVED = "unresolved merge — resolve it with git first"
 _REJECTED = re.compile(r"\[rejected\]|non-fast-forward|fetch first|failed to push some refs")
 # a fetch of a branch the remote does not have yet (a just-provisioned, empty repo)
 _NO_REMOTE_REF = re.compile(r"couldn't find remote ref", re.IGNORECASE)
+
+# The automatic sync runs unattended: a credential helper must never open a window
+# for it. Git Credential Manager (the helper Git for Windows and the bundled MinGit
+# configure) honours GCM_INTERACTIVE; GIT_TERMINAL_PROMPT=0 (in _git) covers git's
+# own prompt. A manual push/pull (the History dialog) may still ask.
+_UNATTENDED_ENV = {"GCM_INTERACTIVE": "never"}
 
 
 def hub_owned(relpath: str) -> bool:
@@ -374,7 +381,7 @@ class ProjectRepo:
             return self._git("rev-parse", "HEAD").stdout.strip()
         except FileNotFoundError:
             log.warning("git not installed — project history disabled")
-            self.last_error = "git is not installed"
+            self.last_error = GIT_MISSING
             return None
         except subprocess.TimeoutExpired as exc:
             self._drop_own_lock(t0)
@@ -478,7 +485,7 @@ class ProjectRepo:
                         and self.last_error:
                     return False, f"Not pulled: {self.last_error}"
             except FileNotFoundError:
-                return False, "git is not installed"
+                return False, GIT_MISSING
             except subprocess.TimeoutExpired:
                 return False, "Not pulled: git timed out updating .gitignore."
             except Exception as exc:            # noqa: BLE001 — never break the app
@@ -534,12 +541,13 @@ class ProjectRepo:
         (``merge --abort``) and is reported with the file names, the working copy
         left exactly as it was, never with conflict markers. Never raises."""
         keep = _DEFAULT_KEEP if keep_ours is None else keep_ours
-        if self.in_conflict():
-            return SyncResult(False, "Unresolved merge — resolve it with git first; "
-                                     "nothing synced.")
-        if not self.remote_url():
-            return SyncResult(False, "No remote set — add one first.")
         try:
+            # inside the try: without git, remote_url() raises (FileNotFoundError)
+            if self.in_conflict():
+                return SyncResult(False, "Unresolved merge — resolve it with git first; "
+                                         "nothing synced.")
+            if not self.remote_url():
+                return SyncResult(False, "No remote set — add one first.")
             self.init()
             self._clear_stale_lock()
             if self.is_dirty():
@@ -560,7 +568,8 @@ class ProjectRepo:
                 if not self.head():                      # nothing here, nothing there
                     return SyncResult(True, "Nothing to sync yet.", pulled, False)
                 ok, msg = self._remote_op("push", "-u", "origin", self.current_branch(),
-                                          ok_msg="Pushed.", cred=cred)
+                                          ok_msg="Pushed.", cred=cred,
+                                          extra_env=_UNATTENDED_ENV)
                 if ok:
                     return SyncResult(True, f"{note} Pushed.".strip(), pulled, True)
                 if attempt == 1 and _REJECTED.search(msg):
@@ -568,7 +577,7 @@ class ProjectRepo:
                 return SyncResult(False, f"Not pushed: {msg}", pulled, False)
             return SyncResult(False, "Not pushed: origin kept moving.", pulled, False)
         except FileNotFoundError:
-            return SyncResult(False, "git is not installed")
+            return SyncResult(False, GIT_MISSING)
         except subprocess.TimeoutExpired:
             return SyncResult(False, "Not synced: git timed out.")
         except Exception as exc:                # noqa: BLE001 — never break the app
@@ -579,7 +588,8 @@ class ProjectRepo:
         """fetch + merge origin's branch; (ok, message, origin's head or "" when the
         remote has no such branch yet)."""
         branch = self.current_branch()
-        ok, msg = self._remote_op("fetch", "origin", branch, ok_msg="Fetched.", cred=cred)
+        ok, msg = self._remote_op("fetch", "origin", branch, ok_msg="Fetched.", cred=cred,
+                                  extra_env=_UNATTENDED_ENV)
         if not ok:
             if _NO_REMOTE_REF.search(msg):
                 return True, "Remote is empty.", ""
@@ -588,7 +598,8 @@ class ProjectRepo:
                                 check=False).stdout.strip()
         if not self.head():                              # nothing committed here yet:
             ok, msg = self._remote_op("pull", "--ff-only", "--no-rebase", "origin", branch,
-                                      ok_msg="Up to date.", cred=cred)   # git fills the branch
+                                      ok_msg="Up to date.", cred=cred,  # git fills the branch
+                                      extra_env=_UNATTENDED_ENV)
             return ok, (msg if ok else f"Not synced: {msg}"), remote_head
         pre = []
         if author and author[0] and author[1]:
@@ -635,14 +646,15 @@ class ProjectRepo:
         out = self._git(*args, check=False).stdout
         return [ln for ln in out.splitlines() if ln.strip()]
 
-    def _remote_op(self, *args, ok_msg="", cred=None):
+    def _remote_op(self, *args, ok_msg="", cred=None, extra_env=None):
         if not self.remote_url():
             return False, "No remote set — add one first."
         cargs, cenv = _credential_helper(cred)
         try:
-            r = self._git(*cargs, *args, check=False, timeout=120, extra_env=cenv)
+            r = self._git(*cargs, *args, check=False, timeout=120,
+                          extra_env={**(extra_env or {}), **cenv})
         except FileNotFoundError:
-            return False, "git is not installed"
+            return False, GIT_MISSING
         except subprocess.TimeoutExpired:
             return False, "Timed out (network or credentials?)."
         out = (r.stderr or r.stdout or "").strip()
