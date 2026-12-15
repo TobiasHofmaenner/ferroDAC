@@ -3342,6 +3342,11 @@ class ProjectNavigator(QWidget):
         a = self.manager.active
         return a.id if a is not None else None
 
+    def _hub_live(self, pid) -> bool:
+        """The connected hub listed this ☁ project (else it is an offline copy)."""
+        on_hub = getattr(self.manager, "is_on_hub", None)
+        return bool(on_hub(pid)) if on_hub is not None else True
+
     def refresh(self):
         active = self.manager.active
         aid = active.id if active is not None else None
@@ -3352,7 +3357,8 @@ class ProjectNavigator(QWidget):
         self._tree.clear()
         projs = self.manager.projects()
         self._label.setText(f"Workspace  ({len(projs)})")
-        self._hub_action.setEnabled(self.actions.hub_enabled())
+        hub_on = self.actions.hub_enabled()       # a hub is connected
+        self._hub_action.setEnabled(hub_on)
         if self._expanded is None or switched:   # first build / switch → active project + sections open
             self._expanded = {("project", aid)} | {("section", s) for s in self.SECTIONS}
         self._last_active = aid
@@ -3360,18 +3366,27 @@ class ProjectNavigator(QWidget):
             on = aid is not None and p.id == aid
             pit = QTreeWidgetItem(self._tree)
             badge = "☁ " if getattr(p, "is_hub", False) else ""
+            offline = bool(badge) and not self._hub_live(p.id)
             # the campaign span (WHEN this project's data was taken, DESIGN §8.3)
             # sits on the row: a project opened years later says when it happened
             span = getattr(p, "span_text", "")
             pit.setText(0, ("●  " if on else "○  ") + badge + p.name
-                        + (f"   ·   {span}" if span else ""))
+                        + (f"   ·   {span}" if span else "")
+                        + ("   ·   offline" if offline else ""))
             pit.setData(0, Qt.UserRole, {"t": "project", "id": p.id})
             if on:
                 f = pit.font(0); f.setBold(True); pit.setFont(0, f)
             tip = p.description or ""
             if span:
                 tip = (tip + "  ·  " if tip else "") + f"campaign {span}"
-            if getattr(p, "is_hub", False):
+            if offline:
+                tip = (tip + "  ·  " if tip else "") + (
+                    "on the hub, but not listed by the connected hub (yet) — this "
+                    "local copy is kept and stays editable"
+                    if hub_on else
+                    "on the hub — not connected: this local copy stays editable; "
+                    "changes go up when the hub is connected again")
+            elif getattr(p, "is_hub", False):
                 tip = (tip + "  ·  " if tip else "") + "on the hub"
             if tip:
                 pit.setToolTip(0, tip)
@@ -3545,7 +3560,9 @@ class ProjectNavigator(QWidget):
                 if self.actions.reveal is not None:
                     out.append(("📂 Reveal", lambda: self.actions.reveal()))
             elif self.actions.clone is not None and getattr(p, "git_remote", ""):
-                out.append(("⬇ Clone…", lambda pid=p.id: self.actions.clone(pid)))
+                # the clone's credential comes from the hub: not for an offline copy
+                out.append(("⬇ Clone…", (lambda pid=p.id: self.actions.clone(pid))
+                            if self._hub_live(p.id) else None))
             out.append(("⌫ Remove", lambda d=dict(pay): e("remove_project", d)))
         elif t == "section":
             adders = {"Layouts": (self.actions.add_layout, "＋ Add layout"),

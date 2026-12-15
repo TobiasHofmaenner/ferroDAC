@@ -556,3 +556,104 @@ def test_a_bad_stored_span_reads_as_unset_and_never_raises(t0, t1):
     assert q.to_record()["span_t0"] in (0.0, E1000)
     for a, b in ((t0, t1), (1e300, 1e300), (E1000, float("inf")), (-1e300, None)):
         assert isinstance(span_text(a, b), str)
+
+
+# -- hub projects stay usable offline (DESIGN §20.1) ---------------------------
+def test_hub_cache_is_listed_offline_at_startup(tmp_path):
+    """A hub project cached here is a complete local copy: a restart lists it (and
+    lands on it when it was active) with no hub — offline (not live) until the hub
+    delivers it again. An OLDER hub version then keeps our offline edits."""
+    reg = str(tmp_path / "projects.json")
+    cache = str(tmp_path / "hub_cache")
+    mgr = ProjectManager(reg, hub_cache_dir=cache)
+    mgr.ensure_default(default_dir=str(tmp_path / "def"))
+    hp = mgr.apply_hub_record(_rec("h1", "Shared", version=3, sources=["a/b"]))
+    assert mgr.set_active("h1") and mgr.is_on_hub("h1")
+    hp.rename("Edited offline")
+    hp.bump()                                            # v4 — never reached the hub
+
+    mgr2 = ProjectManager(reg, hub_cache_dir=cache)      # restart, no hub
+    mgr2.ensure_default(default_dir=str(tmp_path / "def"))
+    h = mgr2.get("h1")
+    assert isinstance(h, HubProject) and h.is_hub and h in mgr2.projects()
+    assert mgr2.active is h and mgr2.pending_active == ""
+    assert h.name == "Edited offline" and h.version == 4
+    assert h.source_keys() == {"a/b"}
+    assert not mgr2.is_on_hub("h1")                    # offline: not listed (yet)
+    # the hub connects and sends its (older) copy: ours is kept, and it is live now
+    assert mgr2.apply_hub_record(_rec("h1", "Shared", version=3)) is h
+    assert h.name == "Edited offline" and h.version == 4
+    assert mgr2.is_on_hub("h1")
+
+
+def test_hub_cache_adoption_skips_foreign_folders_and_writes_nothing(tmp_path):
+    """Only a real cache entry is adopted: its folder name is a safe id that its
+    project.json carries, inside the cache. Adopting reads; it writes nothing."""
+    cache = tmp_path / "hub_cache"
+    good = Project(str(cache / "h1"))
+    good.apply_record(_rec("h1", "Good", version=2))
+    Project(str(cache / "other")).apply_record(_rec("not-other", "Mismatch"))
+    Project(str(cache / "bad name")).apply_record(_rec("bad name", "Unsafe"))
+    outside = Project(str(tmp_path / "outside"))
+    outside.apply_record(_rec("linked", "Outside"))
+    os.symlink(outside.path, str(cache / "linked"))
+    (cache / "empty").mkdir()
+    (cache / "stray.txt").write_text("x", encoding="utf-8")
+    meta = cache / "h1" / "project.json"
+    before = (meta.read_bytes(), meta.stat().st_mtime_ns)
+    mgr = ProjectManager(str(tmp_path / "projects.json"), hub_cache_dir=str(cache))
+    assert [p.id for p in mgr.projects()] == ["h1"]
+    assert (meta.read_bytes(), meta.stat().st_mtime_ns) == before
+
+
+def test_hub_offline_keeps_hub_projects_usable(tmp_path):
+    """Disconnect marks hub projects offline instead of forgetting them: still
+    listed, still active, editable; the hub listing them again makes them live."""
+    mgr = ProjectManager(str(tmp_path / "projects.json"),
+                         hub_cache_dir=str(tmp_path / "hub_cache"))
+    local = mgr.track(str(tmp_path / "loc"), "Local")
+    mgr.apply_hub_record(_rec("h1", "Hub one"))
+    mgr.set_active("h1")
+    mgr.set_hub_offline()
+    assert mgr.get("h1") is not None and mgr.active.id == "h1"
+    assert {p.id for p in mgr.projects()} == {local.id, "h1"}
+    assert not mgr.is_on_hub("h1")
+    assert mgr.active.bump()["version"] == 2            # an offline edit
+    mgr.apply_hub_record(_rec("h1", "Hub one", version=1))
+    assert mgr.is_on_hub("h1") and mgr.get("h1").version == 2
+    mgr.apply_hub_record(_rec("h1", "", version=5, deleted=True))
+    assert not mgr.is_on_hub("h1") and mgr.get("h1") is None
+
+
+def test_shared_only_project_is_not_shadowed_by_its_old_folder_after_restart(tmp_path):
+    """Sharing the ONLY local project untracks it (its folder stays as a backup).
+    At the next start the Default/legacy adoption must not take that folder back
+    as a LOCAL project of the same id: it would hide the hub copy, and the user
+    would edit the stale pre-share folder. The hub copy is listed (offline) and
+    stays the active project."""
+    reg = str(tmp_path / "projects.json")
+    cache = str(tmp_path / "hub_cache")
+    legacy = str(tmp_path / "projects")
+    default_dir = os.path.join(legacy, "Default")
+    mgr = ProjectManager(reg, hub_cache_dir=cache)
+    local = mgr.ensure_default(default_dir=default_dir, legacy_root=legacy)
+    pid = local.id
+    hp = mgr.apply_hub_record(mgr.share_to_hub(pid))     # what _share_project does
+    mgr.untrack(pid)
+    mgr.set_active(pid)
+    hp.rename("Worked on after sharing")
+    hp.bump()
+
+    mgr2 = ProjectManager(reg, hub_cache_dir=cache)      # restart, hub not connected
+    active = mgr2.ensure_default(default_dir=default_dir, legacy_root=legacy)
+    assert active is mgr2.get(pid) and active.is_hub
+    assert active.name == "Worked on after sharing"
+    assert [p.id for p in mgr2.projects()] == [pid]       # the hub copy, once
+    with open(reg, encoding="utf-8") as fh:
+        assert json.load(fh) == {"projects": [], "active": pid}
+    # an unrelated local project in the legacy root is still adopted
+    Project.create(os.path.join(legacy, "Other"), "Other")
+    mgr3 = ProjectManager(reg, hub_cache_dir=cache)
+    mgr3.ensure_default(default_dir=default_dir, legacy_root=legacy)
+    assert {p.name for p in mgr3.projects()} == {"Worked on after sharing", "Other"}
+    assert mgr3.get(pid).is_hub and mgr3.active.id == pid

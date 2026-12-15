@@ -87,6 +87,7 @@ class HubController(QObject):
         self._samples_wired = False
         self._promptwatch = None         # viewer-side WatchPrompts client (interaction §7.3)
         self._projsync = None            # hub project sync (opt-in, role-independent)
+        self._project_sent: dict = {}    # pid -> newest version handed to THIS _projsync
         self._docsync = None             # live collab-editing relay (role-independent)
         self._doc_bridges: dict = {}     # doc_id -> [DocBridge] currently collaborating
         self._aid = ""                   # this client's agent id (ferrodac@host)
@@ -148,9 +149,14 @@ class HubController(QObject):
                 sync.publish(smp)
 
     def publish_project(self, record: dict) -> None:
-        """Push a project record up (opt-in: an 'on hub' create / edit / share)."""
+        """Push a project record up (opt-in: an 'on hub' create / edit / share).
+        With no link it is not sent (nor held): the edit stays in the folder, and
+        the record goes up when the hub lists the project again (_on_project_gui)."""
         if self._projsync is not None and record:
-            self._projsync.publish(record)
+            self._projsync.publish(record)     # held + replayed across link drops
+            pid = record.get("id") or ""
+            self._project_sent[pid] = max(self._project_sent.get(pid, 0),
+                                          int(record.get("version") or 1))
 
     @property
     def available(self) -> bool:
@@ -428,10 +434,14 @@ class HubController(QObject):
             stop_all(clients, timeout=2.0)
         self._agent = self._viewer = self._promptwatch = None
         self._tagsync = self._projsync = self._docsync = None
+        self._project_sent.clear()               # its pending records went with it
         self._samplesync = None
         self._doc_bridges.clear()
         if self._project_mgr is not None:
-            self._project_mgr.clear_hub()        # hub projects aren't offline
+            # hub projects STAY, as offline copies: each folder is a complete local
+            # copy (DESIGN §20.1); edits are git commits, and the record goes up
+            # when the hub delivers the project again (_on_project_gui)
+            self._project_mgr.set_hub_offline()
             if self._on_projects is not None:
                 self._on_projects()
         self.dashboard.send_command = None       # control seam gone with the viewer
@@ -511,10 +521,18 @@ class HubController(QObject):
     def _on_project_gui(self, record) -> None:
         """An incoming project record from the hub (GUI thread). Materialise it into
         the ProjectManager cache (LWW); the manager ignores our own echo by version.
+        A record OLDER than our copy means edits the hub never got — made offline,
+        or before a restart, when there was no link to publish them on: ours goes
+        up now (the publish the edit would have made). Not when that version is
+        already on its way (the older record is the echo of an earlier publish).
         Then refresh the Projects UI."""
         if self._project_mgr is None:
             return
-        self._project_mgr.apply_hub_record(record)
+        p = self._project_mgr.apply_hub_record(record)
+        if (p is not None and getattr(p, "is_hub", False)
+                and int(record.get("version") or 1) < p.version
+                and self._project_sent.get(p.id, 0) < p.version):
+            self.publish_project(p.to_record())
         if self._on_projects is not None:
             self._on_projects()
 

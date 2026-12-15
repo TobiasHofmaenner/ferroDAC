@@ -1011,10 +1011,10 @@ class MainWindow(QMainWindow):
         if self._docs_view is None:
             return
         p = self._project_mgr.active
-        # collab-eligible if it's a hub project OR a LOCAL working copy of a shared one
-        # (a clone — is_hub is False now, but it's still the same hub doc).
-        on_hub = p is not None and (getattr(p, "is_hub", False)
-                                    or self._project_mgr.is_on_hub(p.id))
+        # collab-eligible if the connected hub delivered it: the ☁ project OR a LOCAL
+        # working copy of a shared one (a clone — is_hub is False, but it's still the
+        # same hub doc). An offline copy the hub has not listed (yet) has no room.
+        on_hub = p is not None and self._project_mgr.is_on_hub(p.id)
         doc_id = None
         if on_hub and self.hub.connected:
             rel = p.doc_room_relpath(self._docs_view.path)
@@ -2371,7 +2371,8 @@ class MainWindow(QMainWindow):
     def _share_project(self, pid: str) -> None:
         """Promote (MOVE) a LOCAL project to the hub: publish its record, render it
         as a ☁ project (same id) and untrack the local entry — the local folder
-        stays on disk as an offline backup, and takes over again if the hub drops."""
+        stays on disk as a backup; the ☁ copy (its hub_cache folder) is the one
+        worked in from now on, offline too."""
         if not self.hub.connected:
             self.statusBar().showMessage("Connect to a hub first (☁ Hub).", 6000)
             return
@@ -2508,11 +2509,12 @@ class MainWindow(QMainWindow):
             nav.refresh()
 
     def _on_hub_projects_changed(self) -> None:
-        """Hub projects arrived / changed / vanished (sync or disconnect) — refresh
-        the Projects views. Runs on the GUI thread (queued from the sync)."""
+        """Hub projects arrived / changed / went offline (sync or disconnect) —
+        refresh the Projects views. Runs on the GUI thread (queued from the sync)."""
         self._push_pending_shares()                       # a provisioned repo just echoed back?
         self._restore_pending_hub_project()               # land on the last-active hub project
         self._refresh_explorer()
+        self._refresh_doc_collab()                        # the hub listed (or left) its doc
         self._follow_curation()                           # its curation may have changed
         sync = getattr(self, "_project_sync", None)       # the active project's record (and
         if sync is not None and self._project_mgr.active is not None:   # repo URL) may have

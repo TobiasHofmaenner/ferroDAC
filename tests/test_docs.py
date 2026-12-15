@@ -1258,7 +1258,8 @@ def test_refresh_doc_collab_targets_the_open_document(qapp, tmp_path):
     view = SimpleNamespace(path=None,
                            set_collab_target=lambda c, d: calls.append((c, d)))
     hub = SimpleNamespace(connected=True)
-    mgr = SimpleNamespace(active=p, is_on_hub=lambda pid: True)
+    live = {"on": True}
+    mgr = SimpleNamespace(active=p, is_on_hub=lambda pid: live["on"])
     win = SimpleNamespace(_docs_view=view, _project_mgr=mgr, hub=hub)
 
     def target(path):
@@ -1272,6 +1273,10 @@ def test_refresh_doc_collab_targets_the_open_document(qapp, tmp_path):
     # the active project switched while another project's doc is still open (e.g. a
     # hub reconnect refresh) → no room, never the new project's README room
     assert target(os.path.join(other.docs_dir, "x.md")) == (None, None)
+    # an offline copy the connected hub has not listed (yet) → no room
+    live["on"] = False
+    assert target(notes) == (None, None)
+    live["on"] = True
     # no hub link → nothing to collaborate on
     hub.connected = False
     assert target(notes) == (None, None)

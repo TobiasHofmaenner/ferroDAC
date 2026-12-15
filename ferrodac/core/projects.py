@@ -695,6 +695,8 @@ class HubProject(Project):
     one-way render of the hub's authoritative record (written by apply_record;
     the hub wins). Edits publish a new RECORD (LWW by version); we never two-way
     sync the folder. `is_hub` lets the UI badge it and the app republish on change.
+    The folder is also a complete local copy: it stays listed, openable and
+    editable while the hub is not connected (DESIGN §20.1).
 
     `bump()` raises the version and returns the record to publish — the app calls
     it after a local edit (curate/bookmark/layout) to push the change up."""
@@ -722,6 +724,7 @@ class ProjectManager:
         self.registry_path = os.path.abspath(registry_path)
         self._by_id: dict = {}        # id -> Project (LOCAL folder projects)
         self._hub_by_id: dict = {}    # id -> HubProject (synced from the hub, cached)
+        self._hub_live: set = set()   # ids the connected hub delivered (since the link)
         self._hub_cache = os.path.abspath(hub_cache_dir) if hub_cache_dir else \
             os.path.join(os.path.dirname(self.registry_path) or ".", "hub_cache")
         self._active: str = ""
@@ -749,10 +752,34 @@ class ProjectManager:
                 proj = Project(p)
                 if proj.id:
                     self._by_id[proj.id] = proj
-        self._active = active if active in self._by_id else ""
+        self._adopt_hub_cache()                      # hub projects cached here: offline
+        known = set(self._by_id) | set(self._hub_by_id)
+        self._active = active if active in known else ""
         # A persisted-active id we can't resolve yet (a hub project not synced at cold start)
         # is REMEMBERED, not discarded — so once the hub delivers it the app can land on it.
-        self._pending_active = active if (active and active not in self._by_id) else ""
+        self._pending_active = active if (active and active not in known) else ""
+
+    def _adopt_hub_cache(self) -> None:
+        """List every hub project already cached here (``hub_cache/<id>/project.json``)
+        as an OFFLINE hub project: its folder is a complete local copy (DESIGN §20.1),
+        so it opens and edits with no hub — edits are git commits, and its record
+        goes up when the hub delivers the project again (an older hub version is
+        answered with ours). Read-only: nothing in the folder is written. A folder
+        whose name is not a safe id, that resolves outside the cache (a symlink),
+        whose project.json names another id, or that is already known is skipped."""
+        try:
+            names = sorted(os.listdir(self._hub_cache))
+        except OSError:
+            return                                   # no cache yet
+        for name in names:
+            if name in self._hub_by_id or not is_safe_id(name):
+                continue
+            folder = contained(self._hub_cache, name)
+            if folder is None or not is_project(folder):
+                continue
+            p = HubProject(folder)
+            if p.id == name:
+                self._hub_by_id[name] = p
 
     def _save_registry(self) -> None:
         reg = {"projects": [p.path for p in self._by_id.values()],
@@ -787,9 +814,19 @@ class ProjectManager:
         return getattr(hp, "git_remote", "") if hp is not None else ""
 
     def is_on_hub(self, pid: str) -> bool:
-        """True if this project is shared on the hub — whether the active copy is the
-        ☁ cache OR a LOCAL working copy (a clone) of the same id (collab-eligible)."""
-        return pid in self._hub_by_id
+        """True if this project is shared on the hub and the hub has delivered it
+        since the link came up — whether the active copy is the ☁ cache OR a LOCAL
+        working copy (a clone) of the same id (collab- and git-sync-eligible).
+        False for an OFFLINE hub project: one listed from its cache folder (at
+        startup, or after a Disconnect) that the hub has not delivered (yet)."""
+        return pid in self._hub_live and pid in self._hub_by_id
+
+    def set_hub_offline(self) -> None:
+        """The hub link is gone (an explicit Disconnect): every hub project STAYS,
+        as an offline copy (``is_on_hub`` False until the hub delivers it again).
+        Its folder is a complete local copy, so it opens and edits like any
+        project; edits are git commits, and the record goes up on the next connect."""
+        self._hub_live.clear()
 
     @property
     def active(self):
@@ -828,6 +865,7 @@ class ProjectManager:
             return None
         cur = self._hub_by_id.get(pid)
         if cur is not None and int(rec.get("version") or 1) < cur.version:
+            self._hub_live.add(pid)                  # the hub lists it…
             return cur                               # stale — keep what we have
         p = cur
         if p is None:
@@ -839,19 +877,24 @@ class ProjectManager:
             p = HubProject(folder)
         p.apply_record(rec)
         self._hub_by_id[pid] = p
+        self._hub_live.add(pid)
         return p
 
     def drop_hub(self, pid: str) -> None:
         self._hub_by_id.pop(pid, None)
+        self._hub_live.discard(pid)
         if self._active == pid:
             self._active = ""                        # caller picks a local fallback
         if self._pending_active == pid:              # the awaited project was deleted → stop
             self._pending_active = ""                # remembering it
 
     def clear_hub(self) -> None:
-        """Forget all hub projects (e.g. on disconnect — they're not offline). Fall
-        back to a local project if the active one was on the hub."""
+        """Forget all hub projects for this session (their cache folders stay, and
+        are listed again at the next start). Falls back to a local project if the
+        active one was on the hub. A Disconnect does NOT do this: hub projects stay
+        usable offline (``set_hub_offline``)."""
         self._hub_by_id.clear()
+        self._hub_live.clear()
         if self.active is None and self._by_id:
             self.set_active(self.projects()[0].id)
 
@@ -883,21 +926,28 @@ class ProjectManager:
     def untrack(self, pid: str) -> None:
         """Stop tracking a LOCAL project (its folder stays on disk). Used by
         share-to-hub, which MOVES a project to the hub (its hub copy, same id,
-        takes over; the local folder remains as an offline backup)."""
+        takes over — offline too; the local folder remains as a backup)."""
         if pid in self._by_id:
             self._by_id.pop(pid, None)
             self._save_registry()
 
     def ensure_default(self, default_dir: str, legacy_root: str = None) -> Project:
-        """Guarantee at least one tracked project. Adopt any projects already in a
-        legacy root (migration from the old 'scan one root' model), else create a
-        built-in Default at `default_dir`."""
+        """Guarantee at least one project. Adopt any projects already in a legacy
+        root (migration from the old 'scan one root' model), else create a
+        built-in Default at `default_dir`. A folder holding a HUB project's id is
+        never adopted: it is the folder a share left behind (its hub copy took
+        over), and a local project of that id would hide the hub copy (projects()),
+        so the user would edit the stale pre-share folder. With no local project
+        left, a hub project (offline or not) is the active one then."""
+        def _hub_backup(d: str) -> bool:
+            return is_project(d) and Project(d).id in self._hub_by_id
+
         if not self._by_id and legacy_root and os.path.isdir(legacy_root):
             for name in sorted(os.listdir(legacy_root)):
                 d = os.path.join(legacy_root, name)
-                if is_project(d):
+                if is_project(d) and not _hub_backup(d):
                     self.track(d)
-        if not self._by_id:
+        if not self._by_id and not _hub_backup(default_dir):
             self.track(default_dir, self.DEFAULT_NAME)
         if not self._active:
             # DISPLAY fallback only — set _active directly, NOT via set_active(), so a
