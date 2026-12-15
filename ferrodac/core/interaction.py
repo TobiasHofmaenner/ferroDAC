@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 # store/UI auto-render the answer controls FROM this (confirm→[Yes]/[No],
 # choice→option buttons, text→field+submit, acknowledge→[OK]), so a new device's
 # new prompt renders with zero new UI code — the structured prompt IS the UI spec.
+# Every answer is checked against it by coerce_answer (below) before a driver sees it.
 CONFIRM = "confirm"          # yes / no   → answer is a bool
 CHOICE = "choice"            # one of `options`  → answer is an option string
 TEXT = "text"                # freeform   → answer is a string
@@ -63,7 +64,9 @@ class Prompt:
     with an ``on_response(answer)`` callback; the platform marshals it to the GUI
     thread, files it in the shared ``PendingInteractions`` store, and renders it in
     the Requests inbox. The FIRST responder (inbox / toast / control surface / a
-    future hub operator) wins — resolving invokes ``on_response`` exactly once."""
+    hub viewer) wins — resolving invokes ``on_response`` exactly once, with the answer
+    typed by :func:`coerce_answer` (an answer that does not fit the kind is refused and
+    the prompt stays open)."""
 
     device_id: str                # the raising device's data_id (uuid, else instance_id)
     question: str = ""            # the full question ("Have you retracted the arm?")
@@ -105,3 +108,92 @@ def prompt_from_dict(d: dict) -> "Prompt | None":
         options=list(d.get("options") or []), severity=d.get("severity", "info"),
         timeout=d.get("timeout"), on_timeout=d.get("on_timeout", STAY),
         created=float(d.get("created", 0.0)))
+
+
+# -- typed answers (G12) -------------------------------------------------------
+# Every answer, from every surface (the inbox and toast, the local API, a hub viewer),
+# passes coerce_answer exactly once, in PendingInteractions.respond, before it reaches
+# the driver's on_response. A value-less or mismatched answer is REFUSED (AnswerRefused),
+# never read as True: before this, a hub answer skipped the kind check and a hub
+# response with no value, or a bare trigger, arrived as True.
+class AnswerRefused(ValueError):
+    """An answer that does not fit its prompt's kind. The message is the reason, said to
+    whoever answered (the control-surface error, the hub's ``refused: <reason>`` close)."""
+
+
+class _WireAnswer:
+    """A hub answer that carries no value of its own (see NO_ANSWER / TRIGGER). FALSY, so
+    a path that forgot the kind check can still never read one as yes."""
+
+    __slots__ = ("_name",)
+
+    def __init__(self, name: str):
+        self._name = name
+
+    def __repr__(self) -> str:
+        return self._name
+
+    def __bool__(self) -> bool:
+        return False
+
+
+# A hub PromptResponse with no value set. Refused for every kind.
+NO_ANSWER = _WireAnswer("NO_ANSWER")
+# A hub PromptResponse that is a bare trigger: the wire's acknowledge (the contract's
+# ``bool trigger = 5; // acknowledge``). Accepted only where an OK button is the answer.
+TRIGGER = _WireAnswer("TRIGGER")
+
+
+def _shown(answer) -> str:
+    """The refused answer as said in the reason."""
+    if answer is None or answer is NO_ANSWER:
+        return "no value"
+    if answer is TRIGGER:
+        return "a bare trigger"
+    return repr(answer)
+
+
+def coerce_answer(prompt, answer):
+    """``answer`` checked against ``prompt.kind`` → the typed answer the driver gets.
+    Raises :class:`AnswerRefused` (with the reason) when it does not fit. Pure and
+    idempotent: a typed answer passes unchanged.
+
+    * confirm — True or False (a bool, never ``"no"``, ``1`` or a trigger).
+    * choice — one of ``options``. A string that names an option is that option (the
+      hub carries every option as text). A choice with no options renders a single OK
+      (``ui.interactions.build_answer_controls``) and is answered like acknowledge.
+    * text — a string that is not blank (the inbox never submits a blank one either).
+    * acknowledge, and any kind this build does not know (both render a single OK) —
+      True, or the wire's bare trigger; the answer is True.
+
+    No value (None, a hub response with none) is refused for every kind. Timeout policy
+    answers (ABORT's None) are not answers and never come through here."""
+    kind = getattr(prompt, "kind", CONFIRM)
+    options = list(getattr(prompt, "options", None) or [])
+    if answer is None or answer is NO_ANSWER:
+        raise AnswerRefused(f"a '{kind}' request needs an answer, got {_shown(answer)}")
+    if kind == CONFIRM:
+        if type(answer) is bool:
+            return answer
+        raise AnswerRefused(
+            f"a 'confirm' request takes true or false, not {_shown(answer)}")
+    if kind == CHOICE and options:
+        for opt in options:              # bool is an int: True must not pick option 1
+            if type(opt) is type(answer) and opt == answer:
+                return opt
+        if isinstance(answer, str):
+            for opt in options:
+                if str(opt) == answer:
+                    return opt
+        raise AnswerRefused(
+            f"a 'choice' request takes one of {[str(o) for o in options]}, "
+            f"not {_shown(answer)}")
+    if kind == TEXT:
+        if isinstance(answer, str) and answer.strip():
+            return answer
+        raise AnswerRefused(
+            f"a 'text' request takes a non-blank string, not {_shown(answer)}")
+    # acknowledge, a choice without options, an unknown kind: a single OK
+    if answer is True or answer is TRIGGER:
+        return True
+    raise AnswerRefused(f"a '{kind}' request takes true (OK), not {_shown(answer)}")

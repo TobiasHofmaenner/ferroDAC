@@ -1075,11 +1075,14 @@ class LSCDevice(BaseDevice):
     def _answer_to_index(answer, options, kind) -> int:
         """The operator's answer → the 0-based firmware option INDEX RESPOND carries. For a
         confirm the firmware advertises opt0=OptionFalse (negative), opt1=OptionTrue (affirmative)
-        and decodes index!=0 as true, so the affirmative is index 1: True→1, False→0. A choice maps
-        by option string; acknowledge/text collapse to the single/first option. TOTAL — a surprising
-        answer maps to 0 rather than raising inside the on_response callback."""
+        and decodes index!=0 as true, so the affirmative is index 1: True→1, False→0. Only the
+        bool True is yes (G12): the store refuses a mistyped answer before it gets here, and
+        should one slip through anyway ("no", 1, a trigger) it is no, never a truthy yes. A
+        choice maps by option string; acknowledge/text collapse to the single/first option.
+        TOTAL — a surprising answer maps to 0 rather than raising inside the on_response
+        callback."""
         if kind == CONFIRM:
-            return 1 if answer else 0
+            return 1 if answer is True else 0
         if kind == CHOICE:
             if isinstance(answer, str) and answer in options:
                 return options.index(answer)

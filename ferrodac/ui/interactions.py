@@ -4,9 +4,11 @@ The Qt half of the interaction channel (the tag-store analogue of ``markers.py``
 
   * :class:`PendingInteractions` — a QObject store of OPEN prompts (id → prompt + its
     driver ``on_response`` callback + who/when answered). It is the SINGLE source of
-    truth the inbox, the arrival toast, the control surface and (future) the hub all
-    read + resolve, so answering is first-responder-wins: ``resolve`` invokes the
-    stored callback exactly once, records the responder, drops the prompt, and signals.
+    truth the inbox, the arrival toast, the control surface and the hub relay all
+    read + resolve, so answering is first-responder-wins: ``resolve`` checks the answer
+    against the prompt's kind (``core.interaction.coerce_answer``: a value-less or
+    mismatched answer is refused, the prompt stays open), invokes the stored callback
+    exactly once, records the responder, drops the prompt, and signals.
   * :func:`build_answer_controls` — the answer widgets AUTO-GENERATED from a prompt's
     ``kind`` (confirm→[Yes]/[No], choice→option buttons, text→field+submit,
     acknowledge→[OK]). The structured prompt IS the UI spec, so a new device's new
@@ -43,7 +45,7 @@ from qtpy.QtWidgets import (
 )
 
 from ..core.interaction import (
-    ABORT, CHOICE, CONFIRM, STAY, TEXT, prompt_to_dict)
+    ABORT, CHOICE, CONFIRM, STAY, TEXT, AnswerRefused, coerce_answer, prompt_to_dict)
 
 log = logging.getLogger("interaction")
 
@@ -76,11 +78,14 @@ class PendingInteractions(QObject):
       * ``added``     — a NEW prompt arrived (the Prompt) → the arrival toast pops.
       * ``resolved``  — a prompt was answered (the :class:`_Open` record: prompt + answer
                         + answered_by/at) → the app auto-emits the provenance tag.
+      * ``refused``   — an answer did not fit the prompt's kind (prompt, by, reason); the
+                        prompt stays open → the app says so (and re-asks a hub viewer).
     """
 
     changed = Signal()
     added = Signal(object)
     resolved = Signal(object)
+    refused = Signal(object, str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -112,10 +117,36 @@ class PendingInteractions(QObject):
         return prompt.id
 
     def resolve(self, pid: str, answer, by: str = "operator") -> bool:
-        """Answer prompt ``pid`` with ``answer`` (recording WHO via ``by``). The FIRST
-        caller wins: if it is already gone (answered by another surface) this is a no-op
-        returning False. Invokes the driver's ``on_response(answer)`` once, drops the
-        prompt, and emits ``resolved`` + ``changed``. Runs on the GUI thread."""
+        """Answer prompt ``pid`` with ``answer`` (recording WHO via ``by``): True once
+        answered, False if it was already gone. See :meth:`respond`; raises
+        :class:`~ferrodac.core.interaction.AnswerRefused` like it."""
+        return self.respond(pid, answer, by) is not None
+
+    def respond(self, pid: str, answer, by: str = "operator"):
+        """Answer prompt ``pid`` with ``answer`` (recording WHO via ``by``) → the typed
+        answer the driver got. The FIRST caller wins: if it is already gone (answered by
+        another surface) this is a no-op returning None. The answer is checked against
+        the prompt's kind first, here and only here for every surface
+        (``core.interaction.coerce_answer``): one that does not fit is REFUSED — logged,
+        ``refused`` emitted, :class:`AnswerRefused` raised, the prompt left open and the
+        driver not called. Otherwise invokes the driver's ``on_response(answer)`` once,
+        drops the prompt, and emits ``resolved`` + ``changed``. Runs on the GUI thread."""
+        entry = self._open.get(pid)
+        if entry is None:
+            return None                      # already answered — first-responder wins
+        try:
+            typed = coerce_answer(entry.prompt, answer)
+        except AnswerRefused as exc:
+            log.warning("prompt %s: answer %r from %s refused — %s; the request stays open",
+                        pid, answer, by, exc)
+            self.refused.emit(entry.prompt, str(by), str(exc))
+            raise
+        self._deliver(pid, typed, by)
+        return typed
+
+    def _deliver(self, pid: str, answer, by: str) -> bool:
+        """Settle prompt ``pid`` with an answer that needs no kind check (a typed one, or
+        a timeout policy's): the driver's ``on_response(answer)`` once, drop, signal."""
         entry = self._open.pop(pid, None)
         if entry is None:
             return False                     # already answered — first-responder wins
@@ -139,7 +170,9 @@ class PendingInteractions(QObject):
 
     def _timed_out(self, pid: str) -> None:
         """Apply the prompt's on_timeout policy. A CRITICAL prompt never silently
-        proceeds: only an explicit ABORT is honoured, else it stays pending."""
+        proceeds: only an explicit ABORT is honoured, else it stays pending. A default
+        answer that does not fit the prompt's kind is not given either (it stays
+        pending, logged): a driver's mistyped default must not read as yes."""
         entry = self._open.get(pid)
         if entry is None:
             return
@@ -149,9 +182,15 @@ class PendingInteractions(QObject):
         if entry.prompt.is_critical and policy != ABORT:
             return                           # critical never auto-answers on a default
         if policy == ABORT:
-            self.resolve(pid, None, by="timeout:abort")
-        else:
-            self.resolve(pid, policy, by="timeout")   # a literal default answer
+            self._deliver(pid, None, by="timeout:abort")   # the policy, not an answer
+            return
+        try:
+            default = coerce_answer(entry.prompt, policy)  # a literal default answer
+        except AnswerRefused as exc:
+            log.warning("prompt %s: timeout default %r not given — %s; it stays open",
+                        pid, policy, exc)
+            return
+        self._deliver(pid, default, by="timeout")
 
     def withdraw(self, *device_ids) -> int:
         """Drop every OPEN prompt raised by one of these device ids WITHOUT invoking
@@ -253,6 +292,16 @@ def build_answer_controls(prompt, respond) -> list:
         return [edit, submit]
     # ACKNOWLEDGE (and any unknown kind) — a single OK
     return [_ack_button(respond)]
+
+
+def _answer(store, pid, answer, by: str = "operator") -> bool:
+    """A UI responder: answer through the shared store. The controls only build typed
+    answers, but a refusal must never raise out of a Qt slot: the store has logged it
+    and emitted ``refused`` (the app says it), and the request stays open."""
+    try:
+        return store.resolve(pid, answer, by=by)
+    except AnswerRefused:
+        return False
 
 
 def _ack_button(respond) -> QPushButton:
@@ -387,7 +436,7 @@ class RequestsPanel(QWidget):
     def _responder(self, pid):
         # resolve through the shared store so the inbox, the toast and the control
         # surface all race into ONE answer book (first-responder-wins).
-        return lambda answer: self.store.resolve(pid, answer, by="operator")
+        return lambda answer: _answer(self.store, pid, answer)
 
 
 # --------------------------------------------------------------------------- #
@@ -473,8 +522,7 @@ class RequestToast(QFrame):
         # they answer only while their content is still the shown one
         for w in build_answer_controls(
                 prompt, lambda answer, pid=prompt.id, c=content: (
-                    c is self._content
-                    and self.store.resolve(pid, answer, by="operator"))):
+                    c is self._content and _answer(self.store, pid, answer))):
             row.addWidget(w)
         row.addStretch(1)
         later = QToolButton()          # tuck it away NOW without answering (it stays in the inbox)
