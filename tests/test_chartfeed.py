@@ -1682,14 +1682,14 @@ def test_a_parked_navigation_frames_the_window_and_draws_past_its_edges(qapp):
     """I-15: a navigation frames the chart on EXACTLY the window (no padding) and the
     base reaches one window width past both edges (never past now) at 3x the pixel
     budget, so the window keeps its density, the line runs to the plot's edges and a
-    drag past them shows data at once. The parked charts' base spans are published
-    for the playback prefetcher."""
+    drag past them shows data at once. The playback prefetcher's full-resolution
+    backfill gets the window and a quarter of it each side, not the base's margins."""
     st, tc, panel, reads, resolver, cf = _parked_rig()
     assert _view_of(panel) == pytest.approx((BASE + 50, BASE + 150), abs=1e-6)
     (s, q0, q1, mp, deliver), = reads.pending
     mp1 = max(400, int(panel.plot.width()) * 2)
     assert (q0, q1, mp) == (BASE - 50, BASE + 250, 3 * mp1)
-    assert cf.prefetch_spans == ((BASE - 50, BASE + 250),)
+    assert cf.prefetch_spans == ((BASE + 25, BASE + 175),)
     assert cf.prefetch_keys == frozenset({"dev/a"})       # the curves drawn over them
     deliver(resolver.query_display(s, q0, q1, mp, bracket=True))
     assert _in(panel, "dev/a", 0, 49) > 0 and _in(panel, "dev/a", 151, 250) > 0
@@ -1716,7 +1716,9 @@ def test_a_gesture_reads_its_view_with_margins_and_grows_the_base_near_its_edge(
     spans = {k[0]: p[1:3] for k, p in zip(reads.keys[n:], reads.pending[n:], strict=True)}
     assert spans["chart-zoom"] == (BASE + 160, BASE + 280)
     assert spans["chart-win"] == (BASE + 50, BASE + 280)
-    assert cf.prefetch_spans == ((BASE + 50, BASE + 280),)
+    # the prefetcher backfills the window and the view, not the hull of both (the
+    # stretch between them, at full resolution, the user does not look at)
+    assert cf.prefetch_spans == ((BASE + 50, BASE + 150), (BASE + 190, BASE + 250))
     _deliver_all(reads, resolver, since=n)
     assert _in(panel, "dev/a", 0, 49) > 0                # outside the new span: kept
     assert _in(panel, "dev/a", 251, 280) > 0

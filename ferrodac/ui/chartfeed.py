@@ -49,9 +49,11 @@ drag past the window edge finds data drawn. A pause (no navigation) holds each
 chart's X where it is and that is its view; 'A' frames the window again
 (ChartPanel.frame_target); entering PLAYING puts a held X the user left alone back
 on autorange, so the chart follows the playhead. The parked reads bracket their edges
-(the sample just outside each one, never across a real gap; _clip keeps it). The
-base spans are published as `prefetch_spans` for the playback prefetcher, with the
-curves they are drawn for (`prefetch_keys`: no trace, no gauge-only value). LIVE and
+(the sample just outside each one, never across a real gap; _clip keeps it). Each
+chart's window and its view with a quarter view width each side (their union, not
+the base span's hull) are published as `prefetch_spans` for the playback
+prefetcher's full-resolution backfill, with the curves drawn there
+(`prefetch_keys`: no trace, no gauge-only value). LIVE and
 PLAYING read exactly the window (a LIVE zoom its view). `view_spec=False` (the
 recording plot export) turns the parked spec and the loading band off: it draws
 exactly its window, as before.
@@ -106,6 +108,11 @@ _BACKFILL_POINTS = 4000
 # load". The first retry is quiet (no label): a hiccup that heals on it shows nothing.
 _RETRY_MS = (250, 1000, 4000)
 _BASE, _DETAIL = "base", "detail"            # the two request slots of a curve (I-13)
+# I-15: the playback prefetcher backfills each parked chart's window and its view with
+# this fraction of a view width each side (the base READ reaches a whole view width
+# past the view: one pixel-budgeted Query; a full-resolution backfill of that margin
+# tripled the hub ReadRaw traffic of every Timeline load).
+_PREFETCH_MARGIN = 0.25
 
 log = logging.getLogger("ferrodac")
 
@@ -212,6 +219,7 @@ class ChartFeed:
         # base spans the playback prefetcher keeps cached with the curves they are
         # drawn for (rebound, never mutated: the prefetch worker reads them).
         self._base_req: dict[int, tuple[float, float]] = {}
+        self._pf_req: dict[int, list] = {}
         self._inflight: dict[tuple[int, str, str], tuple[float, float]] = {}
         self._failed_spans: dict[tuple[int, str, str], list] = {}
         self._served: dict[tuple[int, str, str], list] = {}
@@ -667,6 +675,7 @@ class ChartFeed:
         self._detail_span.clear()
         self._base_ok.clear()
         self._base_req.clear()
+        self._pf_req.clear()
         self._served.clear()
         self.prefetch_spans = ()
         self.prefetch_keys = frozenset()
@@ -846,15 +855,36 @@ class ChartFeed:
         return a, b, int(mp * (b - a) / w)
 
     def _set_base_req(self, panel, key, a, b) -> None:
-        """Record the base span `panel`'s curves were asked for; publish the parked
-        charts' base spans, and the curves they are drawn for, for the playback
-        prefetcher (I-15): it backfills those spans for those curves only."""
+        """Record the base span `panel`'s curves were asked for, and publish what the
+        playback prefetcher backfills for them (_publish_prefetch)."""
         if key not in self.prefetch_keys:
             self.prefetch_keys = self.prefetch_keys | {key}
-        if self._base_req.get(id(panel)) == (a, b):
-            return
         self._base_req[id(panel)] = (a, b)
-        self.prefetch_spans = tuple(_merge(list(self._base_req.values())))
+        self._publish_prefetch(panel)
+
+    def _publish_prefetch(self, panel) -> None:
+        """Publish the spans the playback prefetcher backfills for the parked charts'
+        curves (I-15; it reads only those curves there): per chart the window and its
+        view with a quarter view width each side (_PREFETCH_MARGIN, never past now),
+        their UNION — not the base span, the hull of both: after a drag away from the
+        window the hull's full-resolution backfill read every hour between the two,
+        the hours the user looks at last."""
+        tc = self._tc()
+        if tc is None:
+            return
+        t0, t1 = (float(v) for v in tc.window)
+        spans = [(t0, t1)]
+        view = self._view.get(id(panel)) if self._spec_on(tc, True) else None
+        if view is not None and view[1] > view[0]:
+            m = _PREFETCH_MARGIN * (view[1] - view[0])
+            a, b = view[0] - m, min(view[1] + m, self._now(tc))
+            if b > a:
+                spans.append((a, b))
+        spans = _merge(spans)
+        if self._pf_req.get(id(panel)) == spans:
+            return
+        self._pf_req[id(panel)] = spans
+        self.prefetch_spans = tuple(_merge([s for v in self._pf_req.values() for s in v]))
 
     def _grow_base(self, panel, tc, keys) -> None:
         """A settled gesture (PARKED): re-ask the base when the view came within half
@@ -1205,6 +1235,8 @@ class ChartFeed:
                 if self._terminal(base) and self._idle(base):
                     self._reissue(p, key, _BASE)
             if not live:
+                if id(p) in self._pf_req:
+                    self._publish_prefetch(p)        # the backfill follows the view
                 self._grow_base(p, tc, keys)         # the margin follows the view
 
     def _query_zoom_curve(self, panel, key, t0, t1, mp, owned: bool = True) -> None:
