@@ -103,7 +103,7 @@ def _bare(tmp_path):
     return bare
 
 
-def _rig(qapp, tmp_path, monkeypatch, connected=True):
+def _rig(qapp, tmp_path, monkeypatch, connected=True, backup_dir=""):
     from ferrodac.core.projectgit import ProjectRepo
     from ferrodac.ui.gitqueue import GitOpQueue
     from ferrodac.ui.projectsync import ProjectSyncService
@@ -122,8 +122,9 @@ def _rig(qapp, tmp_path, monkeypatch, connected=True):
     ops = GitOpQueue(runner)
     hub = FakeHub()
     statuses, synced = [], []
+    kw = {"backup_dir": str(backup_dir)} if backup_dir else {}
     svc = ProjectSyncService(ops, mgr, hub, identity=lambda: ("Ada", "ada@example.com"),
-                             allow_local=True)
+                             allow_local=True, **kw)
     svc.status.connect(statuses.append)
     svc.synced.connect(lambda pid, files: synced.append((pid, list(files))))
     svc.set_connected(connected)
@@ -593,3 +594,96 @@ def test_the_window_probes_git_and_keeps_the_chip_up_while_it_is_missing(
     w._project_sync.set_git(gitbin.GitProbe(True, version="git version 2", path="/x/git"))
     assert chip.isHidden()
     w.close()
+
+
+# -- the 1.4.1 backup floor: the first sync of a clone backs it up first -------------
+
+def _bundles(folder):
+    import glob
+    import os
+    return sorted(glob.glob(os.path.join(str(folder), "*.bundle")))
+
+
+def test_the_first_sync_backs_the_clone_up_and_says_so_once(qapp, tmp_path, monkeypatch,
+                                                            git_isolated):
+    import json
+    backup_dir = tmp_path / "data" / "pre-1.4.1"
+    r = _rig(qapp, tmp_path, monkeypatch, backup_dir=backup_dir)
+    [bundle] = _bundles(backup_dir)                       # the connect-time sync
+    assert bundle.endswith(".bundle") and "p1-" in bundle
+    f1 = json.loads((r.folder / ".git" / "ferrodac" / "backup.json").read_text())["f1"]
+    assert f1["bundle"] == bundle
+    said = [m for m in r.statuses if "backed up before this version's first sync" in m]
+    assert len(said) == 1 and said[0].startswith("Project One: synced with the hub "
+                                                 "(changes published); backed up "), said
+    assert bundle in said[0]
+    assert r.svc.attention("p1") == ("", "")
+    (r.folder / "notes.txt").write_text("more\n")
+    r.svc._last.clear()
+    assert r.svc.touch("p1", "activate")
+    r.runner.complete_all()
+    assert _bundles(backup_dir) == [bundle]               # once per clone
+    assert len([m for m in r.statuses if "backed up" in m]) == 1
+
+
+def test_a_failed_first_sync_backup_blocks_the_sync_and_the_chip_says_why(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    from ferrodac.ui.projectsync import ProjectSyncChip
+    blocker = tmp_path / "data"
+    blocker.write_text("a file where the data root's backup folder should be\n")
+    r = _rig(qapp, tmp_path, monkeypatch, backup_dir=blocker / "pre-1.4.1")
+    out = subprocess.run(["git", "-C", str(r.bare), "rev-parse", "-q", "--verify", "main"],
+                         capture_output=True, text=True)
+    assert out.returncode != 0                            # nothing reached the hub
+    why = r.svc.last_error("p1")
+    assert why.startswith("Not synced: the backup before this version's first sync "
+                          "failed: cannot create "), why
+    chip = ProjectSyncChip(r.svc, lambda: "p1")
+    chip.refresh()
+    assert not chip.isHidden()
+    assert chip.text().startswith("⚠ Project sync failing: the backup before this "
+                                  "version's first sync")
+    assert why in chip.toolTip()
+    assert r.svc.describe("p1").startswith("Automatic sync with the hub: failing — "
+                                            "Not synced: the backup before")
+    assert r.statuses[-1] == f"Project sync: {why}"
+    # the cause gone, the next sync (a fresh link) takes the backup and goes on
+    blocker.unlink()
+    r.svc.set_connected(False)
+    r.svc.set_connected(True)
+    r.runner.complete_all()
+    assert len(_bundles(blocker / "pre-1.4.1")) == 1 and r.svc.last_error("p1") == ""
+    assert chip.isHidden()
+    out = subprocess.run(["git", "-C", str(r.bare), "rev-parse", "-q", "--verify", "main"],
+                         capture_output=True, text=True)
+    assert out.returncode == 0                            # published now
+
+
+def test_the_window_backs_up_into_the_data_roots_pre_1_4_1_folder(qapp, make_window):
+    import os
+    w = make_window()
+    assert w._project_sync._backup_dir == os.path.join(w._app_dir(), "pre-1.4.1")
+    w.close()
+
+
+def test_a_backup_taken_before_a_failing_sync_is_still_said_once(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """The backup went through, then the fetch failed: the chip keeps the failure,
+    the status line says the backup was taken, and the retry takes no second one."""
+    backup_dir = tmp_path / "data" / "pre-1.4.1"
+    r = _rig(qapp, tmp_path, monkeypatch, connected=False, backup_dir=backup_dir)
+    r.mgr._remote["p1"] = str(tmp_path / "gone.git")      # unreachable
+    r.svc.set_connected(True)
+    r.runner.complete_all()
+    [bundle] = _bundles(backup_dir)
+    assert r.svc.last_error("p1").startswith("Not synced: ")
+    assert r.svc.attention("p1")[0].startswith("Project sync failing: ")
+    assert r.statuses[-2].startswith("Project sync: Not synced: ")
+    assert r.statuses[-1].startswith("Project One: backed up before this version's "
+                                     "first sync: ") and bundle in r.statuses[-1]
+    r.mgr._remote["p1"] = str(r.bare)
+    r.svc.set_connected(False)
+    r.svc.set_connected(True)
+    r.runner.complete_all()
+    assert r.svc.last_error("p1") == "" and _bundles(backup_dir) == [bundle]
+    assert len([m for m in r.statuses if "backed up" in m]) == 1

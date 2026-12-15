@@ -1,0 +1,417 @@
+"""The 1.4.1 backup floor in ProjectRepo (DESIGN §8.2; R0 items 13 and 15 plus the
+commit trailers): the first sync of a clone by this version backs it up first (tag
++ verified bundle, a watermark in .git/ferrodac/), a failed backup stops the sync
+with the reason, every sync removes a newer version's .git/info/attributes block,
+and every commit the app makes carries the version and bench trailers. Qt-free,
+offline (a bare repo stands in for the hub's)."""
+
+import glob
+import json
+import os
+import subprocess
+
+import pytest
+
+
+@pytest.fixture
+def git_isolated(tmp_path, monkeypatch):
+    cfg = tmp_path / "gitconfig"
+    cfg.write_text("")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    return cfg
+
+
+@pytest.fixture
+def bench(monkeypatch):
+    """A known version and host name for the trailers."""
+    import socket
+
+    import ferrodac
+    monkeypatch.setattr(ferrodac, "__version__", "1.4.1+test")
+    monkeypatch.setattr(socket, "gethostname", lambda: "bench-7")
+    return "1.4.1+test", "ferrodac@bench-7"
+
+
+def _git(cwd, *args, check=True):
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+                          check=check).stdout.strip()
+
+
+def _bare(tmp_path, name="hub.git"):
+    bare = tmp_path / name
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    return bare
+
+
+def _write(folder, rel, text):
+    path = folder / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def _published(tmp_path, bare, files):
+    """Another machine's clone that published `files` to `bare`."""
+    from ferrodac.core.projectgit import ProjectRepo
+    d = tmp_path / "other"
+    d.mkdir()
+    for rel, text in files.items():
+        _write(d, rel, text)
+    r = ProjectRepo(str(d))
+    assert r.commit("from the other bench")
+    r.set_remote(str(bare))
+    assert r.sync().ok
+    return d, r
+
+
+def _trailers(cwd, rev="HEAD"):
+    """{key: value} of `rev`'s trailers, as `git interpret-trailers` parses them."""
+    msg = _git(cwd, "log", "-1", "--format=%B", rev)
+    out = subprocess.run(["git", "interpret-trailers", "--parse"], input=msg,
+                         capture_output=True, text=True, check=True).stdout
+    return dict(ln.split(": ", 1) for ln in out.splitlines() if ": " in ln)
+
+
+# -- commit trailers -------------------------------------------------------------
+
+def test_with_trailers_appends_a_parsable_trailer_block(bench):
+    from ferrodac.core.projectgit import with_trailers
+    msg = with_trailers("Recorded run 7 (12:03-12:45)\n")
+    assert msg == ("Recorded run 7 (12:03-12:45)\n\n"
+                   "ferroDAC-Version: 1.4.1+test\nBench: ferrodac@bench-7")
+    assert with_trailers("").startswith("checkpoint\n\n")
+
+
+def test_every_commit_and_merge_commit_carries_the_trailers(tmp_path, git_isolated,
+                                                            bench):
+    from ferrodac.core.projectgit import ProjectRepo
+    version, bench_id = bench
+    want = {"ferroDAC-Version": version, "Bench": bench_id}
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, {"project.json": '{"v": 1}\n',
+                                            "notes.txt": "base\n"})
+    assert _trailers(other) == want                       # commit()
+    assert _git(other, "log", "-1", "--format=%s") == "from the other bench"
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    # a clean merge in a sync: both sides changed different files
+    _write(other, "b.txt", "b\n")
+    assert ro.sync().ok
+    _write(a, "a.txt", "a\n")
+    res = ra.sync()
+    assert res.ok and res.pushed, res
+    assert len(_git(a, "log", "-1", "--format=%P").split()) == 2   # a merge commit
+    assert _trailers(a) == want
+    assert _git(a, "log", "-1", "--format=%s").startswith("Merge branch 'main' of ")
+    assert _trailers(a, "HEAD^1") == want                 # the sync's own commit
+    # a merge whose conflict the sync resolved (keep ours on the record file)
+    _write(other, "project.json", '{"v": 2, "by": "other"}\n')
+    assert ro.sync().ok
+    _write(a, "project.json", '{"v": 2, "by": "a"}\n')
+    res = ra.sync()
+    assert res.ok and "kept this copy of project.json" in res.message, res
+    assert len(_git(a, "log", "-1", "--format=%P").split()) == 2
+    assert _trailers(a) == want
+    body = _git(a, "log", "-1", "--format=%B")
+    assert "Merged (kept this copy of project.json)." in body and "# Conflicts" not in body
+    assert _git(a, "log", "-1", "--format=%(trailers:key=Bench,valueonly)") == bench_id
+    # the History dialog's pull: its merge commit too
+    _write(other, "c.txt", "c\n")
+    assert ro.sync().ok
+    _write(a, "d.txt", "d\n")
+    assert ra.commit("Checkpoint")
+    ok, msg = ra.pull()
+    assert ok, msg
+    assert len(_git(a, "log", "-1", "--format=%P").split()) == 2
+    assert _trailers(a) == want
+    assert not ra.in_conflict() and (a / "c.txt").exists()
+
+
+def test_a_pull_whose_merge_commit_fails_is_undone(tmp_path, git_isolated, monkeypatch):
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, {"f.txt": "f\n"})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    _write(other, "b.txt", "b\n")
+    assert ro.sync().ok
+    _write(a, "a.txt", "a\n")
+    assert ra.commit("mine")
+    head = ra.head()
+    real = ra._git
+
+    def no_commit(*args, **kw):
+        if args[:1] == ("commit",):
+            return subprocess.CompletedProcess(args, 1, "", "error: disk full")
+        return real(*args, **kw)
+    monkeypatch.setattr(ra, "_git", no_commit)
+    ok, msg = ra.pull()
+    assert not ok and "disk full" in msg and "Nothing was changed" in msg, msg
+    assert ra.head() == head and not ra.in_conflict() and not (a / "b.txt").exists()
+
+
+# -- F1: the first-sync backup -------------------------------------------------------
+
+def _bundles(backup_dir):
+    return sorted(glob.glob(os.path.join(str(backup_dir), "*.bundle")))
+
+
+def test_first_sync_of_a_folder_without_git_backs_it_up_once(tmp_path, git_isolated,
+                                                             bench, caplog):
+    """A bench folder that never had git (#53's MinGit turns its sync on): the first
+    sync commits what is there (the residue), tags it, bundles every ref into the
+    backup folder and verifies the bundle before anything is fetched; the bundle
+    restores that state. The second sync takes no second backup."""
+    import logging
+
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n', "README.md": "# team\n"})
+    folder = tmp_path / "bench"
+    folder.mkdir()
+    _write(folder, "project.json", '{"v": 0}\n')
+    _write(folder, "README.md", "# my own notes\n")
+    _write(folder, "reports/run_1/data.csv", "t,v\n1,2\n")
+    repo = ProjectRepo(str(folder))
+    repo.set_remote(str(bare), allow_local=True)          # what the sync service does
+    backup_dir = tmp_path / "data" / "pre-1.4.1"
+    caplog.set_level(logging.INFO, logger="ferrodac.core.projectgit")
+    res = repo.sync(backup_dir=str(backup_dir), backup_name="p1")
+    assert res.ok, res
+    assert res.backup.startswith("backed up before this version's first sync: ")
+    assert "4 files not committed before went into one commit first" in res.backup
+    [bundle] = _bundles(backup_dir)
+    assert os.path.basename(bundle).startswith("p1-") and bundle in res.backup
+    assert subprocess.run(["git", "-C", str(folder), "bundle", "verify", bundle],
+                          capture_output=True).returncode == 0
+    # the watermark: in .git/ferrodac/ (never tracked), with the residue
+    state = json.loads((folder / ".git" / "ferrodac" / "backup.json").read_text())
+    f1 = state["f1"]
+    assert f1["bundle"] == bundle and f1["release"] == "1.4.1"
+    assert f1["version"] == "1.4.1+test"
+    assert sorted(f1["residue"]["files"]) == ["A\t.gitignore", "A\tREADME.md",
+                                              "A\tproject.json",
+                                              "A\treports/run_1/data.csv"]
+    assert "reports/run_1/data.csv" in caplog.text and "first sync of" in caplog.text
+    # the tag marks the residue commit; it stays local
+    tag = f1["tag"]
+    assert tag.startswith("ferrodac-pre-1.4.1-")
+    assert _git(folder, "rev-parse", f"{tag}^{{commit}}") == f1["head"] \
+        == f1["residue"]["commit"]
+    assert _git(bare, "tag", "--list") == ""
+    assert "ferrodac" not in _git(folder, "ls-files")
+    # restore: a clone of the bundle is the folder as it was before the merge
+    restored = tmp_path / "restored"
+    subprocess.run(["git", "clone", "-q", bundle, str(restored)], check=True,
+                   capture_output=True)
+    assert _git(restored, "rev-parse", "HEAD") == f1["head"]
+    assert (restored / "README.md").read_text() == "# my own notes\n"
+    assert (restored / "reports/run_1/data.csv").read_text() == "t,v\n1,2\n"
+    assert tag in _git(restored, "tag", "--list")
+    # once per clone
+    _write(folder, "notes.txt", "later\n")
+    again = repo.sync(backup_dir=str(backup_dir), backup_name="p1")
+    assert again.ok and again.backup == "" and _bundles(backup_dir) == [bundle], again
+
+
+def test_first_sync_of_a_dirty_clone_backs_up_its_residue_commit(tmp_path,
+                                                                git_isolated):
+    """A hub copy a 1.4.0 bench left dirty (11 of 11 on the dev machine): the residue
+    commit is the sync's commit of pending work, and the backup holds it."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, _ro = _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    _write(a, "project.json", '{"v": 1, "re-applied": true}\n')   # never committed
+    before = ra.head()
+    res = ra.sync(backup_dir=str(tmp_path / "bk"), backup_name="p2")
+    assert res.ok and res.pushed, res
+    f1 = ra.f1_backup()
+    assert f1["residue"]["files"] == ["M\tproject.json"] and f1["residue"]["count"] == 1
+    assert _git(a, "rev-parse", f"{f1['residue']['commit']}^") == before
+    assert "1 file not committed before" in res.backup
+    restored = tmp_path / "restored"
+    subprocess.run(["git", "clone", "-q", f1["bundle"], str(restored)], check=True,
+                   capture_output=True)
+    assert "re-applied" in (restored / "project.json").read_text()
+
+
+def test_a_clean_clone_is_backed_up_without_a_residue(tmp_path, git_isolated):
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    res = ra.sync(backup_dir=str(tmp_path / "bk"), backup_name="p3")
+    assert res.ok and res.backup.endswith(".bundle."), res
+    f1 = ra.f1_backup()
+    assert "residue" not in f1 and f1["head"] == ra.head() and os.path.isfile(f1["bundle"])
+
+
+def test_without_a_backup_dir_a_sync_takes_no_backup(tmp_path, git_isolated):
+    """The History dialog's and older callers' path: nothing changes for them."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    res = ra.sync()
+    assert res.ok and res.backup == "" and ra.f1_backup() == {}
+    assert not (a / ".git" / "ferrodac").exists()
+
+
+def test_a_failed_backup_stops_the_sync_and_the_next_sync_retries(tmp_path,
+                                                                  git_isolated):
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    _write(other, "theirs.txt", "new on the hub\n")
+    assert ro.sync().ok
+    hub_head = _git(bare, "rev-parse", "main")
+    _write(a, "mine.txt", "mine\n")
+    blocker = tmp_path / "data"
+    blocker.write_text("a file where the backup folder should be\n")
+    res = ra.sync(backup_dir=str(blocker / "pre-1.4.1"), backup_name="p4")
+    assert not res.ok and not res.pushed and res.pulled == [], res
+    assert res.message.startswith("Not synced: the backup before this version's first "
+                                  "sync failed: cannot create "), res.message
+    assert "nothing was fetched or pushed" in res.message
+    assert not (a / "theirs.txt").exists()                # nothing merged
+    assert _git(bare, "rev-parse", "main") == hub_head    # nothing published
+    assert ra.f1_backup() == {} and _git(a, "tag", "--list") == ""
+    # a bundle git cannot write: no tag and no partial bundle stay behind
+    blocker.unlink()
+    real = ra._git
+
+    def bad_bundle(*args, **kw):
+        if args[:2] == ("bundle", "create"):
+            open(args[2], "wb").close()                   # a partial file
+            return subprocess.CompletedProcess(args, 128, "", "fatal: write error")
+        return real(*args, **kw)
+    ra._git = bad_bundle
+    res = ra.sync(backup_dir=str(blocker / "pre-1.4.1"), backup_name="p4")
+    assert not res.ok and "fatal: write error" in res.message, res
+    assert _bundles(blocker / "pre-1.4.1") == [] and _git(a, "tag", "--list") == ""
+    assert ra.f1_backup() == {} and not (a / "theirs.txt").exists()
+    # a bundle that does not verify is not a backup either
+    def bad_verify(*args, **kw):
+        if args[:2] == ("bundle", "verify"):
+            return subprocess.CompletedProcess(args, 1, "", "error: bad bundle")
+        return real(*args, **kw)
+    ra._git = bad_verify
+    res = ra.sync(backup_dir=str(blocker / "pre-1.4.1"), backup_name="p4")
+    assert not res.ok and "does not verify" in res.message, res
+    assert _bundles(blocker / "pre-1.4.1") == [] and ra.f1_backup() == {}
+    # the next sync takes the backup and goes on
+    ra._git = real
+    res = ra.sync(backup_dir=str(blocker / "pre-1.4.1"), backup_name="p4")
+    assert res.ok and res.pushed and res.backup, res
+    assert (a / "theirs.txt").exists() and len(_bundles(blocker / "pre-1.4.1")) == 1
+    assert ra.f1_backup()["residue"]["files"] == ["A\tmine.txt"]   # the 1st attempt's
+    assert "1 file not committed before" in res.backup
+    state = json.loads((a / ".git" / "ferrodac" / "backup.json").read_text())
+    assert set(state) == {"f1"}
+
+
+def test_an_empty_folder_needs_no_backup(tmp_path, git_isolated):
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    folder = tmp_path / "empty"
+    repo = ProjectRepo(str(folder))
+    repo.set_remote(str(bare), allow_local=True)
+    res = repo.sync(backup_dir=str(tmp_path / "bk"), backup_name="p5")
+    assert res.ok and res.backup == "" and (folder / "project.json").exists(), res
+    assert repo.f1_backup()["head"] == "" and not (tmp_path / "bk").exists()
+
+
+# -- item 15: a newer version's .git/info/attributes block ----------------------------
+
+_BLOCK = b"# ferrodac begin\n*.json merge=ferrodac\nlayouts/*.json -merge\n# ferrodac end\n"
+
+
+@pytest.mark.parametrize("before, after", [
+    (b"*.png binary\n" + _BLOCK + b"*.csv text eol=lf\n",
+     b"*.png binary\n*.csv text eol=lf\n"),
+    (b"*.png binary\r\n" + _BLOCK.replace(b"\n", b"\r\n") + b"# mine\r\n*.csv -diff",
+     b"*.png binary\r\n# mine\r\n*.csv -diff"),          # CRLF, no final newline kept
+    (_BLOCK + b"x -text\n" + _BLOCK, b"x -text\n"),      # every block
+    (b"a -diff\n# ferrodac begin\nb -merge\n", None),    # no end marker: not a block
+    (b"a -diff\n", None),
+], ids=["lf", "crlf", "two-blocks", "unterminated", "no-block"])
+def test_without_attributes_block_keeps_every_other_byte(before, after):
+    from ferrodac.core.projectgit import without_attributes_block
+    assert without_attributes_block(before) == after
+
+
+def test_sync_and_pull_remove_the_block_and_keep_the_rest(tmp_path, git_isolated):
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    attrs = a / ".git" / "info" / "attributes"
+    attrs.parent.mkdir(exist_ok=True)
+    mine = b"# my own rules\r\n*.png binary\r\n"
+    attrs.write_bytes(mine + _BLOCK)
+    assert ra.sync().ok
+    assert attrs.read_bytes() == mine
+    attrs.write_bytes(_BLOCK)                             # nothing else: the file goes
+    assert ra.pull()[0]
+    assert not attrs.exists()
+    assert ra.sync().ok and not attrs.exists()            # no file: nothing to do
+
+
+def test_the_block_no_longer_blocks_a_sync(tmp_path, git_isolated):
+    """Why it matters: a rolled-back bench with the newer version's `-merge` rule
+    left behind turns every two-sided change into a conflict, and a conflict
+    outside the keep-ours files aborts the sync. Without the block, this version's
+    ordinary merge goes through."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, {"data.txt": "1\n2\n3\n4\n5\n6\n"})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    (a / ".git" / "info").mkdir(exist_ok=True)
+    (a / ".git" / "info" / "attributes").write_bytes(
+        b"# ferrodac begin\n* -merge\n# ferrodac end\n")
+    _write(other, "data.txt", "one\n2\n3\n4\n5\n6\n")
+    assert ro.sync().ok
+    _write(a, "data.txt", "1\n2\n3\n4\n5\nsix\n")
+    res = ra.sync()
+    assert res.ok, res
+    assert (a / "data.txt").read_text() == "one\n2\n3\n4\n5\nsix\n"
+
+
+@pytest.mark.parametrize("content, kept", [
+    ('{"later": {"x": 1}}\n', {"later": {"x": 1}}),       # another step's entry stays
+    ("{not json", {}),                                    # unreadable: taken again
+], ids=["other-entry", "corrupt"])
+def test_the_watermark_file_keeps_other_entries_and_never_loses_a_corrupt_one(
+        tmp_path, git_isolated, content, kept):
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    state = a / ".git" / "ferrodac" / "backup.json"
+    state.parent.mkdir()
+    state.write_text(content)
+    res = ra.sync(backup_dir=str(tmp_path / "bk"), backup_name="p6")
+    assert res.ok and res.backup, res
+    data = json.loads(state.read_text())
+    assert set(data) == {"f1", *kept} and all(data[k] == v for k, v in kept.items())
+    if not kept:
+        assert (state.parent / "backup.json.corrupt").read_text() == content

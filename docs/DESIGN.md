@@ -896,6 +896,42 @@ on every record would publish those rewrites over collaborators' git-only edits
 from every bench at every connect. Projects that are not open keep catching up
 when activated, until the record and git have one owner.
 
+**The backup floor (1.4.1).** 1.4.1 is the version every bench can be rolled back
+to, so it backs up before it changes anything and ignores what newer versions add:
+- *First-sync backup (F1).* The bundled MinGit turns the sync on for folders that
+  never had git, and most hub copies carry uncommitted residue from record
+  re-applies. So the first `ProjectRepo.sync` of each clone by this version commits
+  pending work as always (a folder without `.git` gets its initial commit), logs
+  what that residue commit holds (one line per file, also kept in the watermark),
+  and then, before it fetches anything, tags HEAD `ferrodac-pre-1.4.1-<UTC stamp>`
+  (a local tag, never pushed: the sync pushes only its branch) and writes
+  `git bundle create --all` to `<data root>/pre-1.4.1/<project id>-<stamp>.bundle`,
+  checked with `git bundle verify` (`git clone <bundle>` restores it). Only then is
+  the watermark written: `.git/ferrodac/backup.json` `{"f1": {release, version, at,
+  head, tag, bundle, residue}}`, per clone and never tracked. A failed backup (no
+  folder, a full disk, a bundle that does not verify) stops that sync with the
+  reason on the sync chip and in the History line, leaves no tag and no partial
+  bundle, and the next sync tries again; the status bar says once that the backup
+  was taken. A folder with nothing committed has nothing to back up. The History
+  dialog's manual Pull takes no backup.
+- *Merge rules of a newer version.* R1a writes its merge rules per clone into
+  `.git/info/attributes` between the lines `# ferrodac begin` and `# ferrodac end`.
+  Every sync and every Pull removes those blocks first and keeps every other byte of
+  the file; a file left empty is removed. A bench rolled back to 1.4.1 thus merges
+  as 1.4.1 again.
+- *Store logs.* A top-level group `logs` in the Zarr store is reserved for the
+  shared store logs of a later release: `ZarrStore.sources()` and its sweeps
+  (`epoch_lengths`, `dirty_epochs`, `scan_nonmonotonic`) skip it like `devices`, so
+  a rollback shows no phantom "logs" source and uploads nothing from it.
+- *Commit trailers.* Every commit the app makes (`ProjectRepo.commit`, the merge
+  commits of the sync and of Pull) ends with `ferroDAC-Version: <version>` and
+  `Bench: ferrodac@<host>` (the hub link's agent id), appended to the message by
+  the app (older git has no `commit --trailer`); `git interpret-trailers` and
+  `%(trailers)` read them. The fleet check finds every bench that pushes this way,
+  viewers included, which the hub's catalog cannot see. A merge whose conflicts the
+  sync resolved names the resolution in its message instead of git's
+  `# Conflicts:` list.
+
 ### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
 
 A project is a lens over the global store (§8.1) — but until now a lens with no time
