@@ -66,13 +66,20 @@ class _HubStub:
 
 
 class _Reads:
-    """ReadService.query stand-in: requests queue up, the test delivers them."""
+    """ReadService.query / query_display stand-in: requests queue up, the test
+    delivers them; `display` records which read each one asked for."""
 
     def __init__(self):
         self.pending = []                              # (series, t0, t1, mp, on_result)
+        self.display = []                              # per request: the display read?
 
     def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
         self.pending.append((series, t0, t1, mp, on_result))
+        self.display.append(False)
+
+    def query_display(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
+        self.pending.append((series, t0, t1, mp, on_result))
+        self.display.append(True)
 
     def call(self, fn, *, key, on_result=None, on_error=None):
         pass
@@ -124,9 +131,12 @@ def _require(cond, msg):
 
 
 def _land(reads, resolver, req):
-    """Run one queued request's read and deliver its result (pool + GUI marshal)."""
+    """Run one queued request's read — the one it asked for — and deliver its result
+    (pool + GUI marshal)."""
     series, t0, t1, mp, on_result = req
-    on_result(resolver.query(series, t0, t1, mp))
+    display = reads.display[reads.pending.index(req)]
+    read = resolver.query_display if display else resolver.query
+    on_result(read(series, t0, t1, mp))
 
 
 def _drawn(panel, a, b):
@@ -247,12 +257,12 @@ def test_prefetch_fill_redraw_drops_the_inflight_zoom_and_reverts_detail(rig):
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "chart flicker: HubReadTier.query turns a failed/timed-out Query into an EMPTY "
-    "result (readtier.py:193-202), Resolver.query returns empty, and the zoom draw "
-    "replaces the whole curve with it: the line vanishes and reappears on the next "
-    "pan whose hub read succeeds"))
 def test_a_failed_hub_query_erases_the_drawn_curve(rig):
+    """Was: HubReadTier.query turned a failed/timed-out Query into an EMPTY result,
+    Resolver.query returned empty, and the zoom draw replaced the whole curve with
+    it: the line vanished and reappeared on the next pan whose hub read succeeded.
+    Fixed: the chart reads through Resolver.query_display, which reports the hub's
+    span as failed, and the drawing there is kept (§22 I-14)."""
     tc, panel, feed, reads, resolver, stub = rig
     _park(tc, feed, reads, resolver)
     feed.on_chart_zoom(panel, BASE + 140, BASE + 150)

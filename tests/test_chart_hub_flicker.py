@@ -269,6 +269,15 @@ class _FrameReads:
                             key or ("query", series), on_result, on_error,
                             ("query", series, t0, t1, max_points))
 
+    def query_display(self, series, t0, t1, max_points=2000, *, key=None,
+                      on_result=None, on_error=None):
+        """The chart display read (ReadService.query_display → Resolver.query_display,
+        DESIGN §22 I-14): logged as a "query" like the plain read."""
+        return self._submit(
+            lambda: self.resolver.query_display(series, t0, t1, max_points),
+            key or ("query_display", series), on_result, on_error,
+            ("query", series, t0, t1, max_points))
+
     def call(self, fn, *, key, on_result=None, on_error=None):
         return self._submit(fn, key, on_result, on_error, ("call",))
 
@@ -339,10 +348,12 @@ class _Rig:
 
         replay = types.SimpleNamespace(
             playback=types.SimpleNamespace(_is_trace=lambda k: False))
+        # as app.py builds it, the retry single-shot (QTimer.singleShot) on the frame clock
         self.feed = ChartFeed(panels=lambda: list(self.panels),
                               resolver=lambda: self.resolver,
                               reads=lambda: self.reads, time_context=lambda: self.tc,
-                              replay=lambda: replay)
+                              replay=lambda: replay,
+                              later=lambda ms, fn: self.frames.after(self.frames.ms(ms), fn))
         self.feed._is_derived = lambda k: False       # what attach() wires in the app
 
         # the app glue, REAL MainWindow methods bound to a stand-in self
@@ -881,7 +892,8 @@ R_HUB_FAIL = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_HUB_FAIL)
+# Was a strict xfail (R_HUB_FAIL); fixed:
+# the display read keeps a failed hub span drawn, then retries (§22 I-14).
 def test_failed_hub_read_keeps_the_previous_drawing(rig):
     r = rig()
     r.frame(5)
@@ -915,7 +927,8 @@ R_COVERAGE_FAIL = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_COVERAGE_FAIL)
+# Was a strict xfail (R_COVERAGE_FAIL); fixed:
+# an unknown hub coverage is a failed span, not 'no data', and the draw is retried (§22 I-14).
 def test_failed_hub_coverage_read_is_not_drawn_as_no_data(rig):
     r = rig()
     r.frame(5)

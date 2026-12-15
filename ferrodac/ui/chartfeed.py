@@ -48,6 +48,9 @@ from ..core.trace import Trace
 from ..store.replay import Mode
 
 _BACKFILL_POINTS = 4000
+# I-14: a failed chart read is retried after these delays (ms), then marked "failed to
+# load". The first retry is quiet (no label): a hiccup that heals on it shows nothing.
+_RETRY_MS = (250, 1000, 4000)
 _BASE, _DETAIL = "base", "detail"            # the two request slots of a curve (I-13)
 
 log = logging.getLogger("ferrodac")
@@ -62,24 +65,42 @@ def _clip(res, t1):
     return x[keep], y[keep]
 
 
+def _unpack(res, t1):
+    """A display read's ``(x, y, failed)`` → the envelope clipped to t1 (see _clip) and
+    the spans its read failed to serve (I-14); a plain ``(x, y)`` (a headless read)
+    has none."""
+    x, y = _clip(res, t1)
+    failed = [(float(a), float(b)) for a, b in res[2]] if len(res) > 2 else []
+    return x, y, failed
+
+
 class ChartFeed:
-    def __init__(self, panels, resolver, reads, time_context, replay):
+    def __init__(self, panels, resolver, reads, time_context, replay, later=None):
         self._panels = panels           # () -> iterable of dashboard panels
         self._resolver = resolver       # () -> Resolver | None
         self._reads = reads             # () -> ReadService | None
         self._tc = time_context         # () -> TimeContext | None
         self._replay = replay           # () -> ReplayController | None
+        self._later = later             # (ms, fn): a GUI-thread single-shot for the I-14
+        #                                 retries; None (tests, the plot export) = no retry
         self._last_mode: Mode | None = None
         self._is_derived = lambda key: False         # set by attach()
         # I-13 (1): the newest request per (id(panel), key, slot). A result whose seq
         # no longer matches was superseded in its slot and is dropped at delivery.
         self._seq = 0
         self._win_req: dict[tuple[int, str, str], int] = {}
-        # Reset by a navigation (_new_generation): the span of each curve's last
-        # drawn zoom detail (a base result keeps it, I-12) and the curves whose
-        # window draw drew data (refresh() leaves them alone, I-13).
+        # The display spec beyond (mode, window) and each curve's read state, all
+        # reset by a navigation (_new_generation): the wanted view per chart (the
+        # last settled pan/zoom, I-13), the span of each curve's last drawn detail
+        # (a base result keeps it, I-12), the curves whose base drew data (refresh()
+        # leaves them alone), consecutive failed reads per slot and the retries
+        # scheduled (I-14).
+        self._gen = 0
+        self._view: dict[int, tuple[float, float]] = {}
         self._detail_span: dict[tuple[int, str], tuple[float, float]] = {}
         self._base_ok: set[tuple[int, str]] = set()
+        self._fails: dict[tuple[int, str, str], int] = {}
+        self._retry_due: set[tuple[int, str, str]] = set()
         # advance() pump (PLAYING slices, off the GUI thread): one read in flight
         # per generation; `_adv_range` accumulates what the playhead walked
         # meanwhile; `_adv_trace` caches _is_trace per play session. _adv_reset()
@@ -92,15 +113,19 @@ class ChartFeed:
     def draws_pending(self) -> int:
         """Window/zoom draws submitted and not yet settled: one per (panel, key, slot)
         whose newest request has neither delivered nor failed (I-13 (1) keeps exactly
-        that entry). Zero in the synchronous (no ReadService) path."""
-        return len(self._win_req)
+        that entry), plus the retries scheduled (I-14). Zero in the synchronous (no
+        ReadService) path."""
+        return len(self._win_req) + len(self._retry_due)
 
     def cancel_pending(self) -> None:
-        """Forget every window/zoom draw in flight: a result that lands later is no
-        longer the newest in its slot, so it is dropped at delivery (I-13 (1))
-        without touching the panel. For a feed whose panels are about to be deleted
-        (the recording plot export's off-screen copies)."""
+        """Forget every window/zoom draw in flight and every retry scheduled: a result
+        that lands later is no longer the newest in its slot, so it is dropped at
+        delivery (I-13 (1)) without touching the panel, and a retry that fires finds
+        a new generation. For a feed whose panels are about to be deleted (the
+        recording plot export's off-screen copies)."""
         self._win_req.clear()
+        self._retry_due.clear()
+        self._gen += 1
 
     # -- feed streams (DESIGN §22 steps 3+4) ---------------------------------------
     def attach(self, live_bus, playback_bus=None, is_derived=None) -> None:
@@ -367,6 +392,7 @@ class ChartFeed:
                 if owned:
                     panel.set_query_owned(panel._query_owned | {source_key})
                 mp = max(400, int(panel.plot.width()) * 2)
+                self._fails.pop((id(panel), source_key, _BASE), None)   # a new route
                 self._query_window_curve(panel, source_key, t0, t1, mp, owned)
                 return
             # non-chart value displays (7-seg, bars): only the latest value is shown
@@ -424,8 +450,9 @@ class ChartFeed:
         window or sources changed, so owned curves must redraw). Either one also
         resets the advance() pump: a play slice read in flight is dropped when it
         lands, so it can never append to the redrawn view; and it starts a new
-        generation (I-13): zoom details in flight are dropped. A prefetch fill is
-        NOT this path (see refresh())."""
+        generation (I-13): zoom details in flight and scheduled retries are dropped,
+        the wanted views and read states start over. A prefetch fill is NOT this
+        path (see refresh())."""
         tc = self._tc()
         if tc is None:
             return
@@ -473,12 +500,30 @@ class ChartFeed:
                 self._draw_windows(tc, owned=False)
 
     def _new_generation(self) -> None:
-        """Navigation (a reconcile that is forced or changes the mode): the zoom
-        details in flight are dropped at delivery, the detail spans and the
-        base-drawn set start over (I-13)."""
+        """Navigation (a reconcile that is forced or changes the mode): the details in
+        flight are dropped at delivery, a scheduled retry is dropped when it fires,
+        and the display spec + read state start over — the wanted views, the detail
+        spans, the base-drawn set, the failure counts and the load labels (I-13)."""
+        self._gen += 1
         self._win_req = {t: s for t, s in self._win_req.items() if t[2] != _DETAIL}
+        self._retry_due.clear()
+        self._view.clear()
         self._detail_span.clear()
         self._base_ok.clear()
+        marked = {(t[0], t[1]) for t in self._fails}
+        self._fails.clear()
+        if not marked:
+            return
+        for panel in self._panels():
+            fn = getattr(panel, "set_load_state", None)
+            if fn is None:
+                continue
+            for pid, key in marked:
+                if pid == id(panel):
+                    try:
+                        fn(key, None)
+                    except Exception:                # noqa: BLE001 — display-only
+                        log.debug("load state not cleared", exc_info=True)
 
     def _stored_keys(self, panel, resolver, replay) -> list:
         """The chart's STORED SCALAR curves, the ones the window/zoom queries draw:
@@ -538,10 +583,12 @@ class ChartFeed:
                 log.debug("parked window draw failed", exc_info=True)
 
     def _stamp(self, panel, key, slot):
-        """Issue the newest request id for (panel, key) in `slot` — I-13 (1)."""
+        """Issue the newest request id for (panel, key) in `slot` — I-13 (1). A retry
+        still scheduled for the slot is void: this request covers it."""
         self._seq += 1
         tag = (id(panel), key, slot)
         self._win_req[tag] = self._seq
+        self._retry_due.discard(tag)
         return tag, self._seq
 
     def _settle(self, tag, seq) -> bool:
@@ -555,9 +602,9 @@ class ChartFeed:
     def _query_window_curve(self, panel, key, t0, t1, mp, owned, whole=True) -> None:
         """The BASE slot: draw `key`'s envelope over the window [t0, t1]. `whole` (a
         navigation's draw, a route backfill) replaces the whole curve; otherwise (a
-        fill refresh) the result is spliced over [t0, t1] (I-12). Either way the span
-        of a zoom detail drawn in this generation keeps what the curve showed there:
-        a coarser base never overwrites it."""
+        fill refresh, a retry) the result is spliced over [t0, t1] (I-12). Either way
+        a detail drawn in this generation and the spans the read failed to serve keep
+        what the curve showed there."""
         reads = self._reads()
         if reads is None:                            # headless/tests: synchronous
             try:
@@ -577,9 +624,11 @@ class ChartFeed:
                 return                               # the panel is gone
             if owned and key not in getattr(panel, "_query_owned", ()):
                 return                               # re-parked / gone live since submit
-            x, y = _clip(res, t1)
+            x, y, failed = _unpack(res, t1)
+            keep = list(failed)                      # I-14: a failed span keeps its drawing
             detail = self._detail_span.get((id(panel), key))
-            keep = [] if detail is None else [detail]    # I-12: finer detail stays
+            if detail is not None:
+                keep.append(detail)                  # I-12: finer detail drawn since stays
             try:
                 if whole and not keep:
                     panel.set_window_curve(key, x, y, keep_newer=not owned)   # I-13 (2)/(3)
@@ -588,26 +637,116 @@ class ChartFeed:
                                            span=None if whole else (t0, t1), keep=keep)
             except RuntimeError:                     # panel removed before delivery
                 return
-            if np.isfinite(x).any():                 # refresh() redraws a base that
-                self._base_ok.add((id(panel), key))  # drew nothing
-            else:
-                self._base_ok.discard((id(panel), key))
+            self._outcome(panel, key, _BASE, failed,
+                          drawn=bool(np.isfinite(x).any()))
 
         def failed(exc, key=key):
-            if self._settle(tag, seq):
-                panel = ref()
-                if panel is not None:                # refresh() asks again
-                    self._base_ok.discard((id(panel), key))
+            if not self._settle(tag, seq):
+                return                               # superseded: the newer one decides
             log.debug("window query failed for %s: %s", key, exc)
-        reads.query(key, t0, t1, mp, key=("chart-win", id(panel), key),
-                    on_result=draw, on_error=failed)
+            panel = ref()
+            if panel is not None:
+                self._outcome(panel, key, _BASE, [(t0, t1)], drawn=False)
+        reads.query_display(key, t0, t1, mp, key=("chart-win", id(panel), key),
+                            on_result=draw, on_error=failed)
+
+    # -- read outcomes: retry, then "failed to load" (I-14) ---------------------------
+    def _outcome(self, panel, key, slot, failed, drawn) -> None:
+        """How a curve's read in `slot` ended. Served whole: the slot's failure count
+        resets, and a base records whether it drew data (refresh() redraws a base that
+        did not). A span failed: the drawing there was kept (I-14); a retry is
+        scheduled with backoff, and after the last one the curve is marked failed."""
+        pk = (id(panel), key)
+        tag = (*pk, slot)
+        if not failed:
+            self._fails.pop(tag, None)
+            if slot == _BASE:
+                if drawn:
+                    self._base_ok.add(pk)
+                else:
+                    self._base_ok.discard(pk)
+        else:
+            if slot == _BASE:
+                self._base_ok.discard(pk)
+            n = self._fails.get(tag, 0) + 1
+            self._fails[tag] = n
+            if self._later is not None and n <= len(_RETRY_MS):
+                self._retry_due.add(tag)
+                ref, gen = weakref.ref(panel), self._gen
+                try:
+                    self._later(_RETRY_MS[n - 1],
+                                lambda: self._retry(ref, tag, gen))
+                except Exception:                    # noqa: BLE001 — no timer, no retry
+                    self._retry_due.discard(tag)
+                    log.debug("chart read retry not scheduled", exc_info=True)
+        self._mark(panel, key)
+
+    def _mark(self, panel, key) -> None:
+        """The curve's load label (ChartPanel.set_load_state): none while its reads
+        succeed or the first retry is due, "loading" while later retries are due,
+        "failed" once they ran out (or with no retries at all)."""
+        fn = getattr(panel, "set_load_state", None)
+        if fn is None:
+            return
+        n = max(self._fails.get((id(panel), key, s), 0) for s in (_BASE, _DETAIL))
+        if n == 0:
+            state = None
+        elif self._later is None or n > len(_RETRY_MS):
+            state = "failed"
+        else:
+            state = "loading" if n >= 2 else None
+        try:
+            fn(key, state)
+        except Exception:                            # noqa: BLE001 — display-only
+            log.debug("load state not shown", exc_info=True)
+
+    def _retry(self, ref, tag, gen) -> None:
+        """A failed read's retry is due (GUI thread): re-issue it from the CURRENT spec
+        — the window for a base, the wanted view for a detail (I-13) — unless a
+        navigation started a new generation, the panel or curve is gone, or a newer
+        request took over the slot."""
+        if gen != self._gen or tag not in self._retry_due:
+            return                                   # navigated, or a newer request
+        self._retry_due.discard(tag)                 #   covers the slot
+        panel = ref()
+        if panel is None:
+            return
+        _pid, key, slot = tag
+        tc = self._tc()
+        if tc is None:
+            return
+        if tc.mode is Mode.PLAYING:                  # advance() draws while playing:
+            self._fails.pop(tag, None)               # no retry, and no stale label
+            self._mark(panel, key)
+            return
+        owned = tc.mode is Mode.PARKED
+        try:
+            if key not in panel.curve_keys() or (
+                    owned and key not in getattr(panel, "_query_owned", ())):
+                return
+            mp = max(400, int(panel.plot.width()) * 2)
+            if slot == _BASE:
+                t0, t1 = tc.window
+                self._query_window_curve(panel, key, t0, t1, mp, owned, whole=False)
+                return
+            view = self._view.get(id(panel))
+            if view is None:
+                return
+            lo, hi = view
+            if not owned:
+                hi = min(hi, float(tc.head))         # nothing past the live edge
+            if hi > lo:
+                self._query_zoom_curve(panel, key, lo, hi, mp, owned=owned)
+        except Exception:                            # noqa: BLE001 — never break a tick
+            log.debug("chart read retry failed for %s", key, exc_info=True)
 
     # -- prefetch fill (I-13: not navigation) ---------------------------------------
     def refresh(self) -> None:
         """A prefetch fill landed (MainWindow._flush_prefetch_redraw). NOT navigation:
         re-request the window draw only of curves whose base draw is not complete in
         this generation — never drawn (a hub-only key the last navigation could not
-        see), drawn empty, or failed — spliced over the window. A drawn curve is left
+        see), drawn empty, or failed (a terminal failure is re-armed: the hub answers
+        again) — spliced over the window. A drawn curve is left
         alone: the fill holds the data it already shows, at the same density.
         Redrawing every curve over tc.window on each fill (the old
         reconcile(force=True)) replaced zoom detail with the coarse window envelope,
@@ -630,13 +769,15 @@ class ChartFeed:
                 pid = id(panel)
                 todo = [k for k in self._stored_keys(panel, resolver, replay)
                         if (pid, k) not in self._base_ok
-                        and (pid, k, _BASE) not in self._win_req]
+                        and (pid, k, _BASE) not in self._win_req
+                        and (pid, k, _BASE) not in self._retry_due]
                 if not todo:
                     continue
                 if owned:
                     panel.set_query_owned(set(panel._query_owned) | set(todo))
                 mp = max(400, int(panel.plot.width()) * 2)
                 for key in todo:
+                    self._fails.pop((pid, key, _BASE), None)
                     self._query_window_curve(panel, key, t0, t1, mp, owned, whole=False)
             except Exception:                        # noqa: BLE001 — never break a fill
                 log.debug("chart refresh failed", exc_info=True)
@@ -646,9 +787,9 @@ class ChartFeed:
         """A manual pan/zoom settled on a chart → re-query the VISIBLE sub-window at
         pixel resolution so zooming in returns real store detail rather than magnifying the
         full-window envelope (Fix B). The X-link moves every time-chart to this range, so
-        re-query them all for it. The request rides each curve's DETAIL slot (I-13) and
-        the result is SPLICED over its range (I-12): what the chart drew outside the view
-        stays, so a pan or zoom-out never reveals blank plot where data was.
+        re-query them all for it. The range becomes each chart's wanted view (the DETAIL
+        slot, I-13) and the result is SPLICED over it (I-12): what the chart drew outside
+        the view stays, so a pan or zoom-out never reveals blank plot where data was.
         PARKED: the owned curves (I-13 (3)). LIVE: a manual zoom holds the chart's X
         (pyqtgraph switches its autorange off), so the user is reviewing history under a
         live tail — the same re-query for every stored curve, clipped to the live edge and
@@ -675,13 +816,15 @@ class ChartFeed:
                 keys = list(getattr(p, "_query_owned", None) or ())
             if not keys:
                 continue                             # nothing stored on this chart
+            self._view[id(p)] = (lo, hi)             # the wanted view (I-13)
             mp = max(400, int(p.plot.width()) * 2)
             for key in keys:
+                self._fails.pop((id(p), key, _DETAIL), None)   # a gesture re-arms retries
                 self._query_zoom_curve(p, key, lo, hi, mp, owned=not live)
 
     def _query_zoom_curve(self, panel, key, t0, t1, mp, owned: bool = True) -> None:
-        """The DETAIL slot: the view [t0, t1] at pixel budget, SPLICED over that span
-        (I-12) — owned (PARKED) or under the live tail (LIVE, keep_newer)."""
+        """The DETAIL slot: the wanted view [t0, t1] at pixel budget, SPLICED over that
+        span (I-12) — owned (PARKED) or under the live tail (LIVE, keep_newer)."""
         tag, seq = self._stamp(panel, key, _DETAIL)
         ref = weakref.ref(panel)                     # weak: see the module docstring
 
@@ -695,15 +838,21 @@ class ChartFeed:
                 # owned: gone live / re-parked since submit; un-owned (a LIVE zoom):
                 # parked meanwhile, its owner redraws
                 return
-            x, y = _clip(res, t1)
+            x, y, failed = _unpack(res, t1)
             try:
-                panel.set_window_curve(key, x, y, keep_newer=not owned, span=(t0, t1))
+                panel.set_window_curve(key, x, y, keep_newer=not owned,
+                                       span=(t0, t1), keep=failed)
             except RuntimeError:                     # panel removed before delivery
                 return
             self._detail_span[(id(panel), key)] = (t0, t1)
+            self._outcome(panel, key, _DETAIL, failed, drawn=True)
 
         def failed(exc):
-            self._settle(tag, seq)
+            if not self._settle(tag, seq):
+                return                               # superseded: the newer one decides
             log.debug("zoom query failed for %s: %s", key, exc)
-        self._reads().query(key, t0, t1, mp, key=("chart-zoom", id(panel), key),
-                            on_result=draw, on_error=failed)
+            panel = ref()
+            if panel is not None:
+                self._outcome(panel, key, _DETAIL, [(t0, t1)], drawn=False)
+        self._reads().query_display(key, t0, t1, mp, key=("chart-zoom", id(panel), key),
+                                    on_result=draw, on_error=failed)

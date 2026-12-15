@@ -265,6 +265,8 @@ class MainWindow(QMainWindow):
             reads=lambda: self.reads,
             time_context=lambda: self.time_context,
             replay=lambda: self.replay,
+            # a failed chart read is retried with backoff on the GUI thread (§22 I-14)
+            later=lambda ms, fn: QTimer.singleShot(ms, fn),
         )
 
         # the dashboard renders through the replay playback bus when available,

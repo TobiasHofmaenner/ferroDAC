@@ -350,6 +350,10 @@ class _FakeReads:
         self.errors.append(on_error)
         self.keys.append(key)
 
+    # the chart display read (ReadService.query_display, §22 I-14): the same queue;
+    # a test delivers a plain (x, y) or an (x, y, failed) triple by hand
+    query_display = query
+
     def call(self, fn, *, key, on_result=None, on_error=None):
         self.calls.append((fn, on_result, on_error, key))
 
@@ -1078,10 +1082,27 @@ def test_live_zoom_into_the_past_requeries_under_the_live_tail():
 # and come back. The repros live in test_chart_hub_flicker.py, test_chart_flicker_
 # writepaths.py and test_chart_window_edges.py; these pin each invariant in isolation.
 
-def _flicker_rig(keys=("dev/a",)):
+class _Later:
+    """The `later` single-shot ChartFeed retries through (the app: QTimer.singleShot);
+    the test fires the scheduled callbacks by hand."""
+
+    def __init__(self):
+        self.due = []                              # (ms, fn)
+
+    def __call__(self, ms, fn):
+        self.due.append((ms, fn))
+
+    def fire(self):
+        due, self.due = self.due, []
+        for _ms, fn in due:
+            fn()
+        return [ms for ms, _fn in due]
+
+
+def _flicker_rig(later=None, keys=("dev/a",)):
     """A REAL ChartPanel over a 300 s / 100 Hz store (y = 1), parked on [50, 150]
     with the window draw landed (an envelope coarser than the data, so a zoom
-    re-query returns finer detail); hand-fired reads."""
+    re-query returns finer detail); hand-fired reads; optional retry scheduler."""
     from ferrodac.ui.panels import ChartPanel
     st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
     t = BASE + np.arange(30_000) * 0.01
@@ -1098,7 +1119,7 @@ def _flicker_rig(keys=("dev/a",)):
     resolver = Resolver([st])
     cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
                    reads=lambda: reads, time_context=lambda: tc,
-                   replay=lambda: _FakeReplay())
+                   replay=lambda: _FakeReplay(), later=later)
     tc.park_window(BASE + 50, BASE + 150)
     cf.reconcile(force=True)
     for series, q0, q1, mp, deliver in list(reads.pending):
@@ -1281,6 +1302,76 @@ def test_refresh_draws_a_hub_key_the_navigation_could_not_see():
     deliver(resolver.query_display(s, q0, q1, mp))
     assert panel.drawn["hub/b"] > 100
     assert panel.spans["hub/b"][0] == (q0, q1)           # spliced over the window
+
+
+@pytest.mark.ui
+def test_a_failed_read_keeps_the_drawing_retries_then_marks_failed_to_load(qapp):
+    """I-14: a failed zoom read keeps what the curve showed, retries with backoff from
+    the wanted view, shows "loading" from the second failure and "failed to load" once
+    the retries ran out — the drawing still kept. A success clears the label."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later)
+    drawn = _in(panel, "dev/a", 90, 100)
+    assert drawn > 0
+    cf.on_chart_zoom(panel, BASE + 80, BASE + 90)
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)       # the wanted view
+    delays = []
+    for _ in range(4):
+        reads.errors[-1](RuntimeError("hub timeout"))
+        assert _in(panel, "dev/a", 90, 100) == drawn     # the drawing is kept
+        assert cf.draws_pending() == (1 if len(delays) < 3 else 0)
+        delays += later.fire()
+        assert reads.pending[-1][1:3] == (BASE + 90, BASE + 100)   # from the view
+    assert delays == [250, 1000, 4000]
+    assert panel.load_state("dev/a") == "failed"
+    assert "Failed to load" in panel.load_text() and "dev/a" in panel.load_text()
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)       # a new gesture re-arms it
+    s, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(resolver.query_display(s, q0, q1, mp))
+    assert panel.load_state("dev/a") is None and panel.load_text() == ""
+    assert _in(panel, "dev/a", 90, 100) > drawn
+
+
+@pytest.mark.ui
+def test_the_first_retry_is_quiet_and_navigation_cancels_retries(qapp):
+    """I-14: one failure that heals on the first retry shows no label at all; a
+    navigation drops a scheduled retry and clears the labels."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later)
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
+    reads.errors[-1](RuntimeError("hub timeout"))
+    assert panel.load_state("dev/a") is None             # quiet while retry #1 is due
+    later.fire()
+    reads.errors[-1](RuntimeError("hub timeout"))
+    assert panel.load_state("dev/a") == "loading"
+    assert "Loading dev/a" in panel.load_text()
+    n = len(reads.pending)
+    tc.park_window(BASE + 100, BASE + 200)
+    panel.clear_history()
+    cf.reconcile(force=True)                             # navigation
+    assert panel.load_state("dev/a") is None
+    m = len(reads.pending)
+    assert m == n + 1                                    # its own base draw
+    later.fire()                                         # the old retry fires...
+    assert len(reads.pending) == m                       # ...and is dropped
+    assert cf.draws_pending() == 1
+
+
+@pytest.mark.ui
+def test_a_partly_failed_read_splices_what_was_served(qapp):
+    """I-14 with I-12: a display read that served part of its span (the local tier)
+    and failed the rest (the hub) draws the served part and keeps the drawing in the
+    failed span."""
+    st, tc, panel, reads, resolver, cf = _flicker_rig()
+    before = _in(panel, "dev/a", 95, 100)
+    cf.on_chart_zoom(panel, BASE + 80, BASE + 100)
+    s, q0, q1, mp, deliver = reads.pending[-1]
+    x, y, _ = resolver.query_display(s, q0, q1, mp)
+    served = np.asarray(x) <= BASE + 95
+    deliver((np.asarray(x)[served], np.asarray(y)[served], [(BASE + 95, BASE + 100)]))
+    assert _in(panel, "dev/a", 95, 100) == before        # the failed span: kept
+    assert _in(panel, "dev/a", 80, 94.9) > 100           # the served span: detail
+    assert panel.load_state("dev/a") == "failed"         # no retries configured
 
 
 @pytest.mark.ui

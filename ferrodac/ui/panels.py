@@ -889,6 +889,11 @@ class ChartPanel(Panel):
         # ONLY by ChartFeed.reconcile (DESIGN §22 I-6/I-8) via set_query_owned — the chart
         # never decides it. DESIGN §7.4 / §11 / §22.
         self._query_owned: set = set()        # keys drawn from a window query (not feed)
+        # ChartFeed's word on each curve's last read (DESIGN §22 I-14): "loading"
+        # (a read failed, a retry is due) or "failed" (the retries ran out). The
+        # drawing is kept either way; a one-line label says so (set_load_state).
+        self._load_state: dict = {}           # key -> "loading" | "failed"
+        self._load_lbl = None                 # the label, made on first use
         self._bands: dict = {}                # key -> (lo, hi, fill)
         self._bands_on = False
         self._k = 1.0
@@ -1537,6 +1542,8 @@ class ChartPanel(Panel):
         self._buf.pop(key, None)
         self._query_owned.discard(key)            # else a re-route while parked stays blank
         #                                           (feed() would keep ignoring the stale key)
+        if self._load_state.pop(key, None) is not None:
+            self._show_load_state()               # a removed curve leaves the load label
         if curve is None:
             return
         self.plot.removeItem(curve)
@@ -1731,6 +1738,71 @@ class ChartPanel(Panel):
             if len(px):
                 buf.append(px, py, (plo, phi))
         self._set_curve_data(key)
+
+    # -- load state (DESIGN §22 I-14) ----------------------------------------
+    def set_load_state(self, key, state) -> None:
+        """ChartFeed's word on a curve's last read: None (drawn), "loading" (a read
+        failed and a retry is due) or "failed" (the retries ran out). The drawing is
+        kept in every state, never replaced by "no data"; one line of text over the
+        plot's bottom-left corner names the curves that are loading or failed to load.
+        Set by ChartFeed only (DESIGN §22 I-14); display-only, never in an export."""
+        if state is None:
+            if self._load_state.pop(key, None) is None:
+                return
+        elif self._load_state.get(key) == state:
+            return
+        else:
+            self._load_state[key] = state
+        self._show_load_state()
+
+    def load_state(self, key):
+        """The curve's load state (None, "loading" or "failed")."""
+        return self._load_state.get(key)
+
+    def load_text(self) -> str:
+        """The load label's text ("" while every curve is drawn)."""
+        lbl = self._load_lbl
+        return lbl.text() if lbl is not None and not lbl.isHidden() else ""
+
+    def _show_load_state(self) -> None:
+        def names(want):
+            return [str(self._curves[k].name() or k) for k, st in self._load_state.items()
+                    if st == want and k in self._curves]
+        failed, loading = names("failed"), names("loading")
+        lbl = self._load_lbl
+        if not failed and not loading:
+            if lbl is not None:
+                lbl.hide()
+            return
+        if lbl is None:
+            lbl = self._load_lbl = QLabel(self.plot)
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            vb = getattr(self._pi, "vb", None)
+            if vb is not None:
+                vb.sigResized.connect(self._place_load_label)   # follow the plot area
+        parts = []
+        if failed:
+            parts.append("⚠ Failed to load " + ", ".join(failed))
+        if loading:
+            parts.append("Loading " + ", ".join(loading) + " …")
+        lbl.setStyleSheet(
+            f"color: {FLAG_COLOR if failed else '#8b949e'};"
+            " background-color: rgba(13, 17, 23, 200); padding: 1px 5px;"
+            " border-radius: 3px;")
+        lbl.setText("   ".join(parts))
+        lbl.adjustSize()
+        self._place_load_label()
+        lbl.show()
+        lbl.raise_()
+
+    def _place_load_label(self, *_a) -> None:
+        """Pin the load label inside the plot area's bottom-left corner."""
+        lbl = self._load_lbl
+        vb = getattr(self._pi, "vb", None)
+        if lbl is None or vb is None:
+            return
+        corner = self.plot.mapFromScene(vb.sceneBoundingRect().bottomLeft())
+        lbl.move(int(corner.x()) + 6, max(0, int(corner.y()) - lbl.height() - 6))
 
     def clear_history(self):
         self._zoom_timer.stop()                   # cancel a pending zoom re-query for the OLD

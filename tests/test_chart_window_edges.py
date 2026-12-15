@@ -170,15 +170,21 @@ def _same(a, b) -> bool:
         return False
 
 
-@pytest.mark.xfail(strict=True, reason="HubReadTier.query swallows a failed RPC to "
-                   "empty and Resolver.query stitches without marking the span: a "
-                   "not-loaded span reads exactly like a span with no data")
 def test_a_span_the_hub_failed_to_serve_is_distinguishable_from_a_recording_gap():
     """Window [w0, w1]; the prefetch cache holds only its last 10 minutes (the
     nearest-head chunk). (A) the hub truly has nothing before c — a real gap.
     (B) the hub holds the whole window but its Query timed out. The chart must be
-    able to show (A) as a gap and (B) as "loading / retry"; today both return the
-    identical arrays — a silent start at c, no marker."""
+    able to show (A) as a gap and (B) as "loading / retry".
+
+    Was: HubReadTier.query swallowed a failed RPC to empty and Resolver.query
+    stitched without marking the span, so both read as identical arrays — a silent
+    start at c, no marker. Fixed for the chart: it reads through
+    Resolver.query_display, which lists (B)'s span as failed (§22 I-14).
+
+    REWRITTEN for the fix: the repro compared Resolver.query results, whose
+    contract (a failed tier reads as no data) every other caller keeps by design.
+    It now compares the chart's display read, and pins that query() still answers
+    both cases identically."""
     w0, w1 = BASE + 3600.0, BASE + 7200.0
     c = w1 - 600.0
     full, t = _slow_store("hub/p")
@@ -199,10 +205,16 @@ def test_a_span_the_hub_failed_to_serve_is_distinguishable_from_a_recording_gap(
         r.set_remote(hub)
         return r
 
-    gap = _on_worker(lambda: resolver(late, False).query("hub/p", w0, w1, 1600))
-    failed = _on_worker(lambda: resolver(full, True).query("hub/p", w0, w1, 1600))
-    assert gap[0] == "ok"
+    gap = _on_worker(lambda: resolver(late, False).query_display("hub/p", w0, w1, 1600))
+    failed = _on_worker(lambda: resolver(full, True).query_display("hub/p", w0, w1, 1600))
+    assert gap[0] == failed[0] == "ok"
+    assert gap[1][2] == []                             # (A): a gap, nothing failed
+    assert failed[1][2] == [(w0, c)]                   # (B): the hub's span failed
     assert not _same(gap, failed)
+    # every other reader keeps query()'s contract: a failed tier reads as no data
+    plain_gap = _on_worker(lambda: resolver(late, False).query("hub/p", w0, w1, 1600))
+    plain_failed = _on_worker(lambda: resolver(full, True).query("hub/p", w0, w1, 1600))
+    assert _same(plain_gap, plain_failed)
 
 
 # -- 3. the chart: real ChartPanel + ChartFeed ------------------------------------
@@ -216,16 +228,21 @@ class _Reads:
         self.pending = []
 
     def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
-        self.pending.append((series, t0, t1, mp, on_result, on_error))
+        self.pending.append((series, t0, t1, mp, on_result, on_error, self.resolver.query))
+
+    def query_display(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
+        """The chart display read (Resolver.query_display, DESIGN §22 I-14)."""
+        self.pending.append((series, t0, t1, mp, on_result, on_error,
+                             self.resolver.query_display))
 
     def call(self, fn, *, key, on_result=None, on_error=None):
         pass
 
     def land_all(self):
         todo, self.pending = self.pending, []
-        for series, t0, t1, mp, on_result, on_error in todo:
-            kind, res = _on_worker(lambda s=series, a=t0, b=t1, n=mp:
-                                   self.resolver.query(s, a, b, n))
+        for series, t0, t1, mp, on_result, on_error, read in todo:
+            kind, res = _on_worker(lambda s=series, a=t0, b=t1, n=mp, r=read:
+                                   r(s, a, b, n))
             if kind == "ok":
                 on_result(res)
             elif on_error is not None:
@@ -315,10 +332,11 @@ def test_zoom_out_after_a_zoom_keeps_the_window_drawn(qapp):
         f"drawn [{first - BASE:.0f}, {last - BASE:.0f}] of a [0, 3600] view")
 
 
-@pytest.mark.xfail(strict=True, reason="HubReadTier.query turns a failed RPC into an "
-                   "empty result and ChartFeed applies it as the owned curve: the "
-                   "drawn line vanishes until a later query succeeds")
 def test_a_failed_hub_read_never_blanks_a_drawn_curve(qapp):
+    """Was: HubReadTier.query turned a failed RPC into an empty result and ChartFeed
+    applied it as the owned curve: the drawn line vanished until a later query
+    succeeded. Fixed: the display read reports the span as failed and the drawing
+    there is kept (§22 I-14)."""
     hub_store, _ = _slow_store("hub/p", dt=1.0, hours=1.0)
     hub = _hub_tier(hub_store)
     r = Resolver([])
