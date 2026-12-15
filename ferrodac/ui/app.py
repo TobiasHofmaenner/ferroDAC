@@ -954,16 +954,16 @@ class MainWindow(QMainWindow):
 
     def _on_project_synced(self, pid: str, files: list) -> None:
         """A sync brought other machines' commits into project ``pid``: refresh what
-        shows its files — the navigator (layouts, reports, procedures), an open
-        History dialog and, for the active project, the documents' images (a plot
-        that was a broken picture a moment ago appears) and the procedure
-        instances when theirs changed."""
+        shows its files — the navigator (layouts, reports, procedures) and, for the
+        active project, an open History dialog (it shows that project only), the
+        documents' images (a plot that was a broken picture a moment ago appears)
+        and the procedure instances when theirs changed."""
         self._refresh_explorer()
-        if getattr(self, "_history_dialog", None) is not None:
-            self._history_dialog.refresh()
         mgr = self._project_mgr
         if mgr.active is None or mgr.active.id != pid:
             return
+        if getattr(self, "_history_dialog", None) is not None:
+            self._history_dialog.refresh()           # it shows the active project only
         for view in self._doc_views():
             view.assets_changed()
         if "source_names.json" in files:              # a collaborator renamed channels
@@ -1528,12 +1528,21 @@ class MainWindow(QMainWindow):
         self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed)
         # …and their FILES travel by git: this keeps a hub project's folder in step
         # with its shared repo without anyone pressing Push or Pull (DESIGN §8.2)
-        from .projectsync import ProjectSyncService
+        from .projectsync import ProjectSyncChip, ProjectSyncService
         self._project_sync = ProjectSyncService(
             self._git_ops, self._project_mgr, self.hub, identity=self._git_identity,
             parent=self)
         self._project_sync.synced.connect(self._on_project_synced)
         self._project_sync.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
+        # never silent: a persistent chip while git is missing or the active
+        # project's sync is failing; an open History dialog follows the state too
+        self._sync_chip = ProjectSyncChip(self._project_sync, self._active_project_id,
+                                          self)
+        bar = self.statusBar()
+        if bar is not None:
+            bar.addPermanentWidget(self._sync_chip)
+        self._project_sync.changed.connect(self._on_project_sync_changed)
+        self._probe_git()
         self._migrate_legacy_session()
         # new tags file under the active project; tags themselves stay GLOBAL
         self.dashboard.markers.default_projects = [self._project_mgr.active.id]
@@ -1544,6 +1553,37 @@ class MainWindow(QMainWindow):
         self._setup_samples()
         self._load_tag_view()
         self._update_project_title()
+
+    def _active_project_id(self) -> str:
+        mgr = getattr(self, "_project_mgr", None)
+        p = mgr.active if mgr is not None else None
+        return p.id if p is not None else ""
+
+    def _probe_git(self) -> None:
+        """Startup: does git run on this PC (core/gitbin.py)? Probed off the GUI
+        thread; while it does not, project file sync is off and a persistent
+        status-bar chip says so (it used to fail silently, as "[WinError 2]" in
+        the log)."""
+        from ..core.gitbin import probe_git
+        sync = self._project_sync
+
+        def done(probe) -> None:
+            log = logging.getLogger("ferrodac")
+            if probe.ok:
+                log.info("git: %s (%s)", probe.version, probe.path)
+            else:
+                log.warning("project history and the hub file sync are off: %s%s",
+                            probe.error, f" ({probe.path})" if probe.path else "")
+            sync.set_git(probe)
+
+        self._tasks.run(lambda _ctx: probe_git(), title="Checking for git",
+                        why="Project history and the hub file sync need git",
+                        on_done=done)
+
+    def _on_project_sync_changed(self, _pid: str) -> None:
+        dlg = getattr(self, "_history_dialog", None)
+        if dlg is not None:
+            dlg.refresh_sync()
 
     def _apply_tag_lens(self) -> None:
         """Show all projects' tags, or just the active one's (the clutter fix), and
@@ -2507,16 +2547,25 @@ class MainWindow(QMainWindow):
         if nav is not None:
             nav.refresh()
 
-    def _on_hub_projects_changed(self) -> None:
+    def _on_hub_projects_changed(self, pid: str = "") -> None:
         """Hub projects arrived / changed / vanished (sync or disconnect) — refresh
-        the Projects views. Runs on the GUI thread (queued from the sync)."""
+        the Projects views. ``pid`` is the project whose record arrived ("" for a
+        disconnect). Runs on the GUI thread (queued from the sync)."""
         self._push_pending_shares()                       # a provisioned repo just echoed back?
         self._restore_pending_hub_project()               # land on the last-active hub project
         self._refresh_explorer()
         self._follow_curation()                           # its curation may have changed
-        sync = getattr(self, "_project_sync", None)       # the active project's record (and
-        if sync is not None and self._project_mgr.active is not None:   # repo URL) may have
-            sync.touch(self._project_mgr.active.id, "records")          # just arrived
+        # the OPEN project's record (and repo URL) may have just arrived: sync it (a
+        # nudge inside the cooldown is deferred, not dropped). Only the open one: the
+        # hub re-sends EVERY record at each (re)connect and each apply rewrites the
+        # cache's project.json/layouts, so syncing projects nobody has open would
+        # push those rewrites over a collaborator's git-only edits on every bench
+        # at every connect (the record/git one-owner fix comes first). The others
+        # catch up when activated.
+        sync = getattr(self, "_project_sync", None)
+        active = self._active_project_id()
+        if sync is not None and active and pid in ("", active):
+            sync.touch(active, "records")
 
     def _restore_pending_hub_project(self) -> None:
         """If a HUB project was the active one last session, it couldn't be restored during
@@ -2823,6 +2872,9 @@ class MainWindow(QMainWindow):
         sync = getattr(self, "_project_sync", None)
         if sync is not None:
             sync.touch(pid, "activate")            # a hub project catches up with its repo
+        chip = getattr(self, "_sync_chip", None)
+        if chip is not None:
+            chip.refresh()                         # the chip follows the active project
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:
@@ -4620,26 +4672,41 @@ class MainWindow(QMainWindow):
             self._commit_project(msg.strip() or "Checkpoint")
 
     def _open_history(self) -> None:
+        import subprocess
+
         from .history_view import HistoryDialog
+        from .projectsync import hub_credential_for
         repo = self._project_repo()
         if repo is None:
             self.statusBar().showMessage("No active project.", 4000)
             return
-        repo.sanitize_origin()                      # self-heal a pre-fix tokened origin
+        try:
+            repo.sanitize_origin()                  # self-heal a pre-fix tokened origin
+        except (OSError, subprocess.SubprocessError) as exc:   # no git: the dialog says so
+            logging.getLogger("ferrodac").warning("history: origin check skipped: %s", exc)
+        pid = self._active_project_id()
+
         def on_remote_changed(url):                 # persist the URL + share if on hub
             p = self._project_mgr.active
             if p is not None:
                 p.set_git_remote(url)
                 self._republish_active_if_hub()
 
-        def hub_cred():                             # ephemeral (user, pass) for a hub
-            p = self._project_mgr.active            # repo's manual push/pull, else None
-            c = self.hub.git_credential(p.id) if p is not None else None
-            return (c[1], c[2]) if c else None
-        self._history_dialog = HistoryDialog(repo, self._project_mgr.active.name, self,
-                                             on_remote_changed=on_remote_changed,
-                                             author=self._git_identity(), cred=hub_cred,
-                                             git_ops=self._git_ops)
+        def hub_cred():                             # ephemeral (user, pass) for the hub's
+            p = self._project_mgr.active            # own repo's manual push/pull (on the
+            c = self.hub.git_credential(p.id) if p is not None else None   # git worker)
+            if p is None or not c:
+                return None
+            try:
+                url = repo.remote_url()
+            except (OSError, subprocess.SubprocessError):
+                return None
+            return hub_credential_for(url, p.id, c)  # never the hub's token elsewhere
+        self._history_dialog = HistoryDialog(
+            repo, self._project_mgr.active.name, self,
+            on_remote_changed=on_remote_changed, author=self._git_identity(),
+            cred=hub_cred, git_ops=self._git_ops,
+            sync_status=lambda: self._project_sync.describe(pid))
         self._history_dialog.finished.connect(
             lambda _=0: setattr(self, "_history_dialog", None))
         self._history_dialog.show()

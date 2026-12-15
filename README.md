@@ -67,6 +67,11 @@ uv sync --group package
 uv run pyinstaller packaging/ferrodac.spec      :: -> dist\ferroDAC.exe
 ```
 
+The release bundles git (the official MinGit, pinned in the workflow) for project
+history and the hub file sync; for a local build, set `FERRODAC_MINGIT` to an
+unpacked `MinGit-<version>-64-bit.zip` first (without it the build ships no git and
+its `--self-check` fails the `git` check).
+
 The camera-OCR feature additionally needs [Tesseract](https://github.com/tesseract-ocr/tesseract)
 installed and on `PATH`; it degrades gracefully without it.
 

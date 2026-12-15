@@ -99,6 +99,20 @@ def _span_text(t0, t1) -> str:
     return f"{_day(t0)} {a.tm_year} – {_day(t1)} {b.tm_year}"
 
 
+# the starter README a project gets when it has none (Project.ensure_readme)
+README_STARTER_HINT = "_Describe this project — what, why, and what you expect to see._"
+
+
+def is_readme_starter(data) -> bool:
+    """True if ``data`` (bytes or str) is the untouched starter README that
+    ``ensure_readme`` writes (any project name, LF or CRLF line ends)."""
+    if isinstance(data, bytes):
+        data = data.decode("utf-8", errors="replace")
+    lines = [ln.rstrip() for ln in data.replace("\r\n", "\n").strip().split("\n")]
+    return (len(lines) == 3 and lines[0].startswith("# ") and not lines[1]
+            and lines[2] == README_STARTER_HINT)
+
+
 def is_project(path: str) -> bool:
     return os.path.isfile(os.path.join(path, _META))
 
@@ -290,8 +304,7 @@ class Project:
             try:
                 os.makedirs(self.path, exist_ok=True)
                 with open(path, "w", encoding="utf-8") as fh:
-                    fh.write(f"# {self.name}\n\n_Describe this project — what, why, "
-                             "and what you expect to see._\n")
+                    fh.write(f"# {self.name}\n\n{README_STARTER_HINT}\n")
             except Exception:                        # noqa: BLE001
                 pass
         return path if os.path.exists(path) else None

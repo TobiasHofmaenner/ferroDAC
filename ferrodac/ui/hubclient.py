@@ -92,7 +92,7 @@ class HubController(QObject):
         self._aid = ""                   # this client's agent id (ferrodac@host)
         self._collab_actor = ""          # collab presence name (display name or aid)
         self._project_mgr = None         # set post-construction (after _setup_projects)
-        self._on_projects = None         # () -> refresh the Projects dock
+        self._on_projects = None         # (pid="") -> refresh the Projects dock
         self._sync = None                # store-and-forward SyncRunner (agent role)
         self._videosync = None           # ambient-video segment sync (§9.3 phase 3)
         self._video_backfill = None      # hub-backed VideoSyncEngine for scrub pulls
@@ -130,7 +130,8 @@ class HubController(QObject):
 
     def set_projects(self, project_mgr, on_change) -> None:
         """Wire hub-project sync to the client ProjectManager (called by the app
-        after it builds the manager). `on_change` refreshes the Projects UI."""
+        after it builds the manager). `on_change(pid="")` refreshes the Projects
+        UI; `pid` names the project whose record arrived ("" on a disconnect)."""
         self._project_mgr = project_mgr
         self._on_projects = on_change
 
@@ -511,12 +512,12 @@ class HubController(QObject):
     def _on_project_gui(self, record) -> None:
         """An incoming project record from the hub (GUI thread). Materialise it into
         the ProjectManager cache (LWW); the manager ignores our own echo by version.
-        Then refresh the Projects UI."""
+        Then refresh the Projects UI, naming the project (its files may follow)."""
         if self._project_mgr is None:
             return
         self._project_mgr.apply_hub_record(record)
         if self._on_projects is not None:
-            self._on_projects()
+            self._on_projects(str(record.get("id") or ""))
 
     # -- docs collab relay (role-independent; opt-in per DocView) ------------
     # The hub treats THIS APP as ONE member per doc (one Docs.Session stream), so a
