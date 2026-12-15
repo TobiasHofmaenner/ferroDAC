@@ -991,6 +991,9 @@ class ChartPanel(Panel):
         self.on_zoom = None                   # callback(t0, t1) — set by the Dashboard
         self._last_zoom_x = None              # last X range re-queried (skip Y-only zooms)
         self._zoom_more = False               # the view moved since the last re-query
+        self.zoom_trailing = False            # True while a throttle tick re-queries
+        #                                       (not a gesture's first step: ChartFeed
+        #                                       gives a failed base no extra attempt)
         self._zoom_timer = QTimer(self)
         self._zoom_timer.setSingleShot(True)
         self._zoom_timer.setInterval(150)
@@ -1083,7 +1086,11 @@ class ChartPanel(Panel):
         if not self._zoom_more:
             return
         self._zoom_more = False
-        self._fire_zoom()
+        self.zoom_trailing = True
+        try:
+            self._fire_zoom()
+        finally:
+            self.zoom_trailing = False
         self._zoom_timer.start()
 
     def _fire_zoom(self):

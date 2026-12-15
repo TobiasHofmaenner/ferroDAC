@@ -214,6 +214,7 @@ class ChartFeed:
         self._late_due: set[tuple[int, str]] = set()
         self._fails: dict[tuple[int, str, str], int] = {}
         self._retry_due: set[tuple[int, str, str]] = set()
+        self._retry_read: tuple | None = None       # (tag, seq): the retry read in flight
         # PARKED: the base span each chart's curves were last asked for (the view's
         # margin is grown from it, I-13), the span of each slot's newest request and
         # the spans its last read failed to serve (the loading band, I-14), and the
@@ -1100,14 +1101,32 @@ class ChartFeed:
         """A failed read's retry is due (GUI thread): re-issue it from the CURRENT spec
         — the window for a base, the wanted view for a detail (I-13) — unless a
         navigation started a new generation, the panel or curve is gone, or a newer
-        request took over the slot."""
+        request took over the slot.
+
+        ONE retry read is in flight per feed: a retry due while another one's read is
+        on its way waits its own delay again (still due, so the slot stays "loading").
+        Every (curve, slot) runs its own chain, and on a hung hub each retry held one
+        of the ReadService's two workers for the whole RPC deadline: 4 curves x
+        {base, detail} kept both busy for ~40 s after a gesture, starving the
+        Timeline's coverage tick, waterfall backfills and value displays."""
         if gen != self._gen or tag not in self._retry_due:
             return                                   # navigated, or a newer request
-        self._retry_due.discard(tag)                 #   covers the slot
+        busy = self._retry_read                      #   covers the slot
+        if busy is not None and self._win_req.get(busy[0]) == busy[1]:
+            n = max(1, min(self._fails.get(tag, 1), len(_RETRY_MS)))
+            try:
+                self._later(_RETRY_MS[n - 1], lambda: self._retry(ref, tag, gen))
+            except Exception:                        # noqa: BLE001 — no timer, no retry
+                self._retry_due.discard(tag)
+                log.debug("chart read retry not rescheduled", exc_info=True)
+            return
+        self._retry_due.discard(tag)
         panel = ref()
         if panel is None:
             return
         self._reissue(panel, tag[1], tag[2])
+        seq = self._win_req.get(tag)
+        self._retry_read = None if seq is None else (tag, seq)
 
     def _reissue(self, panel, key, slot) -> None:
         """Re-issue `key`'s read in `slot` from the CURRENT spec (I-13): the base span
@@ -1267,6 +1286,11 @@ class ChartFeed:
             return
         lo, hi = (t0, t1) if t0 <= t1 else (t1, t0)
         live = bool(tc.following)
+        # a gesture's first re-query, not a 150 ms throttle tick of it (ChartPanel.
+        # zoom_trailing): a "failed to load" base gets its one more attempt only here —
+        # on every tick of a drag each attempt held a read worker for the RPC deadline
+        # on a hung hub
+        leading = not getattr(panel, "zoom_trailing", False)
         if live:
             hi = min(hi, float(tc.head))             # nothing past the live edge
         if hi - lo <= 0:
@@ -1293,7 +1317,7 @@ class ChartFeed:
                     self._fails.pop((id(p), key, _DETAIL), None)   # a gesture re-arms
                     self._query_zoom_curve(p, key, a, b, mp, owned=not live)
                 base = (id(p), key, _BASE)
-                if self._terminal(base) and self._idle(base):
+                if leading and self._terminal(base) and self._idle(base):
                     self._reissue(p, key, _BASE)
             if not live:
                 if id(p) in self._pf_req:

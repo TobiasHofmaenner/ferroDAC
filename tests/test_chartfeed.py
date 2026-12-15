@@ -1645,10 +1645,10 @@ def test_after_both_slots_failed_a_fill_draws_the_view_and_clears_the_label(qapp
     panel.clear_history()
     cf.reconcile(force=True)
     cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
-    for _ in range(4):                                         # 1 + 3 retries per slot
-        n = len(reads.errors)
-        _fail_all(reads, since=n - 2)
-        later.fire()
+    for _ in range(12):                    # 1 + 3 retries per slot, one retry read at a
+        _fail_all(reads)                   #   time (a settled read's on_error is a no-op)
+        if not later.fire():
+            break
     assert panel.load_state("dev/a") == "failed" and cf.draws_pending() == 0
     n = len(reads.pending)
     cf.refresh()                                               # the hub answers again
@@ -1679,6 +1679,61 @@ def test_a_gesture_gives_a_failed_base_one_more_attempt(qapp):
     _deliver_all(reads, resolver, since=n)
     assert panel.load_state("dev/a") is None
     assert _in(panel, "dev/a", 60, 160) > 2000
+
+
+@pytest.mark.ui
+def test_one_retry_read_is_in_flight_at_a_time(qapp):
+    """Review of the fix: every (curve, slot) ran its own retry chain, and on a hung
+    hub each retry held one of the ReadService's two workers for the RPC deadline (4
+    curves x base + detail: both busy ~40 s after a gesture, local reads starved). A
+    retry due while another retry's read is in flight waits its own delay again,
+    still due ("loading"); it is sent once that read has landed or failed."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later, keys=("dev/a", "dev/b"))
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
+    n = len(reads.pending)
+    _fail_all(reads, since=n - 2)                       # both details fail
+    assert sorted(later.fire()) == [250, 250]
+    assert len(reads.pending) == n + 1                  # one retry read is sent...
+    assert later.due and later.due[0][0] == 250         # ...the other waits again
+    assert cf.draws_pending() == 2                      # (in flight + still due)
+    later.fire()
+    assert len(reads.pending) == n + 1                  # still in flight: waits again
+    _deliver_all(reads, resolver, since=n)              # the retry lands
+    later.fire()
+    assert len(reads.pending) == n + 2                  # now the other one is sent
+    assert {p[0] for p in reads.pending[n:]} == {"dev/a", "dev/b"}
+    _deliver_all(reads, resolver, since=n + 1)
+    assert cf.draws_pending() == 0 and later.due == []
+
+
+@pytest.mark.ui
+def test_a_throttle_tick_gives_a_failed_base_no_extra_attempt(qapp):
+    """Review of the fix: a "failed to load" base got one more attempt on every 150 ms
+    throttle tick of a drag (each, on a hung hub, holding a read worker for the RPC
+    deadline). It gets it on a gesture's first step only (ChartPanel.zoom_trailing)."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later)
+    tc.park_window(BASE + 60, BASE + 160)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    for _ in range(4):
+        _fail_all(reads, since=len(reads.errors) - 1)
+        later.fire()
+    assert panel.load_state("dev/a") == "failed"
+    panel.on_zoom = lambda a, b: cf.on_chart_zoom(panel, a, b)
+    vb = panel._pi.vb
+    vb.setXRange(BASE + 70, BASE + 80, padding=0)
+    n = len(reads.keys)
+    panel._zoom_gesture()                               # the gesture's first step
+    assert sorted(k[0] for k in reads.keys[n:]) == ["chart-win", "chart-zoom"]
+    _fail_all(reads, since=n)                           # the hub is still down
+    vb.setXRange(BASE + 100, BASE + 110, padding=0)
+    panel._zoom_more = True
+    n = len(reads.keys)
+    panel._zoom_tick()                                  # a throttle tick of the drag
+    panel._zoom_timer.stop()
+    assert [k[0] for k in reads.keys[n:]] == ["chart-zoom"]     # no extra base read
 
 
 @pytest.mark.ui
