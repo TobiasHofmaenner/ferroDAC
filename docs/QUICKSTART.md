@@ -23,7 +23,7 @@ upgrading is: unzip the new version, start it.
 
 ## 2. Add a device
 
-Click **🔌 Devices** in the toolbar. The Devices window has two lists:
+Click **🔌 Devices** in the toolbar. The Devices window has three lists:
 
 - **Available**: everything found on this computer — instruments on serial ports
   (found automatically, give it a few seconds; the first scan on Windows can take
@@ -31,6 +31,8 @@ Click **🔌 Devices** in the toolbar. The Devices window has two lists:
   simulated devices *Sim Gauge Ctrl*, *Sim Thermometer*, *Sim Power Supply* and
   *Sim RGA*.
 - **Active**: the devices you are using.
+- **On other clients**: once you are connected to a lab hub (see below), the
+  devices other computers offer; shown only while there are some.
 
 Simulated devices are hidden by default (an active one stays listed, marked
 *SIM*), and you can drag the bars between the lists to give one more room; the
@@ -227,7 +229,8 @@ one copy), and reports anything else in the status bar — **Project ▸ History
 - *A device shows NaN or an error badge*: open 🔌 Devices; the device's row
   shows the last error. Serial instruments reconnect on their own when the cable
   comes back.
-- *The first device scan on Windows is slow*: known, and being worked on. The
-  simulated devices and cameras appear at once; serial instruments follow.
+- *The first device scan on Windows is slow*: known, and being worked on.
+  Cameras appear at once (and the simulated devices, with **Show simulated
+  devices** ticked); serial instruments follow.
 - *Something crashed*: the app writes a crash log next to its data in
   `Documents/ferroDAC`; attach it to your report.

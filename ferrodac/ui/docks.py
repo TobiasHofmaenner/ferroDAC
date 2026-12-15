@@ -1075,7 +1075,8 @@ class DevicesPanel(QWidget):
 
     def save_split(self) -> None:
         """Remember the sections' proportions, not their pixels, so they hold at any
-        window height. A hidden section (no other clients) keeps its saved share."""
+        window height. A hidden section (nothing listed from other clients) keeps its
+        saved share."""
         self._split_save.stop()
         sizes = self.splitter.sizes()
         shown = [i for i in range(self.splitter.count())
@@ -1155,8 +1156,9 @@ class DevicesPanel(QWidget):
                 total += 1
         self._remote_layout.addStretch(1)
         self._remote_label.setText(self._header("On other clients", total, hidden))
-        # shown while another client offers anything, if only hidden simulated ones
-        show = self._hub is not None and total + hidden > 0
+        # shown while another client offers something listed; only hidden simulated
+        # ones would leave an empty section (the toggle at the top says why)
+        show = self._hub is not None and total > 0
         if show == self._remote_pane.isHidden():
             if self._split_save.isActive():      # keep a drag that is not saved yet
                 self.save_split()

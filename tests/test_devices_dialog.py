@@ -193,19 +193,27 @@ def test_simulated_devices_hidden_by_default_and_shown_when_toggled(devices_sett
     assert "3 simulated hidden" in panel._avail_label.text()
 
 
-def test_other_clients_section_stays_while_only_hidden_sims_remain(devices_settings):
-    """Only simulated devices on the other clients: the section keeps its header,
-    which says why it is empty; with nothing at all it goes away as before."""
+def test_other_clients_section_hidden_while_only_hidden_sims_remain(devices_settings):
+    """Every bench advertises its sims, so with the toggle off another client that
+    offers only those would leave an empty section: it goes away (as with no other
+    client at all) and comes back when the toggle lists them."""
     from ferrodac.ui.docks import DevicesPanel
     sims_only = {AGENT: _remote_available()[AGENT][:2]}
     hub = _stub_hub(available=sims_only)
     panel = DevicesPanel(_stub_manager(), on_configure=lambda iid: None, hub=hub)
     assert _names(panel._remote_layout) == []
-    assert not panel._remote_pane.isHidden()
-    assert panel._remote_label.text() == "On other clients  (0)  ·  2 simulated hidden"
-    hub.ra = {}
-    hub.remote_available_changed.emit()
     assert panel._remote_pane.isHidden()
+
+    panel._show_sim.setChecked(True)
+    assert not panel._remote_pane.isHidden()
+    assert panel._remote_label.text() == "On other clients  (2)"
+    panel._show_sim.setChecked(False)
+    assert panel._remote_pane.isHidden()
+
+    hub.ra = _remote_available()                  # a real instrument next to the sims
+    hub.remote_available_changed.emit()
+    assert not panel._remote_pane.isHidden()
+    assert panel._remote_label.text() == "On other clients  (1)  ·  2 simulated hidden"
 
 
 def test_active_simulated_device_stays_visible_with_sim_badge(devices_settings):
