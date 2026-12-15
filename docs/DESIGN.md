@@ -857,7 +857,14 @@ lost label is typed again). Any other conflict undoes the
 merge (`merge --abort`) and is reported with the file names — the user's work is
 never auto-merged away. A push origin rejects because it moved meanwhile is
 retried once after another fetch+merge. Unrelated histories merge (every
-existing cache folder has its own). A failing project backs off five minutes
+existing cache folder has its own) — but such a FIRST sync (no commit in common
+with origin: a cache folder that never had a remote, a bench that had no git)
+keeps ours only for the record files: the folder's README (often just the
+starter), documents, reports and channel names were made without the team's
+history, and keep-ours would push them over the team's copies. There origin's
+copy is taken and the folder's own is saved beside it as `<name> (copy from <host>
+<date>)<ext>` and published with the merge (nothing is lost; an untouched starter
+README is not kept). A failing project backs off five minutes
 and is reported once per reason. No hub change: the hub already provisions the
 repo and hands out the credential (`Projects.GetGitCredential`).
 

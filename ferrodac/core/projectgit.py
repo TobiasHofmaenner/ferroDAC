@@ -25,6 +25,7 @@ import logging
 from dataclasses import dataclass, field
 import os
 import re
+import socket
 import subprocess
 import time
 import uuid
@@ -58,21 +59,51 @@ _NO_REMOTE_REF = re.compile(r"couldn't find remote ref", re.IGNORECASE)
 _UNATTENDED_ENV = {"GCM_INTERACTIVE": "never"}
 
 
-def hub_owned(relpath: str) -> bool:
-    """Files a hub project does not own itself: ``project.json``, ``sources.json``
-    and the named layouts are re-materialised from the hub's record (LWW by
-    version), and every document's live text lives in its collaboration room,
-    which rewrites the file on the next open. In a sync's merge conflict OUR copy
-    of such a file is kept and the merge goes on; anything else is the user's
-    work and a conflict there is reported, never auto-resolved."""
+def _norm_rel(relpath: str) -> str:
     rel = relpath.replace("\\", "/")
     while rel.startswith("./"):
         rel = rel[2:]
+    return rel
+
+
+def record_file(relpath: str) -> bool:
+    """``project.json``, ``sources.json`` and the named layouts
+    (``layouts/<name>.json``): the files a hub project's record re-materialises
+    (LWW by version) — whichever copy a merge keeps, the record rewrites it."""
+    rel = _norm_rel(relpath)
     if rel in ("project.json", "sources.json"):
         return True
-    if rel.startswith("layouts/") and rel.endswith(".json") and rel.count("/") == 1:
-        return True
-    return rel.endswith(".md")
+    return rel.startswith("layouts/") and rel.endswith(".json") and rel.count("/") == 1
+
+
+def _copy_stamp() -> str:
+    """``<host> <YYYY-MM-DD>``: names this machine's copy of a file a first sync
+    replaced with origin's (see ``ProjectRepo.sync``)."""
+    host = re.sub(r"[^A-Za-z0-9._-]+", "-", socket.gethostname() or "").strip("-.")
+    return f"{host or 'this PC'} {time.strftime('%Y-%m-%d')}"
+
+
+def _merged_note(kept: list, took: list, saved: list) -> str:
+    """The message of a merge that resolved conflicts (``Merged (…).``)."""
+    parts = []
+    if kept:
+        parts.append(f"kept this copy of {', '.join(kept)}")
+    if took:
+        part = f"took the hub's copy of {', '.join(took)}"
+        if saved:
+            part += f"; this PC's copy is saved as {', '.join(saved)}"
+        parts.append(part)
+    return f"Merged ({'; '.join(parts)})."
+
+
+def hub_owned(relpath: str) -> bool:
+    """Files a hub project does not own itself: the record files (``record_file``)
+    are re-materialised from the hub's record (LWW by version), and every
+    document's live text lives in its collaboration room, which rewrites the file
+    on the next open. In a sync's merge conflict OUR copy of such a file is kept
+    and the merge goes on; anything else is the user's work and a conflict there
+    is reported, never auto-resolved."""
+    return record_file(relpath) or _norm_rel(relpath).endswith(".md")
 
 
 def keep_ours(relpath: str) -> bool:
@@ -87,12 +118,11 @@ def keep_ours(relpath: str) -> bool:
     merges last wins there and the other side fast-forwards to it, so both end
     with the same copy. The channel display names (``source_names.json``, a
     relabel two users may both edit) are kept the same way: a lost label is typed
-    again, a blocked sync is not."""
+    again, a blocked sync is not. A folder's FIRST sync (no history shared with
+    origin) keeps ours only for the record files — see ``ProjectRepo.sync``."""
     if hub_owned(relpath):
         return True
-    rel = relpath.replace("\\", "/")
-    while rel.startswith("./"):
-        rel = rel[2:]
+    rel = _norm_rel(relpath)
     return rel.startswith("reports/") or rel == "source_names.json"
 
 
@@ -539,7 +569,18 @@ class ProjectRepo:
         from its record, or the collaboration room rewrites it on the next open —
         and the merge is committed; any other conflict undoes the merge
         (``merge --abort``) and is reported with the file names, the working copy
-        left exactly as it was, never with conflict markers. Never raises."""
+        left exactly as it was, never with conflict markers.
+
+        A FIRST sync — this folder's history and origin's share no commit (a hub
+        cache folder that never had a remote, a bench that had no git) — keeps
+        ours only for the record files (``record_file``, which the record rewrites
+        anyway): this folder's README, documents, reports and channel names were
+        made without the team's history (a starter README, a stale label), so for
+        those ``keep_ours`` would push them over the team's copy. There origin's
+        copy is taken and this folder's is saved beside it as
+        ``<name> (copy from <host> <date>)<ext>`` (committed and published with the
+        merge, so nothing is lost; an untouched starter README is not saved).
+        Never raises."""
         keep = _DEFAULT_KEEP if keep_ours is None else keep_ours
         try:
             # inside the try: without git, remote_url() raises (FileNotFoundError)
@@ -560,7 +601,7 @@ class ProjectRepo:
                 ok, msg, remote_head = self._integrate(cred, keep, author)
                 if not ok:
                     return SyncResult(False, msg, self._changed_since(before))
-                if msg.startswith("Merged (kept"):
+                if msg.startswith("Merged ("):
                     note = msg
                 pulled = self._changed_since(before)
                 if remote_head and remote_head == self.head():
@@ -604,6 +645,11 @@ class ProjectRepo:
         pre = []
         if author and author[0] and author[1]:
             pre = ["-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}"]
+        # a FIRST sync: nothing in common with origin (a cache folder that never had
+        # a remote, a bench without git until now) — see sync(). An error counts
+        # as first too: its policy is the one that never overwrites the team's copy
+        first = not self._git("merge-base", "HEAD", "FETCH_HEAD",
+                              check=False).stdout.strip()
         r = self._git(*pre, "merge", "--ff", "--no-edit", "--allow-unrelated-histories",
                       "FETCH_HEAD", check=False)
         if r.returncode == 0:
@@ -615,6 +661,7 @@ class ProjectRepo:
                            "Nothing was changed."), remote_head
         files = self.conflicted_files()
         theirs = [f for f in files if not keep(f)]
+        take = [f for f in files if keep(f) and not record_file(f)] if first else []
         if theirs or not files:
             self._git("merge", "--abort", check=False)
             named = ", ".join(theirs or files)
@@ -625,17 +672,93 @@ class ProjectRepo:
                                "with git."), remote_head
             return False, (f"Not synced: your changes and the hub's both edit {named}. "
                            "Nothing was changed."), remote_head
-        for f in files:                                  # all keep-ours: keep our copy
-            if self._git("checkout", "--ours", "--", f, check=False).returncode == 0:
-                self._git("add", "--", f)
-            else:                                        # no copy of ours: we deleted it
-                self._git("rm", "-q", "-f", "--", f, check=False)
-        self._git(*pre, "commit", "-q", "--no-edit", check=False)
+        kept = [f for f in files if f not in take]
+        took: list = []
+        saved: list = []
+        try:
+            for f in kept:                               # keep-ours: keep our copy
+                if self._git("checkout", "--ours", "--", f, check=False).returncode == 0:
+                    self._git("add", "--", f)
+                else:                                    # no copy of ours: we deleted it
+                    self._git("rm", "-q", "-f", "--", f, check=False)
+            stamp = _copy_stamp() if take else ""
+            for f in take:                               # a first sync: theirs + our copy
+                copy = self._take_theirs(f, stamp)
+                if copy is None:                         # origin had no copy: ours stays
+                    kept.append(f)
+                    continue
+                took.append(f)
+                if copy:
+                    saved.append(copy)
+            self._git(*pre, "commit", "-q", "--no-edit", check=False)
+        except Exception:                        # a timeout, a full disk: never leave the
+            self._undo_merge(saved)              # folder mid-merge (it would block every
+            raise                                # later sync); sync() reports it
         if self.in_conflict():
-            self._git("merge", "--abort", check=False)
+            self._undo_merge(saved)
             return False, ("Not synced: the merge could not be completed. "
                            "Nothing was changed."), remote_head
-        return True, f"Merged (kept this copy of {', '.join(files)}).", remote_head
+        return True, _merged_note(kept, took, saved), remote_head
+
+    def _undo_merge(self, saved: list) -> None:
+        """``merge --abort`` (back to the committed tree: nothing of ours is lost)
+        and drop the copies a first sync saved for it."""
+        try:
+            self._git("merge", "--abort", check=False)
+        except (OSError, subprocess.SubprocessError) as exc:   # the next sync says so
+            log.warning("merge --abort failed in %s: %s", self.path, exc)
+        for c in saved:                                  # new files: ours is in HEAD
+            try:
+                os.remove(os.path.join(self.path, c))
+            except OSError:
+                pass
+
+    def _take_theirs(self, rel: str, stamp: str):
+        """A first sync's conflict on ``rel`` (the user's content): origin's copy
+        wins and this folder's is saved beside it — unless it is the untouched
+        starter README. Returns the saved copy's path ("" when none was saved), or
+        None when origin had no copy to take (ours is kept then)."""
+        from .projects import is_readme_starter
+        ours = self._stage_blob(rel, 2)
+        if self._git("checkout", "--theirs", "--", rel, check=False).returncode != 0:
+            if self._git("checkout", "--ours", "--", rel, check=False).returncode == 0:
+                self._git("add", "--", rel)
+            return None              # (neither: the commit fails, the merge is undone)
+        self._git("add", "--", rel)
+        if ours is None or (_norm_rel(rel) == "README.md" and is_readme_starter(ours)):
+            return ""
+        copy = self._free_copy_path(rel, stamp)
+        path = os.path.join(self.path, copy)
+        with open(path, "xb") as fh:
+            try:
+                fh.write(ours)
+            except BaseException:
+                fh.close()
+                os.remove(path)                          # ours is still in HEAD
+                raise
+        self._git("add", "--", copy)
+        return copy
+
+    def _stage_blob(self, rel: str, stage: int):
+        """The bytes of ``rel`` at merge stage ``stage`` (2 = ours, 3 = theirs), or
+        None when that side has no such file."""
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        r = run_hidden(["git", "-C", self.path, "cat-file", "blob", f":{stage}:{rel}"],
+                       capture_output=True, env=env, timeout=120)
+        return r.stdout if r.returncode == 0 else None
+
+    def _free_copy_path(self, rel: str, stamp: str) -> str:
+        """``dir/<stem> (copy from <stamp>)<ext>`` for ``rel``, numbered if taken."""
+        rel = _norm_rel(rel)
+        folder, _, base = rel.rpartition("/")
+        stem, ext = os.path.splitext(base)               # (".hidden" is all stem)
+        n = 1
+        while True:
+            tag = f"copy from {stamp}" + (f" {n}" if n > 1 else "")
+            cand = f"{folder}/{stem} ({tag}){ext}" if folder else f"{stem} ({tag}){ext}"
+            if not os.path.lexists(os.path.join(self.path, cand)):
+                return cand
+            n += 1
 
     def _changed_since(self, before: str) -> list:
         """Paths that differ between commit `before` ("" = nothing) and HEAD."""

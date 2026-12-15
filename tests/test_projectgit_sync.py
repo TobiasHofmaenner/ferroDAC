@@ -283,3 +283,140 @@ def test_sync_runs_unattended_no_credential_window(tmp_path, git_isolated, monke
     seen.clear()
     assert r.push()[0]                                    # a manual push may still ask
     assert seen and seen[0][0] is None
+
+
+def _origin_file(bare, rel):
+    return subprocess.run(["git", "-C", str(bare), "show", f"main:{rel}"],
+                          capture_output=True, text=True, check=True).stdout
+
+
+def test_a_first_sync_never_pushes_this_folders_copies_over_the_teams(
+        tmp_path, git_isolated, monkeypatch):
+    """A bench that never had git (or a cache folder that never had a remote) syncs
+    for the first time against the team's repo: its starter README, an old channel
+    label and a stale report must not replace the team's copies (keep-ours used to
+    push them, and every other bench then fast-forwarded to them). Origin's copies
+    win; this folder's are saved beside them and published, so nothing is lost —
+    except the untouched starter README; the record files still keep ours."""
+    from ferrodac.core import projectgit
+    from ferrodac.core.projectgit import ProjectRepo
+    monkeypatch.setattr(projectgit, "_copy_stamp", lambda: "LAB-PC 2026-12-15")
+    bare = _bare(tmp_path)
+    a, ra = _repo(tmp_path, "a", bare, {
+        "project.json": '{"by": "team"}\n', "README.md": "# P\n\nThe team's real notes.\n",
+        "source_names.json": '{"k": "Chamber pressure"}\n', "reports/r.csv": "team,1\n",
+        "docs/notes.md": "team notes\n"})
+    assert ra.sync().ok
+    b = tmp_path / "b"                                     # no .git: git was missing here
+    _write(b, "project.json", '{"by": "bench"}\n')
+    _write(b, "README.md", "# P\r\n\r\n_Describe this project — what, why, and what "
+                           "you expect to see._\r\n")      # ensure_readme's (Windows)
+    _write(b, "source_names.json", '{"k": "old label"}\n')
+    _write(b, "reports/r.csv", "stale,0\n")
+    _write(b, "docs/notes.md", "bench notes\n")
+    rb = ProjectRepo(str(b))
+    rb.set_remote(str(bare))
+    res = rb.sync(author=("B", "b@example.com"))
+    assert res.ok and res.pushed, res
+    copies = ["docs/notes (copy from LAB-PC 2026-12-15).md",
+              "reports/r (copy from LAB-PC 2026-12-15).csv",
+              "source_names (copy from LAB-PC 2026-12-15).json"]
+    assert res.message == (
+        "Merged (kept this copy of project.json; took the hub's copy of README.md, "
+        "docs/notes.md, reports/r.csv, source_names.json; this PC's copy is saved as "
+        + ", ".join(copies) + "). Pushed."), res.message
+    # the team's copies stay on origin and land here
+    assert _origin_file(bare, "README.md") == "# P\n\nThe team's real notes.\n"
+    assert _origin_file(bare, "source_names.json") == '{"k": "Chamber pressure"}\n'
+    assert _origin_file(bare, "reports/r.csv") == "team,1\n"
+    assert _origin_file(bare, "docs/notes.md") == "team notes\n"
+    assert (b / "source_names.json").read_text() == '{"k": "Chamber pressure"}\n'
+    assert "source_names.json" in res.pulled and "README.md" in res.pulled
+    # this bench's own work is kept beside them (the starter README is not)
+    assert _origin_file(bare, copies[0]) == "bench notes\n"
+    assert _origin_file(bare, copies[1]) == "stale,0\n"
+    assert (b / copies[2]).read_text() == '{"k": "old label"}\n'
+    assert not list(b.glob("README (copy*"))
+    # the record file keeps ours (the record rewrites it anyway)
+    assert _origin_file(bare, "project.json") == '{"by": "bench"}\n'
+    assert not rb.in_conflict() and not rb.is_dirty()
+    # from now on the folder shares history: the usual policy (keep ours) applies
+    res = ra.sync()
+    assert res.ok and (a / copies[1]).read_text() == "stale,0\n"
+    _write(a, "source_names.json", '{"k": "Chamber (a)"}\n')
+    assert ra.sync().ok
+    _write(b, "source_names.json", '{"k": "Chamber (b)"}\n')
+    res = rb.sync()
+    assert res.ok and res.message == "Merged (kept this copy of source_names.json). Pushed."
+    assert _origin_file(bare, "source_names.json") == '{"k": "Chamber (b)"}\n'
+
+
+def test_a_first_sync_numbers_a_copy_whose_name_is_taken(tmp_path, git_isolated,
+                                                        monkeypatch):
+    from ferrodac.core import projectgit
+    from ferrodac.core.projectgit import ProjectRepo
+    monkeypatch.setattr(projectgit, "_copy_stamp", lambda: "pc 2026-12-15")
+    bare = _bare(tmp_path)
+    a, ra = _repo(tmp_path, "a", bare, {"notes.md": "team\n"})
+    assert ra.sync().ok
+    b = tmp_path / "b"
+    _write(b, "notes.md", "bench\n")
+    _write(b, "notes (copy from pc 2026-12-15).md", "an older copy\n")
+    rb = ProjectRepo(str(b))
+    rb.set_remote(str(bare))
+    res = rb.sync()
+    assert res.ok, res
+    assert (b / "notes.md").read_text() == "team\n"
+    assert (b / "notes (copy from pc 2026-12-15).md").read_text() == "an older copy\n"
+    assert (b / "notes (copy from pc 2026-12-15 2).md").read_text() == "bench\n"
+
+
+def test_is_readme_starter_matches_only_the_untouched_starter(tmp_path):
+    from ferrodac.core.projects import Project, is_readme_starter
+    p = Project.create(str(tmp_path / "p"), "Vacuum test")
+    with open(p.ensure_readme(), "rb") as fh:
+        assert is_readme_starter(fh.read())
+    hint = "_Describe this project — what, why, and what you expect to see._"
+    assert is_readme_starter(f"# X\r\n\r\n{hint}\r\n".encode())
+    assert not is_readme_starter(f"# X\n\n{hint}\n\nOur chamber runs at 1e-6 mbar.\n")
+    assert not is_readme_starter("# X\n\nThe team's real notes.\n")
+
+
+def test_a_first_sync_that_fails_midway_leaves_no_merge_behind(tmp_path, git_isolated,
+                                                               monkeypatch):
+    """Saving this folder's copy fails (a full disk): the merge is undone — the
+    folder is back on its own commit, no half-written copy, and the next sync can
+    run (a folder left mid-merge would refuse every later sync)."""
+    from ferrodac.core import projectgit
+    from ferrodac.core.projectgit import ProjectRepo
+    monkeypatch.setattr(projectgit, "_copy_stamp", lambda: "pc 2026-12-15")
+    bare = _bare(tmp_path)
+    a, ra = _repo(tmp_path, "a", bare, {"notes.md": "team\n"})
+    assert ra.sync().ok
+    b = tmp_path / "b"
+    _write(b, "notes.md", "bench\n")
+    rb = ProjectRepo(str(b))
+    rb.set_remote(str(bare))
+    real_open = open
+
+    tried = []
+
+    def full_open(path, mode="r", *a, **k):
+        fh = real_open(path, mode, *a, **k)
+        if "copy from" in str(path):                              # only the saved copy
+            tried.append(path)
+
+            def write(_data):
+                raise OSError(28, "No space left on device")
+            fh.write = write
+        return fh
+    monkeypatch.setattr("builtins.open", full_open)
+    res = rb.sync()
+    monkeypatch.undo()
+    assert tried and not res.ok and "No space left" in res.message, res
+    assert not rb.in_conflict()
+    assert (b / "notes.md").read_text() == "bench\n"               # ours, as committed
+    assert not list(b.glob("notes (copy*"))
+    monkeypatch.setattr(projectgit, "_copy_stamp", lambda: "pc 2026-12-15")
+    res = rb.sync()                                                 # and it can go on
+    assert res.ok and (b / "notes (copy from pc 2026-12-15).md").read_text() == "bench\n"
