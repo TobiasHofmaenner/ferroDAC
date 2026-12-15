@@ -74,6 +74,19 @@ def _signal(key, t):
                    + 0.4 * np.sin(2 * np.pi * (t - BASE) / 47.0 + ph))
 
 
+def _pumpdown(key, t):
+    """A pump-down, the trend a vacuum chart shows (``_Rig(signal=)``): the chamber
+    (p1) falls about five decades over the 12 h, the foreline (p2) settles one to
+    two decades above it; a 2 % ripple. Unlike ``_signal`` (which fills its Y range
+    in any stretch), a zoom into a short stretch of it holds a narrow Y band."""
+    s = t - BASE
+    if key.endswith("1"):
+        p = 1e-7 + 1e-2 * np.exp(-s / (1.5 * HOUR))
+    else:
+        p = 5e-3 + 0.5 * np.exp(-s / HOUR)
+    return p * (1.0 + 0.02 * np.sin(2 * np.pi * s / 47.0))
+
+
 # -- simulated time ---------------------------------------------------------------
 
 class _Frames:
@@ -297,7 +310,7 @@ class _FrameReads:
 class _Rig:
     """The viewer app's chart data plane, wired as app.py wires it."""
 
-    def __init__(self, monkeypatch, *, pass_every=PASS_EVERY):
+    def __init__(self, monkeypatch, *, pass_every=PASS_EVERY, signal=None):
         from ferrodac.core.history import HistoryBuffer
         from ferrodac.store import (PlaybackPrefetcher, PrefetchCache, RamTier,
                                     Resolver, TimeContext, ZarrStore)
@@ -316,7 +329,7 @@ class _Rig:
         t = HUB_T0 + np.arange(int(HUB_T1 - HUB_T0) + 1, dtype="f8")
         for k in KEYS:
             hub_store.add_source(k, name=k, unit="mbar")
-            hub_store.append(k, t, _signal(k, t), epoch="e0")
+            hub_store.append(k, t, (signal or _signal)(k, t), epoch="e0")
             hub_store.finalize_rollups(k)
         self.stub = _HubStub(hub_store, KEYS)
         self.hub = _hub_tier(self.stub)
@@ -1125,3 +1138,51 @@ def test_the_real_wheel_zooms_x_and_y_and_never_loses_the_drawn_line(rig):
     assert under["y_in"] > 0, (
         f"after the wheel zoom the curve under the cursor has no point inside the Y "
         f"view ({under['n_view']} points in the X view)")
+
+
+R_WHEEL_Y = (
+    "LINE OUT OF THE Y VIEW on the REAL wheel: over the plot, ViewBox.wheelEvent zooms "
+    "X AND Y about the cursor (ChartPanel leaves mouseEnabled at [True, True], and "
+    "pyqtgraph's plot-area wheel mask is mouseEnabled) and turns Y autorange off at "
+    "the first notch. On a trending signal (a pump-down on a log axis) a curve not "
+    "under the cursor leaves the Y view within a few notches, and with the cursor "
+    "between two curves both do. The zoom re-queries land, the X view holds each "
+    "curve's data, yet the frozen Y range shows none of it: the whole line is gone "
+    "(the field report: 'the whole line vanishes, not just dims') and nothing brings "
+    "it back short of 'A' or a Y-axis gesture.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_WHEEL_Y)
+@pytest.mark.parametrize("cursor", ["on_p1", "between"])
+def test_a_wheel_zoom_keeps_every_curve_in_the_y_view(rig, cursor):
+    """The user wheels into a pump-down after a hub load, the cursor on the chamber
+    curve or between the two curves. After every notch, and once the zoom
+    re-queries landed, each curve with data in the X view must have data inside
+    the Y view."""
+    r = rig(pass_every=60, signal=_pumpdown)
+    r.frame(5)
+    r.timeline_load(prefetch="auto")
+    r.settle(40)
+    _require(all(r.rows(k)[-1]["y_in"] > 1000 for k in KEYS),
+             "the load did not show both curves")
+    vb = r.panel._pi.vb
+    f0 = r.frames.n
+    for _ in range(8):                           # 8 notches: ~10x into the middle
+        if cursor == "between":
+            (x0, x1), (y0, y1) = vb.viewRange()
+            r.wheel_xy(+1, at=(0.5 * (x0 + x1), 0.5 * (y0 + y1)))
+        else:
+            r.wheel_xy(+1)
+    r.settle(60)                                 # the zoom re-queries landed
+    r.dump(f"wheel_y_{cursor}")
+    bad = []
+    for k in KEYS:
+        rows = [x for x in r.rows(k) if x["f"] > f0]
+        _require(rows[-1]["n_view"] > 1000, f"{k}: the zoom re-query did not land")
+        gone = [x["f"] for x in rows if x["n_view"] > 0 and x["y_in"] == 0]
+        if gone:
+            bad.append(f"{k}: outside the Y view in {len(gone)} frames "
+                       f"({gone[0]}..{gone[-1]}), {rows[-1]['n_view']} points in the X "
+                       f"view at rest, Y autorange {vb.autoRangeEnabled()[1]}")
+    assert not bad, "\n".join(bad)
