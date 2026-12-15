@@ -669,7 +669,8 @@ R_DETAIL_POP = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_DETAIL_POP)
+# Was a strict xfail (R_DETAIL_POP); fixed:
+# a fill is not navigation: ChartFeed.refresh() leaves a drawn curve alone (§22 I-13).
 def test_prefetch_fill_does_not_coarsen_a_settled_zoom(rig):
     r = rig()
     r.frame(5)
@@ -701,7 +702,8 @@ R_VANISH = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_VANISH)
+# Was a strict xfail (R_VANISH); fixed:
+# a fill is not navigation: ChartFeed.refresh() leaves a drawn curve alone (§22 I-13).
 def test_prefetch_fill_keeps_data_outside_the_loaded_window(rig):
     r = rig()
     r.frame(5)
@@ -737,11 +739,11 @@ R_SUPERSEDED = (
 
 
 @pytest.mark.ui
-# REWRITTEN with the separate detail slot (§22 I-13): the repro required the zoom
-# re-query to have been superseded on the window draw's ReadService key (the old
+# Was a strict xfail (R_SUPERSEDED); fixed: a curve's base and detail have separate
+# request slots and a fill no longer redraws a drawn curve (§22 I-13). REWRITTEN for
+# the fix: the repro required the zoom re-query to have been superseded (the old
 # mechanism) and raised _Unexpected otherwise; it now asserts only what the user
 # sees — after the last fill, the zoomed view paints at its re-query's density.
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_SUPERSEDED)
 def test_zoom_requery_is_not_lost_to_a_prefetch_redraw(rig):
     r = rig()
     r.frame(5)
@@ -776,7 +778,8 @@ R_ZOOM_OUT = (
 
 
 @pytest.mark.ui
-# Was a strict xfail (R_ZOOM_OUT); fixed: the zoom re-query is spliced over its own span (§22 I-12).
+# Was a strict xfail (R_ZOOM_OUT); fixed:
+# the zoom re-query is spliced over its own span (§22 I-12).
 def test_zoom_out_after_a_zoom_requery_keeps_the_curve_drawn(rig):
     r = rig()
     r.frame(5)
@@ -810,7 +813,8 @@ R_DRAG = (
 
 
 @pytest.mark.ui
-# Was a strict xfail (R_DRAG); fixed: the zoom re-query is spliced over its own span (§22 I-12).
+# Was a strict xfail (R_DRAG); fixed:
+# the zoom re-query is spliced over its own span (§22 I-12).
 def test_dragging_a_zoomed_chart_keeps_the_curve_drawn(rig):
     r = rig()
     r.frame(5)
@@ -843,7 +847,8 @@ R_STALE_VIEW = (
 
 
 @pytest.mark.ui
-# Was a strict xfail (R_STALE_VIEW); fixed: the zoom re-query is spliced over its own span (§22 I-12).
+# Was a strict xfail (R_STALE_VIEW); fixed:
+# the zoom re-query is spliced over its own span (§22 I-12).
 def test_a_stale_requery_does_not_blank_a_resting_view(rig):
     r = rig()
     r.frame(5)

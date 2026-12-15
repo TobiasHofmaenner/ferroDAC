@@ -75,9 +75,11 @@ class ChartFeed:
         # no longer matches was superseded in its slot and is dropped at delivery.
         self._seq = 0
         self._win_req: dict[tuple[int, str, str], int] = {}
-        # the span of each curve's last drawn zoom detail, reset by a navigation
-        # (_new_generation): a base result keeps it (I-12)
+        # Reset by a navigation (_new_generation): the span of each curve's last
+        # drawn zoom detail (a base result keeps it, I-12) and the curves whose
+        # window draw drew data (refresh() leaves them alone, I-13).
         self._detail_span: dict[tuple[int, str], tuple[float, float]] = {}
+        self._base_ok: set[tuple[int, str]] = set()
         # advance() pump (PLAYING slices, off the GUI thread): one read in flight
         # per generation; `_adv_range` accumulates what the playhead walked
         # meanwhile; `_adv_trace` caches _is_trace per play session. _adv_reset()
@@ -422,7 +424,8 @@ class ChartFeed:
         window or sources changed, so owned curves must redraw). Either one also
         resets the advance() pump: a play slice read in flight is dropped when it
         lands, so it can never append to the redrawn view; and it starts a new
-        generation (I-13): zoom details in flight are dropped."""
+        generation (I-13): zoom details in flight are dropped. A prefetch fill is
+        NOT this path (see refresh())."""
         tc = self._tc()
         if tc is None:
             return
@@ -471,10 +474,22 @@ class ChartFeed:
 
     def _new_generation(self) -> None:
         """Navigation (a reconcile that is forced or changes the mode): the zoom
-        details in flight are dropped at delivery and the detail spans start over
-        (I-13)."""
+        details in flight are dropped at delivery, the detail spans and the
+        base-drawn set start over (I-13)."""
         self._win_req = {t: s for t, s in self._win_req.items() if t[2] != _DETAIL}
         self._detail_span.clear()
+        self._base_ok.clear()
+
+    def _stored_keys(self, panel, resolver, replay) -> list:
+        """The chart's STORED SCALAR curves, the ones the window/zoom queries draw:
+        every key a LOCAL tier holds (O(1) presence test) and, with a hub attached,
+        every non-derived one as well (see _draw_windows). Traces and derived keys
+        stay on the feed path."""
+        remote = resolver.remote is not None
+        return [k for k in panel.curve_keys()
+                if not replay.playback._is_trace(k)          # scalars only
+                and (resolver.knows(k, local_only=True)
+                     or (remote and not self._is_derived(k)))]
 
     def _draw_windows(self, tc, owned: bool) -> None:
         """Draw each chart's stored SCALAR curves from a pixel-budgeted store query
@@ -512,11 +527,7 @@ class ChartFeed:
                 # coarse zoom on a hub viewer, 2026-12-02). A DERIVED key (processor
                 # output, never stored) stays on the feed path; a key no tier holds
                 # draws empty, which is what a parked window has for it.
-                remote = resolver.remote is not None
-                keys = [k for k in panel.curve_keys()
-                        if not replay.playback._is_trace(k)        # scalars only
-                        and (resolver.knows(k, local_only=True)
-                             or (remote and not self._is_derived(k)))]
+                keys = self._stored_keys(panel, resolver, replay)
                 if not keys:
                     continue
                 panel.set_query_owned(keys if owned else ())
@@ -541,10 +552,12 @@ class ChartFeed:
         del self._win_req[tag]
         return True
 
-    def _query_window_curve(self, panel, key, t0, t1, mp, owned) -> None:
-        """The BASE slot: draw `key`'s envelope over the window [t0, t1], replacing
-        the whole curve — except the span of a zoom detail drawn in this generation,
-        which a coarser base never overwrites (I-12)."""
+    def _query_window_curve(self, panel, key, t0, t1, mp, owned, whole=True) -> None:
+        """The BASE slot: draw `key`'s envelope over the window [t0, t1]. `whole` (a
+        navigation's draw, a route backfill) replaces the whole curve; otherwise (a
+        fill refresh) the result is spliced over [t0, t1] (I-12). Either way the span
+        of a zoom detail drawn in this generation keeps what the curve showed there:
+        a coarser base never overwrites it."""
         reads = self._reads()
         if reads is None:                            # headless/tests: synchronous
             try:
@@ -566,19 +579,67 @@ class ChartFeed:
                 return                               # re-parked / gone live since submit
             x, y = _clip(res, t1)
             detail = self._detail_span.get((id(panel), key))
+            keep = [] if detail is None else [detail]    # I-12: finer detail stays
             try:
-                if detail is None:
+                if whole and not keep:
                     panel.set_window_curve(key, x, y, keep_newer=not owned)   # I-13 (2)/(3)
-                else:                                # I-12: finer detail drawn since stays
-                    panel.set_window_curve(key, x, y, keep_newer=not owned, keep=[detail])
+                else:
+                    panel.set_window_curve(key, x, y, keep_newer=not owned,
+                                           span=None if whole else (t0, t1), keep=keep)
             except RuntimeError:                     # panel removed before delivery
-                pass
+                return
+            if np.isfinite(x).any():                 # refresh() redraws a base that
+                self._base_ok.add((id(panel), key))  # drew nothing
+            else:
+                self._base_ok.discard((id(panel), key))
 
         def failed(exc, key=key):
-            self._settle(tag, seq)
+            if self._settle(tag, seq):
+                panel = ref()
+                if panel is not None:                # refresh() asks again
+                    self._base_ok.discard((id(panel), key))
             log.debug("window query failed for %s: %s", key, exc)
         reads.query(key, t0, t1, mp, key=("chart-win", id(panel), key),
                     on_result=draw, on_error=failed)
+
+    # -- prefetch fill (I-13: not navigation) ---------------------------------------
+    def refresh(self) -> None:
+        """A prefetch fill landed (MainWindow._flush_prefetch_redraw). NOT navigation:
+        re-request the window draw only of curves whose base draw is not complete in
+        this generation — never drawn (a hub-only key the last navigation could not
+        see), drawn empty, or failed — spliced over the window. A drawn curve is left
+        alone: the fill holds the data it already shows, at the same density.
+        Redrawing every curve over tc.window on each fill (the old
+        reconcile(force=True)) replaced zoom detail with the coarse window envelope,
+        dropped what a pan had drawn outside the window and cancelled zoom re-queries
+        in flight — the pops of the v1.4.0 report, timed by the hub. PLAYING:
+        nothing (advance() draws the head area)."""
+        tc, resolver, replay = self._tc(), self._resolver(), self._replay()
+        if tc is None or resolver is None or replay is None or self._reads() is None:
+            return
+        self.reconcile()                             # a mode flip since the last tick
+        mode = tc.mode
+        if mode is Mode.PLAYING:
+            return
+        owned = mode is Mode.PARKED
+        t0, t1 = tc.window
+        for panel in self._panels():
+            if not hasattr(panel, "set_window_curve"):
+                continue                             # not a chart
+            try:
+                pid = id(panel)
+                todo = [k for k in self._stored_keys(panel, resolver, replay)
+                        if (pid, k) not in self._base_ok
+                        and (pid, k, _BASE) not in self._win_req]
+                if not todo:
+                    continue
+                if owned:
+                    panel.set_query_owned(set(panel._query_owned) | set(todo))
+                mp = max(400, int(panel.plot.width()) * 2)
+                for key in todo:
+                    self._query_window_curve(panel, key, t0, t1, mp, owned, whole=False)
+            except Exception:                        # noqa: BLE001 — never break a fill
+                log.debug("chart refresh failed", exc_info=True)
 
     # -- zoom re-query (Fix B) ---------------------------------------------------
     def on_chart_zoom(self, panel, t0, t1) -> None:
@@ -605,15 +666,11 @@ class ChartFeed:
         if hi - lo <= 0:
             return
         replay = self._replay()
-        remote = resolver.remote is not None
         for p in self._panels():
             if live:
                 if replay is None or not hasattr(p, "set_window_curve"):
                     continue                         # not a chart
-                keys = [k for k in p.curve_keys()    # the parked draw's rule
-                        if not replay.playback._is_trace(k)
-                        and (resolver.knows(k, local_only=True)
-                             or (remote and not self._is_derived(k)))]
+                keys = self._stored_keys(p, resolver, replay)   # the parked draw's rule
             else:
                 keys = list(getattr(p, "_query_owned", None) or ())
             if not keys:

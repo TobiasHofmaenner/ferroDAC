@@ -1078,6 +1078,35 @@ def test_live_zoom_into_the_past_requeries_under_the_live_tail():
 # and come back. The repros live in test_chart_hub_flicker.py, test_chart_flicker_
 # writepaths.py and test_chart_window_edges.py; these pin each invariant in isolation.
 
+def _flicker_rig(keys=("dev/a",)):
+    """A REAL ChartPanel over a 300 s / 100 Hz store (y = 1), parked on [50, 150]
+    with the window draw landed (an envelope coarser than the data, so a zoom
+    re-query returns finer detail); hand-fired reads."""
+    from ferrodac.ui.panels import ChartPanel
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    t = BASE + np.arange(30_000) * 0.01
+    for k in keys:
+        st.add_source(k, name=k)
+        st.append(k, t, np.ones_like(t), epoch="e0")
+        st.finalize_rollups(k)
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = ChartPanel()
+    for k in keys:
+        panel.add_source(k, types.SimpleNamespace(unit="", name=k, label=k))
+    panel.apply_config({"logy": False})
+    reads = _FakeReads()
+    resolver = Resolver([st])
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park_window(BASE + 50, BASE + 150)
+    cf.reconcile(force=True)
+    for series, q0, q1, mp, deliver in list(reads.pending):
+        deliver(resolver.query_display(series, q0, q1, mp))
+    reads.pending.clear(), reads.errors.clear(), reads.keys.clear()
+    return st, tc, panel, reads, resolver, cf
+
+
 def _in(panel, key, a, b):
     x = np.asarray(panel._buf[key].x)
     return int(((x >= BASE + a) & (x <= BASE + b)).sum())
@@ -1160,3 +1189,113 @@ def test_navigation_drops_a_detail_in_flight():
     before = dict(panel.drawn)
     zoom((np.linspace(BASE + 100, BASE + 110, 9), np.ones(9)))
     assert panel.drawn == before                         # dropped at delivery
+
+
+@pytest.mark.ui
+def test_zoom_detail_is_spliced_and_a_late_base_never_overwrites_it(qapp):
+    """I-12/I-13: the zoom result lands over its own span (the window envelope stays
+    around it), the detail and base slots never supersede each other, and a base
+    result landing after the detail keeps the detail's span."""
+    st, tc, panel, reads, resolver, cf = _flicker_rig()
+    coarse = _in(panel, "dev/a", 90, 100)
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
+    assert reads.keys[-1] == ("chart-zoom", id(panel), "dev/a")
+    zoom = reads.pending[-1]
+    cf.refresh()                                         # a fill: the curve is drawn
+    assert len(reads.pending) == 1                       # → nothing re-requested
+    cf._base_ok.clear()                                  # (as if its base had failed)
+    cf.refresh()
+    assert reads.keys[-1] == ("chart-win", id(panel), "dev/a")
+    base = reads.pending[-1]
+    assert cf.draws_pending() == 2                       # one per slot, both open
+    series, q0, q1, mp, deliver = zoom
+    deliver(resolver.query_display(series, q0, q1, mp))
+    fine = _in(panel, "dev/a", 90, 100)
+    assert fine > coarse                                 # the detail landed...
+    assert _in(panel, "dev/a", 50, 89.9) > 0             # ...over its span only
+    series, q0, q1, mp, deliver = base
+    deliver(resolver.query_display(series, q0, q1, 50))  # a coarse base lands last
+    assert _in(panel, "dev/a", 90, 100) == fine          # the detail stays
+    assert cf.draws_pending() == 0
+
+
+@pytest.mark.ui
+def test_refresh_redraws_only_curves_whose_window_draw_is_incomplete(qapp):
+    """I-13: a prefetch fill is not navigation. refresh() leaves a drawn curve alone
+    and re-requests (spliced over the window) only a curve whose base drew nothing or
+    failed; one already in flight is not asked twice; PLAYING does nothing."""
+    st, tc, panel, reads, resolver, cf = _flicker_rig(keys=("dev/a", "dev/b", "dev/c"))
+    cf.refresh()
+    assert reads.pending == []                           # every curve is drawn
+    # dev/b's base comes back empty (nothing there, e.g. not yet on any tier), dev/c's
+    # fails: a fill now asks for both, once
+    tc.park_window(BASE + 60, BASE + 160)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    pend = {p[0]: (p, e) for p, e in zip(reads.pending, reads.errors, strict=True)}
+    (s, q0, q1, mp, deliver), _ = pend["dev/a"]
+    deliver(resolver.query_display(s, q0, q1, mp))
+    pend["dev/b"][0][4]((np.array([]), np.array([]), []))
+    pend["dev/c"][1](RuntimeError("hub timeout"))
+    reads.pending.clear(), reads.errors.clear(), reads.keys.clear()
+    cf.refresh()
+    assert sorted(p[0] for p in reads.pending) == ["dev/b", "dev/c"]
+    assert all(k[0] == "chart-win" for k in reads.keys)
+    cf.refresh()                                         # in flight: not asked twice
+    assert len(reads.pending) == 2
+    tc.play()
+    cf.reconcile()                                       # the mode flip: its backdrop
+    reads.pending.clear()
+    cf.refresh()
+    assert reads.pending == []                           # PLAYING: refresh does nothing
+
+
+def test_refresh_draws_a_hub_key_the_navigation_could_not_see():
+    """A chart parked before the hub tier was attached left a hub-only curve un-owned
+    and undrawn; the old fill redraw (reconcile(force=True)) happened to draw it.
+    refresh() still does: a stored key with no base draw is owned and requested."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    t = BASE + np.arange(3000) * 0.1
+    st.append("dev/a", t, np.sin(t), epoch="e0")
+    st.finalize_rollups("dev/a")
+    resolver = Resolver([st])
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FakePanel()
+    panel.curve_keys = lambda: ["dev/a", "hub/b"]
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)
+    assert panel._query_owned == {"dev/a"}               # no hub yet: hub/b unseen
+    s, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(resolver.query(s, q0, q1, mp))
+    resolver.set_remote(_RemoteTier("hub/b", t, np.cos(t)))   # the hub connects
+    reads.pending.clear()
+    cf.refresh()                                         # the first prefetch fill
+    assert panel._query_owned == {"dev/a", "hub/b"}
+    assert [p[0] for p in reads.pending] == ["hub/b"]
+    s, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(resolver.query_display(s, q0, q1, mp))
+    assert panel.drawn["hub/b"] > 100
+    assert panel.spans["hub/b"][0] == (q0, q1)           # spliced over the window
+
+
+@pytest.mark.ui
+def test_a_prefetch_fill_refreshes_and_never_navigates(qapp):
+    """The app glue: a fill (MainWindow._flush_prefetch_redraw) asks ChartFeed.refresh()
+    — never reconcile(force=True), which is navigation (§22 I-13)."""
+    from ferrodac.ui import app as app_mod
+    calls = []
+    feed = types.SimpleNamespace(refresh=lambda: calls.append("refresh"),
+                                 reconcile=lambda force=False: calls.append(("rec", force)))
+    tc = types.SimpleNamespace(playing=False)
+    app = types.SimpleNamespace(chart_feed=feed, time_context=tc,
+                                _prefetch_redraw_pending=True)
+    app_mod.MainWindow._flush_prefetch_redraw(app)
+    assert calls == ["refresh"] and app._prefetch_redraw_pending is False
+    tc.playing = True
+    app_mod.MainWindow._flush_prefetch_redraw(app)
+    assert calls == ["refresh"]                          # playing: advance() draws

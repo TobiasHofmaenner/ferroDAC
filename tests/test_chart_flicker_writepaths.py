@@ -184,41 +184,65 @@ def test_zoom_result_for_a_view_already_left_blanks_the_current_view(rig):
     assert _drawn(panel, 150.5, 156) >= before, "data in view vanished on delivery"
 
 
+def _prefetch_fill(feed, tc):
+    """A prefetch chunk landed, through the REAL app glue: MainWindow.
+    _on_prefetch_filled coalesces into _flush_prefetch_redraw (150 ms later), which
+    hands the charts to ChartFeed."""
+    from ferrodac.ui import app as app_mod
+    app = types.SimpleNamespace(chart_feed=feed, time_context=tc,
+                                _prefetch_redraw_pending=True)
+    app_mod.MainWindow._flush_prefetch_redraw(app)
+
+
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "chart flicker: every prefetch fill schedules ChartFeed.reconcile(force=True) "
-    "(app._on_prefetch_filled -> _flush_prefetch_redraw, app.py:1182-1207), which "
-    "redraws the Timeline window [tc.window] over the whole curve: data a pan past the "
-    "window edge had brought in pops out again, at a time set by the hub load"))
 def test_prefetch_fill_redraw_removes_data_a_pan_brought_in(rig):
+    """Was: every prefetch fill scheduled ChartFeed.reconcile(force=True)
+    (app._on_prefetch_filled -> _flush_prefetch_redraw), which redrew the Timeline
+    window [tc.window] over the whole curve: data a pan past the window edge had
+    brought in popped out again, at a time set by the hub load. Fixed: a fill is not
+    navigation, ChartFeed.refresh() leaves a drawn curve alone (§22 I-13).
+
+    REWRITTEN for the fix: the repro modelled a fill as a direct
+    reconcile(force=True) — the old mechanism, and navigation now. It drives the
+    real app glue a fill runs instead and lands whatever that requested."""
     tc, panel, feed, reads, resolver, _ = rig
     _park(tc, feed, reads, resolver, 100.0, 200.0)
     feed.on_chart_zoom(panel, BASE + 80, BASE + 120)   # pan left past the window start
     _land(reads, resolver, reads.pending[-1])
     _require(_drawn(panel, 80, 99.9) > 0, "pan re-query drew nothing")
-    feed.reconcile(force=True)                         # a prefetch chunk landed
-    _land(reads, resolver, reads.pending[-1])
+    n0 = len(reads.pending)
+    _prefetch_fill(feed, tc)                           # a prefetch chunk landed
+    for req in reads.pending[n0:]:
+        _land(reads, resolver, req)
     assert _drawn(panel, 80, 99.9) > 0, "data before the window start popped out"
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "chart flicker: the prefetch-fill reconcile stamps a full-window request on the "
-    "same (panel, key) slot as the zoom, so an in-flight zoom result is dropped as "
-    "superseded and the zoomed view is repainted from the coarse whole-window "
-    "envelope (~1/10 of the points for a 10 % view) until the user moves again"))
 def test_prefetch_fill_redraw_drops_the_inflight_zoom_and_reverts_detail(rig):
+    """Was: the prefetch-fill reconcile stamped a full-window request on the same
+    (panel, key) slot as the zoom, so an in-flight zoom result was dropped as
+    superseded and the zoomed view was repainted from the coarse whole-window
+    envelope (~1/10 of the points for a 10 % view) until the user moved again.
+    Fixed: base and detail have separate slots, and a fill is not navigation
+    (§22 I-13).
+
+    REWRITTEN for the fix: the repro modelled a fill as a direct
+    reconcile(force=True) — the old mechanism, and navigation now. It drives the
+    real app glue a fill runs instead, lands the zoom, then whatever the fill
+    requested."""
     tc, panel, feed, reads, resolver, _ = rig
     _park(tc, feed, reads, resolver)
     feed.on_chart_zoom(panel, BASE + 140, BASE + 150)
     zoom = reads.pending[-1]
-    feed.reconcile(force=True)                         # a prefetch chunk landed meanwhile
-    full = reads.pending[-1]
-    series, t0, t1, mp, on_result = zoom
-    zx, _zy = resolver.query(series, t0, t1, mp)
-    want = int(np.isfinite(zx).sum())                  # what the zoom read returned
-    on_result((zx, _zy))                               # dropped: superseded
-    _land(reads, resolver, full)
+    n0 = len(reads.pending)
+    _prefetch_fill(feed, tc)                           # a prefetch chunk landed meanwhile
+    fill = reads.pending[n0:]
+    series, t0, t1, mp, _ = zoom
+    want = int(np.isfinite(resolver.query(series, t0, t1, mp)[0]).sum())
+    _require(want > 100, "the zoom read holds no detail")
+    _land(reads, resolver, zoom)                       # the zoom lands...
+    for req in fill:                                   # ...then the fill's draws
+        _land(reads, resolver, req)
     assert _drawn(panel, 140, 150) >= want // 2, "zoom detail reverted to the overview"
 
 

@@ -1180,12 +1180,13 @@ class MainWindow(QMainWindow):
                 f"Pin failed: {m}", 8000))
 
     def _on_prefetch_filled(self) -> None:
-        """A prefetched range landed (GUI thread) → re-read the now-fuller LOCAL tiers.
-        Hit back-to-back during a big backfill, so the redraws are COALESCED: while
-        PLAYING the chart is left to advance() (it draws the head area incrementally as
-        the head reaches each newly-cached slice) — a full-window reconcile per fill
-        here just saturates the GUI and stalls replay; while PARKED one reconcile is
-        scheduled per ~150 ms. The Timeline preview throttles itself (on_data_prefetched)."""
+        """A prefetched range landed (GUI thread) → let the charts pick up what the
+        now-fuller LOCAL tiers can complete. Hit back-to-back during a big backfill, so
+        it is COALESCED: while PLAYING the chart is left to advance() (it draws the head
+        area incrementally as the head reaches each newly-cached slice); otherwise one
+        ChartFeed.refresh() per ~150 ms. A fill is NOT navigation (§22 I-13): refresh()
+        redraws only curves whose window draw is missing, empty or failed, never a
+        drawn one. The Timeline preview throttles itself (on_data_prefetched)."""
         if self.reads is not None:
             self.reads.invalidate()             # local coverage grew
         tl = getattr(self, "_timeline_win", None)
@@ -1204,7 +1205,11 @@ class MainWindow(QMainWindow):
         self._prefetch_redraw_pending = False
         tc = self.time_context
         if self.chart_feed is not None and not (tc is not None and tc.playing):
-            self.chart_feed.reconcile(force=True)
+            # NOT reconcile(force=True): that is navigation, and redrawing every chart
+            # over tc.window on each fill replaced zoom detail, dropped data a pan had
+            # drawn outside the window and cancelled zoom re-queries in flight — curves
+            # popping in and out at the hub's pace (v1.4.0 report, §22 I-13)
+            self.chart_feed.refresh()
 
     def _on_hub_link(self, state: str, detail: str) -> None:
         """Recolour the Cloud button from the ACTUAL gRPC link state, so it reflects
