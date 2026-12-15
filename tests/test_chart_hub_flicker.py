@@ -376,10 +376,14 @@ class _Rig:
         # ChartFeed.on_chart_zoom (app.py:339)
         p.on_zoom = lambda a, b, p=p: self.feed.on_chart_zoom(p, a, b)
 
+        # as app.py wires it: the backfill follows the charts' base spans and reads
+        # the routed sources (both keys are on the chart)
         self.prefetcher = PlaybackPrefetcher(
             resolver=self.resolver, hub=self.hub, cache=self.cache, tc=self.tc,
             sources_fn=lambda: list(KEYS), deliver=lambda fn: self.frames.after(1, fn),
-            on_filled=app._on_prefetch_filled, now_fn=lambda: NOW)
+            on_filled=app._on_prefetch_filled, now_fn=lambda: NOW,
+            spans_fn=lambda: self.feed.prefetch_spans,
+            display_sources_fn=lambda: list(KEYS))
         self.prefetch_on = False
         self.prefetch_passes = 0
         self.pass_every = pass_every

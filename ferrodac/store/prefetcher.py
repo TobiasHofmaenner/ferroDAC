@@ -8,8 +8,13 @@ head, so replay never blocks the GUI and never silently skips hub data (DESIGN
     runs first and unbudgeted (whether parked or playing, so play starts at once);
     PHASE 2 backfills the visible window BEHIND the head for the display, chunked
     NEAREST-HEAD-FIRST and bounded to a per-pass budget so the pass returns and the
-    next one re-targets a moved head. Both fetch only the hub-covered-but-not-yet-
-    local sub-ranges (`subtract(intersect(hub_cov, target), local_cov)`).
+    next one re-targets a moved head; then what the parked charts show beyond it
+    (their base spans: the window and the view with margins, `spans_fn`, DESIGN §22
+    I-15), so a pan past the window edge is served locally. Phase 2 reads only the
+    sources routed somewhere (`display_sources_fn`), keeps what the charts show
+    PROTECTED from eviction and stops before the cache is full, so a window bigger
+    than the cache settles instead of thrashing. Both fetch only the hub-covered-
+    but-not-yet-local sub-ranges (`subtract(intersect(hub_cov, target), local_cov)`).
   * It publishes a WATERMARK = the nearest still-unfilled hub gap after the head
     (min over the played sources). `tick_play` gates on it: the head HOLDS at the
     watermark ("buffering…") rather than silently slowing — replay speed stays
@@ -29,6 +34,7 @@ from __future__ import annotations
 import logging
 import threading
 import time as _time
+from collections.abc import Callable, Iterable
 
 import numpy as np
 
@@ -43,12 +49,18 @@ class PlaybackPrefetcher:
     def __init__(self, *, resolver, hub, cache, tc, sources_fn, store=None,
                  deliver=None, on_filled=None, now_fn=_time.time,
                  buffer_realtime_s: float = 3.0, chunk_s: float = 60.0,
-                 per_pass: int = 32):
+                 per_pass: int = 32, spans_fn: Callable[[], Iterable] | None = None,
+                 display_sources_fn: Callable[[], Iterable] | None = None):
         self.resolver = resolver          # local coverage (local_only) + tier host
         self.hub = hub                    # HubReadTier: coverage + read_raw[_trace]
         self.cache = cache                # PrefetchCache to fill
         self.tc = tc                      # TimeContext (window/head/playing/nav)
         self.sources_fn = sources_fn      # () -> [source keys] on screen / replayed
+        # () -> [(a, b)]: what the parked charts show (ChartFeed.prefetch_spans) and
+        # () -> [keys] the phase-2 backfill reads (Dashboard.routed_source_keys);
+        # None = the window only / every source (as before)
+        self.spans_fn = spans_fn
+        self.display_sources_fn = display_sources_fn
         self.store = store                # local ZarrStore (Phase 3 pin), optional
         self._deliver = deliver or (lambda fn: fn())
         self._on_filled = on_filled or (lambda: None)
@@ -138,18 +150,42 @@ class PlaybackPrefetcher:
         if filled:
             self._deliver(self._on_filled)    # runway landed → redraw near the head
         # PHASE 2 — the DISPLAY: backfill the visible window BEHIND the head, nearest-
-        # head first, within a bounded budget so the pass returns promptly and the
-        # NEXT pass re-targets a moved head (during play the runway must track it).
+        # head first, then what the parked charts show beyond it (§22 I-15), within a
+        # bounded budget so the pass returns promptly and the NEXT pass re-targets a
+        # moved head (during play the runway must track it). Only the sources routed
+        # somewhere; what the charts show is protected from eviction, and the backfill
+        # stops before the cache is full (it never evicts by itself: no thrash).
+        window = [(lo, head)]
+        extra = _subtract(self._spec_spans(now), window)
+        self.cache.set_protect(window + extra + [(head, front)])
+        if self.cache.full():
+            self.cache.evict_unprotected()       # e.g. a window no chart shows any more
+        shown = sources if self.display_sources_fn is None \
+            else list(self.display_sources_fn() or [])
         budget = [self._per_pass]
         back = False
-        for src in sources:
-            if self.tc.nav != nav or budget[0] <= 0:
-                break
-            back |= self._fill(src, hub_covs[src], head, [(lo, head)], nav, budget)
+        for target in (window, extra):
+            for src in (shown if target else ()):
+                if self.tc.nav != nav or budget[0] <= 0 or self.cache.full():
+                    break
+                cov = hub_covs.get(src)
+                if cov is None:
+                    cov = hub_covs[src] = self._hub_cov(src)
+                back |= self._fill(src, cov, head, target, nav, budget)
         if back:
             self._deliver(self._on_filled)    # debounced: one redraw per backfill pass
             if budget[0] <= 0:                # backfill hit the budget → more to do:
                 self._worker.wake()           # continue now, don't wait the heartbeat
+
+    def _spec_spans(self, now) -> list:
+        """The parked charts' base spans (spans_fn), never past now; [] without one."""
+        if self.spans_fn is None:
+            return []
+        try:
+            spans: list = list(self.spans_fn() or [])
+        except Exception:                             # noqa: BLE001 — the window only
+            return []
+        return [(float(a), min(float(b), now)) for a, b in spans if min(b, now) > a]
 
     def _hub_cov(self, src) -> list:
         try:
@@ -168,6 +204,8 @@ class PlaybackPrefetcher:
         for a, b in self._chunks_near(need, head):
             if self.tc.nav != nav or (budget is not None and budget[0] <= 0):
                 break
+            if budget is not None and self.cache.full():
+                break                                 # the backfill stops before the cap
             did = self._fetch_chunk(src, dtype, a, b) or did
             if budget is not None:
                 budget[0] -= 1

@@ -241,6 +241,89 @@ def test_a_non_hub_source_does_not_pin_a_hub_backed_one():
     assert wm is not None and wm > 500.0                 # gated by hub/a's runway, not pinned
 
 
+# -- the backfill follows the display spec (DESIGN §22 I-15, 2026-12-15) -----------
+class _CountingHub(_FakeHub):
+    """_FakeHub over two sources that counts its reads per source."""
+
+    def __init__(self):
+        self.reads: dict = {}
+
+    def read_raw(self, s, t0, t1):
+        self.reads[s] = self.reads.get(s, 0) + 1
+        return super().read_raw(s, t0, t1)
+
+
+def _spec_wired(head, spans=(), shown=None, cache=None, width=10.0):
+    cache = cache if cache is not None else PrefetchCache()
+    resolver = Resolver([])
+    resolver.set_prefetch(cache)
+    hub = _CountingHub()
+    resolver.set_remote(hub)
+    pf = PlaybackPrefetcher(resolver=resolver, hub=hub, cache=cache,
+                            tc=_fake_tc(head, width=width), sources_fn=lambda: ["s", "u"],
+                            now_fn=lambda: 1000.0, chunk_s=10.0, per_pass=64,
+                            spans_fn=lambda: spans,
+                            display_sources_fn=None if shown is None else (lambda: shown))
+    return pf, cache, hub
+
+
+def test_the_backfill_follows_what_the_parked_charts_show():
+    """The parked charts' base spans (the window and the view with margins,
+    ChartFeed.prefetch_spans) are backfilled too — after the window itself — so a pan
+    past the window edge reads locally; nothing past now."""
+    pf, cache, _hub = _spec_wired(500.0, spans=[(300.0, 520.0), (900.0, 1200.0)])
+    pf._pass()
+    cov = cache.coverage("s")
+    assert cov[0][0] <= 300.0 and any(a <= 490.0 and b >= 520.0 for a, b in cov)
+    assert any(a <= 900.0 for a, b in cov) and max(b for _a, b in cov) <= 1000.0
+
+
+def test_the_backfill_reads_only_the_routed_sources():
+    """Phase 2 reads only the sources routed somewhere (a display or a processor);
+    the play runway (phase 1, the gate) still covers every source."""
+    pf, cache, hub = _spec_wired(500.0, shown=["s"])
+    pf._pass()
+    lo_s = min(a for a, _b in cache.coverage("s"))
+    lo_u = min(a for a, _b in cache.coverage("u"))
+    assert lo_s <= 490.0                                 # the window: backfilled
+    assert lo_u >= 500.0                                 # the runway only
+
+
+def test_a_window_bigger_than_the_cache_settles_instead_of_thrashing():
+    """The backfill stops before the cache is full: a window that does not fit is
+    filled up to the cap once, and later passes neither evict nor refetch (they used
+    to trim around the head and fetch the evicted chunks again, every pass)."""
+    cache = PrefetchCache(max_bytes=8000, keep_s=1800.0)  # ~500 samples (t, v: 16 B)
+    pf, cache, hub = _spec_wired(500.0, cache=cache, width=400.0)
+    for _ in range(4):
+        pf._pass()
+    n = dict(hub.reads)
+    assert cache.full() and cache._bytes <= cache._max
+    for _ in range(4):
+        pf._pass()
+    assert hub.reads == n                                # settled: no refetch
+
+
+def test_eviction_keeps_what_the_charts_show_first():
+    """Over the cap, data outside the protected spans (what the charts show, the
+    runway) and the focus neighbourhood goes first; a full cache of a window no
+    chart shows any more is dropped so the new one can fill."""
+    c = PrefetchCache(max_bytes=3000, keep_s=60.0)        # 3 × 60 samples fit, 4 do not
+    for base in (0.0, 1000.0, 2000.0):
+        t = np.arange(base, base + 60, 1.0)
+        c.add_scalar("s", t, t, base, base + 60)
+    c.set_focus(2000.0)
+    c.set_protect([(1000.0, 1060.0)])
+    t = np.arange(2060.0, 2120.0, 1.0)
+    c.add_scalar("s", t, t, 2060.0, 2120.0)              # over the cap
+    assert len(c.read_raw("s", 0.0, 60.0)[0]) == 0       # unprotected, far: dropped
+    assert len(c.read_raw("s", 1000.0, 1060.0)[0]) > 0   # protected: kept
+    c.set_protect([(2000.0, 2120.0)])                    # navigated: [1000, 1060] unshown
+    c.evict_unprotected()
+    assert len(c.read_raw("s", 1000.0, 1060.0)[0]) == 0
+    assert len(c.read_raw("s", 2000.0, 2120.0)[0]) > 0
+
+
 def test_pin_only_fetches_what_the_store_lacks_no_duplication(tmp_path):
     """Pin must subtract the durable coverage (idempotent, no boundary dup) — else
     an overlap duplicates every sample in the permanent record."""

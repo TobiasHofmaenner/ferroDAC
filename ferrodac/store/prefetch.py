@@ -11,7 +11,11 @@ socket — no new plumbing, the resolver's existing tier split does the work.
 It advertises the RANGES it has FETCHED as its coverage (not merely where samples
 landed), so the resolver never re-asks the hub for a range already pulled — a
 fetched-but-empty span is "covered" and reads back empty. RAM-bounded: when over
-a byte cap it trims the data farthest from a focus time (the play head).
+a byte cap it first drops what lies outside the PROTECTED spans (what the charts
+show and the play runway, set by the prefetcher each pass, DESIGN §22 I-15) and
+the focus neighbourhood, then trims the data farthest from a focus time (the play
+head). `full()` tells the prefetcher to stop backfilling before the cap, so a
+window bigger than the cache settles instead of being evicted and refetched.
 
 Thread-safe (DESIGN §21.2): the prefetcher worker writes while resolver reads run
 on the GUI thread and on worker threads. Qt-free.
@@ -40,6 +44,7 @@ class PrefetchCache:
         self._dt: dict = {}                 # source -> "scalar" | "trace"
         self._bytes = 0
         self._focus: "float | None" = None
+        self._protect: list = []            # spans eviction keeps first (merged)
 
     # -- tier protocol (same shape as RamTier / ZarrStore) -------------------
     def has(self, series) -> bool:
@@ -117,6 +122,27 @@ class PrefetchCache:
         with self._lock:
             self._focus = float(t)
 
+    def set_protect(self, spans) -> None:
+        """The spans eviction keeps first: what the charts show (their base spans)
+        and the play runway — data outside them and the focus neighbourhood goes
+        before any of it."""
+        with self._lock:
+            self._protect = _merge([(float(a), float(b)) for a, b in spans])
+
+    def full(self, frac: float = 0.9) -> bool:
+        """Holding at least `frac` of the byte cap: the prefetcher's backfill stops
+        here, so it never pushes the cache into eviction itself."""
+        with self._lock:
+            return self._bytes >= frac * self._max
+
+    def evict_unprotected(self) -> None:
+        """Drop everything outside the protected spans and the focus neighbourhood
+        (the prefetcher, when the cache is full of data no chart shows any more)."""
+        with self._lock:
+            if self._protect and self._focus is not None:
+                self._keep_only_locked(self._protect + [(self._focus - self._keep,
+                                                         self._focus + self._keep)])
+
     def clear(self) -> None:
         with self._lock:
             self._sc.clear()
@@ -144,20 +170,30 @@ class PrefetchCache:
     def _evict_locked(self) -> None:
         if self._bytes <= self._max or self._focus is None:
             return
+        if self._protect:                                # unprotected data goes first
+            self._keep_only_locked(self._protect + [(self._focus - self._keep,
+                                                     self._focus + self._keep)])
         keep = self._keep
         while self._bytes > self._max and keep >= 30.0:  # shrink the kept window
             self._trim_locked(self._focus - keep, self._focus + keep)
             keep *= 0.5
 
     def _trim_locked(self, lo, hi) -> None:
-        win = [(lo, hi)]
+        self._keep_only_locked([(lo, hi)])
+
+    def _keep_only_locked(self, spans) -> None:
+        """Keep only the data (and fetched coverage) inside ``spans``."""
+        win = _merge(list(spans))
         for s in list(self._sc):
             t, v = self._sc[s]
-            m = (t >= lo) & (t <= hi)
+            m = np.zeros(len(t), dtype=bool)
+            for lo, hi in win:
+                m |= (t >= lo) & (t <= hi)
             self._sc[s] = (t[m], v[m])
             self._cov[s] = _intersect(self._cov.get(s, ()), win)
         for s in list(self._tr):
             self._tr[s] = [(bt, by, bx) for (bt, by, bx) in self._tr[s]
-                           if len(bt) and bt[-1] >= lo and bt[0] <= hi]
+                           if len(bt) and any(bt[-1] >= lo and bt[0] <= hi
+                                              for lo, hi in win)]
             self._cov[s] = _intersect(self._cov.get(s, ()), win)
         self._recount_locked()
