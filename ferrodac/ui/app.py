@@ -444,6 +444,7 @@ class MainWindow(QMainWindow):
         #                                    .bak after a clean load, quarantine, fsync)
         self._tags_save_warned = False     # a failed save logs once per session
         self._tags_problem = None          # the load problem reported to the user
+        self._lab_notice = ""              # the remembered Lab was not opened: said once
         self._tag_save_timer = QTimer(self)
         self._tag_save_timer.setSingleShot(True)
         self._tag_save_timer.setInterval(1000)
@@ -618,6 +619,8 @@ class MainWindow(QMainWindow):
             # the clock starts LIVE (sessions do not persist it): a finished campaign
             # as the last-active project lands on its data instead (DESIGN §8.3)
             self._land_on_campaign(self._project_mgr.active)
+        if self._lab_notice:                    # queued AFTER the session restore, so
+            QTimer.singleShot(0, self._show_lab_notice)   # its "Loaded …" is not last
 
     def _build_menus(self):
         filemenu = self.menuBar().addMenu("&File")
@@ -1597,6 +1600,7 @@ class MainWindow(QMainWindow):
         self._project_mgr.ensure_default(
             default_dir=os.path.join(self._app_dir(), "projects", "Default"),
             legacy_root=os.path.join(self._app_dir(), "projects"))
+        self._say_lab_not_restored()
         # hub projects sync through this manager (opt-in; the hub is authoritative)
         self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed,
                               keep_offline=self._keep_offline_copy)
@@ -1627,6 +1631,28 @@ class MainWindow(QMainWindow):
         self._setup_samples()
         self._load_tag_view()
         self._update_project_title()
+
+    def _say_lab_not_restored(self) -> None:
+        """Startup: the last open project was the Lab (a 1.4.0 bench could open it;
+        this version never does). Log it and say in the status bar where the app
+        landed and where the Lab's folder is kept, so the runs and layouts saved
+        in it do not look lost (``_lab_notice`` keeps the sentence; ``__init__``
+        shows it once the session is restored)."""
+        mgr = self._project_mgr
+        if not mgr.take_lab_was_active():
+            return
+        held = mgr.reserved_projects()
+        where = f" Its folder is kept at {held[0].path}." if held else ""
+        cur = mgr.active
+        self._lab_notice = (f"The last open project was the Lab, which needs a newer "
+                            f"ferroDAC; opened “{cur.name if cur else '?'}” "
+                            f"instead.{where}")
+        logging.getLogger("ferrodac").warning("%s", self._lab_notice)
+
+    def _show_lab_notice(self) -> None:
+        """The startup's Lab notice in the status bar (20 s), once the window has
+        restored its session (queued from ``__init__``)."""
+        self.statusBar().showMessage(self._lab_notice, 20000)
 
     def _active_project_id(self) -> str:
         mgr = getattr(self, "_project_mgr", None)

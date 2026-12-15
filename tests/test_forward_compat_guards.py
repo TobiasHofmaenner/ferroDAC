@@ -6,10 +6,12 @@ today's shared channels stays out of this version's hands.
   published or synced: not from the navigator, the offline cache list, the startup
   restore, the pending landing after a connect, nor the local API. Its record and
   cache folder are kept exactly as today.
-* Campaign events — tags of kind ``campaign-event`` — are read-only (no edit, drag,
-  relabel, re-file or delete from any UI path, API verb, procedure or device tag
-  sink) and never shown (Events, chart tag lines, tag search/filters, tag.list,
-  tags.csv), yet kept in the catalog exactly as received.
+* Campaign events — SYSTEM tags of kind ``campaign-event`` — are read-only (no
+  edit, drag, relabel, re-file or delete from any UI path, API verb, procedure or
+  device tag sink) and never shown (Events, chart tag lines, tag search/filters,
+  tag.list, tags.csv), yet kept in the catalog exactly as received; a peer's
+  tombstone of one is never re-sent at connect. A user's own tag of that free-text
+  kind stays ordinary; no new tag takes the kind.
 
 The behavioural tests use the literal id and kind (not core.reserved), so each one
 fails on a build without the guards for the behaviour itself.
@@ -109,8 +111,23 @@ def test_reserved_names_are_their_own_predicates_and_is_safe_id_is_unchanged():
     assert not is_reserved_project_id(None) and not is_reserved_project_id("")
     assert is_safe_id(LAB)                         # the hub's rule stays as it is
     assert is_reserved_tag_kind(EV) and not is_reserved_tag_kind("campaign")
-    assert is_reserved_tag({"kind": EV}) and is_reserved_tag(_event())
+    assert is_reserved_tag({"kind": EV, "origin_kind": "system"})
+    assert is_reserved_tag(_event())
     assert not is_reserved_tag(Marker("x", T, kind="tag"))
+
+
+def test_a_campaign_event_is_the_kind_written_as_a_system_tag_not_the_kind_alone():
+    """Tag kinds are free text: a user may have typed "campaign-event" before 1.4.1.
+    Only the SYSTEM tag a newer ferroDAC writes is a campaign event."""
+    from ferrodac.core.reserved import is_reserved_tag
+    from ferrodac.core.tag import ORIGIN_SYSTEM, Marker
+    for origin in ("user", "device", "procedure", "processor"):
+        assert not is_reserved_tag(Marker("u", T, kind=EV, origin_kind=origin))
+        assert not is_reserved_tag({"kind": EV, "origin_kind": origin})
+    assert not is_reserved_tag({"kind": EV})          # a dict without an origin: a user's
+    assert is_reserved_tag(Marker("s", T, kind=EV, origin_kind=ORIGIN_SYSTEM))
+    from ferrodac.core.reserved import RESERVED_TAG_ORIGIN
+    assert RESERVED_TAG_ORIGIN == ORIGIN_SYSTEM       # the stdlib-only spelling holds
 
 
 # -- (a) the Lab: the project manager ---------------------------------------------
@@ -211,6 +228,45 @@ def test_a_lab_clone_at_the_default_path_gets_the_default_beside_it(tmp_path):
     assert p is not None and p.id != LAB
     assert os.path.normcase(p.path) != os.path.normcase(str(default))
     assert _snapshot_dir(str(default)) == before
+
+
+def test_a_cached_lab_and_a_lab_clone_at_the_default_path_still_give_a_default(
+        tmp_path):
+    """A 1.4.0 bench cloned the Lab to the default path and has the Lab in its hub
+    cache, and nothing else: the clone is no share leftover (the Lab is never
+    listed), so a Default is made beside it — startup never ends with no project."""
+    from ferrodac.core.projects import ProjectManager
+    default = tmp_path / "projects" / "Default"
+    _lab_clone(default)
+    reg, cache = str(tmp_path / "projects.json"), str(tmp_path / "hub_cache")
+    ProjectManager(reg, hub_cache_dir=cache).apply_hub_record(_lab_rec())
+    before = _snapshot_dir(str(default))
+    mgr = ProjectManager(reg, hub_cache_dir=cache)    # the restart
+    p = mgr.ensure_default(default_dir=str(default))
+    assert p is not None and p.id != LAB and p.name == "Default"
+    assert os.path.normcase(p.path) != os.path.normcase(str(default))
+    assert [x.id for x in mgr.projects()] == [p.id]
+    assert [x.id for x in mgr.reserved_projects()] == [LAB]
+    assert _snapshot_dir(str(default)) == before
+
+
+def test_a_remembered_lab_is_reported_once_and_the_registry_is_left_as_it_is(
+        tmp_path):
+    from ferrodac.core.projects import ProjectManager
+    mgr = _mgr(tmp_path)
+    assert mgr.take_lab_was_active() is False         # an ordinary start: nothing to say
+    mgr.apply_hub_record(_lab_rec())
+    reg = tmp_path / "projects.json"
+    data = json.loads(reg.read_text(encoding="utf-8"))
+    data["active"] = LAB
+    reg.write_text(json.dumps(data), encoding="utf-8")
+    raw = reg.read_bytes()
+    again = ProjectManager(str(reg), hub_cache_dir=str(tmp_path / "hub_cache"))
+    again.ensure_default(default_dir=str(tmp_path / "projects" / "Default"))
+    assert again.active.id != LAB
+    assert again.take_lab_was_active() is True
+    assert again.take_lab_was_active() is False       # said once per start
+    assert reg.read_bytes() == raw                    # a rollback to 1.4.0 finds it as it was
 
 
 # -- (a) the Lab: the app ----------------------------------------------------------
@@ -548,3 +604,203 @@ def test_a_campaign_event_is_never_published_as_a_change_but_kept_in_tags_json(
     w.close()
     w2 = make_window(app_dir=app_dir)
     assert marker_to_dict(w2.dashboard.markers.raw(ev.id)) == marker_to_dict(_event())
+
+
+# -- review round: the Lab's folder is never hidden from the user -----------------
+@pytest.mark.ui
+def test_the_lab_row_and_a_remembered_lab_say_where_its_folder_is_kept(
+        qapp, make_window, tmp_path):
+    """A 1.4.0 bench could open the Lab and save runs and layouts in its folder.
+    On 1.4.1 that work must not look lost: the Lab row's tooltip names the folder,
+    and a start that would have restored the Lab says where it landed instead."""
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.hub._on_project_gui(_lab_rec())
+    folder = w._project_mgr.hub_copy(LAB).path
+    it = _row(w, LAB)
+    assert it is not None and folder in it.toolTip(0)
+    assert getattr(w, "_lab_notice", "") == ""        # nothing to say on this start
+    w.close()
+    reg = app_dir / "projects.json"
+    data = json.loads(reg.read_text(encoding="utf-8"))
+    data["active"] = LAB
+    reg.write_text(json.dumps(data), encoding="utf-8")
+    w2 = make_window(app_dir=app_dir)
+    landed = w2._project_mgr.active
+    assert landed is not None and landed.id != LAB
+    note = getattr(w2, "_lab_notice", "")
+    assert "newer ferroDAC" in note and folder in note and landed.name in note
+    assert _pump(qapp, lambda: w2.statusBar().currentMessage() == note, timeout=1.0)
+
+
+# -- review round: the hub glue's notices about the Lab ----------------------------
+@pytest.mark.ui
+def test_hub_notices_name_the_lab_as_the_lab_and_offer_no_remove(qapp, make_window):
+    w = make_window()
+    said = []
+    w.hub.notice.connect(said.append)
+    w.hub._on_project_gui(_lab_rec(version=2))
+    mgr = w._project_mgr
+    copy = mgr.hub_copy(LAB)
+    # the hub's newer version replaced edits a 1.4.0 session made here offline
+    w.hub._say_replaced(copy, ["name"], True, "")
+    assert said and LAB_NAME not in said[-1]
+    assert "Lab (needs a newer ferroDAC)" in said[-1] and copy.path in said[-1]
+    # a 1.4.0 colleague deletes the Lab on the hub; this copy holds offline edits
+    with open(os.path.join(os.path.dirname(copy.path), LAB + ".offline"), "w",
+              encoding="utf-8") as fh:
+        json.dump({"base": 2}, fh)
+    w.hub._on_project_gui({"id": LAB, "version": 3, "deleted": True})
+    assert mgr.hub_copy(LAB) is copy                  # kept, as today
+    assert "Lab (needs a newer ferroDAC)" in said[-1] and copy.path in said[-1]
+    assert "Remove" not in said[-1] and LAB_NAME not in said[-1]
+
+
+# -- review round: the connect-time push and the refusal notices -------------------
+@pytest.mark.ui
+def test_the_connect_time_push_never_resends_a_campaign_event_tombstone(
+        qapp, make_window, monkeypatch):
+    """The deployed hub's DeleteTag tombstones over ANY version (it bumps past the
+    stored one), so a peer's campaign-event tombstone re-sent from here would delete
+    the copy a newer bench re-asserted. Live copies (and every other tag, its
+    tombstones included) still go up unchanged."""
+    import ferrodac.net as net
+    from ferrodac.core.tag import Marker
+    from ferrodac.net import docs, projects, samples, tags
+    sent = []
+
+    class _Fake:
+        def __init__(self, *a, **k):
+            pass
+
+        def start(self):
+            pass
+
+        def publish(self, rec, resync=False):
+            sent.append((rec.id, bool(getattr(rec, "deleted", False)), resync))
+
+        def request_stop(self):
+            pass
+
+        def join_worker(self, _timeout):
+            return True
+
+    for mod, name in ((tags, "HubTagSync"), (samples, "HubSampleSync"),
+                      (projects, "HubProjectSync"), (docs, "HubDocSync")):
+        monkeypatch.setattr(mod, name, _Fake)
+    monkeypatch.setattr(net, "GRPC_AVAILABLE", False)
+    w = make_window()
+    mm = w.dashboard.markers
+    live = _event("e1" * 32)
+    mm.upsert(live)
+    # a 1.4.0 bench deleted one: the hub's tombstone keeps t/kind/label, no origin
+    mm.upsert(Marker("e2" * 32, T, kind=EV, label="campaign close", version=2,
+                     deleted=True))
+    plain = mm.add(T, "plain")
+    gone = mm.add(T, "gone")
+    mm.remove(gone)
+    try:
+        w.hub.connect_to_hub("127.0.0.1:1", False, False)
+        tag_ids = {i for i, _d, _r in sent}
+        assert live.id in tag_ids and plain in tag_ids and gone in tag_ids
+        assert "e2" * 32 not in tag_ids
+    finally:
+        w.hub.disconnect()
+
+
+@pytest.mark.ui
+def test_a_refusal_about_a_campaign_event_is_logged_never_shown(qapp, make_window):
+    w = make_window()
+    mm = w.dashboard.markers
+    ev = _event()
+    mm.upsert(ev)
+    shown = []
+    w.hub.records_refused.connect(shown.append)
+    w.hub._on_record_refused_gui(f"tag:{ev.id}:v1:conflict",
+                                 "Your edit to the tag “campaign open” collided …")
+    plain = mm.add(T, "plain")
+    w.hub._on_record_refused_gui(f"tag:{plain}:v1:conflict",
+                                 "Your edit to the tag “plain” collided …")
+    w.hub._flush_refusals()
+    assert shown == ["Your edit to the tag “plain” collided …"]
+
+
+# -- review round: the app's own export (toolbar, recording auto-export) -----------
+@pytest.mark.ui
+def test_the_apps_own_export_never_writes_a_campaign_event_to_tags_csv(
+        qapp, make_window, tmp_path):
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui.workspace import SourcePort
+    w = make_window()
+    if getattr(w, "resolver", None) is None or w._tasks is None:
+        pytest.skip("no resolver/task runner in this build")
+    w.dashboard._sources["dev/x"] = SourcePort("dev/x", "X", "float", "V", "Dev",
+                                               "device")
+    w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
+    mm = w.dashboard.markers
+    mm.add(1004.0, "plain tag")
+    mm.upsert(_event(t=1006.0, label="campaign open"))
+    dest = str(tmp_path / "bundle")
+    done = []
+    task = w._export_task(dest, w.dashboard.export_sources(), 1000.0, 1010.0,
+                          title="test export", on_ok=done.append,
+                          on_fail=done.append)
+    assert task is not None
+    assert _pump(qapp, lambda: bool(done), timeout=15.0)
+    assert isinstance(done[0], dict), done
+    with open(os.path.join(dest, "tags.csv"), encoding="utf-8-sig") as fh:
+        text = fh.read()
+    assert "plain tag" in text and "campaign open" not in text and EV not in text
+
+
+# -- review round: a user's own tag of the free-text kind stays ordinary -----------
+@pytest.mark.ui
+def test_a_users_own_tag_of_the_free_text_kind_stays_shown_and_editable(
+        qapp, control_surface):
+    from qtpy.QtWidgets import QDialog
+    from ferrodac.core.tag import Marker
+    from ferrodac.ui.docks import _MarkerDialog
+    w, s = control_surface
+    mm = w.dashboard.markers
+    mine = Marker("u1" * 16, T, kind=EV, label="my milestone", origin_kind="user",
+                  projects=[w._project_mgr.active.id], version=1)
+    mm.upsert(mine)                                   # a 1.4.0 user typed the kind
+    assert mm.get(mine.id) is mine and mine.id in [m.id for m in mm.all()]
+    assert not mm.is_read_only(mine.id)
+    assert mine.id in [d["id"] for d in mm.to_list(include_unparsed=False,
+                                                   include_reserved=False)]
+    assert mine.id in [d["id"] for d in s.dispatch("tag.list", {"kind": EV},
+                                                   scope="read")]
+    # editable, keeping its kind: the model, the verb and the dialog
+    mm.update(mine.id, label="renamed", kind=EV)
+    s.dispatch("tag.update", {"id": mine.id, "comment": "noted"}, scope="admin",
+               confirm=True)
+    assert (mm.get(mine.id).label, mm.get(mine.id).comment) == ("renamed", "noted")
+    dlg = _MarkerDialog("renamed", "", kind=EV)
+    try:
+        dlg.accept()
+        assert dlg.result() == QDialog.DialogCode.Accepted and dlg.refusal() == ""
+    finally:
+        dlg.deleteLater()
+    # … but nothing new takes the kind: not a new tag, not another tag's type
+    plain = mm.add(T, "plain")
+    with pytest.raises(ValueError, match="newer ferroDAC"):
+        mm.update(plain, kind=EV)
+    with pytest.raises(ValueError, match="newer ferroDAC"):
+        mm.add(T, "new", kind=EV)
+    mm.remove(mine.id)                                # and the user may delete it
+    assert mm.get(mine.id) is None and mm.raw(mine.id).deleted
+
+
+# -- review round: a device tag is never filed under the Lab -----------------------
+@pytest.mark.ui
+def test_the_device_tag_sink_never_files_a_tag_under_the_lab(qapp):
+    from ferrodac.core.markers import MarkerModel
+    from ferrodac.core.tag import Marker
+    mm = MarkerModel()
+    assert mm.upsert_local(Marker("d1", T, kind="alarm", origin_kind="device",
+                                  projects=[LAB])) is False
+    assert mm.upsert_local(Marker("d2", T, kind="alarm", origin_kind="device",
+                                  refs=[f"project:{LAB}"])) is False
+    assert mm.raw("d1") is None and mm.raw("d2") is None
+    assert mm.upsert_local(Marker("d3", T, kind="alarm", origin_kind="device")) is True

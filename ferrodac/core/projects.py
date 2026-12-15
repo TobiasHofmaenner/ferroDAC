@@ -805,6 +805,8 @@ class ProjectManager:
         self._gone_active = None         # the active project that just left the workspace
         #                                  (take_gone_active): the app saves its session
         #                                  into its (kept) folder and lands elsewhere
+        self._lab_was_active = False     # the registry remembered the Lab as active
+        #                                  (take_lab_was_active): never restored, said
         self._load_registry()
 
     # -- registry (the tracked-folder list) ----------------------------------
@@ -829,8 +831,10 @@ class ProjectManager:
         self._adopt_hub_cache()                      # hub projects cached here: offline
         known = set(self._by_id) | set(self._hub_by_id)
         # the Lab is never restored as the active project (a 1.4.0 bench could open
-        # it), nor awaited: the app lands on a project of its own instead
+        # it), nor awaited: the app lands on a project of its own instead, and says so
+        # (take_lab_was_active) — work saved in the Lab's folder must not look lost
         lab = is_reserved_project_id(active)
+        self._lab_was_active = lab
         self._active = active if (active in known and not lab) else ""
         # A persisted-active id we can't resolve yet (a hub project not synced at cold start)
         # is REMEMBERED, not discarded — so once the hub delivers it the app can land on it.
@@ -1205,3 +1209,13 @@ class ProjectManager:
             # remembered pending (hub) active id survives to be restored once the hub syncs.
             self._active = self.projects()[0].id
         return self.active
+
+    def take_lab_was_active(self) -> bool:
+        """Whether the registry remembered the Lab as the active project (a 1.4.0
+        bench could open it) — never restored on this version — and forget it: the
+        app says where it landed instead and where the Lab's folder is kept
+        (``reserved_projects``). The registry itself is not rewritten for it (a
+        rollback to 1.4.0 opens the Lab as before), so this is said at every start
+        until another project is opened."""
+        was, self._lab_was_active = self._lab_was_active, False
+        return was

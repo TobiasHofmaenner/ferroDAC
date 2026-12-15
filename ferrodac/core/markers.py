@@ -10,11 +10,13 @@ that merges last-write-wins by version, tombstones deletes, and signals charts /
 the event log to re-render. Class names stay `Marker`/`MarkerModel` (no churn for
 the many UI call sites); `Tag`/`TagStore` are the §7.3 aliases.
 
-**Campaign events** (kind ``campaign-event``, ``core.reserved``) belong to a newer
-ferroDAC: the model keeps them in the catalog exactly as received (``upsert``,
-``from_list``/``to_list``, ``snapshot``, ``raw``) but every query the views,
-exports and edit paths use leaves them out (``all``/``visible``/``get``/
-``of_kind``), and every local change to one raises ``ReadOnlyTagError``.
+**Campaign events** (SYSTEM tags of kind ``campaign-event``, ``core.reserved``)
+belong to a newer ferroDAC: the model keeps them in the catalog exactly as received
+(``upsert``, ``from_list``/``to_list``, ``snapshot``, ``raw``) but every query the
+views, exports and edit paths use leaves them out (``all``/``visible``/``get``/
+``of_kind``), and every local change to one raises ``ReadOnlyTagError``. The kind
+itself is refused for new local writes (``add``, ``upsert_local``, a change of a
+tag's kind to it); a pre-1.4.1 user tag of that free-text kind stays ordinary.
 """
 
 from __future__ import annotations
@@ -205,12 +207,14 @@ class MarkerModel(QObject):
 
     def update(self, mid: str, **fields) -> None:
         """Edit tag ``mid``'s fields. Refused (``ReadOnlyTagError``) for a campaign
-        event, and for a change of kind TO ``campaign-event``: the tag would leave
-        every view here and read as a forged event on a newer bench."""
+        event, and for a change of kind TO ``campaign-event``: the type is reserved
+        for a newer ferroDAC's events. A tag that already has that kind (a user's,
+        from before 1.4.1) keeps it through an edit."""
         self._check_writable(mid)
-        if is_reserved_tag_kind(fields.get("kind")):
-            raise ReadOnlyTagError(RESERVED_KIND)
         m = self._markers.get(mid)
+        if is_reserved_tag_kind(fields.get("kind")) and (
+                m is None or m.kind != fields.get("kind")):
+            raise ReadOnlyTagError(RESERVED_KIND)
         if m is None:
             return
         for k, v in fields.items():
@@ -297,12 +301,19 @@ class MarkerModel(QObject):
         echoing them back. LWW-guarded like ``upsert`` so a stray re-emit of the
         same id can't clobber a newer edit. Returns True if it changed our state.
 
-        Refused (False, logged) for a campaign event: a device or procedure on
-        this box never writes that kind, nor overwrites one that arrived."""
-        if is_reserved_tag(m) or self.is_read_only(m.id):
+        Refused (False, logged) for the ``campaign-event`` kind and over a campaign
+        event: a device or procedure on this box never writes that kind, nor
+        overwrites one that arrived. Refused too for a tag filed under the Lab
+        (its ``projects`` or a ``project:`` ref): nothing is filed under it here."""
+        why = (RESERVED_KIND if is_reserved_tag_kind(m.kind)
+               else READ_ONLY_TAG if self.is_read_only(m.id)
+               else lab_refusal("curated")
+               if any(is_reserved_project_id(p) for p in
+                      [*(m.projects or ()), *split_refs(m.refs or ())[0]])
+               else "")
+        if why:
             logging.getLogger("ferrodac").warning(
-                "tag %s (%s) from this box not stored: %s", m.id, m.kind,
-                RESERVED_KIND if is_reserved_tag(m) else READ_ONLY_TAG)
+                "tag %s (%s) from this box not stored: %s", m.id, m.kind, why)
             return False
         if not accepts_record(self._markers.get(m.id), m):
             return False                         # stale, or a same-version re-emit
@@ -510,10 +521,12 @@ class MarkerModel(QObject):
         the catalog never drops an entry this version fails to parse. Consumers
         that need well-formed marker dicts (exports) pass include_unparsed=False;
         the ones that show or export tags (tag.list, tags.csv) also pass
-        include_reserved=False: campaign events are saved, never shown."""
+        include_reserved=False: campaign events are saved, never shown — nor a
+        tombstone of their kind (the hub's keeps no origin to tell them apart)."""
         out = [marker_to_dict(m)
                for m in sorted(self._markers.values(), key=lambda m: m.t)
-               if include_reserved or not is_reserved_tag(m)]
+               if include_reserved or not (
+                   is_reserved_tag(m) or (m.deleted and is_reserved_tag_kind(m.kind)))]
         return out + list(self._unparsed) if include_unparsed else out
 
     def from_list(self, data: "list | None") -> "tuple[int, list]":

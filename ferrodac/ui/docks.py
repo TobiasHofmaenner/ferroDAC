@@ -65,8 +65,8 @@ from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KIND
                         group_key, group_keys)
 from ..core.tag import color_for as tag_color
 from ..core.tag import NO_SAMPLE
-from ..core.reserved import (LAB_LABEL, LAB_TIP, RESERVED_KIND, is_reserved_project_id,
-                             is_reserved_tag_kind)
+from ..core.reserved import (LAB_LABEL, RESERVED_KIND, is_reserved_project_id,
+                             is_reserved_tag_kind, lab_tip)
 
 
 # --------------------------------------------------------------------------- #
@@ -1902,7 +1902,8 @@ class _MarkerDialog(QDialog):
     dialog says nothing about time (the toolbar's ＋ Tag stamps "now" on OK).
 
     The type ``campaign-event`` (``core.reserved``) is never offered and OK refuses
-    it with a line in the dialog: only a newer ferroDAC writes campaign events."""
+    it with a line in the dialog: only a newer ferroDAC writes campaign events. A
+    tag a user gave that type before 1.4.1 keeps it when edited (``kind`` given)."""
 
     def __init__(self, label="", comment="", parent=None, *, kind=TAG,
                  severity="info", color=None, kinds=(), lock_kind=False,
@@ -1961,6 +1962,7 @@ class _MarkerDialog(QDialog):
         self._kind.currentTextChanged.connect(self._derive)
         self._sev.currentTextChanged.connect(self._derive)
         self._paint()
+        self._initial_kind = kind                # an edited tag may keep its type
         self._refusal = QLabel()                 # why OK did not close the dialog
         self._refusal.setWordWrap(True)
         self._refusal.setStyleSheet("color:#ff6b6b;")
@@ -1982,8 +1984,9 @@ class _MarkerDialog(QDialog):
         return self._refusal.text() if self._refusal.isVisibleTo(self) else ""
 
     def accept(self) -> None:
-        """OK: refused, with the reason in the dialog, for the reserved type."""
-        if is_reserved_tag_kind(self.kind()):
+        """OK: refused, with the reason in the dialog, for the reserved type —
+        unless it is the type the edited tag already has."""
+        if is_reserved_tag_kind(self.kind()) and self.kind() != self._initial_kind:
             self._refusal.setText(RESERVED_KIND)
             self._refusal.setVisible(True)
             return
@@ -3446,7 +3449,8 @@ class ProjectNavigator(QWidget):
 
     The Lab (``core.reserved``; the manager's ``reserved_projects``) gets one greyed
     row "Lab (needs a newer ferroDAC)" after the projects: not selectable, no
-    actions, a click does nothing — this version never opens it."""
+    actions, a click does nothing — this version never opens it. Its tooltip says
+    where the copy's folder is kept."""
 
     SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks",
                 "Procedures", "Samples")
@@ -3568,12 +3572,12 @@ class ProjectNavigator(QWidget):
     def _reserved_row(self, p) -> None:
         """The Lab's row: its fixed name (never the record's), greyed, enabled but
         not selectable (no action bar), no children; ``{"t": "reserved"}`` has no
-        click, double-click or menu action."""
+        click, double-click or menu action. The tooltip names the copy's folder."""
         pit = QTreeWidgetItem(self._tree)
         badge = "☁ " if getattr(p, "is_hub", False) else ""
         pit.setText(0, "○  " + badge + LAB_LABEL)
         pit.setData(0, Qt.ItemDataRole.UserRole, {"t": "reserved", "id": p.id})
-        pit.setToolTip(0, LAB_TIP)
+        pit.setToolTip(0, lab_tip(getattr(p, "path", "") or ""))
         pit.setForeground(0, QColor("#7f8a99"))
         pit.setFlags(Qt.ItemFlag.ItemIsEnabled)
         pit.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicator)
