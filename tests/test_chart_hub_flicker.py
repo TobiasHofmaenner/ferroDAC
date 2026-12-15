@@ -156,7 +156,8 @@ class _HubTimeout(Exception):
 class _HubStub:
     """The hub's Store service over a real ZarrStore (the hub's Query servicer is
     ``store.query`` — server/hub/service.py). ``fail_next(n)`` makes the next n
-    Query RPCs time out (a 4 s deadline under load)."""
+    Query RPCs time out (a 4 s deadline under load); ``fail_coverage`` = n makes
+    the next n GetCoverage RPCs time out."""
 
     def __init__(self, store, keys):
         self.store, self.keys = store, keys
@@ -164,11 +165,17 @@ class _HubStub:
         self.raw_reads = 0
         self.fail_queries: set = set()
         self.failed = 0
+        self.fail_coverage = 0
+        self.coverage_failed = 0
 
     def fail_next(self, n) -> None:
         self.fail_queries |= set(range(self.queries + 1, self.queries + 1 + n))
 
     def GetCoverage(self, req, timeout=None):        # noqa: N802 — gRPC stub API
+        if self.fail_coverage > 0:
+            self.fail_coverage -= 1
+            self.coverage_failed += 1
+            raise _HubTimeout(f"DEADLINE_EXCEEDED (GetCoverage {req.source})")
         ivs = self.store.coverage(req.source) if req.source in self.keys else []
         return types.SimpleNamespace(
             intervals=[types.SimpleNamespace(t0=a, t1=b) for a, b in ivs])
@@ -882,6 +889,40 @@ def test_failed_hub_read_keeps_the_previous_drawing(rig):
         f"curve erased at frame {worst['f']} after a hub Query timeout "
         f"(painted {after[0]['n_view']} → {worst['n_view']}; the hub covers the view)\n"
         + _excerpt(r, f0, worst["f"] + 1))
+
+
+R_COVERAGE_FAIL = (
+    "'NO DATA' from a failed hub COVERAGE read: the HubReadTier is built per hub "
+    "connect (ui/hubclient.py:281), so its coverage cache starts cold. A GetCoverage "
+    "that fails on a read worker with no earlier answer is cached as [] for the 3 s "
+    "TTL (readtier.py:128-140, 'serve the last known' = nothing). Resolver._partition "
+    "then finds no tier for the window (resolver.py:283-312), query() returns empty "
+    "without raising, and the owned window draw paints the curve empty "
+    "(chartfeed.py:542-553). Nothing retries it: the chart shows 'no data' although the "
+    "hub holds the window. A raising hub Query alone does not cover this leg: the "
+    "failure is on coverage, before any Query is sent.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_COVERAGE_FAIL)
+def test_failed_hub_coverage_read_is_not_drawn_as_no_data(rig):
+    r = rig()
+    r.frame(5)
+    r.stub.fail_coverage = len(KEYS)             # the first contact per source times out
+    r.timeline_load(prefetch=None)
+    r.settle(40)
+    r.dump("hub_coverage_failed")
+    _require(r.stub.coverage_failed == len(KEYS),
+             f"{r.stub.coverage_failed} GetCoverage RPCs failed")
+    last = r.rows()[-1]                          # the buffer, not the view: with nothing
+    #                                              drawn the view never left its default
+    drawn = (last["buf_n"] > 1000 and last["buf_x0"] <= W0 + 60
+             and last["buf_x1"] >= W1 - 60)
+    assert drawn, (
+        f"after a GetCoverage timeout the loaded window's curve holds {last['buf_n']} "
+        f"points at rest (frame {last['f']}); the hub holds all of [W0, W1] and answers "
+        f"Query, yet {r.stub.queries} Query RPCs were sent: the failed coverage read "
+        f"was taken as 'no data here'")
 
 
 R_SCENARIO = (
