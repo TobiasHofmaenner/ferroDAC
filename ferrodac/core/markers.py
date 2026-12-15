@@ -220,9 +220,20 @@ class MarkerModel(QObject):
         """Merge a tag from a peer. Last-write-wins on ``version``
         (``recordkind.accepts``: a same-version write is taken unless both are
         live). Returns True if it changed our state. Emits only
-        ``changed`` (never ``tag_changed``) so it does not echo back to the hub."""
-        if not accepts_record(self._markers.get(m.id), m):
+        ``changed`` (never ``tag_changed``) so it does not echo back to the hub.
+
+        The fields that never travel (``run_dir`` — where THIS machine keeps a
+        recording's data — and ``immutable``) are local: a peer's version arrives
+        without them, so they are carried over from the tag being replaced (a peer
+        renaming a recording must not cut it off its bundle here)."""
+        cur = self._markers.get(m.id)
+        if not accepts_record(cur, m):
             return False                         # stale, or a same-version re-send
+        if cur is not None:
+            if m.run_dir is None:
+                m.run_dir = cur.run_dir
+            if m.immutable is None:
+                m.immutable = cur.immutable
         self._markers[m.id] = m
         self._notify()
         return True

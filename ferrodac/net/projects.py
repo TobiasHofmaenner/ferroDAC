@@ -13,8 +13,8 @@ Unlike tags, projects are OPT-IN: only records the app explicitly publishes (an
 app never auto-publishes its local projects.
 
 The channel logic is the shared ``RecordSync`` (net/records.py, DESIGN §18.2);
-this class only names the Projects RPCs and converters. Send failures are not
-reported (as before): the next reconnect replays them.
+this class only names the Projects RPCs and converters. Send failures are
+reported like tags and samples (and the next reconnect replays them).
 """
 
 from __future__ import annotations
@@ -50,12 +50,17 @@ async def _watch(stub):
 class HubProjectSync(RecordSync):
     _thread_name = "hub-projects"
     _disconnect_label = "project sync"
+    # Not part of "the same edit": the hub fills in git_remote (transparent dial),
+    # and a hub that reloaded the project from its folder re-stamps modified —
+    # neither makes a re-send of ours look like another bench's edit.
+    _volatile_fields = ("git_remote", "modified", "created", "origin_id")
 
     def __init__(self, addr: str, agent_id: str = "ferrodac",
-                 on_project=None, on_state=None):
+                 on_project=None, on_state=None, on_refused=None):
         super().__init__(
             addr, agent_id=agent_id, stub_factory=rpc.ProjectsStub,
             publish_rpc=_publish, delete_rpc=_delete, watch_rpc=_watch,
             to_proto=convert.project_to_proto, from_proto=convert.project_from_proto,
             on_record=on_project,              # (record dict) — an incoming project
-            on_state=on_state, report_as=None, logger=log)
+            on_state=on_state, report_as="project", logger=log,
+            on_refused=on_refused)             # (key, message) — an edit not kept

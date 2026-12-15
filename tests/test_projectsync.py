@@ -291,3 +291,305 @@ def test_window_turns_a_hub_project_cache_into_a_clone_and_pulls_a_plot(
 def pathlib_path(p):
     import pathlib
     return pathlib.Path(p)
+
+
+# -- never silent (1.4.x): git missing, no credential, deferred nudges ----------------
+
+def _no_git(monkeypatch, tmp_path):
+    """This process can no longer find git (a lab PC without it)."""
+    empty = tmp_path / "no-git-here"
+    empty.mkdir(exist_ok=True)
+    monkeypatch.setenv("PATH", str(empty))
+
+
+def test_a_missing_git_turns_sync_off_with_the_reason_and_a_chip(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    from ferrodac.core.gitbin import GIT_MISSING, GitProbe
+    from ferrodac.ui.projectsync import ProjectSyncChip
+    r = _rig(qapp, tmp_path, monkeypatch)
+    chip = ProjectSyncChip(r.svc, lambda: "p1")
+    assert chip.isHidden() and r.svc.eligible("p1")
+    r.svc.set_git(GitProbe(False, error=GIT_MISSING))     # the startup probe's answer
+    why = r.svc.eligible("p1")
+    assert not why and why.reason == GIT_MISSING
+    assert not r.svc.touch("p1", "activate") and not r.runner.pending()
+    assert not chip.isHidden()
+    assert chip.text() == "⚠ Project file sync is off: git is not installed"
+    assert "need git" in chip.toolTip()
+    assert r.svc.describe("p1") == ("Project history and the hub file sync are off: "
+                                    "git is not installed.")
+    r.svc.set_git(GitProbe(True, version="git version 2.99", path="/usr/bin/git"))
+    assert chip.isHidden() and r.svc.eligible("p1")
+
+
+def test_git_vanishing_mid_session_reports_git_is_not_installed(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """Not '[Errno 2] No such file or directory' (the lab PC's '[WinError 2]'), and
+    the failure stays on the chip and in the History line until a sync succeeds."""
+    from ferrodac.ui.projectsync import ProjectSyncChip
+    r = _rig(qapp, tmp_path, monkeypatch)
+    chip = ProjectSyncChip(r.svc, lambda: "p1")
+    _no_git(monkeypatch, tmp_path)
+    assert r.svc.touch("p1", "activate")
+    r.runner.complete_all()
+    assert r.statuses[-1] == "Project sync: git is not installed"
+    assert r.svc.last_error("p1") == "git is not installed"
+    assert chip.text() == "⚠ Project sync failing: git is not installed"
+    assert r.svc.describe("p1").startswith(
+        "Automatic sync with the hub: failing — git is not installed. Next try in 5 min")
+    monkeypatch.undo()                                    # git is back …
+    r.svc._fail_until.clear()                             # … and the backoff is over
+    assert r.svc.touch("p1", "activate")
+    r.runner.complete_all()
+    assert not r.svc.last_error("p1") and chip.isHidden()
+    assert r.svc.describe("p1").startswith("Automatic sync with the hub: on — last synced")
+
+
+def test_a_hub_repo_is_never_synced_without_the_hub_credential(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """The hub link is up and the record names the hub's repo, but no credential
+    came (the hub did not answer): skip and say so — git used to run without it
+    and fail as a misleading 'could not read Username'."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.projectsync import NO_CREDENTIAL
+    r = _rig(qapp, tmp_path, monkeypatch)
+    pid = "c5560ed5" + "0" * 24
+    folder = tmp_path / "hubproj"
+    folder.mkdir()
+    r.mgr.add(pid, folder, "Hub", remote=f"https://hub.invalid/ferrodac/{pid}.git")
+    ran = []
+    monkeypatch.setattr(ProjectRepo, "sync", lambda self, *a, **k: ran.append(a))
+    assert r.svc.touch(pid, "activate")
+    r.runner.complete_all()
+    assert ran == []                                      # git never went out
+    assert r.hub.asked[-1] == pid
+    assert r.svc.last_error(pid) == NO_CREDENTIAL
+    assert r.statuses[-1] == f"Project sync: {NO_CREDENTIAL}"
+    r.mgr.active = r.mgr.get(pid)                         # the chip shows the open project
+    assert r.svc.attention(pid)[0] == ("Project sync failing: the hub did not hand out "
+                                       "the git credential for this project's repo…")
+    assert NO_CREDENTIAL in r.svc.attention(pid)[1]
+    # a remote set by hand (not the hub's repo) still uses this machine's own git
+    # credentials, as before
+    other = "f" * 32
+    (tmp_path / "native").mkdir()
+    r.mgr.add(other, tmp_path / "native", "Native", remote="https://example.com/lab/data.git")
+    assert r.svc.touch(other, "activate")
+    r.runner.complete_all()
+    assert ran == [(None,)]
+
+
+def test_the_hub_credential_is_only_used_for_the_hubs_own_repo():
+    """GetGitCredential hands out the hub's token for any project with a remote; a
+    remote set by hand (another host) must not receive it."""
+    from ferrodac.ui.projectsync import hub_credential_for
+    pid = "ab" * 16
+    hub_url = f"https://hub.example/ferrodac/{pid}.git"
+    cred = (hub_url, "ferrodac", "TOKEN")
+    assert hub_credential_for(hub_url, pid, cred) == ("ferrodac", "TOKEN")
+    assert hub_credential_for(hub_url + "/", pid, cred) == ("ferrodac", "TOKEN")
+    odd = ("http://git.lab:3000/team/shared.git", "ferrodac", "TOKEN")   # the URL it is for
+    assert hub_credential_for("http://git.lab:3000/team/shared.git", pid, odd) == \
+        ("ferrodac", "TOKEN")
+    assert hub_credential_for("https://github.com/lab/data.git", pid, cred) is None
+    assert hub_credential_for("git@github.com:lab/data.git", pid, cred) is None
+    assert hub_credential_for(hub_url, pid, None) is None
+
+
+def test_a_remote_set_by_hand_is_synced_without_the_hub_token(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    from ferrodac.core.projectgit import ProjectRepo
+    r = _rig(qapp, tmp_path, monkeypatch)
+    pid = "c5560ed5" + "1" * 24
+    hub_url = f"https://hub.invalid/ferrodac/{pid}.git"
+    r.hub.git_credential = lambda p: (hub_url, "ferrodac", "TOKEN")
+    ran = []
+    monkeypatch.setattr(ProjectRepo, "sync", lambda self, *a, **k: ran.append(a))
+    (tmp_path / "byhand").mkdir()
+    r.mgr.add(pid, tmp_path / "byhand", "By hand", remote="https://example.com/lab/d.git")
+    assert r.svc.touch(pid, "activate")
+    r.runner.complete_all()
+    assert ran == [(None,)]                               # this machine's own credentials
+    r.mgr._remote[pid] = hub_url                          # the hub's repo: its token
+    r.svc._fail_until.clear()
+    assert r.svc.touch(pid, "activate")
+    r.runner.complete_all()
+    assert ran[-1] == (("ferrodac", "TOKEN"),)
+
+
+def test_the_status_line_names_what_a_merge_resolved(qapp, tmp_path, monkeypatch,
+                                                     git_isolated):
+    r = _rig(qapp, tmp_path, monkeypatch)
+    msg = "Merged (kept this copy of project.json). Pushed."
+    assert r.svc._summary("p1", [], True, msg) == (
+        "Project One: synced with the hub (changes published) — kept this copy of "
+        "project.json.")
+    msg = ("Merged (took the hub's copy of README.md; this PC's copy is saved as "
+           "README (copy from lab 2026-12-15).md).")
+    assert r.svc._summary("p1", ["README.md"], False, msg) == (
+        "Project One: synced with the hub (1 file arrived) — took the hub's copy of "
+        "README.md; this PC's copy is saved as README (copy from lab 2026-12-15).md.")
+    assert r.svc._summary("p1", [], True, "Pushed.") == (
+        "Project One: synced with the hub (changes published)")
+
+
+def test_needs_hub_credential_only_for_the_hubs_own_repo():
+    from ferrodac.ui.projectsync import needs_hub_credential
+    pid = "ab" * 16
+    assert needs_hub_credential(f"https://hub.example/ferrodac/{pid}.git", pid)
+    assert needs_hub_credential(f"HTTP://hub.example:3000/git/org/{pid.upper()}.git/", pid)
+    assert not needs_hub_credential("https://github.com/lab/data.git", pid)
+    assert not needs_hub_credential(f"git@hub.example:ferrodac/{pid}.git", pid)
+    assert not needs_hub_credential(f"/srv/git/{pid}.git", pid)
+    assert not needs_hub_credential(f"https://hub.example/ferrodac/{pid}.git", "")
+
+
+def test_a_nudge_inside_the_cooldown_arms_one_deferred_sync(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    from ferrodac.ui.projectsync import ProjectSyncService
+    monkeypatch.setattr(ProjectSyncService, "TOUCH_COOLDOWN_S", 0.4)
+    r = _rig(qapp, tmp_path, monkeypatch)                 # synced just now (connect)
+
+    def cooling():                                        # a sync started just now (so
+        r.svc._last["p1"] = time.monotonic()              # git's speed cannot let the
+                                                          # cooldown run out first)
+    cooling()
+    assert r.svc.touch("p1", "records")                   # not dropped …
+    assert r.svc.deferred("p1") and not r.runner.pending()   # … deferred
+    t = r.svc._deferred["p1"]
+    left = t.remainingTime()
+    assert r.svc.touch("p1", "channel names")             # joins it: still ONE, not later
+    assert r.svc.deferred("p1") and t.remainingTime() <= left
+    assert not r.svc.touch("p1", "period")                # the cadence just waits
+    assert _pump(qapp, lambda: bool(r.runner.pending()))  # the cooldown ended: it ran
+    assert len(r.runner.pending()) == 1 and not r.svc.deferred("p1")
+    r.runner.complete_all()
+    qapp.processEvents()
+    assert not r.runner.pending()
+    # a sync that starts first covers the deferred nudge
+    cooling()
+    assert r.svc.touch("p1", "records") and r.svc.deferred("p1")
+    assert r.svc.touch("p1", "activate")
+    assert not r.svc.deferred("p1") and len(r.runner.pending()) == 1
+    r.runner.complete_all()
+    assert not _pump(qapp, lambda: bool(r.runner.pending()), 0.8)   # nothing extra ran
+    # the link going down drops it
+    assert r.svc.touch("p1", "activate")
+    r.runner.complete_all()
+    cooling()
+    assert r.svc.touch("p1", "records") and r.svc.deferred("p1")
+    r.svc.set_connected(False)
+    assert not r.svc.deferred("p1")
+    assert not _pump(qapp, lambda: bool(r.runner.pending()), 0.8)
+
+
+def test_many_syncs_wait_for_a_free_slot_the_active_project_first(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    r = _rig(qapp, tmp_path, monkeypatch)
+    for pid in ("q1", "q2", "q3"):
+        (tmp_path / pid).mkdir()
+        r.mgr.add(pid, tmp_path / pid, pid, remote=str(r.bare))
+    assert r.svc.MAX_PARALLEL == 2
+    for pid in ("q1", "q2", "q3"):
+        assert r.svc.touch(pid, "records")
+    assert len(r.runner.pending()) == 2                   # two run, q3 waits its turn
+    assert r.svc.in_flight("q3") and r.svc._waiting == ["q3"]
+    assert r.svc.touch("p1", "activate")                  # the open project jumps the queue
+    assert r.svc._waiting == ["p1", "q3"]
+    assert r.svc.touch("q3", "records") and r.svc._waiting == ["p1", "q3"]   # no duplicate
+    r.runner.complete_all()                               # q1 + q2 done → p1 + q3 start
+    assert _pump(qapp, lambda: len(r.runner.pending()) == 2)
+    assert not r.svc._waiting
+    r.runner.complete_all()
+    qapp.processEvents()
+    assert not any(r.svc.in_flight(p) for p in ("p1", "q1", "q2", "q3"))
+
+
+def test_a_record_nudges_the_open_project_only(qapp, make_window, monkeypatch):
+    """A hub record arriving syncs the OPEN project when it is that project's record
+    (its repo URL may just have arrived) — not a project nobody has open (the hub
+    re-sends every record at each reconnect), and not the open one for another
+    project's record."""
+    w = make_window()
+    active = w._project_mgr.active.id
+    touched = []
+    monkeypatch.setattr(w._project_sync, "touch",
+                        lambda pid, reason="": touched.append((pid, reason)) or True)
+    w._on_hub_projects_changed("e" * 32)                  # someone else's project
+    assert touched == []
+    w._on_hub_projects_changed(active)                    # the open project's record
+    assert touched == [(active, "records")]
+    w.close()
+
+
+def test_a_sync_of_another_project_leaves_the_history_dialog_alone(qapp, make_window):
+    """The History dialog shows the active project: a sync of another project must
+    not re-run its git log on the GUI thread."""
+    w = make_window()
+    refreshed = []
+    w._history_dialog = types.SimpleNamespace(refresh=lambda: refreshed.append(1))
+    try:
+        w._on_project_synced("e" * 32, ["notes.md"])
+        assert refreshed == []
+        w._on_project_synced(w._project_mgr.active.id, ["notes.md"])
+        assert refreshed == [1]
+    finally:
+        w._history_dialog = None
+        w.close()
+
+
+def test_reconnect_records_never_republish_a_project_that_is_not_open(
+        qapp, make_window, tmp_path, monkeypatch, git_isolated):
+    """The sync study's revert: this bench holds a hub project only as a cache (it
+    synced it once, when it was open). Another bench renames a chart in git and
+    publishes it. At each reconnect the hub re-sends the same record, which
+    rewrites the cache's layout from the record — syncing that would push the old
+    layout back over the other bench's edit, for everyone. Records for a project
+    that is not open sync nothing."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.projectsync import ProjectSyncService
+    monkeypatch.setattr(ProjectSyncService, "TOUCH_COOLDOWN_S", 0.0)   # no deferral hides it
+    w = make_window()
+    bare = _bare(tmp_path)
+    w._project_sync._allow_local = True                   # a file:// "hub" repo
+    w._on_hub_link("connected", "")
+    pid = "e" * 32
+    rec = {"id": pid, "name": "Elsewhere", "version": 2, "git_remote": str(bare),
+           "sources": [], "windows": [], "layouts": {"Default": '{"title": "base"}\n'}}
+    hp = w._project_mgr.apply_hub_record(rec)             # the cache this bench holds
+    assert hp is not None and w._project_mgr.active.id != pid
+    ra = ProjectRepo(hp.path)                             # synced once, when it was open
+    ra.set_remote(str(bare), allow_local=True)
+    assert ra.sync(author=("A", "a@example.com")).ok
+    c = tmp_path / "C"                                    # the other bench
+    ProjectRepo.clone(str(bare), str(c), allow_local=True)
+    (c / "layouts" / "Default.json").write_text('{"title": "C renamed the chart"}\n')
+    assert ProjectRepo(str(c)).sync(author=("C", "c@example.com")).ok
+
+    def origin(*args):
+        return subprocess.run(["git", "-C", str(bare), *args], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    head = origin("rev-parse", "main")
+    for _ in range(2):                                    # two reconnects, same record,
+        w.hub._on_project_gui(rec)                        # as the hub watch delivers it
+        assert _pump(qapp, lambda: not (w._project_sync.in_flight(pid)
+                                        or w._project_sync.deferred(pid)), 20.0)
+    assert not w._project_sync.last_error(pid)
+    assert origin("show", "main:layouts/Default.json") == '{"title": "C renamed the chart"}'
+    assert origin("rev-parse", "main") == head            # nothing was pushed
+    w.close()
+
+
+def test_the_window_probes_git_and_keeps_the_chip_up_while_it_is_missing(
+        qapp, make_window, monkeypatch):
+    from ferrodac.core import gitbin
+    monkeypatch.setattr(gitbin, "probe_git",
+                        lambda timeout=10.0: gitbin.GitProbe(False, error=gitbin.GIT_MISSING))
+    w = make_window()
+    assert _pump(qapp, lambda: bool(w._project_sync.git_problem), 10.0)
+    chip = w._sync_chip
+    assert not chip.isHidden()
+    assert chip.text() == "⚠ Project file sync is off: git is not installed"
+    w._project_sync.set_git(gitbin.GitProbe(True, version="git version 2", path="/x/git"))
+    assert chip.isHidden()
+    w.close()

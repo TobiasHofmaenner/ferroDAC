@@ -26,3 +26,16 @@ def _git_describe() -> str:
 
 if __version__.startswith("0.0.0"):
     __version__ = _git_describe() or __version__
+
+
+def _use_bundled_git() -> None:
+    """The frozen Windows app bundles MinGit: put it first on PATH before anything
+    runs git, so every git call site and git's own children find it
+    (core/gitbin.py). A no-op elsewhere."""
+    import sys
+    if getattr(sys, "frozen", False):
+        from .core.gitbin import use_bundled_git
+        use_bundled_git()
+
+
+_use_bundled_git()

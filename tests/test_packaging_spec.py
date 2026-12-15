@@ -11,6 +11,7 @@ PyInstaller: the spec is parsed, and only the filter's own definitions are run.
 import ast
 import os
 import re
+import sys
 
 import pytest
 
@@ -84,5 +85,84 @@ def test_spec_builds_one_dir():
     assert isinstance(flag, ast.Constant) and flag.value is True
     assert [ast.unparse(a) for a in exe.args] == ["pyz", "a.scripts", "[]"]
     coll = _call("COLLECT")
-    assert [ast.unparse(a) for a in coll.args] == ["exe", "a.binaries", "a.datas"]
+    assert [ast.unparse(a) for a in coll.args] == ["exe", "a.binaries", "a.datas",
+                                                   "mingit"]
     assert {k.arg: ast.literal_eval(k.value) for k in coll.keywords}["name"] == "ferroDAC"
+
+
+# -- the bundled git (MinGit) of the Windows build --------------------------------
+
+_ROOT = os.path.dirname(os.path.dirname(_SPEC))
+
+
+def _mingit_toc(monkeypatch, mingit_dir):
+    """Run the spec's MinGit block (``mingit = []`` … its ``if _MINGIT:``) with
+    FERRODAC_MINGIT=``mingit_dir`` ("" = unset); returns the ``mingit`` TOC."""
+    body = _tree().body
+    start = next(i for i, n in enumerate(body) if isinstance(n, ast.Assign)
+                 and any(getattr(t, "id", None) == "mingit" for t in n.targets))
+    nodes = body[start:start + 3]
+    assert isinstance(nodes[-1], ast.If) and ast.unparse(nodes[-1].test) == "_MINGIT"
+    if mingit_dir:
+        monkeypatch.setenv("FERRODAC_MINGIT", str(mingit_dir))
+    else:
+        monkeypatch.delenv("FERRODAC_MINGIT", raising=False)
+    ns = {"os": os, "sys": sys, "ROOT": _ROOT}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), _SPEC, "exec"), ns)
+    return ns["mingit"]
+
+
+def test_spec_ships_mingit_as_is_with_its_licence_and_source_offer(tmp_path, monkeypatch):
+    """Every file of the unpacked MinGit under mingit/, as DATA handed straight to
+    COLLECT (never through Analysis, which would reclassify its .exe/.dll files and
+    pull their OpenSSL/curl beside Python's), plus the GPLv2 text and the offer."""
+    m = tmp_path / "MinGit"
+    for rel in ("cmd/git.exe", "ucrt64/bin/libcurl-4.dll", "usr/bin/sh.exe", "LICENSE.txt",
+                "etc/gitconfig"):
+        (m / rel).parent.mkdir(parents=True, exist_ok=True)
+        (m / rel).write_bytes(b"x")
+    toc = _mingit_toc(monkeypatch, m)
+    dest = {d.replace("\\", "/"): (src, kind) for d, src, kind in toc}
+    assert {k for _, k in dest.values()} == {"DATA"}
+    for rel in ("cmd/git.exe", "ucrt64/bin/libcurl-4.dll", "usr/bin/sh.exe",
+                "LICENSE.txt", "etc/gitconfig"):
+        assert dest[f"mingit/{rel}"][0] == os.path.join(str(m), *rel.split("/"))
+    assert dest["mingit/COPYING.GPLv2.txt"][0] == os.path.join(_ROOT, "LICENSE")
+    offer = dest["mingit/SOURCE-OFFER.txt"][0]
+    assert os.path.isfile(offer) and os.path.isfile(os.path.join(_ROOT, "LICENSE"))
+    with open(os.path.join(_ROOT, "LICENSE"), encoding="utf-8") as f:
+        assert "GNU GENERAL PUBLIC LICENSE" in f.read(200)
+    assert len(toc) == 7
+    assert _mingit_toc(monkeypatch, "") == []             # unset: no git bundled
+    (m / "cmd" / "git.exe").unlink()                      # set, but not a MinGit
+    with pytest.raises(SystemExit, match="no cmd/git.exe"):
+        _mingit_toc(monkeypatch, m)
+
+
+def test_windows_build_fetches_a_pinned_standard_mingit():
+    """build-windows downloads ONE pinned MinGit (standard, not BusyBox: the sync's
+    credential helper needs sh), checks its SHA-256 before use, hands it to the spec
+    via FERRODAC_MINGIT — and the shipped source offer names that same build."""
+    import yaml
+    with open(os.path.join(_ROOT, ".github", "workflows", "build.yml"),
+              encoding="utf-8") as f:
+        wf = yaml.safe_load(f)
+    steps = wf["jobs"]["build-windows"]["steps"]
+    names = [st.get("name", "") for st in steps]
+    i = next(i for i, n in enumerate(names) if n.startswith("Fetch MinGit"))
+    assert i < names.index("Build the app folder and its zip")
+    env, run = steps[i]["env"], steps[i]["run"]
+    assert re.fullmatch(r"v\d+\.\d+\.\d+\.windows\.\d+", env["MINGIT_TAG"])
+    assert re.fullmatch(r"MinGit-[\d.]+-64-bit\.zip", env["MINGIT_ZIP"])   # no busybox
+    assert re.fullmatch(r"[0-9a-f]{64}", env["MINGIT_SHA256"])
+    assert "github.com/git-for-windows/git/releases/download/" in run
+    assert run.index("Get-FileHash") < run.index("Expand-Archive")   # verified first
+    assert "exit 1" in run and "FERRODAC_MINGIT=" in run and "GITHUB_ENV" in run
+    with open(os.path.join(_ROOT, "packaging", "mingit", "SOURCE-OFFER.txt"),
+              encoding="utf-8") as f:
+        offer = f.read()
+    for value in (env["MINGIT_TAG"], env["MINGIT_ZIP"], env["MINGIT_SHA256"]):
+        assert value in offer, f"SOURCE-OFFER.txt does not name {value}"
+    # the written offer (GPLv2 §3(b)) says where to ask: an address, not just "ask"
+    offer_part = offer[offer.index("Written offer"):]
+    assert re.search(r"https://github\.com/\S+/issues", offer_part), offer_part

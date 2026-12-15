@@ -360,10 +360,15 @@ class MainWindow(QMainWindow):
         # A bound method (not a lambda) gives the queued call an explicit
         # GUI-thread receiver, so showMessage's QTimer is never started off-thread.
         self.hub.status.connect(self._on_hub_status, Qt.QueuedConnection)
+        # an edit the hub did not keep (superseded / collided / refused): emitted on
+        # the GUI thread by the hub controller, held longer than a status line
+        self.hub.records_refused.connect(self._on_records_refused)
+        self.hub.notice.connect(self._on_hub_notice, Qt.ConnectionType.QueuedConnection)
         # hub link + store-sync read-out in the status bar, and a recoloured Hub
         # button when connected (the sync runs headlessly in the background).
         self.sync_status = SyncStatusWidget()
         self.statusBar().addPermanentWidget(self.sync_status)
+        self.sync_status.not_kept_opened.connect(self._show_log)
         self.hub.sync_status.connect(self.sync_status.set_state, Qt.QueuedConnection)
         self.hub.connection_changed.connect(self._on_hub_connection,
                                             Qt.QueuedConnection)
@@ -381,6 +386,13 @@ class MainWindow(QMainWindow):
 
         # working-LAYOUT autosave (per-project working.json) — layout only now
         self._active_layout_path = None    # a named layout open → autosave to it too
+        # the dashboard's layout CONTENT (_canonical_layout) as last loaded or written
+        # to the open named layout: a HUB project's autosave rewrites and republishes
+        # the shared layout only when it differs (None = unknown → it counts as changed)
+        self._layout_baseline = None
+        # (path, _canonical_layout) of the layout file this dashboard last loaded from
+        # or wrote to: an autosave may rewrite that file while it still holds it
+        self._layout_on_disk = None
         self._autosave_on = False
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -959,16 +971,16 @@ class MainWindow(QMainWindow):
 
     def _on_project_synced(self, pid: str, files: list) -> None:
         """A sync brought other machines' commits into project ``pid``: refresh what
-        shows its files — the navigator (layouts, reports, procedures), an open
-        History dialog and, for the active project, the documents' images (a plot
-        that was a broken picture a moment ago appears) and the procedure
-        instances when theirs changed."""
+        shows its files — the navigator (layouts, reports, procedures) and, for the
+        active project, an open History dialog (it shows that project only), the
+        documents' images (a plot that was a broken picture a moment ago appears)
+        and the procedure instances when theirs changed."""
         self._refresh_explorer()
-        if getattr(self, "_history_dialog", None) is not None:
-            self._history_dialog.refresh()
         mgr = self._project_mgr
         if mgr.active is None or mgr.active.id != pid:
             return
+        if getattr(self, "_history_dialog", None) is not None:
+            self._history_dialog.refresh()           # it shows the active project only
         for view in self._doc_views():
             view.assets_changed()
         if "source_names.json" in files:              # a collaborator renamed channels
@@ -1016,10 +1028,10 @@ class MainWindow(QMainWindow):
         if self._docs_view is None:
             return
         p = self._project_mgr.active
-        # collab-eligible if it's a hub project OR a LOCAL working copy of a shared one
-        # (a clone — is_hub is False now, but it's still the same hub doc).
-        on_hub = p is not None and (getattr(p, "is_hub", False)
-                                    or self._project_mgr.is_on_hub(p.id))
+        # collab-eligible if the connected hub delivered it: the ☁ project OR a LOCAL
+        # working copy of a shared one (a clone — is_hub is False, but it's still the
+        # same hub doc). An offline copy the hub has not listed (yet) has no room.
+        on_hub = p is not None and self._project_mgr.is_on_hub(p.id)
         doc_id = None
         if on_hub and self.hub.connected:
             rel = p.doc_room_relpath(self._docs_view.path)
@@ -1153,6 +1165,21 @@ class MainWindow(QMainWindow):
 
     def _on_hub_status(self, msg: str) -> None:
         self.statusBar().showMessage(msg, 6000)
+
+    def _on_records_refused(self, msg: str) -> None:
+        """An edit of ours the hub did not keep — say it where it is seen (the
+        details are WARNINGs in the Log). The status line is soon replaced (e.g.
+        by the hub's own "connected" line, which comes with the connect-time
+        refusals), so the sync read-out keeps a marker until it is clicked."""
+        self.statusBar().showMessage(msg, 20000)
+        self.sync_status.note_not_kept(msg)
+
+    def _show_log(self) -> None:
+        self.log_dock.setVisible(True)
+        self.log_dock.raise_()
+    def _on_hub_notice(self, msg: str) -> None:
+        """A hub project's local work was replaced, hidden or kept: said for longer."""
+        self.statusBar().showMessage(msg, 20000)
 
     def _on_hub_connection(self, connected: bool) -> None:
         """Connection MODE changed (intent: objects exist / torn down). Seed the sync
@@ -1569,15 +1596,25 @@ class MainWindow(QMainWindow):
             default_dir=os.path.join(self._app_dir(), "projects", "Default"),
             legacy_root=os.path.join(self._app_dir(), "projects"))
         # hub projects sync through this manager (opt-in; the hub is authoritative)
-        self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed)
+        self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed,
+                              keep_offline=self._keep_offline_copy)
         # …and their FILES travel by git: this keeps a hub project's folder in step
         # with its shared repo without anyone pressing Push or Pull (DESIGN §8.2)
-        from .projectsync import ProjectSyncService
+        from .projectsync import ProjectSyncChip, ProjectSyncService
         self._project_sync = ProjectSyncService(
             self._git_ops, self._project_mgr, self.hub, identity=self._git_identity,
             parent=self)
         self._project_sync.synced.connect(self._on_project_synced)
         self._project_sync.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
+        # never silent: a persistent chip while git is missing or the active
+        # project's sync is failing; an open History dialog follows the state too
+        self._sync_chip = ProjectSyncChip(self._project_sync, self._active_project_id,
+                                          self)
+        bar = self.statusBar()
+        if bar is not None:
+            bar.addPermanentWidget(self._sync_chip)
+        self._project_sync.changed.connect(self._on_project_sync_changed)
+        self._probe_git()
         self._migrate_legacy_session()
         # new tags file under the active project; tags themselves stay GLOBAL
         self.dashboard.markers.default_projects = [self._project_mgr.active.id]
@@ -1588,6 +1625,37 @@ class MainWindow(QMainWindow):
         self._setup_samples()
         self._load_tag_view()
         self._update_project_title()
+
+    def _active_project_id(self) -> str:
+        mgr = getattr(self, "_project_mgr", None)
+        p = mgr.active if mgr is not None else None
+        return p.id if p is not None else ""
+
+    def _probe_git(self) -> None:
+        """Startup: does git run on this PC (core/gitbin.py)? Probed off the GUI
+        thread; while it does not, project file sync is off and a persistent
+        status-bar chip says so (it used to fail silently, as "[WinError 2]" in
+        the log)."""
+        from ..core.gitbin import probe_git
+        sync = self._project_sync
+
+        def done(probe) -> None:
+            log = logging.getLogger("ferrodac")
+            if probe.ok:
+                log.info("git: %s (%s)", probe.version, probe.path)
+            else:
+                log.warning("project history and the hub file sync are off: %s%s",
+                            probe.error, f" ({probe.path})" if probe.path else "")
+            sync.set_git(probe)
+
+        self._tasks.run(lambda _ctx: probe_git(), title="Checking for git",
+                        why="Project history and the hub file sync need git",
+                        on_done=done)
+
+    def _on_project_sync_changed(self, _pid: str) -> None:
+        dlg = getattr(self, "_history_dialog", None)
+        if dlg is not None:
+            dlg.refresh_sync()
 
     def _apply_tag_lens(self) -> None:
         """Show all projects' tags, or just the active one's (the clutter fix), and
@@ -2415,7 +2483,8 @@ class MainWindow(QMainWindow):
     def _share_project(self, pid: str) -> None:
         """Promote (MOVE) a LOCAL project to the hub: publish its record, render it
         as a ☁ project (same id) and untrack the local entry — the local folder
-        stays on disk as an offline backup, and takes over again if the hub drops."""
+        stays on disk as a backup; the ☁ copy (its hub_cache folder) is the one
+        worked in from now on, offline too."""
         if not self.hub.connected:
             self.statusBar().showMessage("Connect to a hub first (☁ Hub).", 6000)
             return
@@ -2480,18 +2549,32 @@ class MainWindow(QMainWindow):
                     f"Couldn't push the shared project to its repo: {m}", 8000))
 
     def _republish_active_if_hub(self) -> None:
-        """A local edit to a hub project — bump its version and push the record up."""
-        p = self._project_mgr.active
-        if getattr(p, "is_hub", False):
-            self.hub.publish_project(p.bump())
+        """A local edit to the active project: see ``_republish_if_hub``."""
+        self._republish_if_hub(self._project_mgr.active)
 
     def _republish_if_hub(self, p) -> None:
         """A local edit to project ``p`` (active or not): when it is a hub project,
         bump its version and push THAT record up. Without it an edit to a
         non-active hub project stays in its hub_cache folder and the next hub
-        snapshot (same version) silently reverts it."""
+        snapshot (same version) silently reverts it. Only to a hub that LISTS the
+        project (``bump_hub``): an offline copy — another hub's project, one
+        deleted there, or one not delivered yet — keeps the edit in its folder,
+        and its record goes up once the hub lists it (HubController)."""
         if p is not None and getattr(p, "is_hub", False):
-            self.hub.publish_project(p.bump())
+            rec = self._project_mgr.bump_hub(p)
+            if rec:
+                self.hub.publish_project(rec)
+
+    def _keep_offline_copy(self, path: str, done) -> None:
+        """The hub's newer version is about to replace a hub project's offline
+        edits: commit its folder first, so they are in the project history.
+        ``done(kept)`` runs once the commit has run — ``kept`` is False when it
+        failed (the HubController then saves the record beside the folder)."""
+        def finished(sha, err):
+            done(bool(sha) or not err)           # nothing to commit: HEAD holds it
+        self._git_ops.commit(path, "Changes made offline (before the hub's newer "
+                             "version replaced them)", author=self._git_identity(),
+                             on_done=finished)
 
     def _clone_hub_project(self, pid: str) -> None:
         """Check out a shared (hub) project: clone its git repo to a local folder, adopt
@@ -2551,16 +2634,55 @@ class MainWindow(QMainWindow):
         if nav is not None:
             nav.refresh()
 
-    def _on_hub_projects_changed(self) -> None:
-        """Hub projects arrived / changed / vanished (sync or disconnect) — refresh
-        the Projects views. Runs on the GUI thread (queued from the sync)."""
+    def _on_hub_projects_changed(self, pid: str = "") -> None:
+        """Hub projects arrived / changed / went offline (sync or disconnect) —
+        refresh the Projects views. ``pid`` is the project whose record arrived
+        ("" for a disconnect). Runs on the GUI thread (queued from the sync)."""
+        self._land_elsewhere()                            # the active one was deleted?
         self._push_pending_shares()                       # a provisioned repo just echoed back?
         self._restore_pending_hub_project()               # land on the last-active hub project
         self._refresh_explorer()
+        self._refresh_doc_collab()                        # the hub listed (or left) its doc
         self._follow_curation()                           # its curation may have changed
-        sync = getattr(self, "_project_sync", None)       # the active project's record (and
-        if sync is not None and self._project_mgr.active is not None:   # repo URL) may have
-            sync.touch(self._project_mgr.active.id, "records")          # just arrived
+        # the OPEN project's record (and repo URL) may have just arrived: sync it (a
+        # nudge inside the cooldown is deferred, not dropped). Only the open one: the
+        # hub re-sends EVERY record at each (re)connect and each apply rewrites the
+        # cache's project.json/layouts, so syncing projects nobody has open would
+        # push those rewrites over a collaborator's git-only edits on every bench
+        # at every connect (the record/git one-owner fix comes first). The others
+        # catch up when activated.
+        mgr = self._project_mgr
+        sync = getattr(self, "_project_sync", None)
+        if sync is not None and mgr.active is not None:
+            active = mgr.active.id
+            live = (active, mgr.is_on_hub(active))
+            # the hub listed it just now (a connect: hub projects go live only once the
+            # hub sends them, after the link's own nudge found nothing to sync) → sync
+            # at once, past the cooldown a quick Disconnect/Connect would still be in
+            was = getattr(self, "_active_live", None)
+            self._active_live = live
+            just_live = live[1] and (was is None or was == (active, False))
+            if just_live:
+                sync.touch(active, "connect")
+            elif pid in ("", active):
+                sync.touch(active, "records")
+
+    def _land_elsewhere(self) -> None:
+        """The active project left the workspace (deleted on the hub, or removed):
+        save its working session into ITS folder (kept on disk) and open another
+        project — a new Default when none is left — so there always is an active
+        one (the app reads ``active.`` throughout)."""
+        mgr = self._project_mgr
+        gone = mgr.take_gone_active()
+        if gone is None or mgr.active is not None:
+            return
+        rest = mgr.projects()
+        if not rest:
+            mgr.ensure_default(
+                default_dir=os.path.join(self._app_dir(), "projects", "Default"))
+            rest = mgr.projects()
+        if rest:
+            self._switch_project(rest[0].id, gone=gone)
 
     def _restore_pending_hub_project(self) -> None:
         """If a HUB project was the active one last session, it couldn't be restored during
@@ -2720,16 +2842,29 @@ class MainWindow(QMainWindow):
             return
         if verb == "remove_project":
             proj = mgr.get(pay.get("id"))
-            if proj is None or not self._confirm(
-                    f"Remove “{proj.name}” from the workspace?\n"
-                    "The folder on disk is kept — this only untracks it."):
+            if proj is None:
                 return
-            was_active = mgr.active is not None and mgr.active.id == proj.id
-            mgr.untrack(proj.id)
-            if was_active:
-                rest = mgr.projects()
-                if rest:
-                    self._switch_project(rest[0].id)
+            if getattr(proj, "is_hub", False):
+                # a ☁ copy the connected hub does not list (another hub's project, or
+                # one deleted there): hide it here; the hub lists the others
+                if mgr.is_on_hub(proj.id):
+                    return
+                unsent = mgr.offline_base(proj.id) is not None
+                if not self._confirm(
+                        f"Remove “{proj.name}” from the workspace?\n"
+                        + ("It has changes made offline that no hub has received.\n"
+                           if unsent else "")
+                        + f"Its folder is kept ({proj.path}); it comes back when a "
+                        "hub lists the project again."):
+                    return
+                mgr.forget_hub(proj.id)
+            else:
+                if not self._confirm(
+                        f"Remove “{proj.name}” from the workspace?\n"
+                        "The folder on disk is kept — this only untracks it."):
+                    return
+                mgr.untrack(proj.id)
+            self._land_elsewhere()                     # it was the active one?
             self._refresh_explorer()
             return
         if verb in ("edit_sample", "remove_sample"):    # lab-wide, not per project
@@ -2747,9 +2882,11 @@ class MainWindow(QMainWindow):
                         == os.path.abspath(pay["path"])):
                     self._active_layout_path = p.layout_path(name.strip())
                 self._refresh_explorer()
+                self._republish_active_if_hub()    # the layouts ARE the shared record
         elif verb == "duplicate_layout":
             p.duplicate_layout(self._layout_name(pay["path"]))
             self._refresh_explorer()
+            self._republish_active_if_hub()
         elif verb == "delete_layout":
             name = self._layout_name(pay["path"])
             if self._confirm(f"Delete layout “{name}”?"):
@@ -2758,6 +2895,7 @@ class MainWindow(QMainWindow):
                     self._active_layout_path = None
                 p.delete_layout(name)
                 self._refresh_explorer()
+                self._republish_active_if_hub()
         elif verb == "rename_doc":
             old = os.path.basename(pay["path"])
             name, ok = QInputDialog.getText(self, "Rename doc", "New name:", text=old)
@@ -2802,7 +2940,7 @@ class MainWindow(QMainWindow):
                 "the reference and show it as a deleted sample."):
             store.remove(sid)
 
-    def _switch_project(self, pid: str) -> None:
+    def _switch_project(self, pid: str, gone=None) -> None:
         """Make `pid` active: persist the current project's working layout, then
         swap the dashboard to the target's (devices stay — they're global). The
         target's working session wins when it has one, and the autosave target is
@@ -2811,15 +2949,21 @@ class MainWindow(QMainWindow):
         session the first named layout (or a new "Default") is loaded and becomes
         the live, autosaving one. A bad saved layout never makes it raise: the
         restore is contained and any restore problems stay visible in the status
-        bar after the 'Project: …' notice."""
+        bar after the 'Project: …' notice.
+
+        ``gone``: the active project just left the workspace (``_land_elsewhere``);
+        its session is saved into its folder, which is kept on disk."""
         mgr = self._project_mgr
-        if mgr.active is None or mgr.active.id == pid or mgr.get(pid) is None:
+        cur = gone if gone is not None else mgr.active
+        if cur is None or mgr.get(pid) is None or (gone is None and cur.id == pid):
             return
         try:   # save current, recording which named layout (if any) is open in it
-            self._write_session(mgr.active.working_path, working=True)
+            self._write_session(cur.working_path, working=True)
         except Exception:                          # noqa: BLE001
             pass
         mgr.set_active(pid)                               # persists to the registry
+        if mgr.active is None:                            # (resolved above)
+            return
         self.dashboard.markers.default_projects = [pid]   # new tags file here
         self._apply_tag_lens()                            # and the view filters to it
         self._apply_source_lens()                         # follow the channel lens too
@@ -2861,12 +3005,16 @@ class MainWindow(QMainWindow):
                 self.dashboard.add_panel("chart")  # a default chart to start from
             self._write_session(path)              # persist it as the project's first layout
             self._active_layout_path = path        # the open layout is live (autosaves to it)
+            self._layout_baseline = None           # not shared yet: the next autosave does
             self._remember(path)
         self._wire_doc_panels()                    # macro services for any doc panels
         self._land_on_campaign(p)                  # a finished campaign parks the clock on it
         sync = getattr(self, "_project_sync", None)
         if sync is not None:
             sync.touch(pid, "activate")            # a hub project catches up with its repo
+        chip = getattr(self, "_sync_chip", None)
+        if chip is not None:
+            chip.refresh()                         # the chip follows the active project
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:
@@ -4368,6 +4516,8 @@ class MainWindow(QMainWindow):
         with open(tmp, "w", encoding="utf-8") as fh:   # working autosave; a crash mid-write
             json.dump(data, fh, indent=2)              # must not truncate & lose the layout
         os.replace(tmp, path)
+        if not working:                            # a layout file: what it now holds
+            self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
 
     @staticmethod
     def _norm_dir(path: str) -> str:
@@ -4401,6 +4551,15 @@ class MainWindow(QMainWindow):
         self._active_layout_path = path
 
     @staticmethod
+    def _file_bytes(path: str):
+        """The file's bytes, or None when it cannot be read."""
+        try:
+            with open(path, "rb") as fh:
+                return fh.read()
+        except OSError:
+            return None
+
+    @staticmethod
     def _read_session_data(path: str):
         """The parsed session object at `path`, or None when it cannot be read or
         is not a JSON object. Never raises."""
@@ -4429,7 +4588,19 @@ class MainWindow(QMainWindow):
     def _do_autosave(self):
         """Write the working layout (and the open named layout, pushed live for a
         hub project). A failure is reported to the log (rate-limited) and shown in
-        the status bar; the next autosave tries again."""
+        the status bar; the next autosave tries again.
+
+        On a HUB project the named layout is shared: the record is republished only
+        when this bench changed the layout's content since it was loaded or last
+        written (``_layout_baseline``). An autosave for anything else — a device's
+        ports re-emitted, the app closing, the panels re-arranged — must not
+        bump-publish this bench's (possibly stale) dashboard over a colleague's newer
+        version. Without a content change the named file is still rewritten (the
+        panel arrangement and the devices live in it too) while its layout on disk
+        is the one this dashboard shows or last loaded/wrote there
+        (``_named_layout_is_ours``); once a colleague's newer layout has landed in it
+        it is theirs and is left alone. The arrangement then goes out with the next
+        publish. The working layout (this bench's own session) is always written."""
         path = None                                 # the layout being written
         try:
             path = self._working_path()
@@ -4437,14 +4608,71 @@ class MainWindow(QMainWindow):
             # a named layout open → it tracks live edits too (layouts autosave)
             if self._active_layout_path:
                 path = self._active_layout_path
+                key = self._layout_content_key()
+                if (key is not None and key == self._layout_baseline
+                        and getattr(self._project_mgr.active, "is_hub", False)):
+                    # nothing shared changed here: keep the arrangement + devices in
+                    # the file (not republished) unless a colleague's layout is in it
+                    if self._named_layout_is_ours(path, key):
+                        self._write_session(path)
+                    return
+                before = self._file_bytes(path)
+                unshared = self._layout_baseline is None    # never shared / unknown
                 self._write_session(path)
+                self._layout_baseline = key
                 # …and if it's a HUB project, push the layout live (the named layout
                 # IS in the shared record; the working layout stays local). Inherits
-                # the autosave debounce, so this is ~one push per edit-burst.
-                self._republish_active_if_hub()
+                # the autosave debounce, so this is ~one push per edit-burst. Only
+                # when it changed, or was never shared (a project's first layout is
+                # written before this autosave, so its bytes match): a new version
+                # for the same layout is churn, and offline it reads as an edit the
+                # hub never got (bump_hub).
+                if unshared or self._file_bytes(path) != before:
+                    self._republish_active_if_hub()
         except Exception:                           # noqa: BLE001 — reported + shown
             report(logging.getLogger("ferrodac"), "layout autosave", path=path)
             self.statusBar().showMessage("Layout NOT autosaved — see the log", 10000)
+
+    def _named_layout_is_ours(self, path: str, key: str) -> bool:
+        """Whether the layout in the named file ``path`` is this bench's: the same
+        content as the dashboard (``key``), or unchanged since this dashboard
+        loaded it from or wrote it to ``path`` (``_layout_on_disk``; an import may
+        normalise an older file). False when it cannot be read or a colleague's
+        different layout has landed in it (a hub record rewrote the file)."""
+        data = self._read_session_data(path)
+        disk = self._canonical_layout(data.get("layout", {})) if data else None
+        return disk is not None and (disk == key or self._layout_on_disk == (path, disk))
+
+    def _layout_content_key(self) -> "str | None":
+        """The live dashboard's layout as ``_canonical_layout``; None when it
+        cannot be read (logged) — then the next autosave counts as a change."""
+        try:
+            layout = self.dashboard.export_layout()
+        except Exception:                           # noqa: BLE001 — reported, never raises
+            report(logging.getLogger("ferrodac"), "layout content key")
+            return None
+        return self._canonical_layout(layout)
+
+    @staticmethod
+    def _canonical_layout(layout) -> "str | None":
+        """A dashboard layout (``export_layout``) as one canonical string — sorted
+        keys, no whitespace — WITHOUT what is derived from this machine's window: a
+        group panel's Qt dock-arrangement blob (``state["dock"]``, pixel sizes that
+        follow the window). The session file's ``devices`` and ``dock`` sit outside
+        the layout and are per machine anyway. None when it does not serialise."""
+        if not isinstance(layout, dict):
+            return None
+        panels = []
+        for entry in layout.get("panels") or []:
+            st = entry.get("state") if isinstance(entry, dict) else None
+            if isinstance(st, dict) and "dock" in st:
+                entry = {**entry, "state": {k: v for k, v in st.items() if k != "dock"}}
+            panels.append(entry)
+        try:
+            return json.dumps({**layout, "panels": panels}, sort_keys=True,
+                              separators=(",", ":"), default=str)
+        except (TypeError, ValueError):
+            return None
 
     def _init_session_persistence(self):
         if os.path.exists(self._working_path()):
@@ -4547,13 +4775,18 @@ class MainWindow(QMainWindow):
         restore_problems(), or, when import_layout itself raised, one problem naming
         the copy of `path` that _quarantine_session kept before any autosave can
         overwrite it."""
+        self._layout_on_disk = None
         try:
             self.dashboard.import_layout(layout)
-            return self.dashboard.restore_problems()
+            problems = self.dashboard.restore_problems()
         except Exception as exc:                    # noqa: BLE001 — never lose the file
             logging.getLogger("ferrodac").error("layout import failed for %s", path,
                                                 exc_info=True)
+            self._layout_baseline = None
             return [f"layout import failed ({exc}); {self._quarantine_session(path)}"]
+        self._layout_baseline = self._layout_content_key()   # what was loaded
+        self._layout_on_disk = (path, self._canonical_layout(layout))   # …from where
+        return problems
 
     def _report_restore_problems(self, path: str, problems: list) -> None:
         """Log one WARNING per restore problem of `path` and show them in the status
@@ -4668,26 +4901,41 @@ class MainWindow(QMainWindow):
             self._commit_project(msg.strip() or "Checkpoint")
 
     def _open_history(self) -> None:
+        import subprocess
+
         from .history_view import HistoryDialog
+        from .projectsync import hub_credential_for
         repo = self._project_repo()
         if repo is None:
             self.statusBar().showMessage("No active project.", 4000)
             return
-        repo.sanitize_origin()                      # self-heal a pre-fix tokened origin
+        try:
+            repo.sanitize_origin()                  # self-heal a pre-fix tokened origin
+        except (OSError, subprocess.SubprocessError) as exc:   # no git: the dialog says so
+            logging.getLogger("ferrodac").warning("history: origin check skipped: %s", exc)
+        pid = self._active_project_id()
+
         def on_remote_changed(url):                 # persist the URL + share if on hub
             p = self._project_mgr.active
             if p is not None:
                 p.set_git_remote(url)
                 self._republish_active_if_hub()
 
-        def hub_cred():                             # ephemeral (user, pass) for a hub
-            p = self._project_mgr.active            # repo's manual push/pull, else None
-            c = self.hub.git_credential(p.id) if p is not None else None
-            return (c[1], c[2]) if c else None
-        self._history_dialog = HistoryDialog(repo, self._project_mgr.active.name, self,
-                                             on_remote_changed=on_remote_changed,
-                                             author=self._git_identity(), cred=hub_cred,
-                                             git_ops=self._git_ops)
+        def hub_cred():                             # ephemeral (user, pass) for the hub's
+            p = self._project_mgr.active            # own repo's manual push/pull (on the
+            c = self.hub.git_credential(p.id) if p is not None else None   # git worker)
+            if p is None or not c:
+                return None
+            try:
+                url = repo.remote_url()
+            except (OSError, subprocess.SubprocessError):
+                return None
+            return hub_credential_for(url, p.id, c)  # never the hub's token elsewhere
+        self._history_dialog = HistoryDialog(
+            repo, self._project_mgr.active.name, self,
+            on_remote_changed=on_remote_changed, author=self._git_identity(),
+            cred=hub_cred, git_ops=self._git_ops,
+            sync_status=lambda: self._project_sync.describe(pid))
         self._history_dialog.finished.connect(
             lambda _=0: setattr(self, "_history_dialog", None))
         self._history_dialog.show()
@@ -4710,6 +4958,7 @@ class MainWindow(QMainWindow):
             return
         self._write_session(path)                  # snapshot the current dashboard
         self._active_layout_path = path            # …then keep it live (autosaves)
+        self._layout_baseline = self._layout_content_key()
         self._remember(path)
         self._refresh_explorer()
         self._republish_active_if_hub()            # share the named layout if on hub

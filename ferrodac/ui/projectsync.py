@@ -15,15 +15,34 @@ What it does, per hub project (shared on the hub, with a provisioned git remote)
   fetch, merge, push;
 - when a document reports an image it cannot load: a sync, so the asset arrives
   (a cooldown keeps a genuinely missing file from hammering the remote);
-- on activation of a hub project, when the hub link comes up, and every
-  ``PERIOD_MS`` while it is up: a sync of the ACTIVE project (the others catch up
-  when activated).
+- on activation of a hub project, when the hub link comes up, when the hub sends
+  the active project's record (an edit on another machine, the repo URL
+  arriving), and every ``PERIOD_MS`` while the link is up: a sync of the ACTIVE
+  project. The others catch up when activated: the hub re-sends every record at
+  each (re)connect and applying one rewrites the cache's project.json and
+  layouts, so syncing projects nobody has open would publish those rewrites over
+  a collaborator's git-only edits on every bench at every connect. A nudge
+  inside the ``TOUCH_COOLDOWN_S`` cooldown is not dropped: it re-arms ONE
+  deferred sync for when the cooldown ends. At most ``MAX_PARALLEL`` syncs run at
+  once (the rest wait their turn, the active project first).
 
 The conflict policy and the never-leave-markers rule live in ``ProjectRepo.sync``
-(files the hub re-materialises and documents keep OUR copy; anything else aborts
-the merge and is reported — the History dialog is the manual path). A failed sync
+(files the hub re-materialises and documents keep OUR copy — in a folder's first
+sync only the record files do, the rest take origin's and save ours beside it;
+anything else aborts the merge and is reported — the History dialog is the
+manual path). A failed sync
 backs off for ``FAIL_BACKOFF_S`` and is reported once per distinct reason; a sync
 that pulled files emits ``synced`` so the app refreshes what shows them.
+
+Never silent: ``eligible(pid)`` says WHY a project does not sync (git missing —
+probed once at startup, see ``set_git`` —, not a hub project, no repo yet, no hub
+link); a project's last failure stays on record until a sync succeeds; and
+``describe`` / ``attention`` turn both into the History dialog's line and the
+status-bar chip (``ProjectSyncChip``), which stays up while git is missing or the
+active project's sync is failing. A repo the hub provisioned is private, so it is
+never synced without the credential the hub hands out: when the hub does not hand
+it out, the sync is skipped and says so (git without it only failed with a
+misleading "could not read Username").
 
 GUI thread only; the git work runs on the app's per-repo GitOpQueue (a worker
 thread, serialised with the boundary commits and the History dialog's own ops).
@@ -33,18 +52,83 @@ The hub credential is fetched on that worker and never stored.
 from __future__ import annotations
 
 import logging
+import math
 import os
 import time
+from dataclasses import dataclass
 
 from qtpy.QtCore import QObject, QTimer
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
+from qtpy.QtWidgets import QLabel
+
+from ..core.gitbin import GIT_MISSING
+from ..core.projectgit import SyncResult
 
 log = logging.getLogger("ferrodac.projectsync")
+
+NO_CREDENTIAL = ("Not synced: the hub did not hand out the git credential for this "
+                 "project's repo, so nothing was sent without it")
+
+_GIT_HELP = ("Project history (the commits at recordings, layouts and checkpoints) "
+             "and the automatic file sync with the hub need git, and ferroDAC "
+             "cannot run it on this PC.\nInstall git (the Windows release bundles "
+             "it) and restart ferroDAC.")
+
+
+def needs_hub_credential(url: str, pid: str) -> bool:
+    """True for a repo the hub provisioned for project ``pid``: an http(s) URL
+    ending in ``/<pid>.git`` (the hub's Gitea names each repo after its project).
+    Such a repo is private, so git without the hub's credential can only fail. A
+    remote set by hand (another host, ssh, a local path) authenticates with this
+    machine's own git setup instead."""
+    u = (url or "").strip().lower()
+    if not pid or not u.startswith(("http://", "https://")):
+        return False
+    path = u.split("?", 1)[0].split("#", 1)[0].rstrip("/")
+    return path.rsplit("/", 1)[-1] == f"{pid.lower()}.git"
+
+
+def _same_remote(a: str, b: str) -> bool:
+    def norm(u: str) -> str:
+        return (u or "").strip().rstrip("/").lower()
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def hub_credential_for(url: str, pid: str, cred):
+    """The ``(username, password)`` of the hub's git credential ``cred`` (``(url,
+    username, password)`` from ``GetGitCredential``, or None) to use for remote
+    ``url`` of project ``pid`` — only when ``url`` is the hub's own repo (the URL
+    the credential is for, or a provisioned repo: ``needs_hub_credential``). A
+    remote set by hand gets None: the hub's token is never sent to another host;
+    git uses this machine's own credentials there."""
+    if not cred:
+        return None
+    if needs_hub_credential(url, pid) or _same_remote(cred[0], url):
+        return (cred[1], cred[2])
+    return None
+
+
+@dataclass(frozen=True)
+class Eligibility:
+    """``ProjectSyncService.eligible``'s answer: truthy when the project syncs
+    automatically, else falsy with ``reason`` saying why not (shown as is)."""
+    ok: bool
+    reason: str = ""
+
+    def __bool__(self) -> bool:
+        return self.ok
+
+
+def _sentence(msg: str) -> str:
+    """``msg`` ending in exactly one full stop (an ellipsis is kept)."""
+    msg = (msg or "").strip()
+    return msg if msg.endswith(("…", "?", "!")) else msg.rstrip(".") + "."
 
 
 class ProjectSyncService(QObject):
     synced = Signal(str, list)      # (project id, paths origin's commits changed here)
     status = Signal(str)            # one line for the status bar: changes + failures only
+    changed = Signal(str)           # a project's sync state changed ("": every project)
 
     COMMIT_DEBOUNCE_MS = 5000       # a run's tags, plot and block → one sync
     PERIOD_MS = 120_000             # the active project's background cadence
@@ -52,6 +136,7 @@ class ProjectSyncService(QObject):
     ASSET_COOLDOWN_S = 20.0         # between syncs a broken image asks for
     ASSET_IDLE_COOLDOWN_S = 120.0   # after such a sync brought nothing new
     FAIL_BACKOFF_S = 300.0
+    MAX_PARALLEL = 2                # syncs running at once; the rest wait their turn
 
     def __init__(self, git_ops, manager, hub=None, *, identity=None,
                  allow_local: bool = False, parent=None):
@@ -70,6 +155,11 @@ class ProjectSyncService(QObject):
         self._fail_until: dict = {}            # pid -> back off until this
         self._failed_msg: dict = {}            # pid -> the failure already reported
         self._debounce: dict = {}              # pid -> the after-commit timer
+        self._deferred: dict = {}              # pid -> the ONE sync a cooled-down nudge armed
+        self._waiting: list = []               # pids waiting for a free slot, in order
+        self._ok_at: dict = {}                 # pid -> wall time of its last good sync
+        self._ok_msg: dict = {}                # pid -> what that sync said
+        self._git = None                       # GitProbe once probed (None: assume git runs)
         self._period = QTimer(self)
         self._period.setInterval(self.PERIOD_MS)
         self._period.timeout.connect(self._tick)
@@ -81,16 +171,90 @@ class ProjectSyncService(QObject):
             return ""
         return self._mgr.hub_git_remote(pid) or ""
 
-    def eligible(self, pid: str) -> bool:
-        return (self._connected and bool(self.remote_for(pid))
-                and self._mgr.get(pid) is not None)
+    def eligible(self, pid: str) -> Eligibility:
+        """Whether project ``pid`` syncs automatically right now — falsy with the
+        reason when it does not."""
+        why = self._why_not(pid)
+        return Eligibility(not why, why)
+
+    def _why_not(self, pid: str) -> str:
+        if not self.remote_for(pid):
+            return ("not a hub project" if not pid or not self._mgr.is_on_hub(pid)
+                    else "the hub has not given this project a repo yet")
+        if self._mgr.get(pid) is None:
+            return "the project is not on this machine"
+        if self._git is not None and not self._git.ok:
+            return self._git.error or GIT_MISSING
+        if not self._connected:
+            return "not connected to the hub"
+        return ""
 
     @property
     def connected(self) -> bool:
         return self._connected
 
     def in_flight(self, pid: str) -> bool:
-        return pid in self._inflight
+        """A sync of ``pid`` is running or waiting for a free slot."""
+        return pid in self._inflight or pid in self._waiting
+
+    # -- git -------------------------------------------------------------------
+    def set_git(self, probe) -> None:
+        """The startup probe's answer (core.gitbin.GitProbe). While git does not
+        run, nothing syncs and every project's reason says why."""
+        self._git = probe
+        self.changed.emit("")
+
+    @property
+    def git_problem(self) -> str:
+        """Why git does not run here ("" when it does, or before the probe)."""
+        g = self._git
+        return "" if g is None or g.ok else (g.error or GIT_MISSING)
+
+    # -- what the user sees ------------------------------------------------------
+    def last_error(self, pid: str) -> str:
+        """The failure of ``pid``'s last automatic sync ("" once one succeeded)."""
+        return self._failed_msg.get(pid, "")
+
+    def describe(self, pid: str) -> str:
+        """One line on project ``pid``'s automatic sync with the hub (the History
+        dialog shows it)."""
+        if self.git_problem:
+            return (f"Project history and the hub file sync are off: "
+                    f"{_sentence(self.git_problem)}")
+        head = "Automatic sync with the hub"
+        why = self._why_not(pid)
+        if why:
+            return f"{head}: off — {_sentence(why)}"
+        if pid in self._failed_msg:
+            wait = self._fail_until.get(pid, 0.0) - time.monotonic()
+            nxt = f" Next try in {math.ceil(wait / 60)} min." if wait > 0 else ""
+            return f"{head}: failing — {_sentence(self._failed_msg[pid])}{nxt}"
+        if self.in_flight(pid):
+            return f"{head}: running…"
+        if pid in self._ok_at:
+            at = time.strftime("%H:%M", time.localtime(self._ok_at[pid]))
+            return f"{head}: on — last synced at {at}: {_sentence(self._ok_msg[pid])}"
+        return f"{head}: on."
+
+    def attention(self, pid: str) -> tuple:
+        """``(text, tooltip)`` for the status-bar chip while project file sync needs
+        the user's eye — git does not run (whatever project is open), or project
+        ``pid``'s automatic sync is failing (until one succeeds) — else
+        ``("", "")``."""
+        if self.git_problem:
+            path = getattr(self._git, "path", "")
+            where = f"\n\ngit: {path}" if path else ""
+            return (f"Project file sync is off: {self.git_problem}",
+                    f"{_GIT_HELP}{where}")
+        msg = self._failed_msg.get(pid, "") if pid else ""
+        if msg and self.eligible(pid):
+            first = (msg.strip().splitlines() or [""])[0].removeprefix("Not synced: ")
+            short = first if len(first) <= 70 else first[:69].rstrip(" ,;:") + "…"
+            return (f"Project sync failing: {short}",
+                    f"{msg}\n\nThis project's files are not reaching the hub's repo "
+                    "(and the others' are not arriving). ferroDAC retries on its "
+                    "own; Project ▸ History… shows the details.")
+        return ("", "")
 
     # -- triggers --------------------------------------------------------------
     def set_connected(self, on: bool) -> None:
@@ -107,8 +271,10 @@ class ProjectSyncService(QObject):
             self.touch(self._active_id(), "connect")
         else:
             self._period.stop()
-            for t in self._debounce.values():
+            for t in (*self._debounce.values(), *self._deferred.values()):
                 t.stop()
+            self._waiting.clear()
+        self.changed.emit("")
 
     def after_commit(self, pid: str) -> None:
         """A boundary commit landed in project ``pid``: publish it soon (debounced,
@@ -139,15 +305,38 @@ class ProjectSyncService(QObject):
         return ""
 
     def touch(self, pid: str, reason: str = "") -> bool:
-        """A nudge (activation, the hub link, the cadence, a record arriving): sync
-        unless one ran within ``TOUCH_COOLDOWN_S`` (activation and the link always
-        do). Returns True if a sync was queued or is already running."""
+        """A nudge (activation, the hub link, the cadence, a record arriving, a
+        channel renamed): sync now unless one started within ``TOUCH_COOLDOWN_S``
+        (activation and the link always sync). Inside the cooldown a nudge is not
+        dropped: it arms ONE deferred sync for when the cooldown ends (later nudges
+        join it, and any sync that starts first covers it) — except the cadence's
+        own tick, which simply waits for the next one. Returns True if a sync was
+        queued, deferred or is already running."""
         if not self.eligible(pid):
             return False
-        if (reason not in ("connect", "activate")
-                and time.monotonic() - self._last.get(pid, -1e9) < self.TOUCH_COOLDOWN_S):
-            return False
+        if reason not in ("connect", "activate"):
+            wait = self._last.get(pid, -1e9) + self.TOUCH_COOLDOWN_S - time.monotonic()
+            if wait > 0:
+                if reason == "period":
+                    return False
+                self._defer(pid, wait)
+                return True
         return self.sync(pid, reason or "touch")
+
+    def _defer(self, pid: str, wait_s: float) -> None:
+        t = self._deferred.get(pid)
+        if t is None:
+            t = QTimer(self)
+            t.setSingleShot(True)
+            t.timeout.connect(lambda pid=pid: self.sync(pid, "deferred"))
+            self._deferred[pid] = t
+        if not t.isActive():                   # ONE deferred sync, never pushed later
+            t.start(max(1, math.ceil(wait_s * 1000)))
+
+    def deferred(self, pid: str) -> bool:
+        """A nudge inside the cooldown armed a sync of ``pid`` that has not run yet."""
+        t = self._deferred.get(pid)
+        return t is not None and t.isActive()
 
     def asset_missing(self, pid: str, relpath: str = "") -> bool:
         """A document in project ``pid`` cannot load a local image: the file may be
@@ -176,66 +365,102 @@ class ProjectSyncService(QObject):
     def sync(self, pid: str, reason: str = "") -> bool:
         """Queue one sync of project ``pid`` on its git queue. A request while one
         is in flight runs once more after it (the later commit it stands for is
-        not lost); a project in failure backoff is left alone."""
+        not lost); one while ``MAX_PARALLEL`` others run waits for a free slot;
+        a project in failure backoff is left alone."""
         if not self.eligible(pid):
             return False
-        now = time.monotonic()
-        if now < self._fail_until.get(pid, 0.0):
+        if time.monotonic() < self._fail_until.get(pid, 0.0):
             return False
+        t = self._deferred.get(pid)
+        if t is not None:
+            t.stop()                           # this sync covers the deferred nudge
         if pid in self._inflight:
             self._again.add(pid)
             return True
+        if pid in self._waiting:
+            return True
+        if len(self._inflight) >= self.MAX_PARALLEL:
+            if pid == self._active_id():
+                self._waiting.insert(0, pid)   # what the user looks at goes first
+            else:
+                self._waiting.append(pid)
+            return True
+        self._start(pid, reason)
+        return True
+
+    def _start(self, pid: str, reason: str) -> None:
         p = self._mgr.get(pid)
         url = self.remote_for(pid)
         self._inflight.add(pid)
-        self._last[pid] = now
+        self._last[pid] = time.monotonic()
         author = self._identity() if self._identity is not None else None
         hub, allow_local = self._hub, self._allow_local
         log.debug("project %s: sync (%s)", pid[:8], reason)
 
         def work(repo):                        # the git worker
-            if repo.remote_url() != url:
-                repo.set_remote(url, allow_local=allow_local)
+            try:
+                if repo.remote_url() != url:
+                    repo.set_remote(url, allow_local=allow_local)
+            except FileNotFoundError:          # no git: say so, not "[WinError 2]"
+                return SyncResult(False, GIT_MISSING)
             cred = hub.git_credential(pid) if hub is not None else None
-            creds = (cred[1], cred[2]) if cred else None
-            return repo.sync(creds, author=author)
+            if not cred and needs_hub_credential(url, pid):
+                return SyncResult(False, NO_CREDENTIAL)
+            return repo.sync(hub_credential_for(url, pid, cred), author=author)
 
         self._ops.run(p.path, work, title="Syncing project with the hub",
                       why="Publishing this project's files and fetching the others' "
                           "(DESIGN §8.2)",
                       on_done=lambda res, pid=pid: self._done(pid, res),
                       on_error=lambda msg, pid=pid: self._error(pid, str(msg)))
-        return True
+        self.changed.emit(pid)
 
     def _done(self, pid: str, res) -> None:
+        if not getattr(res, "ok", False):
+            self._error(pid, getattr(res, "message", "") or "sync failed")
+            return
         self._inflight.discard(pid)
         asked_by_image = pid in self._asset_reason
         self._asset_reason.discard(pid)
-        if getattr(res, "ok", False):
-            self._fail_until.pop(pid, None)
-            self._failed_msg.pop(pid, None)
-            pulled = list(getattr(res, "pulled", None) or [])
-            pushed = bool(getattr(res, "pushed", False))
-            if pulled:
-                self.synced.emit(pid, pulled)
-            if pulled or pushed:
-                self.status.emit(self._summary(pid, pulled, pushed, res.message))
-            if asked_by_image and not pulled:
-                self._asset_until[pid] = time.monotonic() + self.ASSET_IDLE_COOLDOWN_S
-        else:
-            self._error(pid, getattr(res, "message", "") or "sync failed")
+        self._fail_until.pop(pid, None)
+        self._failed_msg.pop(pid, None)
+        self._ok_at[pid] = time.time()
+        self._ok_msg[pid] = getattr(res, "message", "") or "Synced."
+        pulled = list(getattr(res, "pulled", None) or [])
+        pushed = bool(getattr(res, "pushed", False))
+        if pulled:
+            self.synced.emit(pid, pulled)
+        if pulled or pushed:
+            self.status.emit(self._summary(pid, pulled, pushed, res.message))
+        if asked_by_image and not pulled:
+            self._asset_until[pid] = time.monotonic() + self.ASSET_IDLE_COOLDOWN_S
         if pid in self._again:
             self._again.discard(pid)
             QTimer.singleShot(0, lambda pid=pid: self.sync(pid, "again"))
+        self._next_later()
+        self.changed.emit(pid)
 
     def _error(self, pid: str, msg: str) -> None:
         self._inflight.discard(pid)
         self._asset_reason.discard(pid)
+        self._again.discard(pid)               # the backoff below would refuse it
         self._fail_until[pid] = time.monotonic() + self.FAIL_BACKOFF_S
         if self._failed_msg.get(pid) != msg:
             self._failed_msg[pid] = msg
             log.warning("project %s: sync failed: %s", pid[:8], msg)
             self.status.emit(f"Project sync: {msg}")
+        self._next_later()
+        self.changed.emit(pid)
+
+    def _next_later(self) -> None:
+        """A slot came free: start the syncs waiting for one (next event-loop turn,
+        after a follow-up sync of the project that just finished)."""
+        if self._waiting:
+            QTimer.singleShot(0, self._start_waiting)
+
+    def _start_waiting(self) -> None:
+        while self._waiting and len(self._inflight) < self.MAX_PARALLEL:
+            self.sync(self._waiting.pop(0), "queued")
 
     def _summary(self, pid: str, pulled: list, pushed: bool, message: str) -> str:
         p = self._mgr.get(pid)
@@ -247,6 +472,30 @@ class ProjectSyncService(QObject):
         if pushed:
             parts.append("changes published")
         text = f"{name}: synced with the hub ({', '.join(parts)})"
-        if message.startswith("Merged (kept"):
-            text += " — " + message[len("Merged ("):].rstrip(").") + "."
+        note = message.removesuffix(" Pushed.")          # "Merged (…)." [+ " Pushed."]
+        if note.startswith("Merged (") and note.endswith(")."):
+            text += " — " + note[len("Merged ("):-2] + "."
         return text
+
+
+class ProjectSyncChip(QLabel):
+    """A status-bar chip that keeps a project-sync problem on screen until it is
+    gone — git does not run here, or the active project's automatic sync is
+    failing (``ProjectSyncService.attention``). Hidden while there is none."""
+
+    def __init__(self, service: ProjectSyncService, active_id, parent=None):
+        super().__init__(parent)
+        self._svc = service
+        self._active_id = active_id              # () -> the active project's id
+        self.setStyleSheet("color:#f0883e; font-weight:bold; padding:0 6px;")
+        self.hide()
+        service.changed.connect(self._on_changed)
+
+    def _on_changed(self, _pid: str) -> None:
+        self.refresh()
+
+    def refresh(self) -> None:
+        text, tip = self._svc.attention(self._active_id() or "")
+        self.setText(f"⚠ {text}" if text else "")
+        self.setToolTip(tip)
+        self.setVisible(bool(text))

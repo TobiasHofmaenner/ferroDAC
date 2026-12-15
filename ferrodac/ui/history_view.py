@@ -22,7 +22,7 @@ def _ago(ts: int) -> str:
 
 class HistoryDialog(QDialog):
     def __init__(self, repo, project_name, parent=None, on_remote_changed=None,
-                 author=None, cred=None, git_ops=None):
+                 author=None, cred=None, git_ops=None, sync_status=None):
         super().__init__(parent)
         self.repo = repo
         self._on_remote_changed = on_remote_changed   # app: persist URL + share if on hub
@@ -31,6 +31,8 @@ class HistoryDialog(QDialog):
         #                                               hub git credential for push/pull
         self._git_ops = git_ops                       # app's GitOpQueue: push/pull/
         #                                               checkpoint queue behind its commits
+        self._sync_status = sync_status               # () -> one line on the automatic
+        #                                               hub sync (ProjectSyncService.describe)
         self.setWindowTitle(f"History · {project_name}")
         self.resize(620, 480)
         root = QVBoxLayout(self)
@@ -63,6 +65,13 @@ class HistoryDialog(QDialog):
             rrow.addWidget(b)
         root.addLayout(rrow)
 
+        # the automatic hub sync: on / off and why / failing and why (never silent)
+        self._sync_lbl = QLabel("")
+        self._sync_lbl.setWordWrap(True)
+        self._sync_lbl.setStyleSheet("font-size:11px; color:#c7d0db;")
+        self._sync_lbl.setVisible(False)
+        root.addWidget(self._sync_lbl)
+
         self._list = QListWidget()
         self._list.setStyleSheet("font-family: monospace; font-size: 12px;")
         root.addWidget(self._list, 1)
@@ -89,8 +98,13 @@ class HistoryDialog(QDialog):
         self.refresh()
 
     def refresh(self):
-        url = self.repo.remote_url()
-        self._remote_lbl.setText(f"Remote: {url}" if url else "Remote: none set")
+        self.refresh_sync()
+        try:
+            url = self.repo.remote_url()
+        except OSError:                              # no git (FileNotFoundError)
+            url = None
+        self._remote_lbl.setText("Remote: unknown — git does not run here" if url is None
+                                 else f"Remote: {url}" if url else "Remote: none set")
         self._list.clear()
         hist = self.repo.log(200)
         if not hist:
@@ -99,6 +113,15 @@ class HistoryDialog(QDialog):
             return
         for h in hist:
             self._list.addItem(f"{h['sha'][:8]}   {_ago(h['time']):>9}   {h['message']}")
+
+    def refresh_sync(self):
+        """Re-read the automatic sync's line (cheap: no git runs)."""
+        text = self._sync_status() if self._sync_status is not None else ""
+        try:
+            self._sync_lbl.setText(text)
+            self._sync_lbl.setVisible(bool(text))
+        except RuntimeError:                         # dialog closed
+            pass
 
     def _set_remote(self):
         url, ok = QInputDialog.getText(

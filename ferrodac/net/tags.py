@@ -48,12 +48,15 @@ async def _watch(stub):
 class HubTagSync(RecordSync):
     _thread_name = "hub-tags"
     _disconnect_label = "tag sync"
+    _title_field = "label"                     # a tag is named by its label
+    _reassert_taken = True                     # the hub keeps tag tombstones
 
     def __init__(self, addr: str, agent_id: str = "ferrodac",
-                 on_tag=None, on_state=None):
+                 on_tag=None, on_state=None, on_refused=None):
         super().__init__(
             addr, agent_id=agent_id, stub_factory=rpc.TagsStub,
             publish_rpc=_publish, delete_rpc=_delete, watch_rpc=_watch,
             to_proto=convert.tag_to_proto, from_proto=convert.tag_from_proto,
             on_record=on_tag,                  # (Marker) — an incoming tag/tombstone
-            on_state=on_state, report_as="tag", logger=log)
+            on_state=on_state, report_as="tag", logger=log,
+            on_refused=on_refused)             # (key, message) — an edit not kept

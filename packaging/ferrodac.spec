@@ -21,6 +21,10 @@
 # Linux binary, not a Windows .exe. OCR (camera text detection) additionally
 # needs Tesseract installed separately on the target machine; it degrades
 # gracefully if `tesseract` is not on PATH.
+#
+# The Windows release also bundles git (MinGit, see "Git for Windows" below):
+# point FERRODAC_MINGIT at an unpacked MinGit zip before building — release CI
+# downloads the pinned one (.github/workflows/build.yml).
 
 import importlib
 import os
@@ -122,6 +126,41 @@ for _dp, _dn, _fn in os.walk(_WEB):
         datas += [(os.path.join(_dp, _f), os.path.relpath(_dp, ROOT))]
 
 binaries = []
+
+# Git for Windows (MinGit). Project history and the hub file sync shell out to
+# `git` (DESIGN §8.2), and a lab PC without git used to fail silently. Release CI
+# downloads the official MinGit zip (pinned version + SHA-256; the standard build,
+# not the BusyBox one: the sync's credential helper runs in its sh) and unpacks it
+# into $FERRODAC_MINGIT. It ships UNMODIFIED as _internal/mingit/, with the GPLv2
+# text (this repo's LICENSE) and a source offer beside it; in the frozen app
+# ferrodac/__init__.py puts mingit/cmd first on PATH (core/gitbin.py).
+# Its files go to COLLECT as plain DATA entries, NOT through Analysis: Analysis
+# would reclassify MinGit's .exe/.dll files as binaries and pull their
+# dependencies (MinGit's own OpenSSL, curl, ...) into _internal/ beside Python's.
+# A Windows build without the variable warns and ships no git (the frozen
+# self-check's required "git" check then fails it); a variable that does not point
+# at a MinGit aborts the build.
+mingit = []
+_MINGIT = os.environ.get("FERRODAC_MINGIT", "")
+if _MINGIT:
+    if not os.path.isfile(os.path.join(_MINGIT, "cmd", "git.exe")):
+        raise SystemExit(f"[ferrodac.spec] FERRODAC_MINGIT={_MINGIT!r} is not an "
+                         "unpacked MinGit (no cmd/git.exe)")
+    for _dp, _dn, _fn in os.walk(_MINGIT):
+        for _f in _fn:
+            _src = os.path.join(_dp, _f)
+            mingit.append((os.path.join("mingit", os.path.relpath(_src, _MINGIT)),
+                           _src, "DATA"))
+    mingit += [
+        (os.path.join("mingit", "COPYING.GPLv2.txt"), os.path.join(ROOT, "LICENSE"),
+         "DATA"),
+        (os.path.join("mingit", "SOURCE-OFFER.txt"),
+         os.path.join(ROOT, "packaging", "mingit", "SOURCE-OFFER.txt"), "DATA"),
+    ]
+    print(f"[ferrodac.spec] bundling MinGit from {_MINGIT}: {len(mingit)} files")
+elif sys.platform == "win32":
+    print("::warning::[ferrodac.spec] MinGit not bundled (FERRODAC_MINGIT is unset): "
+          "the app will need a git on PATH")
 
 
 def _require(*modules):
@@ -292,6 +331,7 @@ coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
+    mingit,               # _internal/mingit/, copied as is (see "Git for Windows")
     strip=False,
     upx=False,
     name="ferroDAC",

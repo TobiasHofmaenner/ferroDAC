@@ -857,9 +857,41 @@ lost label is typed again). Any other conflict undoes the
 merge (`merge --abort`) and is reported with the file names — the user's work is
 never auto-merged away. A push origin rejects because it moved meanwhile is
 retried once after another fetch+merge. Unrelated histories merge (every
-existing cache folder has its own). A failing project backs off five minutes
+existing cache folder has its own) — but such a FIRST sync (no commit in common
+with origin: a cache folder that never had a remote, a bench that had no git)
+keeps ours only for the record files: the folder's README (often just the
+starter), documents, reports and channel names were made without the team's
+history, and keep-ours would push them over the team's copies. There origin's
+copy is taken and the folder's own is saved beside it as `<name> (copy from <host>
+<date>)<ext>` and published with the merge (nothing is lost; an untouched starter
+README is not kept). A failing project backs off five minutes
 and is reported once per reason. No hub change: the hub already provisions the
 repo and hands out the credential (`Projects.GetGitCredential`).
+
+**Never silent (1.4.x).** A lab PC without git logged `[WinError 2]` for weeks and
+nobody saw it. Now: the Windows release bundles the official MinGit (pinned version
+and SHA-256 in the build workflow; `_internal/mingit/`, first on PATH in the frozen
+app; its GPLv2 text and a source offer beside it), and its self-check requires that
+git to commit and to answer the sync's credential helper. At startup the app probes
+git (`core/gitbin.py`) and, while it does not run, a persistent status-bar chip
+says "Project file sync is off: git is not installed"; the same chip stays up while
+the active project's automatic sync is failing, and the History dialog shows each
+project's sync state and why it is off (`ProjectSyncService.eligible` returns the
+reason). `ProjectRepo.sync` really never raises. A repo the hub provisioned (named
+after the project id) is never synced without the hub's credential: when the hub
+does not hand it out, the sync is skipped and says so (git without it failed as a
+misleading "could not read Username"); a remote set by hand keeps using the
+machine's own git credentials, and the unattended sync never lets a credential
+helper open a window (`GCM_INTERACTIVE=never`); the hub's credential is injected
+only for the hub's own repo (the URL it was handed out for, or a provisioned
+repo), never sent to a remote set by hand. A nudge inside the 30 s cooldown
+re-arms one deferred sync instead of being dropped, and at most two syncs run at
+once. A hub record arriving nudges the OPEN project only, and only when it is
+that project's record: the hub re-sends every record at each (re)connect and each
+apply rewrites the cache's `project.json` and layouts, so syncing every project
+on every record would publish those rewrites over collaborators' git-only edits
+from every bench at every connect. Projects that are not open keep catching up
+when activated, until the record and git have one owner.
 
 ### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
 
@@ -1426,6 +1458,46 @@ four-lens review):**
   `core/tag.py` + `net/convert.py`, stamping in `MarkerModel.stamp_membership`; pinned
   rules in `tests/test_record_rules.py`. The navigator section, chooser and Events
   name provider are the UI package.
+- *Built (no silent record failures, 1.4.x, 2026-12-15; client only, no format or
+  hub change):* `RecordSync` reads the Ack. A taken record leaves the pending map (only
+  unanswered records replay on a reconnect). The hub acks tags and samples before its
+  coalesced flush (~1 s), so a hub that dies right after an ack loses the record;
+  1.4 re-sent every record of the session on each reconnect and so healed that. Now
+  tags and samples keep what was taken and send it once more, quietly, at the next
+  session's replay (a hub that holds it, or newer, answers "stale/duplicate"; one
+  that lost it takes it back — safe because their tombstones are kept on the hub).
+  Projects are not re-sent: the hub writes a project's folder before it answers,
+  and keeps no project tombstones, so a re-send could undo a delete. A record the hub
+  did not keep — `ok=False`, or `ok=True` with `"stale/duplicate"` — leaves the
+  pending map too and is judged against the hub's own copy from the watch: a plain
+  re-send is silent; a lost edit (a newer version won, another bench's edit of the
+  same version won, a peer deleted it, a newer peer edit undid a delete) is said
+  once as a WARNING in the Log, on the status bar and as a "not kept" marker on the
+  sync read-out until clicked; the status-bar notice is said once ever (the keys are
+  kept in the app settings), since a same-version collision lasts and every connect
+  meets it again. The app's connect-time catalog push is marked `resync` (a copy,
+  not an edit), so only a same-version collision or an undone delete is said for it.
+  A replay goes on past a failing record; a lost link (UNAVAILABLE/CANCELLED) ends
+  the session. A replayed tombstone still goes through Publish, never Delete (whose
+  bump would wipe a newer peer edit); its loss is now said instead of the record
+  silently coming back.
+  Project send failures are reported like tags and samples. `MarkerModel.upsert`
+  carries the never-synced `run_dir` and `immutable` over from the tag it replaces.
+  Stopgap until layouts merge: on a hub project the layout autosave republishes the
+  record only when the dashboard's layout content (`MainWindow._canonical_layout`:
+  the layout without the window-derived group dock blobs; devices and the panel
+  arrangement are outside it) changed since it was loaded or last written — a port
+  re-emit or the app closing no longer puts a stale bench's copy over a colleague's
+  newer one. Without such a change the open named file is still rewritten (so the
+  arrangement and devices persist) while the layout in it is this bench's — the
+  dashboard's, or unchanged since this dashboard loaded or wrote it; a colleague's
+  layout that a hub record put there is left alone. An arrangement-only change is
+  therefore not shared until the next publish of the project, and a hub snapshot of
+  the same version puts the hub's copy back in the file until the next autosave.
+  Renaming, duplicating or deleting a named layout of a hub project now publishes at
+  once. Not covered: an edit made while the app
+  was never connected that a peer then superseded at a HIGHER version is
+  indistinguishable from an old copy without a per-record sync base (Phase 2).
 - *Built (procedures UI, 2026-12-02):* procedure result tags carry the trigger's
   `sample:` refs (else the covering span's) and their `procedure:` ref through the
   host's tag upsert, error tags stay local (`MarkerModel.mark_local_only`), and

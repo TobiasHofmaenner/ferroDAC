@@ -16,7 +16,9 @@ Checks, in order: ``imports`` (the modules PyInstaller tends to miss), ``units``
 (pint and its registry data), ``contract`` (hub networking: grpc + the generated
 stubs, ``net.GRPC_AVAILABLE``), ``store`` (a Zarr round-trip in a temp dir),
 ``drivers`` (every builtin device module imports and registers its drivers),
-``assets`` (bundled data files), ``ocr`` (the General OCR engine; NOT required:
+``assets`` (bundled data files), ``git`` (git runs, commits and answers the hub
+sync's credential helper; required only in the Windows build, which bundles
+MinGit and must run THAT git), ``ocr`` (the General OCR engine; NOT required:
 OCR is optional in a release) and, unless ``gui=False``, ``gui`` (a hidden
 MainWindow is built on a temp data root and must have its durable store).
 
@@ -182,6 +184,64 @@ def _check_assets() -> str:
             f"{len(procs)} built-in procedures")
 
 
+def _bundles_git() -> bool:
+    """The Windows release bundles MinGit (packaging/ferrodac.spec): there git is
+    part of the build, so the git check is required."""
+    return sys.platform == "win32" and bool(getattr(sys, "frozen", False))
+
+
+def _check_git() -> str:
+    """git runs: project history and the hub file sync need it (DESIGN §8.2). In
+    the Windows build it is BUNDLED (MinGit): it must be in the bundle with its
+    licence and source offer, and be the git that runs (ferrodac/__init__.py puts
+    it first on PATH). Then, in a temp dir: a project commit, and the credential
+    helper the sync injects answering ``git credential fill`` — it runs in git's
+    sh, which a BusyBox MinGit would lack."""
+    from ferrodac.core.gitbin import BUNDLED_DIR, bundle_dir, bundled_git_cmd, probe_git
+    from ferrodac.core.proc import run_hidden
+    from ferrodac.core.projectgit import ProjectRepo, _credential_helper
+
+    probe = probe_git()
+    if not probe.ok:
+        raise CheckFailed(probe.error + (f" ({probe.path})" if probe.path else ""))
+    where = probe.path
+    if _bundles_git():
+        cmd = bundled_git_cmd()
+        mingit = os.path.join(bundle_dir(), BUNDLED_DIR)
+        if not cmd:
+            raise CheckFailed("the bundled MinGit is missing (no "
+                              f"{os.path.join(mingit, 'cmd', 'git.exe')})")
+        if (os.path.normcase(os.path.dirname(os.path.abspath(probe.path)))
+                != os.path.normcase(os.path.abspath(cmd))):
+            raise CheckFailed(f"git resolves to {probe.path}, not the bundled {cmd}")
+        missing = [n for n in ("LICENSE.txt", "COPYING.GPLv2.txt", "SOURCE-OFFER.txt")
+                   if not os.path.isfile(os.path.join(mingit, n))]
+        if missing:
+            raise CheckFailed("the bundled MinGit lacks " + ", ".join(missing))
+        where = "bundled MinGit"
+    with tempfile.TemporaryDirectory(prefix="ferrodac-selfcheck-git-",
+                                     ignore_cleanup_errors=True) as d:
+        proj = os.path.join(d, "project")
+        os.makedirs(proj)
+        with open(os.path.join(proj, "project.json"), "w", encoding="utf-8") as f:
+            f.write("{}\n")
+        repo = ProjectRepo(proj)
+        if not repo.commit("self-check", author=("ferroDAC self-check",
+                                                 "self-check@ferrodac.local")):
+            raise CheckFailed(f"a project commit failed: {repo.last_error or 'no commit'}")
+        args, env = _credential_helper(("self-check", "self-check-token"))
+        r = run_hidden(["git", *args, "credential", "fill"],
+                       input="protocol=https\nhost=self-check.invalid\n\n",
+                       capture_output=True, text=True, timeout=60, cwd=d,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0",
+                            "GCM_INTERACTIVE": "never", **env})
+        if "password=self-check-token" not in (r.stdout or ""):
+            why = [ln.strip() for ln in (r.stderr or "").splitlines() if ln.strip()]
+            raise CheckFailed("the sync's credential helper did not answer"
+                              + (f" ({why[0]})" if why else ""))
+    return f"{probe.version} ({where}): a commit and the sync's credential helper work"
+
+
 def _check_ocr() -> str:
     """The General OCR engine builds its model (its .onnx files + config are data
     files). A fresh instance, so the app's shared engine state is not touched."""
@@ -245,6 +305,7 @@ def _checks(gui: bool) -> list:
         ("store", True, _check_store),
         ("drivers", True, _check_drivers),
         ("assets", True, _check_assets),
+        ("git", _bundles_git(), _check_git),
         ("ocr", False, _check_ocr),
     ]
     if gui:

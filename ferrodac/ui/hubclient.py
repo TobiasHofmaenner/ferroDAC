@@ -17,7 +17,7 @@ import logging
 import socket
 import threading
 
-from qtpy.QtCore import QObject, Qt, Signal
+from qtpy.QtCore import QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
                             QLabel, QLineEdit, QVBoxLayout)
 
@@ -26,6 +26,13 @@ from ..net import convert
 from ._common import app_settings
 
 log = logging.getLogger("ferrodac.hubclient")
+
+# The refusal notices already shown (RecordSync's "<kind>:<id>:v<version>:<reason>"
+# keys), kept in the app settings across runs, newest last: a divergence that lasts —
+# a same-version collision, a record the hub refuses — meets the same refusal on
+# every connect, and is said once, not on every launch. Local preference state.
+_REFUSALS_SAID_KEY = "hub/refusals_said"
+_REFUSALS_SAID_MAX = 500
 
 
 class HubController(QObject):
@@ -41,6 +48,8 @@ class HubController(QObject):
     _sources_loaded = Signal(object, object)  # (tier, [(key,name,unit,dtype)]) — the
     #                                           off-thread ListSources landed
     status = Signal(str)                  # human status line
+    notice = Signal(str)                  # a status line that must not be missed (a hub
+    #                                       project's local work replaced, hidden or kept)
     sync_status = Signal(str, str)        # store-sync (state, detail) — §12.1
     connection_changed = Signal(bool)     # connected ↔ disconnected (intent/mode)
     link_state = Signal(str, str)         # REAL gRPC link: connecting|connected|error|
@@ -62,6 +71,11 @@ class HubController(QObject):
     _do_add = Signal(str)                 # marshal manager.add(instance_id) to the GUI thread
     _do_remove = Signal(str)              # marshal manager.remove(instance_id) to the GUI thread
     _add_refused = Signal(str, str)       # (agent_id, instance_id): our add request failed
+    _record_refused = Signal(str, str)    # (key, message): the hub did not keep an edit
+    # an edit of ours (tag / sample / project) the hub did NOT keep — superseded, a
+    # same-version collision, deleted by a peer, refused — as one user-facing line
+    # (a burst of them is summarised); each one is also a WARNING in the log
+    records_refused = Signal(str)
 
     def __init__(self, dashboard, engine, manager, parent=None, store=None,
                  resolver=None, video_store=None, reads=None):
@@ -87,12 +101,16 @@ class HubController(QObject):
         self._samples_wired = False
         self._promptwatch = None         # viewer-side WatchPrompts client (interaction §7.3)
         self._projsync = None            # hub project sync (opt-in, role-independent)
+        self._project_sent: dict = {}    # pid -> newest version handed to THIS _projsync
+        self._keep_offline = None        # (path, done) -> None: commit a folder (the app)
+        self._held: dict = {}            # pid -> [token, record] waiting on that commit
+        self._told_kept: set = set()     # deleted on the hub, kept here: said once
         self._docsync = None             # live collab-editing relay (role-independent)
         self._doc_bridges: dict = {}     # doc_id -> [DocBridge] currently collaborating
         self._aid = ""                   # this client's agent id (ferrodac@host)
         self._collab_actor = ""          # collab presence name (display name or aid)
         self._project_mgr = None         # set post-construction (after _setup_projects)
-        self._on_projects = None         # () -> refresh the Projects dock
+        self._on_projects = None         # (pid="") -> refresh the Projects dock
         self._sync = None                # store-and-forward SyncRunner (agent role)
         self._videosync = None           # ambient-video segment sync (§9.3 phase 3)
         self._video_backfill = None      # hub-backed VideoSyncEngine for scrub pulls
@@ -127,12 +145,25 @@ class HubController(QObject):
         self._do_remove.connect(self._gui_remove_device, Qt.QueuedConnection)
         self._add_refused.connect(self._forget_requested_add,
                                   Qt.ConnectionType.QueuedConnection)
+        self._record_refused.connect(self._on_record_refused_gui,
+                                     Qt.ConnectionType.QueuedConnection)
+        self._refusals_said: set = set()   # keys said this run (+ the settings' list)
+        self._refusals: list = []          # messages waiting for the coalesced notice
+        self._refusal_timer = QTimer(self)
+        self._refusal_timer.setSingleShot(True)
+        self._refusal_timer.setInterval(400)
+        self._refusal_timer.timeout.connect(self._flush_refusals)
 
-    def set_projects(self, project_mgr, on_change) -> None:
+    def set_projects(self, project_mgr, on_change, keep_offline=None) -> None:
         """Wire hub-project sync to the client ProjectManager (called by the app
-        after it builds the manager). `on_change` refreshes the Projects UI."""
+        after it builds the manager). `on_change(pid="")` refreshes the Projects
+        UI; `pid` names the project whose record arrived ("" on a disconnect).
+        `keep_offline(path, done)` commits a project folder to its history and then
+        calls `done(kept: bool)`: run before the hub's version replaces offline
+        edits (``_on_project_gui``)."""
         self._project_mgr = project_mgr
         self._on_projects = on_change
+        self._keep_offline = keep_offline
 
     def set_samples(self, store) -> None:
         """Wire hub sample sync to the app's SampleStore (core.samples). Samples
@@ -145,12 +176,17 @@ class HubController(QObject):
         if sync is not None and store is not None:
             self._wire_samples()
             for smp in store.snapshot():
-                sync.publish(smp)
+                sync.publish(smp, resync=True)
 
     def publish_project(self, record: dict) -> None:
-        """Push a project record up (opt-in: an 'on hub' create / edit / share)."""
+        """Push a project record up (opt-in: an 'on hub' create / edit / share).
+        With no link it is not sent (nor held): the edit stays in the folder, and
+        the record goes up when the hub lists the project again (_on_project_gui)."""
         if self._projsync is not None and record:
-            self._projsync.publish(record)
+            self._projsync.publish(record)     # held + replayed across link drops
+            pid = record.get("id") or ""
+            self._project_sent[pid] = max(self._project_sent.get(pid, 0),
+                                          int(record.get("version") or 1))
 
     @property
     def available(self) -> bool:
@@ -291,24 +327,25 @@ class HubController(QObject):
         # whenever connected, regardless of agent/viewer (DESIGN §7.3).
         self._tagsync = HubTagSync(addr, agent_id=aid,
                                    on_tag=lambda m: self._tag.emit(m),
-                                   on_state=self._state_cb("tags"))
+                                   on_state=self._state_cb("tags"),
+                                   on_refused=self._refused_cb)
         self._tagsync.start()
         self._wire_tags()
         markers = self.dashboard.markers
         for m in markers.snapshot():                  # push our current tags up
             if not markers.is_local_only(m.id):       # (local-only tags stay here)
-                self._tagsync.publish(m)
+                self._tagsync.publish(m, resync=True)
         # Samples ride their own channel and sync exactly like tags (§18.2): the
         # whole catalog, tombstones included, goes up on connect.
         if self._samples is not None:
             from ..net.samples import HubSampleSync
             self._samplesync = HubSampleSync(
                 addr, agent_id=aid, on_sample=lambda smp: self._sample.emit(smp),
-                on_state=self._state_cb("samples"))
+                on_state=self._state_cb("samples"), on_refused=self._refused_cb)
             self._samplesync.start()
             self._wire_samples()
             for smp in self._samples.snapshot():
-                self._samplesync.publish(smp)
+                self._samplesync.publish(smp, resync=True)
         # Projects ride their own channel too, but are OPT-IN — we just watch +
         # publish on demand; we never auto-push local projects (DESIGN §8.1).
         if self._project_mgr is not None:
@@ -316,7 +353,7 @@ class HubController(QObject):
             self._projsync = HubProjectSync(
                 addr, agent_id=aid,
                 on_project=lambda rec: self._project.emit(rec),
-                on_state=self._state_cb("projects"))
+                on_state=self._state_cb("projects"), on_refused=self._refused_cb)
             self._projsync.start()
         # Docs ride their own channel too (role-independent, opt-in): the relay is
         # always available while connected; a DocView joins a room only when the
@@ -428,10 +465,15 @@ class HubController(QObject):
             stop_all(clients, timeout=2.0)
         self._agent = self._viewer = self._promptwatch = None
         self._tagsync = self._projsync = self._docsync = None
+        self._project_sent.clear()               # its pending records went with it
+        self._held.clear()                       # the next link delivers them again
         self._samplesync = None
         self._doc_bridges.clear()
         if self._project_mgr is not None:
-            self._project_mgr.clear_hub()        # hub projects aren't offline
+            # hub projects STAY, as offline copies: each folder is a complete local
+            # copy (DESIGN §20.1); edits are git commits, and the record goes up
+            # when the hub delivers the project again (_on_project_gui)
+            self._project_mgr.set_hub_offline()
             if self._on_projects is not None:
                 self._on_projects()
         self.dashboard.send_command = None       # control seam gone with the viewer
@@ -508,15 +550,160 @@ class HubController(QObject):
         if self._samples is not None:
             self._samples.upsert(sample)
 
+    # -- edits the hub did not keep (all record kinds) ------------------------
+    def _refused_cb(self, key: str, message: str) -> None:
+        """RecordSync's on_refused (a worker thread) → the GUI thread."""
+        self._record_refused.emit(key, message)
+
+    def _on_record_refused_gui(self, key: str, message: str) -> None:
+        """Queue one refusal for the coalesced notice — once per key, ever (a
+        reconnect or the next launch re-pushes the catalog and may meet the same
+        one; the log still has it each time)."""
+        if not self._first_refusal(key):
+            return
+        self._refusals.append(message)
+        self._refusal_timer.start()
+
+    def _first_refusal(self, key: str) -> bool:
+        """Whether ``key`` is said for the first time — in this run or an earlier
+        one (the app settings, bounded, oldest dropped first) — and remember it."""
+        if key in self._refusals_said:
+            return False
+        self._refusals_said.add(key)
+        try:
+            raw = app_settings().value(_REFUSALS_SAID_KEY, [], type=list)
+        except Exception:                             # noqa: BLE001 — per run then
+            log.warning("refusal notices said before could not be read",
+                        exc_info=True)
+            raw = []
+        said = [str(k) for k in raw] if isinstance(raw, list) else []
+        if key in said:
+            return False
+        said.append(key)
+        app_settings().setValue(_REFUSALS_SAID_KEY, said[-_REFUSALS_SAID_MAX:])
+        return True
+
+    def _flush_refusals(self) -> None:
+        """One status line for a burst: the sentence itself for one refusal, else a
+        count (each one is in the log already, from RecordSync)."""
+        msgs, self._refusals = self._refusals, []
+        if not msgs:
+            return
+        if len(msgs) == 1:
+            self.records_refused.emit(msgs[0])
+        else:
+            self.records_refused.emit(
+                f"The hub did not keep {len(msgs)} of your edits (newer or colliding "
+                f"versions from other benches) — see the Log for which.")
+
     def _on_project_gui(self, record) -> None:
         """An incoming project record from the hub (GUI thread). Materialise it into
         the ProjectManager cache (LWW); the manager ignores our own echo by version.
-        Then refresh the Projects UI."""
-        if self._project_mgr is None:
+
+        A record OLDER than our copy means edits the hub never got — made offline,
+        or before a restart, when there was no link to publish them on: ours goes
+        up now (the publish the edit would have made). Not when that version is
+        already on its way (the older record is the echo of an earlier publish).
+
+        A record that changed the project while this copy was edited offline
+        (``offline_loss``: both sides edited) wins — even an older one — but never
+        silently: the copy's folder is committed first (``keep_offline``, so the
+        offline state is in the project history), then the record is applied, a
+        WARNING is logged and the status bar says what was replaced. Records for
+        that project wait until the commit has run.
+
+        A tombstone hides the copy (its folder stays); the user is told when it was
+        the active project or held offline edits (then it is kept, offline).
+        Then refresh the Projects UI, naming the project (its files may follow)."""
+        mgr = self._project_mgr
+        if mgr is None:
             return
-        self._project_mgr.apply_hub_record(record)
-        if self._on_projects is not None:
-            self._on_projects()
+        pid = str(record.get("id") or "")
+        held = self._held.get(pid)
+        if held is not None:                     # the offline copy is being committed:
+            held[1] = record                     # the newest record applies after it
+            return
+        if mgr.offline_loss(record) and self._keep_offline is not None:
+            copy = mgr.hub_copy(pid)
+            token = object()
+            self._held[pid] = [token, record]
+            try:
+                self._keep_offline(copy.path, lambda kept=True, t=token:
+                                   self._release_held(pid, t, bool(kept)))
+            except Exception:                    # noqa: BLE001 — apply it regardless
+                log.exception("project %s: could not commit the offline copy", pid)
+                self._release_held(pid, token, False)
+            return
+        self._apply_project(record, None)
+
+    def _release_held(self, pid: str, token, kept: bool) -> None:
+        held = self._held.get(pid)
+        if held is None or held[0] is not token:
+            return                               # a disconnect dropped it
+        del self._held[pid]
+        self._apply_project(held[1], kept)
+
+    def _apply_project(self, record, kept) -> None:
+        """Apply one hub record (see ``_on_project_gui``). ``kept``: whether the
+        offline copy was committed first (None: no commit was attempted)."""
+        mgr = self._project_mgr
+        if mgr is None:
+            return
+        pid = str(record.get("id") or "")
+        if record.get("deleted"):
+            self._apply_tombstone(record)
+        else:
+            lost = mgr.offline_loss(record)
+            saved = ""
+            if lost and not kept:                # no commit: keep the record beside it
+                saved = mgr.save_offline_record(pid)
+            p = mgr.apply_hub_record(record, force=bool(lost))
+            if lost and p is not None:
+                self._say_replaced(p, lost, kept, saved)
+            if (p is not None and getattr(p, "is_hub", False)
+                    and int(record.get("version") or 1) < p.version
+                    and self._project_sent.get(p.id, 0) < p.version):
+                self.publish_project(p.to_record())
+        if self._on_projects is not None and pid not in self._held:
+            self._on_projects(pid)
+
+    def _say_replaced(self, p, lost: list, kept, saved: str) -> None:
+        where = ("they are in the project history" if kept else
+                 f"they are saved in {saved}" if saved else
+                 "they could NOT be saved — see the log")
+        log.warning("project %s (%s): the hub's newer version replaced changes made "
+                    "here offline (differs in: %s); %s", p.id, p.name, ", ".join(lost),
+                    where)
+        self.notice.emit(f"Project “{p.name}”: the hub's newer version replaced changes "
+                         f"made here offline ({', '.join(lost)}); {where}.")
+
+    def _apply_tombstone(self, record) -> None:
+        mgr = self._project_mgr
+        if mgr is None:
+            return
+        pid = str(record.get("id") or "")
+        copy = mgr.hub_copy(pid)
+        was_active = copy is not None and mgr.active is copy
+        mgr.apply_hub_record(record)
+        if copy is None:
+            return
+        if mgr.hub_copy(pid) is copy:            # kept: it holds unsent offline edits
+            if pid in self._told_kept:           # (every snapshot repeats the tombstone)
+                return
+            self._told_kept.add(pid)
+            log.warning("project %s (%s) was deleted on the hub; this copy has changes "
+                        "made offline that no hub received, so it is kept (offline) at %s",
+                        pid, copy.name, copy.path)
+            self.notice.emit(f"Project “{copy.name}” was deleted on the hub — this copy "
+                             "has changes made offline and is kept here (⌫ Remove hides it).")
+        elif was_active:
+            log.warning("project %s (%s) was deleted on the hub; its folder is kept at %s",
+                        pid, copy.name, copy.path)
+            self.notice.emit(f"Project “{copy.name}” was deleted on the hub — its folder "
+                             f"is kept at {copy.path}")
+        else:
+            log.info("project %s (%s) was deleted on the hub; its folder is kept at %s",
+                     pid, copy.name, copy.path)
 
     # -- docs collab relay (role-independent; opt-in per DocView) ------------
     # The hub treats THIS APP as ONE member per doc (one Docs.Session stream), so a
