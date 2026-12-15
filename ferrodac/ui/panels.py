@@ -2139,10 +2139,22 @@ class ChartPanel(Panel):
 
     def trim_to(self, x_min):
         """Drop buffered points older than x_min so the live window slides instead
-        of growing (slide mode). In grow mode the buffer's own cap bounds it."""
+        of growing (slide mode). In grow mode the buffer's own cap bounds it.
+        Called by ChartFeed.trim_live only (DESIGN §22 I-6)."""
         for key, buf in self._buf.items():
             if buf.trim(x_min):
                 self._set_curve_data(key)
+
+    def held_x_range(self):
+        """The X (time) range while the chart HOLDS it — a user pan or zoom, a linked
+        sibling's (set_x_range) or a parked frame switched X autorange off — else
+        None (X follows its data). ChartFeed.trim_live keeps the history left of a
+        held view (DESIGN §22 I-12)."""
+        vb = self.plot.getViewBox()
+        if vb.autoRangeEnabled()[0]:
+            return None
+        (a, b), _ = vb.viewRange()
+        return float(a), float(b)
 
 
 class _FlagFace(QFrame):

@@ -1945,3 +1945,43 @@ def test_the_auto_button_on_a_parked_chart_frames_the_window(qapp):
     a.plot.getViewBox().setXRange(BASE + 29_000, BASE + 29_500, padding=0)
     a._pi.autoBtn.clicked.emit(None)                     # LIVE: the plain autorange
     assert a._pi.vb.autoRangeEnabled()[0]
+
+
+# -- §22 phase C: the sliding window's trim through the owner (C1) ---------------------
+
+@pytest.mark.ui
+def test_the_live_trim_keeps_the_history_of_a_held_view(qapp):
+    """Phase C (C1): the live and play ticks trim through ChartFeed.trim_live, the
+    curve buffers' one writer (I-6). A chart following on autorange trims at the
+    window start as before; a chart whose X the user holds keeps one view width left
+    of its view (min(t0, view left - view width)) and drops what lies before that;
+    a panel that is not a chart (a waterfall's scans) trims at the window start. The
+    old Dashboard.trim_live cut every chart at the window start on every 500 ms
+    tick, so a LIVE zoom into the past popped out on each tick (I-12)."""
+    st, tc, (panel,), reads, resolver, cf = _view_rig()
+    trims = []
+    other = types.SimpleNamespace(trim_to=trims.append)  # a waterfall-like panel
+    cf._panels = lambda: [panel, other]
+    t0 = BASE + 27_000.0
+    assert panel._pi.vb.autoRangeEnabled()[0]            # following: X autoranges
+    cf.trim_live(t0)
+    assert np.asarray(panel._buf["dev/a"].x)[0] >= t0    # slid as before
+    assert trims == [t0]
+    vb = panel._pi.vb
+    for lo, hi in ((BASE + 10_000, BASE + 11_000), (BASE + 20_000, BASE + 21_000)):
+        vb.setXRange(lo, hi, padding=0)                  # the user pans into the past
+        n0 = len(reads.pending)
+        cf.on_chart_zoom(panel, lo, hi)
+        _deliver_all(reads, resolver, since=n0)
+    assert _in(panel, "dev/a", 10_000, 11_000) > 100     # both stretches drawn
+    assert panel.held_x_range() == (BASE + 20_000, BASE + 21_000)
+    cf.trim_live(t0 + 100)
+    assert _in(panel, "dev/a", 20_000, 21_000) > 100     # the held view keeps its data
+    x = np.asarray(panel._buf["dev/a"].x)
+    assert x[0] >= BASE + 19_000                         # ...one view width left of it
+    assert _in(panel, "dev/a", 10_000, 11_000) == 0
+    assert trims == [t0, t0 + 100]                       # the waterfall at t0 still
+    panel._pi.autoBtn.clicked.emit(None)                 # 'A': X follows again (LIVE)
+    assert panel.held_x_range() is None
+    cf.trim_live(t0 + 200)
+    assert np.asarray(panel._buf["dev/a"].x)[0] >= t0 + 200

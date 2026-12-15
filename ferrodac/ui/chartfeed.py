@@ -71,6 +71,11 @@ read did not serve reach the panel as its loading band (ChartPanel.set_pending):
 a span a read FAILED to serve breaks the line; a request in flight never does (I-12:
 a zoom between two drawn samples keeps the segment joining them until it lands).
 
+The live and play ticks trim the panels behind the sliding window through
+`trim_live()` as well (I-6): a chart whose X the user holds (a pan or zoom switched
+its X autorange off) keeps one view width left of its view, so a LIVE zoom into the
+past is not cut away again on the next tick (I-12).
+
 Every envelope is clipped to its request's t1 before it is handed over.
 
 A request's callbacks hold its panel WEAKLY: a read worker drops them, and a panel
@@ -421,6 +426,29 @@ class ChartFeed:
         self._adv_busy = False
         self._adv_range = None
         self._adv_trace = {}                         # a new dict: in-flight work keeps its own
+
+    # -- the sliding window's trim (I-6/I-7) -------------------------------------
+    def trim_live(self, t0: float) -> None:
+        """The live tick (LIVE following) and the play tick slide the window: each
+        panel drops what it buffered before the window start `t0`
+        (Widget.trim_to), through the owner of the curve buffers (I-6). A chart whose
+        X the user holds (a pan or zoom, or a linked sibling's, switched its X
+        autorange off: ChartPanel.held_x_range) keeps one view width left of its
+        view as well: it trims at min(t0, view left - view width). A LIVE zoom into
+        the past draws that history (on_chart_zoom); trimming it at t0 on the next
+        500 ms tick made it vanish on every tick and come back on every settle.
+        A chart following on autorange, and every other panel, trims at t0 as
+        before."""
+        for panel in self._panels():
+            cut = t0
+            held = getattr(panel, "held_x_range", None)
+            try:
+                view = held() if held is not None else None
+                if view is not None and view[1] > view[0]:
+                    cut = min(t0, view[0] - (view[1] - view[0]))
+                panel.trim_to(cut)
+            except Exception:                        # noqa: BLE001 — panels isolated
+                log.debug("panel trim failed", exc_info=True)
 
     # -- route backfill (#8) ---------------------------------------------------
     def backfill_route(self, source_key: str, panel) -> None:

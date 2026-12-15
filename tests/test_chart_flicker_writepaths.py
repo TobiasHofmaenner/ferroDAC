@@ -282,17 +282,32 @@ def test_a_failed_hub_query_erases_the_drawn_curve(rig):
     assert _drawn(panel, 142, 150) > 0, "a failed hub read erased the visible curve"
 
 
+def _live_tick(feed, tc):
+    """The 500 ms live tick, through the REAL app glue: MainWindow._tc_live_tick
+    slides the window and trims the panels behind it."""
+    from ferrodac.ui import app as app_mod
+    app = types.SimpleNamespace(
+        time_context=tc, chart_feed=feed,
+        dashboard=types.SimpleNamespace(set_time_window=lambda a, b: None))
+    app_mod.MainWindow._tc_live_tick(app)
+
+
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "chart flicker (LIVE): a zoom/pan past the live window's start re-queries and "
-    "draws that history, then the 500 ms live tick (app._tc_live_tick -> "
-    "Dashboard.trim_live -> ChartPanel.trim_to(tc.window[0])) cuts it off again; "
-    "every settle re-draws it, every tick removes it"))
 def test_live_trim_removes_history_a_zoom_just_drew(rig):
+    """Was: a zoom/pan past the live window's start re-queried and drew that
+    history, then the 500 ms live tick (app._tc_live_tick -> Dashboard.trim_live ->
+    ChartPanel.trim_to(tc.window[0])) cut it off again; every settle re-drew it,
+    every tick removed it. Fixed: the tick trims through ChartFeed.trim_live, and a
+    chart whose view the user holds keeps one view width left of it (§22 I-6/I-12).
+
+    REWRITTEN for the fix: the repro modelled the tick as a direct
+    panel.trim_to(tc.window[0]), the old mechanism. It drives the real tick
+    (MainWindow._tc_live_tick) instead, after the pan that holds the view."""
     tc, panel, feed, reads, resolver, _ = rig
     _require(tc.mode is Mode.LIVE, "not live")         # window [200, 300], following
-    feed.on_chart_zoom(panel, BASE + 150, BASE + 250)  # zoom out / pan into the past
+    panel.plot.setXRange(BASE + 150, BASE + 250, padding=0)   # the user's pan holds X
+    feed.on_chart_zoom(panel, BASE + 150, BASE + 250)  # ...and settles in the past
     _land(reads, resolver, reads.pending[-1])
     _require(_drawn(panel, 150, 199.9) > 0, "live re-query drew nothing")
-    panel.trim_to(tc.window[0])                        # the next live tick
+    _live_tick(feed, tc)                               # the next live tick
     assert _drawn(panel, 150, 199.9) > 0, "history left of the live window popped out"

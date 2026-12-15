@@ -538,15 +538,6 @@ class Dashboard(QObject):
         return {k: p.label for k, p in self._sources.items()
                 if p.dtype == "image" and p.online}
 
-    def trim_live(self, t0: float) -> None:
-        """Drop live-accumulated data older than t0 (absolute) so the live window
-        slides (slide) / is bounded at the anchor (grow). Auto-range follows."""
-        for panel in self._panels.values():
-            try:
-                panel.trim_to(t0)                 # charts plot absolute time now
-            except Exception:
-                pass
-
     def set_time_window(self, t0: float, t1: float) -> None:
         """Push the shared timeline window [t0,t1] to time-axis panels (waterfall)
         so their Y range tracks the window (live growth / scrub). Charts ignore it."""

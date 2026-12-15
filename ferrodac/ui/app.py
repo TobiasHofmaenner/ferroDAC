@@ -4861,13 +4861,15 @@ class MainWindow(QMainWindow):
 
     def _tc_live_tick(self) -> None:
         """Advance the head to now while following (live), and slide the live
-        window — trim panels to the window start so live honours slide/grow."""
+        window — trim panels to the window start so live honours slide/grow, through
+        ChartFeed, the curve buffers' one writer: a chart whose view the user holds
+        keeps the history left of it (DESIGN §22 I-6/I-12)."""
         tc = self.time_context
         if tc is None:
             return
         tc.tick_live()
         if tc.following:
-            self.dashboard.trim_live(tc.window[0])
+            self.chart_feed.trim_live(tc.window[0])
         self.dashboard.set_time_window(*tc.window)   # waterfalls track the window
 
     def _tc_play_tick(self) -> None:
@@ -4897,7 +4899,7 @@ class MainWindow(QMainWindow):
         if tc.playing:
             ach = min(tc.speed, (tc.speed * 0.05) / max(1e-4, wall))
             tc.rate = 0.7 * tc.rate + 0.3 * ach
-        self.dashboard.trim_live(tc.window[0])       # slide: drop data behind the window
+        self.chart_feed.trim_live(tc.window[0])      # slide: drop data behind the window
         #                                              (playback now appends incrementally)
         self.dashboard.set_time_window(*tc.window)   # waterfalls follow the playhead
 
