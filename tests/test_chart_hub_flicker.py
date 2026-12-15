@@ -33,10 +33,12 @@ what pyqtgraph PAINTS (``PlotDataItem.getData()``: after the log map, clipToView
 and peak downsampling): points in view, the drawn x extent, the fraction of the
 view width the drawn polyline spans, and the curve buffer's extent.
 
-Every test is ``xfail(strict=True, raises=AssertionError)`` with the mechanism as
-its reason: it asserts what the user expects and fails today; a broken
-precondition raises ``_Unexpected`` instead, which is a real failure. Set
-FLICKER_LOG=<dir> to dump the per-frame logs.
+Each test asserts what the user expects; a broken precondition raises
+``_Unexpected`` instead, which is a real failure. The ones still failing are
+``xfail(strict=True, raises=AssertionError)`` with the mechanism as their reason
+(the left edge: DESIGN §22 phase B); the R_* reasons of the fixed ones are kept as
+the record of what each one caught. Set FLICKER_LOG=<dir> to dump the per-frame
+logs.
 """
 
 from __future__ import annotations
@@ -735,6 +737,10 @@ R_SUPERSEDED = (
 
 
 @pytest.mark.ui
+# REWRITTEN with the separate detail slot (§22 I-13): the repro required the zoom
+# re-query to have been superseded on the window draw's ReadService key (the old
+# mechanism) and raised _Unexpected otherwise; it now asserts only what the user
+# sees — after the last fill, the zoomed view paints at its re-query's density.
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_SUPERSEDED)
 def test_zoom_requery_is_not_lost_to_a_prefetch_redraw(rig):
     r = rig()
@@ -752,11 +758,11 @@ def test_zoom_requery_is_not_lost_to_a_prefetch_redraw(rig):
     want = int(np.isfinite(ref["res"][0]).sum())
     lost = [(f, k[2]) for f, k, q in r.reads.superseded if q[0] == "query"
             and abs(q[2] - last["vx0"]) < 1.0 and abs(q[3] - last["vx1"]) < 1.0]
-    _require(lost, "the zoom re-query was not superseded (timing changed?)")
+    _require(want > 1000, f"the zoomed view's re-query holds only {want} points")
     assert last["n_view"] >= 0.5 * want, (
         f"settled zoomed view [{_hm(last['vx0'])}, {_hm(last['vx1'])}] paints "
-        f"{last['n_view']} points; its re-query would give {want}. The zoom re-query was "
-        f"superseded (frame, key) {lost} by the prefetch redraw and never re-issued\n"
+        f"{last['n_view']} points; its re-query would give {want}. Zoom re-queries "
+        f"superseded (frame, key): {lost}\n"
         + _excerpt(r, r.frames.n - 75, r.frames.n - 50))
 
 
@@ -770,7 +776,7 @@ R_ZOOM_OUT = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_ZOOM_OUT)
+# Was a strict xfail (R_ZOOM_OUT); fixed: the zoom re-query is spliced over its own span (§22 I-12).
 def test_zoom_out_after_a_zoom_requery_keeps_the_curve_drawn(rig):
     r = rig()
     r.frame(5)
@@ -804,7 +810,7 @@ R_DRAG = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_DRAG)
+# Was a strict xfail (R_DRAG); fixed: the zoom re-query is spliced over its own span (§22 I-12).
 def test_dragging_a_zoomed_chart_keeps_the_curve_drawn(rig):
     r = rig()
     r.frame(5)
@@ -837,7 +843,7 @@ R_STALE_VIEW = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_STALE_VIEW)
+# Was a strict xfail (R_STALE_VIEW); fixed: the zoom re-query is spliced over its own span (§22 I-12).
 def test_a_stale_requery_does_not_blank_a_resting_view(rig):
     r = rig()
     r.frame(5)

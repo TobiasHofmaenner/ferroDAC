@@ -1648,7 +1648,7 @@ class ChartPanel(Panel):
                 self._curves[key].setData([], [])
         self._query_owned = new
 
-    def set_window_curve(self, key, x, y, keep_newer=False):
+    def set_window_curve(self, key, x, y, keep_newer=False, span=None, keep=()):
         """Draw a curve from a pre-reduced store-query envelope (min/max polyline, pixel-budgeted).
         Called ONLY by ChartFeed (DESIGN §22 I-6) — never wire another writer to this.
         Fed through the (now non-decimating) buffer so conversion, the σ band, and the coverage
@@ -1663,7 +1663,15 @@ class ChartPanel(Panel):
         ``keep_newer=True`` (chartfeed I-11 (2)): it replaces only the buffered samples up
         to its own last time and keeps the newer ones — the live tail or advance() slices
         that landed while the query was in flight — then feed() keeps appending, its
-        monotonicity guard dropping the redundant older re-stream (≤ the curve's last time)."""
+        monotonicity guard dropping the redundant older re-stream (≤ the curve's last time).
+
+        ``span=(lo, hi)`` / ``keep=[(a, b), ...]`` make the draw a SPLICE (DESIGN §22
+        I-12, "never less"): only the buffered samples inside ``span`` (widened to the
+        result's own first/last sample; ``keep_newer`` still stops it at the result's last
+        sample) are replaced, the rest of the curve stays drawn, and inside a ``keep``
+        span the drawn samples stay and the result's are dropped (a span the read failed
+        to serve, or finer detail a coarser result must not overwrite). x stays sorted, so
+        the feed's monotonic guard and the σ band see one ordered curve."""
         buf = self._buf.get(key)
         if buf is None:
             return
@@ -1671,6 +1679,9 @@ class ChartPanel(Panel):
         y = np.asarray(y, dtype="f8")
         finite = np.isfinite(x)                    # drop resolver gap markers (gap_split re-adds)
         ex, ey = x[finite], y[finite]
+        if span is not None or keep:
+            self._splice_window_curve(key, buf, ex, ey, keep_newer, span, keep)
+            return
         tail = None
         if keep_newer and len(buf):
             cut = float(ex[-1]) if len(ex) else float("-inf")
@@ -1685,6 +1696,40 @@ class ChartPanel(Panel):
         if tail is not None:
             tx, ty, tlo, thi = tail
             buf.append(tx, ty, (tlo, thi))
+        self._set_curve_data(key)
+
+    def _splice_window_curve(self, key, buf, ex, ey, keep_newer, span, keep) -> None:
+        """set_window_curve's splice (see there): the buffer becomes [samples before the
+        replaced range] + [kept samples and the result's samples inside it, merged in time
+        order] + [samples after it]. New samples carry no inline σ, as in the whole draw."""
+        lo, hi = ((-np.inf, np.inf) if span is None
+                  else (float(span[0]), float(span[1])))
+        if len(ex):
+            lo = min(lo, float(ex[0]))
+            hi = min(hi, float(ex[-1])) if keep_newer else max(hi, float(ex[-1]))
+        elif keep_newer:
+            return                                 # nothing to place under the newer samples
+        lanes = (buf.x, buf.y, buf.sigma_lo, buf.sigma_hi)
+        i0 = int(np.searchsorted(lanes[0], lo, side="left"))
+        i1 = int(np.searchsorted(lanes[0], hi, side="right"))
+        mx = lanes[0][i0:i1]
+        held = np.zeros(mx.shape[0], dtype=bool)
+        take = (ex >= lo) & (ex <= hi)
+        for a, b in keep:
+            held |= (mx >= a) & (mx <= b)
+            take &= ~((ex >= a) & (ex <= b))
+        nan = np.full(int(take.sum()), np.nan)
+        new = (ex[take], ey[take], nan, nan)
+        # COPIES: the lanes are views over the backing arrays clear() + append() overwrite
+        head = [a[:i0].copy() for a in lanes]
+        tail = [a[i1:].copy() for a in lanes]
+        mid = [np.concatenate([a[i0:i1][held], n]) for a, n in zip(lanes, new, strict=True)]
+        order = np.argsort(mid[0], kind="stable")
+        mid = [a[order] for a in mid]
+        buf.clear()
+        for px, py, plo, phi in (head, mid, tail):
+            if len(px):
+                buf.append(px, py, (plo, phi))
         self._set_curve_data(key)
 
     def clear_history(self):

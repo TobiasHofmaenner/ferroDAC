@@ -44,11 +44,13 @@ class _FakePanel:
             self.cleared.append(k)
         self._query_owned = new
 
-    def set_window_curve(self, key, x, y, keep_newer=False):
+    def set_window_curve(self, key, x, y, keep_newer=False, span=None, keep=()):
         self.drawn[key] = len(x)
         self.drawn_y[key] = np.asarray(y, dtype="f8")
         self.keep = getattr(self, "keep", {})
         self.keep[key] = keep_newer
+        self.spans = getattr(self, "spans", {})
+        self.spans[key] = (span, list(keep))     # None, () = the whole curve (I-12)
 
 
 class _FakePlayback:
@@ -1069,3 +1071,92 @@ def test_live_zoom_into_the_past_requeries_under_the_live_tail():
     panel.drawn.clear()
     on_result(resolver.query(series, t0, t1, mp))
     assert "dev/a" not in panel.drawn
+
+
+# -- §22 I-12/I-13/I-14: the v1.4.0 hub-load flicker (2026-12-15) ---------------------
+# After a Timeline load from the hub, dragging / zooming made whole chart lines vanish
+# and come back. The repros live in test_chart_hub_flicker.py, test_chart_flicker_
+# writepaths.py and test_chart_window_edges.py; these pin each invariant in isolation.
+
+def _in(panel, key, a, b):
+    x = np.asarray(panel._buf[key].x)
+    return int(((x >= BASE + a) & (x <= BASE + b)).sum())
+
+
+@pytest.mark.ui
+def test_splice_replaces_only_its_span_keeps_x_sorted_and_kept_sigma(qapp):
+    """I-12 at the panel: set_window_curve(span=) replaces the buffered samples inside
+    its span only; the rest stays drawn, x stays sorted (the feed's monotonic guard
+    and the σ band rely on it), kept samples keep their inline σ."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui.panels import ChartPanel
+    p = ChartPanel()
+    p.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    p.apply_config({"logy": False})
+    p.feed([Reading("dev", "a", BASE + i, 1.0, sigma=0.5) for i in range(101)])
+    p.set_window_curve("dev/a", BASE + np.arange(40, 60.01, 0.1), np.full(201, 2.0),
+                       span=(BASE + 40, BASE + 60))
+    b = p._buf["dev/a"]
+    assert np.all(np.diff(b.x) > 0)
+    inside = (b.x >= BASE + 40) & (b.x <= BASE + 60)
+    assert inside.sum() == 201 and np.all(b.y[inside] == 2.0)
+    assert (b.x < BASE + 40).sum() == 40 and (b.x > BASE + 60).sum() == 40
+    assert np.all(b.sigma[~inside] == 0.5)               # kept samples keep their σ
+    assert np.all(np.isnan(b.sigma[inside]))             # a query envelope has none
+    # a keep span holds what was drawn there; the result's samples there are dropped
+    p.set_window_curve("dev/a", BASE + np.arange(0, 100.01, 1.0), np.full(101, 3.0),
+                       span=(BASE, BASE + 100), keep=[(BASE + 45, BASE + 55)])
+    b = p._buf["dev/a"]
+    held = (b.x >= BASE + 45) & (b.x <= BASE + 55)
+    assert np.all(b.y[held] == 2.0) and np.all(b.y[~held] == 3.0)
+    assert np.all(np.diff(b.x) > 0)
+    # an empty result over a span empties only that span
+    p.set_window_curve("dev/a", [], [], span=(BASE + 10, BASE + 20))
+    assert _in(p, "dev/a", 10, 20) == 0 and _in(p, "dev/a", 0, 9.9) == 10
+
+
+@pytest.mark.ui
+def test_splice_under_the_live_tail_keeps_the_newer_samples(qapp):
+    """I-12 + I-13 (2): an un-owned (LIVE) splice stops at its own last sample, so the
+    live tail that is newer than the result stays; before its span stays too."""
+    from ferrodac.core.reading import Reading
+    from ferrodac.ui.panels import ChartPanel
+    p = ChartPanel()
+    p.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    p.apply_config({"logy": False})
+    p.feed([Reading("dev", "a", BASE + i, 1.0) for i in range(101)])
+    p.set_window_curve("dev/a", BASE + np.arange(50, 90.01, 0.5), np.full(81, 2.0),
+                       keep_newer=True, span=(BASE + 50, BASE + 100))
+    b = p._buf["dev/a"]
+    assert np.all(np.diff(b.x) > 0)
+    assert _in(p, "dev/a", 91, 100) == 10 and np.all(b.y[b.x > BASE + 90] == 1.0)
+    assert _in(p, "dev/a", 0, 49.9) == 50
+    p.set_window_curve("dev/a", [], [], keep_newer=True, span=(BASE, BASE + 100))
+    assert len(p._buf["dev/a"]) == len(b)                # nothing to place: unchanged
+
+
+def test_navigation_drops_a_detail_in_flight():
+    """I-13 (1): a navigation (forced or mode-changing reconcile) starts a new
+    generation; a zoom result still in flight is dropped when it lands."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    st.append("dev/a", BASE + np.arange(3000) * 0.1, np.ones(3000), epoch="e0")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = _FakePanel()
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park(BASE + 150)
+    cf.reconcile(force=True)
+    _, q0, q1, mp, deliver = reads.pending[-1]
+    deliver(Resolver([st]).query(_, q0, q1, mp))
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)
+    zoom = reads.pending[-1][4]
+    assert cf.draws_pending() == 1
+    tc.park(BASE + 120)
+    cf.reconcile(force=True)                             # navigation
+    assert cf.draws_pending() == 1                       # the new base only
+    before = dict(panel.drawn)
+    zoom((np.linspace(BASE + 100, BASE + 110, 9), np.ones(9)))
+    assert panel.drawn == before                         # dropped at delivery

@@ -23,8 +23,9 @@ These pin the edge contract at each layer, against the real pieces:
 - a waterfall bins only the scans inside the window, so the first rows stay blank
   although the scan just before t0 is the last-known spectrum there.
 
-Each failing test is ``xfail(strict=True)`` with its mechanism as the reason: it
-asserts the behaviour the user expects and fails today.
+Each test asserts the behaviour the user expects. The ones still failing are
+``xfail(strict=True)`` with their mechanism as the reason (the edge contract:
+DESIGN §22 phase B); a fixed one keeps its old reason as its docstring.
 """
 
 from __future__ import annotations
@@ -285,10 +286,10 @@ def _drawn_edges(p, key):
     return (float(x[0]), float(x[-1])) if len(x) else (np.inf, -np.inf)
 
 
-@pytest.mark.xfail(strict=True, reason="a zoom re-query REPLACES the whole curve with "
-                   "its sub-window (set_window_curve, owned): a pan shows blank plot "
-                   "until the next debounced re-query lands")
 def test_pan_into_the_past_after_a_zoom_keeps_the_left_edge_drawn(qapp):
+    """Was: a zoom re-query REPLACED the whole curve with its sub-window
+    (set_window_curve, owned): a pan showed blank plot until the next debounced
+    re-query landed. Fixed: it is spliced over its own span (§22 I-12)."""
     st, _ = _slow_store("dev/a", dt=1.0, hours=1.0)
     (p,), reads, _tc, cf = _rig(qapp, Resolver([st]), "dev/a")
     _gesture(qapp, cf, p, BASE + 1800.0, BASE + 1860.0)
@@ -300,9 +301,9 @@ def test_pan_into_the_past_after_a_zoom_keeps_the_left_edge_drawn(qapp):
         f"the line starts {first - _view(p)[0]:.0f} s into the view")
 
 
-@pytest.mark.xfail(strict=True, reason="a zoom re-query REPLACES the whole curve with "
-                   "its sub-window: zooming back out shows only that sliver")
 def test_zoom_out_after_a_zoom_keeps_the_window_drawn(qapp):
+    """Was: a zoom re-query REPLACED the whole curve with its sub-window: zooming
+    back out showed only that sliver. Fixed: it is spliced (§22 I-12)."""
     st, _ = _slow_store("dev/a", dt=1.0, hours=1.0)
     (p,), reads, _tc, cf = _rig(qapp, Resolver([st]), "dev/a")
     _gesture(qapp, cf, p, BASE + 1800.0, BASE + 1860.0)
@@ -333,11 +334,12 @@ def test_a_failed_hub_read_never_blanks_a_drawn_curve(qapp):
     assert ((x >= a) & (x <= b)).sum() > 10, "the curve vanished from the view"
 
 
-@pytest.mark.xfail(strict=True, reason="ChartFeed.on_chart_zoom re-queries EVERY "
-                   "chart for the gesture's range, so with View > Link time axes off "
-                   "a chart that never moved gets its curve replaced by a sliver (and "
-                   "an autoranging one refits its view onto it)")
 def test_a_zoom_on_one_chart_leaves_an_unlinked_chart_drawn(qapp):
+    """Was: ChartFeed.on_chart_zoom re-queries EVERY chart for the gesture's range,
+    so with View > Link time axes off a chart that never moved got its curve
+    replaced by a sliver (and an autoranging one refitted its view onto it). Fixed
+    by the splice (§22 I-12): the unmoved chart keeps its curve; re-querying only
+    the linked charts is a separate cleanup (phase C)."""
     st, _ = _slow_store("dev/a", dt=1.0, hours=1.0)
     (pa, pb), reads, _tc, cf = _rig(qapp, Resolver([st]), "dev/a", n_panels=2)
     b0, b1 = _view(pb)

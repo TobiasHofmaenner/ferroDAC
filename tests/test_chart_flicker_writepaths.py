@@ -13,9 +13,10 @@ the order the test picks, the way ReadService marshals them to the GUI thread.
 
 The invariant all of them check, from the user's side: a write to a curve never
 leaves LESS drawn data in a stretch of time where the chart already showed data,
-while the store/hub still holds that data. Every test here currently fails and is
-marked xfail(strict=True), so the suite stays green and a fix turns them into
-XPASS failures that say "remove the marker".
+while the store/hub still holds that data (DESIGN §22 I-12). Each test failed
+against v1.4.0; the ones the fix has not reached yet are still marked
+xfail(strict=True), so a fix turns them into XPASS failures that say "remove the
+marker". A fixed test keeps its old xfail reason as its docstring.
 """
 
 import os
@@ -148,12 +149,12 @@ def _park(tc, feed, reads, resolver, t0=100.0, t1=200.0):
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "chart flicker: ChartFeed._query_zoom_curve replaces the WHOLE curve with the "
-    "visible sub-window (set_window_curve, keep_newer=False), so after a zoom the "
-    "curve is a chunk exactly the size of the view: the next pan reveals blank where "
-    "the chart had just drawn data, until the 150 ms debounce + async re-query lands"))
 def test_pan_after_a_zoom_reveals_blank_where_data_was_drawn(rig):
+    """Was: ChartFeed._query_zoom_curve replaced the WHOLE curve with the visible
+    sub-window (set_window_curve, keep_newer=False), so after a zoom the curve was a
+    chunk exactly the size of the view: the next pan revealed blank where the chart
+    had just drawn data, until the 150 ms debounce + async re-query landed. Fixed:
+    the re-query is spliced over its own span (§22 I-12)."""
     tc, panel, feed, reads, resolver, _ = rig
     _park(tc, feed, reads, resolver)
     _require(_drawn(panel, 135, 139.9) > 0, "parked draw missing")   # it shows it
@@ -165,12 +166,12 @@ def test_pan_after_a_zoom_reveals_blank_where_data_was_drawn(rig):
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "chart flicker: a zoom result is applied when it is the newest REQUEST for the "
-    "(panel, key) (I-11 (1)), not when it still matches the view; a drag that paused "
-    ">150 ms and moved on gets the curve cut to the range it LEFT, blanking the part "
-    "of the current view that the curve covered before the delivery"))
 def test_zoom_result_for_a_view_already_left_blanks_the_current_view(rig):
+    """Was: a zoom result was applied when it was the newest REQUEST for the (panel,
+    key) (I-11 (1)), not when it still matched the view; a drag that paused >150 ms
+    and moved on got the curve cut to the range it LEFT, blanking the part of the
+    current view the curve covered before the delivery. Fixed: the result is spliced
+    over its own span (§22 I-12/I-13)."""
     tc, panel, feed, reads, resolver, _ = rig
     _park(tc, feed, reads, resolver)
     panel.plot.setXRange(BASE + 140, BASE + 150, padding=0)

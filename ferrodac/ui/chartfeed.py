@@ -48,6 +48,7 @@ from ..core.trace import Trace
 from ..store.replay import Mode
 
 _BACKFILL_POINTS = 4000
+_BASE, _DETAIL = "base", "detail"            # the two request slots of a curve (I-13)
 
 log = logging.getLogger("ferrodac")
 
@@ -70,10 +71,13 @@ class ChartFeed:
         self._replay = replay           # () -> ReplayController | None
         self._last_mode: Mode | None = None
         self._is_derived = lambda key: False         # set by attach()
-        # I-11 (1): the newest window/zoom request per (id(panel), key). A result
-        # whose seq no longer matches was superseded and is dropped at delivery.
+        # I-13 (1): the newest request per (id(panel), key, slot). A result whose seq
+        # no longer matches was superseded in its slot and is dropped at delivery.
         self._seq = 0
-        self._win_req: dict[tuple[int, str], int] = {}
+        self._win_req: dict[tuple[int, str, str], int] = {}
+        # the span of each curve's last drawn zoom detail, reset by a navigation
+        # (_new_generation): a base result keeps it (I-12)
+        self._detail_span: dict[tuple[int, str], tuple[float, float]] = {}
         # advance() pump (PLAYING slices, off the GUI thread): one read in flight
         # per generation; `_adv_range` accumulates what the playhead walked
         # meanwhile; `_adv_trace` caches _is_trace per play session. _adv_reset()
@@ -84,16 +88,16 @@ class ChartFeed:
         self._adv_trace: dict[str, bool] = {}
 
     def draws_pending(self) -> int:
-        """Window/zoom draws submitted and not yet settled: one per (panel, key) whose
-        newest request has neither delivered nor failed (I-11 (1) keeps exactly that
-        entry). Zero in the synchronous (no ReadService) path."""
+        """Window/zoom draws submitted and not yet settled: one per (panel, key, slot)
+        whose newest request has neither delivered nor failed (I-13 (1) keeps exactly
+        that entry). Zero in the synchronous (no ReadService) path."""
         return len(self._win_req)
 
     def cancel_pending(self) -> None:
         """Forget every window/zoom draw in flight: a result that lands later is no
-        longer the newest for its (panel, key), so it is dropped at delivery (I-11
-        (1)) without touching the panel. For a feed whose panels are about to be
-        deleted (the recording plot export's off-screen copies)."""
+        longer the newest in its slot, so it is dropped at delivery (I-13 (1))
+        without touching the panel. For a feed whose panels are about to be deleted
+        (the recording plot export's off-screen copies)."""
         self._win_req.clear()
 
     # -- feed streams (DESIGN §22 steps 3+4) ---------------------------------------
@@ -299,10 +303,10 @@ class ChartFeed:
         - Charts: ownership is assigned synchronously (PARKED → the query owns the curve,
           so the feed gate is right at once; a DERIVED key — processor output, never
           stored — stays on the feed path), then the pixel-budgeted min/max envelope is
-          requested through `_query_window_curve` — the same (panel, key) request slot as
-          the parked window draw, so a later reconcile/zoom supersedes it, and delivery
-          follows I-11: owned results replace the curve, un-owned ones (LIVE/PLAYING) land
-          under the newer buffered samples.
+          requested through `_query_window_curve` — the same BASE slot as the parked
+          window draw, so a later reconcile supersedes it, and delivery follows I-13:
+          owned results replace the curve, un-owned ones (LIVE/PLAYING) land under the
+          newer buffered samples.
         - Value displays (7-seg, bars): only the window's LAST sample is fed; their feed's
           per-key time guard keeps a newer live value that arrived meanwhile.
         - Traces: a bounded full read (≤400 scans).
@@ -417,7 +421,8 @@ class ChartFeed:
         no-ops unless the mode flipped or force=True (navigation: the reset path —
         window or sources changed, so owned curves must redraw). Either one also
         resets the advance() pump: a play slice read in flight is dropped when it
-        lands, so it can never append to the redrawn view."""
+        lands, so it can never append to the redrawn view; and it starts a new
+        generation (I-13): zoom details in flight are dropped."""
         tc = self._tc()
         if tc is None:
             return
@@ -427,6 +432,7 @@ class ChartFeed:
         if not changed and not force:
             return
         self._adv_reset()
+        self._new_generation()
         if changed:
             # Marker density is review-time UI: while live-following, panels keep a
             # SMALL materialized marker set with no labels (the view transform
@@ -463,6 +469,13 @@ class ChartFeed:
                 # sample survives the draw (I-11 (2)).
                 self._draw_windows(tc, owned=False)
 
+    def _new_generation(self) -> None:
+        """Navigation (a reconcile that is forced or changes the mode): the zoom
+        details in flight are dropped at delivery and the detail spans start over
+        (I-13)."""
+        self._win_req = {t: s for t, s in self._win_req.items() if t[2] != _DETAIL}
+        self._detail_span.clear()
+
     def _draw_windows(self, tc, owned: bool) -> None:
         """Draw each chart's stored SCALAR curves from a pixel-budgeted store query
         (a min/max envelope) rather than the full-res re-stream fanned into the
@@ -476,9 +489,10 @@ class ChartFeed:
         local+sync so it can never block on the hub', yet the field watchdog caught
         it blocking the GUI 3.5 s MEDIAN × 67 events (big dirty epochs + store-lock
         contention during prefetch backfill; the local store is not free either).
-        Delivery follows I-11 (module docstring): superseded per (panel, key) — the
-        same key the zoom re-query uses, so the newest request wins — owned results
-        guarded by ownership, un-owned ones merged under the newer buffered samples."""
+        Delivery follows I-13 (module docstring): superseded per (panel, key) in the
+        BASE slot — the zoom re-query has its own DETAIL slot, which a navigation
+        drops — owned results guarded by ownership, un-owned ones merged under the
+        newer buffered samples."""
         resolver, replay = self._resolver(), self._replay()
         if resolver is None or replay is None:
             return
@@ -512,22 +526,25 @@ class ChartFeed:
             except Exception:                        # noqa: BLE001 — never break a park
                 log.debug("parked window draw failed", exc_info=True)
 
-    def _stamp(self, panel, key):
-        """Issue the newest request id for (panel, key) — I-11 (1)."""
+    def _stamp(self, panel, key, slot):
+        """Issue the newest request id for (panel, key) in `slot` — I-13 (1)."""
         self._seq += 1
-        tag = (id(panel), key)
+        tag = (id(panel), key, slot)
         self._win_req[tag] = self._seq
         return tag, self._seq
 
     def _settle(self, tag, seq) -> bool:
         """At delivery (GUI thread): True iff `seq` is still the newest request for
-        `tag` (I-11 (1)); settles that entry so it does not outlive its request."""
+        `tag` (I-13 (1)); settles that entry so it does not outlive its request."""
         if self._win_req.get(tag) != seq:
             return False                             # superseded by a newer request
         del self._win_req[tag]
         return True
 
     def _query_window_curve(self, panel, key, t0, t1, mp, owned) -> None:
+        """The BASE slot: draw `key`'s envelope over the window [t0, t1], replacing
+        the whole curve — except the span of a zoom detail drawn in this generation,
+        which a coarser base never overwrites (I-12)."""
         reads = self._reads()
         if reads is None:                            # headless/tests: synchronous
             try:
@@ -536,20 +553,24 @@ class ChartFeed:
             except Exception:                        # noqa: BLE001 — one bad curve ≠ blank chart
                 log.debug("window query failed for %s", key, exc_info=True)
             return
-        tag, seq = self._stamp(panel, key)
+        tag, seq = self._stamp(panel, key, _BASE)
         ref = weakref.ref(panel)                     # weak: see the module docstring
 
         def draw(res, key=key, owned=owned):
             if not self._settle(tag, seq):
-                return                               # superseded since submit (I-11 (1))
+                return                               # superseded since submit (I-13 (1))
             panel = ref()
             if panel is None:
                 return                               # the panel is gone
             if owned and key not in getattr(panel, "_query_owned", ()):
                 return                               # re-parked / gone live since submit
             x, y = _clip(res, t1)
+            detail = self._detail_span.get((id(panel), key))
             try:
-                panel.set_window_curve(key, x, y, keep_newer=not owned)   # I-11 (2)/(3)
+                if detail is None:
+                    panel.set_window_curve(key, x, y, keep_newer=not owned)   # I-13 (2)/(3)
+                else:                                # I-12: finer detail drawn since stays
+                    panel.set_window_curve(key, x, y, keep_newer=not owned, keep=[detail])
             except RuntimeError:                     # panel removed before delivery
                 pass
 
@@ -564,13 +585,16 @@ class ChartFeed:
         """A manual pan/zoom settled on a chart → re-query the VISIBLE sub-window at
         pixel resolution so zooming in returns real store detail rather than magnifying the
         full-window envelope (Fix B). The X-link moves every time-chart to this range, so
-        re-query them all for it. PARKED: the owned curves, replacing them (I-11 (3)).
-        LIVE: a manual zoom holds the chart's X (pyqtgraph switches its autorange off), so
-        the user is reviewing history under a live tail — the same re-query for every
-        stored curve, clipped to the live edge and drawn UN-OWNED under the newer buffered
-        samples (I-11 (2)) so the tail keeps appending. LIVE used to be a no-op ("the live
-        tail is the buffer's job"), which left a zoom into an old stretch of a long grow
-        window magnifying the route-time envelope: minutes per point (2026-12-02)."""
+        re-query them all for it. The request rides each curve's DETAIL slot (I-13) and
+        the result is SPLICED over its range (I-12): what the chart drew outside the view
+        stays, so a pan or zoom-out never reveals blank plot where data was.
+        PARKED: the owned curves (I-13 (3)). LIVE: a manual zoom holds the chart's X
+        (pyqtgraph switches its autorange off), so the user is reviewing history under a
+        live tail — the same re-query for every stored curve, clipped to the live edge and
+        drawn UN-OWNED under the newer buffered samples (I-13 (2)) so the tail keeps
+        appending. LIVE used to be a no-op ("the live tail is the buffer's job"), which
+        left a zoom into an old stretch of a long grow window magnifying the route-time
+        envelope: minutes per point (2026-12-02)."""
         tc, reads, resolver = self._tc(), self._reads(), self._resolver()
         if tc is None or reads is None or resolver is None:
             return
@@ -599,33 +623,30 @@ class ChartFeed:
                 self._query_zoom_curve(p, key, lo, hi, mp, owned=not live)
 
     def _query_zoom_curve(self, panel, key, t0, t1, mp, owned: bool = True) -> None:
-        tag, seq = self._stamp(panel, key)
+        """The DETAIL slot: the view [t0, t1] at pixel budget, SPLICED over that span
+        (I-12) — owned (PARKED) or under the live tail (LIVE, keep_newer)."""
+        tag, seq = self._stamp(panel, key, _DETAIL)
         ref = weakref.ref(panel)                     # weak: see the module docstring
 
         def draw(res):
             if not self._settle(tag, seq):
-                return                               # superseded since submit (I-11 (1))
+                return                               # superseded since submit (I-13 (1))
             panel = ref()
             if panel is None:
                 return                               # the panel is gone
-            is_owned = key in getattr(panel, "_query_owned", ())
-            if owned:
-                # still query-owned (not gone live / re-parked) → paint the finer
-                # sub-window, replacing the whole curve (owned — I-11 (3))
-                if is_owned:
-                    x, y = _clip(res, t1)
-                    panel.set_window_curve(key, x, y)
+            if (key in getattr(panel, "_query_owned", ())) != owned:
+                # owned: gone live / re-parked since submit; un-owned (a LIVE zoom):
+                # parked meanwhile, its owner redraws
                 return
-            if is_owned:
-                return                               # parked meanwhile: its owner redraws
-            x, y = _clip(res, t1)                    # LIVE zoom: under the live tail
+            x, y = _clip(res, t1)
             try:
-                panel.set_window_curve(key, x, y, keep_newer=True)
+                panel.set_window_curve(key, x, y, keep_newer=not owned, span=(t0, t1))
             except RuntimeError:                     # panel removed before delivery
-                pass
+                return
+            self._detail_span[(id(panel), key)] = (t0, t1)
 
         def failed(exc):
             self._settle(tag, seq)
             log.debug("zoom query failed for %s: %s", key, exc)
-        self._reads().query(key, t0, t1, mp, key=("chart-win", id(panel), key),
+        self._reads().query(key, t0, t1, mp, key=("chart-zoom", id(panel), key),
                             on_result=draw, on_error=failed)
