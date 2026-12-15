@@ -82,7 +82,7 @@ def _interval_at(tier, series, t):
     cov_fn = getattr(tier, "cached_coverage", None) or tier.coverage
     try:
         cov = cov_fn(series)
-    except Exception:                                    # noqa: BLE001 — no bracket
+    except Exception:  # noqa: BLE001  # silent-ok: coverage not known, so no bracket
         return None
     for lo, hi in cov:
         if lo <= t <= hi:
@@ -105,7 +105,7 @@ def _edge_sample(tier, series, edge, limit, step, probes=12):
         a, b = (max(limit, edge - d), edge) if before else (edge, min(limit, edge + d))
         try:
             t, v = rr(series, a, b)
-        except Exception:                                # noqa: BLE001 — no bracket
+        except Exception:  # noqa: BLE001  # silent-ok: the edge sample is optional
             return None
         t = np.asarray(t, dtype="f8")
         v = np.asarray(v, dtype="f8")
@@ -289,7 +289,7 @@ class Resolver:
                               if bracket else (a, b, budget))
                 try:
                     qx, qy = strict(series, qa, qb, qn)
-                except Exception:                        # noqa: BLE001 — a failed span
+                except Exception:  # noqa: BLE001  # silent-ok: returned as a failed span
                     failed.append((a, b))
                     continue
                 if (qa, qb) != (a, b):
@@ -509,7 +509,7 @@ class Resolver:
                 try:
                     covs.append(list(ck(series) if ck is not None
                                      else tier.coverage(series)))
-                except Exception:                        # noqa: BLE001 — not known
+                except Exception:  # noqa: BLE001  # silent-ok: returned as not known (failed)
                     covs.append([])
                     if unknown_at is None:
                         unknown_at = i

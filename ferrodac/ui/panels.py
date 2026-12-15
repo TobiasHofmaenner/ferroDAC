@@ -44,6 +44,7 @@ import contextlib
 import math
 import time
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 
 import numpy as np
 import pyqtgraph as pg
@@ -918,7 +919,7 @@ class ChartPanel(Panel):
         self.on_x_autorange = None            # callback() — set by the Dashboard
         # PARKED, ChartFeed's word on what 'A' frames (DESIGN §22 I-15): () -> the
         # window (t0, t1), or None for the plain autorange (LIVE, PLAYING, no feed).
-        self.frame_target = None              # set by ChartFeed
+        self.frame_target: Callable[[], tuple | None] | None = None   # set by ChartFeed
         self._held_x = None                   # the X range frame_window last held
         self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the

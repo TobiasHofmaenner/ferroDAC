@@ -188,7 +188,7 @@ class PlaybackPrefetcher:
             return sources
         try:
             return list(self.display_sources_fn() or [])
-        except Exception:                             # noqa: BLE001 — every source
+        except Exception:  # noqa: BLE001  # silent-ok: falls back to every source
             log.debug("prefetch: display sources unavailable", exc_info=True)
             return sources
 
@@ -201,7 +201,7 @@ class PlaybackPrefetcher:
             return shown
         try:
             keys = set(self.span_sources_fn() or ())
-        except Exception:                             # noqa: BLE001 — the window only
+        except Exception:  # noqa: BLE001  # silent-ok: the window only, the chart reads
             log.debug("prefetch: chart sources unavailable", exc_info=True)
             return []
         return [s for s in shown if s in keys]
@@ -212,7 +212,7 @@ class PlaybackPrefetcher:
             return []
         try:
             spans: list = list(self.spans_fn() or [])
-        except Exception:                             # noqa: BLE001 — the window only
+        except Exception:  # noqa: BLE001  # silent-ok: the window only, the chart reads
             return []
         return [(float(a), min(float(b), now)) for a, b in spans if min(b, now) > a]
 
