@@ -27,8 +27,10 @@ What it does, per hub project (shared on the hub, with a provisioned git remote)
   once (the rest wait their turn, the active project first).
 
 The conflict policy and the never-leave-markers rule live in ``ProjectRepo.sync``
-(files the hub re-materialises and documents keep OUR copy; anything else aborts
-the merge and is reported — the History dialog is the manual path). A failed sync
+(files the hub re-materialises and documents keep OUR copy — in a folder's first
+sync only the record files do, the rest take origin's and save ours beside it;
+anything else aborts the merge and is reported — the History dialog is the
+manual path). A failed sync
 backs off for ``FAIL_BACKOFF_S`` and is reported once per distinct reason; a sync
 that pulled files emits ``synced`` so the app refreshes what shows them.
 
