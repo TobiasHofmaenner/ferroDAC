@@ -212,17 +212,53 @@ def test_display_read_lists_a_failed_hub_query_span_and_serves_the_rest():
     assert len(x) and np.nanmax(x) <= BASE + 1200       # the local span is served
 
 
+def _viewer(cached_span, hub_span=(0, 3600)):
+    """A viewer: KEY is the hub's alone; the prefetch cache holds cached_span of it
+    (what a Timeline load pulled so far). No local base tier holds KEY."""
+    from ferrodac.store.prefetch import PrefetchCache
+    hub_store = _store(*hub_span)
+    pc = PrefetchCache()
+    a, b = BASE + cached_span[0], BASE + cached_span[1]
+    t, v = hub_store.read_raw(KEY, a, b)
+    pc.add_scalar(KEY, t, v, a, b)
+    r = Resolver([_store(0, 600, key="dev/other")])          # a local store, not KEY
+    r.set_prefetch(pc)
+    hub = _tier(hub_store)
+    r.set_remote(hub)
+    return r, hub
+
+
 def test_display_read_lists_spans_an_unknown_hub_coverage_could_hold():
-    r, hub = _resolver(local_span=(0, 1200))
+    """A hub-only series (the prefetch cache holds part of it) and a hub whose
+    coverage is not known: every span the cache does not cover may hold hub data —
+    failed, not "no data"."""
+    r, hub = _viewer(cached_span=(0, 1200))
     hub.stub.fail_coverage = True
     kind, (x, y, failed) = _on_worker(lambda: r.query_display(KEY, BASE, BASE + 3600, 1200))
     assert kind == "ok"
     assert failed == [(BASE + 1200, BASE + 3600)]
     assert len(x) and np.nanmax(x) <= BASE + 1200
-    # a window the local tier covers whole needs no word from the hub
+    # a window the cache covers whole needs no word from the hub
     kind, (x, y, failed) = _on_worker(lambda: r.query_display(KEY, BASE + 100,
                                                               BASE + 1100, 400))
     assert kind == "ok" and failed == [] and len(x)
+
+
+@pytest.mark.parametrize("window", [(-50, 150), (200, 400), (250, 350)],
+                         ids=["before-the-recording", "past-its-end", "live-edge"])
+def test_a_locally_recorded_series_never_fails_on_an_unknown_hub_coverage(window):
+    """Review blocker (phase A): an acquisition PC whose hub is down (or was frozen at
+    start-up) records KEY locally. The hub's coverage of KEY is not known, but that
+    is no failure of the windows beyond the recording, its gaps or the live edge:
+    the display read partitions a locally held series as query() does."""
+    r, hub = _resolver(local_span=(0, 300))
+    hub.stub.fail_coverage = True
+    t0, t1 = BASE + window[0], BASE + window[1]
+    kind, (x, y, failed) = _on_worker(lambda: r.query_display(KEY, t0, t1, 400))
+    assert kind == "ok" and failed == []
+    assert len(x)                                       # the local data is drawn
+    kind, plain = _on_worker(lambda: r.query(KEY, t0, t1, 400))
+    assert kind == "ok" and _same(plain, (x, y))        # and exactly as query() does
 
 
 def test_a_real_gap_is_not_a_failure():
@@ -241,6 +277,57 @@ def test_a_real_gap_is_not_a_failure():
     assert kind == "ok" and failed == []
     assert np.isnan(x).any()                            # the gap marker, as query() has
     assert _same(_on_worker(lambda: r.query(KEY, BASE, BASE + 3600, 1200))[1], (x, y))
+
+
+def test_a_locally_recorded_chart_shows_no_load_label_while_the_hub_is_down():
+    """Review blocker (phase A), at the chart: a ChartFeed curve over a locally recorded
+    series, the hub unreachable — a parked window past the recording, a zoom across
+    its start, and LIVE never schedule a retry or show "loading"/"failed to load"."""
+    from ferrodac.store import TimeContext
+    from ferrodac.ui.chartfeed import ChartFeed
+    r, hub = _resolver(local_span=(0, 300))
+    hub.stub.fail_coverage = True
+
+    class Reads:                                        # the pool: a worker, then deliver
+        def query_display(self, series, t0, t1, mp, key=None, on_result=None,
+                          on_error=None):
+            kind, res = _on_worker(lambda: r.query_display(series, t0, t1, mp))
+            (on_result if kind == "ok" else on_error)(res)
+
+    class Panel:
+        def __init__(self):
+            self._query_owned: set = set()
+            self.plot = types.SimpleNamespace(width=lambda: 400)
+            self.states: list = []
+            self.drawn: dict = {}
+
+        def curve_keys(self):
+            return [KEY]
+
+        def set_query_owned(self, keys):
+            self._query_owned = set(keys)
+
+        def set_window_curve(self, key, x, y, keep_newer=False, span=None, keep=()):
+            self.drawn[key] = int(np.isfinite(np.asarray(x, "f8")).sum())
+
+        def set_load_state(self, key, state):
+            self.states.append(state)
+
+    panel, due = Panel(), []
+    tc = TimeContext(width=200.0, now_fn=lambda: BASE + 310)
+    replay = types.SimpleNamespace(playback=types.SimpleNamespace(_is_trace=lambda k: False))
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: r, reads=lambda: Reads(),
+                   time_context=lambda: tc, replay=lambda: replay,
+                   later=lambda ms, fn: due.append(fn))
+    tc.park_window(BASE + 150, BASE + 400)              # past the recording's end
+    cf.reconcile(force=True)
+    cf.on_chart_zoom(panel, BASE - 50, BASE + 100)      # across its start
+    tc.follow_now()
+    cf.reconcile(force=True)                            # LIVE: the edge past the data
+    cf.on_chart_zoom(panel, BASE + 200, BASE + 310)
+    assert panel.drawn[KEY] > 0
+    assert due == [] and set(panel.states) <= {None}
+    assert cf.draws_pending() == 0
 
 
 # -- ReadService ---------------------------------------------------------------------

@@ -178,11 +178,19 @@ class Resolver:
         what it drew in a failed span and retries; a real gap (every tier answered,
         none holds data) is not in ``failed``.
 
+        The coverage half is for a series only the hub holds (a viewer, a Timeline
+        load; the prefetch cache may hold part of it). A series a LOCAL BASE tier
+        (RAM, the local store) holds is partitioned as query() does — an unknown
+        hub coverage reads as none, so the windows beyond its recording, its epoch
+        gaps and the live edge are gaps, not failures, on an acquisition PC whose
+        hub is down; a hub span it does know still fails on a Query error.
+
         query() itself is unchanged and keeps its contract for every other caller
         (exports, analysis, procedures, the Timeline preview): a failed tier reads
         as no data."""
         failed: list = []
-        segs = self._partition(series, t0, t1, local_only=local_only, known=True)
+        segs = self._partition(series, t0, t1, local_only=local_only,
+                               known=not self._held_locally(series))
         owned = []
         for a, b, tier in segs:
             if tier is _NOT_KNOWN:
@@ -214,6 +222,15 @@ class Resolver:
         if not xs:
             return np.array([]), np.array([]), failed
         return np.concatenate(xs), np.concatenate(ys), failed
+
+    def _held_locally(self, series) -> bool:
+        """Does a LOCAL BASE tier (RAM, the local store) hold the series? The
+        prefetch cache does not count: what it holds is the hub's data."""
+        for tier in list(self._base):
+            has = getattr(tier, "has", None)
+            if has is not None and has(series):
+                return True
+        return False
 
     @staticmethod
     def _raw_reader(tier, name: str, strict: bool):
@@ -338,9 +355,10 @@ class Resolver:
         coverage_strict of a tier that has one (the hub: fresh, or raises); when
         it raises, a sentence goes to ``problems`` and the tier's cached_coverage
         (its last known, [] without one) stands in. `known` (the display read,
-        query_display) uses the coverage_known of a tier that has one: when it
-        raises, a segment no NEARER tier covers is owned by _NOT_KNOWN instead of
-        being called a gap — it may hold that tier's data."""
+        query_display, for a series no local base tier holds) uses the
+        coverage_known of a tier that has one: when it raises, a segment no NEARER
+        tier covers is owned by _NOT_KNOWN instead of being called a gap — it may
+        hold that tier's data."""
         tiers = self._tiers(local_only)                  # atomic snapshot (§21.2)
         unknown_at = None                                # nearest tier that could not say
         if known:
