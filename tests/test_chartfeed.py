@@ -1852,6 +1852,34 @@ def test_one_detail_read_in_flight_per_curve_the_newest_view_waits(qapp):
 
 
 @pytest.mark.ui
+def test_a_gesture_inside_the_last_detail_asks_nothing(qapp):
+    """Review of the fix: the 150 ms zoom throttle re-asked the detail on every tick of
+    a drag though the view was still inside the last detail's span (the view and one
+    view width each side) — 5 of every 8 fires, 32 hub Queries per second of drag for
+    4 curves. A gesture now asks again only when the view leaves that span's inner
+    half-view margin, its width changes by more than 25 % (a wheel notch), or a
+    detail read of the chart failed."""
+    st, tc, panel, reads, resolver, cf = _parked_rig()
+    _deliver_all(reads, resolver)
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)      # detail [90, 120]
+    n = len(reads.pending)
+    _deliver_all(reads, resolver, since=n - 1)
+    for lo in (102, 104, 96):                             # inside, 5 s to spare
+        cf.on_chart_zoom(panel, BASE + lo, BASE + lo + 10)
+    assert len(reads.pending) == n
+    assert cf._view[id(panel)] == (BASE + 96, BASE + 106)    # the wanted view follows
+    cf.on_chart_zoom(panel, BASE + 106, BASE + 116)      # under 5 s to spare: asks
+    assert reads.pending[-1][1:3] == (BASE + 96, BASE + 126)
+    _deliver_all(reads, resolver, since=n)
+    n = len(reads.pending)
+    cf.on_chart_zoom(panel, BASE + 107, BASE + 114)      # 30 % narrower: asks
+    assert len(reads.pending) == n + 1
+    reads.errors[-1](RuntimeError("hub timeout"))         # that read failed:
+    cf.on_chart_zoom(panel, BASE + 107.5, BASE + 114.5)  # the next gesture asks again
+    assert len(reads.pending) == n + 2
+
+
+@pytest.mark.ui
 def test_a_coarser_detail_never_overwrites_a_finer_one(qapp):
     """I-12 for details: after a zoom-out, the wider view is read coarser than the
     zoomed-in one was; it fills around the finer detail and keeps it. A finer detail
