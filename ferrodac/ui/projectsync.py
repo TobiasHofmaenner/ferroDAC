@@ -15,14 +15,16 @@ What it does, per hub project (shared on the hub, with a provisioned git remote)
   fetch, merge, push;
 - when a document reports an image it cannot load: a sync, so the asset arrives
   (a cooldown keeps a genuinely missing file from hammering the remote);
-- on activation of a hub project, when the hub link comes up, and every
-  ``PERIOD_MS`` while it is up: a sync of the ACTIVE project;
-- when the hub sends a project's record (an edit on another machine, the repo URL
-  arriving): a sync of THAT project, active or not. A nudge inside the
-  ``TOUCH_COOLDOWN_S`` cooldown is not dropped: it re-arms ONE deferred sync for
-  when the cooldown ends. At most ``MAX_PARALLEL`` syncs run at once (the rest
-  wait their turn, the active project first), so a link that comes up with many
-  projects does not fill the app's task pool.
+- on activation of a hub project, when the hub link comes up, when the hub sends
+  the active project's record (an edit on another machine, the repo URL
+  arriving), and every ``PERIOD_MS`` while the link is up: a sync of the ACTIVE
+  project. The others catch up when activated: the hub re-sends every record at
+  each (re)connect and applying one rewrites the cache's project.json and
+  layouts, so syncing projects nobody has open would publish those rewrites over
+  a collaborator's git-only edits on every bench at every connect. A nudge
+  inside the ``TOUCH_COOLDOWN_S`` cooldown is not dropped: it re-arms ONE
+  deferred sync for when the cooldown ends. At most ``MAX_PARALLEL`` syncs run at
+  once (the rest wait their turn, the active project first).
 
 The conflict policy and the never-leave-markers rule live in ``ProjectRepo.sync``
 (files the hub re-materialises and documents keep OUR copy; anything else aborts
@@ -82,6 +84,26 @@ def needs_hub_credential(url: str, pid: str) -> bool:
         return False
     path = u.split("?", 1)[0].split("#", 1)[0].rstrip("/")
     return path.rsplit("/", 1)[-1] == f"{pid.lower()}.git"
+
+
+def _same_remote(a: str, b: str) -> bool:
+    def norm(u: str) -> str:
+        return (u or "").strip().rstrip("/").lower()
+    return bool(norm(a)) and norm(a) == norm(b)
+
+
+def hub_credential_for(url: str, pid: str, cred):
+    """The ``(username, password)`` of the hub's git credential ``cred`` (``(url,
+    username, password)`` from ``GetGitCredential``, or None) to use for remote
+    ``url`` of project ``pid`` — only when ``url`` is the hub's own repo (the URL
+    the credential is for, or a provisioned repo: ``needs_hub_credential``). A
+    remote set by hand gets None: the hub's token is never sent to another host;
+    git uses this machine's own credentials there."""
+    if not cred:
+        return None
+    if needs_hub_credential(url, pid) or _same_remote(cred[0], url):
+        return (cred[1], cred[2])
+    return None
 
 
 @dataclass(frozen=True)
@@ -382,8 +404,7 @@ class ProjectSyncService(QObject):
             cred = hub.git_credential(pid) if hub is not None else None
             if not cred and needs_hub_credential(url, pid):
                 return SyncResult(False, NO_CREDENTIAL)
-            creds = (cred[1], cred[2]) if cred else None
-            return repo.sync(creds, author=author)
+            return repo.sync(hub_credential_for(url, pid, cred), author=author)
 
         self._ops.run(p.path, work, title="Syncing project with the hub",
                       why="Publishing this project's files and fetching the others' "
@@ -449,8 +470,9 @@ class ProjectSyncService(QObject):
         if pushed:
             parts.append("changes published")
         text = f"{name}: synced with the hub ({', '.join(parts)})"
-        if message.startswith("Merged (kept"):
-            text += " — " + message[len("Merged ("):].rstrip(").") + "."
+        note = message.removesuffix(" Pushed.")          # "Merged (…)." [+ " Pushed."]
+        if note.startswith("Merged (") and note.endswith(")."):
+            text += " — " + note[len("Merged ("):-2] + "."
         return text
 
 

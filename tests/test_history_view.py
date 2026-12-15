@@ -257,3 +257,26 @@ def test_app_history_dialog_carries_the_sync_line_and_opens_without_git(
                                     "project.")
     dlg.close()
     w.close()
+
+
+def test_app_history_dialog_sends_the_hub_token_only_to_the_hubs_repo(
+        qapp, make_window, monkeypatch, git_isolated):
+    """A manual push/pull of a remote set by hand (another host) uses this machine's
+    own git credentials — the hub's token is never handed to it."""
+    w = make_window()
+    pid = w._project_mgr.active.id
+    hub_url = f"https://hub.invalid/ferrodac/{pid}.git"
+    monkeypatch.setattr(w.hub, "git_credential", lambda p: (hub_url, "ferrodac", "TOKEN"))
+    repo = w._project_repo()
+    repo.init()
+    repo.set_remote("https://example.com/lab/data.git")
+    w._open_history()
+    dlg = w._history_dialog
+    assert dlg is not None
+    try:
+        assert dlg._git_cred() is None                    # a remote set by hand
+        repo.set_remote(hub_url)
+        assert dlg._git_cred() == ("ferrodac", "TOKEN")   # the hub's own repo
+    finally:
+        dlg.close()
+        w.close()

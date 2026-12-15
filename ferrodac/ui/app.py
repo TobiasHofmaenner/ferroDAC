@@ -954,16 +954,16 @@ class MainWindow(QMainWindow):
 
     def _on_project_synced(self, pid: str, files: list) -> None:
         """A sync brought other machines' commits into project ``pid``: refresh what
-        shows its files — the navigator (layouts, reports, procedures), an open
-        History dialog and, for the active project, the documents' images (a plot
-        that was a broken picture a moment ago appears) and the procedure
-        instances when theirs changed."""
+        shows its files — the navigator (layouts, reports, procedures) and, for the
+        active project, an open History dialog (it shows that project only), the
+        documents' images (a plot that was a broken picture a moment ago appears)
+        and the procedure instances when theirs changed."""
         self._refresh_explorer()
-        if getattr(self, "_history_dialog", None) is not None:
-            self._history_dialog.refresh()
         mgr = self._project_mgr
         if mgr.active is None or mgr.active.id != pid:
             return
+        if getattr(self, "_history_dialog", None) is not None:
+            self._history_dialog.refresh()           # it shows the active project only
         for view in self._doc_views():
             view.assets_changed()
         if "source_names.json" in files:              # a collaborator renamed channels
@@ -2555,13 +2555,17 @@ class MainWindow(QMainWindow):
         self._restore_pending_hub_project()               # land on the last-active hub project
         self._refresh_explorer()
         self._follow_curation()                           # its curation may have changed
-        # THAT project's files may have changed on another machine, or its repo URL
-        # just arrived: sync it, active or not (a nudge inside the cooldown is
-        # deferred, not dropped)
+        # the OPEN project's record (and repo URL) may have just arrived: sync it (a
+        # nudge inside the cooldown is deferred, not dropped). Only the open one: the
+        # hub re-sends EVERY record at each (re)connect and each apply rewrites the
+        # cache's project.json/layouts, so syncing projects nobody has open would
+        # push those rewrites over a collaborator's git-only edits on every bench
+        # at every connect (the record/git one-owner fix comes first). The others
+        # catch up when activated.
         sync = getattr(self, "_project_sync", None)
-        target = pid or self._active_project_id()
-        if sync is not None and target:
-            sync.touch(target, "records")
+        active = self._active_project_id()
+        if sync is not None and active and pid in ("", active):
+            sync.touch(active, "records")
 
     def _restore_pending_hub_project(self) -> None:
         """If a HUB project was the active one last session, it couldn't be restored during
@@ -4671,6 +4675,7 @@ class MainWindow(QMainWindow):
         import subprocess
 
         from .history_view import HistoryDialog
+        from .projectsync import hub_credential_for
         repo = self._project_repo()
         if repo is None:
             self.statusBar().showMessage("No active project.", 4000)
@@ -4687,10 +4692,16 @@ class MainWindow(QMainWindow):
                 p.set_git_remote(url)
                 self._republish_active_if_hub()
 
-        def hub_cred():                             # ephemeral (user, pass) for a hub
-            p = self._project_mgr.active            # repo's manual push/pull, else None
-            c = self.hub.git_credential(p.id) if p is not None else None
-            return (c[1], c[2]) if c else None
+        def hub_cred():                             # ephemeral (user, pass) for the hub's
+            p = self._project_mgr.active            # own repo's manual push/pull (on the
+            c = self.hub.git_credential(p.id) if p is not None else None   # git worker)
+            if p is None or not c:
+                return None
+            try:
+                url = repo.remote_url()
+            except (OSError, subprocess.SubprocessError):
+                return None
+            return hub_credential_for(url, p.id, c)  # never the hub's token elsewhere
         self._history_dialog = HistoryDialog(
             repo, self._project_mgr.active.name, self,
             on_remote_changed=on_remote_changed, author=self._git_identity(),

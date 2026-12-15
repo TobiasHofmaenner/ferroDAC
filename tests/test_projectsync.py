@@ -379,6 +379,60 @@ def test_a_hub_repo_is_never_synced_without_the_hub_credential(
     assert ran == [(None,)]
 
 
+def test_the_hub_credential_is_only_used_for_the_hubs_own_repo():
+    """GetGitCredential hands out the hub's token for any project with a remote; a
+    remote set by hand (another host) must not receive it."""
+    from ferrodac.ui.projectsync import hub_credential_for
+    pid = "ab" * 16
+    hub_url = f"https://hub.example/ferrodac/{pid}.git"
+    cred = (hub_url, "ferrodac", "TOKEN")
+    assert hub_credential_for(hub_url, pid, cred) == ("ferrodac", "TOKEN")
+    assert hub_credential_for(hub_url + "/", pid, cred) == ("ferrodac", "TOKEN")
+    odd = ("http://git.lab:3000/team/shared.git", "ferrodac", "TOKEN")   # the URL it is for
+    assert hub_credential_for("http://git.lab:3000/team/shared.git", pid, odd) == \
+        ("ferrodac", "TOKEN")
+    assert hub_credential_for("https://github.com/lab/data.git", pid, cred) is None
+    assert hub_credential_for("git@github.com:lab/data.git", pid, cred) is None
+    assert hub_credential_for(hub_url, pid, None) is None
+
+
+def test_a_remote_set_by_hand_is_synced_without_the_hub_token(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    from ferrodac.core.projectgit import ProjectRepo
+    r = _rig(qapp, tmp_path, monkeypatch)
+    pid = "c5560ed5" + "1" * 24
+    hub_url = f"https://hub.invalid/ferrodac/{pid}.git"
+    r.hub.git_credential = lambda p: (hub_url, "ferrodac", "TOKEN")
+    ran = []
+    monkeypatch.setattr(ProjectRepo, "sync", lambda self, *a, **k: ran.append(a))
+    (tmp_path / "byhand").mkdir()
+    r.mgr.add(pid, tmp_path / "byhand", "By hand", remote="https://example.com/lab/d.git")
+    assert r.svc.touch(pid, "activate")
+    r.runner.complete_all()
+    assert ran == [(None,)]                               # this machine's own credentials
+    r.mgr._remote[pid] = hub_url                          # the hub's repo: its token
+    r.svc._fail_until.clear()
+    assert r.svc.touch(pid, "activate")
+    r.runner.complete_all()
+    assert ran[-1] == (("ferrodac", "TOKEN"),)
+
+
+def test_the_status_line_names_what_a_merge_resolved(qapp, tmp_path, monkeypatch,
+                                                     git_isolated):
+    r = _rig(qapp, tmp_path, monkeypatch)
+    msg = "Merged (kept this copy of project.json). Pushed."
+    assert r.svc._summary("p1", [], True, msg) == (
+        "Project One: synced with the hub (changes published) — kept this copy of "
+        "project.json.")
+    msg = ("Merged (took the hub's copy of README.md; this PC's copy is saved as "
+           "README (copy from lab 2026-12-15).md).")
+    assert r.svc._summary("p1", ["README.md"], False, msg) == (
+        "Project One: synced with the hub (1 file arrived) — took the hub's copy of "
+        "README.md; this PC's copy is saved as README (copy from lab 2026-12-15).md.")
+    assert r.svc._summary("p1", [], True, "Pushed.") == (
+        "Project One: synced with the hub (changes published)")
+
+
 def test_needs_hub_credential_only_for_the_hubs_own_repo():
     from ferrodac.ui.projectsync import needs_hub_credential
     pid = "ab" * 16
@@ -444,27 +498,78 @@ def test_many_syncs_wait_for_a_free_slot_the_active_project_first(
     assert not any(r.svc.in_flight(p) for p in ("p1", "q1", "q2", "q3"))
 
 
-def test_a_record_arriving_syncs_that_project_not_just_the_active_one(
-        qapp, make_window, tmp_path, git_isolated):
-    """The hub sends the record of a project that is NOT open here (another machine
-    edited it, or its repo URL just arrived): its files sync too — before, only the
-    active project was nudged, so most hub_cache folders never got an origin."""
+def test_a_record_nudges_the_open_project_only(qapp, make_window, monkeypatch):
+    """A hub record arriving syncs the OPEN project when it is that project's record
+    (its repo URL may just have arrived) — not a project nobody has open (the hub
+    re-sends every record at each reconnect), and not the open one for another
+    project's record."""
+    w = make_window()
+    active = w._project_mgr.active.id
+    touched = []
+    monkeypatch.setattr(w._project_sync, "touch",
+                        lambda pid, reason="": touched.append((pid, reason)) or True)
+    w._on_hub_projects_changed("e" * 32)                  # someone else's project
+    assert touched == []
+    w._on_hub_projects_changed(active)                    # the open project's record
+    assert touched == [(active, "records")]
+    w.close()
+
+
+def test_a_sync_of_another_project_leaves_the_history_dialog_alone(qapp, make_window):
+    """The History dialog shows the active project: a sync of another project must
+    not re-run its git log on the GUI thread."""
+    w = make_window()
+    refreshed = []
+    w._history_dialog = types.SimpleNamespace(refresh=lambda: refreshed.append(1))
+    try:
+        w._on_project_synced("e" * 32, ["notes.md"])
+        assert refreshed == []
+        w._on_project_synced(w._project_mgr.active.id, ["notes.md"])
+        assert refreshed == [1]
+    finally:
+        w._history_dialog = None
+        w.close()
+
+
+def test_reconnect_records_never_republish_a_project_that_is_not_open(
+        qapp, make_window, tmp_path, monkeypatch, git_isolated):
+    """The sync study's revert: this bench holds a hub project only as a cache (it
+    synced it once, when it was open). Another bench renames a chart in git and
+    publishes it. At each reconnect the hub re-sends the same record, which
+    rewrites the cache's layout from the record — syncing that would push the old
+    layout back over the other bench's edit, for everyone. Records for a project
+    that is not open sync nothing."""
     from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.projectsync import ProjectSyncService
+    monkeypatch.setattr(ProjectSyncService, "TOUCH_COOLDOWN_S", 0.0)   # no deferral hides it
     w = make_window()
     bare = _bare(tmp_path)
     w._project_sync._allow_local = True                   # a file:// "hub" repo
     w._on_hub_link("connected", "")
     pid = "e" * 32
     rec = {"id": pid, "name": "Elsewhere", "version": 2, "git_remote": str(bare),
-           "sources": [], "windows": [], "layouts": {}}
-    w.hub._on_project_gui(rec)                            # as the hub watch delivers it
-    assert w._project_mgr.active.id != pid
-    assert w._project_sync.in_flight(pid)
-    assert _pump(qapp, lambda: not w._project_sync.in_flight(pid), 20.0)
-    assert ProjectRepo(w._project_mgr.get(pid).path).remote_url() == str(bare)
-    out = subprocess.run(["git", "-C", str(bare), "ls-tree", "-r", "--name-only", "main"],
-                         capture_output=True, text=True).stdout
-    assert "project.json" in out                          # its files went up
+           "sources": [], "windows": [], "layouts": {"Default": '{"title": "base"}\n'}}
+    hp = w._project_mgr.apply_hub_record(rec)             # the cache this bench holds
+    assert hp is not None and w._project_mgr.active.id != pid
+    ra = ProjectRepo(hp.path)                             # synced once, when it was open
+    ra.set_remote(str(bare), allow_local=True)
+    assert ra.sync(author=("A", "a@example.com")).ok
+    c = tmp_path / "C"                                    # the other bench
+    ProjectRepo.clone(str(bare), str(c), allow_local=True)
+    (c / "layouts" / "Default.json").write_text('{"title": "C renamed the chart"}\n')
+    assert ProjectRepo(str(c)).sync(author=("C", "c@example.com")).ok
+
+    def origin(*args):
+        return subprocess.run(["git", "-C", str(bare), *args], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    head = origin("rev-parse", "main")
+    for _ in range(2):                                    # two reconnects, same record,
+        w.hub._on_project_gui(rec)                        # as the hub watch delivers it
+        assert _pump(qapp, lambda: not (w._project_sync.in_flight(pid)
+                                        or w._project_sync.deferred(pid)), 20.0)
+    assert not w._project_sync.last_error(pid)
+    assert origin("show", "main:layouts/Default.json") == '{"title": "C renamed the chart"}'
+    assert origin("rev-parse", "main") == head            # nothing was pushed
     w.close()
 
 

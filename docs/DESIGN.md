@@ -875,9 +875,16 @@ after the project id) is never synced without the hub's credential: when the hub
 does not hand it out, the sync is skipped and says so (git without it failed as a
 misleading "could not read Username"); a remote set by hand keeps using the
 machine's own git credentials, and the unattended sync never lets a credential
-helper open a window (`GCM_INTERACTIVE=never`). A nudge inside the 30 s cooldown
-re-arms one deferred sync instead of being dropped, a hub record arriving syncs
-THAT project (not only the active one), and at most two syncs run at once.
+helper open a window (`GCM_INTERACTIVE=never`); the hub's credential is injected
+only for the hub's own repo (the URL it was handed out for, or a provisioned
+repo), never sent to a remote set by hand. A nudge inside the 30 s cooldown
+re-arms one deferred sync instead of being dropped, and at most two syncs run at
+once. A hub record arriving nudges the OPEN project only, and only when it is
+that project's record: the hub re-sends every record at each (re)connect and each
+apply rewrites the cache's `project.json` and layouts, so syncing every project
+on every record would publish those rewrites over collaborators' git-only edits
+from every bench at every connect. Projects that are not open keep catching up
+when activated, until the record and git have one owner.
 
 ### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
 
