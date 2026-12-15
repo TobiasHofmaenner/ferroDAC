@@ -123,6 +123,9 @@ def _rig(qapp, tmp_path, monkeypatch, connected=True, backup_dir=""):
     hub = FakeHub()
     statuses, synced = [], []
     kw = {"backup_dir": str(backup_dir)} if backup_dir else {}
+    if backup_dir:                       # the backup keeps the store's free-space
+        from ferrodac.store import retention   # floor: not the runner's disk size
+        monkeypatch.setattr(retention, "FLOOR_BYTES", 1)
     svc = ProjectSyncService(ops, mgr, hub, identity=lambda: ("Ada", "ada@example.com"),
                              allow_local=True, **kw)
     svc.status.connect(statuses.append)
@@ -669,21 +672,47 @@ def test_the_window_backs_up_into_the_data_roots_pre_1_4_1_folder(qapp, make_win
 def test_a_backup_taken_before_a_failing_sync_is_still_said_once(
         qapp, tmp_path, monkeypatch, git_isolated):
     """The backup went through, then the fetch failed: the chip keeps the failure,
-    the status line says the backup was taken, and the retry takes no second one."""
+    one status line says both (the backup was taken, then the sync failed — the
+    failure is not overwritten by a second line), and the retry takes no second
+    backup."""
     backup_dir = tmp_path / "data" / "pre-1.4.1"
     r = _rig(qapp, tmp_path, monkeypatch, connected=False, backup_dir=backup_dir)
     r.mgr._remote["p1"] = str(tmp_path / "gone.git")      # unreachable
+    n = len(r.statuses)
     r.svc.set_connected(True)
     r.runner.complete_all()
     [bundle] = _bundles(backup_dir)
-    assert r.svc.last_error("p1").startswith("Not synced: ")
+    why = r.svc.last_error("p1")
+    assert why.startswith("Not synced: ")
     assert r.svc.attention("p1")[0].startswith("Project sync failing: ")
-    assert r.statuses[-2].startswith("Project sync: Not synced: ")
-    assert r.statuses[-1].startswith("Project One: backed up before this version's "
-                                     "first sync: ") and bundle in r.statuses[-1]
+    [line] = r.statuses[n:]
+    assert line.startswith("Project One: backed up before this version's first sync: ")
+    assert bundle in line and line.endswith(f"; then the sync failed: {why}"), line
     r.mgr._remote["p1"] = str(r.bare)
     r.svc.set_connected(False)
     r.svc.set_connected(True)
     r.runner.complete_all()
     assert r.svc.last_error("p1") == "" and _bundles(backup_dir) == [bundle]
     assert len([m for m in r.statuses if "backed up" in m]) == 1
+
+
+def test_the_first_sync_backup_keeps_the_stores_free_space_floor(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """The service hands the store writer's free-space floor to the backup: a disk
+    too full for the bundle blocks the sync (with the reason on the chip) instead
+    of pausing the data store."""
+    from ferrodac.core import projectgit
+    from ferrodac.store import retention
+    seen = []
+
+    def free(path):
+        seen.append(path)
+        return retention.FLOOR_BYTES               # (the rig sets it to 1 byte)
+    monkeypatch.setattr(projectgit, "_free_bytes", free)
+    backup_dir = tmp_path / "data" / "pre-1.4.1"
+    r = _rig(qapp, tmp_path, monkeypatch, backup_dir=backup_dir)
+    assert seen == [str(backup_dir)]
+    assert r.svc.last_error("p1").startswith(
+        "Not synced: the backup before this version's first sync failed: not enough "
+        "free space"), r.svc.last_error("p1")
+    assert _bundles(backup_dir) == []

@@ -126,6 +126,10 @@ def test_every_commit_and_merge_commit_carries_the_trailers(tmp_path, git_isolat
     assert len(_git(a, "log", "-1", "--format=%P").split()) == 2
     assert _trailers(a) == want
     assert not ra.in_conflict() and (a / "c.txt").exists()
+    # the app made the merge commit: git's "--no-commit" status line is not shown,
+    # the fetch lines are (as before), and the message says the merge was made
+    assert "stopped before committing" not in msg and "Automatic merge" not in msg
+    assert msg.startswith("From ") and msg.splitlines()[-1] == "Merged the remote's changes."
 
 
 def test_a_pull_whose_merge_commit_fails_is_undone(tmp_path, git_isolated, monkeypatch):
@@ -151,6 +155,43 @@ def test_a_pull_whose_merge_commit_fails_is_undone(tmp_path, git_isolated, monke
     assert not ok and "disk full" in msg and "Nothing was changed" in msg, msg
     assert ra.head() == head and not ra.in_conflict() and not (a / "b.txt").exists()
 
+
+
+def test_a_pull_whose_merge_commit_times_out_is_undone_and_leaves_no_lock(
+        tmp_path, git_isolated, monkeypatch):
+    """The merge commit gets the 120 s a network op gets (it ran inside `git pull`
+    before), and a commit that still times out leaves no index.lock behind: the
+    killed git's lock is dropped first, so `merge --abort` works, the clone is not
+    left mid-merge and later commits and syncs go on."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, {"f.txt": "f\n"})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    _write(other, "b.txt", "b\n")
+    assert ro.sync().ok
+    _write(a, "a.txt", "a\n")
+    assert ra.commit("mine")
+    head = ra.head()
+    real = ra._git
+    timeouts = []
+
+    def slow_commit(*args, **kw):
+        if args[:1] == ("commit",):
+            timeouts.append(kw.get("timeout"))
+            (a / ".git" / "index.lock").write_text("")     # what a killed git leaves
+            raise subprocess.TimeoutExpired(["git", "commit"], kw.get("timeout") or 30)
+        return real(*args, **kw)
+    monkeypatch.setattr(ra, "_git", slow_commit)
+    ok, msg = ra.pull()
+    assert timeouts == [120]
+    assert not ok and "timed out" in msg and "Nothing was changed" in msg, msg
+    assert not (a / ".git" / "index.lock").exists()
+    assert not ra.in_conflict() and ra.head() == head and not (a / "b.txt").exists()
+    monkeypatch.setattr(ra, "_git", real)
+    _write(a, "later.txt", "later\n")
+    assert ra.commit("later") and ra.sync().ok
 
 # -- F1: the first-sync backup -------------------------------------------------------
 
@@ -334,6 +375,125 @@ def test_an_empty_folder_needs_no_backup(tmp_path, git_isolated):
     assert repo.f1_backup()["head"] == "" and not (tmp_path / "bk").exists()
 
 
+
+def test_the_residue_is_listed_whatever_the_users_log_config(tmp_path, git_isolated):
+    """`log.showRoot=false` makes porcelain `git show` print nothing for a root
+    commit, which the residue commit of a folder without .git is: the residue list
+    comes from plumbing that ignores log.* config."""
+    from ferrodac.core.projectgit import ProjectRepo
+    git_isolated.write_text("[log]\n\tshowRoot = false\n")
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    folder = tmp_path / "bench"
+    folder.mkdir()
+    _write(folder, "mine.txt", "mine\n")
+    _write(folder, "sub dir/ü.txt", "x\n")
+    repo = ProjectRepo(str(folder))
+    repo.set_remote(str(bare), allow_local=True)
+    res = repo.sync(backup_dir=str(tmp_path / "bk"), backup_name="p7")
+    assert res.ok, res
+    assert sorted(repo.f1_backup()["residue"]["files"]) == [
+        "A\t.gitignore", "A\tmine.txt", "A\tsub dir/ü.txt"]
+    assert "3 files not committed before" in res.backup
+
+
+@pytest.mark.parametrize("step", ["create", "verify"])
+def test_a_backup_that_times_out_says_so_and_leaves_nothing(tmp_path, git_isolated,
+                                                            step):
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    real = ra._git
+
+    def slow(*args, **kw):
+        if args[:2] == ("bundle", step):
+            if step == "create":
+                open(args[2], "wb").close()               # a partial bundle
+                open(args[2] + ".lock", "wb").close()
+            raise subprocess.TimeoutExpired(["git", *args], kw.get("timeout") or 30)
+        return real(*args, **kw)
+    ra._git = slow
+    bk = tmp_path / "bk"
+    res = ra.sync(backup_dir=str(bk), backup_name="p8")
+    assert not res.ok, res
+    assert res.message.startswith("Not synced: the backup before this version's "
+                                  "first sync failed: git timed out "), res.message
+    assert os.listdir(bk) == [] and _git(a, "tag", "--list") == ""
+    assert ra.f1_backup() == {}
+
+
+def test_a_retry_keeps_the_first_attempts_residue(tmp_path, git_isolated):
+    """The residue is what the first sync by this version found uncommitted. A retry
+    after a failed backup that commits more pending work (this version's own) logs
+    that commit, but the watermark keeps the first attempt's list."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    _write(a, "left-by-1.4.0.txt", "residue\n")
+    blocker = tmp_path / "data"
+    blocker.write_text("not a folder\n")
+    assert not ra.sync(backup_dir=str(blocker / "bk"), backup_name="p9").ok
+    first = ra._backup_state()["f1_residue"]
+    assert first["files"] == ["A\tleft-by-1.4.0.txt"]
+    blocker.unlink()
+    _write(a, "new-in-1.4.1.txt", "mine\n")
+    res = ra.sync(backup_dir=str(blocker / "bk"), backup_name="p9")
+    assert res.ok and res.backup, res
+    assert ra.f1_backup()["residue"] == first
+    assert "1 file not committed before" in res.backup
+
+
+def test_every_corrupt_watermark_is_set_aside_under_its_own_name(tmp_path,
+                                                                git_isolated):
+    from ferrodac.core.projectgit import ProjectRepo
+    a = tmp_path / "a"
+    ra = ProjectRepo(str(a))
+    ra.init()
+    state = a / ".git" / "ferrodac" / "backup.json"
+    state.parent.mkdir()
+    kept = []
+    for bad in ("{not json", "[1, 2]", "{also not json"):
+        state.write_text(bad)
+        ra._update_backup_state(x=1)
+        assert json.loads(state.read_text()) == {"x": 1}
+        kept.append(bad)
+        aside = sorted(state.parent.glob("backup.json.corrupt*"))
+        assert sorted(p.read_text() for p in aside) == sorted(kept)
+
+
+def test_a_backup_that_would_eat_the_stores_free_space_floor_blocks_the_sync(
+        tmp_path, git_isolated, monkeypatch):
+    """The bundles go to the data root, the disk of store.zarr: a backup that would
+    leave less free than the store writer's floor is not taken (the writer would
+    pause and lose measurement data), and the sync waits with the reason."""
+    from ferrodac.core import projectgit
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    _write(other, "theirs.txt", "t\n")
+    assert ro.sync().ok
+    floor = 2_000_000_000
+    monkeypatch.setattr(projectgit, "_free_bytes", lambda path: floor + 10)
+    bk = tmp_path / "bk"
+    res = ra.sync(backup_dir=str(bk), backup_name="p10", backup_keep_free=floor)
+    assert not res.ok, res
+    assert res.message.startswith("Not synced: the backup before this version's "
+                                  "first sync failed: not enough free space"), res
+    assert _bundles(bk) == [] and _git(a, "tag", "--list") == ""
+    assert ra.f1_backup() == {} and not (a / "theirs.txt").exists()
+    monkeypatch.setattr(projectgit, "_free_bytes", lambda path: floor + 10**9)
+    res = ra.sync(backup_dir=str(bk), backup_name="p10", backup_keep_free=floor)
+    assert res.ok and res.backup and len(_bundles(bk)) == 1, res
+
 # -- item 15: a newer version's .git/info/attributes block ----------------------------
 
 _BLOCK = b"# ferrodac begin\n*.json merge=ferrodac\nlayouts/*.json -merge\n# ferrodac end\n"
@@ -414,4 +574,28 @@ def test_the_watermark_file_keeps_other_entries_and_never_loses_a_corrupt_one(
     data = json.loads(state.read_text())
     assert set(data) == {"f1", *kept} and all(data[k] == v for k, v in kept.items())
     if not kept:
-        assert (state.parent / "backup.json.corrupt").read_text() == content
+        [aside] = state.parent.glob("backup.json.corrupt*")
+        assert aside.read_text() == content
+
+
+def test_an_unreadable_attributes_file_does_not_block_a_sync(tmp_path, git_isolated):
+    """git itself skips an info/attributes it cannot read (with a warning), so no
+    newer version's rules are in effect: the sync goes on as it did before."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, {"project.json": '{"v": 1}\n'})
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    ra = ProjectRepo(str(a))
+    (a / ".git" / "info").mkdir(exist_ok=True)
+    (a / ".git" / "info" / "attributes").mkdir()        # open() fails: not a file
+    assert ra.drop_attributes_block() is False
+    _write(other, "b.txt", "b\n")
+    assert ro.sync().ok
+    _write(a, "a.txt", "a\n")
+    res = ra.sync()
+    assert res.ok and res.pushed and (a / "b.txt").exists(), res
+    _write(other, "c.txt", "c\n")
+    assert ro.sync().ok
+    ok, msg = ra.pull()
+    assert ok and (a / "c.txt").exists(), msg
