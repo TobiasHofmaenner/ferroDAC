@@ -449,6 +449,11 @@ def test_a_nudge_inside_the_cooldown_arms_one_deferred_sync(
     from ferrodac.ui.projectsync import ProjectSyncService
     monkeypatch.setattr(ProjectSyncService, "TOUCH_COOLDOWN_S", 0.4)
     r = _rig(qapp, tmp_path, monkeypatch)                 # synced just now (connect)
+
+    def cooling():                                        # a sync started just now (so
+        r.svc._last["p1"] = time.monotonic()              # git's speed cannot let the
+                                                          # cooldown run out first)
+    cooling()
     assert r.svc.touch("p1", "records")                   # not dropped …
     assert r.svc.deferred("p1") and not r.runner.pending()   # … deferred
     t = r.svc._deferred["p1"]
@@ -462,6 +467,7 @@ def test_a_nudge_inside_the_cooldown_arms_one_deferred_sync(
     qapp.processEvents()
     assert not r.runner.pending()
     # a sync that starts first covers the deferred nudge
+    cooling()
     assert r.svc.touch("p1", "records") and r.svc.deferred("p1")
     assert r.svc.touch("p1", "activate")
     assert not r.svc.deferred("p1") and len(r.runner.pending()) == 1
@@ -470,6 +476,7 @@ def test_a_nudge_inside_the_cooldown_arms_one_deferred_sync(
     # the link going down drops it
     assert r.svc.touch("p1", "activate")
     r.runner.complete_all()
+    cooling()
     assert r.svc.touch("p1", "records") and r.svc.deferred("p1")
     r.svc.set_connected(False)
     assert not r.svc.deferred("p1")
