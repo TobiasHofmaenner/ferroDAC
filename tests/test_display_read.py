@@ -403,8 +403,9 @@ def test_a_locally_recorded_chart_shows_no_load_label_while_the_hub_is_down():
 def test_against_todays_hub_a_bracketed_read_asks_a_little_wider_and_trims():
     """The hub's Query cannot be asked to bracket without a contract change (today's
     hub runs plain ZarrStore.query), so the display read asks for the edge segment a
-    little wider — at most GAP_MIN_S, never past the hub's coverage — with the budget
-    scaled to keep the density, and keeps one sample beyond each edge. Without
+    little wider — by at least two buckets, at most max(2 buckets, GAP_MIN_S), never
+    past the hub's coverage — with the budget scaled to keep the density, and keeps
+    one sample beyond each edge. Without
     ``bracket`` it asks exactly the window, as every other reader does."""
     r, hub = _resolver()                                # hub-only, 1 Hz over [0, 3600]
     t0, t1 = BASE + 600.5, BASE + 700.5

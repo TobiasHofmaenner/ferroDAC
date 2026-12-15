@@ -2432,7 +2432,9 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   means keep what is DRAWN: a detail records only the sub-spans it served, a
   re-route (a fresh buffer: rename, route toggle, display names synced in) forgets
   the curve's read state, and a keep span that holds no buffered sample takes the
-  result.
+  result. A read IN FLIGHT takes nothing away: it never breaks the line drawn
+  across its span (a zoom between two drawn samples keeps the segment joining them
+  until the result is spliced in); only a span a read FAILED to serve does (I-14).
 - **I-13 The view is in the display spec; supersession is range-aware.** ChartFeed
   holds each chart's wanted view (the last settled pan/zoom). A curve has two
   request slots, BASE (the window envelope: navigation, route backfill, fill
@@ -2455,9 +2457,19 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   re-query is a leading + trailing 150 ms THROTTLE (the restart-debounce asked only
   once a drag stopped). LIVE and PLAYING keep the window (and a LIVE zoom its
   view) exactly; the recording plot export (`ChartFeed(view_spec=False)`) draws
-  exactly its window, framed by zoom_time as before. The prefetcher backfills the
-  parked charts' base spans (`ChartFeed.prefetch_spans`) after the window, for the
-  ROUTED sources only, keeps them protected from eviction and stops before the
+  exactly its window, framed by zoom_time as before. The 'A' (auto-range) button of
+  a parked chart, and a linked sibling's, frames the window exactly
+  (`ChartPanel.frame_target`) and that becomes the view — the plain autorange fit
+  the whole buffer (the margins, what a pan drew) with padding. A pause (LIVE or
+  PLAYING → PARKED, no navigation) HOLDS each chart's X where it is
+  (`ChartPanel.hold_view`, no jump) and that is its view, so the base reads past
+  its edges too. Entering PLAYING puts X back on autorange where it is still at the
+  range `frame_window` last held (a navigation's frame, a pause, 'A'), so Play
+  follows the playhead as before the parked frame; a view the user zoomed stays.
+  The prefetcher backfills the parked charts' base spans (`ChartFeed.
+  prefetch_spans`) after the window, only for the curves the charts draw there
+  (`prefetch_keys`: never a waterfall's trace or a gauge-only value) and the window
+  for the ROUTED sources, keeps them protected from eviction and stops before the
   cache is full, so a window bigger than the cache settles instead of thrashing.
 - **I-14 Failure is not data.** The chart display reads through the opt-in
   `Resolver.query_display` → `(x, y, failed)` (the hub tier's `coverage_known` /
@@ -2475,12 +2487,14 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   other caller of `Resolver.query` / `HubReadTier.query` / `coverage` (exports,
   analysis, procedures, the Timeline preview) keeps the old contract: a failed tier
   reads as no data. The LOADING BAND (phase B, `ChartPanel.set_pending`): where a
-  read in flight, or a failed span awaiting its retry, covers what the curve has
-  nothing drawn in, a hatched grey band sits behind the curves ("failed" in the
-  flag colour once the retries ran out); a span a read already drew is not banded
-  again when a later retry of it fails. The line never bridges such a span with a
-  straight segment. A real recording gap (every tier answered) is only a line
-  break, never banded.
+  failed span awaiting its retry covers what the curve has nothing drawn in, a
+  hatched grey band sits behind the curves ("failed" in the flag colour once the
+  retries ran out) and the line never bridges it with a straight segment; a span a
+  read already drew is not banded again when a later retry of it fails. A read in
+  flight is banded too, but only beyond the curve's drawn extent and within its
+  known coverage, and it never breaks the line (I-12). A real recording gap (every
+  tier answered) is only a line break, never banded. The band is display-only: the
+  plot export never draws it, the export dialog's preview hides it.
 - **I-15 Bracketed edges.** The parked chart's display read
   (`Resolver.query_display(bracket=True)`, `ReadService.query_display(bracket=)`)
   also returns the sample at-or-before t0 and the one at-or-after t1 where the
@@ -2488,9 +2502,9 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   so the line reaches both edges whatever level the read lands on (raw, a raw fold,
   a pyramid level at a recording start); never across a real gap. A local tier
   (store, RAM, prefetch cache) gives it from `read_raw`; today's hub cannot be asked
-  (no contract change), so its edge segment is requested a little wider (at most
-  GAP_MIN_S, within the hub's coverage, the budget scaled) and trimmed to one
-  sample beyond each edge. `ZarrStore.query` (the hub's Query servicer),
+  (no contract change), so its edge segment is requested a little wider (by at
+  least two buckets, at most max(2 buckets, GAP_MIN_S), never past the hub's
+  coverage, the budget scaled) and trimmed to one sample beyond each edge. `ZarrStore.query` (the hub's Query servicer),
   `Resolver.query` and the display read without `bracket` answer exactly as
   before (pinned).
 
@@ -2556,8 +2570,23 @@ detail keeps a finer one, the parked read brackets its edges, the loading band, 
 the prefetcher following the spec (routed sources, protected, capped). The
 end-to-end repro (Timeline load, wheel zooms, drags across the window edge, the
 prefetcher filling) shows no unprompted drop, no pop and no left-edge gap; it
-counts a stretch under the loading band as shown (the chart says the data is
-coming there, it does not claim there is none).
+counts a stretch under the loading band as shown only until the line was first
+drawn in the view after the navigation (the chart says the data is coming there,
+it does not claim there is none — but a band never stands in for a drawn line).
+
+Phase B review (2026-12-15): the band had brought symptom 1 back — a read in
+flight broke the line at the middle of its span, so once a view got narrower than
+the base's point spacing (a fast wheel spin after a hub load) the line in view
+vanished under the band until the read landed; now only a failed span breaks it.
+Also: 'A' on a parked chart framed ~3x the window (the plain autorange over the
+margins), a pause kept the left gap, and the parked frame (X autorange off) had
+stopped Play from following the playhead; the chart margins were backfilled for
+every routed source, traces included. Each is pinned in tests/test_chartfeed.py
+and test_prefetch.py; the e2e rig gained a fast wheel spin and the REAL wheel
+(`wheel_xy`: ViewBox.wheelEvent zooms X AND Y about the cursor and turns Y
+autorange off at the first notch). Field check on helios with FERRODAC_UI_TRACE:
+a curve far from the cursor leaving the Y view on a wheel zoom is the wheel's Y
+zoom (pyqtgraph), not the data — watch whether users read that as a vanished line.
 
 Still open (strict xfails mark them): the LIVE trim moving into ChartFeed —
 phase C, with re-querying only linked charts and absolute-time bucket anchoring;

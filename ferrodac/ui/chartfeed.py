@@ -45,7 +45,10 @@ exactly the window (ChartPanel.frame_window) and that is its view; the BASE read
 window united with the view widened by one view width each side (never past now) at
 up to 3x the pixel budget, the DETAIL the view and one view width each side at the
 view's density, and a gesture re-asks the base when the view nears its span — so a
-drag past the window edge finds data drawn. The parked reads bracket their edges
+drag past the window edge finds data drawn. A pause (no navigation) holds each
+chart's X where it is and that is its view; 'A' frames the window again
+(ChartPanel.frame_target); entering PLAYING puts a held X the user left alone back
+on autorange, so the chart follows the playhead. The parked reads bracket their edges
 (the sample just outside each one, never across a real gap; _clip keeps it). The
 base spans are published as `prefetch_spans` for the playback prefetcher, with the
 curves they are drawn for (`prefetch_keys`: no trace, no gauge-only value). LIVE and
