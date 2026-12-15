@@ -4,6 +4,8 @@ Pins the fix for the week-long-slowdown's #1 mechanism: the buffer must stay
 bounded at its cap (no matter how long the app streams), preserve time order and
 the full span when it decimates, and support slide-mode trimming — all Qt-free.
 """
+import signal
+
 import numpy as np
 
 from ferrodac.core.plotbuffer import CurveBuffer
@@ -50,6 +52,30 @@ def test_single_batch_larger_than_cap_keeps_recent_tail():
     assert len(b) == 100
     assert b.x[-1] == 499.0                     # newest point retained
     assert b.x[0] >= 400.0                      # only the recent tail
+
+
+def _no_return(*_a):
+    raise TimeoutError("append did not return")
+
+
+def test_a_batch_of_exactly_the_cap_after_one_sample_returns():
+    """One buffered sample cannot be coarsened (decimation stops at one point), so a
+    batch of exactly `cap` samples after it never fit and append() looped forever
+    (the GUI froze). The batch alone fills the buffer now."""
+    b = CurveBuffer(cap=100)
+    b.append([1.0], [1.0])
+    xs = 10.0 + np.arange(100, dtype="f8")
+    if hasattr(signal, "setitimer"):           # fail, never hang the run (POSIX)
+        signal.signal(signal.SIGALRM, _no_return)
+        signal.setitimer(signal.ITIMER_REAL, 10.0)
+    try:
+        b.append(xs, xs)
+    finally:
+        if hasattr(signal, "setitimer"):
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    assert len(b) == 100
+    assert list(b.x) == list(xs)
 
 
 def test_trim_drops_old_points():

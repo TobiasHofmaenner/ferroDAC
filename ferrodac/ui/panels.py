@@ -1767,10 +1767,10 @@ class ChartPanel(Panel):
                 tail = (buf.x[i:].copy(), buf.y[i:].copy(),
                         buf.sigma_lo[i:].copy(), buf.sigma_hi[i:].copy())
         buf.clear()
-        buf.append(ex, ey)
+        nan = np.full(ex.shape[0], np.nan)
+        self._append_lanes(buf, (ex, ey, nan, nan))
         if tail is not None:
-            tx, ty, tlo, thi = tail
-            buf.append(tx, ty, (tlo, thi))
+            self._append_lanes(buf, tail)
         self._set_curve_data(key)
 
     def _splice_window_curve(self, key, buf, ex, ey, keep_newer, span, keep) -> None:
@@ -1807,10 +1807,25 @@ class ChartPanel(Panel):
         order = np.argsort(mid[0], kind="stable")
         mid = [a[order] for a in mid]
         buf.clear()
-        for px, py, plo, phi in (head, mid, tail):
-            if len(px):
-                buf.append(px, py, (plo, phi))
+        for lanes in (head, mid, tail):
+            self._append_lanes(buf, lanes)
         self._set_curve_data(key)
+
+    @staticmethod
+    def _append_lanes(buf, lanes) -> None:
+        """Append ``(x, y, sigma_lo, sigma_hi)`` lanes to ``buf`` in pieces of at most
+        half its cap. A buffer a parked chart's details have filled holds up to the cap
+        (120k points), and one batch near the cap breaks CurveBuffer.append: a batch over
+        the cap keeps only its own newest samples (what was buffered before it, the
+        oldest of the curve, is gone: the line starts mid-plot), and one of exactly the
+        cap after a single buffered sample never ended. In pieces, an overflow goes
+        through the buffer's in-place 2:1 decimation instead, which keeps the whole span
+        with its left edge pinned and only coarsens it."""
+        px, py, plo, phi = lanes
+        step = max(1, buf.cap // 2)
+        for i in range(0, len(px), step):
+            j = i + step
+            buf.append(px[i:j], py[i:j], (plo[i:j], phi[i:j]))
 
     # -- pending reads: the loading band (DESIGN §22 I-14) --------------------
     def set_pending(self, key, loading=(), failed=(), inflight=()) -> None:

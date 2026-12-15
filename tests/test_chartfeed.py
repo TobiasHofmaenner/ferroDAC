@@ -6,7 +6,9 @@ guard that used to be distributed across app.py/panels.py (the `_windowed` set,
 clear-on-Play, the `own` flag) and is now a reconcile transition. This is the
 seed of the §22.2 step-6 selftest harness.
 """
+import contextlib
 import os
+import signal
 import tempfile
 import types
 
@@ -1188,6 +1190,97 @@ def test_splice_under_the_live_tail_keeps_the_newer_samples(qapp):
     assert _in(p, "dev/a", 0, 49.9) == 50
     p.set_window_curve("dev/a", [], [], keep_newer=True, span=(BASE, BASE + 100))
     assert len(p._buf["dev/a"]) == len(b)                # nothing to place: unchanged
+
+
+def _cap_panel():
+    """A real ChartPanel with one curve, its buffer at the CurveBuffer's real cap."""
+    from ferrodac.ui.panels import ChartPanel
+    p = ChartPanel()
+    p.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    p.apply_config({"logy": False})
+    return p
+
+
+@contextlib.contextmanager
+def _returns_within(seconds):
+    """Fail instead of hanging the run when the block does not return (POSIX)."""
+    if not hasattr(signal, "setitimer"):
+        yield
+        return
+
+    def _boom(*_a):
+        raise TimeoutError("did not return")
+    old = signal.signal(signal.SIGALRM, _boom)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+@pytest.mark.ui
+def test_a_coarse_splice_over_a_buffer_near_its_cap_keeps_the_curve_s_left_edge(qapp):
+    """A parked chart's details accumulate in its buffer (I-12): about twenty deep-zoom
+    reads fill it near its 120k cap. A zoom-out then splices its coarse detail over the
+    whole window, keeping the finer pieces: kept + new passed the cap in ONE append,
+    which kept only that batch's newest samples, so the line's first hours vanished.
+    Appended in pieces, the overflow coarsens the curve and keeps its whole span."""
+    p = _cap_panel()
+    p.set_query_owned(["dev/a"])
+    xb = BASE + np.linspace(0, 8 * 3600, 6000)
+    p.set_window_curve("dev/a", xb, np.sin(xb))
+    pieces = []
+    for i in range(19):                                    # side-by-side fine details
+        a = BASE + 3600 + i * 1000.0
+        x = np.linspace(a, a + 1000.0, 6200)
+        p.set_window_curve("dev/a", x, np.cos(x), span=(a, a + 1000.0), keep=[])
+        pieces.append((a, a + 1000.0))
+    buf = p._buf["dev/a"]
+    assert len(buf) > 0.99 * buf.cap                       # the precondition: near the cap
+    x = BASE + np.linspace(-8 * 3600, 16 * 3600, 6000)     # the zoom-out's coarse detail
+    p.set_window_curve("dev/a", x, np.sin(x), span=(x[0], x[-1]), keep=pieces)
+    assert len(buf) <= buf.cap
+    assert buf.x[0] == x[0] and buf.x[-1] == x[-1]         # the whole span is drawn
+    assert np.all(np.diff(buf.x) >= 0)
+    assert _in(p, "dev/a", 3600, 3600 + 19_000) > 6000     # the fine pieces, coarsened
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("keep_newer", [False, True], ids=["owned", "live"])
+def test_a_splice_before_a_full_buffer_returns(qapp, keep_newer):
+    """A buffer at exactly its cap (a LIVE grow chart, or details on a parked one) and
+    a detail that lands wholly before its first sample: the whole buffer is the
+    splice's tail, appended after the detail in one batch of exactly the cap, which
+    made CurveBuffer.append loop forever (the GUI froze)."""
+    p = _cap_panel()
+    if not keep_newer:
+        p.set_query_owned(["dev/a"])
+    buf = p._buf["dev/a"]
+    x = BASE + np.arange(buf.cap, dtype="f8")
+    buf.append(x, np.sin(x))
+    xd = BASE - 5000 + np.arange(100, dtype="f8") * 10
+    with _returns_within(10.0):
+        p.set_window_curve("dev/a", xd, np.cos(xd), keep_newer=keep_newer,
+                           span=(xd[0], xd[-1]))
+    assert len(buf) <= buf.cap
+    assert buf.x[0] == xd[0] and buf.x[-1] == x[-1]
+    assert np.all(np.diff(buf.x) >= 0)
+
+
+@pytest.mark.ui
+def test_a_whole_live_draw_under_a_full_tail_returns(qapp):
+    """The LIVE whole-curve draw (keep_newer, no span) re-appends the kept newer tail
+    after the envelope: a tail of the whole capped buffer hung the same way."""
+    p = _cap_panel()
+    buf = p._buf["dev/a"]
+    x = BASE + np.arange(buf.cap, dtype="f8")
+    buf.append(x, np.sin(x))
+    xe = BASE - 5000 + np.arange(100, dtype="f8") * 10
+    with _returns_within(10.0):
+        p.set_window_curve("dev/a", xe, np.cos(xe), keep_newer=True)
+    assert len(buf) <= buf.cap
+    assert buf.x[0] == xe[0] and buf.x[-1] == x[-1]
 
 
 def test_navigation_drops_a_detail_in_flight():
