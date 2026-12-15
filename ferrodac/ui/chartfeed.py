@@ -44,9 +44,11 @@ ReadService.query_display): a span a failing tier could not serve (a hub Query e
 a hub coverage not known) keeps what the curve showed there, and the read is retried
 with backoff (`later`, the app's QTimer.singleShot) from the CURRENT spec — the
 window for a base, the wanted view for a detail. After the last retry the curve is
-marked "failed to load" (ChartPanel.set_load_state), its drawing still kept. A
-prefetch fill is not navigation: `refresh()` re-requests only curves whose base draw
-is not complete (never drawn, empty, failed) and leaves drawn curves alone.
+marked "failed to load" (ChartPanel.set_load_state), its drawing still kept; a slot
+so marked gets ONE more attempt on each prefetch fill (and its base on each gesture),
+a success clearing the mark. A prefetch fill is not navigation: `refresh()`
+re-requests only curves whose base draw is not complete (never drawn, empty, failed)
+and leaves drawn curves alone.
 
 Every envelope is clipped to its request's t1 before it is handed over.
 
@@ -735,6 +737,16 @@ class ChartFeed:
                     log.debug("chart read retry not scheduled", exc_info=True)
         self._mark(panel, key)
 
+    def _terminal(self, tag) -> bool:
+        """The slot's retries ran out (or there are none): its curve shows "failed to
+        load" until a read in that slot succeeds."""
+        n = self._fails.get(tag, 0)
+        return n > 0 and (self._later is None or n > len(_RETRY_MS))
+
+    def _idle(self, tag) -> bool:
+        """No request of the slot is in flight and no retry of it is due."""
+        return tag not in self._win_req and tag not in self._retry_due
+
     def _mark(self, panel, key) -> None:
         """The curve's load label (ChartPanel.set_load_state): none while its reads
         succeed or the first retry is due, "loading" while later retries are due,
@@ -765,12 +777,19 @@ class ChartFeed:
         panel = ref()
         if panel is None:
             return
-        _pid, key, slot = tag
+        self._reissue(panel, tag[1], tag[2])
+
+    def _reissue(self, panel, key, slot) -> None:
+        """Re-issue `key`'s read in `slot` from the CURRENT spec (I-13): the window for
+        a base (spliced, I-12), the wanted view for a detail. Nothing while PLAYING
+        (advance() draws; the slot's count and label are dropped), for a curve gone
+        from the chart or no longer query-owned while PARKED, or a detail with no
+        wanted view."""
         tc = self._tc()
         if tc is None:
             return
         if tc.mode is Mode.PLAYING:                  # advance() draws while playing:
-            self._fails.pop(tag, None)               # no retry, and no stale label
+            self._fails.pop((id(panel), key, slot), None)   # no retry, no stale label
             self._mark(panel, key)
             return
         owned = tc.mode is Mode.PARKED
@@ -799,13 +818,19 @@ class ChartFeed:
         """A prefetch fill landed (MainWindow._flush_prefetch_redraw). NOT navigation:
         re-request the window draw only of curves whose base draw is not complete in
         this generation — never drawn (a hub-only key the last navigation could not
-        see), drawn empty, or failed (a terminal failure is re-armed: the hub answers
-        again) — spliced over the window. A drawn curve is left alone: the fill holds
+        see), drawn empty, or failed (the hub may answer again) — spliced over the
+        window. A drawn curve is left alone: the fill holds
         the data it already shows, at the same density. Redrawing every curve over
         tc.window on each fill (the old reconcile(force=True)) replaced zoom detail
         with the coarse window envelope, dropped what a pan had drawn outside the
         window and cancelled zoom re-queries in flight — the pops of the v1.4.0
-        report, timed by the hub. PLAYING: nothing (advance() draws the head area)."""
+        report, timed by the hub. PLAYING: nothing (advance() draws the head area).
+
+        A slot whose retries ran out (I-14, "failed to load") gets ONE more attempt per
+        fill while none of its reads is in flight — the base above, and the detail from
+        the wanted view — its count kept: a success clears the label, a failure leaves
+        it "failed" without a new retry chain (re-arming the chain on every fill made
+        the label blink failed → none → loading → failed, 4 reads a cycle)."""
         tc, resolver, replay = self._tc(), self._resolver(), self._replay()
         if tc is None or resolver is None or replay is None or self._reads() is None:
             return
@@ -820,18 +845,22 @@ class ChartFeed:
                 continue                             # not a chart
             try:
                 pid = id(panel)
-                todo = [k for k in self._stored_keys(panel, resolver, replay)
-                        if (pid, k) not in self._base_ok
-                        and (pid, k, _BASE) not in self._win_req
-                        and (pid, k, _BASE) not in self._retry_due]
-                if not todo:
-                    continue
-                if owned:
-                    panel.set_query_owned(set(panel._query_owned) | set(todo))
-                mp = max(400, int(panel.plot.width()) * 2)
-                for key in todo:
-                    self._fails.pop((pid, key, _BASE), None)
-                    self._query_window_curve(panel, key, t0, t1, mp, owned, whole=False)
+                keys = self._stored_keys(panel, resolver, replay)
+                todo = [k for k in keys
+                        if (pid, k) not in self._base_ok and self._idle((pid, k, _BASE))]
+                if todo:
+                    if owned:
+                        panel.set_query_owned(set(panel._query_owned) | set(todo))
+                    mp = max(400, int(panel.plot.width()) * 2)
+                    for key in todo:
+                        if not self._terminal((pid, key, _BASE)):
+                            self._fails.pop((pid, key, _BASE), None)   # a fresh chain
+                        self._query_window_curve(panel, key, t0, t1, mp, owned,
+                                                 whole=False)
+                for key in keys:
+                    tag = (pid, key, _DETAIL)
+                    if self._terminal(tag) and self._idle(tag):
+                        self._reissue(panel, key, _DETAIL)
             except Exception:                        # noqa: BLE001 — never break a fill
                 log.debug("chart refresh failed", exc_info=True)
 
@@ -849,7 +878,12 @@ class ChartFeed:
         drawn UN-OWNED under the newer buffered samples (I-13 (2)) so the tail keeps
         appending. LIVE used to be a no-op ("the live tail is the buffer's job"), which
         left a zoom into an old stretch of a long grow window magnifying the route-time
-        envelope: minutes per point (2026-12-02)."""
+        envelope: minutes per point (2026-12-02).
+
+        A gesture re-arms the detail's retries (a new view, a new spec). A curve whose
+        BASE retries ran out ("failed to load") gets one more base attempt from the
+        window, its count kept (see refresh()): without it the label outlived a hub
+        that answers again until the next navigation."""
         tc, reads, resolver = self._tc(), self._reads(), self._resolver()
         if tc is None or reads is None or resolver is None:
             return
@@ -874,6 +908,9 @@ class ChartFeed:
             for key in keys:
                 self._fails.pop((id(p), key, _DETAIL), None)   # a gesture re-arms retries
                 self._query_zoom_curve(p, key, lo, hi, mp, owned=not live)
+                base = (id(p), key, _BASE)
+                if self._terminal(base) and self._idle(base):
+                    self._reissue(p, key, _BASE)
 
     def _query_zoom_curve(self, panel, key, t0, t1, mp, owned: bool = True) -> None:
         """The DETAIL slot: the wanted view [t0, t1] at pixel budget, SPLICED over that

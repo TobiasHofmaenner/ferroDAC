@@ -602,9 +602,10 @@ def test_draws_pending_tracks_inflight_and_errors():
     reads.errors[-1](RuntimeError("store read failed"))
     assert cf.draws_pending() == 0              # an error closes it as well
 
-    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)   # a zoom re-query counts too
-    assert cf.draws_pending() == 1
-    reads.errors[-1](RuntimeError("store read failed"))
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)   # a zoom re-query counts too, and
+    assert cf.draws_pending() == 2              # the failed base's one more attempt (I-14)
+    for on_error in reads.errors[-2:]:
+        on_error(RuntimeError("store read failed"))
     assert cf.draws_pending() == 0
 
 
@@ -1441,6 +1442,89 @@ def test_a_failed_detail_never_blanks_the_view_under_a_later_base(qapp):
     deliver(resolver.query_display(s, q0, q1, mp))             # the base: served
     assert _in(panel, "dev/a", 90, 100) > 0
     assert _in(panel, "dev/a", 60, 89.9) > 0
+
+
+@pytest.mark.ui
+def test_after_both_slots_failed_a_fill_draws_the_view_and_clears_the_label(qapp):
+    """Review blocker + should (phase A): the hub is down at navigation, the user zooms,
+    base and detail both run out of retries; the hub recovers and a prefetch fill
+    lands. The fill gives each failed slot one more attempt: the whole window is
+    drawn, the view included, and "failed to load" goes away."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later)
+    tc.park_window(BASE + 60, BASE + 160)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
+    for _ in range(4):                                         # 1 + 3 retries per slot
+        n = len(reads.errors)
+        _fail_all(reads, since=n - 2)
+        later.fire()
+    assert panel.load_state("dev/a") == "failed" and cf.draws_pending() == 0
+    n = len(reads.pending)
+    cf.refresh()                                               # the hub answers again
+    assert sorted(k[0] for k in reads.keys[n:]) == ["chart-win", "chart-zoom"]
+    _deliver_all(reads, resolver, since=n)
+    assert _in(panel, "dev/a", 90, 100) > 900                  # the view: detail
+    assert _in(panel, "dev/a", 60, 89.9) > 0 and _in(panel, "dev/a", 100.1, 160) > 0
+    assert panel.load_state("dev/a") is None and panel.load_text() == ""
+
+
+@pytest.mark.ui
+def test_a_gesture_gives_a_failed_base_one_more_attempt(qapp):
+    """Review should (phase A): the base ran out of retries; the hub comes back and the
+    user zooms out to the whole window. The gesture re-asks the base too, so the
+    label goes away with the data instead of outliving the recovery."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later)
+    tc.park_window(BASE + 60, BASE + 160)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    for _ in range(4):
+        _fail_all(reads, since=len(reads.errors) - 1)
+        later.fire()
+    assert panel.load_state("dev/a") == "failed"
+    n = len(reads.pending)
+    cf.on_chart_zoom(panel, BASE + 60, BASE + 160)
+    assert sorted(k[0] for k in reads.keys[n:]) == ["chart-win", "chart-zoom"]
+    _deliver_all(reads, resolver, since=n)
+    assert panel.load_state("dev/a") is None
+    assert _in(panel, "dev/a", 60, 160) > 2000
+
+
+@pytest.mark.ui
+def test_a_failed_curve_stays_failed_without_blinking_while_fills_land(qapp):
+    """Review nit (phase A): a fill re-tries a failed curve ONCE, its count kept — a
+    success clears the label; a failure leaves it "failed", with no new retry chain
+    (re-arming the chain made the label blink failed → none → loading → failed)."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later)
+    tc.park_window(BASE + 60, BASE + 160)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    for _ in range(4):
+        _fail_all(reads, since=len(reads.errors) - 1)
+        later.fire()
+    seen = []
+    panel_set = panel.set_load_state
+
+    def spy(key, state):
+        seen.append(state)
+        panel_set(key, state)
+    panel.set_load_state = spy
+    for _ in range(3):                                         # fills, the hub still down
+        n = len(reads.errors)
+        cf.refresh()
+        assert len(reads.errors) == n + 1                      # one attempt per fill
+        cf.refresh()
+        assert len(reads.errors) == n + 1                      # not while in flight
+        _fail_all(reads, since=n)
+        assert later.due == []                                 # no new retry chain
+    assert set(seen) == {"failed"}                             # never cleared, no blink
+    n = len(reads.pending)
+    cf.refresh()                                               # the hub is back
+    _deliver_all(reads, resolver, since=n)
+    assert panel.load_state("dev/a") is None and _in(panel, "dev/a", 60, 160) > 0
 
 
 @pytest.mark.ui
