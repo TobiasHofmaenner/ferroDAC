@@ -1677,8 +1677,9 @@ class ChartPanel(Panel):
         result's own first/last sample; ``keep_newer`` still stops it at the result's last
         sample) are replaced, the rest of the curve stays drawn, and inside a ``keep``
         span the drawn samples stay and the result's are dropped (a span the read failed
-        to serve, or finer detail a coarser result must not overwrite). x stays sorted, so
-        the feed's monotonic guard and the σ band see one ordered curve."""
+        to serve, or finer detail a coarser result must not overwrite) — keep means keep
+        what is drawn: a keep span that holds no buffered sample takes the result. x stays
+        sorted, so the feed's monotonic guard and the σ band see one ordered curve."""
         buf = self._buf.get(key)
         if buf is None:
             return
@@ -1723,7 +1724,12 @@ class ChartPanel(Panel):
         held = np.zeros(mx.shape[0], dtype=bool)
         take = (ex >= lo) & (ex <= hi)
         for a, b in keep:
-            held |= (mx >= a) & (mx <= b)
+            inside = (mx >= a) & (mx <= b)
+            if not inside.any():
+                # nothing drawn there to keep (a buffer re-made or emptied since the
+                # span was named): the result fills it
+                continue
+            held |= inside
             take &= ~((ex >= a) & (ex <= b))
         nan = np.full(int(take.sum()), np.nan)
         new = (ex[take], ey[take], nan, nan)

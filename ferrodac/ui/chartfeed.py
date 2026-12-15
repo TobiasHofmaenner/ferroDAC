@@ -90,6 +90,24 @@ def _clip(res, t1):
     return x[keep], y[keep]
 
 
+def _minus(span, cuts):
+    """``span`` (a, b) less the ``cuts`` [(a, b), ...] → the sub-spans left, in order
+    (empty when the cuts cover it)."""
+    out = [span]
+    for ca, cb in cuts:
+        nxt = []
+        for lo, hi in out:
+            if cb <= lo or ca >= hi:
+                nxt.append((lo, hi))                 # untouched
+                continue
+            if ca > lo:
+                nxt.append((lo, ca))
+            if cb < hi:
+                nxt.append((cb, hi))
+        out = nxt
+    return out
+
+
 def _unpack(res, t1):
     """A display read's ``(x, y, failed)`` → the envelope clipped to t1 (see _clip) and
     the spans its read failed to serve (I-14); a plain ``(x, y)`` (a headless read)
@@ -116,13 +134,13 @@ class ChartFeed:
         self._win_req: dict[tuple[int, str, str], int] = {}
         # The display spec beyond (mode, window) and each curve's read state, all
         # reset by a navigation (_new_generation): the wanted view per chart (the
-        # last settled pan/zoom, I-13), the span of each curve's last drawn detail
-        # (a base result keeps it, I-12), the curves whose base drew data (refresh()
-        # leaves them alone), consecutive failed reads per slot and the retries
-        # scheduled (I-14).
+        # last settled pan/zoom, I-13), the sub-spans each curve's last detail
+        # SERVED (a base result keeps them, I-12), the curves whose base drew data
+        # (refresh() leaves them alone), consecutive failed reads per slot and the
+        # retries scheduled (I-14).
         self._gen = 0
         self._view: dict[int, tuple[float, float]] = {}
-        self._detail_span: dict[tuple[int, str], tuple[float, float]] = {}
+        self._detail_span: dict[tuple[int, str], list[tuple[float, float]]] = {}
         self._base_ok: set[tuple[int, str]] = set()
         self._fails: dict[tuple[int, str, str], int] = {}
         self._retry_due: set[tuple[int, str, str]] = set()
@@ -417,7 +435,7 @@ class ChartFeed:
                 if owned:
                     panel.set_query_owned(panel._query_owned | {source_key})
                 mp = max(400, int(panel.plot.width()) * 2)
-                self._fails.pop((id(panel), source_key, _BASE), None)   # a new route
+                self._forget_curve(panel, source_key)                   # a new route
                 self._query_window_curve(panel, source_key, t0, t1, mp, owned)
                 return
             # non-chart value displays (7-seg, bars): only the latest value is shown
@@ -550,6 +568,19 @@ class ChartFeed:
                     except Exception:                # noqa: BLE001 — display-only
                         log.debug("load state not cleared", exc_info=True)
 
+    def _forget_curve(self, panel, key) -> None:
+        """A route (re)drawn from scratch — a new route, or a re-route after a
+        rename, a route toggle or a collaborator's display names (remove_source +
+        add_source + backfill_route): the panel's buffer for the key is new, so the
+        old curve's detail span, base-drawn flag and failure counts no longer
+        describe it. A kept detail span over the fresh buffer would drop the new
+        base draw inside the user's view (I-12 keeps what is DRAWN)."""
+        pk = (id(panel), key)
+        self._detail_span.pop(pk, None)
+        self._base_ok.discard(pk)
+        for slot in (_BASE, _DETAIL):
+            self._fails.pop((*pk, slot), None)
+
     def _stored_keys(self, panel, resolver, replay) -> list:
         """The chart's STORED SCALAR curves, the ones the window/zoom queries draw:
         every key a LOCAL tier holds (O(1) presence test) and, with a hub attached,
@@ -651,9 +682,7 @@ class ChartFeed:
                 return                               # re-parked / gone live since submit
             x, y, failed = _unpack(res, t1)
             keep = list(failed)                      # I-14: a failed span keeps its drawing
-            detail = self._detail_span.get((id(panel), key))
-            if detail is not None:
-                keep.append(detail)                  # I-12: finer detail drawn since stays
+            keep += self._detail_span.get((id(panel), key), ())   # I-12: finer detail stays
             try:
                 if whole and not keep:
                     panel.set_window_curve(key, x, y, keep_newer=not owned)   # I-13 (2)/(3)
@@ -868,7 +897,11 @@ class ChartFeed:
                                        span=(t0, t1), keep=failed)
             except RuntimeError:                     # panel removed before delivery
                 return
-            self._detail_span[(id(panel), key)] = (t0, t1)
+            # the detail is drawn where it was SERVED: a failed span still shows what
+            # was there before (maybe nothing), so a later base must not keep it
+            served = _minus((t0, t1), failed)
+            if served:
+                self._detail_span[(id(panel), key)] = served
             self._outcome(panel, key, _DETAIL, failed, drawn=True)
 
         def failed(exc):

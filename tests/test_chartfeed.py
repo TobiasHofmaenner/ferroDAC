@@ -1374,6 +1374,75 @@ def test_a_partly_failed_read_splices_what_was_served(qapp):
     assert panel.load_state("dev/a") == "failed"         # no retries configured
 
 
+def _deliver_all(reads, resolver, since=0):
+    """Serve every request queued from index `since` on, through the display read."""
+    for s, q0, q1, mp, deliver in list(reads.pending[since:]):
+        deliver(resolver.query_display(s, q0, q1, mp))
+
+
+def _fail_all(reads, since=0):
+    for on_error in list(reads.errors[since:]):
+        on_error(RuntimeError("hub timeout"))
+
+
+@pytest.mark.ui
+def test_a_keep_span_with_nothing_drawn_takes_the_result(qapp):
+    """I-12 at the panel: keep means keep what is DRAWN. A keep span over which the
+    buffer holds no sample (a buffer re-made or emptied since the span was named)
+    takes the result's samples, so it can never blank the user's view."""
+    from ferrodac.ui.panels import ChartPanel
+    p = ChartPanel()
+    p.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    p.apply_config({"logy": False})
+    p.set_window_curve("dev/a", BASE + np.arange(0, 100.01, 1.0), np.full(101, 3.0),
+                       keep=[(BASE + 45, BASE + 55)])          # onto an empty buffer
+    assert _in(p, "dev/a", 45, 55) == 11 and len(p._buf["dev/a"]) == 101
+    p.set_window_curve("dev/a", BASE + np.arange(0, 100.01, 0.5), np.full(201, 4.0),
+                       span=(BASE, BASE + 100), keep=[(BASE + 45, BASE + 55)])
+    b = p._buf["dev/a"]
+    held = (b.x >= BASE + 45) & (b.x <= BASE + 55)
+    assert held.sum() == 11 and np.all(b.y[held] == 3.0)       # drawn there: kept
+    assert np.all(b.y[~held] == 4.0) and np.all(np.diff(b.x) > 0)
+
+
+@pytest.mark.ui
+def test_a_re_route_after_a_zoom_draws_the_view(qapp):
+    """Review blocker (phase A): a rename, a route toggle, a ⚙ relabel or a
+    collaborator's source_names.json re-routes a curve (remove_source + add_source +
+    backfill_route). Its fresh buffer must not inherit the old curve's detail span:
+    the base draw kept that span and dropped every sample in the user's view."""
+    st, tc, panel, reads, resolver, cf = _flicker_rig()
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
+    _deliver_all(reads, resolver)
+    assert _in(panel, "dev/a", 90, 100) > 900                  # the detail landed
+    n = len(reads.pending)
+    panel.remove_source("dev/a")
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="A", label="A"))
+    cf.backfill_route("dev/a", panel)
+    _deliver_all(reads, resolver, since=n)
+    assert _in(panel, "dev/a", 90, 100) > 0                    # the view is drawn
+    assert _in(panel, "dev/a", 50, 89.9) > 0 and _in(panel, "dev/a", 100.1, 150) > 0
+
+
+@pytest.mark.ui
+def test_a_failed_detail_never_blanks_the_view_under_a_later_base(qapp):
+    """Review blocker (phase A): a detail read the hub failed (delivered as failed
+    spans) drew nothing finer there, so a base landing after it must fill the view —
+    it used to keep the failed detail's span and leave the view blank."""
+    st, tc, panel, reads, resolver, cf = _flicker_rig()
+    tc.park_window(BASE + 60, BASE + 160)
+    panel.clear_history()
+    cf.reconcile(force=True)                                   # navigation: base in flight
+    base = reads.pending[-1]
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
+    s, q0, q1, mp, deliver = reads.pending[-1]
+    deliver((np.array([]), np.array([]), [(q0, q1)]))          # the detail: all failed
+    s, q0, q1, mp, deliver = base
+    deliver(resolver.query_display(s, q0, q1, mp))             # the base: served
+    assert _in(panel, "dev/a", 90, 100) > 0
+    assert _in(panel, "dev/a", 60, 89.9) > 0
+
+
 @pytest.mark.ui
 def test_a_prefetch_fill_refreshes_and_never_navigates(qapp):
     """The app glue: a fill (MainWindow._flush_prefetch_redraw) asks ChartFeed.refresh()
