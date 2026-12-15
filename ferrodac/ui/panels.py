@@ -919,6 +919,7 @@ class ChartPanel(Panel):
         # PARKED, ChartFeed's word on what 'A' frames (DESIGN §22 I-15): () -> the
         # window (t0, t1), or None for the plain autorange (LIVE, PLAYING, no feed).
         self.frame_target = None              # set by ChartFeed
+        self._held_x = None                   # the X range frame_window last held
         self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the
         # tag SET changes (markers.changed, coalesced), on a mode flip (ChartFeed.
@@ -2003,6 +2004,7 @@ class ChartPanel(Panel):
         self._last_zoom_x = None                  #   stale viewRange and paints the wrong slice,
         #                                           and its shared key kills the fresh park query)
         self._query_owned = set()                 # go-live / new window → feed drives again
+        self._held_x = None                       # X autoranges again (below)
         if self._pending:                         # ChartFeed re-sends what the new view is
             self._pending.clear()                 # waiting for (its navigation)
             self._update_pending_band()
@@ -2100,6 +2102,39 @@ class ChartPanel(Panel):
         self.plot.getViewBox().setXRange(t0, t1, padding=0)
         self._last_zoom_x = (float(t0), float(t1))
         self._last_x_broadcast = (float(t0), float(t1))
+        self._held_x = (float(t0), float(t1))
+
+    def hold_view(self, t0, t1):
+        """A pause (LIVE or PLAYING → PARKED, no navigation): hold X where it is —
+        exact, no jump: a view still autoranging is frozen there (frame_window), a
+        view the user set stays — and return it, the parked chart's view (DESIGN
+        §22 I-15: its base then reads past the view's edges, so the line reaches
+        them). None — X untouched — when the view does not overlap the window
+        [t0, t1] (nothing of it shown yet)."""
+        vb = self.plot.getViewBox()
+        auto = bool(vb.autoRangeEnabled()[0])
+        if auto:
+            vb.updateAutoRange()                  # a pending fit first: the view shown next
+        (a, b), _ = vb.viewRange()
+        a, b = float(a), float(b)
+        if not (b > a and a < t1 and b > t0):
+            return None
+        if auto:
+            self.frame_window(a, b)
+        return a, b
+
+    def release_hold(self) -> None:
+        """Play (PARKED → PLAYING): X held by frame_window and not moved since — a
+        navigation's frame, a pause, 'A' — goes back on autorange, so the chart
+        follows the playhead as it did before the parked frame existed; a view the
+        user zoomed or panned stays where it is."""
+        held, self._held_x = self._held_x, None
+        if held is None:
+            return
+        (a, b), _ = self.plot.getViewBox().viewRange()
+        tol = 1e-6 * max(1e-9, held[1] - held[0])
+        if abs(a - held[0]) <= tol and abs(b - held[1]) <= tol:
+            self.plot.enableAutoRange(x=True)
 
     def trim_to(self, x_min):
         """Drop buffered points older than x_min so the live window slides instead

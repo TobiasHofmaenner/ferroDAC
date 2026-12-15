@@ -596,6 +596,15 @@ class ChartFeed:
             for panel in self._panels():
                 if hasattr(panel, "set_query_owned"):
                     panel.set_query_owned(())        # release → clears released bufs
+                if mode is Mode.PLAYING and changed and self._view_spec:
+                    # a parked frame the user left alone goes back on X autorange,
+                    # so the chart follows the playhead as before the frame (I-15)
+                    release = getattr(panel, "release_hold", None)
+                    if release is not None:
+                        try:
+                            release()
+                        except Exception:            # noqa: BLE001 — display-only
+                            log.debug("chart X hold not released", exc_info=True)
             if mode is Mode.PLAYING or force:
                 # Historic envelope drawn UNDER the appending tail: on every
                 # PARKED→PLAYING transition (so the window is visible from the first
@@ -690,7 +699,9 @@ class ChartFeed:
         the window (ChartPanel.frame_window: no padding, Y keeps autoranging) and that
         becomes its view, so its base reaches one window width past both edges
         (_base_spec): the line runs to the plot's edges, and a drag past them shows
-        data at once."""
+        data at once. A PARKED draw without ``frame`` (a pause: LIVE or PLAYING →
+        PARKED, no navigation) HOLDS each chart's X where it is (ChartPanel.hold_view:
+        no jump) and that is its view, so the base reads past the view's edges too."""
         resolver, replay = self._resolver(), self._replay()
         if resolver is None or replay is None:
             return
@@ -699,14 +710,20 @@ class ChartFeed:
             if not hasattr(panel, "set_window_curve"):
                 continue                             # not a chart
             self._hook_frame(panel)
-            if frame and owned and self._view_spec:
-                fw = getattr(panel, "frame_window", None)
-                if fw is not None:
-                    try:
-                        fw(t0, t1)
-                        self._view[id(panel)] = (float(t0), float(t1))
-                    except Exception:                # noqa: BLE001 — display-only
-                        log.debug("chart not framed", exc_info=True)
+            if owned and self._view_spec:
+                try:
+                    if frame:
+                        fw = getattr(panel, "frame_window", None)
+                        if fw is not None:
+                            fw(t0, t1)
+                            self._view[id(panel)] = (float(t0), float(t1))
+                    else:
+                        hold = getattr(panel, "hold_view", None)
+                        view = hold(t0, t1) if hold is not None else None
+                        if view is not None:
+                            self._view[id(panel)] = (float(view[0]), float(view[1]))
+                except Exception:                    # noqa: BLE001 — display-only
+                    log.debug("chart not framed", exc_info=True)
             try:
                 # Every stored scalar the chart shows: the ones a LOCAL tier holds
                 # (O(1) presence test) and, with a hub attached, every non-derived one

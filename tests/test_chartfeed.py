@@ -1863,6 +1863,58 @@ def _navigate(tc, panels, cf, reads, resolver, a, b):
 
 
 @pytest.mark.ui
+def test_a_pause_holds_the_view_and_draws_past_its_left_edge(qapp):
+    """Review of phase B: pausing LIVE (no navigation) parks the chart without a
+    frame. Its X stayed on the autorange inherited from LIVE and the base read
+    exactly the window, so the line started ~4% into the plot although the store
+    holds data from long before. A pause now HOLDS X where it is (no jump) and makes
+    that the chart's view: the base reads past its edges and the line reaches them."""
+    st, tc, (panel,), reads, resolver, cf = _view_rig()
+    (v0, v1), _ = panel._pi.vb.viewRange()
+    assert panel._pi.vb.autoRangeEnabled()[0]           # LIVE: X autoranges
+    n = len(reads.pending)
+    tc.pause()
+    cf.reconcile()                                       # LIVE → PARKED, no navigation
+    (h0, h1), _ = panel._pi.vb.viewRange()
+    assert (h0, h1) == pytest.approx((v0, v1), abs=1e-6)        # held: no jump
+    assert not panel._pi.vb.autoRangeEnabled()[0]
+    (s, q0, q1, mp, deliver), = reads.pending[n:]
+    assert q0 < v0 - 0.5 * (v1 - v0)                     # the base reads past the view
+    deliver(resolver.query_display(s, q0, q1, mp, bracket=True))
+    x = np.asarray(panel._buf["dev/a"].x)
+    assert x[0] < v0                                     # the line reaches the left edge
+    assert panel._pi.vb.viewRange()[0] == pytest.approx([v0, v1], abs=1e-6)
+
+
+@pytest.mark.ui
+def test_play_after_a_navigation_follows_the_playhead_again(qapp):
+    """Phase B frames a navigation exactly (X autorange off); before it, X kept
+    autoranging after a Timeline load, so Play followed the playhead. Entering
+    PLAYING puts a held X the user left alone back on autorange — also after a
+    pause (play, pause, play) and after 'A' — while a view the user zoomed stays."""
+    st, tc, (panel,), reads, resolver, cf = _view_rig()
+    vb = panel._pi.vb
+    _navigate(tc, [panel], cf, reads, resolver, BASE + 10_000, BASE + 13_600)
+    assert not vb.autoRangeEnabled()[0]                  # framed exactly
+    tc.play()
+    cf.reconcile()
+    assert tc.mode is Mode.PLAYING and vb.autoRangeEnabled()[0]
+    vb.updateAutoRange()
+    tc.pause()
+    cf.reconcile()                                       # held where play left it
+    assert not vb.autoRangeEnabled()[0]
+    tc.play()
+    cf.reconcile()
+    assert vb.autoRangeEnabled()[0]                      # …and released on play
+    _navigate(tc, [panel], cf, reads, resolver, BASE + 10_000, BASE + 13_600)
+    vb.setXRange(BASE + 11_000, BASE + 11_500, padding=0)   # the user zooms
+    tc.play()
+    cf.reconcile()
+    assert not vb.autoRangeEnabled()[0]                  # the user's view stays
+    assert vb.viewRange()[0] == pytest.approx([BASE + 11_000, BASE + 11_500], abs=1e-6)
+
+
+@pytest.mark.ui
 def test_the_auto_button_on_a_parked_chart_frames_the_window(qapp):
     """Review of phase B: 'A' on a parked chart ran the plain autorange, which fits
     the whole buffer — the base's margins past the window and whatever a pan drew —
