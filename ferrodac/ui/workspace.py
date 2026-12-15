@@ -1814,9 +1814,10 @@ class Dashboard(QObject):
 
     def _chart_zoomed(self, panel, t0: float, t1: float) -> None:
         """A manual pan/zoom settled on a chart → hand the visible range to the app so it can
-        re-query the parked curves at pixel resolution (Fix B). `linked` says whether the
-        X-link moved the sibling time-charts with it (_broadcast_x_range): only the charts
-        that moved are re-queried (DESIGN §22 I-13). No-op when unwired (live)."""
+        re-query the parked curves at pixel resolution (Fix B). Passes
+        linked=x_link_enabled: with View ▸ Link time axes on, the X-link moved the sibling
+        time-charts too (_broadcast_x_range), so all are re-queried; off, only this chart
+        (DESIGN §22 I-13). No-op when unwired (live)."""
         if self.on_chart_zoom is not None:
             self.on_chart_zoom(panel, t0, t1,
                                linked=bool(getattr(self, "x_link_enabled", True)))

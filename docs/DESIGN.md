@@ -2438,7 +2438,9 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   Nor does the sliding window's trim (the live and play ticks, `ChartFeed.
   trim_live`, phase C) cut what a chart whose X the user holds shows: it trims at
   min(window start, view left − one view width); a chart following on autorange,
-  and every other panel, at the window start.
+  and every other panel, at the window start. A held chart therefore buffers like
+  the grow mode until 'A' or a navigation releases its X (bounded by the
+  CurveBuffer cap and its in-place decimation) — by design, not a leak.
 - **I-13 The view is in the display spec; supersession is range-aware.** ChartFeed
   holds each chart's wanted view (the last settled pan/zoom). A curve has two
   request slots, BASE (the window envelope: navigation, route backfill, fill

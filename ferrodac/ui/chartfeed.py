@@ -437,8 +437,11 @@ class ChartFeed:
         view as well: it trims at min(t0, view left - view width). A LIVE zoom into
         the past draws that history (on_chart_zoom); trimming it at t0 on the next
         500 ms tick made it vanish on every tick and come back on every settle.
-        A chart following on autorange, and every other panel, trims at t0 as
-        before."""
+        While the view is held the cut stays put as the tail appends, so that chart
+        buffers like the default grow mode (bounded by the CurveBuffer cap and its
+        in-place decimation) until 'A' or a navigation puts X back on autorange —
+        not a leak. A chart following on autorange, and every other panel, trims at
+        t0 as before."""
         for panel in self._panels():
             cut = t0
             held = getattr(panel, "held_x_range", None)
