@@ -117,6 +117,27 @@ def _minus(span, cuts):
     return out
 
 
+_PIECES = 64           # detail pieces remembered per curve (the coarsest go first)
+
+
+def _pieces_after(pieces, served, sec):
+    """A curve's detail pieces [(a, b, seconds per point)] once a detail read at
+    ``sec`` was drawn over the ``served`` spans: what those spans held before is
+    gone, they hold the new read now; neighbouring pieces of one density merge."""
+    out = [(lo, hi, r) for a, b, r in pieces for lo, hi in _minus((a, b), served)]
+    out += [(float(a), float(b), float(sec)) for a, b in served]
+    out.sort()
+    merged: list = []
+    for a, b, r in out:
+        if merged and merged[-1][2] == r and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b), r)
+        else:
+            merged.append((a, b, r))
+    if len(merged) > _PIECES:
+        merged = sorted(sorted(merged, key=lambda p: p[2])[:_PIECES])
+    return merged
+
+
 def _unpack(res, t1, bracket=False):
     """A display read's ``(x, y, failed)`` → the envelope clipped to t1 (see _clip) and
     the spans its read failed to serve (I-14); a plain ``(x, y)`` (a headless read)
@@ -149,13 +170,13 @@ class ChartFeed:
         self._win_req: dict[tuple[int, str, str], int] = {}
         # The display spec beyond (mode, window) and each curve's read state, all
         # reset by a navigation (_new_generation): the wanted view per chart (the
-        # last settled pan/zoom, I-13), the sub-spans each curve's last detail
-        # SERVED (a base result keeps them, I-12), the curves whose base drew data
-        # (refresh() leaves them alone), consecutive failed reads per slot and the
-        # retries scheduled (I-14).
+        # last settled pan/zoom, I-13), the pieces each curve's details SERVED with
+        # their seconds per point (a base result keeps them all, a coarser detail the
+        # finer ones, I-12), the curves whose base drew data (refresh() leaves them
+        # alone), consecutive failed reads per slot and the retries scheduled (I-14).
         self._gen = 0
         self._view: dict[int, tuple[float, float]] = {}
-        self._detail_span: dict[tuple[int, str], list[tuple[float, float]]] = {}
+        self._detail_span: dict[tuple[int, str], list[tuple[float, float, float]]] = {}
         self._base_ok: set[tuple[int, str]] = set()
         self._fails: dict[tuple[int, str, str], int] = {}
         self._retry_due: set[tuple[int, str, str]] = set()
@@ -794,7 +815,8 @@ class ChartFeed:
                 return                               # re-parked / gone live since submit
             x, y, failed = _unpack(res, t1, bracket)
             keep = list(failed)                      # I-14: a failed span keeps its drawing
-            keep += self._detail_span.get((id(panel), key), ())   # I-12: finer detail stays
+            keep += [(a, b) for a, b, _r in          # I-12: finer detail stays
+                     self._detail_span.get((id(panel), key), ())]
             try:
                 if whole and not keep:
                     panel.set_window_curve(key, x, y, keep_newer=not owned)   # I-13 (2)/(3)
@@ -1044,16 +1066,22 @@ class ChartFeed:
                 # parked meanwhile, its owner redraws
                 return
             x, y, failed = _unpack(res, t1, bracket)
+            # I-12: a detail never overwrites a FINER one drawn in this generation (the
+            # wider view after a zoom-out is read coarser than the zoomed-in one was)
+            pk = (id(panel), key)
+            sec = (t1 - t0) / max(1, int(mp))        # this read's seconds per point
+            pieces = self._detail_span.get(pk, [])
+            finer = [(a, b) for a, b, r in pieces if r < 0.99 * sec and b > t0 and a < t1]
             try:
                 panel.set_window_curve(key, x, y, keep_newer=not owned,
-                                       span=(t0, t1), keep=failed)
+                                       span=(t0, t1), keep=list(failed) + finer)
             except RuntimeError:                     # panel removed before delivery
                 return
             # the detail is drawn where it was SERVED: a failed span still shows what
             # was there before (maybe nothing), so a later base must not keep it
-            served = _minus((t0, t1), failed)
+            served = _minus((t0, t1), list(failed) + finer)
             if served:
-                self._detail_span[(id(panel), key)] = served
+                self._detail_span[pk] = _pieces_after(pieces, served, sec)
             self._outcome(panel, key, _DETAIL, failed, drawn=True)
 
         def failed(exc):

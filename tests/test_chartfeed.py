@@ -1629,6 +1629,25 @@ def test_a_gesture_reads_its_view_with_margins_and_grows_the_base_near_its_edge(
 
 
 @pytest.mark.ui
+def test_a_coarser_detail_never_overwrites_a_finer_one(qapp):
+    """I-12 for details: after a zoom-out, the wider view is read coarser than the
+    zoomed-in one was; it fills around the finer detail and keeps it. A finer detail
+    (zooming in again) overwrites it."""
+    st, tc, panel, reads, resolver, cf = _parked_rig()
+    _deliver_all(reads, resolver)
+    cf.on_chart_zoom(panel, BASE + 95, BASE + 100)       # fine: 100 Hz raw
+    _deliver_all(reads, resolver, since=len(reads.pending) - 1)
+    fine = _in(panel, "dev/a", 95, 100)
+    assert fine == 501
+    cf.on_chart_zoom(panel, BASE + 60, BASE + 140)       # zoom out: a coarser read
+    _deliver_all(reads, resolver, since=len(reads.pending) - 1)
+    assert _in(panel, "dev/a", 95, 100) == fine          # the finer detail stays
+    assert 0 < _in(panel, "dev/a", 60, 90) < 30 * 100    # around it: the coarser one
+    x = np.asarray(panel._buf["dev/a"].x)
+    assert np.all(np.diff(x) >= 0)                       # (envelope pairs share an x)
+
+
+@pytest.mark.ui
 def test_the_plot_export_draws_exactly_the_window(qapp):
     """view_spec=False (the recording plot export): no framing, no margins, no
     bracketing — its copies are framed by zoom_time and draw exactly the window,
