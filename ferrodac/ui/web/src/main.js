@@ -293,6 +293,10 @@ function scheduleSave() {                       // SOLO only
 
 function saveNow() {                            // SOLO only: land pending edits now
   clearTimeout(saveTimer);
+  // A live session saves through scheduleMaterialise. A solo autosave still pending
+  // when a session starts must not run in it: the editor is cleared while a joining
+  // view awaits the room's state, and that "" would be written over the file.
+  if (collabActive) return;
   const t = text();
   if (t !== lastSynced && bridge) {
     lastSynced = t;
@@ -660,6 +664,10 @@ function enterCollab(shouldSeed, seedText, actor) {
     return;
   }
   actorName = actor || "editor";
+  // Edits still waiting on the solo autosave land in this doc's file NOW (its key),
+  // before the editor is cleared below: so the file and lastSynced hold them, and
+  // leaving before the room's state arrives puts them back, not an empty text.
+  saveNow();
   // The seeder establishes the shared doc. Prefer THIS view's current text (the
   // local .md the user is looking at) over the server's — on the FIRST ever
   // collaboration the server file is empty, and seeding from it would wipe the

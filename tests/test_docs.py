@@ -1819,3 +1819,37 @@ def test_leaving_a_room_before_its_state_arrived_keeps_the_file(qapp, tmp_path, 
     finally:
         dv._stop_collab()
         dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_joining_a_room_right_after_typing_never_empties_the_file(qapp, tmp_path):
+    """Typed, then joined a warm room within the 600 ms autosave debounce: the
+    editor is cleared while the room's state is awaited, and the stale solo
+    autosave then wrote that "" over the file (and as lastSynced, so leaving
+    before the state arrived kept it empty). The typed text lands in the file
+    before the join; leaving early puts it back in the editor."""
+    a = tmp_path / "a.md"
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        assert _js_once(qapp, dv.view, "document.querySelector("
+                        "'#toolbar [data-mode=split]').click(); true") is True
+        assert _pump(qapp, lambda: _js(
+            qapp, dv.view, "!!document.querySelector('.cm-editor')") is True)
+        assert _js_once(qapp, dv.view, "window.__doc.insert('typed'); true") is True
+        dv.set_collab_target(_collab_stub(), "p::a.md")
+        dv.start_collab()
+        assert _pump(qapp, lambda: dv._collab_on)
+        dv.bridge.collabSeed.emit(False, "", "bob")     # joined, awaiting the state
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == "")
+        _pump(qapp, lambda: False, 2.0)                 # past the old debounce
+        assert a.read_text(encoding="utf-8") == "# doc A\ntyped"
+        dv._stop_collab()
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == "# doc A\ntyped"), \
+            _editor_text(qapp, dv)
+        _pump(qapp, lambda: False, 1.0)
+        assert a.read_text(encoding="utf-8") == "# doc A\ntyped"
+    finally:
+        dv._stop_collab()
+        dv.deleteLater()
+
