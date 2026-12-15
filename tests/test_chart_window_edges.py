@@ -184,7 +184,12 @@ def test_a_span_the_hub_failed_to_serve_is_distinguishable_from_a_recording_gap(
     REWRITTEN for the fix: the repro compared Resolver.query results, whose
     contract (a failed tier reads as no data) every other caller keeps by design.
     It now compares the chart's display read, and pins that query() still answers
-    both cases identically."""
+    both cases identically. Against the old code it fails on the missing
+    Resolver.query_display, so it is an API pin, not a repro. The user-visible
+    counterparts (a failed hub span keeps its drawing) are
+    test_a_failed_hub_read_never_blanks_a_drawn_curve below and
+    test_chart_hub_flicker.py's test_failed_hub_read_keeps_the_previous_drawing /
+    test_failed_hub_coverage_read_is_not_drawn_as_no_data."""
     w0, w1 = BASE + 3600.0, BASE + 7200.0
     c = w1 - 600.0
     full, t = _slow_store("hub/p")
