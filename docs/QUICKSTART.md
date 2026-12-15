@@ -53,6 +53,10 @@ another program holds open.
    source can be on several panels at once.
 3. Arrange panels by dragging their title bars; **Edit layout** in the toolbar
    (or **Ctrl+E**) locks and unlocks that so you do not move things while working.
+   Panels and the side docks move, stack as tabs and resize inside the main
+   window; they never become separate floating windows. A panel dropped outside
+   the window goes back where it was, and an older layout that still had a
+   floating window opens with it docked again.
 4. For a dashboard on the lab monitor, **View ▸ Full-screen workspace** (**F11**)
    shows only the panels on the whole screen; **Esc** or **F11** brings the docks,
    toolbar and menu back exactly as they were. **Ctrl+E** still edits the layout
