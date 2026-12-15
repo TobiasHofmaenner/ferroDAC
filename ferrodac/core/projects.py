@@ -23,6 +23,7 @@ import uuid
 from datetime import datetime, timezone
 
 from .errors import report
+from .reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from .wirecheck import contained, is_safe_id
 
 PROJECT_VERSION = 1
@@ -773,7 +774,14 @@ class ProjectManager:
 
     Qt-free: the app drives the folder picker; this create-or-adopts a folder and
     records it. (Earlier 'scan one root' is gone — projects aren't confined to a
-    single parent.)"""
+    single parent.)
+
+    The Lab (the reserved id ``ferrodac-lab``, ``core.reserved``) belongs to a newer
+    ferroDAC. Its hub record is applied and its cache folder (or a registered
+    clone) kept exactly as today, so nothing is lost, but it is never listed
+    (``projects``; the navigator shows ``reserved_projects`` as "Lab (needs a newer
+    ferroDAC)"), resolved (``get``), activated (``set_active``, the startup restore,
+    the pending landing), adopted (``track``), shared or republished."""
 
     DEFAULT_NAME = "Default"
     # client-local notes kept NEXT TO a hub project's cache folder (never inside it,
@@ -820,10 +828,14 @@ class ProjectManager:
                     self._by_id[proj.id] = proj
         self._adopt_hub_cache()                      # hub projects cached here: offline
         known = set(self._by_id) | set(self._hub_by_id)
-        self._active = active if active in known else ""
+        # the Lab is never restored as the active project (a 1.4.0 bench could open
+        # it), nor awaited: the app lands on a project of its own instead
+        lab = is_reserved_project_id(active)
+        self._active = active if (active in known and not lab) else ""
         # A persisted-active id we can't resolve yet (a hub project not synced at cold start)
         # is REMEMBERED, not discarded — so once the hub delivers it the app can land on it.
-        self._pending_active = active if (active and active not in known) else ""
+        self._pending_active = (active if (active and active not in known and not lab)
+                                else "")
 
     def _adopt_hub_cache(self) -> None:
         """List every hub project already cached here (``hub_cache/<id>/project.json``)
@@ -871,10 +883,27 @@ class ProjectManager:
     def projects(self) -> list:
         # a LOCAL working copy hides the hub CACHE of the same id (you cloned it →
         # it's your checkout now; the hub entry is just the shared index). §8.2.
-        hub = [p for pid, p in self._hub_by_id.items() if pid not in self._by_id]
-        return sorted(list(self._by_id.values()) + hub, key=lambda p: p.name.lower())
+        # The Lab is never listed here (reserved_projects).
+        local = [p for pid, p in self._by_id.items() if not is_reserved_project_id(pid)]
+        hub = [p for pid, p in self._hub_by_id.items()
+               if pid not in self._by_id and not is_reserved_project_id(pid)]
+        return sorted(local + hub, key=lambda p: p.name.lower())
+
+    def reserved_projects(self) -> list:
+        """The copies held here of projects a newer ferroDAC owns (the Lab): its
+        hub cache folder or a registered clone (the clone hides the cache, as in
+        ``projects``). Listed by the navigator as "Lab (needs a newer ferroDAC)";
+        never opened, changed or synced on this version."""
+        out = {pid: p for pid, p in self._hub_by_id.items() if is_reserved_project_id(pid)}
+        out.update((pid, p) for pid, p in self._by_id.items()
+                   if is_reserved_project_id(pid))
+        return [out[pid] for pid in sorted(out)]
 
     def get(self, pid: str):
+        """The project ``pid`` (a local folder first, else its hub copy), or None.
+        None for the Lab too: this version never opens or changes it."""
+        if is_reserved_project_id(pid):
+            return None
         return self._by_id.get(pid) or self._hub_by_id.get(pid)
 
     def hub_git_remote(self, pid: str) -> str:
@@ -937,8 +966,11 @@ class ProjectManager:
         — the edit stays in the folder and is NOTED (``offline_base``): the record
         goes up once the hub lists the project at the version the edits started
         from. Never published to a hub that does not list it (another hub's
-        project, or one deleted there)."""
+        project, or one deleted there). The Lab is never bumped: {} and nothing
+        written."""
         pid = p.id
+        if is_reserved_project_id(pid):
+            return {}
         if self.is_on_hub(pid):
             return p.bump()
         if self.offline_base(pid) is None:           # the first edit since the hub's
@@ -994,6 +1026,10 @@ class ProjectManager:
         return self.get(self._active)
 
     def set_active(self, pid: str) -> bool:
+        """Make ``pid`` the active project (persisted). False for an unknown id and
+        for the Lab, which this version never opens."""
+        if is_reserved_project_id(pid):
+            return False
         if pid in self._by_id or pid in self._hub_by_id:
             self._active = pid
             self._pending_active = ""                # an explicit activation supersedes the
@@ -1093,9 +1129,10 @@ class ProjectManager:
     def share_to_hub(self, pid: str) -> dict:
         """Promote a LOCAL project to a hub project: returns the record to publish.
         The local folder stays; once the hub echoes it back it appears as a hub
-        project too (same id), so the caller typically drops the local copy after."""
+        project too (same id), so the caller typically drops the local copy after.
+        {} for the Lab (a clone of it is never published from this version)."""
         p = self._by_id.get(pid)
-        if p is None:
+        if p is None or is_reserved_project_id(pid):
             return {}
         p.meta.setdefault("origin_id", "")
         return p.to_record()
@@ -1103,10 +1140,14 @@ class ProjectManager:
     # -- mutations -----------------------------------------------------------
     def track(self, path: str, name: str = None) -> Project:
         """ADOPT the project in `path` if it already is one, else CREATE one there.
-        Registers the folder so it's tracked from now on. Returns the Project."""
+        Registers the folder so it's tracked from now on. Returns the Project.
+        Raises ``ReservedProjectError`` for a folder holding the Lab (a clone of
+        it): this version never opens it."""
         path = os.path.abspath(path)
         if is_project(path):
             p = Project(path)
+            if is_reserved_project_id(p.id):
+                raise ReservedProjectError(lab_refusal("opened"))
         else:
             p = Project.create(path, name or os.path.basename(path.rstrip("/\\")) or "project")
         self._by_id[p.id] = p
@@ -1133,17 +1174,32 @@ class ProjectManager:
         never adopted: it is the folder a share left behind (its hub copy took
         over), and a local project of that id would hide the hub copy (projects()),
         so the user would edit the stale pre-share folder. With no local project
-        left, a hub project (offline or not) is the active one then."""
+        left, a hub project (offline or not) is the active one then. A folder
+        holding the Lab is never adopted (nor counted as a local project): with
+        one at ``default_dir`` the Default is made beside it."""
         def _hub_backup(d: str) -> bool:
-            return is_project(d) and Project(d).id in self._hub_by_id
+            if not is_project(d):
+                return False
+            pid = Project(d).id
+            return pid in self._hub_by_id and not is_reserved_project_id(pid)
 
-        if not self._by_id and legacy_root and os.path.isdir(legacy_root):
+        def _lab(d: str) -> bool:
+            return is_project(d) and is_reserved_project_id(Project(d).id)
+
+        def _no_local() -> bool:
+            return all(is_reserved_project_id(pid) for pid in self._by_id)
+
+        if _no_local() and legacy_root and os.path.isdir(legacy_root):
             for name in sorted(os.listdir(legacy_root)):
                 d = os.path.join(legacy_root, name)
-                if is_project(d) and not _hub_backup(d):
+                if is_project(d) and not _hub_backup(d) and not _lab(d):
                     self.track(d)
-        if not self._by_id and not _hub_backup(default_dir):
-            self.track(default_dir, self.DEFAULT_NAME)
+        if _no_local() and not _hub_backup(default_dir):
+            dest, n = default_dir, 1
+            while _lab(dest):                        # a Lab clone sits there: beside it
+                n += 1
+                dest = f"{default_dir} {n}"
+            self.track(dest, self.DEFAULT_NAME)
         if not self._active:
             # DISPLAY fallback only — set _active directly, NOT via set_active(), so a
             # remembered pending (hub) active id survives to be restored once the hub syncs.

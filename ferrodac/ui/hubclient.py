@@ -22,6 +22,7 @@ from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
                             QLabel, QLineEdit, QVBoxLayout)
 
 from .. import net
+from ..core.reserved import is_reserved_project_id, is_reserved_tag, lab_refusal
 from ..net import convert
 from ._common import app_settings
 
@@ -105,6 +106,7 @@ class HubController(QObject):
         self._keep_offline = None        # (path, done) -> None: commit a folder (the app)
         self._held: dict = {}            # pid -> [token, record] waiting on that commit
         self._told_kept: set = set()     # deleted on the hub, kept here: said once
+        self._told_reserved: set = set()  # Lab records not published: logged once
         self._docsync = None             # live collab-editing relay (role-independent)
         self._doc_bridges: dict = {}     # doc_id -> [DocBridge] currently collaborating
         self._aid = ""                   # this client's agent id (ferrodac@host)
@@ -181,7 +183,16 @@ class HubController(QObject):
     def publish_project(self, record: dict) -> None:
         """Push a project record up (opt-in: an 'on hub' create / edit / share).
         With no link it is not sent (nor held): the edit stays in the folder, and
-        the record goes up when the hub lists the project again (_on_project_gui)."""
+        the record goes up when the hub lists the project again (_on_project_gui).
+        A record of the Lab (``core.reserved``) is never published from this
+        version: a newer ferroDAC owns it, and ours would replace its content."""
+        pid = str((record or {}).get("id") or "")
+        if is_reserved_project_id(pid):
+            if pid not in self._told_reserved:
+                self._told_reserved.add(pid)
+                log.info("project %s: record not published. %s", pid,
+                         lab_refusal("published"))
+            return
         if self._projsync is not None and record:
             self._projsync.publish(record)     # held + replayed across link drops
             pid = record.get("id") or ""
@@ -513,11 +524,12 @@ class HubController(QObject):
 
     def _publish_tag(self, mid: str) -> None:
         """A local tag changed — push it up. raw() so a just-deleted tag's
-        tombstone is publishable (get() hides it)."""
+        tombstone is publishable (get() hides it). Never a campaign event: the
+        model refuses local changes to one, so a 'change' is never ours to send."""
         if self._tagsync is None or self.dashboard.markers.is_local_only(mid):
             return                                    # local-only: never published
         marker = self.dashboard.markers.raw(mid)
-        if marker is not None:
+        if marker is not None and not is_reserved_tag(marker):
             self._tagsync.publish(marker)
 
     def _on_tag_gui(self, marker) -> None:

@@ -932,6 +932,44 @@ in the order they land:
   and rejected: it would be a second capability profile to keep in step with the app.
 - **Retention** (manual prune) gains a natural unit: "data outside any campaign".
 
+### 8.4 Forward-compat guards: what a newer ferroDAC owns (decided 2026-12-15, 1.4.1)
+
+Later versions put two things on today's shared channels (the foundation design,
+§23 on its branch): the **Lab**, a hub project with the reserved id `ferrodac-lab`
+(§23.2.2, A-12), and **campaign events**, create-once SYSTEM tags of kind
+`campaign-event` whose payload is the canonical event JSON and whose id is its hash.
+1.4.1 is the rollback floor, so it must keep both exactly as received and never act
+on them. The names and predicates live in the Qt-free `core/reserved.py`; no
+function the deployed hub imports changes (`is_safe_id` and `Project.apply_record`
+stay as they are).
+
+- **The Lab.** Its hub record is applied and its `hub_cache/ferrodac-lab` folder (or
+  a registered clone) kept exactly as today, but `ProjectManager` never lists it
+  (`projects`), resolves it (`get`), activates it (`set_active`, the startup restore,
+  the pending landing after a connect), adopts a clone of it (`track`), shares or
+  bumps it. The navigator shows one greyed, unselectable row "Lab (needs a newer
+  ferroDAC)" (`reserved_projects`) with no actions; `HubController.publish_project`
+  never sends a Lab record (not even a tombstone); `ProjectSyncService.eligible`
+  says it is not synced; the store prune still protects its recordings; tags are
+  never filed under it. The local API refuses `project.switch`, `project.info`,
+  `project.rename`, `project.set_description`, `project.set_span`, `project.backup`,
+  `project.create` on a Lab folder and `tag.add` with `project:ferrodac-lab`, each
+  with "The Lab (ferrodac-lab) needs a newer ferroDAC: it cannot be … on this
+  version."; `project.list` leaves it out.
+- **Campaign events.** `MarkerModel` stores them as received (`upsert`, `tags.json`
+  through `from_list`/`to_list`, `snapshot` for the connect-time re-push of the
+  unchanged copy, `raw`), and every query the views use leaves them out (`all`,
+  `visible`, `get`, `of_kind`), so the Events dock, its search and filters, chart
+  and waterfall tag lines and the Timeline never show them; `tag.list` and
+  `tags.csv` (`to_list(include_reserved=False)`) never carry them. Every local
+  change raises `ReadOnlyTagError` (edit, drag, re-file, delete, a new tag of the
+  kind, a kind changed to it); the tag dialog never offers the type and refuses it
+  when typed; `tag.update` / `tag.remove` / `tag.add` refuse with a message;
+  procedures never see one and get a `ProcedureError` writing one; a device's tag
+  sink (`upsert_local`) drops one with a warning. A peer's newer version (a 1.4.0
+  relabel or delete) is still stored as received: newer benches read only the
+  payload and re-assert the event.
+
 ---
 
 ## 9. Multimodal sources & the media plane

@@ -39,6 +39,7 @@ from ..core.manager import DeviceManager
 from ..core.markers import ORIGIN_DEVICE, RECORDING
 from ..core.projects import ProjectManager
 from ..core.registry import load_builtin_drivers
+from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
 from ._common import app_settings, color_for, fmt
 from .hubclient import ConnectHubDialog, HubController
@@ -1439,7 +1440,8 @@ class MainWindow(QMainWindow):
                 end = float(m.t_end) if m.t_end is not None else math.inf
                 spans.append((float(m.t), end))
         mgr = getattr(self, "_project_mgr", None)
-        for p in (mgr.projects() if mgr is not None else []):
+        # the Lab's copy too: never listed or opened here, its folder is still kept
+        for p in ((mgr.projects() + mgr.reserved_projects()) if mgr is not None else []):
             try:
                 recs = p.recordings()
             except Exception:  # noqa: BLE001 — a hub-only project has no folder here
@@ -2432,7 +2434,9 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         if is_project(folder):                            # pointed AT an existing project
-            p = self._project_mgr.track(folder)
+            p = self._track_project(folder)
+            if p is None:
+                return
         else:
             name, ok = QInputDialog.getText(self, "New project", "Project name:",
                                             text="My Project")
@@ -2447,7 +2451,9 @@ class MainWindow(QMainWindow):
                                     "That location can't hold a project folder.")
                 return
             if is_project(dest):                          # the subfolder is already a project
-                p = self._project_mgr.track(dest)
+                p = self._track_project(dest)
+                if p is None:
+                    return
             elif os.path.isdir(dest) and os.listdir(dest):
                 QMessageBox.warning(
                     self, "Folder in use",
@@ -2461,6 +2467,15 @@ class MainWindow(QMainWindow):
                     return
         self._refresh_explorer()
         self._switch_project(p.id)
+
+    def _track_project(self, folder: str):
+        """Adopt the existing project in ``folder``; None (and the user told why)
+        when it holds the Lab, which this version never opens."""
+        try:
+            return self._project_mgr.track(folder)
+        except ReservedProjectError as exc:
+            QMessageBox.warning(self, "Can't open project", str(exc))
+            return None
 
     def _add_project_hub(self) -> None:
         """Create a NEW project on the hub (opt-in). It's published as a record; the
@@ -2952,8 +2967,14 @@ class MainWindow(QMainWindow):
         bar after the 'Project: …' notice.
 
         ``gone``: the active project just left the workspace (``_land_elsewhere``);
-        its session is saved into its folder, which is kept on disk."""
+        its session is saved into its folder, which is kept on disk.
+
+        The Lab (``core.reserved``) is never opened: the status bar says why and
+        nothing changes."""
         mgr = self._project_mgr
+        if is_reserved_project_id(pid):
+            self.statusBar().showMessage(lab_refusal("opened"), 8000)
+            return
         cur = gone if gone is not None else mgr.active
         if cur is None or mgr.get(pid) is None or (gone is None and cur.id == pid):
             return
@@ -4110,7 +4131,9 @@ class MainWindow(QMainWindow):
             return None
         from ..store import export_window
         resolver = self.resolver
-        tags = self.dashboard.markers.to_list(include_unparsed=False)
+        # campaign events (a newer ferroDAC's, core.reserved) are never exported
+        tags = self.dashboard.markers.to_list(include_unparsed=False,
+                                              include_reserved=False)
         writer = self.store_writer if flush else None
         store = self.store_writer.store if self.store_writer else None
         root = self._project_root()          # media_root: clips+photos into the bundle
