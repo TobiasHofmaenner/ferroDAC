@@ -37,7 +37,7 @@ that pulled files emits ``synced`` so the app refreshes what shows them.
 
 Never silent: ``eligible(pid)`` says WHY a project does not sync (git missing —
 probed once at startup, see ``set_git`` —, not a hub project, no repo yet, no hub
-link); a project's last failure stays on record until a sync succeeds; and
+link, the Lab — a newer ferroDAC's repo, never synced by this version); a project's last failure stays on record until a sync succeeds; and
 ``describe`` / ``attention`` turn both into the History dialog's line and the
 status-bar chip (``ProjectSyncChip``), which stays up while git is missing or the
 active project's sync is failing. A repo the hub provisioned is private, so it is
@@ -75,6 +75,7 @@ from qtpy.QtWidgets import QLabel
 
 from ..core.gitbin import GIT_MISSING
 from ..core.projectgit import SyncResult
+from ..core.reserved import is_reserved_project_id, lab_refusal
 
 log = logging.getLogger("ferrodac.projectsync")
 
@@ -191,6 +192,8 @@ class ProjectSyncService(QObject):
         return Eligibility(not why, why)
 
     def _why_not(self, pid: str) -> str:
+        if is_reserved_project_id(pid):              # the Lab: a newer ferroDAC's repo
+            return lab_refusal("synced")
         if not self.remote_for(pid):
             return ("not a hub project" if not pid or not self._mgr.is_on_hub(pid)
                     else "the hub has not given this project a repo yet")

@@ -39,6 +39,7 @@ from ..core.manager import DeviceManager
 from ..core.markers import ORIGIN_DEVICE, RECORDING
 from ..core.projects import ProjectManager, canonical_layout
 from ..core.registry import load_builtin_drivers
+from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
 from ._common import app_settings, color_for, fmt
 from .hubclient import ConnectHubDialog, HubController
@@ -443,6 +444,7 @@ class MainWindow(QMainWindow):
         #                                    .bak after a clean load, quarantine, fsync)
         self._tags_save_warned = False     # a failed save logs once per session
         self._tags_problem = None          # the load problem reported to the user
+        self._lab_notice = ""              # the remembered Lab was not opened: said once
         self._tag_save_timer = QTimer(self)
         self._tag_save_timer.setSingleShot(True)
         self._tag_save_timer.setInterval(1000)
@@ -617,6 +619,8 @@ class MainWindow(QMainWindow):
             # the clock starts LIVE (sessions do not persist it): a finished campaign
             # as the last-active project lands on its data instead (DESIGN §8.3)
             self._land_on_campaign(self._project_mgr.active)
+        if self._lab_notice:                    # queued AFTER the session restore, so
+            QTimer.singleShot(0, self._show_lab_notice)   # its "Loaded …" is not last
 
     def _build_menus(self):
         filemenu = self.menuBar().addMenu("&File")
@@ -1443,7 +1447,8 @@ class MainWindow(QMainWindow):
                 end = float(m.t_end) if m.t_end is not None else math.inf
                 spans.append((float(m.t), end))
         mgr = getattr(self, "_project_mgr", None)
-        for p in (mgr.projects() if mgr is not None else []):
+        # the Lab's copy too: never listed or opened here, its folder is still kept
+        for p in ((mgr.projects() + mgr.reserved_projects()) if mgr is not None else []):
             try:
                 recs = p.recordings()
             except Exception:  # noqa: BLE001 — a hub-only project has no folder here
@@ -1599,6 +1604,7 @@ class MainWindow(QMainWindow):
         self._project_mgr.ensure_default(
             default_dir=os.path.join(self._app_dir(), "projects", "Default"),
             legacy_root=os.path.join(self._app_dir(), "projects"))
+        self._say_lab_not_restored()
         # hub projects sync through this manager (opt-in; the hub is authoritative)
         self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed,
                               keep_offline=self._keep_offline_copy)
@@ -1632,6 +1638,28 @@ class MainWindow(QMainWindow):
         self._setup_samples()
         self._load_tag_view()
         self._update_project_title()
+
+    def _say_lab_not_restored(self) -> None:
+        """Startup: the last open project was the Lab (a 1.4.0 bench could open it;
+        this version never does). Log it and say in the status bar where the app
+        landed and where the Lab's folder is kept, so the runs and layouts saved
+        in it do not look lost (``_lab_notice`` keeps the sentence; ``__init__``
+        shows it once the session is restored)."""
+        mgr = self._project_mgr
+        if not mgr.take_lab_was_active():
+            return
+        held = mgr.reserved_projects()
+        where = f" Its folder is kept at {held[0].path}." if held else ""
+        cur = mgr.active
+        self._lab_notice = (f"The last open project was the Lab, which needs a newer "
+                            f"ferroDAC; opened “{cur.name if cur else '?'}” "
+                            f"instead.{where}")
+        logging.getLogger("ferrodac").warning("%s", self._lab_notice)
+
+    def _show_lab_notice(self) -> None:
+        """The startup's Lab notice in the status bar (20 s), once the window has
+        restored its session (queued from ``__init__``)."""
+        self.statusBar().showMessage(self._lab_notice, 20000)
 
     def _active_project_id(self) -> str:
         mgr = getattr(self, "_project_mgr", None)
@@ -2439,7 +2467,9 @@ class MainWindow(QMainWindow):
         if not folder:
             return
         if is_project(folder):                            # pointed AT an existing project
-            p = self._project_mgr.track(folder)
+            p = self._track_project(folder)
+            if p is None:
+                return
         else:
             name, ok = QInputDialog.getText(self, "New project", "Project name:",
                                             text="My Project")
@@ -2454,7 +2484,9 @@ class MainWindow(QMainWindow):
                                     "That location can't hold a project folder.")
                 return
             if is_project(dest):                          # the subfolder is already a project
-                p = self._project_mgr.track(dest)
+                p = self._track_project(dest)
+                if p is None:
+                    return
             elif os.path.isdir(dest) and os.listdir(dest):
                 QMessageBox.warning(
                     self, "Folder in use",
@@ -2468,6 +2500,15 @@ class MainWindow(QMainWindow):
                     return
         self._refresh_explorer()
         self._switch_project(p.id)
+
+    def _track_project(self, folder: str):
+        """Adopt the existing project in ``folder``; None (and the user told why)
+        when it holds the Lab, which this version never opens."""
+        try:
+            return self._project_mgr.track(folder)
+        except ReservedProjectError as exc:
+            QMessageBox.warning(self, "Can't open project", str(exc))
+            return None
 
     def _add_project_hub(self) -> None:
         """Create a NEW project on the hub (opt-in). It's published as a record; the
@@ -2962,8 +3003,14 @@ class MainWindow(QMainWindow):
         bar after the 'Project: …' notice.
 
         ``gone``: the active project just left the workspace (``_land_elsewhere``);
-        its session is saved into its folder, which is kept on disk."""
+        its session is saved into its folder, which is kept on disk.
+
+        The Lab (``core.reserved``) is never opened: the status bar says why and
+        nothing changes."""
         mgr = self._project_mgr
+        if is_reserved_project_id(pid):
+            self.statusBar().showMessage(lab_refusal("opened"), 8000)
+            return
         cur = gone if gone is not None else mgr.active
         if cur is None or mgr.get(pid) is None or (gone is None and cur.id == pid):
             return
@@ -4120,7 +4167,9 @@ class MainWindow(QMainWindow):
             return None
         from ..store import export_window
         resolver = self.resolver
-        tags = self.dashboard.markers.to_list(include_unparsed=False)
+        # campaign events (a newer ferroDAC's, core.reserved) are never exported
+        tags = self.dashboard.markers.to_list(include_unparsed=False,
+                                              include_reserved=False)
         writer = self.store_writer if flush else None
         store = self.store_writer.store if self.store_writer else None
         root = self._project_root()          # media_root: clips+photos into the bundle

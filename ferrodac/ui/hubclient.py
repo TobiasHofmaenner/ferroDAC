@@ -22,6 +22,8 @@ from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
                             QLabel, QLineEdit, QVBoxLayout)
 
 from .. import net
+from ..core.reserved import (LAB_LABEL, is_reserved_project_id, is_reserved_tag,
+                             is_reserved_tag_kind, lab_refusal)
 from ..net import convert
 from ._common import app_settings
 
@@ -105,6 +107,7 @@ class HubController(QObject):
         self._keep_offline = None        # (path, done) -> None: commit a folder (the app)
         self._held: dict = {}            # pid -> [token, record] waiting on that commit
         self._told_kept: set = set()     # deleted on the hub, kept here: said once
+        self._told_reserved: set = set()  # Lab records not published: logged once
         self._docsync = None             # live collab-editing relay (role-independent)
         self._doc_bridges: dict = {}     # doc_id -> [DocBridge] currently collaborating
         self._aid = ""                   # this client's agent id (ferrodac@host)
@@ -181,7 +184,16 @@ class HubController(QObject):
     def publish_project(self, record: dict) -> None:
         """Push a project record up (opt-in: an 'on hub' create / edit / share).
         With no link it is not sent (nor held): the edit stays in the folder, and
-        the record goes up when the hub lists the project again (_on_project_gui)."""
+        the record goes up when the hub lists the project again (_on_project_gui).
+        A record of the Lab (``core.reserved``) is never published from this
+        version: a newer ferroDAC owns it, and ours would replace its content."""
+        pid = str((record or {}).get("id") or "")
+        if is_reserved_project_id(pid):
+            if pid not in self._told_reserved:
+                self._told_reserved.add(pid)
+                log.info("project %s: record not published. %s", pid,
+                         lab_refusal("published"))
+            return
         if self._projsync is not None and record:
             self._projsync.publish(record)     # held + replayed across link drops
             pid = record.get("id") or ""
@@ -333,8 +345,17 @@ class HubController(QObject):
         self._wire_tags()
         markers = self.dashboard.markers
         for m in markers.snapshot():                  # push our current tags up
-            if not markers.is_local_only(m.id):       # (local-only tags stay here)
-                self._tagsync.publish(m, resync=True)
+            if markers.is_local_only(m.id):           # (local-only tags stay here)
+                continue
+            if m.deleted and is_reserved_tag_kind(m.kind):
+                # a campaign event's tombstone is a peer's delete, never ours (this
+                # version deletes none): re-sent, the hub's DeleteTag would tombstone
+                # it again over the newer copy a newer bench re-asserted meanwhile.
+                # By kind alone — the hub's tombstone keeps no origin (core.reserved).
+                # (A user's own pre-1.4.1 tag of that free-text kind deleted here
+                # went up when it was deleted, while a link was up.)
+                continue
+            self._tagsync.publish(m, resync=True)
         # Samples ride their own channel and sync exactly like tags (§18.2): the
         # whole catalog, tombstones included, goes up on connect.
         if self._samples is not None:
@@ -513,11 +534,12 @@ class HubController(QObject):
 
     def _publish_tag(self, mid: str) -> None:
         """A local tag changed — push it up. raw() so a just-deleted tag's
-        tombstone is publishable (get() hides it)."""
+        tombstone is publishable (get() hides it). Never a campaign event: the
+        model refuses local changes to one, so a 'change' is never ours to send."""
         if self._tagsync is None or self.dashboard.markers.is_local_only(mid):
             return                                    # local-only: never published
         marker = self.dashboard.markers.raw(mid)
-        if marker is not None:
+        if marker is not None and not is_reserved_tag(marker):
             self._tagsync.publish(marker)
 
     def _on_tag_gui(self, marker) -> None:
@@ -558,11 +580,24 @@ class HubController(QObject):
     def _on_record_refused_gui(self, key: str, message: str) -> None:
         """Queue one refusal for the coalesced notice — once per key, ever (a
         reconnect or the next launch re-pushes the catalog and may meet the same
-        one; the log still has it each time)."""
+        one; the log still has it each time). Never for a campaign event
+        (``core.reserved``): no view here shows it and no edit of it is ours, so
+        the log alone has it."""
+        if self._is_reserved_tag_key(key):
+            return
         if not self._first_refusal(key):
             return
         self._refusals.append(message)
         self._refusal_timer.start()
+
+    def _is_reserved_tag_key(self, key: str) -> bool:
+        """Whether RecordSync's refusal ``key`` (``tag:<id>:v<n>:<reason>``) names a
+        campaign event held here."""
+        head = key.rsplit(":", 2)[0]
+        if not head.startswith("tag:"):
+            return False
+        m = self.dashboard.markers.raw(head[len("tag:"):])
+        return m is not None and is_reserved_tag(m)
 
     def _first_refusal(self, key: str) -> bool:
         """Whether ``key`` is said for the first time — in this run or an earlier
@@ -684,13 +719,19 @@ class HubController(QObject):
             self._on_projects(pid)
 
     def _say_replaced(self, p, lost: list, kept, saved: str) -> None:
-        where = ("they are in the project history" if kept else
+        """Say that the hub's version replaced offline edits of ``p``. The Lab
+        (``core.reserved``) is named as the Lab, never by its record's name, and
+        its history is named by folder: this version cannot open it."""
+        lab = is_reserved_project_id(p.id)
+        where = ((f"they are in the history of its folder, {p.path}" if lab else
+                  "they are in the project history") if kept else
                  f"they are saved in {saved}" if saved else
                  "they could NOT be saved — see the log")
         log.warning("project %s (%s): the hub's newer version replaced changes made "
                     "here offline (differs in: %s); %s", p.id, p.name, ", ".join(lost),
                     where)
-        self.notice.emit(f"Project “{p.name}”: the hub's newer version replaced changes "
+        name = f"The {LAB_LABEL}" if lab else f"Project “{p.name}”"
+        self.notice.emit(f"{name}: the hub's newer version replaced changes "
                          f"made here offline ({', '.join(lost)}); {where}.")
 
     def _apply_tombstone(self, record) -> None:
@@ -710,6 +751,11 @@ class HubController(QObject):
             log.warning("project %s (%s) was deleted on the hub; this copy has changes "
                         "made offline that no hub received, so it is kept (offline) at %s",
                         pid, copy.name, copy.path)
+            if is_reserved_project_id(pid):      # the Lab: no Remove here, its folder
+                self.notice.emit(                # is named instead
+                    f"The {LAB_LABEL} was deleted on the hub — this copy has changes "
+                    f"made offline and is kept at {copy.path}.")
+                return
             self.notice.emit(f"Project “{copy.name}” was deleted on the hub — this copy "
                              "has changes made offline and is kept here (⌫ Remove hides it).")
         elif was_active:

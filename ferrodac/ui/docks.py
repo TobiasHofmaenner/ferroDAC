@@ -65,6 +65,8 @@ from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KIND
                         group_key, group_keys)
 from ..core.tag import color_for as tag_color
 from ..core.tag import NO_SAMPLE
+from ..core.reserved import (LAB_LABEL, RESERVED_KIND, is_reserved_project_id,
+                             is_reserved_tag_kind, lab_tip)
 
 
 # --------------------------------------------------------------------------- #
@@ -1897,7 +1899,11 @@ class _MarkerDialog(QDialog):
 
     ``t`` (epoch seconds) names the time the tag is placed at — a chart's
     right-click *Add tag at …* — and is shown as the first row; without it the
-    dialog says nothing about time (the toolbar's ＋ Tag stamps "now" on OK)."""
+    dialog says nothing about time (the toolbar's ＋ Tag stamps "now" on OK).
+
+    The type ``campaign-event`` (``core.reserved``) is never offered and OK refuses
+    it with a line in the dialog: only a newer ferroDAC writes campaign events. A
+    tag a user gave that type before 1.4.1 keeps it when edited (``kind`` given)."""
 
     def __init__(self, label="", comment="", parent=None, *, kind=TAG,
                  severity="info", color=None, kinds=(), lock_kind=False,
@@ -1919,14 +1925,15 @@ class _MarkerDialog(QDialog):
         self._kind.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         opts = []
         for k in (*SUGGESTED_KINDS, *kinds, kind):
-            if k and k not in opts and (lock_kind or k not in (RECORDING, MEDIA)):
+            if (k and k not in opts and not is_reserved_tag_kind(k)
+                    and (lock_kind or k not in (RECORDING, MEDIA))):
                 opts.append(k)
         self._kind.addItems(opts)
         # the trigger kinds of enabled procedures, labelled with their names (§18.4):
         # the item's text names the procedure, its data is the kind itself
         if not lock_kind:
             for k, names in proc_kinds:
-                if k and k not in (RECORDING, MEDIA):
+                if k and k not in (RECORDING, MEDIA) and not is_reserved_tag_kind(k):
                     self._kind.addItem(f"{k}  ▶ {names}", k)
         self._kind.setCurrentText(kind)
         self._kind.setEnabled(not lock_kind)
@@ -1955,6 +1962,12 @@ class _MarkerDialog(QDialog):
         self._kind.currentTextChanged.connect(self._derive)
         self._sev.currentTextChanged.connect(self._derive)
         self._paint()
+        self._initial_kind = kind                # an edited tag may keep its type
+        self._refusal = QLabel()                 # why OK did not close the dialog
+        self._refusal.setWordWrap(True)
+        self._refusal.setStyleSheet("color:#ff6b6b;")
+        self._refusal.setVisible(False)
+        form.addRow(self._refusal)
         row = QHBoxLayout()
         row.addStretch(1)
         cancel = QPushButton("Cancel")
@@ -1965,6 +1978,19 @@ class _MarkerDialog(QDialog):
         row.addWidget(cancel)
         row.addWidget(ok)
         form.addRow(row)
+
+    def refusal(self) -> str:
+        """Why OK was refused ("" when it was not)."""
+        return self._refusal.text() if self._refusal.isVisibleTo(self) else ""
+
+    def accept(self) -> None:
+        """OK: refused, with the reason in the dialog, for the reserved type —
+        unless it is the type the edited tag already has."""
+        if is_reserved_tag_kind(self.kind()) and self.kind() != self._initial_kind:
+            self._refusal.setText(RESERVED_KIND)
+            self._refusal.setVisible(True)
+            return
+        super().accept()
 
     def _paint(self):
         self._swatch.setText(self._color)
@@ -3419,7 +3445,12 @@ class ProjectNavigator(QWidget):
     Docs, Bookmarks) → item rows (pages). Click a project to switch to it; click an
     item to open it; right-click for add / remove / share / clone. A VIEW over the
     unchanged ProjectManager/Project model — it scans disk fresh on every refresh,
-    keeping no mirrored index. Replaces the old Projects + Project Explorer panels."""
+    keeping no mirrored index. Replaces the old Projects + Project Explorer panels.
+
+    The Lab (``core.reserved``; the manager's ``reserved_projects``) gets one greyed
+    row "Lab (needs a newer ferroDAC)" after the projects: not selectable, no
+    actions, a click does nothing — this version never opens it. Its tooltip says
+    where the copy's folder is kept."""
 
     SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks",
                 "Procedures", "Samples")
@@ -3532,8 +3563,24 @@ class ProjectNavigator(QWidget):
                 pit.setExpanded(("project", p.id) in self._expanded)
             else:
                 pit.setChildIndicatorPolicy(QTreeWidgetItem.DontShowIndicator)
+        reserved = getattr(self.manager, "reserved_projects", None)
+        for p in (reserved() if reserved is not None else ()):
+            self._reserved_row(p)
         self._tree.blockSignals(False)
         self._update_action_bar()                # selection was cleared → clear the bar
+
+    def _reserved_row(self, p) -> None:
+        """The Lab's row: its fixed name (never the record's), greyed, enabled but
+        not selectable (no action bar), no children; ``{"t": "reserved"}`` has no
+        click, double-click or menu action. The tooltip names the copy's folder."""
+        pit = QTreeWidgetItem(self._tree)
+        badge = "☁ " if getattr(p, "is_hub", False) else ""
+        pit.setText(0, "○  " + badge + LAB_LABEL)
+        pit.setData(0, Qt.ItemDataRole.UserRole, {"t": "reserved", "id": p.id})
+        pit.setToolTip(0, lab_tip(getattr(p, "path", "") or ""))
+        pit.setForeground(0, QColor("#7f8a99"))
+        pit.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        pit.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicator)
 
     def _build_sections(self, pit, p):
         self._section(pit, "Layouts", self._layout_rows(p))
@@ -3643,7 +3690,9 @@ class ProjectNavigator(QWidget):
         # Only the expand ARROW toggles fold/unfold (the tree handles that natively).
         # A click on the row BODY just SELECTS, so the bottom action bar shows the
         # node's actions without collapsing the section/project under the cursor.
-        if t == "project" and pay["id"] != self._active_id() and self.actions.activate is not None:
+        if (t == "project" and pay["id"] != self._active_id()
+                and not is_reserved_project_id(pay["id"])
+                and self.actions.activate is not None):
             QTimer.singleShot(0, lambda pid=pay["id"]: self.actions.activate(pid))  # switch (rebuilds)
         # section / active-project / item rows: selection only → _update_action_bar;
         # double-click opens an item row (the primary action), never a select-click.

@@ -44,6 +44,8 @@ from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — 
 from qtpy.QtWidgets import QMessageBox
 
 from ..core import units
+from ..core.reserved import (READ_ONLY_TAG, RESERVED_KIND, is_reserved_project_id,
+                             is_reserved_tag, is_reserved_tag_kind, lab_refusal)
 from ..core.tag import (ORIGIN_PROCEDURE, SEVERITIES, Marker, color_for, is_movable,
                         split_refs)
 from ..procedures import (Cancelled, InstanceSpec, ProcedureError, ProcedureRunner,
@@ -1022,16 +1024,18 @@ class ProcedureHost(QObject):
         self._units = {p.key: p.unit or "" for p in self.app.dashboard.source_ports()}
 
     # ------------------------------------------------------------- feeds --
+    # Campaign events (core.reserved) never reach the runner: no procedure sees,
+    # fires on or replays one (the model's all() leaves them out of the seed too).
     def _on_tag_changed(self, mid: str) -> None:
         m = self.app.dashboard.markers.raw(mid)
-        if m is None or self._closed:
+        if m is None or self._closed or is_reserved_tag(m):
             return
         self._seen[mid] = (m.version, m.deleted)
         self.runner.feed_tag(marker_copy(m), local=True, removed=bool(m.deleted))
 
     def _on_tag_removed(self, mid: str) -> None:
         m = self.app.dashboard.markers.raw(mid)
-        if m is None or self._closed:
+        if m is None or self._closed or is_reserved_tag(m):
             return
         self._seen[mid] = (m.version, m.deleted)
         self.runner.feed_tag(marker_copy(m), local=True, removed=True)
@@ -1045,6 +1049,8 @@ class ProcedureHost(QObject):
             v = (m.version, m.deleted)
             if self._seen.get(m.id) != v:
                 self._seen[m.id] = v
+                if is_reserved_tag(m):
+                    continue
                 self.runner.feed_tag(marker_copy(m), local=False, removed=bool(m.deleted))
 
     def _on_readings(self, batch) -> None:
@@ -1198,12 +1204,21 @@ class ProcedureHost(QObject):
 
     # -- GUI-side service bodies -------------------------------------------------
     def _upsert_tag(self, spec: dict) -> str:
+        """A procedure's tag write (``ctx.tag``, a trigger tag, an error tag). A
+        ProcedureError for the campaign-event kind, a campaign event's id or a
+        filing under the Lab (``core.reserved``): procedures never write those."""
         markers = self.app.dashboard.markers
         projs, refs = split_refs(list(spec.get("refs") or []))
         for p in spec.get("projects") or []:
             if p and p not in projs:
                 projs.append(p)
         kind = str(spec.get("kind") or "result")
+        if is_reserved_tag_kind(kind):
+            raise ProcedureError(RESERVED_KIND)
+        if markers.is_read_only(str(spec["id"])):
+            raise ProcedureError(READ_ONLY_TAG)
+        if any(is_reserved_project_id(p) for p in projs):
+            raise ProcedureError(lab_refusal("curated"))
         sev = str(spec.get("severity") or "info")
         sev = sev if sev in SEVERITIES else "info"
         origin = str(spec.get("origin_kind") or ORIGIN_PROCEDURE)

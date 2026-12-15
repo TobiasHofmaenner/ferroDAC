@@ -1046,6 +1046,60 @@ in the order they land:
   and rejected: it would be a second capability profile to keep in step with the app.
 - **Retention** (manual prune) gains a natural unit: "data outside any campaign".
 
+### 8.4 Forward-compat guards: what a newer ferroDAC owns (decided 2026-12-15, 1.4.1)
+
+Later versions put two things on today's shared channels (the foundation design,
+§23 on its branch): the **Lab**, a hub project with the reserved id `ferrodac-lab`
+(§23.2.2, A-12), and **campaign events**, create-once SYSTEM tags of kind
+`campaign-event` whose payload is the canonical event JSON and whose id is its hash.
+1.4.1 is the rollback floor, so it must keep both exactly as received and never act
+on them. The names and predicates live in the Qt-free `core/reserved.py`; no
+function the deployed hub imports changes (`is_safe_id` and `Project.apply_record`
+stay as they are).
+
+- **The Lab.** Its hub record is applied and its `hub_cache/ferrodac-lab` folder (or
+  a registered clone) kept exactly as today, but `ProjectManager` never lists it
+  (`projects`), resolves it (`get`), activates it (`set_active`, the startup restore,
+  the pending landing after a connect), adopts a clone of it (`track`), shares or
+  bumps it. The navigator shows one greyed, unselectable row "Lab (needs a newer
+  ferroDAC)" (`reserved_projects`) with no actions; its tooltip names the copy's
+  folder. A start whose remembered project was the Lab (a 1.4.0 bench could open it
+  and record into it) logs a WARNING and says in the status bar where it landed and
+  where the Lab's folder is kept (`take_lab_was_active`; the registry is not
+  rewritten for it, so a rollback to 1.4.0 opens the Lab as before);
+  `HubController.publish_project` never sends a Lab record (not even a tombstone);
+  the hub glue's notices about it (offline edits replaced, a delete on the hub) name
+  it as the Lab and its folder, never offer ⌫ Remove; `ProjectSyncService.eligible`
+  says it is not synced; the store prune still protects its recordings; tags are
+  never filed under it (`add`, procedures, `tag.add`, and the device tag sink
+  `upsert_local`). The local API refuses `project.switch`, `project.info`,
+  `project.rename`, `project.set_description`, `project.set_span`, `project.backup`,
+  `project.create` on a Lab folder and `tag.add` with `project:ferrodac-lab`, each
+  with "The Lab (ferrodac-lab) needs a newer ferroDAC: it cannot be … on this
+  version."; `project.list` leaves it out.
+- **Campaign events** are tags of kind `campaign-event` written as SYSTEM tags
+  (`is_reserved_tag`): tag kinds are free text, so a tag a user, device or procedure
+  gave that kind before 1.4.1 stays an ordinary tag (shown, editable, deletable),
+  and only new writes of the kind are refused (`is_reserved_tag_kind`).
+  `MarkerModel` stores events as received (`upsert`, `tags.json` through
+  `from_list`/`to_list`, `snapshot`, `raw`), and every query the views use leaves
+  them out (`all`, `visible`, `get`, `of_kind`), so the Events dock, its search and
+  filters, chart and waterfall tag lines and the Timeline never show them;
+  `tag.list` and `tags.csv` (`to_list(include_reserved=False)`, which also drops a
+  tombstone of the kind) never carry them. Every local change raises
+  `ReadOnlyTagError` (edit, drag, re-file, delete, a new tag of the kind, a kind
+  changed to it); the tag dialog never offers the type and refuses it when typed
+  (an edited tag that already has it keeps it); `tag.update` / `tag.remove` /
+  `tag.add` refuse with a message; procedures never see one and get a
+  `ProcedureError` writing one; a device's tag sink (`upsert_local`) drops one with a
+  warning; a hub refusal about one is logged, never shown. A peer's newer version (a
+  1.4.0 relabel or delete) is still stored as received: newer benches read only the
+  payload and re-assert the event. The connect-time push re-sends the unchanged live
+  copy but never a tombstone of the kind: the deployed hub's `DeleteTag` tombstones
+  over any stored version (it bumps past it), so a peer's delete re-sent from here
+  would undo a newer bench's re-assertion; the hub's tombstone keeps no origin, so
+  this goes by kind alone.
+
 ---
 
 ## 9. Multimodal sources & the media plane
