@@ -1214,12 +1214,15 @@ class MainWindow(QMainWindow):
     def _flush_prefetch_redraw(self) -> None:
         self._prefetch_redraw_pending = False
         tc = self.time_context
+        # where the fills since the last flush brought data (None: no prefetcher)
+        pf = getattr(self, "_prefetcher", None)
+        filled = pf.take_filled() if pf is not None else None
         if self.chart_feed is not None and not (tc is not None and tc.playing):
             # NOT reconcile(force=True): that is navigation, and redrawing every chart
             # over tc.window on each fill replaced zoom detail, dropped data a pan had
             # drawn outside the window and cancelled zoom re-queries in flight — curves
             # popping in and out at the hub's pace (v1.4.0 report, §22 I-13)
-            self.chart_feed.refresh()
+            self.chart_feed.refresh(filled)
 
     def _on_hub_link(self, state: str, detail: str) -> None:
         """Recolour the Cloud button from the ACTUAL gRPC link state, so it reflects

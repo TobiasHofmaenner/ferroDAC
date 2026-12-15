@@ -211,6 +211,7 @@ class ChartFeed:
         self._view: dict[int, tuple[float, float]] = {}
         self._detail_span: dict[tuple[int, str], list[tuple[float, float, float]]] = {}
         self._base_ok: set[tuple[int, str]] = set()
+        self._late_due: set[tuple[int, str]] = set()
         self._fails: dict[tuple[int, str, str], int] = {}
         self._retry_due: set[tuple[int, str, str]] = set()
         # PARKED: the base span each chart's curves were last asked for (the view's
@@ -674,6 +675,7 @@ class ChartFeed:
         self._view.clear()
         self._detail_span.clear()
         self._base_ok.clear()
+        self._late_due.clear()
         self._base_req.clear()
         self._pf_req.clear()
         self._served.clear()
@@ -707,6 +709,7 @@ class ChartFeed:
         pk = (id(panel), key)
         self._detail_span.pop(pk, None)
         self._base_ok.discard(pk)
+        self._late_due.discard(pk)
         for slot in (_BASE, _DETAIL):
             self._fails.pop((*pk, slot), None)
             self._failed_spans.pop((*pk, slot), None)
@@ -974,6 +977,9 @@ class ChartFeed:
                 return
             self._outcome(panel, key, _BASE, failed, span=(t0, t1),
                           drawn=bool(np.isfinite(x).any()))
+            if (id(panel), key) in self._late_due and self._idle((id(panel), key, _BASE)):
+                self._late_due.discard((id(panel), key))
+                self._reissue(panel, key, _BASE)     # late data landed while it read
 
         def failed(exc, key=key):
             if not self._settle(tag, seq):
@@ -1044,7 +1050,9 @@ class ChartFeed:
             tag = (id(panel), key, slot)
             span = self._inflight.get(tag)
             if span is not None:
-                inflight.append(span)
+                # not over what the slot already served in this generation: a re-read
+                # there (a known-empty curve, a fill's late data) draws no "loading"
+                inflight.extend(_minus(span, self._served.get(tag, [])))
             spans = self._failed_spans.get(tag)
             if spans:
                 (failed if self._terminal(tag) and self._idle(tag) else loading).extend(spans)
@@ -1132,16 +1140,22 @@ class ChartFeed:
             log.debug("chart read retry failed for %s", key, exc_info=True)
 
     # -- prefetch fill (I-13: not navigation) ---------------------------------------
-    def refresh(self) -> None:
+    def refresh(self, filled=None) -> None:
         """A prefetch fill landed (MainWindow._flush_prefetch_redraw). NOT navigation:
-        re-request the window draw only of curves whose base draw is not complete in
-        this generation — never drawn (a hub-only key the last navigation could not
-        see), drawn empty, or failed (the hub may answer again) — spliced over the
-        window. A drawn curve is left alone: the fill holds the data it already
-        shows, at the same density. Redrawing every curve over
-        tc.window on each fill (the old reconcile(force=True)) replaced zoom detail
-        with the coarse window envelope, dropped what a pan had drawn outside the
-        window and cancelled zoom re-queries in flight — the pops of the v1.4.0
+        re-request the base draw, spliced over the base span, only of curves the fill
+        can change (_base_stale): one never drawn in this generation (a hub-only key
+        the last navigation could not see) or whose base read failed (the hub may
+        answer again); one drawn empty, when the fill brought its source data in its
+        base span; one drawn, when the fill brought its source data there that the
+        curve draws nothing near (data the hub received after the base read: a window
+        ending near now, an hour an acquisition PC is still uploading). ``filled`` is
+        where the fills brought data, {source: [(a, b), ...]}
+        (PlaybackPrefetcher.take_filled); None (not known) re-requests every curve
+        whose base is not complete. A curve whose base read is in flight when its
+        late data lands is read once more after it (_late_due). Redrawing every curve
+        over tc.window on each fill (the old reconcile(force=True)) replaced zoom
+        detail with the coarse window envelope, dropped what a pan had drawn outside
+        the window and cancelled zoom re-queries in flight — the pops of the v1.4.0
         report, timed by the hub. PLAYING: nothing (advance() draws the head area).
 
         A slot whose retries ran out (I-14, "failed to load") gets ONE more attempt per
@@ -1163,12 +1177,18 @@ class ChartFeed:
             try:
                 pid = id(panel)
                 keys = self._stored_keys(panel, resolver, replay)
-                todo = [k for k in keys
-                        if (pid, k) not in self._base_ok and self._idle((pid, k, _BASE))]
+                a, b, mp = self._base_spec(panel, tc, owned)
+                todo = []
+                for k in keys:
+                    if not self._base_stale(panel, k, filled, a, b, mp):
+                        continue
+                    if self._idle((pid, k, _BASE)):
+                        todo.append(k)
+                    elif (pid, k) in self._base_ok:
+                        self._late_due.add((pid, k))   # read once more after this one
                 if todo:
                     if owned:
                         panel.set_query_owned(set(panel._query_owned) | set(todo))
-                    a, b, mp = self._base_spec(panel, tc, owned)
                     for key in todo:
                         if not self._terminal((pid, key, _BASE)):
                             self._fails.pop((pid, key, _BASE), None)   # a fresh chain
@@ -1180,6 +1200,36 @@ class ChartFeed:
                         self._reissue(panel, key, _DETAIL)
             except Exception:                        # noqa: BLE001 — never break a fill
                 log.debug("chart refresh failed", exc_info=True)
+
+    def _base_stale(self, panel, key, filled, a, b, mp) -> bool:
+        """refresh(): may the fill have changed what `key`'s base draws over its base
+        span [a, b] (read at `mp` points)? Never drawn or failed: yes. Drawn empty: if
+        the fill brought its source data in [a, b] (always while `filled` is None).
+        Drawn: if a filled stretch of its source data in [a, b] has an end the curve
+        has no sample near (within four of the base's points, ~2 px: a base bucket
+        holds its samples' extremes; never while `filled` is None) — the late data
+        after a drawn right edge, or inside a gap the base drew. A fill the curve
+        already draws (the backfill of a window the base read from the hub) is no
+        reason to read it again."""
+        pid = id(panel)
+        tag = (pid, key, _BASE)
+        if (pid, key) not in self._base_ok:
+            if self._fails.get(tag) or tag not in self._served:
+                return True                          # failed, or never drawn
+            return filled is None or any(fb >= a and fa <= b
+                                         for fa, fb in filled.get(key, ()))
+        if filled is None:
+            return False
+        has = getattr(panel, "has_samples", None)
+        if has is None:
+            return False
+        tol = 4.0 * (b - a) / max(1, int(mp))
+        for fa, fb in filled.get(key, ()):
+            lo, hi = max(float(fa), a), min(float(fb), b)
+            if hi >= lo and not (has(key, lo - tol, lo + tol)
+                                 and has(key, hi - tol, hi + tol)):
+                return True                          # data the curve does not draw
+        return False
 
     # -- zoom re-query (Fix B) ---------------------------------------------------
     def on_chart_zoom(self, panel, t0, t1, linked: bool = True) -> None:

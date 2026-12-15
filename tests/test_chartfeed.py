@@ -1369,6 +1369,91 @@ def test_refresh_redraws_only_curves_whose_window_draw_is_incomplete(qapp):
     assert reads.pending == []                           # PLAYING: refresh does nothing
 
 
+@pytest.mark.ui
+def test_a_fill_re_reads_an_empty_curve_only_when_it_brought_that_source_data(qapp):
+    """Review of the fix: a fill re-read EVERY curve drawn empty (a charted source the
+    hub does not hold), once per prefetch pass for the whole backfill, its hatched
+    in-flight band blinking over the chart each time. With where the fills brought
+    data (PlaybackPrefetcher.take_filled), a curve drawn empty is read again only when
+    a fill brought ITS source data in its base span; and a re-read over a span the
+    slot already served in this generation draws no loading band."""
+    st, tc, panel, reads, resolver, cf = _flicker_rig(keys=("dev/a", "dev/b"))
+    tc.park_window(BASE + 60, BASE + 160)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    pend = {p[0]: p for p in reads.pending}
+    s, q0, q1, mp, deliver = pend["dev/a"]
+    deliver(resolver.query_display(s, q0, q1, mp))
+    pend["dev/b"][4]((np.array([]), np.array([]), []))      # dev/b: nothing there
+    reads.pending.clear(), reads.errors.clear(), reads.keys.clear()
+    cf.refresh({})                                           # a fill with no data
+    cf.refresh({"dev/a": [(BASE + 90, BASE + 100)]})         # another source's data
+    cf.refresh({"dev/b": [(BASE + 400, BASE + 500)]})        # outside its base span
+    assert reads.pending == []
+    cf.refresh({"dev/b": [(BASE + 90, BASE + 100)]})         # its data in its base span
+    assert [p[0] for p in reads.pending] == ["dev/b"]
+    assert panel.pending_band() == []                        # served before: no band
+    cf.refresh()                                             # not known: as before
+    assert len(reads.pending) == 1                           # (in flight: not twice)
+
+
+@pytest.mark.ui
+def test_data_the_hub_receives_after_the_base_read_is_drawn_on_the_next_fill(qapp):
+    """Review of the fix: refresh() left every drawn curve alone, so data the hub
+    received after the curve's base read (a window ending near now, an hour an
+    acquisition PC is still uploading) never reached a parked chart until a
+    navigation; the old fill redraw showed it. A fill that brought data the curve
+    draws nothing near re-reads its base (spliced: nothing drawn is lost); a fill the
+    curve already draws is no reason to read it again."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="dev/a")
+    t = BASE + np.arange(0, 100, 0.01)                       # the hub holds [0, 100)
+    st.append("dev/a", t, np.ones_like(t), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    from ferrodac.ui.panels import ChartPanel
+    panel = ChartPanel()
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    panel.apply_config({"logy": False})
+    reads = _FakeReads()
+    resolver = Resolver([st])
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park_window(BASE + 50, BASE + 150)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    _deliver_all(reads, resolver)
+    assert _in(panel, "dev/a", 60, 99) > 0 and _in(panel, "dev/a", 101, 150) == 0
+    n = len(reads.pending)
+    cf.refresh({"dev/a": [(BASE + 60, BASE + 90)]})          # drawn already
+    assert len(reads.pending) == n
+    t2 = BASE + np.arange(100, 140, 0.01)                    # the late upload lands
+    st.append("dev/a", t2, np.ones_like(t2), epoch="e1")
+    st.finalize_rollups("dev/a")
+    cf.refresh({"dev/a": [(BASE + 100, BASE + 140)]})
+    assert [k[0] for k in reads.keys[n:]] == ["chart-win"]
+    _deliver_all(reads, resolver, since=n)
+    assert _in(panel, "dev/a", 101, 139) > 0                 # the late data is drawn
+    assert _in(panel, "dev/a", 60, 99) > 0                   # and what was there stays
+    # a fill landing while that read is in flight: read once more after it lands
+    n = len(reads.pending)
+    t3 = BASE + np.arange(140, 150, 0.01)
+    st.append("dev/a", t3, np.ones_like(t3), epoch="e2")
+    st.finalize_rollups("dev/a")
+    cf._late_due.clear()
+    tag = (id(panel), "dev/a", "base")
+    cf._query_window_curve(panel, "dev/a", *cf._base_spec(panel, tc), True, whole=False)
+    assert tag in cf._win_req                                # a base read in flight
+    cf.refresh({"dev/a": [(BASE + 140, BASE + 150)]})
+    assert len(reads.pending) == n + 1                       # not twice at once...
+    _deliver_all(reads, resolver, since=n)
+    assert len(reads.pending) == n + 2                       # ...but once more after it
+    _deliver_all(reads, resolver, since=n + 1)
+    assert _in(panel, "dev/a", 141, 149) > 0
+    assert len(reads.pending) == n + 2
+
+
 def test_refresh_draws_a_hub_key_the_navigation_could_not_see():
     """A chart parked before the hub tier was attached left a hub-only curve un-owned
     and undrawn; the old fill redraw (reconcile(force=True)) happened to draw it.
@@ -1628,19 +1713,25 @@ def test_a_failed_curve_stays_failed_without_blinking_while_fills_land(qapp):
 @pytest.mark.ui
 def test_a_prefetch_fill_refreshes_and_never_navigates(qapp):
     """The app glue: a fill (MainWindow._flush_prefetch_redraw) asks ChartFeed.refresh()
-    — never reconcile(force=True), which is navigation (§22 I-13)."""
+    — never reconcile(force=True), which is navigation (§22 I-13) — with where the
+    fills brought data (PlaybackPrefetcher.take_filled), drained on every flush."""
     from ferrodac.ui import app as app_mod
     calls = []
-    feed = types.SimpleNamespace(refresh=lambda: calls.append("refresh"),
+    feed = types.SimpleNamespace(refresh=lambda filled=None: calls.append(("refresh",
+                                                                           filled)),
                                  reconcile=lambda force=False: calls.append(("rec", force)))
     tc = types.SimpleNamespace(playing=False)
     app = types.SimpleNamespace(chart_feed=feed, time_context=tc,
                                 _prefetch_redraw_pending=True)
+    app_mod.MainWindow._flush_prefetch_redraw(app)       # no prefetcher: not known
+    assert calls == [("refresh", None)] and app._prefetch_redraw_pending is False
+    fills = [{"dev/a": [(1.0, 2.0)]}, {}]
+    app._prefetcher = types.SimpleNamespace(take_filled=lambda: fills.pop(0))
     app_mod.MainWindow._flush_prefetch_redraw(app)
-    assert calls == ["refresh"] and app._prefetch_redraw_pending is False
+    assert calls[-1] == ("refresh", {"dev/a": [(1.0, 2.0)]})
     tc.playing = True
     app_mod.MainWindow._flush_prefetch_redraw(app)
-    assert calls == ["refresh"]                          # playing: advance() draws
+    assert len(calls) == 2 and fills == []               # playing: advance() draws
 
 
 # -- §22 I-13/I-15 phase B: the view in the spec, the left edge (2026-12-15) ----------

@@ -1701,6 +1701,16 @@ class ChartPanel(Panel):
         stored one for the parked window draw."""
         return list(self._curves)
 
+    def has_samples(self, key, a, b) -> bool:
+        """Whether the curve buffers a sample in [a, b] — ChartFeed.refresh asks it
+        whether a prefetch fill brought data the curve does not draw."""
+        buf = self._buf.get(key)
+        if buf is None or not len(buf):
+            return False
+        x = buf.x
+        i = int(np.searchsorted(x, a, side="left"))
+        return i < len(buf) and bool(x[i] <= b)
+
     def set_query_owned(self, keys) -> None:
         """Assign which curves the window QUERY owns — called ONLY by ChartFeed.reconcile
         (DESIGN §22 I-6/I-8); the chart never decides ownership itself. feed() skips owned

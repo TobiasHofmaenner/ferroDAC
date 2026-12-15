@@ -400,6 +400,7 @@ class _Rig:
             spans_fn=lambda: self.feed.prefetch_spans,
             span_sources_fn=lambda: self.feed.prefetch_keys,
             display_sources_fn=lambda: list(KEYS))
+        app._prefetcher = self.prefetcher             # _flush_prefetch_redraw drains its fills
         self.prefetch_on = False
         self.prefetch_passes = 0
         self.pass_every = pass_every

@@ -41,6 +41,7 @@ import numpy as np
 
 from ..core.periodic import PeriodicWorker
 from .intervals import intersect as _intersect
+from .intervals import merge as _merge
 from .intervals import subtract as _subtract
 
 log = logging.getLogger("ferrodac.prefetch")
@@ -68,6 +69,11 @@ class PlaybackPrefetcher:
         self.store = store                # local ZarrStore (Phase 3 pin), optional
         self._deliver = deliver or (lambda fn: fn())
         self._on_filled = on_filled or (lambda: None)
+        # source -> [(first, last)]: the sample extents of the chunks fetched WITH data
+        # since the last take_filled() (the GUI thread drains it: a fill is a chart
+        # redraw only where it brought data a curve does not draw)
+        self._filled: dict = {}
+        self._filled_lock = threading.Lock()
         self._now = now_fn
         self._buffer_rt = float(buffer_realtime_s)   # seconds of realtime runway ahead
         self._chunk = float(chunk_s)      # fetch granularity: big enough that a wide
@@ -100,6 +106,16 @@ class PlaybackPrefetcher:
 
     def wake(self) -> None:
         self._worker.wake()
+
+    def take_filled(self) -> dict:
+        """{source: [(first, last), ...]}: the sample extents of the scalar chunks
+        fetched WITH data since the last call, then forgotten (the GUI thread:
+        MainWindow._flush_prefetch_redraw hands them to ChartFeed.refresh, which
+        redraws a drawn curve only where a fill brought data it does not show —
+        DESIGN §22 I-13)."""
+        with self._filled_lock:
+            out, self._filled = self._filled, {}
+        return out
 
     def buffered_until(self) -> "float | None":
         """The gate reads this on the GUI thread — a plain field read, never blocks.
@@ -296,6 +312,10 @@ class PlaybackPrefetcher:
             else:
                 t, v = self._hub_read(src, a, b)
                 self.cache.add_scalar(src, t, v, a, b)
+                if len(t):
+                    ext = (float(np.min(t)), float(np.max(t)))
+                    with self._filled_lock:
+                        self._filled[src] = _merge(self._filled.get(src, []) + [ext])
             return True                               # success (incl. genuine empty)
         except Exception:                             # noqa: BLE001 — RPC failure → retry
             log.debug("prefetch %s[%.1f,%.1f] failed", src, a, b, exc_info=True)

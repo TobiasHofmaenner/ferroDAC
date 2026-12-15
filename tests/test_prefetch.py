@@ -100,6 +100,23 @@ def test_prefetcher_fills_the_parked_window_from_the_hub():
     assert len(t) > 0 and np.allclose(v, t * 10.0)
 
 
+def test_the_prefetcher_reports_where_its_fills_brought_data():
+    """take_filled() (ChartFeed.refresh redraws a drawn curve only where a fill brought
+    data it does not show): the sample extents of the chunks fetched WITH data since
+    the last call; a fetched-but-empty chunk is not reported; each call drains."""
+    pf, cache, _ = _wired(head=500.0)
+    assert pf.take_filled() == {}
+    pf._pass()
+    got = pf.take_filled()
+    assert list(got) == ["s"]
+    lo = min(a for a, _b in got["s"])
+    hi = max(b for _a, b in got["s"])
+    assert 490.0 <= lo <= 491.0 and hi >= 500.0       # integer-second samples
+    assert pf.take_filled() == {}                     # drained
+    pf._fetch_chunk("s", "scalar", 600.2, 600.8)      # a chunk with no sample in it
+    assert pf.take_filled() == {}
+
+
 def test_prefetcher_watermark_reaches_lookahead_when_filled():
     pf, cache, _ = _wired(head=500.0, playing=True, speed=1.0)
     pf._pass()
