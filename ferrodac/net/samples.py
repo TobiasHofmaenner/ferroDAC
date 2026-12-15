@@ -46,10 +46,11 @@ class HubSampleSync(RecordSync):
     _disconnect_label = "sample sync"
 
     def __init__(self, addr: str, agent_id: str = "ferrodac",
-                 on_sample=None, on_state=None):
+                 on_sample=None, on_state=None, on_refused=None):
         super().__init__(
             addr, agent_id=agent_id, stub_factory=rpc.SamplesStub,
             publish_rpc=_publish, delete_rpc=_publish, watch_rpc=_watch,
             to_proto=convert.sample_to_proto, from_proto=convert.sample_from_proto,
             on_record=on_sample,               # (Sample) — an incoming sample/tombstone
-            on_state=on_state, report_as="sample", logger=log)
+            on_state=on_state, report_as="sample", logger=log,
+            on_refused=on_refused)             # (key, message) — an edit not kept

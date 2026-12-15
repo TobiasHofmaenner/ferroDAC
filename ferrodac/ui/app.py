@@ -359,6 +359,9 @@ class MainWindow(QMainWindow):
         # A bound method (not a lambda) gives the queued call an explicit
         # GUI-thread receiver, so showMessage's QTimer is never started off-thread.
         self.hub.status.connect(self._on_hub_status, Qt.QueuedConnection)
+        # an edit the hub did not keep (superseded / collided / refused): emitted on
+        # the GUI thread by the hub controller, held longer than a status line
+        self.hub.records_refused.connect(self._on_records_refused)
         # hub link + store-sync read-out in the status bar, and a recoloured Hub
         # button when connected (the sync runs headlessly in the background).
         self.sync_status = SyncStatusWidget()
@@ -1109,6 +1112,11 @@ class MainWindow(QMainWindow):
 
     def _on_hub_status(self, msg: str) -> None:
         self.statusBar().showMessage(msg, 6000)
+
+    def _on_records_refused(self, msg: str) -> None:
+        """An edit of ours the hub did not keep — say it where it is seen (the
+        details are WARNINGs in the Log)."""
+        self.statusBar().showMessage(msg, 20000)
 
     def _on_hub_connection(self, connected: bool) -> None:
         """Connection MODE changed (intent: objects exist / torn down). Seed the sync

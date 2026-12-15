@@ -17,7 +17,7 @@ import logging
 import socket
 import threading
 
-from qtpy.QtCore import QObject, Qt, Signal
+from qtpy.QtCore import QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
                             QLabel, QLineEdit, QVBoxLayout)
 
@@ -62,6 +62,11 @@ class HubController(QObject):
     _do_add = Signal(str)                 # marshal manager.add(instance_id) to the GUI thread
     _do_remove = Signal(str)              # marshal manager.remove(instance_id) to the GUI thread
     _add_refused = Signal(str, str)       # (agent_id, instance_id): our add request failed
+    _record_refused = Signal(str, str)    # (key, message): the hub did not keep an edit
+    # an edit of ours (tag / sample / project) the hub did NOT keep — superseded, a
+    # same-version collision, deleted by a peer, refused — as one user-facing line
+    # (a burst of them is summarised); each one is also a WARNING in the log
+    records_refused = Signal(str)
 
     def __init__(self, dashboard, engine, manager, parent=None, store=None,
                  resolver=None, video_store=None, reads=None):
@@ -127,6 +132,14 @@ class HubController(QObject):
         self._do_remove.connect(self._gui_remove_device, Qt.QueuedConnection)
         self._add_refused.connect(self._forget_requested_add,
                                   Qt.ConnectionType.QueuedConnection)
+        self._record_refused.connect(self._on_record_refused_gui,
+                                     Qt.ConnectionType.QueuedConnection)
+        self._refusals_said: set = set()   # keys said this run (survive a reconnect)
+        self._refusals: list = []          # messages waiting for the coalesced notice
+        self._refusal_timer = QTimer(self)
+        self._refusal_timer.setSingleShot(True)
+        self._refusal_timer.setInterval(400)
+        self._refusal_timer.timeout.connect(self._flush_refusals)
 
     def set_projects(self, project_mgr, on_change) -> None:
         """Wire hub-project sync to the client ProjectManager (called by the app
@@ -145,7 +158,7 @@ class HubController(QObject):
         if sync is not None and store is not None:
             self._wire_samples()
             for smp in store.snapshot():
-                sync.publish(smp)
+                sync.publish(smp, resync=True)
 
     def publish_project(self, record: dict) -> None:
         """Push a project record up (opt-in: an 'on hub' create / edit / share)."""
@@ -291,24 +304,25 @@ class HubController(QObject):
         # whenever connected, regardless of agent/viewer (DESIGN §7.3).
         self._tagsync = HubTagSync(addr, agent_id=aid,
                                    on_tag=lambda m: self._tag.emit(m),
-                                   on_state=self._state_cb("tags"))
+                                   on_state=self._state_cb("tags"),
+                                   on_refused=self._refused_cb)
         self._tagsync.start()
         self._wire_tags()
         markers = self.dashboard.markers
         for m in markers.snapshot():                  # push our current tags up
             if not markers.is_local_only(m.id):       # (local-only tags stay here)
-                self._tagsync.publish(m)
+                self._tagsync.publish(m, resync=True)
         # Samples ride their own channel and sync exactly like tags (§18.2): the
         # whole catalog, tombstones included, goes up on connect.
         if self._samples is not None:
             from ..net.samples import HubSampleSync
             self._samplesync = HubSampleSync(
                 addr, agent_id=aid, on_sample=lambda smp: self._sample.emit(smp),
-                on_state=self._state_cb("samples"))
+                on_state=self._state_cb("samples"), on_refused=self._refused_cb)
             self._samplesync.start()
             self._wire_samples()
             for smp in self._samples.snapshot():
-                self._samplesync.publish(smp)
+                self._samplesync.publish(smp, resync=True)
         # Projects ride their own channel too, but are OPT-IN — we just watch +
         # publish on demand; we never auto-push local projects (DESIGN §8.1).
         if self._project_mgr is not None:
@@ -316,7 +330,7 @@ class HubController(QObject):
             self._projsync = HubProjectSync(
                 addr, agent_id=aid,
                 on_project=lambda rec: self._project.emit(rec),
-                on_state=self._state_cb("projects"))
+                on_state=self._state_cb("projects"), on_refused=self._refused_cb)
             self._projsync.start()
         # Docs ride their own channel too (role-independent, opt-in): the relay is
         # always available while connected; a DocView joins a room only when the
@@ -507,6 +521,33 @@ class HubController(QObject):
         """An incoming sample from the hub (GUI thread): merge it LWW."""
         if self._samples is not None:
             self._samples.upsert(sample)
+
+    # -- edits the hub did not keep (all record kinds) ------------------------
+    def _refused_cb(self, key: str, message: str) -> None:
+        """RecordSync's on_refused (a worker thread) → the GUI thread."""
+        self._record_refused.emit(key, message)
+
+    def _on_record_refused_gui(self, key: str, message: str) -> None:
+        """Queue one refusal for the coalesced notice — once per key for the life
+        of the app (a reconnect re-pushes the catalog and may meet the same one)."""
+        if key in self._refusals_said:
+            return
+        self._refusals_said.add(key)
+        self._refusals.append(message)
+        self._refusal_timer.start()
+
+    def _flush_refusals(self) -> None:
+        """One status line for a burst: the sentence itself for one refusal, else a
+        count (each one is in the log already, from RecordSync)."""
+        msgs, self._refusals = self._refusals, []
+        if not msgs:
+            return
+        if len(msgs) == 1:
+            self.records_refused.emit(msgs[0])
+        else:
+            self.records_refused.emit(
+                f"The hub did not keep {len(msgs)} of your edits (newer or colliding "
+                f"versions from other benches) — see the Log for which.")
 
     def _on_project_gui(self, record) -> None:
         """An incoming project record from the hub (GUI thread). Materialise it into

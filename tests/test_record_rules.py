@@ -361,7 +361,10 @@ def test_hubtagsync_reports_errors(caplog):
     assert any("tag publish failed [d1]" in x for x in msgs), msgs
 
 
-def test_hubtagsync_replay_stops_at_first_error(caplog):
+def test_hubtagsync_replay_goes_on_past_a_failing_record(caplog):
+    """A record whose RPC fails is reported and stays pending for the next
+    reconnect; the records after it are still sent now (they used to wait for the
+    next reconnect: the replay stopped at the first error)."""
     from ferrodac.core import errors
     errors._reset_counts()
     s = _tagsync()
@@ -371,7 +374,8 @@ def test_hubtagsync_replay_stops_at_first_error(caplog):
     s._stub = stub
     with caplog.at_level(logging.WARNING, logger="hub.tags"):
         asyncio.run(s._replay())
-    assert len(stub.calls) == 1                   # the next reconnect replays the rest
+    assert len(stub.calls) == 3                   # every record was tried
+    assert sorted(s._pending) == ["t0", "t1", "t2"]   # …and all stay for the next one
     assert any("tag replay failed" in r.getMessage() for r in caplog.records)
 
 
