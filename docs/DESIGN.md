@@ -2496,9 +2496,11 @@ display feature.
 > folder, freeze rule). Each of those sections carries a one-line pointer here; their
 > text is kept as history.
 >
-> **Version names.** The part designs said "1.5" for "the first client with this
-> change". §23.8 assigns the real release train R0-R5. In mixed-version text, "a 1.4
-> bench" means a bench without the change in question.
+> **Version names.** §23.8 assigns the release train R0, R1a, R1b, R2-R5. In
+> mixed-version text, "a 1.4 bench" means a bench without the change in question.
+>
+> **Revised 2026-12-15** after four reviews (migration, live tier, control safety,
+> simplicity); their findings are folded in place.
 
 ### 23.0 The principle in one screen
 
@@ -2507,11 +2509,11 @@ conflicts.** Three sync tiers, four homes, plus per-machine state that never syn
 
 | Home | What lives there | Tier / transport | Who resolves conflicts | Readable without the app as |
 |---|---|---|---|---|
-| **Live tier** | live readings, video, device catalog and control, prompts; the live *delivery* of tags, alarms, samples and campaign End/Resume | gRPC to the hub, seconds | nothing to resolve (transient) | — (not a record) |
+| **Live tier** | live readings, video, device catalog and control, prompts. Tags, alarms, samples and campaign End/Resume also arrive within seconds, on the store's log sync: one path, not a second channel | gRPC to the hub, seconds | nothing to resolve (transient) | — (not a record) |
 | **Store** (Zarr) | measurements; **append-only event logs** for tags and alarms, samples, device facts (provenance, names and wiring *in effect*, certificate references) and campaign running windows | store sync to the hub, exactly once by row offset; the logs travel live on it | the log **fold** (per field, deterministic); a real conflict goes to the user | Zarr (open format) + JSON lines + a `README.md` inside the store |
 | **Documents** | the text of markdown documents: project README and docs, campaign documents, unit journals, system notes | Yjs rooms live; git carries the file | the **room**; git never merges a document | markdown |
 | **Files / definitions** | everything that **defines** a project, campaign, instrument or system | **git only** (Gitea), versioned | **one typed three-way merge**; a real conflict is written into the file and goes to the user | folders, JSON, markdown, PDF |
-| **Per machine** | devices and options, window geometry, routes into hardware, journals, approvals, sync bookkeeping | never syncs | — | JSON |
+| **Per machine** | devices and options, window geometry, routes into hardware, operation recovery logs, approvals, sync bookkeeping | never syncs | — | JSON or OS settings |
 
 Tier vs home: the live tier *delivers*, the store and git *keep*. Tags, samples and
 campaign windows are delivered within seconds and rest in the store. Nothing rests on
@@ -2520,10 +2522,13 @@ the live tier.
 **Where does a new datum go?** Ask in this order:
 1. Does it describe *this machine* (its hardware, its window, its progress)? → per machine.
 2. Is it prose people write together? → a document.
-3. Did it *happen at a time* (an event, a fact true from T, a window), or must others
-   see it within seconds? → a store log.
-4. Does it *define* something (a name, a layout, a schema, a sequence, a binding)? → a
-   file in git.
+3. Is it recorded by the app or a device *as it happens* (an event, a measured or
+   device-reported fact, a campaign's running window and End/Resume)? → a store log.
+4. Does a person *declare or edit* it as a definition (a name, a layout, a schema, a
+   sequence, or a declared time range such as a binding or a bookmark)? → a file in git.
+
+Campaign windows are the decided exception: people set them, but End/Resume must be
+live (decision E), so they are store events.
 
 **Placement of today's data** (the table every later subsection refers to):
 
@@ -2532,9 +2537,9 @@ the live tier.
 | Readings, traces, video | store / live | as today |
 | Tags, alarms, procedure result tags, operation audit tags | store log | `logs/tags` (local-only tags: `logs/local-tags`) |
 | Physical samples (the catalog) | store log | `logs/samples` |
-| Device facts: identity, firmware, unit, σ model, channel names and wiring *in effect*, bindings in effect, certificate references | store log | `logs/facts` |
+| Device facts: identity, firmware, measurement unit; σ model, channel names and wiring, bindings *in effect*; the recognised instrument unit and its certificate | store log | `logs/facts` |
 | Campaign running windows, End/Resume, assigned ranges, who joined | store log | `logs/campaigns` |
-| Project meta, curated sources, bookmarks, channel names and wiring (the *definition*) | git, project repo | `project.json`, `sources.json`, `source_names.json` |
+| Project meta, curated sources, bookmarks, channel names and wiring (the *definition*) | git, project repo | `project.json`, `sources.json`, `source_names.json`, `source_wiring.json` |
 | Shared layouts (panels, processors, chart routes, arrangement) | git, project repo | `layouts/*.json` v2 |
 | Procedure instances and code | git, project repo | `procedures/` |
 | Project README and docs | document | room + git file |
@@ -2545,18 +2550,21 @@ the live tier.
 | Campaign document | document | `campaigns/<id>/README.md` |
 | System, tracks, operations, binding table | git, Lab repo | `systems/<id>/` |
 | Devices, options, window geometry, routes into device sinks, active layout | per machine | `<project>/working.json` v2 |
-| Operation journal, approvals, remote-control setting | per machine | `<config>/systems/` |
+| Operation recovery logs, approvals | per machine | `<config>/systems/` |
 | Hub project record | hub index | id, name, description, git_remote, deleted (content still sent write-only to 1.4 benches during the rollout) |
 
 **The 1000-year rule.** Everything the app stores is readable without the app:
 folders, markdown, JSON, JSON lines, CSV, PDF, and Zarr (an open, documented format).
-Every Zarr store carries a plain-language `README.md`, and so does the Lab repository.
-No binary holds meaning that is not also explained in text.
+Every Zarr store carries a plain-language `README.md`; every repository carries an
+app-owned `FORMAT.md`; the data root carries an app-maintained `README.md` that says
+what each folder is and whether it may be deleted (§23.4). No binary holds meaning that
+is not also explained in text.
 
-**The no-wipe rule.** People use the app now. No step deletes or rewrites existing
-data. Every conversion backs up first, is idempotent and resumable, has a dry run and a
-rollback, and states its cost. Old clients keep working or degrade visibly during the
-rollout. Legacy files stay on disk, frozen.
+**The no-wipe rule.** People use the app now. No step destroys data; a value leaves a
+working file only where git history keeps it. Every conversion backs up first, is
+idempotent and re-entrant (watermarks, not done flags), has a dry run and a rollback,
+and states its cost. Old clients keep working or degrade visibly during the rollout.
+Legacy files stay on disk, frozen after E1.
 
 **The architecture rule.** Every change to the hub, the proto, the data model or a
 storage format is flagged ARCHITECTURAL with its non-architectural alternative, and
@@ -2573,30 +2581,43 @@ needs the user's yes first (§23.9).
   no git credential`, `sync failing for "Furnace": …`).
 - A shared **Lab** section in the navigator: Instruments, Campaigns, Systems.
 - A colleague's layout opens with their charts, not with their devices or window size.
-- Systems get an overview panel. "Vent chamber" becomes one guarded operation with an
-  Abort that is always visible (§23.6).
+- Systems get an overview panel. "Vent chamber" becomes one guarded operation, started
+  at the controller PC, with an Abort that is always visible on every PC (§23.6).
+
+**Words** (one per concept, in the UI and below):
+
+| Word | Means | Not |
+|---|---|---|
+| bench | a PC running ferroDAC; identified by its install id, shown by its name | "agent" (the hub's word) |
+| channel | one acquisition input, `<device uuid>/<source id>` (code: source) | a track |
+| track | a meaningful point of a system ("Chamber pressure"); holds no data | "position", "measurement point" |
+| instrument | a type (a model) or a unit (one physical piece) | a device (the connected driver instance) |
+| binding | a row: track ← channel + instrument, from-to | a wiring note (free text on a channel) |
+| operation | a guarded control sequence of a system | a procedure (analysis; never actuates) |
+| permissive | a standing rule on an actuator, always on | a guard (on only during a run) |
+| recovery log | the per-machine crash log of operation runs | a journal (a unit's shared document) |
 
 #### 23.0.1 Reconciled between the part designs
 
 | Topic | Part designs said | Decided here |
 |---|---|---|
 | Campaign time windows | the sync study's judge: git; the user, later: store | **store** (`logs/campaigns`); the definition stays in git |
-| Wiring (decisions C vs D) | D: the project holds names and wiring; C: the instrument behind a channel is in the binding table | the project holds each channel's **name** and a free-text **wiring note** ("top flange", fact field `wiring:<sid>`; the store part called it `connected:`). **Which instrument** stands behind a channel is declared only in a system binding table (§23.5). Q-I3 keeps a project-level unit link open |
+| Wiring (decisions C vs D) | D: the project holds names and wiring; C: the instrument behind a channel is in the binding table | the project holds each channel's **name** (`source_names.json`) and a free-text **wiring note** ("top flange"; `source_wiring.json`, a separate file no 1.4 writer touches; fact field `wiring:<sid>`). **Which instrument** stands behind a channel is declared only in a system binding table (§23.5). Q-I3 keeps a project-level unit link open |
 | System ids | files part: natural slug; systems part: slug + random | `<slug>-<4 random base32>`: two systems with one name on two benches are not one machine |
 | Unit ids | hardware-id slug vs manufacturer-model-serial | `<type id>-<serial slug>`; for a connected device the app derives type and serial from its hardware id; else `<type id>-<6 random>`. Both creation paths give one folder for one piece |
 | Unit fingerprint | `hardware_ids` set vs `fingerprint {driver, hardware_id}` | one `hardware_ids` set |
 | Certificate rows | two field lists | `{file, number, issued, valid_from, valid_until, lab, sha256}` |
 | Operation bodies in the merge | atomic vs an ordered keyed list | **atomic** per operation and for `safe_state`: any two-sided edit is a conflict; nobody's sequence is ever stitched together from two |
 | Where operations live | inside `system.json` vs one file each | one file each: `systems/<id>/operations/<op>.json` |
-| Folder documents | `README.md` vs `docs/README.md` | `README.md` in the folder root everywhere; the Lab root `README.md` explains every Lab format (no separate `FORMAT.md`) |
+| Folder documents | `README.md` vs `docs/README.md`; one Lab README for people and formats | `README.md` in every folder root is the people's document (a room); an app-owned `FORMAT.md` in every repo root explains the formats (regenerable, never a room) |
 | File references from the store | three shapes | one: `{repo, path, sha256, commit}`. `bound:<sid>` carries the binding and its certificate reference; `file:<role>` is for device-level files outside any binding |
 | Where `bound:` is written | today's attrs change-log vs the facts stream | a `facts` field, also written to the attrs while dual-writing (§23.1.9) |
 | Origin of operation audit tags | assessment: device; systems part: system | **system** origin: already on the wire (`data_plane.proto:516`) and immovable (`core/tag.py:121`). VERIFIED: the device tag sink takes any Marker (`ui/app.py:1662-1669`) |
-| Bench identity | "bench id (settings)", agent id, commit trailer | the **bench id** is the agent id `ferrodac@<hostname>` (VERIFIED `ui/hubclient.py:208`): display, commit trailers, the system controller. Separately a random **install id** in the settings detects a copied store (§23.1.6) |
+| Bench identity | "bench id (settings)", agent id, commit trailer | the **install id** (random, in the settings, re-minted when the OS machine id changes) identifies a bench where it matters: a system's controller, copy detection (§23.1.6). The agent id `ferrodac@<hostname>` (VERIFIED `ui/hubclient.py:208`) is only the display name and commit trailer: it collides on cloned PCs and splits on a rename (A-5) |
 | Status display | a "not shared yet" indicator; a Files chip | one **Sync** chip, one line per tier, plus the decision count |
 | Conflict list | one each for live and git | one list, one dialog, one auto-open rule (Q-G1) |
 | §20.5 freeze rule | "git history is the freeze" vs "exports freeze the bytes" | both: the store records the reference, git keeps the bytes (Lab history is never rewritten), exports copy the bytes |
-| Release names | every part said "1.5" | the release train R0-R5 (§23.8) |
+| Release names | every part said "1.5" | the release train R0, R1a, R1b, R2-R5 (§23.8) |
 
 ### 23.1 Live tier and the store
 
@@ -2646,26 +2667,28 @@ needs the user's yes first (§23.9).
 | `samples` | sample id | yes | any client |
 | `campaigns` | campaign id (the definition is in the Lab repo) | yes | any client: End, Resume, assign, join, leave |
 | `facts` | device id (the source-key prefix, `store/writer.py:221`) | yes | the bench that owns the device (the StoreWriter) |
-| `local-tags` | tag id | never | local-only tags (`core/markers.py:411-422`) |
+| `local-tags` | tag id | never | local-only tags (`core/markers.py:411-422`; the flag is persisted from R2 on, §23.8.3 B2) |
 
 Unknown streams and unknown event types are stored and replicated, and ignored by the
 fold. A newer stream therefore passes through older benches and the hub untouched.
 
 #### 23.1.4 The event line
 
-One line of canonical JSON (sorted keys, compact separators, UTF-8, at most 64 KiB):
+One line of canonical JSON (sorted keys, compact separators, UTF-8, at most 64 KiB; the
+tag dialog and the procedure result API enforce the limit at entry and show the
+remaining size):
 
 ```json
-{"v":1,"id":"s-k3f9x2ab7q.118","writer":"s-k3f9x2ab7q","lamport":412,
+{"v":1,"id":"s-k3f9x2ab7q.tags.118","writer":"s-k3f9x2ab7q","lamport":412,
  "made":1765811234.512,"skew":-0.8,"by":"Tobias @ Apparatnix","app":"1.6.0",
  "type":"tag","rec":"9f2c41e0b7d84b0c9a1e2f3d4c5b6a79","op":"edit",
- "set":{"label":"Bake start 200 °C"},"base":{"label":["s-7mq2x8zz01.33"]}}
+ "set":{"label":"Bake start 200 °C"},"base":{"label":["s-7mq2x8zz01.tags.33"]}}
 ```
 
 | Key | Meaning |
 |---|---|
 | `v` | envelope version (1) |
-| `id` | `<writer>.<row>`, unique without coordination. **Derived** events (migration imports, bridge writes, renders) use `x-<24 hex>` = sha256 of their canonical input, so two converters produce one id |
+| `id` | `<writer>.<stream>.<row>`: globally unique without coordination, because one writer never writes two different lines at one row (§23.1.6 enforces it). **Derived** events (migration imports, bridge writes) use `x-<24 hex>` = sha256 of their canonical input in the legacy normal form (§23.1.8), so two converters produce one id |
 | `writer` | the store id whose log holds the event |
 | `lamport` | 1 + the highest `lamport` this writer had seen in the stream (derived events: 0) |
 | `made`, `skew` | the writer's wall clock (UTC epoch seconds); its last measured offset to the hub's clock |
@@ -2679,14 +2702,15 @@ One line of canonical JSON (sorted keys, compact separators, UTF-8, at most 64 K
 
 **Tags and samples.**
 - Operations: `create`, `edit`, `delete` (= `set deleted:true` with base), `restore`;
-  derived `legacy`, `import`, `render`. One user action is one event (the tag dialog's
-  OK; a drag on release).
+  derived `legacy` and `import` (renders are not events, §23.1.8). One user action is one
+  event (the tag dialog's OK; a drag on release), carrying only the fields it changed.
 - Fields. Tag: `t`, `t_end`, `kind`, `label`, `comment`, `color`, `origin_kind`,
   `origin_id`, `scope`, `severity`, `run_dir`, `immutable`, `payload.<key>`, `deleted`;
   sets `projects`, `refs`. Sample: `name`, `description`, `created`, `fields.<key>`,
   `deleted`; set `parents`. Unknown fields are kept and folded (today's writers drop
   them).
-- **Dedupe** by id.
+- **Dedupe** by `(id, sha256(line))`. The same id with different bytes is an integrity
+  error, shown on the Sync chip and never settled by "first one wins".
 - **Single-value fields are multi-value registers.** The heads of a field are the events
   that wrote it and that no other event names in its `base`. One distinct value among the
   heads → that value. Several → a **conflict**: the UI shows the head with the greatest
@@ -2700,36 +2724,40 @@ One line of canonical JSON (sorted keys, compact separators, UTF-8, at most 64 K
 
 **Campaign windows**: §23.7.
 
-**Facts.**
+**Facts.** One `op`, `fact`: `t`, `set {field: value}`, optional `def {repo, path,
+commit}`; true from `t` on; one event per flush with every changed field.
 
-| `op` | Fields | Meaning |
-|---|---|---|
-| `fact` | `t`, `set {field: value}`, optional `def {repo, path, commit}` | true from `t` on; one event per flush with every changed field |
-| `fix` | `from`, `to`, `field`, `value` | a correction overlay for `[from, to)`; the greatest `(lamport, made, id)` wins |
-
-- Vocabulary: today's fields (identity, model, serial, firmware, calibration,
-  `unit:<sid>`, `uncertainty:<sid>`; `ui/app.py:3010-3043`), plus `name:<sid>` and
-  `wiring:<sid>` (copied from the project definition, decision D), `note:<sid>`,
-  `project` (active on the owning bench), `bound:<sid>` (§23.5.6) and `file:<role>` (a
-  device-level file reference `{repo, path, sha256, commit}`).
+- Vocabulary: today's fields (identity, model, serial, firmware, `unit:<sid>` = the
+  measurement unit; `ui/app.py:3010-3043`), plus `uncertainty:<sid>` chosen at
+  acquisition (§23.2.6), `name:<sid>` and `wiring:<sid>` (copied from the project
+  definition, decision D), `project` (active on the owning bench), `bound:<sid>`
+  (§23.5.6), and `instrument` + `file:certificate` (the Lab unit recognised by hardware
+  id and its certificate in force, `{repo, path, sha256, commit, valid_until}`;
+  calibration facts come from there, §23.2.6).
+- **As recorded, never corrected in the store.** A wrong name, wiring, binding or σ
+  model is corrected in its definition in git; exports flag the difference (§23.5.6).
+  There is no correction overlay in v1.
 - **Stamped at the change**: `t = max(first sample of the flush, moment of the change)`.
   Names follow what the operator sees live. Today the stamp is the first sample of the
   oldest pending segment (`store/writer.py:494-498`): a behaviour change (Q-L10).
-- **No back-extrapolation**: `fact_at(device, field, T)` is the last fact with `t ≤ T`
-  (then the fixes), else **unknown**. Today `device_record_at` returns today's snapshot
-  for earlier times (`zarrstore.py:473-486`). Readers that want the first value for
-  earlier times (σ, unit) call `at_or_first`.
+- **No back-extrapolation**: `fact_at(device, field, T)` is the last fact with `t ≤ T`,
+  else **unknown**. Today `device_record_at` returns today's snapshot for earlier times
+  (`zarrstore.py:473-486`); so existing data keeps its values, B3 writes one *inferred*
+  fact per device from that snapshot, stamped at its first sample (§23.8.3).
 - **Union across benches**: a device that moved has facts in two logs, merged by `t`.
   Two writers reporting different values at overlapping times raise a *provenance
-  ambiguity* warning. There is no pick (facts describe reality); a `fix` corrects.
+  ambiguity* warning; there is no pick (facts describe reality).
 
 **Growth.** Nothing is removed. Today's whole catalog is about 3 400 events, 1-1.5 MB
 (VERIFIED count). Parsing and folding 100 000 events takes 0.27 + 0.45 s on the dev
 machine (reference model, VERIFIED). A lab-year is 10⁴-10⁵ events (INFERRED). Above
-about 200 000 events a checkpoint `<data root>/cache/fold-<stream>.json` (folded state
-plus the offsets it covers; outside the store, never synced, deletable) speeds startup.
-**Storm guard**: a device may emit at most 10 tags per second; the excess becomes one
-summary event per second (`payload.suppressed = N`).
+about 200 000 events a checkpoint `<data root>/rebuildable/fold-<stream>.json` (folded
+state plus the offsets it covers; outside the store, never synced, deletable) speeds
+startup. **Storm guard**: a token bucket per (device, tag kind), a burst of 20 and then 1
+per 10 s; the excess is coalesced into one region tag per burst whose `count` and
+`t_end` are edited at most once a minute. One flapping device (an LN2 level; the dev
+machine already holds 159 ln2-open/close pairs) then costs about 10 000 events (≈ 4 MB)
+a day instead of about 950 000 (INFERRED). The budget is a lab setting (Q-L12).
 
 #### 23.1.6 Storage layout and commit discipline
 
@@ -2739,7 +2767,7 @@ store.zarr/                     (bench: <Documents>/ferroDAC/store.zarr; hub: /d
   <percent-encoded source key>/ sample data (unchanged)
   devices/<device>/             legacy provenance (kept; dual-written until R5)
   logs/                         NEW group. attrs: format "ferrodac-logs", version 1,
-                                store_id, install, host, created, migrations
+                                store_id, install, host, lab, created, migrations
     <stream>/                   attrs: stream, replicate
       <writer>/                 attrs: writer, host, role own|replica|export, n, nbytes,
                                 tail_hash, lamport_max, made_max, app
@@ -2754,22 +2782,38 @@ store.zarr/                     (bench: <Documents>/ferroDAC/store.zarr; hub: /d
   `made_max` in **one** attrs write; fsync `zarr.json` and its directory. Rows past the
   committed `n` are invisible. A crash at any point is harmless, and a retry is
   idempotent. This is the sample epochs' discipline (`zarrstore.py:15-25`) plus fsync.
-- **Hash chain**: `tail_hash = sha256(previous ‖ line)`. A push carries the
-  `prev_hash` it extends, so a replica can never diverge silently.
+  The row, and so the id, is reserved when an event is queued; commits run strictly in
+  order, and a retry writes the same bytes at the same rows.
+- **Hash chain**: `tail_hash = sha256(previous ‖ line)`. A push and every relayed batch
+  carry the `prev_hash` they extend, so a replica can never diverge silently.
 - **Verification at open**: the last line must parse and match `off`. A full chain check
-  runs once per process in the background. A mismatch truncates to the last good line
-  (ERROR log) and the tail is re-fetched from the hub or a replica.
+  runs once per process in the background. An **own** log is never truncated in place
+  (no-wipe rule): on a mismatch the writer rotates and the damaged log becomes a replica,
+  repaired from the hub. A damaged replica is re-fetched.
 - **Group commit**: appends within 20 ms share one fsync. Measured: 2 000 single
   appends at a constant 3.0 ms each; the chunk files are literally the JSON lines
   (VERIFIED probe).
-- **Own handle and lock**: a `LogStore` opens `store.zarr/logs` with its own lock and
-  worker thread, so appends never wait behind the sample writer or a rollup rebuild
+- **Own handle and lock**: a `LogStore` opens `store.zarr/logs` with its own thread lock
+  and worker thread, so appends never wait behind the sample writer or a rollup rebuild
   (which hold the `ZarrStore` RLock for hundreds of ms).
-- **Identity and copies**: the store id (`s-` + 10 base36; a hub `h-`) is minted with
-  `logs/`. When the install id in the settings differs from the store's, the store was
-  copied: a new store id is minted and the old log becomes a replica. A hub refusal for a
-  diverged chain does the same and says so once. Two stores never write different lines
-  under one writer name.
+- **One process per data root**: the app holds an OS-level exclusive lock on
+  `<data root>/ferrodac.lock` (QLockFile; `fcntl`/`msvcrt` in the CLI) for its lifetime.
+  A second start says "ferroDAC is already running" and exits; `ferrodac --migrate`
+  refuses while the lock is held; a dry run opens stores read-only. The lock also guards
+  the `tags.json`/`samples.json` dual-writes. VERIFIED: nothing locks the data root today
+  (grep: only git's `index.lock`, `projectgit.py:221`, and serial-port `flock`), so two
+  processes could write two different lines under one writer name.
+- **Identity, copies and forks**: the store id (`s-` + 10 base36; a hub `h-`) is minted
+  with `logs/`. Outside the store the bench keeps a **high-water mark**
+  `{store_id, n, tail_hash}` per own log (`<data root>/state/own-logs.json`, updated after
+  each commit). At open, a different install id (a copied store), or an own log shorter
+  than its mark or with another tail hash (a restored backup), **rotates the writer
+  before the first append**: a new store id, and the old log becomes a replica. Without a
+  mark (first run, file lost) the bench asks the hub (`GetLogState`) before its first
+  append. Events written after a fork are re-emitted under the new writer with fresh ids
+  (their `base` mapped), so nothing typed offline is lost. Each bench keeps the list of
+  all its writer ids, so "own edit" (§23.2.8) and "my campaign" (§23.7) survive a
+  rotation. One writer name therefore never holds two different lines at one row.
 - Rejected: the attrs change-log (O(n); one torn file loses the log); a vlen-utf8 string
   array (not core Zarr v3; chunks are not plain text); loose JSONL files inside the store
   (zarr warns on every listing; outside the hierarchy); keeping `tags.json` (no history;
@@ -2780,8 +2824,10 @@ store.zarr/                     (bench: <Documents>/ferroDAC/store.zarr; hub: /d
 VERIFIED). It explains: what Zarr is; that `%2F` folders are channels, with `t`/`v`
 float64 little-endian zstd chunks of which **only the first `n` rows are valid**; how to
 read a log (read `nbytes`, concatenate `body/c/0`, `c/1`, … in numeric order, keep
-`nbytes` bytes, split lines); how to fold a tag by hand; that `devices/`, `cache/`, `off`
-and the `r1_…` pyramids are legacy or rebuildable; and a 25-line standard-library reader.
+`nbytes` bytes, split lines); the fold of each of the four streams in plain words (tags
+and samples by hand; campaign runs and facts as rules); the `op.<id>.state` code legend
+(§23.6.6); that `devices/`, `off` and the `r1_…` pyramids are legacy or rebuildable; and a
+25-line standard-library reader for tags and samples.
 
 #### 23.1.7 Replication
 
@@ -2792,13 +2838,13 @@ and the `r1_…` pyramids are legacy or rebuildable; and a 25-line standard-libr
 message LogKey   { string stream = 1; string writer = 2; }
 message LogLen   { LogKey key = 1; int64 n = 2; string tail_hash = 3; }
 message LogStateRequest { string token = 1; }
-message LogState { repeated LogLen logs = 1; bool durable = 2; double hub_time = 3; }
+message LogState { repeated LogLen logs = 1; bool durable = 2; double hub_time = 3; string lab_id = 4; }
 message LogAppend { string token = 1; LogKey key = 2; int64 start = 3; string prev_hash = 4;
                     repeated string lines = 5; map<string, string> writer_info = 6; }
-message LogAck   { int64 n = 1; string tail_hash = 2; double hub_time = 3; }
+message LogAck   { int64 n = 1; string tail_hash = 2; double hub_time = 3; string lab_id = 4; }
 message WatchLogsRequest { string token = 1; repeated LogLen have = 2; repeated string streams = 3; }
 message LogBatch { LogKey key = 1; int64 start = 2; repeated string lines = 3; string tail_hash = 4;
-                   double hub_time = 5; bool caught_up = 6; }
+                   double hub_time = 5; bool caught_up = 6; string prev_hash = 7; }
 service Store {  // … existing RPCs …
   rpc GetLogState(LogStateRequest) returns (LogState);
   rpc AppendLog(LogAppend) returns (LogAck);
@@ -2812,19 +2858,28 @@ service Store {  // … existing RPCs …
   `start` equals its `n` and `prev_hash` its tail hash; otherwise `ABORTED "holds N"`
   (retry from N) or `FAILED_PRECONDITION "diverged"` (rotate the writer). The ack's `n`
   must equal `start + len`.
-- **Replica refill**: a client may push a replica it holds when the hub is behind (after
-  a hub wipe, or when the original bench is gone). The hash chain proves the bytes. The
+- **One lab.** A client records the hub's `lab_id` in the `logs/` attrs at its first
+  connect. It pushes replicas only to a hub with that lab id; its own logs go to a hub of
+  another lab only after an explicit confirmation ("This hub belongs to another lab.
+  Share this PC's tags and samples there?"). It asks once before refilling a hub whose
+  lab id it has not seen (one that minted a new id after a wipe). Otherwise a dev bench on
+  a test hub would refill it with the whole lab, and the test events would come back
+  into the lab's append-only logs for good (or leak to a customer's hub).
+- **Replica refill**: a client may push a replica it holds to a hub of its lab when the
+  hub is behind (after a hub wipe, or when the original bench is gone). The hash chain proves the bytes. The
   lab's events survive the loss of the hub or of any one bench (security caveat: Q-L7).
 - **Watch**: `have` = the cursors of every log held. The hub registers the watcher, sends
-  everything beyond the cursors, sends `caught_up`, then relays. The client appends a
-  batch only at its own `n` (smaller: a duplicate, skipped; larger: a gap, resubscribe).
+  everything beyond the cursors, sends `caught_up`, then relays. The client checks the
+  batch's `prev_hash` and appends only at its own `n` (smaller: a duplicate, skipped once
+  the overlap is byte-equal; larger: a gap, resubscribe; a hash mismatch: that replica
+  stops and is re-fetched into a quarantine copy).
   A slow client's overflow ends the stream and it resubscribes **from its offsets**.
   Nothing is resent in bulk (today every connect resends everything).
 - **Clock**: every ack and batch carries `hub_time`. The client keeps an offset estimate,
   writes it as `skew`, and shows `this PC's clock is 3 min behind the hub` above 30 s.
 - **Latency** (INFERRED): commit 1-5 ms + 50 ms window + network + hub commit + fan-out:
   typically under 150 ms on a LAN and under 1 s over a WAN, also during a sample
-  backfill (own worker, own channel).
+  backfill (own worker and channel on the client, own executor on the hub, §23.1.8).
 - Rejected: (a) keep the live push on `Tags`/`Samples` and replicate the logs
   separately (one datum on two channels: the defect the sync study lists); (b) the
   sample sync as it stands (upload only, 5 s, agent role only, alarms queued behind a week
@@ -2836,75 +2891,118 @@ service Store {  // … existing RPCs …
 | 1.4 hub (`UNIMPLEMENTED`) | compatibility mode (§23.1.8); a one-time chip "upgrade the hub"; campaign windows and facts stay local |
 | Hub store missing (`durable=false`) | the hub relays and keeps logs in RAM; a chip; the benches refill it after a restart |
 | Hub wiped | it reports `n=0`; benches push their own logs and refill replicas; nothing is lost while any replica exists |
-| Own log truncated locally (disk repair) | the client downloads its own tail back from the hub |
-| Divergent chain | rotate the writer, reported once |
-| Disk full or append failure | the event stays in the fold as *unsaved*; status `Tag NOT saved, see the log`; retried (lost on a crash before the retry, as today) |
-| Torn tail after a power loss | truncated at open; re-fetched where it exists |
+| Own log damaged, shorter than its high-water mark, or diverged from the hub | the writer rotates before the next append; the old log becomes a replica, repaired from the hub; events written after the fork are re-emitted (§23.1.6); reported once |
+| A replica's chain breaks | that replica stops and is re-fetched into a quarantine copy; an integrity error on the chip |
+| Disk full or append failure | the event keeps its reserved row and stays in the fold as *unsaved*; status `Tag NOT saved, see the log`; retried with the same bytes at the same row (lost on a crash before the retry, as today). Logs keep writing below the sample writer's 2 GB floor (`store/retention.py:28-32`), down to a hard floor of 100 MB |
+| Power loss mid-append | rows past the committed `n` are invisible; nothing to repair |
+| A hub of another lab | replicas are never pushed; own logs only after a confirmation |
 | Oversize or invalid line | refused before append; the hub answers `INVALID_ARGUMENT` |
 
 #### 23.1.8 The hub, and the legacy bridge
 
 - **Storage**: `hub.zarr/logs/` with the same `LogStore` code (the hub image already
-  contains the `ferrodac` store engine). Its own log holds derived events only (imports
-  of its tables, bridge writes, renders). In memory: cursors, watchers, and folds of
-  `tags`/`samples` for the bridge. Nothing it could not rebuild from the logs.
-- **AppendLog** runs in the store executor (like `PushChunk`, `service.py:520-563`):
-  check offset and hash; validate the **envelope only**, so the hub never refuses future
-  content (stream name `^[a-z][a-z0-9-]{0,31}$`, at most 64 streams; a safe writer id;
-  each line one JSON object of at most 64 KiB with an integer `v`; `writer` equals the
-  key's writer; id `<writer>.<start+i>` or `x-…`); commit with fsync; ack; fan out
-  afterwards on the event loop.
+  contains the `ferrodac` store engine). Its own log, a fresh `h-` writer per process
+  start, holds derived events only (imports of its tables, bridge writes). In memory:
+  cursors, watchers, and folds of `tags`/`samples` for the bridge. Nothing it could not
+  rebuild from the logs.
+- **AppendLog** runs on the LogHub's **own single-thread executor**, not the default
+  pool that `Query`, `ReadRaw`, `GetCoverage` and `PushChunk` share behind the
+  `ZarrStore` lock (`service.py:517-640`), where an alarm could wait seconds behind a
+  backfill. It checks offset and hash; validates the **envelope only**, so the hub never
+  refuses future content (stream name `^[a-z][a-z0-9-]{0,31}$`, at most 64 streams; a
+  safe writer id; each line one JSON object of at most 64 KiB with an integer `v`;
+  `writer` equals the key's writer; id `<writer>.<stream>.<start+i>` or `x-…`); commits
+  with fsync; fans out to watchers under a per-log asyncio lock; then acks. Relay order
+  therefore equals offset order.
 - `ListSources` and the store sweeps skip `logs/`.
 - Store-less hub (`HUB_STORE_OPTIONAL=1`, `server/hub/main.py:42-60`): logs in RAM,
   `durable=false`, a chip (Q-L8).
-- Backup: the hub backup mirror (`backup.py`) copies `hub.zarr/logs` daily (hub-only).
-- **Legacy bridge** (`core/legacybridge.py`, Qt-free; used by the hub, and by a new
-  client on an old hub). Derived events use content-hash ids, so two converters agree.
-  - **L1**, a 1.4 `PublishTag`/`PublishSample` on a record no new client has edited:
-    today's `accepts()` applies, then a derived `legacy` event
-    `{legacy_version, record}` is written (the highest legacy version wins; equal
-    versions with different content are a conflict). **Creates are always accepted, so
-    1.4 alarms flow.**
-  - **L2**, on a record a new client has edited: **refused** (`ok=false, "this tag was
-    edited with a newer ferroDAC; upgrade to change it"`) and re-rendered, so the 1.4
-    copy snaps back. Visible on 1.4.x (it reads acks); undone on 1.4.0 (Q-L2).
-  - **L3**: the first native edit of a legacy-only record names the highest legacy event
-    in its `base`.
-  - **Render**: when a record's fold changes through native events, the hub publishes it
-    into its `JsonRecordTable` at `version + 1` (1.4 watchers get `UPDATED`) and logs a
-    derived `render` event. Fields absent from the 1.4 wire (`run_dir`, `immutable`) are
-    not rendered. A conflict renders the displayed winner.
-  - **Compatibility mode** (new client, old hub): `RecordSync` as today, acks read;
-    incoming legacy records become derived events; native changes are rendered with
-    legacy versions. L2 cannot be enforced there, so 1.4 edits of native records become
-    conflicts in the dialog.
-  - Optional, default off: the hub renders campaign runs as fixed SYSTEM-origin region
-    tags of kind `campaign` for 1.4 benches (Q-L11).
-  - **Not yet verified**: L1-L3 and the render comparison need their own reference model
-    before any code.
+- **Backup**: per (stream, writer) an append-only JSON-lines file in the hub's backup
+  folder; each run appends the committed lines beyond the file's length after checking
+  the chain, and never deletes or shrinks. Not the project mirror: it compares size and
+  whole-second mtime and deletes vanished files (`server/hub/backup.py:235-286`), and a
+  log's tail chunk keeps its size across appends, so it would copy torn logs (reviewer
+  probe, zarr 3.2.1).
+- **Lab identity**: `lab_id` comes from the hub's deployment config (env
+  `FERRODAC_LAB_ID`), so it survives a `/data` wipe; a hub without one mints it into
+  `/data` and warns (§23.1.7).
+
+**Legacy bridge** (`core/legacybridge.py`, Qt-free; used by the hub, and by a new client
+on an old hub).
+
+- **Legacy normal form.** A 1.4 copy of a record differs from its owner's copy by
+  construction: the wire drops `run_dir` and `immutable` and stringifies payload and
+  sample field values (`net/convert.py:261-296`; VERIFIED by a reviewer's round-trip
+  probe; the dev machine has 15 tags with `immutable`, 8 with `run_dir`). Legacy content
+  is therefore compared and hashed only in the wire projection,
+  `marker_to_dict(tag_from_proto(tag_to_proto(m)))`, on the bench and on the hub alike.
+  Fields the wire does not carry are *not stated*: they never conflict and are never
+  written as null. The bench that holds them imports them as its own derived event that
+  sets only those fields (and the typed payload), with base = the legacy event.
+- **Field diffs, not whole records.** The bridge diffs each 1.4 record against the
+  table's previous record and writes a derived `legacy` event with only the changed
+  fields, base = the bridge fold's heads for those fields; list changes become set
+  add/remove events; a create for a known id is an edit. The client adapters do the same
+  for every whole-record mutation (`upsert_local`, procedure re-emits, the recording
+  finalize: `core/markers.py:230-247`, `ui/procedures_host.py:1207-1224`,
+  `core/recording.py:63-109`). Otherwise a 1.4 comment edit would conflict with a native
+  label edit on a field nobody changed twice.
+- **L1**, a 1.4 `PublishTag`/`PublishSample`, or a live `DeleteTag`/`DeleteSample` (the
+  hub mints the tombstone's version, `server/hub/records.py:289-299`), on a record no new
+  client has edited: today's `accepts()` applies, then the diff event is written (the
+  highest legacy version wins; equal versions with different normal-form content are a
+  conflict). **Creates are always accepted, so 1.4 alarms flow.**
+- **L2**, on a record a new client has edited: **refused** (`ok=false, "this tag was
+  edited with a newer ferroDAC; upgrade to change it"`) and re-rendered, so the 1.4 copy
+  snaps back. The refused value is kept as a derived event that offers it as a conflict
+  alternative on new benches, so not even a 1.4.0 edit (which ignores the ack) is lost.
+- **L3**: the first native edit of a legacy-only record names the highest legacy event
+  in its `base`.
+- **Render** (bookkeeping, not an event): when a record's fold changes through native
+  events, the hub writes it into its `JsonRecordTable` (1.4 watchers get `UPDATED`). The
+  render version is a function of the fold, the highest legacy version + the number of
+  native events of the record, so the hub and a bench's dual-write (§23.1.9) give one
+  state one version, also across a rollback. Fields absent from the 1.4 wire are not
+  rendered; a conflict renders the displayed winner.
+- **After a hub wipe** legacy publishes are answered `ok=false "hub is rebuilding"` until
+  the benches have refilled it; 1.4 re-pushes its whole catalog at every connect
+  (`ui/hubclient.py:296-300`), so nothing is lost and nothing is imported as a whole
+  record over newer native edits.
+- **After E1** every legacy publish is answered `ok=false "this hub needs ferroDAC R2 or
+  newer"` and the agent id is logged: nothing lands silently in a frozen table.
+- **Compatibility mode** (new client, old hub): `RecordSync` as today, acks read;
+  incoming legacy records become derived events in the normal form; native changes are
+  rendered with the render version. L2 cannot be enforced there, so 1.4 edits of native
+  records become conflicts in the dialog.
+- Optional, default off: the hub renders campaign runs as fixed SYSTEM-origin region tags
+  of kind `campaign` for 1.4 benches (Q-L11).
+- **Not yet verified**: L1-L3, the normal form and the render rule need their own
+  reference model (recording, alarm and delete cases included) before any code.
 
 #### 23.1.9 In-memory indexes, threading, today's APIs
 
 | Index | Serves |
 |---|---|
-| tags: `by_id`, `by_time` (bisect `[t0 − longest region, t1]`), `by_ref` (`project:`, `sample:`, `campaign:`, `procedure:`, `system:`, `operation:`), group counts, conflicts | charts, the Events dock, lenses, stamping |
+| tags: `by_id`, `by_time` (closed regions in an interval index; open regions, `t_end` None, in a small separate set), `by_ref` (`project:`, `sample:`, `campaign:`, `procedure:`, `system:`, `operation:`), group counts, conflicts | charts, the Events dock, lenses, stamping |
 | samples: `by_id`, `children` | navigator, chooser, lineage |
-| campaigns: sorted disjoint runs per campaign group; join intervals per bench; `campaign_at(t, bench)` | campaign bar, bands, stamping, export defaults |
+| campaigns: sorted disjoint runs per campaign group; join intervals per writer; `campaign_at(t, writer)` | campaign bar, bands, stamping, export defaults |
 | facts: per `(device, field)` sorted arrays plus fixes; reverse `value → (device, interval)` for serials and certificates | names and units at T, σ, exports, "where was serial 5678 used" |
 | replication: per log `(n_local, n_hub_acked, tail_hash)` | the chip, upload, watch cursors |
 
 - The fold is owned by the GUI thread (single owner, §21.1); folding one event costs
-  microseconds. I/O runs on the `LogStore` worker and the `LogSync` thread. Batches
-  arrive as queued signals, are applied at most 2 000 events per event-loop turn, and are
-  announced once through the coalesced `_notify` (`core/markers.py:73-85`). A cold start
-  folds on a worker and hands over before the views attach.
+  microseconds. I/O runs on the `LogStore` worker and the `LogSync` thread. A cold start
+  **and every catch-up before `caught_up`** (a laptop back after a week, a new bench)
+  fold on a worker and swap the folded state in once. After `caught_up` the GUI thread
+  applies only live deltas, announced once per turn through the coalesced `_notify`
+  (`core/markers.py:73-85`, whose per-change fan-out caused the 20-75 s stalls).
 - `MarkerModel` and `SampleStore` keep their APIs and signals, so their many UI call
-  sites stay; their mutators emit events instead of mutating. `Marker.version` becomes
-  the legacy render version.
+  sites stay; their mutators emit field-diff events (§23.1.8) instead of mutating.
+  `Marker.version` becomes the render version.
 - **Dual-write while 1.4 benches exist (until R5)**: the tag and sample folds are
-  rendered into `tags.json`/`samples.json` in the 1.4 format (the existing 1 s
-  debounce), and facts are also written to the `devices/<id>` attrs. A rollback to 1.4
-  finds current files, offline too.
+  rendered into `tags.json`/`samples.json` in the 1.4 format with the render version
+  (the existing 1 s debounce), local-only tags and the entries 1.4 could not parse
+  included (§23.8.3 B2), and facts are also written to the `devices/<id>` attrs. A
+  rollback to R0 finds the same file content, offline too.
 
 #### 23.1.10 Exports and imports
 
@@ -2914,10 +3012,11 @@ service Store {  // … existing RPCs …
   intersecting campaigns, and the facts of the exported devices with `t ≤ t1`. New
   `provenance.csv` (for people): per channel the name, wiring, unit, σ model, binding and
   certificate (path, sha256) in force at `t0`, and every change inside the window; `null`
-  for unknown. `tags.csv` stays (the folded view).
+  for unknown. `tags.csv` stays (the folded view). New `campaigns.csv`: the folded runs
+  of the intersecting campaigns with their labels in effect.
 - **Store slice** (`data.zarr` in the backup zip, §8.3): `logs/<stream>/e-<export id>/`
   with the selected lines verbatim, a fresh hash chain and `role: "export"`, plus the
-  store README. A customer export carries only that campaign's events.
+  `campaign.json` of each included campaign and the store README. A customer export carries only that campaign's events.
 - **Import = mount, never merge** (§8.3): mounted logs fold together with the local ones
   (a union by event id, so a re-import adds nothing); they are read-only, never uploaded,
   never raise a dialog, and are badged *imported*.
@@ -2975,7 +3074,8 @@ the layouts change (below).
 
 ```
 <Lab>/
-  README.md                 plain-language guide to every folder and file format
+  README.md                 the Lab's own document (people write it)
+  FORMAT.md                 app-owned guide to every folder and file format (regenerable)
   lab.json                  {"format":"ferrodac.lab/1","id":"ferrodac-lab","name":…,"min_client":…}
   project.json              compat stub so 1.4 benches see a valid project; never read by new clients
   instruments/
@@ -3006,7 +3106,7 @@ lowercase (Windows and macOS ignore case), at most 80 characters, and never chan
   provisioning is the existing path (`server/hub/gitea.py:102-118`), and the credential
   comes from `GetGitCredential`.
 - The bench clones into `<Documents>/ferroDAC/lab/<host+org key>/`. An empty remote gets a
-  deterministic first commit (`README.md`, `lab.json`, the compat stub), so two benches
+  deterministic first commit (`FORMAT.md`, `README.md`, `lab.json`, the compat stub), so two benches
   racing produce identical files; unrelated histories merge as today
   (`projectgit.py:596`).
 - No hub, or a hub without Gitea: a local Lab at `lab/local/`, with the chip `Lab not
@@ -3021,24 +3121,37 @@ lowercase (Windows and macOS ignore case), at most 80 characters, and never chan
 
 **The hub project record becomes an index entry** (ARCHITECTURAL: data model; no hub
 code change):
-- New clients apply only `id`, `name`, `description`, `git_remote` and `deleted` (plus
-  the envelope `version`, `origin_id`, `created`). `name` and `description` are defined
-  in `project.json` (git); after a sync that changes them, the bench republishes the
-  index at version + 1 (two benches doing it at once publish the same value).
-- **Content stays write-only during the rollout**: `sources`, `windows`, `layouts` and
-  `span_t0/t1` are filled from the files at publish time and never applied. Reason
-  (VERIFIED): a 1.4 bench applying a thin record deletes every layout file it lacks
-  (`projects.py:653-661`), and its git sync would push the deletion to everyone.
-- Publish only on create, rename or description, share, delete, and the optional
-  doorbell (§23.2.5). The bump-publish from autosave, app close and the other call sites
-  goes.
+- New clients apply only `id`, `git_remote` and `deleted` (plus the envelope `version`,
+  `origin_id`, `created`), and use `name`/`description` only to list projects not yet
+  cloned. For a cloned project the index is a **mirror derived from the merged
+  `project.json`**, never applied into it, so git's merge is the only story of a rename.
+- **The content mirror is mandatory until HP.** 1.4.0 and R0 benches re-apply a record
+  whose version is not *lower* than theirs, an equal version included, on every snapshot
+  (`projects.py:830`; unchanged on all three R0 branches), overwrite layout files from it
+  and delete those it lacks (`:653-661`); their git sync then commits and pushes the
+  result (`projectgit.py:367`). A new bench that stopped publishing content would see its
+  git-only edit (a chart title) reverted by the next legacy reconnect, with no conflict.
+  So after every push that changes `layouts/*`, `project.json` or `sources.json`, a new
+  bench republishes the record at max(seen) + 1 with content from the merged tree; for
+  paths it has not changed since the last record it received, it copies that record's
+  content verbatim, so it never publishes content older than the record. This publish is
+  also the doorbell: peers fetch at once (1-3 s).
+- Otherwise it publishes only on create, share and delete; autosave, app close and the
+  other bump-publish call sites stop. A refused publish (`stale/duplicate`, e.g. against
+  a 1.4 autosave bump, `server/hub/core.py:706-709`) is re-derived and republished at the
+  hub's version + 1, without a "superseded" message.
+- R0 removes the revert at its source (§23.8.2): it never re-applies a record whose
+  version equals the one this machine last applied (kept per machine, not in the tracked
+  `project.json`), and never deletes a layout file with commits newer than the record's
+  arrival.
 - The record version moves from the tracked `project.json` into the per-clone
   `.git/ferrodac/sync.json` (this ends the "Synced with hub" commit churn); the `version`
   key left in `project.json` is typed *derived/ignore*.
 - A per-machine `hub_index.json` lists hub projects offline.
 - Stopping the content mirror needs a hub change first: the hub materialises project
   folders and backups with the same `apply_record` (`core.py:630-644`), so a thin record
-  would empty them (R5).
+  would empty them (HP, R5). From R1b on that mirror is a 1.4-compat artefact, not the
+  backup of shared content: Gitea is (§23.8.2).
 
 #### 23.2.3 The typed three-way merge engine
 
@@ -3063,7 +3176,7 @@ are folded with merge3 itself, as git's recursive strategy does.
 | **order** (in keyed) | a one-sided reorder is taken; both reordered → the newer side; added items follow their predecessor on that side | never | panel order |
 | **window** `{t0,t1}` | each end a value; invariants t0 ≤ t1 and a per-schema no-overlap | invariant breaks | bookmarks, binding intervals, certificate validity |
 | **advisory** | a one-sided change is taken; both → the newer side, silently | never | the panel arrangement |
-| **legacy** | never applied by new clients; the on-disk value is left alone; merged as advisory | never | `devices`, `dock.geometry`, `dock.window` still in shared layouts written by 1.4 benches |
+| **legacy** | never applied by new clients; the on-disk value is left alone; merged as advisory | never | `devices`, `dock.geometry`, `dock.window` and route targets containing `#`, in shared layouts written by 1.4 benches |
 | **derived(rule)** | `max`, `min` or `ignore` | never | `modified` (max), `created` (min), format version (max), the old record `version` (ignore) |
 | **immutable** | must be equal; else the file is kept twice (sibling) and listed | rare | ids, panel `kind` |
 | **unknown key** | value rule; passes through | yes | fields written by a newer version |
@@ -3111,7 +3224,9 @@ other is kept as edited, with a Keep/Delete entry ("deleted by Anna on Apparatni
 only the paths the table marks app-owned. `_conflicts` and `format` are reserved keys in
 every typed file.
 
-**Canonical JSON**: UTF-8, LF, 2-space indent, final newline, non-ASCII kept. Known keys
+**Canonical JSON**: UTF-8, LF, 2-space indent, final newline, non-ASCII escaped as
+`\uXXXX` like 1.4's `json.dump` defaults (`projects.py:206`) until F4, so saves that
+alternate between versions do not flip `°C` and `µ` back and forth. Known keys
 come in the order today's writers already use (so 1.4 and new clients produce the same
 bytes and diffs stay small); unknown keys follow, sorted; maps and sets are sorted;
 keyed lists are in merged order.
@@ -3119,8 +3234,8 @@ keyed lists are in merged order.
 **Cross-file invariants**, checked on the merged tree, deterministic, written into the
 `_conflicts` of every involved file:
 - campaign labels are unique (compared after NFKC, casefold, inner whitespace collapsed,
-  ends trimmed; campaigns with `merged_into` excluded);
-- a hardware id belongs to at most one unit in service;
+  ends trimmed; retired campaigns excluded);
+- a hardware id belongs to at most one unit that is not retired;
 - the binding rows of one track never overlap (§23.5.2);
 - a unit's type exists (a warning in the Lab, not a conflict).
 
@@ -3129,8 +3244,9 @@ merge3(B,B,T) = T and merge3(B,O,B) = O; **symmetry** (the same bytes either way
 `_conflicts` included); no loss (every non-conflicting change kept, every conflicting
 alternative recorded); unknown keys survive a merge and an app write; golden fixtures
 (anonymised copies of the 19 real layouts on the dev machine); two benches against a
-`file://` remote, push race included; a mixed fleet running the real 1.4
-`ProjectRepo.sync`.
+`file://` remote, push race included; a mixed fleet running the real 1.4 and R0
+`ProjectRepo.sync` and `apply_hub_record` through reconnects, asserting that a legacy
+reconnect changes no tracked file.
 
 #### 23.2.4 The classification table
 
@@ -3147,22 +3263,25 @@ per-machine files live under `.git/ferrodac/` or in `working.json`.
 
 | Path | Kind | Schema |
 |---|---|---|
-| `project.json` | typed | `id` immutable; `name`, `description`, `origin_id` value; `created` min; `modified` max; `version` ignore; `git_remote` derived (non-empty wins); `favorites.sources` set; `favorites.windows` keyed(`name`) window; `filters` map; `span` value (frozen 1.2 legacy) |
-| `sources.json` | typed | `sources` keyed(`key`) {`label`, `notes`} |
-| `source_names.json` | typed | `names` map(value); `wiring` map(value), new and additive: the channel-name and wiring *definition* (decision D) |
-| `layouts/*.json` | typed | v2 (§23.4): `panels` keyed(`id`) {`kind` immutable, `title`, `group`, `export_spec` value, `state` atomic}; `processors` keyed {`kind` immutable, `input` value, `state` atomic}; `detectors` keyed, atomic items; `routes` map(set); `default_sink`, `export_default` value; `dock.workspace` advisory; `devices`, `dock.geometry`, `dock.window` legacy |
+| `project.json` | typed | `id` immutable; `name`, `description`, `origin_id` value; `created` min; `modified` max; `version` ignore; `git_remote` derived (non-empty wins); `favorites.sources` set; `favorites.windows` keyed(`name`) window; `filters` map; `span` value (1.2; still read by procedures, §23.7) |
+| `sources.json` | typed | `sources` keyed(`key`); unknown item keys pass through |
+| `source_names.json` | typed | `names` map(value): the channel-name definition (decision D) |
+| `source_wiring.json` | typed | `wiring` map(value), new: one wiring note per channel (decision D). A separate file because 1.4's `set_source_name` rewrites `source_names.json` as `{"names": …}` and deletes it when empty (`projects.py:383-406`) |
+| `layouts/*.json` | typed | v2 (§23.4): `panels` keyed(`id`) {`kind` immutable, `title`, `group`, `export_spec` value, `state` atomic}; `processors` keyed {`kind` immutable, `input` value, `state` atomic}; `detectors` keyed, atomic items; `routes` map(set), targets containing `#` legacy; `default_sink`, `export_default` value; `dock.workspace` advisory (Qt-private, cosmetic); `devices`, `dock.geometry`, `dock.window` legacy |
 | `procedures/instances.json` | typed | `instances` keyed(`id`) {`name`, `template`, `file`, `watch`, `heading`, `doc` value; `params` map; `bindings` map(set)} |
 | `procedures/**` code and templates | code | never auto-merged: both changed → keep both (sibling) and ask; the trust prompt re-asks on the new sha anyway |
 | `README.md`, `docs/**` | document | the room owns the text (§23.3) |
+| `FORMAT.md` | regenerable | app-owned format guide; the highest format version wins; never a room |
 | `reports/procedures/**` | regenerable | the newer commit wins, logged (today's documented exception, kept) |
 | `reports/**`, `media/**`, `papers/**`, anything else | bytes | keep both on a two-sided change |
-| `.gitignore` | managed text | the managed block is regenerated; user lines use git's line merge |
+| `.gitignore` | managed text | the managed block is regenerated; user lines are an ordered set (union, in order of first appearance) |
 
 **Lab repository**
 
 | Path | Kind | Schema |
 |---|---|---|
 | `lab.json` | typed | `format` max; `id` immutable; `name`, `description`, `min_client` value |
+| `FORMAT.md` | regenerable | as in project repos |
 | `project.json`, `sources.json` | legacy compat | never read; the newer side wins silently |
 | every `README.md`; `instruments/units/*/journal.md` | document | room `ferrodac-lab::<relpath>` |
 | `instruments/types/*/spec.json` | typed | §23.2.6 |
@@ -3170,7 +3289,7 @@ per-machine files live under `.git/ferrodac/` or in `working.json`.
 | `instruments/units/*/certificates/*` | bytes, immutable | never edited in place; same name with different bytes → keep both |
 | `*.pdf`, `photos/*`, `campaigns/*/assets/**` | bytes (procedure plots: regenerable) | keep both |
 | `campaigns/*/campaign.json` | typed | §23.7 |
-| `systems/*/system.json` | typed | `label`, `description`, `controller`, `deleted` value; `tracks`, `logic`, `permissives` keyed(`id`); `safe_state` atomic |
+| `systems/*/system.json` | typed | `label`, `description`, `controller`, `retired` value; `tracks`, `logic`, `permissives` keyed(`id`); `safe_state` atomic |
 | `systems/*/operations/*.json` | typed | `label`, `description`, flags value; `requires`, `guards`, `steps`, `on_abort` together **atomic** |
 | `systems/*/bindings.json` | typed | `bindings` keyed(`id`); interval = window; invariant: no overlap per track |
 
@@ -3231,11 +3350,8 @@ reloads layouts or meta, `app.py:955-976`):
 | Lab rows | the instrument catalog, campaign definitions, systems (§23.5-§23.7) |
 | `_conflicts` changes, sibling files | the conflict list |
 
-**Latency**: polling gives 5-15 s (INFERRED). An optional **doorbell** (after a push
-that changed files, the bench bumps the project's index record; peers fetch at once)
-gives 1-3 s with no hub change and no commit churn (the version lives in `sync.json`); a
-refused doorbell is harmless, and during the rollout each doorbell also carries the
-write-only content mirror for 1.4 benches (Q-F8).
+**Latency**: polling gives 5-15 s (INFERRED); the content-mirror publish after a push
+(§23.2.2) doubles as a doorbell, so peers fetch at once (1-3 s).
 
 **Commit identity**: author = the git identity setting (`app.py:4561-4582`), else the
 OS login (`projectgit.py:211-215`); the bench is the trailer (Q-G2).
@@ -3266,9 +3382,15 @@ revert loop.
 
 `accuracy` is the human-stated bound, readable without the app; `uncertainty` is the
 derived 1σ model in `core/uncertainty.py`'s own `to_dict` form (`:153-160`, VERIFIED).
-Range-dependent models (Keithley 6221) go into `ranges` rows. Precedence: the unit's
-override > the type's `spec.json` > the built-in code default
-(`devices/uncertainty_specs.py` stays as the factory default). The first provisioning
+Range-dependent models (Keithley 6221) go into `ranges` rows. **Precedence, applied at
+acquisition** on the acquiring bench: the bound or recognised unit's
+`uncertainty_override` > its type's `spec.json` > the driver's code default
+(`devices/uncertainty_specs.py` stays as the factory default). The result is recorded as
+the `uncertainty:<sid>` fact with `def {repo, path, commit}`, and every reader, by
+channel or by track, uses the fact in effect, as today (`store/uncertainty.py:26-45`,
+`core/sourceid.py:98-111`). Correcting a spec in 2027 therefore never changes a 2026
+export (§20.5); re-evaluating old data with today's models is an explicit, labelled
+export option. The first provisioning
 exports the built-in tables as type folders; the content is deterministic, so benches
 exporting at once write identical files.
 
@@ -3279,16 +3401,23 @@ a connected device as this unit; `certificates` keyed by `file`, validity a wind
 ```json
 {"format": "ferrodac.instrument-unit/1", "id": "lsa31-23-405", "type": "lsa31",
  "serial": "23-405", "manufacturer": "", "model": "LSA31", "asset_tag": "",
- "hardware_ids": ["LSA31:23-405"], "status": "in service",
+ "hardware_ids": ["LSA31:23-405"], "retired": false,
  "certificates": [{"file": "certificates/2026-03-01-dkd-1234.pdf", "number": "DKD 1234",
    "issued": "2026-03-01", "valid_from": "2026-03-01", "valid_until": "2027-03-01",
    "lab": "", "sha256": "…"}],
- "uncertainty_override": null, "notes": ""}
+ "uncertainty_override": null}
 ```
 
-- `journal.md` is the shared device journal: a document with a room. App-written
-  entries ("calibrated", "replaced at track …", imports) are dated blocks written as
-  intents.
+- `journal.md` is the shared device journal: a document with a room, and the one home
+  for notes about the piece (`unit.json` has no notes field). App-written entries
+  ("calibrated", "replaced at track …", imports) are dated blocks written as intents.
+- **Recognised devices**: on connect and on every Lab change, a device whose hardware id
+  is in a unit's `hardware_ids` gets the facts `instrument = <unit id>` and
+  `file:certificate` (the certificate in force, with `valid_until`). Calibration facts
+  come from the Lab from then on, never from the frozen `device_meta.json` (today
+  `_push_device_records` merges it over the descriptor, `ui/app.py:3019-3026`). Exported
+  data thus names its certificate outside systems too; `bound:` stays the mechanism for
+  firmware-less parts behind a channel.
 - Certificates are immutable: a correction is a new file, so a path plus its hash never
   changes meaning.
 - **References from the store** have one shape, `{repo: "lab", path, sha256, commit}`.
@@ -3312,12 +3441,14 @@ cal_cert, asset_tag, notes; `core/devicemeta.py:17-25`; save errors are swallowe
 4. `cal_date`, `cal_due`, `cal_cert` become a certificate row without a file.
 5. `notes` becomes a journal block with id `import:<bench>:<key>` (an idempotent upsert,
    so a re-run adds nothing).
-6. `device_meta.json` is left untouched and read-only; the device-meta dialog edits the
-   Lab from then on; a per-machine flag records that the import is done.
+6. `device_meta.json` is left untouched; the device-meta dialog edits the Lab from then
+   on. A per-machine watermark (the file's hash), not a done flag: if an older version
+   changed the file meanwhile (a rollback), the changed entries become Lab edits or
+   conflict entries at the next start (§23.8.3, re-entry).
 
-`source_names.json` needs no conversion: it already is the project's channel-name
-definition and travels only by git (`projects.py:364-406`). Copying the names *in
-effect* into the store is §23.1.5.
+`source_names.json` needs no conversion: it already is the channel-name definition and
+travels only by git (`projects.py:364-406`); `source_wiring.json` starts empty. Copying
+names and wiring *in effect* into the store is §23.1.5.
 
 #### 23.2.7 Failure visibility, the git probe, MinGit
 
@@ -3327,9 +3458,8 @@ effect* into the store is §23.1.5.
   the bundled git runs.
 - `ProjectSyncService.eligible()` returns a **reason**, which drives the chip.
   `ProjectRepo.sync` never raises (`remote_url()`/`in_conflict()` move inside its
-  `try`). Acks are read: an index publish refused as `stale/duplicate` is compared with
-  the copy on the watch (equal → silent; different → "Your rename of 'Furnace' was
-  superseded by Anna's"); replay continues past a failing record.
+  `try`). Acks are read: a refused index publish is re-derived (§23.2.2); replay
+  continues past a failing record.
 - **MinGit** ships inside the Windows app folder (`packaging/ferrodac.spec`; tens of MB,
   INFERRED; GPLv2 like ferroDAC, notice included). **Unverified risk**: the injected
   credential helper is a shell function (`projectgit.py:172-176`) and MinGit may lack
@@ -3338,6 +3468,12 @@ effect* into the store is §23.1.5.
   Windows box before shipping.
 - **Git becomes mandatory for shared content.** A bench without git sees hub projects as
   index entries only ("needs git to open"), and the chip says how to fix it.
+- **Fleet list** (client-only): agent id → last seen `software_version`, from the device
+  catalog every client already watches (`net/convert.py:118`); viewers without devices
+  show as "unknown". The Sync dialog shows it, and the rollout gates read it (§23.8.4).
+- **One name, two PCs**: the hub silently replaces an agent session with the same id
+  (`server/hub/core.py:306-315`); a bench whose session is replaced repeatedly shows
+  `another PC uses this PC's name (labor1)`.
 
 **The Sync chip** (status bar; silent while all is well; the navigator also shows a
 small per-project mark from `sync.json`):
@@ -3353,6 +3489,8 @@ small per-project mark from `sync.json`):
 | old hub | `This hub is older than this app: campaign windows and device facts are not shared. Upgrade the hub.` |
 | store-less hub | `the hub keeps events only in memory` |
 | clock | `this PC's clock is 3 min behind the hub` |
+| integrity | `log integrity error (writer s-…); see the log` |
+| name clash | `another PC uses this PC's name` |
 
 #### 23.2.8 The conflict dialog (one list for the store and for git)
 
@@ -3387,7 +3525,7 @@ conflict index feed the same list.
 ```
 
 - It opens by itself only on a bench whose own edit is among the alternatives (matched
-  by its writer, commit author or bench trailer), after the first sync or `caught_up`
+  by any of its writer ids, its commit author or bench trailer), after the first sync or `caught_up`
   that follows a connect, at most once per session per conflict. Other benches see the
   chip count (Q-G1). Offline it never opens. Mounted imports never raise it.
 - A choice is an intent: in git it writes the chosen value, deletes the entry, commits
@@ -3428,6 +3566,12 @@ conflict index feed the same list.
   equals the last materialised text → only the file changed, push it into the room as an
   edit. Both changed → the room stays in force, the local text becomes a sibling and a
   dialog entry. No hub change and no Python Yjs: the logic sits in the JS and the bridge.
+- **First join after the upgrade** (no `docs.json` entry yet; a cold room replays a
+  persisted `.ycrdt` baseline that can be weeks older than the file,
+  `server/hub/core.py:852-860`): room text = file → record the sha; the room text equals
+  a committed version in the file's history → the room is older, push the file into it;
+  the file is unchanged since HEAD and the room text is not in its history → take the
+  room; otherwise → a sibling. The dry run lists the documents that would get one.
 - **App-written blocks** (procedure results, journal imports, "replaced at track …") are
   intents: an upsert of a block by its id (`procedures/docsection.py:238`) on the latest
   text, through the room when it is live on this bench, otherwise as a read-modify-write
@@ -3447,14 +3591,23 @@ Never synced; classified explicitly in the table (§23.2.4).
 | `<project>/working.json` v2 (already ignored by every version, `projectgit.py:115`) | per layout: devices and options, window geometry and the outer dock state, routes into device sinks; the active-layout pointer |
 | `<project>/procedures/local.json` | enable switches and the run log (unchanged) |
 | `.git/info/attributes` | generated from the table, per clone |
-| `.git/ferrodac/sync.json` | index version, last synced commit, last result and reason, unpushed changes, migrations done |
+| `.git/ferrodac/sync.json` | index version, last synced commit, last result and reason, unpushed changes, migration watermarks |
 | `.git/ferrodac/docs.json`, `conflicts.json` (a rebuildable cache), `backup/` | §23.3, the chip, migration bundles |
 | `<Documents>/ferroDAC/hub_index.json` | hub projects listed offline |
-| `<data root>/cache/fold-<stream>.json` | the log checkpoint (deletable) |
-| `<config>/systems/journal/<system>.jsonl`, `<config>/systems/approved.json`, setting `control/accept_remote_system_requests` (default off) | §23.6 |
-| settings: install id; "your name" | §23.1.6, Q-G2 |
+| `<data root>/rebuildable/fold-<stream>.json` | the log checkpoint (deletable) |
+| `<data root>/state/own-logs.json`, `<data root>/ferrodac.lock` | own-log high-water marks (never delete), the process lock (§23.1.6) |
+| `<config>/systems/recovery/<system>.jsonl`, `<config>/systems/approved.json` | §23.6 |
+| settings: install id (with the OS machine id it was minted on); "your name" | §23.0.1, §23.1.6, Q-G2 |
 | QSettings, `registry.json`, secrets, `connectors.json`, `tag_view.json`, timeline state, extensions | unchanged |
-| `~/.config/ferroDAC/device_meta.json` | legacy, read-only after the import |
+| `~/.config/ferroDAC/device_meta.json` | legacy; read after the import only for re-entry |
+
+**The data root README.** The app maintains `<data root>/README.md`: every folder and
+file, its home and tier, and whether it may be deleted. `rebuildable/` may.
+`hub_cache/<id>/` is the working copy of a hub project and **holds unshared work** (the
+UI says so too); after E1, `tags.json` and `samples.json` are "frozen on <date>; the
+catalog is `store.zarr/logs/tags`". VERIFIED: the root already mixes `hub_cache/<uuid4>`,
+`projects/`, `store.zarr`, `tags.json(.bak)`, `samples.json`, `tag_view.json`,
+`projects.json`, library and video, with no guide.
 
 **The layout split** (ARCHITECTURAL: storage format).
 
@@ -3482,21 +3635,29 @@ layout, so a downgraded 1.4 install still restores:
 
 - **Shared**: panels (title, kind, group, state, export spec), processors, detectors,
   chart routes (targets that are panel ids), `default_sink` (a chart panel id,
-  `workspace.py:400`), `export_default`, and the panel arrangement (advisory).
+  `workspace.py:400`), `export_default`, and the panel arrangement (advisory;
+  `dock.workspace` is Qt's private `saveState()` blob, cosmetic and safe to delete, as
+  `FORMAT.md` says: panels, routes and states define the layout).
   **Per machine**: the device list and options, window geometry and outer dock state,
-  routes into device sinks (a target containing `#`), the active layout. Procedure sinks
-  already stay out of layouts (`workspace.py:1037-1040`).
-- **Every project gets a bound shared layout**: content that exists only in
-  `working.json` becomes `layouts/Main.json`, but only after a successful fetch shows the
-  remote has no layouts; otherwise `layouts/<bench name>.json`. Two benches therefore
-  never add/add one layout file with unrelated panels.
+  routes into device sinks (a target containing `#`, `workspace.py:1238, 1383`), the
+  active layout. New benches read sink routes only from `working.json`; those 1.4 benches
+  keep writing into shared files are `legacy` until F4 (1 of 23 shared layouts on the dev
+  machine has one, reviewer count). Procedure sinks already stay out of layouts
+  (`workspace.py:1037-1040`).
+- **A bound shared layout** is offered in the F2 preview (default: keep the working
+  session per machine). If accepted, content that exists only in `working.json` becomes
+  `layouts/Main.json`, but only after a successful fetch shows the remote has no layouts;
+  otherwise `layouts/<bench name>.json`. Two benches therefore never add/add one layout
+  file with unrelated panels.
 - **Unique panel ids** for new panels: `<kind>-<8 chars>`, the random part starting with
   a letter (`chart-r3f9x2a1`). Existing ids are kept (processor ids feed source keys);
   display titles still count ("Chart 3"). 1.4 imports such ids: `_bump_counter` ignores
   non-numeric tails (`workspace.py:674-678`, VERIFIED); an all-digit tail would have
   pushed the counter, hence the leading letter.
-- `devices`, `dock.geometry` and `dock.window` written into shared files by 1.4 benches
-  are `legacy`: neither applied nor removed until the fleet flag (§23.8).
+- `devices`, `dock.geometry`, `dock.window` and `#` route targets written into shared
+  files by 1.4 benches are `legacy`: neither applied nor removed until the fleet flag
+  (§23.8). A file 1.4 saved back as version 1 is read with the same schema; `version` is
+  derived max, so the next new save writes 2.
 - **Behaviour change** (sign-off needed, Q-F2): opening a colleague's layout no longer
   adopts their devices (`registry.adopt`) or their window geometry.
 
@@ -3525,13 +3686,13 @@ ACQUISITION CHANNEL ───────┘                              (serie
 ```
 
 Track ids are slugs, unique within their system and never renamed (rename the label).
-A system or track is retired (`"deleted": true` / `"retired": true`), never deleted,
+A system or track is retired (`"retired": true`), never deleted,
 once data or bindings refer to it.
 
 #### 23.5.2 `bindings.json`
 
 ```json
-{"schema": "ferrodac.bindings/1",
+{"format": "ferrodac.bindings/1",
  "bindings": [
   {"id": "b-7qx2m", "track": "gauge1",
    "from": "2026-03-01T09:00:00Z", "to": "2026-11-20T14:30:00Z",
@@ -3584,8 +3745,9 @@ once data or bindings refer to it.
 - **Device moved hint**: a device appears on another bench under a new uuid, and one of
   its hardware ids belongs to a unit bound through the old uuid → the binding editor
   offers "re-bind from now". Never automatic.
-- Past rows are edited in a table view. Edits of actuator rows are refused while an
-  operation holds the actuator, and need approval on the controller bench (§23.6.8).
+- Past rows are edited in a table view. In a system with a controller, every row edit
+  (Replace sensor included) is refused while an operation runs and needs approval on the
+  controller bench (§23.6.8).
 
 #### 23.5.4 Reverse lookups and certificate validity
 
@@ -3620,9 +3782,9 @@ A gap or an expired span is flagged. Control verb `instrument.usage {unit|type|c
   quantity and unit → a pin; a unit or quantity change → a hue change (§7.4's hue rule).
 - `coverage` = ⋃ (coverage(channel_i) ∩ [from_i, to_i)). `provenance(track, t0, t1)`
   returns the rows with their certificate coverage, for exports and tooltips.
-- **σ per segment**: the unit's certificate model, else the type's `spec.json` model,
-  else the channel's declared model from the facts (`core/sourceid.py:98-111`). Data
-  without a declared instrument behaves exactly as today.
+- **σ per segment** is the `uncertainty:<sid>` fact in effect when the segment was
+  measured, exactly as for a channel read (§23.2.6), so one sample has one σ whether it
+  is read by channel or by track. Data without a declared instrument behaves as today.
 - **Live**: a `LiveAliasIndex` maps each channel key to the track keys of its open rows.
   ChartFeed's live forward (§22 I-7) and the ControlTap (§23.6.7) use it. A binding
   change triggers §22's "spec changed → reconcile" for the affected curves.
@@ -3632,6 +3794,8 @@ A gap or an expired span is flagged. Control verb `instrument.usage {unit|type|c
 - **Export**: a track's column is named by the track, with a provenance block per
   segment (channel, device label, unit and serial, type, certificate path and sha256,
   Lab commit, and the as-believed mismatch flag of §23.5.6).
+- **Names**: a track series shows the track label, a channel the project's channel name;
+  Rename on a bound channel asks which of the two to change.
 - Procedures and processors routed from a track read the stitched series, so a sensor
   swap no longer breaks them. The hub tier needs nothing new: stitched reads go through
   the per-channel resolver, which includes the hub tier.
@@ -3658,7 +3822,7 @@ bound:<source id> = [{"system", "track", "binding", "unit", "type",
 - History from before the upgrade has no `bound:` record; an export says "binding
   declared after measurement" instead of inventing one.
 - Decision D, the same way: `name:<sid>` and `wiring:<sid>` are copied from the
-  project's `source_names.json` with `def {repo, path, commit}`.
+  project's `source_names.json` and `source_wiring.json` with `def {repo, path, commit}`.
 
 #### 23.5.7 Reservations the foundation makes now
 
@@ -3668,12 +3832,12 @@ bound:<source id> = [{"system", "track", "binding", "unit", "type",
 | 2 | Merge engine: atomic bodies for operations and safe state; window rows with a per-key no-overlap invariant; unknown fields pass through; the `open_conflicts()` hook so a control file with `_conflicts` is never runnable or approvable |
 | 3 | The series namespace `track:<system>/<track>`; no device id may start with `track:` or `system:`; every key consumer (ChartFeed, export, replay `replay_source_keys`, procedure sinks, curation) receives a resolver object, never `store.Resolver` directly |
 | 4 | Tags: origin `system` (already on the wire); kinds `operation`, `operation-step`, `control`, `binding`; ref dimensions `system`, `operation`, `track`, `unit` (only the client-side `REF_DIMS` check changes, `ui/appcontrol.py:210, 361`; `refs` is a repeated string on the wire, `net/convert.py:277, 294`) |
-| 5 | Facts fields `bound:`, `name:`, `wiring:`, `note:`, `project`, `file:<role>`, documented in the store README (which also says that tracks are views and are not stored) |
-| 6 | The write contract: `Origin` on `LaneOp` and on every write API; the `WritePolicy` hook on the lane thread; `WriteOutcome`; `core.errors.WriteRefused`; strict setpoints; `manager.write` never silent |
+| 5 | Facts fields `bound:`, `name:`, `wiring:`, `project`, `instrument`, `file:<role>`, documented in the store README (which also says that tracks are views and are not stored) |
+| 6 | The write contract: `Origin` on `LaneOp` and on every write API; the `WritePolicy` hook in `_write_confirmed` on the lane thread; `WriteOutcome`; `core.errors.WriteRefused`; strict setpoints; the readback declaration; `manager.write` never silent |
 | 7 | The ControlTap at `Engine._ingest`, with monotonic arrival stamps |
-| 8 | System identity `uuid5(NS_FERRODAC_SYSTEM, "system:" + id)`; driver name `system`; instance id prefix `system:`; the controller is a bench id (`ferrodac@<host>`, computed locally, offline too) |
-| 9 | Startup order: the SystemService loads the local Lab definitions and the journal and installs permissives and recovery leases **before** the session restore, routes, `apply_saved_outputs` and the hub agent |
-| 10 | One new step kind per release, gated by `schema`; an unknown step kind makes the operation not runnable, never skipped |
+| 8 | System identity `uuid5(NS_FERRODAC_SYSTEM, "system:" + id)`; driver name `system`; instance id prefix `system:`; the controller is an install id (known locally, offline too), the hostname only its label |
+| 9 | Startup order: the SystemService loads the local Lab definitions and the recovery log and installs permissives and recovery leases **before** the session restore, routes, `apply_saved_outputs` and the hub agent |
+| 10 | One new step kind per release, gated by `format`; an unknown step kind makes the operation not runnable, never skipped |
 
 ### 23.6 Systems and the control plane
 
@@ -3705,7 +3869,8 @@ Sound today:
   `ui/docks.py:605-616`).
 - The operator-prompt channel works, with the hub relay: first responder wins, a
   critical prompt never proceeds by itself, every answer leaves an `answered_by` tag
-  (`core/interaction.py:28-55`, `ui/interactions.py:71-220`, `ui/app.py:1695-1880`).
+  (`core/interaction.py:28-55`, `ui/interactions.py:71-220`, `ui/app.py:1695-1880`). For
+  control questions it is not enough yet (G12).
 
 Missing for a system operation:
 
@@ -3716,23 +3881,27 @@ Missing for a system operation:
 | G3 | **No generic confirmation.** `write_confirmed` defaults to `write` (`base.py:363-371`); only BPG400 and QMS200 verify; the LSC seeds sink state at connect and never updates it (`lsc.py:857-865`); the TPG256A has no readback; setpoints are **clamped**, not refused (`sinkvalue.py:116-121`); a write on a never-connected device caches True | P2: an instrument that ignores the write still returns OK; P3: 50 V against a max of 10 gives 10.0; P1 |
 | G4 | **No safe state and no abort path**; a write already running cannot be cancelled | — |
 | G5 | **No continuous guards and no cross-device interlock**: "interlock" appears nowhere in `ferrodac/` | grep |
-| G6 | **No operation journal**: nothing to recover from after a crash | — |
+| G6 | **No operation recovery log**: nothing to recover from after a crash | — |
 | G7 | **No durable command audit**: no tag for any sink write; sink values never reach the store (`app.py:3010-3043` pushes only σ and unit) | — |
 | G8 | **The hub leg is too weak for step-by-step control**: an Ack means only "accepted" (`net/agent.py:370-376`); the hub waits 10 s (`server/hub/core.py:53`) while a QMS write may take 15+15 s (`devices/qms200.py:110-111`); the agent queue holds 64 and drops the oldest (`server/hub/service.py:57`, `core.py:76-90`), and a dropped command is reported to the viewer as "may still complete"; `CommandRequest` has no operator identity and no retry key (`data_plane.proto:427-437`); auth is allow-all over insecure gRPC (`service.py:6-8`, `net/session.py:125`); the bench runs any viewer's command (`ui/hubclient.py:692-702`) | hub probe |
 | G9 | **Silent paths**: `manager.write` to an inactive device returns None (`manager.py:756-758`); a remote write while disconnected returns silently (`ui/workspace.py:2061-2064`); a local-API `sink.set` to a remote sink returns ok before any Ack (`ui/appcontrol.py:1006-1020`); remote failures show 8 s on the status line | P7 |
 | G10 | **`latest()` depends on the GUI thread**: it updates only when the GUI QTimer drains the bus (`core/engine.py:103-118`, `core/bus.py:216-236`) | — |
 | G11 | **Hardware for the vent example**: the Edwards nEXT driver is read-only by construction (`devices/edwards_next.py:39-41`); Shelly relays are skipped (`devices/shelly_cloud.py:158-160`); valves are reachable only through LSC firmware sinks or a Python device | — |
+| G12 | **Prompt authority and typing**: every prompt is mirrored to the hub and any hub viewer or local-API connector may answer it, first responder wins; hub answers skip the kind check; a response with no value, or a trigger, arrives as True; the LSC maps any truthy answer to "yes". LSC firmware confirms are exposed today | `ui/app.py:1680-1686, 1773-1777`; `ui/appcontrol.py:30-51` (`_coerce_answer`, local API only), `:1720-1735`; `net/agent.py:396-402`; `devices/lsc.py:1081-1082` |
 
 **Verdict.** Build a bench-local, Qt-free operation runner on the sound lane layer, with
 leases, typed outcomes, readback confirmation, live guards, a safe state, a journal and
-audit tags. Never drive steps over the hub: viewers only request start and abort. Keep
-safety interlocks in firmware or hardware. All client-only for v1 (no hub or proto
-change); the hub hardening for G8 is ARCHITECTURAL and comes later with RBAC (§23.9).
+audit tags. Never drive steps over the hub: in v1 viewers watch and abort; start,
+operator answers and recovery happen at the controller bench, which also makes G8 touch
+only the idempotent Abort. Type every prompt answer (R0). Keep safety interlocks in
+firmware or hardware. All client-only for v1 (no hub or proto change); the hub hardening
+for G8 is ARCHITECTURAL and comes in R5 with RBAC, together with remote start (§23.9,
+Q-C3).
 
 #### 23.6.2 What users will see
 
 - **Systems in the navigator.** "Vacuum system A" opens an **overview panel** (also
-  placeable in any layout): the measurement points with live value, age and the
+  placeable in any layout): the tracks with live value, age and the
   instrument behind each ("Chamber pressure 2.3e-7 mbar · PKR 251 s/n 44019876"); valves
   and pumps with their **real** state from the readback (amber when command and readback
   disagree); the operations ("Pump down", "Vent chamber"), each greyed with a one-line
@@ -3743,40 +3912,42 @@ change); the hub hardening for G8 is ARCHITECTURAL and comes later with RBAC (§
   open?"); an **Abort** button that is always visible, and a toolbar "Abort all
   operations" whenever anything runs.
 - **Locked while running.** Clicking the vent valve in the device settings says *"held
-  by Vacuum system A · Vent chamber (step 3/6). Abort to release."* Routes into those
-  outputs pause, and other PCs get the same refusal.
+  by Vacuum system A · Vent chamber (step 3/6). Abort to release."* Routes into that
+  device pause and stay paused until re-armed, and other PCs get the same refusal.
 - **Standing rules.** "The vent valve opens only when the turbo is below 50 Hz" refuses
   that write from **any** path, with the reason.
-- **When something goes wrong** (a valve does not confirm within 5 s, the gauge stops
-  reporting, a device disconnects, someone presses Abort) the operation stops and runs
+- **When something goes wrong** (a valve does not confirm within 5 s or moves without
+  a command, the gauge stops reporting, a device disconnects, someone presses Abort) the operation stops and runs
   the system's **safe state**. The timeline gets tags for start, steps, abort and result,
   with who started it.
 - **After a crash** nothing continues by itself: *"Vent chamber was interrupted at step
   6 'Open vent valve' (outcome unknown) at 14:02"*, with **Run safe state**,
   **Re-check and resume from step 6**, **Release, I will handle it**.
-- **From another PC** you see the same panel and can always **Abort**. **Starting** from
-  another PC needs two switches, both off by default.
+- **From another PC** you see the same panel and can always **Abort**. Starting,
+  answering an operation's questions and recovery happen at the controller PC in v1
+  (Q-C3).
 - **Sensor swaps** keep the curve (§23.5).
 
 #### 23.6.3 Requirements
 
 | # | Requirement |
 |---|---|
-| C1 | An operation executes only on the **controller bench**, the one that owns the system's actuators. Viewers request start or abort; **no step crosses the hub** |
+| C1 | An operation executes only on the **controller bench**, the one that owns the system's actuators. **No step crosses the hub**; in v1 viewers watch and abort, and start, answers and recovery are local |
 | C2 | **At most once**: never re-run by a trigger; a restart never resumes by itself |
 | C3 | **Live**: reads live readings with a staleness bound; independent of the active project, the timeline position, the durable store and the GUI thread |
-| C4 | Start conditions are checked on fresh data at start and before any resume |
-| C5 | Every actuation has a **typed outcome** (applied / not applied / unknown) and is **confirmed** against a readback within a timeout. Unknown → abort, never a retry |
+| C4 | Start conditions are checked on fresh data at start and again once control is acquired; a resume re-checks the mid-run state |
+| C5 | Every actuation has a **typed outcome** (applied / not applied / unknown) and is **confirmed** against a readback within a timeout. Unknown → abort; only compensation toward a safe value is retried |
 | C6 | **Continuous guards** over declared step ranges; a violation or a stale input → abort |
-| C7 | **Exclusive ownership** of the involved sinks; other writers are refused visibly; routes pause |
-| C8 | **Abort** from any surface at any time leads to a defined **safe state**; a write already running is waited for, then compensated |
-| C9 | Operator confirmations go through the existing prompt channel; critical prompts never proceed on their own |
-| C10 | A durable per-machine **journal**; after a crash the run is "interrupted" and the operator decides |
+| C7 | **Exclusive ownership** of the involved devices (leases) and of the states the run relies on (holds); other writers are refused visibly; routes pause until re-armed; an uncommanded change aborts |
+| C8 | **Abort** from any surface at any time leads to a defined **safe state**; a write already running is waited for (bounded), and compensation is retried until confirmed |
+| C9 | Operator confirmations go through the prompt channel, typed, and are answered only at the controller bench in v1; critical prompts never proceed on their own |
+| C10 | A durable per-machine **recovery log**; after a crash the run is "interrupted" and the operator decides |
 | C11 | An **audit trail** as live, shared tags: who, what, when, outcome |
-| C12 | Definitions are readable, versioned in the Lab and checked statically; **changed control definitions need approval on the controller bench** before they run |
+| C12 | Definitions are readable, versioned in the Lab and checked statically; **any change to a controlled system needs approval on the controller bench**; a run uses only the resolved snapshot it started with |
 | C13 | **Standing permissives** on actuators apply to every write path |
 | C14 | Every failure is visible; nothing is dropped silently |
 | C15 | An honest **safety boundary** (§23.6.15) |
+| C16 | The controller PC stays awake while a run or a recovery lease exists |
 
 #### 23.6.4 Architecture
 
@@ -3790,17 +3961,17 @@ change); the hub hardening for G8 is ARCHITECTURAL and comes later with RBAC (§
                                         │    writes manager.write_outcome(origin=operation) ─► DeviceLane ─► driver
                                         │    asks   SystemDevice.ask ─► PendingInteractions ─► hub prompt relay
                                         │    tags   SystemDevice.emit_tag ─► tag log ─► hub
-                                        │    logs   Journal <config>/systems/journal/<id>.jsonl (fsync)
+                                        │    logs   Recovery log <config>/systems/recovery/<id>.jsonl (fsync)
                                         └ SystemDevice (driver "system") ─ catalog · readings ─► hub ─► viewers
- VIEWER PC: overview widget ── Command(request | abort) ──► hub ──► agent ──► SystemDevice._write
+ VIEWER PC: overview widget (read-only) ── Command(abort) ──► hub ──► agent ──► SystemService.abort
 ```
 
 #### 23.6.5 `system.json`
 
 ```json
-{"schema": "ferrodac.system/1", "id": "vacuum-a-k3f9", "label": "Vacuum system A",
- "description": "UHV chamber with load lock, Labor 1", "deleted": false,
- "controller": {"bench": "ferrodac@labor1", "label": "Labor 1 PC"},
+{"format": "ferrodac.system/1", "id": "vacuum-a-k3f9", "label": "Vacuum system A",
+ "description": "UHV chamber with load lock, Labor 1", "retired": false,
+ "controller": {"install": "i-q7m2x8k3", "label": "Labor 1 PC (labor1)"},
  "tracks": [
   {"id": "gauge1", "label": "Chamber pressure", "kind": "measure", "unit": "mbar"},
   {"id": "turbo_speed", "label": "Turbo speed", "kind": "measure", "unit": "Hz"},
@@ -3834,18 +4005,27 @@ change); the hub hardening for G8 is ARCHITECTURAL and comes later with RBAC (§
 #### 23.6.6 The system device
 
 - A `BaseDevice` subclass with driver `system`, created **only on the controller
-  bench** (where `controller.bench` equals this bench's id). It is added through
+  bench** (where `controller.install` equals this bench's install id), and only after
+  the `controller` field is approved there. It is added through
   `manager.add_user_device` (`core/manager.py:592-612`) with a preset uuid
   `uuid5(NS_FERRODAC_SYSTEM, "system:" + id)`; a preset uuid skips registry minting
-  (`:604-607`), so every bench and the hub agree on one id, even after the controller
-  moves. It gets the tag and prompt channels like any device (`:493-503`).
+  (`:604-607`), so every bench and the hub agree on one id. After a controller change the
+  old controller keeps its device and leases until its runs end and it releases them. It
+  gets the tag and prompt channels like any device (`:493-503`).
 
 | It exposes | What | Why |
 |---|---|---|
-| fact sources (stored and uploaded like any device; 1 Hz and on change) | per operation `op.<id>.state` (0 idle, 1 starting, 2 running, 3 paused, 4 aborting, 5 needs recovery), `op.<id>.step` (1-based, 0 = none), `op.<id>.ready` (the controller's verdict on the start conditions); `lease` (0/1) | these are the controller's decisions, not derived from data, so storing them fits §7.5; viewers show the **controller's** verdict, not their own |
-| sinks | `abort` (ACTION, idempotent); `request` (an ENUM with no options, which `coerce_enum` accepts as free text, `sinkvalue.py:127-139`: a small JSON request, §23.6.13) | **no** ACTION sink per operation: a 1.4 generic remote dialog would render it as a button that vents with no confirmation |
+| fact sources (stored and uploaded like any device; 1 Hz and on change) | per operation `op.<id>.state` (0 idle, 1 starting, 2 running, 3 reserved, 4 aborting, 5 needs recovery; the legend is also a fact on the device and in the store README), `op.<id>.step` (1-based, 0 = none), `op.<id>.ready` (the controller's verdict on the start conditions); `lease` (0/1) | these are the controller's decisions, not derived from data, so storing them fits §7.5; viewers show the **controller's** verdict, not their own |
+| sink | `abort` only (ACTION, idempotent, accepted from any origin) | no start sink in v1 (Q-C3); a 1.4 generic dialog renders an ACTION sink as an unconfirmed button (`ui/docks.py:869-872`), acceptable only for abort (Q-C9) |
 | prompts and tags | `ask` / `emit_tag` → the existing inbox, hub relay and tag log | reuse |
 | config widget | the system overview (§23.6.14), not the generic sink form | |
+
+- **The SystemService owns it.** The manager refuses remove, rename and option changes
+  on driver `system` from every origin ("managed by Vacuum system A"); today a hub
+  `remove_device` or a local-API `device.remove` could retire it mid-run
+  (`net/agent.py:471-482`, `ui/appcontrol.py:1470`). It is skipped in `export_active` and
+  `saved_outputs`, never routable, and hidden from `sink.list`, `sink.set` and
+  `device.set_sink`; the `system.*` verbs are its API.
 
 - **Tracks are views**, not readings of the system device: publishing them would store
   every sample twice and freeze a binding that may later be corrected.
@@ -3861,11 +4041,15 @@ change); the hub hardening for G8 is ARCHITECTURAL and comes later with RBAC (§
 #### 23.6.7 The write contract (client-only; a core and driver contract change)
 
 - **`Origin(kind, id, label)`** on every write. Kinds: `ui`, `route`, `derived`, `api`,
-  `hub`, `restore`, `system-manual`, `operation`, `recovery`. `LaneOp` gains `origin`
-  (missing → `ui`).
+  `hub`, `restore`, `system-manual`, `operation`, `abort`, `recovery`, `unknown`.
+  `LaneOp` gains `origin`; a missing one is `unknown`, refused on leased devices and
+  audited as unknown.
 - **`WritePolicy` hook**, asked (a) at submit, for fast feedback, and (b)
-  **authoritatively on the lane thread right before the write** in `_run_write`
-  (`manager.py:1262`), which closes the race between a claim and a concurrent submit. A
+  **authoritatively on the lane thread right before the write**, in
+  `manager._write_confirmed` (`manager.py:43-48`): the one function that both the lane
+  write (`_run_write`, `:1262`) and the restore path (`apply_saved_outputs` →
+  `_write_all`, `:1157-1160`, which bypasses `_run_write`) reach; it takes the op's Origin
+  as a parameter. This closes the race between a claim and a concurrent submit. A
   refusal fails the op as NOT_APPLIED ("held by…" / "permissive…") through
   `device_op_failed`, never silently; for `route` and `derived` origins it is reported
   **once per lease**, like `_note_control_paused` (`workspace.py:1993-2006`).
@@ -3875,7 +4059,7 @@ change); the hub hardening for G8 is ARCHITECTURAL and comes later with RBAC (§
   | Outcome | When |
   |---|---|
   | APPLIED | the driver returned |
-  | NOT_APPLIED | a coercion error; a policy refusal; the deadline expired or the op was withdrawn before it started; the driver raised `WriteRefused` |
+  | NOT_APPLIED | a coercion error; a policy refusal; the lane rejected it as busy or cancelled it (`devicelane.py:150-155, 186-200`); the deadline expired or the op was withdrawn before it started; the driver raised `WriteRefused` |
   | UNKNOWN | the timeout hit while the write was running (`devicelane.py:249-251`); **any other driver exception**. This is the safe default: an old driver that raises after sending is never taken for "not applied" |
 - **`core.errors.WriteRefused`**, raised by drivers when the instrument refused for
   certain (LSC `=ERR`, LSA3.1 `OUTP ERR`, the BPG400 degas precondition, the Keithley
@@ -3887,49 +4071,82 @@ change); the hub hardening for G8 is ARCHITECTURAL and comes later with RBAC (§
   condition-variable wakeups for watched keys. A GUI stall can no longer freeze the
   runner's view (G10), and data age uses the arrival stamp, so a wall-clock step cannot
   fake freshness.
-- **No readback field on `Sink`**: the binding row names the readback channel. Missing
-  readbacks are driver work (§23.6.16).
+- **Readback declaration**: a source may declare `readback_of: <sink>` and `measured`
+  or `echo` (in driver code, or in the firmware's DESCRIBE); the binding row names the
+  readback channel. Confirming against an `echo` or an undeclared source counts as
+  unverified (amber, like `confirm: none`) and needs a stated reason: today a sink value
+  is partly the cached command (`core/base.py:361`), and the LSC seeds it once at connect
+  (`lsc.py:859-864`). Missing readbacks are driver work (§23.6.16).
+- **Outside the policy boundary**, stated plainly: in-process code (Python devices,
+  processors and extensions get live device objects through `manager.active_devices()`;
+  Python devices have no sandbox) and driver-internal actuations. Drivers declare their
+  internal actuations on connect and disconnect (the QMS 200 switches the filament off on
+  disconnect, `qms200.py:815-824`), so the recovery text and the safe state know them.
 
 #### 23.6.8 Leases, permissives, approval
 
 **Leases.**
-- `claim(owner, sink keys)` is a **sync barrier op on each involved device lane**:
-  writes queued before the claim run first; after it the policy refuses everyone but the
-  owner. Abort steps run under the same lease. Keys are `<device uuid>/<sink id>`.
+- `claim(owner, devices)` is a **sync barrier op on each involved device lane**: writes
+  queued before the claim run first; after it the policy refuses everyone but the owner.
+  A lease covers the **whole device** by default, because another sink of the same
+  device (a firmware macro, a mode enum, an ACTION) can move the same hardware
+  (`lsc.py:1204-1209` builds sinks from DESCRIBE); a sink marked `"independent": true` in
+  its binding is leased alone. Lanes are claimed in a canonical order (by uuid); a
+  partial claim is released on failure. Abort steps run under the same lease.
+- **Holds**: an operation lists `holds: [{track, state}]` for actuators it relies on but
+  does not write (a gate valve shared with the load lock); they are claimed like writes,
+  and the policy refuses any change away from that state.
+- **Uncommanded change**: every leased or held actuator has an implicit guard: after
+  confirmation its readback must stay at the last confirmed command, else abort
+  "uncommanded change: vent valve opened (front panel?)". The LSC reports front-panel
+  presses (`lsc.py:866`); the LSA3.1 HV can be toggled on its panel (`lsa31.py:661-664`).
+  A permissive whose target state the run holds is a continuous guard.
 - The refusal names the holder and the way out. While a lease is held,
-  `apply_saved_outputs` into a leased sink is refused and listed as "held"; removing a
+  `apply_saved_outputs` into a leased device is refused and listed as "held"; removing a
   leased device is refused; a local option change on a leased device asks for
-  confirmation and is tagged; remote and API option changes are refused.
-- One run per system. Two systems sharing a sink cannot run at once: the second claim
+  confirmation and is tagged; remote and API option changes are refused. A route into a
+  leased device is refused, reported once, and **stays paused after release until the
+  operator re-arms it**; creating a route into an actuator sink of a system with
+  operations warns.
+- One run per system. Two systems sharing a device cannot run at once: the second claim
   fails with "held by…".
-- After a crash a **recovery lease** is rebuilt from the journal before anything else
-  can write (reservation 9).
+- After a crash a **recovery lease** is rebuilt from the recovery log before anything
+  else can write (reservation 9). While aborting or in recovery, a tagged manual write
+  **toward** a safe-state value is allowed; only writes away from it are refused.
 
 **Permissives.**
 - Per actuator track and target state, evaluated on the ControlTap with `max_age_s`. An
   unknown or stale input **refuses**: "cannot verify turbo speed: reading 12 s old".
 - On the controller bench a permissive applies to **every** write into the bound sink
   from every origin. Remote writes end in the controller's manager
-  (`ui/hubclient.py:692-702`), so they are covered.
+  (`ui/hubclient.py:692-702`), so they are covered. **Exception**: a write of a value
+  listed in `safe_state` or `on_abort` from an `abort` or `recovery` origin is never
+  gated, so a dead gauge cannot block closing the vent.
+- **Unbound on this PC**: on every bench, a local sink whose device hardware id matches a
+  unit bound as an actuator of a controlled system is refused ("belongs to Vacuum
+  system A; binding not resolved on this PC") until it is re-bound, so a valve moved to
+  another PC does not silently lose its permissives.
 - A local **Override permissive…** (critical confirm, tagged) is an open decision
   (Q-C7).
 
 **Approval** (Q-C6). Each machine keeps `<config>/systems/approved.json`: system id →
-sha256 over the **control-relevant bundle** (`operations/*.json`, `safe_state`,
-`permissives`, `controller`, and the actuator rows of `bindings.json`). When the hash
-differs, operations and manual control through the system are disabled until an
-operator on the controller bench opens **Review changes…** (a diff against the stored
+sha256 over **everything the control path reads**: `system.json` without its `label` and
+`description` fields, all of `bindings.json`, and `operations/`. A narrower bundle would
+let a pulled edit of a logic expression, a track's `states` map or a measure track's
+binding change what a permissive means while the overview says "approved". When the hash
+differs, operations and manual control through the system are disabled until an operator
+on the controller bench opens **Review changes…** (a diff against the stored
 last-approved snapshot) and approves. Until then the last approved permissives stay
-enforced. A file with `_conflicts` cannot be approved. This is the procedures trust
-record's pattern (`procedures/contract.py:497-560`).
+enforced. A file with `_conflicts` cannot be approved. A run uses only the resolved
+snapshot it started with (§23.6.11). This is the procedures trust record's pattern
+(`procedures/contract.py:497-560`).
 
 #### 23.6.9 Operations: `systems/<id>/operations/<op>.json`
 
 ```json
-{"schema": "ferrodac.operation/1", "id": "vent", "label": "Vent chamber",
+{"format": "ferrodac.operation/1", "id": "vent", "label": "Vent chamber",
  "description": "Stop and isolate the turbo, vent with dry N2 to atmosphere.",
- "confirm_start": true, "remote_start": false, "on_hub_loss": "continue",
- "max_duration_s": 3600,
+ "confirm_start": true, "max_duration_s": 3600,
  "requires": [{"check": "not at_atmosphere", "max_age_s": 10,
                "message": "Chamber is already at atmosphere"}],
  "guards": [{"id": "gauge-alive", "check": "age(gauge1) < 10", "from": "open-vent",
@@ -3953,15 +4170,18 @@ record's pattern (`procedures/contract.py:497-560`).
 
 | Step kind (v1) | What it does |
 |---|---|
-| `require` | a check in the middle of the sequence |
+| `require` | a check in the middle of the sequence. Any step may also carry a `require` field, checked before it starts and before a resume from it |
 | `set` | write a track's sink, then confirm. `"confirm": "none"` is allowed only with a `"reason"`; the step then shows amber "unverified" (the §7.5 readback rule) |
 | `wait_until` | wait for a condition; `on_timeout` is `abort` (default), `continue` with a warn tag, or `ask` |
-| `hold` | wait a number of seconds while the guards keep running |
+| `wait` | wait a number of seconds while the guards keep running |
 | `ask` | a prompt: confirm / choice / acknowledge; `on_answer` maps answers to `abort` |
 | `tag` | emit a tag of a chosen kind, so existing procedures fire on it (e.g. `pumpdown`) |
 
-An **unknown step kind** makes the operation not runnable on this client ("needs a
-newer ferroDAC"). The merge passes unknown fields through, but a step is never skipped.
+Steps of `on_abort` and `safe_state` take `on_fail`: `stop` (default; a step that
+depends on a failed one never runs) or `continue`. An operation may list `holds`
+(§23.6.8). An **unknown step kind** makes the operation not runnable on this client
+("needs a newer ferroDAC"). The merge passes unknown fields through, but a step is never
+skipped.
 
 **Expression language** (`check`, `require`, `expr`, permissives), a small, safe
 language in the spirit of §5.4 (constrained arithmetic, no scripting):
@@ -3970,100 +4190,131 @@ language in the spirit of §5.4 (constrained arithmetic, no scripting):
   track's declared unit;
 - operators `+ - * /`, comparisons, `and`/`or`/`not`, parentheses; functions `abs`,
   `min`, `max`, `age(name)` (seconds since the last reading *arrived*), `fresh(name, s)`;
-- **three-valued logic**: a missing, bad-status or stale input is **unknown**
-  (`is_control_value`, `sinkvalue.py:159`). Unknown refuses a start, trips a guard and
-  greys a logic output;
+- **three-valued logic**: a missing or stale input, or a bad status, is **unknown**.
+  UNDERRANGE and OVERRANGE are **intervals** from the source's declared range, (−∞, lo]
+  and [hi, ∞): a comparison is decided when the interval lies wholly on one side of the
+  threshold, else unknown. Today any status means "not a control value"
+  (`sinkvalue.py:159-163`) and a TPG256A overrange is NaN + status (`tpg256a.py:82, 453`),
+  so a vent to slightly above 1000 mbar would never read "at atmosphere". Unknown refuses
+  a start, trips a guard and greys a logic output;
 - parsed with Python `ast` and a whitelist (no attributes, subscripts, lambdas or other
   calls), at most 500 characters.
 
 **Static checks**, shown in the overview and the binding editor; any error blocks a
-start: the schema version and every step kind are known; every name resolves; every
+start: the format version and every step kind are known; every name resolves; every
 `set` targets an actuator track with a sink bound now, with a value its sink accepts and,
-in strict mode, in range (checked once the device is present); every `set` confirms, or
-has `"none"` with a reason; **every input to a guard, a `requires` or a confirm is a
-local channel on the controller bench** (measure-only tracks may come from any bench;
-Q-C12); a named controller implies a safe state; no `_conflicts`; the approved hash
-matches.
+in strict mode, in range (checked once the device is present); every `set` confirms
+against a measured readback, or states a reason (`"none"`, or an echo); **every input to
+a guard, a `requires` or `require`, a confirm, a `wait_until`, a permissive, or a logic
+expression these use is a local channel on the controller bench** (the ControlTap sees
+only local devices, `core/engine.py:84-105`; display-only tracks may come from any bench;
+Q-C12); thresholds lie inside the source's range or at its ends; a named controller
+implies a safe state; no `_conflicts`; the approved hash matches.
 
 **Python operations** are not in v1. The interpreter is written against an internal
 `OperationContext` (`set`, `wait_until`, `ask`, `tag`, `check`), so a trusted Python
-front end can come later with the same leases, guards, journal and abort, behind a
+front end can come later with the same leases, guards, recovery log and abort, behind a
 procedures-style trust record (Q-C1).
 
 #### 23.6.10 Running an operation
 
 ```
-idle ─start ok─► starting ─claim ok─► running(step i) ─last step ok─► done ─► idle
-                   │claim fails          │ ▲ pause/resume (at step boundaries; guards stay on)
-                   ▼                     ▼ │
-               not started            paused
- any running/paused state ─abort─► aborting ─► aborted-safe ─► idle
-                                            └► aborted-unsafe ─► needs recovery
+idle ─start ok─► starting ─claim ok, re-check ok─► running(step i) ─last step ok─► done ─► idle
+                   │ claim or re-check fails
+                   ▼
+               not started
+ running ─abort─► aborting ─► aborted-safe ─► idle
+                           └► aborted-unsafe ─► needs recovery
  restart with an unfinished run ─► needs recovery ─► [safe state | resume from i | release]
  abort causes: operator (any surface) · step failed · UNKNOWN outcome · not confirmed ·
-               guard tripped · leased device lost (ERROR/DISCONNECTED) · max_duration_s · lease broken
+   guard tripped · uncommanded change · leased device lost · max_duration_s · suspend
 ```
 
-- **Start**: validate (runnable, approved, no `_conflicts`; the controller is this
-  bench; every involved device connected; no other run of this system; remote start
-  allowed for a remote request), check the `requires` on fresh data, journal `start`,
-  Ack "accepted". All fast, well inside the hub's 10 s. Only then **claim** the lease,
-  which may wait behind a slow lane; a failed claim ends the run as "not started", with a
-  tag.
-- **set**: check the permissive → journal `issued` (write-ahead) →
+- **Start**: validate (runnable, approved, no `_conflicts`; this bench is the
+  controller; every involved device connected; no other run of this system), check the
+  `requires` on fresh data, record `start` with the resolved snapshot (§23.6.11). Then
+  **claim** the leases and holds. Once every lane has granted, **re-check** the
+  `requires` and every involved actuator's readback on readings that arrived after the
+  claim: a write queued before the claim (an operator's "open vent" in the device
+  dialog) has run by then (`devicelane.py:220-256`). On failure release and end "not
+  started: the state changed while acquiring control". The log gets `claim`, then
+  `requires-ok`.
+- **set**: check the permissive → record `issued` (write-ahead) →
   `write_outcome(origin=operation, strict=True, ttl=step write timeout)` → NOT_APPLIED:
   abort (a definite failure); UNKNOWN: abort and mark the track "state uncertain";
   APPLIED: wait for a readback that **arrived after the write returned** and satisfies
   `confirm` within `timeout_s`, else abort "not confirmed".
-- **wait_until, hold and guards** are evaluated on every ControlTap update of their
+- **wait_until, wait and guards** are evaluated on every ControlTap update of their
   inputs and on a 0.5 s tick; a stale input counts as unknown. Guards are active from
   their `from` step until their `until` step.
-- **ask** goes through `SystemDevice.ask`. An answer of `None` (`timeout:abort`,
-  `ui/interactions.py:140-154`) or a mapped answer aborts. If the run aborts for another
-  reason, the open prompt is withdrawn (`withdraw_prompt` → app → hub close,
-  `app.py:1688-1693`).
-- **Abort**: the abort flag can be set from any surface; a write already running is
-  waited for ("Aborting: waiting for LSC #12 to answer (12 s)"); then `on_abort` runs if
-  the operation has one, otherwise the system `safe_state`, each step best-effort (a
-  failed step does not stop the rest) and each `set` confirmed. The result is
+- **ask** goes through `SystemDevice.ask` and is answered only in the controller bench's
+  own UI (§23.6.13). The runner owns the deadline on a monotonic clock and withdraws the
+  prompt itself (the inbox's timeout is a GUI-thread QTimer, `ui/interactions.py:95-109`).
+  `ask()` reports whether the prompt was filed; the system device is exempt from the
+  per-device flood guard, and any drop fails the step visibly. A timeout or a mapped
+  answer aborts; if the run aborts for another reason, the prompt is withdrawn.
+- **Abort**: the abort flag can be set from any surface; `system.abort` and the toolbar
+  Abort call the SystemService directly, off the GUI thread. Compensation starts at once
+  on free lanes; a lane with a write still running (the lane has no watchdog,
+  `devicelane.py:319-334`) is waited for up to that step's timeout, then its actuator is
+  marked uncertain. `on_abort` runs if the operation has one, else the system
+  `safe_state`; each step follows its `on_fail` (default `stop`). A compensating `set` is
+  an idempotent write toward a safe value, so it is **retried with backoff until
+  confirmed**, also across a device's auto-reconnect, up to its timeout. The result is
   **aborted-safe** (every step confirmed) or **aborted-unsafe**, which raises a critical
   prompt and a critical tag and keeps the lease as a recovery lease until the operator
   releases it.
 - **Abort and leave the hardware as it is** (skips the compensation; critical confirm;
   tagged): offered or not is Q-C2.
 - **App quit during a run** is refused by default with a dialog: *Abort, run the safe
-  state, then quit* / *Quit and leave the hardware as is* (journaled `abandoned`) /
+  state, then quit* / *Quit and leave the hardware as is* (recorded `abandoned`) /
   *Cancel* (Q-C4).
+- **The PC stays awake**: while a run or a recovery lease exists, system sleep is
+  inhibited (`SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)` on Windows, a
+  logind inhibitor on Linux; VERIFIED none today). A gap between the wall clock and the
+  monotonic clock is recorded as a suspend and aborts the run (USB serial ports
+  re-enumerate after a standby).
 
-#### 23.6.11 Journal and crash recovery
+#### 23.6.11 Recovery log and crash recovery
 
-`<config>/systems/journal/<system id>.jsonl`: per machine, never synced, append-only,
-one JSON object per line, fsync after each record; a torn last line is ignored.
+`<config>/systems/recovery/<system id>.jsonl`: per machine, never synced, append-only,
+one JSON object per line, fsync after each record; a torn last line is ignored. A failed
+append refuses a start and aborts a running operation.
 
 ```
-{"v":1,"t":"2026-12-15T14:01:40.120Z","run":"r-20261215-140140-q8vz","ev":"start","op":"vent","def_sha":"9c1e…","lab_commit":"4b7a…","by":"Tobias","via":"local-ui"}
-{"v":1,"t":"2026-12-15T14:01:40.410Z","run":"r-20261215-140140-q8vz","ev":"claim","sinks":["a91e…/vent","a91e…/iso","77d0…/turbo"]}
+{"v":1,"t":"2026-12-15T14:01:40.120Z","run":"r-20261215-140140-q8vz","ev":"start","op":"vent","def_sha":"9c1e…","lab_commit":"4b7a…","snapshot":{…},"by":"Tobias","via":"local-ui"}
+{"v":1,"t":"2026-12-15T14:01:40.410Z","run":"r-20261215-140140-q8vz","ev":"claim","devices":["a91e…","77d0…"]}
 {"v":1,"t":"2026-12-15T14:02:11.003Z","run":"r-20261215-140140-q8vz","ev":"step","i":6,"id":"open-vent","phase":"issued","sink":"a91e…/vent","value":true}
 ```
 
-Step phases: `issued`, `outcome`, `confirmed`, `failed`. Other events: `guard`,
-`prompt`, `abort`, `abort-step`, `pause`, `resume`, `end`, `shutdown`.
+`snapshot` is the resolved definition the run uses: operation, safe state, permissives,
+holds, logic, and the bindings resolved to keys, units and maps. The runner and the
+recovery use only the snapshot, never the current Lab, so a definition pulled while the
+app was down cannot change what "Run safe state" does. Step phases: `issued`, `outcome`,
+`confirmed`, `failed`. Other events: `requires-ok`, `guard`, `prompt`, `abort`,
+`abort-step`, `suspend`, `end`, `shutdown`.
 
 **On startup** (before the session restore, routes, `apply_saved_outputs` and the hub
-agent): the journal is folded; a run with no `end` → **needs recovery**; a **recovery
-lease** goes on its sinks (routes, the API, the hub, a restore and plain device-dialog
-writes are refused); a **critical** prompt appears in the inbox and the overview and is
-relayed to viewers: **Run safe state** / **Re-check and resume from step i** (re-runs
-the `requires`, honours `resumable`) / **Release, I will handle it** (tagged). Recovery
-is never automatic, and a critical prompt never times out into an answer. Meanwhile the
-hardware holds its last state, because drivers deliberately leave outputs as set on
-disconnect (`keithley6221.py:392-394`, `lsa31.py:638-644`, `lsc.py:905-909`).
+agent): the log is folded; a run with no `end` → **needs recovery**; a **recovery lease**
+goes on its devices (routes, the API, the hub and a restore are refused; manual writes
+toward safe-state values are allowed, §23.6.8); missing audit tags are re-emitted
+(deterministic ids); a **critical** prompt appears in the controller bench's inbox and
+overview (viewers see "needs recovery at Labor 1"): **Run safe state** / **Re-check and
+resume from step i** / **Release, I will handle it** (tagged). Resume checks, on fresh
+data, that each actuator's readback equals its last confirmed command in the log, the
+step's own `require`, and the guards active at step i; never the operation's start
+conditions, which describe the state before step 1. Recovery and Release close the run
+span with result `interrupted` or `released`. Recovery is never automatic, and a
+critical prompt never times out into an answer. Meanwhile the hardware holds its last
+state, because drivers deliberately leave outputs as set on disconnect
+(`keithley6221.py:392-394`, `lsa31.py:638-644`, `lsc.py:905-909`), except the internal
+actuations they declare (§23.6.7).
 
 #### 23.6.12 Audit trail (tags: live, shared, resting in the tag log)
 
 | Tag | Shape |
 |---|---|
-| **Run** | a span from start to end (`t_end` filled in at the end, same id); kind `operation`; origin **system**, `origin_id` = the system id; scope `device:<system device uuid>`; severity by result; refs `system:<id>` and `operation:<run id>`; payload `{op, run, result, reason, by, via, def_sha, lab_commit}` |
+| **Run** | a span from start to end (`t_end` filled in at the end, or by Recovery or Release; same id); kind `operation`; origin **system**, `origin_id` = the system id; scope `device:<system device uuid>`; severity by result; refs `system:<id>` and `operation:<run id>`; payload `{op, run, result, reason, by, via, def_sha, lab_commit}` |
 | **Step** | kind `operation-step`, one per completed or failed step |
 | **Control** | kind `control`: manual writes to actuators bound in a system (from the overview or the device settings), overrides, permissive refusals (rate-limited) |
 | **Binding** | kind `binding`, at a sensor swap (origin user) |
@@ -4071,38 +4322,36 @@ disconnect (`keithley6221.py:392-394`, `lsa31.py:638-644`, `lsc.py:905-909`).
 
 - Tag ids are deterministic, `uuid5(run, step, phase)`, so a re-emit never duplicates.
 - **Who did it** ("by"): local UI → the display name; local API → the paired connector
-  (`core/connectors.py`, a real identity); hub → the label inside the request JSON,
-  recorded as **unauthenticated**.
+  (`core/connectors.py`, a real identity); a remote Abort → the hub viewer, recorded as
+  **unauthenticated**.
+- New clients refuse edit and delete of the kinds `operation`, `operation-step` and
+  `control` (comments excepted) in the UI and the API; today any origin can
+  (`core/markers.py:154-162`). A 1.4 bench still can, but in the R2 log an edit never
+  erases the original event (append-only, hash-chained): that log is the evidence of
+  record.
 - This **extends §7.5**: commands issued by operations, and manual writes to system
   actuators, *are* recorded, as tags. A store-level command log and a sink-value state
   stream stay deferred (A-26).
 
-#### 23.6.13 Remote: viewers request, the bench executes
+#### 23.6.13 Remote: viewers watch and abort (v1)
 
-- The viewer sends `Command(sink="request", text=<JSON>)` over the existing SendCommand
-  path:
-  `{"v": 1, "action": "start", "op": "vent", "req": "5b0c…", "by": "Anna@pc-anna", "confirmed": true}`.
-  `action` is `start`, `pause`, `resume`, `abort` or `recover` (with a `choice`).
-- The bench validates fast in `SystemDevice._write`; a refusal raises `WriteRefused`, so
-  the reason travels back in the Ack detail. A **start** needs the per-machine setting
-  *Accept system operation requests from other PCs* (default **off**) **and**
-  `remote_start: true` on the operation (default **false**). An **abort** is always
-  accepted, through `request` or the plain `abort` sink. `req` is a retry key: a repeated
-  id within 10 minutes gets the first answer, so a retried start never starts twice.
-- The Ack means "accepted and started" or "refused: \<reason\>". Progress comes through
-  the `op.*` sources, the tags and the relayed prompts.
-- On the viewer a missing Ack is **unknown**, never a failure; the panel watches
-  `op.<id>.state`. **Abort is re-sent** (it is idempotent) every 3 s until the state shows
-  aborting or idle, for up to 30 s; then a critical banner says "Abort not confirmed by
-  the controller bench". **Start is never re-sent automatically.**
-- 1.4 viewers see the system device's sources and an Abort button. The request sink is an
-  empty enum to them, so they cannot start anything (INFERRED from how the generic dialog
-  renders an enum without options).
-- An operation started remotely follows `on_hub_loss` (`continue` by default, else
-  `pause` or `safe_state`; Q-C3). The bench always owns the run; open prompts are
-  re-published on reconnect (`net/agent.py:409-416`).
-- Still open until R5: no authentication, the drop-oldest queue and the 10 s Ack wait
-  (A-22, A-23).
+- Viewers see the overview from the hub catalog, the `op.*` sources and the tags, and
+  can always **Abort** through the plain, idempotent `abort` sink. A missing Ack is
+  unknown, never a failure: the viewer re-sends Abort every 3 s until `op.<id>.state`
+  shows aborting or idle, for up to 30 s, then shows a critical banner "Abort not
+  confirmed by the controller bench".
+- **Start, operator answers and recovery are local to the controller bench.** Operation
+  prompts and the recovery prompt are not published to the hub (an exception in
+  `app.py:1680-1686`); viewers see "step 4/8 · waiting for the operator at Labor 1".
+  Device prompts keep today's relay, typed since R0 (G12).
+- The hub's weaknesses (G8: no authentication, a drop-oldest queue, a 10 s Ack wait)
+  then touch only Abort, which is idempotent and re-sent.
+- **R5** adds remote start (a per-bench setting and a per-operation flag, both off by
+  default), remote answers and recovery, together with A-22/A-23. Preconditions: the
+  start decision is made where the Origin is visible (the WritePolicy hook; a driver's
+  `_write` never sees it); no request value is cached, announced, saved or restorable
+  (today every non-ACTION sink value is, `core/base.py:357-361`, `manager.py:971, 1124`);
+  a per-prompt answer policy; a retry key; an `on_hub_loss` rule (Q-C3).
 
 #### 23.6.14 The overview widget, and operations vs procedures
 
@@ -4116,8 +4365,8 @@ disconnect (`keithley6221.py:392-394`, `lsa31.py:638-644`, `lsc.py:905-909`).
   amber when stale, the instrument and its certificate status); the actuators (readback
   state, mismatch with the command, manual control through the system with permissives
   shown and refusals explained); the operations (enabled, or greyed with the reason); the
-  running operation (step list, elapsed time, timeout countdown, inline prompts, Pause,
-  **Abort**); the system's recent operation and control tags.
+  running operation (step list, elapsed time, timeout countdown, inline prompts on the
+  controller, **Abort**); the system's recent operation and control tags.
 - Banners: while the timeline is parked, "control shows live values; the charts show
   14:02"; on a viewer whose definition hash differs from the run's `def_sha`, "this PC
   has another version of the definition; step names come from the controller's tags".
@@ -4135,7 +4384,8 @@ disconnect (`keithley6221.py:392-394`, `lsa31.py:638-644`, `lsc.py:905-909`).
 The link between them is a tag: a "Pump down" operation emits `pumpdown`, and the
 existing pumpdown procedure measures the pump-down time and writes the report. §18.1's
 guided QC flow becomes operation (control) + procedure (report). In v1 a procedure cannot
-start an operation (Q-C11).
+start an operation (Q-C11). The navigator says it in one line: *Operations act on
+hardware; procedures analyse data.*
 
 #### 23.6.15 Failure handling and the safety boundary
 
@@ -4145,18 +4395,20 @@ start an operation (Q-C11).
 | A transport error or timeout during a `set` | UNKNOWN → abort; the track is marked uncertain | amber "state uncertain" on the valve |
 | Firmware refuses | NOT_APPLIED → abort | the refusal text |
 | The gauge goes silent inside a guarded range | the guard trips → abort | the guard message |
-| A leased device disconnects | abort; abort steps on that device fail → aborted-unsafe | a critical prompt; the recovery lease is kept |
+| A leased device disconnects | abort; its compensation is retried across an auto-reconnect; still failing → aborted-unsafe | a critical prompt; the recovery lease is kept |
+| A valve moves without a command (front panel, lost air) | the uncommanded-change guard → abort | "uncommanded change: vent valve opened" |
 | Someone writes to a leased sink | refused by the policy on the lane thread | "held by …" |
 | A route writes into a leased sink | refused, reported once | the route shows as paused |
-| An abort step fails | the remaining abort steps still run → aborted-unsafe | a critical prompt and tag |
+| An abort step fails | retried until confirmed or its timeout; then `on_fail` (default stop) → aborted-unsafe | a critical prompt and tag |
 | Two starts at once | the first wins | "already running" |
-| A start retried over the hub | same `req` → same answer | — |
 | An abort lost in the hub queue | the viewer re-sends it until the state changes | a banner after 30 s |
-| The hub drops during a remote-started run | `on_hub_loss` (default continue) | viewer: "controller unreachable" |
+| The hub drops | nothing changes on the bench | viewer: "controller unreachable" |
 | The viewer closes | nothing; the bench owns the run | — |
-| The GUI thread stalls | the runner continues (ControlTap, lane threads); prompts and tags are delayed; prompt timeouts apply | — |
+| The GUI thread stalls | the runner, its prompt deadlines and the local Abort continue (ControlTap, lane threads, SystemService); prompts and tags show late | — |
+| The PC tries to sleep | inhibited while a run or recovery lease exists; a detected suspend aborts | "interrupted by a suspend" |
+| The recovery log cannot be written | a start is refused; a running operation aborts | the reason |
 | App crash or power loss | the hardware holds its last state; on restart → needs recovery | the recovery prompt |
-| The Lab changes during a run | the run keeps its start snapshot (`def_sha`); the next run needs approval | "review needed" |
+| The Lab changes during a run | the run and its recovery use the resolved start snapshot; the next run needs approval | "review needed" |
 | A merge conflict in a control file | not runnable | the conflict dialog |
 | A start condition reads stale data | the start is refused | the reason, with the data age |
 | The clock steps (NTP) | ages use monotonic arrival stamps | — |
@@ -4176,15 +4428,16 @@ The user's example cannot be fully automated without driver work (G11): the Edwa
 driver is read-only by construction; Shelly relays are skipped; the LSC's sink state goes
 stale after connect (fold its `!EVT` transitions, `lsc.py:95-99`, or poll `STATE?`); the
 TPG256A sink has no readback (`tpg256a.py:455-460`). Needed: LSC valve readback sources
-and a fresh sink state; a TPG readback; Edwards write access only if approved (Q-C5);
-`WriteRefused` mapped in the LSC, LSA3.1, BPG400 and Keithley drivers. A simulated vacuum
+declared `readback_of` + `measured`, and a fresh sink state; a TPG readback; Edwards
+write access only if approved (Q-C5); `WriteRefused` mapped in the LSC, LSA3.1, BPG400
+and Keithley drivers. A simulated vacuum
 device in `devices/fake.py` serves the end-to-end tests and demos.
 
 ### 23.7 Campaigns on the foundation
 
 Agreed earlier (decision E). The full campaign design is rewritten later on this base and
 replaces the superseded draft on the branch `docs/campaign-design`. This subsection fixes
-only the placement.
+the placement and the rules the foundation depends on.
 
 - **A campaign is a named time window** (a named set of disjoint windows) with a
   globally unique label; its id is its folder name (date + short random). Runs are
@@ -4197,49 +4450,63 @@ only the placement.
   ```json
   {"format": "ferrodac.campaign/1", "id": "20261215-k3f9x2", "label": "A-26-334",
    "comment": "", "fields": {"customer": "", "order": ""}, "samples": [],
-   "created": 1765794000.0, "created_by": "Durga", "merged_into": "", "migrated_from": {}}
+   "created": "2026-12-15T10:20:00Z", "created_by": "Durga", "retired": false,
+   "merged_into": "", "migrated_from": {}}
   ```
 
   `label` and `comment` are values, `fields` a map, `samples` a set, `created` derived
   min. The label-uniqueness invariant applies (§23.2.3). Two offline creations of one
-  label go to the dialog (Q-F3): **Merge into one** (the older (`created`, id) wins; the
-  other gets `merged_into: <winner>`, its folder stays, so references to its id still
-  resolve) or **Rename**. The **document** is `campaigns/<id>/README.md` (a room).
+  label go to the dialog (Q-F3): **Merge into one** (the older (`created`, id) wins) or
+  **Rename**. A merge writes a `merge` event (below) and, for people, `retired: true,
+  merged_into: <winner>`; the folder stays, so references to its id still resolve. The
+  **document** is `campaigns/<id>/README.md` (a room).
 - **The running windows are in the store** (`logs/campaigns`, live within seconds):
 
   | `op` | Fields | Written when |
   |---|---|---|
-  | `open` | `t` | the campaign is created (unless by *Assign*), Resume, Undo of an End |
-  | `close` | `t`, `closes` (the ids of the opens it ends) | End, *End at…* |
-  | `include` | `t0`, `t1`, `project`, `note?`, `view` | *Assign to campaign…*, widening in ✎, Undo, an accepted overrun |
-  | `exclude` | `t0`, `t1`, `view` | narrowing or splitting in ✎ |
-  | `join` | `t`, `project`, `project_name`, `agent`, `acquiring` | a bench goes on the campaign, or changes project while on it |
+  | `open` | `t`, `label` (in effect) | the campaign is created (unless by *Assign*), Resume, Undo of an End |
+  | `close` | `t`, `closes` (the ids of the opens it ends), `seen` (its writer's log cursors) | End, *End at…* |
+  | `include` | `t0`, `t1`, `project`, `label`, `note?`, `view` | *Assign to campaign…*, widening in ✎, Undo, an accepted overrun |
+  | `exclude` | `t0`, `t1`, `view` | narrowing or splitting in ✎, "End at … for everyone" |
+  | `join` | `t`, `project`, `project_name`, `agent` (display only), `acquiring` | a bench goes on the campaign, or changes project while on it |
   | `leave` | `t` | a bench leaves |
+  | `merge` | `into`, `from` (id derived from the two campaign ids) | *Merge into one* |
   | `run_note` | `at`, `text` | a window note in ✎ |
 
-  The fold is the normative fold of the 2026-12-15 campaign revision, with its `seq`
-  replaced by the envelope's `lamport`: the runs of one campaign never overlap (runs that
-  overlap or touch merge into one); **the earliest End wins**; edits (`include`/
-  `exclude`) beat open/close evidence in `(lamport, made, id)` order; an End is clamped
-  to just after the opens it closes, a Resume to 2 s after the latest close; times are
-  valid in 1e8..32503680000 and not in the future (at most `made` + 1 s). The group of
-  ids that are one campaign (merges) is an **input** to the fold, taken from the git
-  definitions. That revision's worked cases become table tests.
-- Which campaign *this* bench is on is per-machine state (the chooser). The `join` and
-  `leave` *events* are shared facts: who worked on it, and when.
-- **Offline End cases** need no conflict dialog. Durga ended A-26-334 at 10:00 and
-  Apparatnix (offline) at 10:30: the earliest End wins, and Apparatnix is asked "Durga
-  ended A-26-334 at 10:00; you kept working until 10:30. Extend to 10:30 for everyone?"
-  [Extend] [Keep 10:00] (+ remove the campaign ref from my tags after 10:00). A stale End
-  (the window was meanwhile ended and resumed elsewhere): "Your End did not end A-26-334:
-  Apparatnix ended and resumed it." [End it now] [OK].
-- New tags are stamped with `campaign:<id>` refs from `campaign_at(t, bench)`.
-- **Migration of 1.2 project spans** (§8.3): only spans the user evidently set (`t1`
-  set, or `t0` more than 120 s from `created`) become a campaign definition with the
-  deterministic id `<yyyymmdd of t0>-m<5 hex of sha1(project id)>` (two benches
-  migrating one project create the same folder with identical content) plus `open`/
-  `close` events with deterministic ids, written by `auto`. The `project.json` span stays
-  as read-only legacy.
+  The fold follows the 2026-12-15 campaign revision, with its `seq` replaced by the
+  envelope's `lamport`: runs of one campaign never overlap (runs that overlap or touch
+  merge into one); edits (`include`/`exclude`) beat open/close evidence in
+  `(lamport, made, id)` order; an End is clamped to just after the opens it closes, a
+  Resume to 2 s after the latest close; times are valid in 1e8..32503680000 and not in
+  the future (at most `made` + 1 s). Merges come only from `merge` events, so the fold
+  depends on the event set alone. That revision's worked cases become table tests.
+- **An End never cuts work it had not seen** (Q-L14). Evidence of work on the campaign
+  after the End's time that lies beyond the End's `seen` cursors (a campaign event, or a
+  tag with ref `campaign:<id>`, by another writer) keeps the run going past the End (up
+  to a later End, if any). The End then becomes a proposal on its own bench and on the
+  benches that worked past it: [End at 10:00 for everyone] (an `exclude`) [Keep
+  running]. Examples: Apparatnix, offline since Monday, ends A-26-334 at Monday 10:00
+  while Durga and Anna measure until Wednesday: nobody's bar flips to Ended. Durga ends at
+  10:00, Apparatnix (offline) works on and ends at 10:30: the run ends at 10:30, and
+  Durga is asked. A stale End (meanwhile ended and resumed elsewhere): "Your End did not
+  end A-26-334: Apparatnix ended and resumed it." [End it now] [OK].
+- **This bench's campaign** is the fold of its own `join`/`leave` events across its
+  writer ids; nothing separate per machine. `campaign_at(t, writer)` stamps new tags with
+  `campaign:<id>` refs. Tags of 1.4 benches carry no campaign ref; the campaign bar lists
+  such benches as "old version: tags not stamped".
+- **1.2 project spans** (§8.3). `watch: "campaign"` keeps meaning the project span on
+  every version (`procedures/triggers.py:82-95`, `runner.py:102`), and the span stays
+  editable as today, until a project's procedure instances are migrated explicitly in
+  the B4 preview, which shows each instance's new scope. B4 migrates only spans the user
+  evidently set (`t1` set, or `t0` more than 120 s from `created`; with no `created`,
+  only spans with `t1`; `projects.py:685` sets `t0 = now` on create). Every field is
+  pinned, so two benches write identical files: id `<yyyymmdd of t0>-m<5 hex of
+  sha1(project id)>`, `created` = t0, `created_by` = "migration", label "<project name>
+  <yyyy-mm-dd of t0>" (plus the id's hex if that label is taken), `migrated_from`
+  {project id, span}, and `open`/`close` events with deterministic ids. Local, unshared
+  projects are listed in the preview with "publish to the Lab" off by default. A span
+  changed afterwards (by an older bench) becomes a dialog entry: "The span of Furnace
+  changed on Durga (1.4): apply to campaign 'Furnace 2026-06-24'?".
 
 ### 23.8 Migration and rollout plan
 
@@ -4247,22 +4514,32 @@ only the placement.
 
 - **Backup first.** Repos: a local tag `ferrodac/pre-<step>` (never pushed) and
   `git bundle create .git/ferrodac/backup/<step>-<date>.bundle --all`. Bench files:
-  copied to `<data root>/pre-<release>/` or `.git/ferrodac/backup/<date>/`. Hub:
-  `cp -a` of `tags.json`, `samples.json` and `projects/` to `/data/pre-<release>/`, and
-  the running image tagged `ferrodac-hub:pre-<release>` (probe systemd before a compose
-  recreate, as the helios practice requires).
-- **Idempotent and resumable**: deterministic ids; progress recorded in the `logs`
-  attrs `migrations` or in `.git/ferrodac/sync.json` `migrations`; a finished step is
-  skipped, an interrupted one resumes.
-- **Dry run**: `ferrodac --migrate --dry-run` (and an in-app preview) lists, per store
-  and per repo, what would change, and writes nothing. The hub has `--migrate-dry-run`.
+  copied to `<data root>/pre-<release>/` or `.git/ferrodac/backup/<date>/`. Hub: `cp -a`
+  of `tags.json`, `samples.json` and `projects/` to `/data/pre-<release>/`, and the
+  running image tagged `ferrodac-hub:pre-<release>` (probe systemd before a compose
+  recreate, as the helios practice requires). Gitea: nightly bundles from R1a on.
+- **Idempotent, resumable, re-entrant**: deterministic ids; progress is a per-source
+  **watermark** (content hash, highest `t` or mtime) in the `logs` attrs or in
+  `.git/ferrodac/sync.json`, never a done flag. Every start re-runs each import for the
+  delta past its watermark, so a rollback and re-upgrade loses nothing the older version
+  wrote meanwhile (the re-entry row of §23.8.3).
+- **Dry run**: `ferrodac --migrate --dry-run` (and an in-app preview) lists, per store,
+  repo and clone, what would change, and writes nothing (stores opened read-only). The
+  hub: `docker run --rm -v /data:/data:ro <new image> --migrate-dry-run` against the live
+  volume, before the switch. None of this exists today (`ferrodac/__main__.py` knows only
+  `--self-check`).
+- **One writer**: every step that writes holds the data-root lock (§23.1.6).
+- **Switches, not downgrades**: each step has its own switch, so it can be turned off
+  without a reinstall. **The rollback floor is R0**, not 1.4.0: R0 skips the `logs`
+  group, removes the per-clone attributes block and reads acks (Q-R2).
 - **Rollback and cost** are stated per step (§23.8.3).
 - Every `hub_cache` folder is loaded once, so `_scrub_credentials`/`sanitize_origin` heal
   old embedded credentials (VERIFIED: one old `hub_cache/*/project.json` on the dev
   machine still carries one).
 - **Never deleted**: `tags.json`, `samples.json` and their `.bak` (bench and hub);
   `devices/` attrs; `project.json` spans; the hub `JsonRecordTable` files;
-  `device_meta.json`; the `pre-*` copies; every log line ever written.
+  `device_meta.json`; the `pre-*` copies; recovery logs and approvals; the Lab's hub
+  record; every log line ever written.
 
 #### 23.8.2 The release train
 
@@ -4270,28 +4547,35 @@ Each release ships on its own; benches upgrade at the lab's pace.
 
 | Release | Content | Hub | Effort (INFERRED) |
 |---|---|---|---|
-| **R0** 1.4.x "stop the silent failures" | the list below; client only, no format change | nothing | ~6 d |
-| **R1** files tier + control substrate | merge engine, classification table, git plug (merge-tree + stage fallback; never keep-ours, never abort), intents and write guard, arrival dispatcher, Sync chip and conflict dialog, layout split and unique panel ids, index-only record, Lab provisioning with instrument types and units and the `device_meta` import; the write contract, leases and ControlTap (code only) | **ops only**: enable the Gitea compose profile and back up its volume (the Lab and the certificate references make Gitea load-bearing); no image redeploy | ~27 + ~5 |
-| **R2** live store + campaigns | `LogStore`, fold engine, `MarkerModel`/`SampleStore`/StoreWriter on events, `LogSync`, legacy bridge, the live tier in the conflict dialog, export v4, store README; campaigns (Lab definitions + store windows + bar); 1.2 span migration | **hub first** (logs RPCs, LogHub, bridge, table imports), then the benches | ~27 + the campaign rewrite |
+| **R0** 1.4.x "stop the silent failures" | the list below; client only, no format change; the rollback floor | nothing | ~8 d |
+| **R1a** files engine | merge engine, classification table, git plug (merge-tree + stage fallback; never keep-ours, never abort; attributes between markers), intents and write guard, arrival dispatcher, Sync chip, fleet list and conflict dialog; the data-root lock | **ops only**: the Gitea compose profile on; a nightly `git bundle --all` per repo (or `gitea dump`) by cron or a compose sidecar on helios, with one tested restore. No image redeploy | ~14 + ~4 migration tooling |
+| **R1b** files content | layout split and unique panel ids; index-only record with the mandatory content mirror; Lab provisioning with `FORMAT.md`, instrument types and units, recognised-device facts, the `device_meta` import; `source_wiring.json`. Ships only when every bench runs R0 (§23.8.4) | nothing | ~13 + ~4 |
+| **R2** live store + campaigns | `LogStore`, fold engine, `MarkerModel`/`SampleStore`/StoreWriter on events, `LogSync` with lab identity and fork safety, legacy bridge, the live tier in the conflict dialog, export v4, store README; campaigns (Lab definitions + store windows + bar); 1.2 span migration | **hub first** (logs RPCs, LogHub, bridge, table imports, log backups), then the benches | ~30 + ~3 + the campaign rewrite |
 | **R3** identity + read-only systems | `system.json`/`bindings.json`, BindingIndex, SeriesResolver, live alias, binding editor, Replace sensor, reverse lookups, export provenance, `bound:` facts; system device, logic evaluator, read-only overview | nothing | ~18 |
-| **R4** operations | runner, permissives, journal, recovery, approval, audit tags, overview control; local verbs `system.list`/`status`/`run` (destructive, confirm)/`abort`/`pause`/`resume`/`recover` and `instrument.usage`; the remote request sink, viewer panel and Abort re-send; a simulated vacuum device; drivers for the vent example; all behind `FERRODAC_SYSTEM_CONTROL` until validated on the bench | nothing | ~22-25 + bench validation |
-| **R5** later | hub control hardening (a never-drop control queue, a per-command Ack wait), `CommandRequest.by` + an idempotency key, token enforcement (RBAC §13), TLS; the hub stops materialising project content and backs up Gitea as bundles, then the content mirror stops; the fleet flag strips legacy layout keys; dual-writes and the bridge end 4 weeks after the last legacy client | **hub first**, then clients | later |
+| **R4** operations | the write contract, leases, holds and ControlTap (S1); runner, permissives, recovery log, recovery, approval, audit tags, overview control; local verbs `system.list`/`status`/`run` (destructive, confirm)/`abort`/`recover` and `instrument.usage`; viewer Abort with re-send; sleep inhibition; a simulated vacuum device; drivers for the vent example; all behind `FERRODAC_SYSTEM_CONTROL` until validated on the bench | nothing | ~27-30 + bench validation |
+| **R5** later | hub control hardening (A-22, A-23, RBAC §13, TLS), then remote start, remote answers and recovery (Q-C3); the hub stops materialising project content, then the content mirror stops (HP); the fleet flag strips legacy layout keys (F4); dual-writes and the bridge end (E1) | **hub first**, then clients | later |
 
-R0-R4 total about **100-110 agent-days** (the three part estimates 25-30 + 30-32 +
-47-50, less the shared 1.4.x patch and the shared conflict list), plus the campaign
-rewrite. The identity steps (R3) are useful without any control.
+R0-R4 total about **115-130 agent-days**, plus the campaign rewrite and bench validation
+(INFERRED: the earlier 100-110, + 8-12 for migration tooling and mixed-fleet tests, + 3-5
+for this review's safety and fork fixes, − 3-5 for deferring remote start). The identity
+steps (R3) are useful without any control.
 
-**Why this order** (Q-R1): R1 needs no hub redeploy and fixes the active bug class (lost
-chart names, keep-ours, blocked syncs, two channels for one definition); the control
-substrate is code only and independent. R2 is the one release that needs a hub redeploy
-before the benches. Campaigns need R1 (definitions) and R2 (windows). Identity needs the
-Lab and the engine; operations need the substrate and identity. The alternative, R2
+**Why this order** (Q-R1): R1a needs no hub redeploy and fixes the active bug class (lost
+chart names, keep-ours, blocked syncs); R1b removes the second channel for one definition
+once every bench has R0. R2 is the one release that needs a hub redeploy before the
+benches. Campaigns need R1b (definitions) and R2 (windows). Identity needs the Lab and the
+engine; operations need identity. The write contract ships with the operations that need
+it, so a regression in one never forces rolling back the other. The alternative, R2
 before R1, brings history and per-field merge for tags sooner, at the cost of a hub
 redeploy before the bug fixes.
 
-**R0 content** (client only, no format change; rollback = reinstall 1.4.0; the branches
-`fix/sync-visibility`, `fix/record-acks` and `fix/offline-hub-docs` exist at f7c598a
-with no commits):
+**R0 content** (client only, no format change). The branches `fix/sync-visibility`
+(7 commits), `fix/record-acks` (6) and `fix/offline-hub-docs` (3) are in progress
+(VERIFIED 2026-12-15). They already let a record arrival nudge only the open project
+(a9d37c3, which replaced 479bd37's every-arrival sync: that one committed and pushed every
+clone's record residue at each connect) and make a first sync take origin's copy of
+non-record files while keeping this folder's copy beside it (fd1af3d). Before R0 ships,
+review them against items 12-15 and §23.2.2.
 1. Resolve and probe git at startup; a persistent chip `Project sync is off: git is not
    installed`; `eligible()` returns the reason; `remote_url()`/`in_conflict()` move inside
    the `try` (`projectgit.py:537-541`); sync results go to one Files chip instead of the
@@ -4299,8 +4583,8 @@ with no commits):
 2. MinGit in the Windows build, with the credential-mechanism check (§23.2.7).
 3. No credential → no sync, and say why (`projectsync.py:199-201`).
 4. A `touch()` inside the cooldown re-arms one deferred sync instead of being dropped
-   (`:141-150`); a record arrival touches the project that arrived, not only the active
-   one (`app.py:2510-2520`).
+   (`:141-150`); a record arrival nudges the open project when it is that project's
+   record (`app.py:2510-2520`; done in a9d37c3).
 5. Read the record acks (`net/records.py:126-138, 188-200`): accepted → prune from
    pending; `stale/duplicate` → compare with the watch copy ("superseded" or silent);
    replay continues past failures.
@@ -4319,62 +4603,85 @@ with no commits):
     remote sink waits for and returns the Ack (`appcontrol.py:1006-1020`); remote command
     failures are shown persistently, not for 8 s; a hub "did not acknowledge" is shown as
     unknown.
+12. Never re-apply a hub record at the version this machine last applied (kept per
+    machine); never delete a layout file that has commits newer than the record's
+    arrival. Today an equal version re-applies on every snapshot (`projects.py:830`;
+    still so on all three branches).
+13. The first sync of each repo takes the F1 backup (tag + bundle), logs what the residue
+    commit contains, and says so once in the app. VERIFIED read-only on the dev machine:
+    11 of 11 git-backed `hub_cache` clones are dirty; 5 of 16 folders have no `.git`.
+14. Hub answers to prompts are coerced by prompt kind (`appcontrol._coerce_answer`); a
+    value-less or mismatched answer is refused and the refusal reported (G12).
+15. Remove the ferroDAC block (between its markers) from `.git/info/attributes` in every
+    clone R0 opens, so an R1 bench rolled back to R0 merges as R0 again.
 
 #### 23.8.3 Steps
 
 | Step | Release | What | Backup / rollback | Idempotent / dry run | Cost (INFERRED unless noted) |
 |---|---|---|---|---|---|
-| F1 engine | R1 | merge engine and git plug; per-clone `.git/info/attributes` written | tag + bundle per repo. Rollback: reinstall 1.4 **and** run `ferrodac --prepare-downgrade`, which removes the attributes block (otherwise 1.4 keeps ours on whole files) | yes / yes | seconds per repo; one bundle per repo (KB-MB); an optional no-content "normalise format" commit |
-| F2 layouts + index | R1 | copy devices, dock geometry and window, and sink routes from each shared layout into `working.json` v2 `machine.layouts` (legacy keys left in the shared files); create a bound `layouts/Main.json` or `<bench>.json` (deferred while offline); copy the record version into `sync.json`; stop applying record content and stop the bump-publish (content still sent write-only) | tag + bundle; `working.json` copied aside. Rollback: 1.4 reads the v1 keys and slim layouts (VERIFIED, `app.py:4470-4486` reads with `.get()`) | yes / yes | a few KB and at most one commit per project; under a second. Visible: colleagues' layouts stop adopting devices |
-| F3 Lab | R1 | publish the `ferrodac-lab` index (idempotent by the hub's version rule); clone; first commit; export the built-in type specs; import `device_meta.json` (preview, then confirm) | the Lab is new; `device_meta.json` untouched. Rollback: ignore the Lab (1.4 shows it as a project); unregister the index record if wanted | yes / yes | one small repo; about 10 type folders; one unit per `device_meta` entry (2 on the dev machine) |
-| S1 substrate | R1 | write contract, leases, ControlTap; P5 (two writers interleaving) becomes a regression test | code only; previous build | — | — |
+| F1 engine | R1a | merge engine and git plug; per-clone `.git/info/attributes` written between `# ferrodac begin` / `# ferrodac end` markers | tag + bundle per repo. Rollback: install R0, which removes the block in every clone it opens; the new build's `ferrodac --prepare-downgrade` removes it from every clone at once (its dry run lists them). 1.4.0 is no target: with `-merge` left behind, every two-sided change outside its keep-ours list aborts and blocks that clone's sync (`projectgit.py:54-89, 606-610`) | yes / yes | seconds per repo; one bundle per repo (KB-MB) |
+| F2 layouts + index | R1b | copy the devices that resolve to this machine's registry (not a colleague's), dock geometry and window, and sink routes from each shared layout into `working.json` v2 `machine.layouts` (legacy keys stay in the shared files); offer a bound shared layout (default: no); copy the record version into `sync.json`; the index becomes a derived mirror with the content mirror after every push (§23.2.2) | tag + bundle; `working.json` copied aside. Rollback: switch off; R0 reads the v1 keys and slim layouts (VERIFIED, `app.py:4470-4486` reads with `.get()`) | yes / yes | a few KB per project; one publish per push. Visible: colleagues' layouts stop adopting devices |
+| F3 Lab | R1b | publish the `ferrodac-lab` index (idempotent by the hub's version rule); clone; first commit; export the built-in type specs; import `device_meta.json` (preview, then confirm) | the Lab is new; `device_meta.json` untouched. Rollback: switch the Lab off. Never unregister its record: the hub would delete its folder with the rooms' `.ycrdt` baselines (`server/hub/core.py:666-680`) | yes / yes | one small repo; about 10 type folders; one unit per `device_meta` entry (2 on the dev machine) |
 | H1 hub logs | R2 | create `hub.zarr/logs` and the store README | `/data/pre-<release>/`, image tag. Rollback: stop, `mv /data/hub.zarr/logs /data/logs.parked-<stamp>` (a 1.4 hub would list it as a source), start the old image | create-if-missing / `--migrate-dry-run` | one restart (seconds); under 1 MB |
-| H2 hub import | R2 | the hub's `tags.json` and `samples.json` → its own log as `legacy` events with content-derived ids | as H1; the tables stay authoritative for an old hub | skip present ids / prints records, tombstones, same-version divergences | seconds per 1 000 records |
-| H3 bridge | R2 | bridge on; the tables keep serving 1.4 benches. **Verify** with one 1.4 bench and one new bench: a 1.4 create appears on the new bench within seconds; a new-bench edit appears on 1.4 as `UPDATED`; a 1.4 edit of that tag is refused visibly and snaps back | as H1 | — | none |
-| B1 bench logs | R2 | create `store.zarr/logs`, mint the store id, write the README | copy `tags.json`, `samples.json`, `tag_view.json`, `projects.json` to `<data root>/pre-<release>/` (KB); the store is otherwise untouched. Rollback: uninstall; R0 ignores `logs/` (on 1.4.0 a cosmetic phantom source) | yes / yes | under 1 MB |
-| B2 bench import | R2 | `tags.json` → `tags` (local-only tags → `local-tags`), `samples.json` → `samples`, as `legacy` events; with a hub, after the first `caught_up`, so copies of hub renders write nothing; same-version divergences shown once as conflicts | as B1; the files are unchanged | yes / yes | 655 tags ≈ 0.4 MB, about 1 s (VERIFIED count) |
-| B3 facts import | R2 | `devices/*/attrs.meta` → `facts` (ids = hash(device, t, field, value)) | read-only source | yes / yes | about 2 300 events on the dev machine (VERIFIED count), under 1 s |
-| B4 spans | R2 | 1.2 spans the user evidently set → a campaign definition in the Lab + window events (§23.7); hub projects when their record arrives | the spans stay in `project.json`, read-only | yes, per project / lists the spans | 1-3 events and one folder per project |
-| B5 dual-write | R2 | render the folds into `tags.json`/`samples.json` in the 1.4 format; keep writing the `devices/` attrs | a rollback to 1.4 finds current files, offline too | — | today's cost (about 300 KB rewritten per change, debounced) |
-| B6 re-upgrade | R2 | after a rollback: re-import `tags.json` when its hash differs from the last render (unchanged entries skipped; changed ones become legacy events, conflicts if they collide) | as B1 | yes / yes | seconds |
+| H2 hub import | R2 | the hub's `tags.json` and `samples.json` → its own log as `legacy` events in the normal form (§23.1.8) | as H1; the tables stay authoritative for an old hub | skip present ids / prints records, tombstones, same-version divergences | seconds per 1 000 records |
+| H3 bridge | R2 | bridge on; the tables keep serving 1.4 benches. **Verify** with one 1.4 bench and one new bench: a 1.4 create appears on the new bench within seconds; a new-bench edit appears on 1.4 as `UPDATED`; a 1.4 edit of that tag is refused visibly, snaps back and shows as a conflict alternative; a 1.4 delete reaches the new bench | as H1 | — | none |
+| B1 bench logs | R2 | create `store.zarr/logs`, mint the store id, write the README | copy `tags.json`, `samples.json`, `tag_view.json`, `projects.json` to `<data root>/pre-<release>/` (KB). Rollback: switch off; R0 ignores `logs/` | yes / yes | under 1 MB |
+| B2 bench import | R2 | `tags.json` → `tags`, `samples.json` → `samples`: fold to `caught_up` first, then write only the differences, in the normal form (§23.1.8). Local-only tags go to `local-tags`, classified by the persisted shape rule (kind `procedure-error` with origin procedure, `procedures_host.py:1060-1066`; the in-memory set is per session, `core/markers.py:411-422`) and flagged from then on. Entries 1.4 could not parse (kept verbatim, `markers.py:90-92`) go into a per-machine sidecar `tags.unparsed.json` | as B1; the files are unchanged | yes / yes | 655 tags ≈ 0.4 MB, about 1 s (VERIFIED count) |
+| B3 facts import | R2 | `devices/*/attrs.meta` → `facts` (ids = hash(device, t, field, value)), plus one *inferred* fact per device from `current`, stamped at its first sample ("snapshot at migration"), so existing exports keep their values | read-only source | yes / yes, counts the inferred facts | about 2 300 events on the dev machine (VERIFIED count); 24 of 131 sources hold data from before their device's first fact (reviewer count) |
+| B4 spans | R2 | §23.7: spans the user evidently set → campaign definitions + window events, every field pinned; procedure instances migrated in the same preview; local projects off by default | the spans stay in `project.json`, editable | yes, per project / lists spans and instances | 1-3 events and one folder per project |
+| B5 dual-write | R2 | render the folds (render version, §23.1.8), local-only tags and the unparsed sidecar into `tags.json`/`samples.json` in the 1.4 format; keep writing the `devices/` attrs | a rollback to R0 finds the same file content, offline too | — | today's cost (about 300 KB rewritten per change, debounced) |
+| Re-entry | R1b and R2, every start | re-run each import past its watermark: `tags.json`/`samples.json` when their hash differs from the last render (entries equal to a render in the normal form skipped); attrs `meta` entries after the last dual-write (deduped by device, t, field, value); changed `device_meta.json` entries → Lab edits or conflict entries; a changed span → a dialog entry; a `machine.layouts[X]` that R0 erased (it rewrites `working.json` as v1, `app.py:4303-4327`) → re-seeded from that layout's legacy keys | as B1 | yes / yes | seconds |
 | I1 identity | R3 | new files only in the Lab (`systems/`), one commit per user action; `bound:` facts appended, never back-filled | git history; revert the commit | — | — |
 | I2 system from project | R3, optional | "Create system from project…" proposes tracks and bindings from the project's named channels; preview first; one commit; re-running proposes only what is missing; never automatic | git revert | yes / yes | ~1 d to build |
-| O1 operations | R4 | new per-machine files (journal, approvals); the system device appears in the catalog | switch `FERRODAC_SYSTEM_CONTROL` off and delete the per-machine files | — | — |
+| S1 substrate | R4 | write contract, leases, holds, ControlTap; P5 (two writers interleaving) becomes a regression test | switch `FERRODAC_SYSTEM_CONTROL` off: the policy hook then admits every write | — | — |
+| O1 operations | R4 | new per-machine files (recovery log, approvals); the system device appears in the catalog | switch `FERRODAC_SYSTEM_CONTROL` off; the per-machine files stay (audit evidence) | — | — |
 | O2 drivers | R4 | LSC and TPG readbacks; Edwards write if approved | previous build | — | ~3-6 d + bench validation |
-| F4 fleet flag | R5 | a user sets `min_client` in `lab.json` ("All benches run the new version"; in git, so the history shows who); the write guard then strips `legacy` keys from shared layouts on the next save | tag + bundle; the values remain in history and in each `working.json` | — | one commit per layout over time |
-| HP hub projects | R5 | the hub stops materialising project content and backs up Gitea repos as bundles; durable project tombstones; `GetGitCredential` bound to the hub's own Gitea host; then the content mirror stops; after the last 1.4 bench, the proto content fields become `reserved` | hub backups + image tag | — | the redeploy window; bundles the size of all repos |
-| E1 end of legacy | R5 | after 4 weeks with no legacy `Tags`/`Samples` call (the hub logs the last one per agent id): stop the dual-writes, switch the bridge off | the legacy files stay on disk, frozen | — | — |
+| F4 fleet flag | R5 | offered once the fleet list shows no agent below R1b for 30 days; a user sets `min_client` in `lab.json` (in git, so the history shows who); the write guard then strips `legacy` keys and `#` route targets from shared layouts on the next save, and the canonical writer stops escaping non-ASCII | tag + bundle; the values remain in history and in each `working.json` | — | one commit per layout over time |
+| HP hub projects | R5 | once the fleet list shows no 1.4 or R0 agent: the hub stops materialising project content; durable project tombstones; `GetGitCredential` bound to the hub's own Gitea host; then the content mirror stops; later the proto content fields become `reserved` | hub backups + image tag | — | the redeploy window |
+| E1 end of legacy | R5 | once the fleet list shows no agent below R2 for 4 weeks (operator override possible): stop the dual-writes, switch the bridge off; legacy publishes are answered `ok=false` (§23.1.8) | the legacy files stay on disk, frozen; the data-root README says so | — | — |
 
 #### 23.8.4 Order of hub redeploys and client upgrades
 
 1. R0 on every bench, any order. No hub change.
-2. Hub ops: the Gitea profile on, its volume backed up.
-3. R1 on the benches, any order (mixed fleet tolerated, limits below).
-4. **R2: the hub first**, verified (H3), then the benches in any order.
-5. R3 and R4 on the benches. No hub change.
-6. R5: the hub first (additive proto fields, which old clients ignore), then clients.
+2. Hub ops: the Gitea profile on, nightly Gitea bundles, one tested restore.
+3. R1a on the benches, any order.
+4. R1b once every bench runs R0 or newer.
+5. **R2: the hub first** (dry run against the live volume, then the redeploy), verified
+   (H3), then the benches.
+6. R3 and R4 on the benches. No hub change.
+7. R5: the hub first (additive proto fields, which old clients ignore), then clients.
 
-No proto change and no hub image redeploy is needed for R0, R1, R3 and R4.
+**Gates read the fleet list** (§23.2.7): "no agent below version X seen in N days" for
+R1b (X = R0), the R2 benches after H3, F4, HP and E1, each with an explicit operator
+override that names the agents not seen and the viewers shown as unknown. The hub keeps
+no census; the client-only list suffices because every agent's catalog entry carries its
+version (`net/convert.py:118`). Until R0 is everywhere, a 1.4.0 bench silently undoes an
+L2-refused edit, drops `run_dir`/`immutable` from its own recording tags on a render,
+and forgets hub projects on Disconnect.
+
+No proto change and no hub image redeploy is needed for R0, R1a, R1b, R3 and R4.
 
 #### 23.8.5 Mixed versions
 
 | Situation | What happens |
 |---|---|
-| Per-clone attributes | invisible to 1.4 (per clone, on new benches only). A tracked `.gitattributes` would make 1.4 drop a colleague's rename (VERIFIED by the judge), hence per clone |
+| Per-clone attributes | invisible to 1.4 (per clone, on new benches only). A tracked `.gitattributes` would make 1.4 drop a colleague's rename (VERIFIED by the judge), hence per clone. R0 removes the block on a rolled-back bench |
 | Typed merge commits | 1.4 fast-forwards to them as ordinary commits. A 1.4 bench that merges second still keeps ours and can drop a colleague's edit, until it is upgraded |
 | `_conflicts` in files | `Project.save` keeps it (it writes the whole meta); `set_sources`, `set_source_name` and the 1.4 layout autosave drop it, which silently "resolves" the conflict to the 1.4 value (documented) |
-| Index-only apply | 1.4 keeps bump-publishing and applying content; new benches get content by git, which 1.4 has synced for hub projects since 1.2.1 |
-| Write-only content mirror | needed: a thin record would make 1.4 delete layouts (VERIFIED) |
-| Layout v2 | 1.4 loads it (devices and dock read with `.get()`); its autosave writes devices and dock back in; new clients type those keys `legacy` and never apply them (no ping-pong) |
+| Hub record on a legacy reconnect | 1.4.0 and R0 re-apply the newest record at an equal version and push what it wrote; the mandatory content mirror keeps that record equal to the merged git tree, and R0 stops re-applying an equal version (§23.2.2) |
+| Channel wiring | in `source_wiring.json`, which no 1.4 writer touches; a 1.4 rename rewrites only `source_names.json` |
+| Layout v2 | 1.4 loads it (devices and dock read with `.get()`); its autosave writes devices, dock and `#` routes back in, as version 1; new clients read that file with the same schema, type those keys `legacy` and never apply them (no ping-pong) |
 | Unique panel ids | 1.4 imports them |
+| Canonical JSON | non-ASCII escaped and known keys in 1.4's order: no churn when versions alternate |
 | Lab repo | 1.4 lists "Lab … (needs a newer ferroDAC)"; the deletion is guarded (§23.2.2) |
-| Unit journal | 1.4 keeps its local `device_meta.json` and does not see the shared journal until upgraded |
-| Canonical JSON | 1.4 writes `indent=2` in its own key order, which is the order new clients use for known keys: small diffs |
-| 1.4 bench ↔ R2 hub | tags and samples work as today: creates always accepted; edits of legacy-only records accepted; edits of records a new bench edited refused visibly (the 1.4.x message, or the change snaps back on 1.4.0); campaign windows and facts invisible (optional SYSTEM bands, Q-L11) |
+| Unit journal | 1.4 keeps its local `device_meta.json`; its edits reach the Lab by re-entry when the bench upgrades |
+| Project span | 1.4 edits spans and scopes procedures by them; new benches read `watch: "campaign"` as the same span until the instance migration; a later span change becomes a dialog entry |
+| 1.4 bench ↔ R2 hub | tags and samples work as today: creates always accepted; edits and deletes of legacy-only records accepted as field diffs; edits of records a new bench edited refused visibly (or snapping back on 1.4.0) and kept as a conflict alternative; no campaign refs on its tags; campaign windows and facts invisible (optional SYSTEM bands, Q-L11); after E1 every publish answered `ok=false` |
 | R2 bench ↔ R2 hub | per-field merge, history, conflicts; campaign windows and facts shared live |
 | R2 bench ↔ 1.4 hub (wrong order) | compatibility mode with the chip "upgrade the hub"; 1.4 edits of native records become conflicts; campaign windows and facts stay local |
+| Rollback to R0 and back | R0 finds current `tags.json`/`samples.json`/attrs and skips `logs/`; the re-upgrade imports what R0 wrote meanwhile (re-entry) |
 | `track:` keys in shared layouts | 1.4 keeps such a route as intent (`workspace.py:1690-1699`, VERIFIED) and renders it blank (INFERRED; a test must show that a 1.4 re-save keeps the route). The app warns before a shared layout uses track keys while 1.4 benches use the project |
-| System device | 1.4 viewers see its sources and an Abort button; they cannot start operations |
+| System device | 1.4 viewers see its sources and an unconfirmed "Trigger Abort" button (Q-C9); they cannot start operations |
 | Lease refusals | 1.4 viewers receive them as Ack detail text |
 
 ### 23.9 Architectural flags (each needs the user's yes)
@@ -4382,37 +4689,38 @@ No proto change and no hub image redeploy is needed for R0, R1, R3 and R4.
 | # | Change | Kind | Release | Non-architectural alternative |
 |---|---|---|---|---|
 | A-1 | A `logs/` group in every Zarr store, bench and hub: uint8 JSON-lines arrays with the bytes-only codec, an offset index, a commit point and a hash chain; a store id in `logs/zarr.json`; a store `README.md` | storage format | R2 | keep `tags.json`/`samples.json`/attrs as the rest: no history, whole-file rewrites, the O(n) attrs log; contradicts "in the Zarr store" |
-| A-2 | The `Store` service gains `GetLogState`/`AppendLog`/`WatchLogs` and their messages; additive, `CONTRACT_VERSION` unchanged | proto | R2 | a client-only cut: logs rest locally and the wire stays `Tags`/`Samples` LWW; campaign windows and facts are then not shared at all |
-| A-3 | Hub `LogHub`: replicas in `hub.zarr/logs`, fsync commit in the store executor, fan-out, a RAM-only mode, `logs/` skipped in `ListSources` and the sweeps, added to the backup mirror | hub | R2 | none that shares facts or campaign windows |
-| A-4 | Tags and samples: whole-record LWW → per-field causal merge (multi-value registers, add-wins sets for projects, refs, parents); `Marker.version` becomes the legacy render version; conflicts become user state | data model | R2 | keep LWW, losing concurrent edits of different fields and the live-tier conflict dialog |
-| A-5 | Writer identity = a store id minted with `logs/` and rotated when a copy is detected (install id) | data model | R2 | the hostname, which collides for cloned PCs and splits history on a rename |
-| A-6 | Device provenance → the replicated `facts` stream: one event per flush, stamped at the change, no back-extrapolation, new fields `name:`/`wiring:`/`note:`/`project`/`bound:`/`file:<role>`; attrs dual-written until R5 | storage format | R2 (`bound:` in R3) | keep the attrs log on each bench, so provenance never leaves the bench |
-| A-7 | The legacy bridge refuses a 1.4 edit of a record a new bench has edited (it snaps back); creates and edits of 1.4-only records accepted as LWW | hub behaviour, mixed versions | R2 | accept every 1.4 edit as LWW (silently overriding concurrent edits), or make 1.4 read-only for tags (1.4 alarms then lost from the shared view) |
+| A-2 | The `Store` service gains `GetLogState`/`AppendLog`/`WatchLogs` and their messages, with the hub's `lab_id` in `LogState`/`LogAck` and `prev_hash` in `LogBatch`; additive, `CONTRACT_VERSION` unchanged | proto | R2 | a client-only cut: logs rest locally and the wire stays `Tags`/`Samples` LWW; campaign windows and facts are then not shared at all |
+| A-3 | Hub `LogHub`: replicas in `hub.zarr/logs`, fsync commit on its own executor, fan-out before the ack, a RAM-only mode, `logs/` skipped in `ListSources` and the sweeps, append-only JSON-lines log backups, a `lab_id` in the deployment config | hub | R2 | none that shares facts or campaign windows |
+| A-4 | Tags and samples: whole-record LWW → per-field causal merge (multi-value registers, add-wins sets for projects, refs, parents), written as field diffs by every writer; `Marker.version` becomes the legacy render version; conflicts become user state | data model | R2 | keep LWW, losing concurrent edits of different fields and the live-tier conflict dialog |
+| A-5 | Writer identity = a store id minted with `logs/`, rotated before the first append when a copy, a restored backup or a fork is detected (install id, an outside high-water mark); event ids `<writer>.<stream>.<row>`; the install id also names a system's controller | data model | R2 (controller R3) | the hostname, which collides for cloned PCs and splits history on a rename |
+| A-6 | Device provenance → the replicated `facts` stream: one event per flush, stamped at the change, no back-extrapolation, new fields `name:`/`wiring:`/`project`/`bound:`/`instrument`/`file:<role>`; σ chosen at acquisition from the Lab; no correction overlay; attrs dual-written until R5 | storage format | R2 (`bound:` in R3) | keep the attrs log on each bench, so provenance never leaves the bench |
+| A-7 | The legacy bridge refuses a 1.4 edit of a record a new bench has edited (it snaps back; the value is kept as a conflict alternative); creates, edits and deletes of 1.4-only records accepted as field diffs; after E1 legacy publishes answered `ok=false` | hub behaviour, mixed versions | R2 | accept every 1.4 edit as LWW (silently overriding concurrent edits), or make 1.4 read-only for tags (1.4 alarms then lost from the shared view) |
 | A-8 | `EXPORT_VERSION` 3 → 4: `events.jsonl`, `provenance.csv`, provenance timelines in the manifest; store-slice exports carry filtered export logs | export format | R2 | `tags.csv` only: no edit history, no names, wiring or certificate in effect |
 | A-9 | Rolling the hub back from R2 requires parking `hub.zarr/logs`; the hub must be deployed before any R2 bench | hub operations | R2 | also ship a 1.4.x hub patch with the reserved-group skip |
 | A-10 | 1.2 project spans become campaign definitions (Lab) and window events with deterministic ids; the span stays as read-only legacy | data model | R2 | keep the project span as the only campaign notion |
-| A-11 | The hub project record becomes an index entry; content sent write-only for 1.4 benches; published only on create, rename, description, share, delete, doorbell. No hub code change | data model | R1 | keep applying content and stop only the autosave bump (the 1.4.x stopgap): two channels for one datum remain |
-| A-12 | The Lab repository as the reserved hub project id `ferrodac-lab`, provisioned through the existing PublishProject + Gitea path; 1.4 benches list it as a project | data model | R1 | a hand-provisioned Gitea URL in settings, or a local-only Lab (nothing shared) |
-| A-13 | Typed files gain the reserved `_conflicts` and `format` keys and are written by one canonical writer; document and byte conflicts become committed sibling files | storage format (tracked files) | R1 | keep-ours and abort (today) |
-| A-14 | The layout split: shared `layouts/*.json` v2; `working.json` v2 `machine.layouts`; a bound shared layout per project; unique panel ids. Behaviour change: a colleague's layout no longer adopts their devices or window geometry | storage format | R1 | keep one session dict in shared layouts (devices and window travel; the ping-pong stays) |
-| A-15 | Lab formats: `lab.json`; `spec.json` incl. the default uncertainty model; `unit.json`, `journal.md`, immutable `certificates/`; `campaign.json`; `system.json`, `bindings.json`, `operations/*.json` | storage format | R1-R4 | definitions stay in code and per-machine files |
-| A-16 | Per clone, never tracked: `.git/info/attributes`; `.git/ferrodac/{sync.json, docs.json, conflicts.json, backup/}` (the record version moves out of `project.json`); per machine `hub_index.json` | storage format (untracked) | R1 | per-command `-c core.attributesFile` for the attributes (Q-F1) |
-| A-17 | Git becomes mandatory for shared content; MinGit bundled in the Windows build (tens of MB, GPLv2 notice); Gitea mandatory and backed up, since it holds the Lab and the targets of the store's certificate references | dependency / deployment | R0-R1 | git optional, shared content silently unsynced (today) |
-| A-18 | `source_names.json` gains a `wiring` map (decision D) | storage format (additive) | R1 | wiring only as notes inside systems |
+| A-11 | The hub project record becomes an index entry derived from `project.json`; its content is republished write-only after every push until HP, so 1.4 and R0 benches never revert git edits. No hub code change | data model | R1b | keep applying content and stop only the autosave bump (the 1.4.x stopgap): two channels for one datum remain |
+| A-12 | The Lab repository as the reserved hub project id `ferrodac-lab`, provisioned through the existing PublishProject + Gitea path; 1.4 benches list it as a project | data model | R1b | a hand-provisioned Gitea URL in settings, or a local-only Lab (nothing shared) |
+| A-13 | Typed files gain the reserved `_conflicts` and `format` keys and are written by one canonical writer; document and byte conflicts become committed sibling files | storage format (tracked files) | R1a | keep-ours and abort (today) |
+| A-14 | The layout split: shared `layouts/*.json` v2; `working.json` v2 `machine.layouts`; a bound shared layout offered per project; unique panel ids. Behaviour change: a colleague's layout no longer adopts their devices or window geometry | storage format | R1b | keep one session dict in shared layouts (devices and window travel; the ping-pong stays) |
+| A-15 | Lab formats (`format` as the version key everywhere, ISO-8601 UTC times, one `retired` flag; `FORMAT.md` in every repo): `lab.json`; `spec.json` incl. the default uncertainty model; `unit.json`, `journal.md`, immutable `certificates/`; `campaign.json`; `system.json`, `bindings.json`, `operations/*.json` | storage format | R1b-R4 | definitions stay in code and per-machine files |
+| A-16 | Per clone, never tracked: `.git/info/attributes`; `.git/ferrodac/{sync.json, docs.json, conflicts.json, backup/}` (the record version moves out of `project.json`); per machine `hub_index.json` | storage format (untracked) | R1a | per-command `-c core.attributesFile` for the attributes (Q-F1) |
+| A-17 | Git becomes mandatory for shared content; MinGit bundled in the Windows build (tens of MB, GPLv2 notice); Gitea mandatory and backed up, since it holds the Lab and the targets of the store's certificate references | dependency / deployment | R0-R1a | git optional, shared content silently unsynced (today) |
+| A-18 | A new typed file `source_wiring.json` (wiring notes, decision D), separate because 1.4 rewrites `source_names.json` | storage format (additive) | R1b | wiring only as notes inside systems |
 | A-19 | Identity concepts (instrument type/unit, acquisition channel, track, the time-interval binding table) and the reserved `track:` series namespace that layouts, exports, replay and procedure sinks may reference | data model (client-only) | R3 | none needed; flagged because layouts and exports start carrying a new kind of key |
-| A-20 | The write contract: `Origin` on writes, `WritePolicy` on the lane thread, `WriteOutcome`, `WriteRefused`, strict setpoints; the GUI-independent ControlTap | core and driver contract (not wire, not storage) | R1 | classify outcomes by error text and read `engine.latest()` (fragile; freezes when the GUI stalls) |
-| A-21 | The system device: a virtual device (driver `system`) with a JSON `request` sink (`by` self-declared, `req` retry key), `abort`, and `op.*` fact sources over the existing catalog, Command, prompt and tag RPCs | device contract on the existing wire | R4 | this *is* the non-architectural path (chosen over A-24) |
+| A-20 | The write contract: `Origin` on writes, `WritePolicy` in `_write_confirmed` on the lane thread, `WriteOutcome`, `WriteRefused`, strict setpoints, the readback declaration (`readback_of`, measured or echo), declared internal actuations; the GUI-independent ControlTap | core and driver contract (not wire, not storage) | R4 | classify outcomes by error text and read `engine.latest()` (fragile; freezes when the GUI stalls) |
+| A-21 | The system device: a virtual device (driver `system`) with one `abort` sink and `op.*` fact sources over the existing catalog, Command, prompt and tag RPCs; no start sink in v1 | device contract on the existing wire | R4 | this *is* the non-architectural path (chosen over A-24) |
 | A-22 | Hub: a never-drop control queue for Command/Configure/Abort, separate from frame demand; an Ack wait per command that fits slow drivers | hub | R5 | viewers treat a missing Ack as unknown, confirm through the state source, re-send the idempotent Abort (v1) |
-| A-23 | `CommandRequest.by` and an idempotency key; token enforcement (RBAC §13); TLS | proto + hub | R5 | the request JSON plus a per-bench setting that refuses remote starts by default (v1) |
+| A-23 | `CommandRequest.by` and an idempotency key; token enforcement (RBAC §13); TLS | proto + hub | R5 | no remote start (v1) |
 | A-24 | Dedicated `RunOperation`/`WatchOperations` RPCs with a progress stream | proto + hub | not chosen | A-21 |
 | A-25 | The hub stops materialising project content; Gitea bundle backups; durable project tombstones; `GetGitCredential` bound to the hub's Gitea host; later the proto content fields `reserved` | hub, then proto | R5 | keep the write-only content mirror for good |
 | A-26 | An append-only command/control log and a sink-value state stream in the store | storage format | deferred | audit as tags (chosen for v1) |
-| A-27 | Principles: §7.5 "we don't record commands" now has an exception (operations and system actuators, recorded as tags); §20.5 "freeze the bytes into the store" becomes "path + sha256 + commit; git history is the freeze; exports copy the bytes", which requires that the **Lab history is never rewritten** | design principle | R1-R4 | copy certificate bytes into the store at record time |
-| A-28 | Design record: §20.1 becomes "the one channel that owns a datum resolves its conflicts" (git resolves definitions with the typed merge; for documents it defers to the room); §8.2's layer table and conflict paragraph replaced by §23.0/§23.2; §20.4's Nextcloud instruments folder superseded by the Lab repository | design record | R1 | — |
+| A-27 | Principles: §7.5 "we don't record commands" now has an exception (operations and system actuators, recorded as tags); §20.5 "freeze the bytes into the store" becomes "path + sha256 + commit; git history is the freeze; exports copy the bytes", which requires that the **Lab history is never rewritten** | design principle | R1b-R4 | copy certificate bytes into the store at record time |
+| A-28 | Design record: §20.1 becomes "the one channel that owns a datum resolves its conflicts" (git resolves definitions with the typed merge; for documents it defers to the room); §8.2's layer table and conflict paragraph replaced by §23.0/§23.2; §20.4's Nextcloud instruments folder superseded by the Lab repository | design record | R1a | — |
 
 ### 23.10 Open questions for the user
 
-Each has a recommendation and states the trade-off.
+Each has a recommendation and states the trade-off. Resolved questions are dropped
+without renumbering (Q-F8: the content mirror is the doorbell; Q-C10: no Pause in v1).
 
 **General**
 - **Q-G1 Who gets the conflict dialog automatically?** Recommended: only benches whose
@@ -4430,9 +4738,9 @@ Each has a recommendation and states the trade-off.
   event times; the fold is verified order-independent). Alternative: hub sequencing (one
   linear history, but offline benches see their state reshuffled on reconnect, and a
   wiped hub cannot be refilled without picking an authoritative bench).
-- **Q-L2 1.4 edits of a tag a new bench already edited**: refuse visibly (recommended;
-  creates and edits of 1.4-only tags still work) or accept as LWW (silently overrides
-  concurrent edits, as 1.4 does today)?
+- **Q-L2 1.4 edits of a tag a new bench already edited**: refuse visibly and keep the
+  1.4 value as a conflict alternative (recommended; creates and edits of 1.4-only tags
+  still work) or accept as LWW (silently overrides concurrent edits, as 1.4 does today)?
 - **Q-L3 Placement of the RPCs**: on the existing `Store` service (recommended; the
   literal "through the store sync") or a new `Logs` service. The same proto change
   either way.
@@ -4443,10 +4751,10 @@ Each has a recommendation and states the trade-off.
 - **Q-L6 Redaction**: logs are append-only and replicated, so a secret typed into a tag
   comment can be hidden but not erased. Is an operator tool needed that rewrites every
   replica of one writer's log (and rotates that writer), or is "hide" enough?
-- **Q-L7 Replica refill**: any bench may refill a wiped hub, so the lab survives losing
-  the hub or any one bench. Until per-writer keys exist (RBAC §13) that also lets a
-  client forge another writer's events, as forging a tag is possible today. All benches,
-  or admin only?
+- **Q-L7 Replica refill**: any bench may refill a wiped hub of its own lab (`lab_id`), so
+  the lab survives losing the hub or any one bench. Until per-writer keys exist (RBAC
+  §13) that also lets a client forge another writer's events, as forging a tag is
+  possible today. All benches, or admin only?
 - **Q-L8 Store-less hub** (`HUB_STORE_OPTIONAL=1`): relay logs from RAM with a "not
   durable" chip, or refuse logs there?
 - **Q-L9 Export privacy**: should `events.jsonl` carry the full edit history of exported
@@ -4456,10 +4764,17 @@ Each has a recommendation and states the trade-off.
   correct, but a behaviour change. OK?
 - **Q-L11 Campaign bands for 1.4 benches** (the hub renders runs as fixed SYSTEM tags of
   kind `campaign`) during the rollout, or leave 1.4 without campaigns?
-- **Q-L12 Storm guard**: at most 10 emitted tags per second per device, the excess
-  coalesced into one summary event. The right default? Per device or per channel?
+- **Q-L12 Storm guard**: a token bucket per device and tag kind (a burst of 20, then 1
+  per 10 s; the excess coalesced into one region tag per burst): about 10 000 events a
+  day for one flapping device instead of about 950 000. The right default, as a lab
+  setting?
 - **Q-L13 Dual-write window**: renders and attrs kept current until 4 weeks after the
   last legacy client. Right for your lab, including the Windows bench?
+- **Q-L14 A late campaign End** (an offline bench ended a campaign others kept working
+  on): the End does not cut work it had not seen and becomes a proposal (recommended), or
+  the earliest End wins outright, as the 2026-12-15 campaign revision said (simpler, but
+  the benches that kept working see the campaign end in the past and their later tags
+  lose the stamp)?
 
 **Files tier and Lab**
 - **Q-F1 Attributes mechanism**: decided as per-clone `.git/info/attributes`. Verified
@@ -4487,13 +4802,11 @@ Each has a recommendation and states the trade-off.
 - **Q-F7 Certificates people keep in Nextcloud**: copy the PDF into git
   (self-contained; the repo grows about 0.1-2 MB per certificate) or store only a link
   (smaller, but it can dangle)?
-- **Q-F8 Doorbell** (bump the index record after a push; about 1-3 s; no hub change) or
-  polling only (`git ls-remote` every 10 s for the active project and the Lab, 60 s for
-  the others)?
 - **Q-F9 Lab provisioning**: automatic by the first new bench that connects (announced
   in the status bar; recommended) or an explicit "Set up shared Lab" button?
-- **Q-F10 Fleet flag**: set by a user action (recommended) or inferred automatically
-  (the hub has no client-version census today)?
+- **Q-F10 Fleet flag**: set by a user, offered once the client-only fleet list shows no
+  older agent for 30 days (recommended), or set automatically from that list (viewers
+  without devices are invisible to it)?
 - **Q-F11 `device_meta.json` after the import**: left in place, read-only, as a backup
   (recommended), or archived after a grace period?
 - **Q-F12 MinGit**: confirm the size budget, and verify the shell-function credential
@@ -4524,21 +4837,25 @@ Each has a recommendation and states the trade-off.
   until Abort (recommended, with an always-visible one-click Abort) vs "Take manual
   control", which aborts the operation first. Also offer "Abort and leave the hardware as
   it is" (skips the safe state; critical confirm; tagged)?
-- **Q-C3 Hub or viewer loss** during an operation started from another PC: continue
-  (recommended default; the bench owns the run), pause at the next step, or run the safe
-  state (dead-man). Settable per operation via `on_hub_loss`?
+- **Q-C3 Remote start in v1?** Recommended: no. In v1 an operation is started, its
+  questions answered and a crash recovered at the controller PC; every PC sees the panel
+  and can Abort. Remote start, remote answers and recovery come in R5 with
+  authentication, a never-drop queue and an `on_hub_loss` rule. Trade-off: until R5 a user
+  at another PC must walk to the bench or use remote desktop, vs an unauthenticated start
+  path over a queue that drops the oldest command. Driving single valves remotely through
+  the device settings stays possible (with permissives).
 - **Q-C4 App shutdown during a run**: refuse to quit until it finishes or is aborted
   (recommended default), run the safe state then quit, or quit and leave the hardware as
-  it is (today's driver philosophy, journaled as `abandoned`)?
+  it is (today's driver philosophy, recorded as `abandoned`)?
 - **Q-C5 Pumps in the vent example**: enable start/stop/vent in the Edwards nEXT driver,
   which is read-only by construction today, or keep pump control in the LSC firmware or
   a dedicated controller? Should Shelly relays become sinks?
-- **Q-C6 Approval gate**: changed control definitions (operations, safe state,
-  permissives, controller, actuator bindings) pulled from git are disabled on the
-  controller bench until an operator there reviews the diff and approves (recommended;
-  per machine, by content hash). Trade-off: protection against a colleague's edit
-  silently changing what a button does, vs one extra click after each edit. Who may
-  approve once RBAC exists?
+- **Q-C6 Approval gate**: any change to a controlled system except its labels and
+  descriptions (operations, safe state, permissives, logic, tracks, controller, every
+  binding row) pulled from git disables its operations on the controller bench until an
+  operator there reviews the diff and approves (recommended; per machine, by content
+  hash). Trade-off: protection against a colleague's edit silently changing what a button
+  does, vs one extra click after each edit. Who may approve once RBAC exists?
 - **Q-C7 Standing permissives on every write path**: should a rule like "the vent valve
   opens only if the turbo is below 50 Hz" also refuse writes from the plain device
   settings, routes, the local API and other PCs (recommended), and should a local
@@ -4548,20 +4865,24 @@ Each has a recommendation and states the trade-off.
   (recommended; consistent with §7.5; a corrected binding re-derives history) or
   persisted on the controller (simpler for 1.4 viewers, but it freezes old bindings)?
   The controller's own decisions (`op.*.ready`, `op.*.state`) are stored either way.
-- **Q-C9 Start vs abort rights** once RBAC exists: Abort from any authenticated surface
-  (in v1 from anyone, hub viewers included); Start needs the Operator role; remote start
-  stays off by default per bench and per operation. Agree?
-- **Q-C10 Pause** in v1 (stop before the next step, keep the lease and the guards), or
-  only Abort?
+- **Q-C9 Abort for everyone**: in v1 anyone can Abort from any PC, hub viewers included;
+  once RBAC exists, Abort from any authenticated surface and Start with the Operator role.
+  Trade-off: 1.4 viewers render the abort sink as an unconfirmed "Trigger Abort" button
+  (`ui/docks.py:869-872`; new clients hide it from `sink.list` in favour of
+  `system.abort`), so a stray click aborts a run and drives the safe state (valves close
+  mid-process). A reason prompt would slow a real emergency, so none is asked. Agree?
 - **Q-C11 Automation**: may a tag, a procedure result or a schedule start an operation
   ("vent automatically after the bake-out report says done")? Recommended: not in v1;
   operations start only on an explicit request.
-- **Q-C12 Systems spanning several benches**: v1 requires every actuator and every
-  guard, precondition and confirm input of an operation to be local to the one
-  controller bench (measure-only tracks may come from anywhere). Acceptable, or is a
-  cross-bench system needed soon? It would need A-22 and A-23 first.
+- **Q-C12 Systems spanning several benches**: v1 requires every actuator and every input
+  the control path reads (guards, conditions, confirms, permissives, logic) to be local
+  to the one controller bench (display-only tracks may come from anywhere). Acceptable,
+  or is a cross-bench system needed soon? It would need A-22 and A-23 first.
 
 **Rollout**
-- **Q-R1 Release order**: the files tier first (R1: no hub redeploy, fixes the active
-  bugs; recommended) or the live store first (history and per-field merge for tags
+- **Q-R1 Release order**: the files tier first (R1a/R1b: no hub redeploy, fixes the
+  active bugs; recommended) or the live store first (history and per-field merge for tags
   sooner, but a hub redeploy before the bug fixes)?
+- **Q-R2 Rollback floor**: once R1a has run, a bench rolls back to R0, not to 1.4.0
+  (1.4.0 would block syncs on the leftover per-clone `-merge` and, after R2, show a
+  phantom `logs` source). Acceptable?
