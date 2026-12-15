@@ -345,6 +345,8 @@ class DocView(QWidget):
         self._js_ready = False           # has the JS bridge handshake completed?
         self._pending_collab = False     # asked to collaborate before the JS was ready
         self._save_failed = False        # the last in-app save failed (header shows it)
+        self._prev_failed = ""           # a late save of the doc shown before failed (its
+        #                                  name; the header says so until the next open)
         self._shown: dict = {}           # every doc this view showed (ordered, bounded)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -468,7 +470,8 @@ class DocView(QWidget):
             self._shown.pop(next(iter(self._shown)))
         self._dir = os.path.dirname(self._path)
         self._save_failed = False
-        self._title.setText(os.path.basename(self._path))
+        self._prev_failed = ""
+        self._show_title()
         if os.path.exists(self._path):
             self._watcher.addPath(self._path)
         if os.path.isdir(self._dir):
@@ -535,7 +538,10 @@ class DocView(QWidget):
 
         A failed save is reported to the log (rate-limited, per path) and shown in
         the header, which reads "⚠ <name> — NOT saved" until a save succeeds. A
-        failing post-save hook (``services.saved``) is reported; the save stands."""
+        failed late save of the PREVIOUS doc is named as that doc in the header
+        (after the open doc's name) until the next doc is opened — it never marks
+        the open doc unsaved. A failing post-save hook (``services.saved``) is
+        reported; the save stands."""
         target = self._path if path is None else path
         if not target:
             return
@@ -559,13 +565,28 @@ class DocView(QWidget):
                     report(log, "post-save hook", key=target)
         except Exception:                        # noqa: BLE001 — reported + shown in the header
             report(log, "document save", key=target)
-            self._save_failed = True
-            self._title.setText(f"⚠ {os.path.basename(target)} — NOT saved "
-                                "(see the log)")
+            if current:
+                self._save_failed = True
+            else:                                # a late save of the doc shown before
+                self._prev_failed = os.path.basename(target)
+            self._show_title()
             return
         if current and self._save_failed:        # saved again: clear the header warning
             self._save_failed = False
-            self._title.setText(os.path.basename(target))
+            self._show_title()
+        elif not current and self._prev_failed == os.path.basename(target):
+            self._prev_failed = ""               # a later save of it went through
+            self._show_title()
+
+    def _show_title(self) -> None:
+        """The header: the open doc's name, flagged when its last save failed, and
+        a failed late save of the previous doc named as such."""
+        name = os.path.basename(self._path or "")
+        text = f"⚠ {name} — NOT saved (see the log)" if self._save_failed else name
+        if self._prev_failed:
+            text += (f"   ·   ⚠ {self._prev_failed} (previous doc) — NOT saved "
+                     "(see the log)")
+        self._title.setText(text)
 
     def _open_picker(self) -> None:
         start = self._dir or os.getcwd()

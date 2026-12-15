@@ -1853,3 +1853,33 @@ def test_joining_a_room_right_after_typing_never_empties_the_file(qapp, tmp_path
         dv._stop_collab()
         dv.deleteLater()
 
+
+@pytest.mark.ui
+def test_a_failed_late_save_of_the_previous_doc_is_named_as_that_doc(qapp, tmp_path):
+    """The final save of a.md reaching Qt after b.md was opened, and failing, set
+    the header to "⚠ a.md — NOT saved" while b.md was shown, and marked b.md as
+    the unsaved one. It now names a.md as the previous doc after b.md's name,
+    until the next doc is opened; b.md's own saves are unaffected."""
+    from ferrodac.ui.docs import DocView
+    a = tmp_path / "a.md"
+    b = tmp_path / "b.md"
+    c = tmp_path / "c.md"
+    for f in (a, b, c):
+        f.write_text("x\n", encoding="utf-8")
+    dv = DocView()
+    try:
+        dv.open(str(a))
+        dv.open(str(b))
+        (tmp_path / "a.md.tmp").mkdir()                 # a.md cannot be written
+        dv.bridge.save(str(a), "late\n")
+        title = dv._title.text()
+        assert title.startswith("b.md") and "a.md (previous doc) — NOT saved" in title
+        assert not dv._save_failed
+        dv.bridge.save(str(b), "B\n")                   # b.md's own save: fine
+        assert b.read_text(encoding="utf-8") == "B\n"
+        assert "a.md (previous doc)" in dv._title.text()
+        dv.open(str(c))
+        assert dv._title.text() == "c.md"
+    finally:
+        (tmp_path / "a.md.tmp").rmdir()
+        dv.deleteLater()
