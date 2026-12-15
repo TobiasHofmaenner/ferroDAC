@@ -1,0 +1,921 @@
+"""Chart flicker after a Timeline load from the hub: frame-by-frame reproductions
+(v1.4.0 field report, 2026-12-15).
+
+The report: after loading a past window from the hub through the Timeline and then
+dragging / zooming a dashboard chart, curves "pop in and out of existence", and a
+shown data chunk does not reach the left edge of the plot, so the data seems to
+start there although the hub holds earlier data.
+
+Companions: tests/test_chart_flicker_writepaths.py (each write path, reads
+delivered by hand) and tests/test_chart_window_edges.py. This file replays whole user sessions on a simulated 60 Hz frame clock and
+drives the REAL pieces end to end:
+
+- a real ``ChartPanel`` (pyqtgraph, clipToView + peak autoDownsample, log Y),
+  shown offscreen at a dashboard-tile size,
+- the real ``ChartFeed`` (the single curve-buffer writer, DESIGN §22),
+- the real ``Resolver`` over an empty local store + RAM ring, the real
+  ``PrefetchCache``, and the real ``HubReadTier`` (only its gRPC stub is faked,
+  backed by a real ``ZarrStore`` holding the hub's complete copy — the hub's Query
+  servicer is ``store.query``, server/hub/service.py),
+- the real ``PlaybackPrefetcher`` (its passes stepped on a worker thread),
+- the real app glue ``MainWindow._replay_reset`` / ``_on_prefetch_filled`` /
+  ``_flush_prefetch_redraw`` / ``_chart_coverage``, bound to a stand-in ``self``.
+
+Simulated time: ReadService results land a fixed number of frames after submit
+(computed at submit, on a worker thread, as the pool does — HubReadTier.coverage
+blocks for a fresh answer only off the main thread), with ReadService's key
+supersession; Qt single-shot timers (the 150 ms zoom debounce, the 150 ms
+prefetch-redraw coalesce) fire after the equivalent number of frames; gestures are
+the exact ViewBox calls a wheel notch (scaleBy about the cursor), a drag
+(translateBy) and a rubber band (setRange) make, each followed by
+``sigRangeChangedManually``. After every frame the harness records, per curve,
+what pyqtgraph PAINTS (``PlotDataItem.getData()``: after the log map, clipToView
+and peak downsampling): points in view, the drawn x extent, the fraction of the
+view width the drawn polyline spans, and the curve buffer's extent.
+
+Every test is ``xfail(strict=True, raises=AssertionError)`` with the mechanism as
+its reason: it asserts what the user expects and fails today; a broken
+precondition raises ``_Unexpected`` instead, which is a real failure. Set
+FLICKER_LOG=<dir> to dump the per-frame logs.
+"""
+
+from __future__ import annotations
+
+import heapq
+import math
+import os
+import tempfile
+import threading
+import types
+
+import numpy as np
+import pytest
+
+pytest.importorskip("grpc")
+
+BASE = 1_700_000_000.0              # absolute epoch seconds (charts use a DateAxis)
+HOUR = 3600.0
+HUB_T0, HUB_T1 = BASE, BASE + 12 * HOUR      # the hub's complete copy: 12 h @ 1 Hz
+NOW = BASE + 13 * HOUR
+W0, W1 = BASE + 2 * HOUR, BASE + 10 * HOUR   # the window the Timeline loads (8 h)
+KEYS = ("lab/p1", "lab/p2")
+FRAME_MS = 1000.0 / 60.0
+HUB_LATENCY = 12                    # frames a hub-touching window query takes (~200 ms)
+LOCAL_LATENCY = 3                   # frames a local-only one takes (~50 ms)
+PASS_EVERY = 15                     # prefetcher heartbeat: 0.25 s
+
+
+def _signal(key, t):
+    """Pressure-like, strictly positive (log axis), with structure at several scales."""
+    ph = 0.0 if key.endswith("1") else 1.3
+    return 1e-6 * (3.0 + np.sin(2 * np.pi * (t - BASE) / 1800.0 + ph)
+                   + 0.4 * np.sin(2 * np.pi * (t - BASE) / 47.0 + ph))
+
+
+# -- simulated time ---------------------------------------------------------------
+
+class _Frames:
+    """A frame clock: callbacks scheduled N frames ahead, run in order at their frame."""
+
+    def __init__(self):
+        self.n = 0
+        self._q: list = []
+        self._seq = 0
+
+    def after(self, frames, fn) -> None:
+        self._seq += 1
+        heapq.heappush(self._q, (self.n + max(0, int(frames)), self._seq, fn))
+
+    def ms(self, ms) -> int:
+        return max(1, math.ceil(ms / FRAME_MS))
+
+    def run_due(self) -> None:
+        while self._q and self._q[0][0] <= self.n:
+            _, _, fn = heapq.heappop(self._q)
+            fn()
+
+
+class _FrameTimer:
+    """Single-shot QTimer stand-in on the frame clock (restart semantics kept)."""
+
+    def __init__(self, frames, interval_ms, fn):
+        self._frames, self._n, self._fn = frames, frames.ms(interval_ms), fn
+        self._gen = 0
+        self._active = False
+
+    def start(self, *_a) -> None:
+        self._gen += 1
+        self._active = True
+        g = self._gen
+        self._frames.after(self._n, lambda: self._fire(g))
+
+    def _fire(self, g) -> None:
+        if g == self._gen and self._active:
+            self._active = False
+            self._fn()
+
+    def stop(self) -> None:
+        self._gen += 1
+        self._active = False
+
+    def isActive(self) -> bool:                       # noqa: N802 — QTimer API
+        return self._active
+
+
+def _qtimer_shim(frames):
+    """`QTimer` as app.py uses it (QTimer.singleShot(ms, fn)) on the frame clock."""
+    class _QTimer:
+        @staticmethod
+        def singleShot(ms, fn):                       # noqa: N802 — QTimer API
+            frames.after(frames.ms(ms), fn)
+    return _QTimer
+
+
+def _on_worker(fn):
+    """Run fn on a worker thread and wait: HubReadTier.coverage blocks for a fresh
+    answer only OFF the main thread — exactly as on the ReadService / prefetch pools."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["res"] = fn()
+        except Exception as exc:                      # noqa: BLE001 — handed back
+            box["exc"] = exc
+    th = threading.Thread(target=run)
+    th.start()
+    th.join()
+    return box
+
+
+# -- the hub -----------------------------------------------------------------------
+
+class _HubTimeout(Exception):
+    """What a grpc DEADLINE_EXCEEDED looks like to HubReadTier (it catches anything)."""
+
+
+class _HubStub:
+    """The hub's Store service over a real ZarrStore (the hub's Query servicer is
+    ``store.query`` — server/hub/service.py). ``fail_next(n)`` makes the next n
+    Query RPCs time out (a 4 s deadline under load)."""
+
+    def __init__(self, store, keys):
+        self.store, self.keys = store, keys
+        self.queries = 0
+        self.raw_reads = 0
+        self.fail_queries: set = set()
+        self.failed = 0
+
+    def fail_next(self, n) -> None:
+        self.fail_queries |= set(range(self.queries + 1, self.queries + 1 + n))
+
+    def GetCoverage(self, req, timeout=None):        # noqa: N802 — gRPC stub API
+        ivs = self.store.coverage(req.source) if req.source in self.keys else []
+        return types.SimpleNamespace(
+            intervals=[types.SimpleNamespace(t0=a, t1=b) for a, b in ivs])
+
+    def Query(self, req, timeout=None):              # noqa: N802
+        self.queries += 1
+        if self.queries in self.fail_queries:
+            self.failed += 1
+            raise _HubTimeout(f"DEADLINE_EXCEEDED (query #{self.queries})")
+        x, y = self.store.query(req.source, req.t0, req.t1, req.max_points or 2000)
+        return types.SimpleNamespace(x=x, y=y)
+
+    def ReadRaw(self, req, timeout=None):            # noqa: N802
+        self.raw_reads += 1
+        t, v = self.store.read_raw(req.source, req.t0, req.t1)
+        return types.SimpleNamespace(t=t, v=v, total_values=len(t))
+
+    def ListSources(self, req, timeout=None):        # noqa: N802
+        return types.SimpleNamespace(sources=[
+            types.SimpleNamespace(key=k, name=k, unit="mbar", dtype="scalar")
+            for k in self.keys])
+
+
+def _hub_tier(stub):
+    from ferrodac.net.readtier import HubReadTier
+    t = HubReadTier.__new__(HubReadTier)              # no channel: the stub is faked
+    t.stub = stub
+    t.token = ""
+    t.timeout = 4.0
+    t.bulk_timeout = 30.0
+    t.page_values = 500_000
+    t._dtypes = None
+    t._cov_ttl = 3.0
+    t._cov_cache = {}
+    t._cov_inflight = set()
+    t._cov_lock = threading.Lock()
+    t._reads = None
+    return t
+
+
+# -- ReadService on the frame clock -------------------------------------------------
+
+class _FrameReads:
+    """ReadService's contract (asyncread.py): supersession by key (a newer same-key
+    request cancels the older ticket, whose result is then never delivered), work
+    run on a worker, the result marshalled to the GUI thread later. Here 'later' is
+    a fixed number of frames: HUB_LATENCY if the read reached the hub stub, else
+    LOCAL_LATENCY."""
+
+    def __init__(self, resolver, frames, stub):
+        from ferrodac.store.asyncread import Ticket
+        self._Ticket = Ticket
+        self.resolver, self.frames, self.stub = resolver, frames, stub
+        self._pending: dict = {}
+        self.log: list = []                # (frame, request, key, latency)
+        self.superseded: list = []         # (frame, key, request) cancelled before delivery
+        #                                    (the frame is the superseding submit's)
+        self.delivered: list = []          # (frame, key, request)
+
+    def _submit(self, fn, key, on_result, on_error, what):
+        ticket = self._Ticket()
+        old = self._pending.get(key)
+        if old is not None and not old[0].cancelled:
+            old[0].cancel()
+            self.superseded.append((self.frames.n, key, old[1]))
+        self._pending[key] = (ticket, what)
+        q0 = self.stub.queries
+        box = _on_worker(fn)
+        lat = HUB_LATENCY if self.stub.queries != q0 else LOCAL_LATENCY
+        self.log.append((self.frames.n, what, key, lat))
+
+        def deliver():
+            if self._pending.get(key, (None,))[0] is ticket:
+                del self._pending[key]
+            if ticket.cancelled:
+                return
+            self.delivered.append((self.frames.n, key, what))
+            if "exc" in box:
+                if on_error is not None:
+                    on_error(box["exc"])
+            elif on_result is not None:
+                on_result(box["res"])
+        self.frames.after(lat, deliver)
+        return ticket
+
+    def query(self, series, t0, t1, max_points=2000, *, key=None,
+              on_result=None, on_error=None):
+        return self._submit(lambda: self.resolver.query(series, t0, t1, max_points),
+                            key or ("query", series), on_result, on_error,
+                            ("query", series, t0, t1, max_points))
+
+    def call(self, fn, *, key, on_result=None, on_error=None):
+        return self._submit(fn, key, on_result, on_error, ("call",))
+
+    def coverage_many(self, series_list, *, ttl=2.0, key="coverage-many",
+                      on_result=None):
+        series_list = list(series_list)
+        return self._submit(lambda: {s: self.resolver.coverage(s) for s in series_list},
+                            key, on_result, None, ("coverage", tuple(series_list)))
+
+    def invalidate(self, series=None) -> None:
+        pass
+
+
+# -- the rig ----------------------------------------------------------------------
+
+class _Rig:
+    """The viewer app's chart data plane, wired as app.py wires it."""
+
+    def __init__(self, monkeypatch, *, pass_every=PASS_EVERY):
+        from ferrodac.core.history import HistoryBuffer
+        from ferrodac.store import (PlaybackPrefetcher, PrefetchCache, RamTier,
+                                    Resolver, TimeContext, ZarrStore)
+        from ferrodac.ui import app as app_mod
+        from ferrodac.ui.chartfeed import ChartFeed
+        from ferrodac.ui.panels import ChartPanel
+        from qtpy.QtWidgets import QApplication
+
+        self.qapp = QApplication.instance()
+        self.frames = _Frames()
+        monkeypatch.setattr(app_mod, "QTimer", _qtimer_shim(self.frames))
+        mw = app_mod.MainWindow
+
+        # the hub's complete copy (1 Hz, 12 h, two sources)
+        hub_store = ZarrStore(os.path.join(tempfile.mkdtemp(), "hub"))
+        t = HUB_T0 + np.arange(int(HUB_T1 - HUB_T0) + 1, dtype="f8")
+        for k in KEYS:
+            hub_store.add_source(k, name=k, unit="mbar")
+            hub_store.append(k, t, _signal(k, t), epoch="e0")
+            hub_store.finalize_rollups(k)
+        self.stub = _HubStub(hub_store, KEYS)
+        self.hub = _hub_tier(self.stub)
+
+        # the viewer: an empty local store + RAM ring, the prefetch cache, the hub
+        local = ZarrStore(os.path.join(tempfile.mkdtemp(), "local"))
+        self.resolver = Resolver([RamTier(HistoryBuffer()), local])
+        self.cache = PrefetchCache()
+        self.resolver.set_prefetch(self.cache)
+        self.resolver.set_remote(self.hub)
+        self.reads = _FrameReads(self.resolver, self.frames, self.stub)
+
+        self.tc = TimeContext(width=600.0, now_fn=lambda: NOW)
+        self.tc.grow = True                            # app.py: GROW anchored at launch
+        self.tc.anchor = self.tc.head
+
+        # the chart: a real ChartPanel, sized like a dashboard tile
+        p = ChartPanel()
+        for k in KEYS:
+            p.add_source(k, types.SimpleNamespace(unit="mbar", name=k, label=k))
+        p.resize(800, 400)
+        p.show()
+        # the 150 ms zoom debounce on the frame clock (the signal's lambda looks the
+        # attribute up at emit time, so the swap is honoured)
+        p._zoom_timer = _FrameTimer(self.frames, 150, p._fire_zoom)
+        p._marker_win_timer = _FrameTimer(self.frames, 150, p._sync_markers)
+        self.panel = p
+        self.panels = [p]
+        self.qapp.processEvents()
+
+        replay = types.SimpleNamespace(
+            playback=types.SimpleNamespace(_is_trace=lambda k: False))
+        self.feed = ChartFeed(panels=lambda: list(self.panels),
+                              resolver=lambda: self.resolver,
+                              reads=lambda: self.reads, time_context=lambda: self.tc,
+                              replay=lambda: replay)
+        self.feed._is_derived = lambda k: False       # what attach() wires in the app
+
+        # the app glue, REAL MainWindow methods bound to a stand-in self
+        app = types.SimpleNamespace()
+        app.dashboard = types.SimpleNamespace(panels=lambda: list(self.panels),
+                                              set_time_window=lambda a, b: None)
+        app._coverage_cache, app._coverage_stale = {}, {}
+        app.time_context, app.chart_feed = self.tc, self.feed
+        app.resolver, app.reads = self.resolver, self.reads
+        app._timeline_win = None
+        app._prefetch_redraw_pending = False
+        app._flush_prefetch_redraw = lambda: mw._flush_prefetch_redraw(app)
+        app._on_prefetch_filled = lambda: mw._on_prefetch_filled(app)
+        app._replay_reset = lambda: mw._replay_reset(app)
+        app._chart_coverage = lambda key: mw._chart_coverage(app, key)
+        self.app = app
+        p.set_gap_provider(app._chart_coverage)       # dashboard.set_gap_provider
+        # Dashboard wiring (workspace.py:612-613): a settled manual gesture →
+        # ChartFeed.on_chart_zoom (app.py:339)
+        p.on_zoom = lambda a, b, p=p: self.feed.on_chart_zoom(p, a, b)
+
+        self.prefetcher = PlaybackPrefetcher(
+            resolver=self.resolver, hub=self.hub, cache=self.cache, tc=self.tc,
+            sources_fn=lambda: list(KEYS), deliver=lambda fn: self.frames.after(1, fn),
+            on_filled=app._on_prefetch_filled, now_fn=lambda: NOW)
+        self.prefetch_on = False
+        self.prefetch_passes = 0
+        self.pass_every = pass_every
+        self.log: list = []
+        self.events: list = []
+
+    # -- driving ------------------------------------------------------------------
+    def timeline_load(self, a=W0, b=W1, prefetch="auto"):
+        """Timeline: drag the ribbon window onto [a, b] and release (TimelineWindow.
+        _on_window 'move' → tc.park_window) → ReplayController.on_reset →
+        MainWindow._replay_reset. With prefetch="auto" the prefetcher (started on hub
+        connect) runs a pass every `pass_every` frames; "manual" leaves the passes to
+        the test (prefetch_pass_now); None never runs one."""
+        self.tc.park_window(a, b)
+        self.app._replay_reset()
+        self.event("timeline load [%s, %s]" % (_hm(a), _hm(b)))
+        if prefetch == "auto" and not self.prefetch_on:
+            self.prefetch_on = True
+            self.frames.after(2, self._prefetch_pass)
+
+    def _prefetch_pass(self):
+        if not self.prefetch_on:
+            return
+        self.prefetch_passes += 1
+        r0 = self.stub.raw_reads
+        box = _on_worker(self.prefetcher._pass)
+        _require("exc" not in box, f"prefetch pass raised {box.get('exc')!r}")
+        if self.stub.raw_reads != r0:
+            self.event(f"prefetch pass {self.prefetch_passes}: "
+                       f"{self.stub.raw_reads - r0} hub chunk reads")
+        self.frames.after(self.pass_every, self._prefetch_pass)
+
+    def prefetch_pass_now(self):
+        """One PlaybackPrefetcher pass right now (on a worker): its fills post
+        MainWindow._on_prefetch_filled to the GUI thread (next frame), which
+        coalesces a ChartFeed.reconcile(force=True) 150 ms later."""
+        r0 = self.stub.raw_reads
+        box = _on_worker(self.prefetcher._pass)
+        _require("exc" not in box, f"prefetch pass raised {box.get('exc')!r}")
+        self.event(f"prefetch pass (manual): {self.stub.raw_reads - r0} hub chunk reads")
+        return self.stub.raw_reads - r0
+
+    def event(self, text):
+        self.events.append((self.frames.n, text))
+
+    def frame(self, k=1):
+        for _ in range(k):
+            self.frames.n += 1
+            self.frames.run_due()
+            self.qapp.processEvents()
+            self.snapshot()
+
+    def settle(self, frames=40):
+        self.frame(frames)
+
+    def wheel(self, notches, center=None):
+        """One mouse-wheel notch per frame (ViewBox.wheelEvent: scaleBy about the
+        cursor, then sigRangeChangedManually). notches > 0 zooms in."""
+        vb = self.panel._pi.vb
+        for _ in range(abs(notches)):
+            (x0, x1), _ = vb.viewRange()
+            c = center if center is not None else 0.5 * (x0 + x1)
+            s = 1.02 ** (-120 / 8) if notches > 0 else 1.02 ** (120 / 8)
+            vb._resetTarget()
+            vb.scaleBy(x=s, center=(c, 0.0))          # X only: the wheel over the plot
+            vb.sigRangeChangedManually.emit([True, False])
+            self.event(f"wheel {'in' if notches > 0 else 'out'} → {_view_txt(vb)}")
+            self.frame()
+
+    def drag(self, frac_per_frame, frames):
+        """A left-button drag, one mouse move per frame (ViewBox.mouseDragEvent:
+        translateBy, then sigRangeChangedManually). frac < 0 moves the view toward
+        the PAST (the data slides right)."""
+        vb = self.panel._pi.vb
+        self.event(f"drag start ({frames} frames, {frac_per_frame:+.3f} view/frame)")
+        for _ in range(frames):
+            (x0, x1), _ = vb.viewRange()
+            vb._resetTarget()
+            vb.translateBy(x=(x1 - x0) * frac_per_frame, y=0.0)
+            vb.sigRangeChangedManually.emit([True, True])
+            self.frame()
+        self.event(f"drag release → {_view_txt(vb)}")
+
+    def rubber_band(self, a, b):
+        """A rubber-band zoom (ViewBox.showAxRect: setRange, then
+        sigRangeChangedManually) onto [a, b]."""
+        vb = self.panel._pi.vb
+        vb.setXRange(a, b, padding=0)
+        vb.sigRangeChangedManually.emit(vb.state["mouseEnabled"])
+        self.event(f"rubber-band zoom → {_view_txt(vb)}")
+        self.frame()
+
+    def close(self):
+        self.prefetch_on = False
+        for p in self.panels:
+            p.close()
+            p.deleteLater()
+        self.qapp.processEvents()
+
+    # -- instrumentation ----------------------------------------------------------
+    def snapshot(self):
+        p = self.panel
+        vb = p._pi.vb
+        (vx0, vx1), (vy0, vy1) = vb.viewRange()
+        for k in KEYS:
+            x, y = p._curves[k].getData()             # what pyqtgraph paints
+            x = np.asarray(x if x is not None else [], dtype="f8")
+            y = np.asarray(y if y is not None else [], dtype="f8")
+            fin = np.isfinite(x) & np.isfinite(y)
+            inv = fin & (x >= vx0) & (x <= vx1)
+            xin = x[fin]
+            # the share of the view the drawn polyline spans (consecutive finite points
+            # are joined, connect="finite"), clipped to the view
+            span = 0.0
+            if x.size > 1:
+                seg = fin[:-1] & fin[1:]
+                a = np.clip(x[:-1][seg], vx0, vx1)
+                b = np.clip(x[1:][seg], vx0, vx1)
+                span = float(np.sum(np.maximum(0.0, b - a)))
+            w = max(1e-9, vx1 - vx0)
+            buf = p._buf[k]
+            self.log.append(dict(
+                f=self.frames.n, key=k, vx0=vx0, vx1=vx1,
+                n_view=int(inv.sum()), frac=span / w,
+                truth=max(0.0, min(vx1, HUB_T1) - max(vx0, HUB_T0)) / w,
+                x_first=float(xin.min()) if xin.size else math.nan,
+                x_last=float(xin.max()) if xin.size else math.nan,
+                buf_n=len(buf),
+                buf_x0=float(buf.x[0]) if len(buf) else math.nan,
+                buf_x1=float(buf.x[-1]) if len(buf) else math.nan,
+                y_in=int((inv & (y >= vy0) & (y <= vy1)).sum())))
+
+    def rows(self, key=KEYS[0]):
+        return [r for r in self.log if r["key"] == key]
+
+    def dump(self, name):
+        out = os.environ.get("FLICKER_LOG")
+        if not out:
+            return
+        os.makedirs(out, exist_ok=True)
+        with open(os.path.join(out, name + ".log"), "w") as fh:
+            fh.write(_render(self))
+
+
+def _hm(t):
+    """Hours since BASE ('--' for NaN)."""
+    return f"+{(t - BASE) / HOUR:05.2f}h" if t == t else "   --  "
+
+
+def _view_txt(vb):
+    (a, b), _ = vb.viewRange()
+    return f"view [{_hm(a)}, {_hm(b)}]"
+
+
+def _render(rig) -> str:
+    ev: dict = {}
+    for f, text in rig.events:
+        ev.setdefault(f, []).append(text)
+    lines = ["frame | key       | view               | n_view  frac truth |"
+             " drawn x            | buffer n [x0, x1]          | y_in"]
+    for r in rig.log:
+        if r["key"] == KEYS[0]:
+            for text in ev.pop(r["f"], []):
+                lines.append(f"{r['f']:5d} | >>> {text}")
+        lines.append(
+            f"{r['f']:5d} | {r['key']:9s} | [{_hm(r['vx0'])},{_hm(r['vx1'])}] |"
+            f" {r['n_view']:6d} {r['frac']:5.2f} {r['truth']:5.2f} |"
+            f" [{_hm(r['x_first'])},{_hm(r['x_last'])}] |"
+            f" {r['buf_n']:5d} [{_hm(r['buf_x0'])},{_hm(r['buf_x1'])}] |"
+            f" {r['y_in']:5d}")
+    return "\n".join(lines) + "\n"
+
+
+def _pops(rows, drop=0.5, recover=0.9):
+    """POP-OUT events: frames where the drawn share of the view falls below `drop` ×
+    the share the tiers hold, coming from a frame at ≥ `recover` ×, and a LATER frame
+    is back at ≥ `recover` ×. [(frame_lost, frame_back, frac_before, frac_min)]."""
+    out = []
+    i = 1
+    while i < len(rows):
+        prev, cur = rows[i - 1], rows[i]
+        if (cur["truth"] > 0 and prev["frac"] >= recover * prev["truth"]
+                and cur["frac"] < drop * cur["truth"]):
+            j, low = i, cur["frac"]
+            while j < len(rows) and rows[j]["frac"] < recover * rows[j]["truth"]:
+                low = min(low, rows[j]["frac"])
+                j += 1
+            if j < len(rows):
+                out.append((cur["f"], rows[j]["f"], round(prev["frac"], 3), round(low, 3)))
+            i = j
+        i += 1
+    return out
+
+
+def _left_gaps(rows, tol=0.01):
+    """LEFT-EDGE gaps: frames where a tier holds data before the view's left edge
+    yet the drawn curve starts more than `tol` of the view width after it.
+    [(frame, gap as a share of the view width)]."""
+    out = []
+    for r in rows:
+        w = r["vx1"] - r["vx0"]
+        if HUB_T0 < r["vx0"] < HUB_T1 and not (r["x_first"] <= r["vx0"] + tol * w):
+            out.append((r["f"], (r["x_first"] - r["vx0"]) / w
+                        if r["x_first"] == r["x_first"] else 1.0))
+    return out
+
+
+def _unprompted_drops(rows, ratio=4.0, frac_drop=0.2):
+    """Frames where the VIEW DID NOT MOVE since the previous frame (no gesture) and
+    yet the painted curve lost ≥ `ratio`× of its in-view points, or ≥ `frac_drop` of
+    the view width it spanned, or vanished. [(frame, n_before, n_after, frac_before,
+    frac_after)]."""
+    out = []
+    for prev, cur in zip(rows, rows[1:], strict=False):
+        w = max(1e-9, cur["vx1"] - cur["vx0"])
+        still = (abs(cur["vx0"] - prev["vx0"]) < 1e-6 * w
+                 and abs(cur["vx1"] - prev["vx1"]) < 1e-6 * w)
+        if not still or prev["n_view"] == 0:
+            continue
+        if (cur["n_view"] * ratio <= prev["n_view"]
+                or cur["frac"] <= prev["frac"] - frac_drop
+                or (cur["n_view"] == 0 and cur["truth"] > 0)):
+            out.append((cur["f"], prev["n_view"], cur["n_view"],
+                        round(prev["frac"], 3), round(cur["frac"], 3)))
+    return out
+
+
+class _Unexpected(RuntimeError):
+    """A precondition of a reproduction did not hold — a real failure, never the
+    expected one (every xfail below is raises=AssertionError)."""
+
+
+def _require(cond, msg):
+    if not cond:
+        raise _Unexpected(msg)
+
+
+def _excerpt(rig, f0, f1, key=KEYS[0]) -> str:
+    """The rendered frame log between frames f0..f1 (for assertion messages)."""
+    keep = [ln for ln in _render(rig).splitlines()[1:]
+            if f0 <= int(ln.split("|")[0]) <= f1 and (">>>" in ln or key in ln)]
+    return "\n".join(keep)
+
+
+def _view_still(rows):
+    return all(abs(r["vx0"] - rows[0]["vx0"]) < 1e-6 and abs(r["vx1"] - rows[0]["vx1"]) < 1e-6
+               for r in rows)
+
+
+@pytest.fixture
+def rig(qapp, monkeypatch):
+    made = []
+
+    def make(**kw):
+        r = _Rig(monkeypatch, **kw)
+        made.append(r)
+        return r
+    yield make
+    for r in made:
+        r.close()
+
+
+# -- the reproductions --------------------------------------------------------------
+
+R_LOAD_EDGE = (
+    "LEFT-EDGE gap right after a Timeline load: ChartFeed._draw_windows "
+    "(chartfeed.py:485-511) queries exactly tc.window=[W0,W1] and _clip cuts at t1, "
+    "then ChartPanel.clear_history (panels.py:1705) re-enables pyqtgraph autorange, "
+    "which pads the view ~3.5% (ViewBox.suggestPadding) beyond the data. The view's "
+    "left edge is ~W0-0.28h, the curve starts at W0, though the hub holds the "
+    "data before W0: nothing ever queries [view left, W0].")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_LOAD_EDGE)
+def test_timeline_load_draws_the_curve_to_the_left_edge(rig):
+    r = rig()
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    r.settle(40)
+    r.dump("load_left_edge")
+    last = r.rows()[-1]
+    _require(last["n_view"] > 1000, "the loaded window was not drawn")
+    _require(last["vx0"] > HUB_T0, "the view does not start inside the hub's data")
+    gap = (last["x_first"] - last["vx0"]) / (last["vx1"] - last["vx0"])
+    assert gap <= 0.01, (
+        f"curve starts {gap:.1%} of the view after its left edge "
+        f"(view {_hm(last['vx0'])}, first drawn x {_hm(last['x_first'])}, hub data from "
+        f"{_hm(HUB_T0)})\n" + _excerpt(r, 15, 20))
+
+
+R_DETAIL_POP = (
+    "DETAIL POP with no user gesture: a prefetch fill (PlaybackPrefetcher phase-2 "
+    "backfill) → MainWindow._on_prefetch_filled → _flush_prefetch_redraw "
+    "(app.py:1182-1207) → ChartFeed.reconcile(force=True) → _draw_windows re-queries "
+    "every owned curve over the WHOLE parked window and set_window_curve replaces the "
+    "zoom re-query's detail with it (chartfeed.py:466-511, 542-553): the settled "
+    "zoomed view drops from ~2900 to ~180 painted points.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_DETAIL_POP)
+def test_prefetch_fill_does_not_coarsen_a_settled_zoom(rig):
+    r = rig()
+    r.frame(5)
+    r.timeline_load(prefetch="manual")
+    r.settle(40)
+    r.wheel(+8)                                  # zoom 10x into the middle
+    r.settle(40)                                 # debounce + zoom re-query landed
+    zoomed = r.rows()[-1]
+    _require(zoomed["n_view"] > 1000, f"zoom re-query did not land: {zoomed}")
+    f_fill = r.frames.n
+    _require(r.prefetch_pass_now() > 0, "the prefetcher had nothing to fill")
+    r.settle(40)
+    r.dump("prefetch_detail_pop")
+    after = [x for x in r.rows() if x["f"] > f_fill]
+    _require(_view_still(after), "the view moved")
+    worst = min(after, key=lambda x: x["n_view"])
+    assert worst["n_view"] >= 0.5 * zoomed["n_view"], (
+        f"view unchanged, painted points {zoomed['n_view']} → {worst['n_view']} at frame "
+        f"{worst['f']} after a prefetch fill (drops: {_unprompted_drops(r.rows())})\n"
+        + _excerpt(r, f_fill - 1, worst["f"] + 1))
+
+
+R_VANISH = (
+    "POP-OUT with no user gesture: the user pans/zooms to a stretch BEFORE the loaded "
+    "window, the zoom re-query (chartfeed.py:563-631) draws the hub's data there; the "
+    "next prefetch fill's reconcile(force=True) (app.py:1182-1207) redraws the owned "
+    "curve over tc.window=[W0,W1] only and REPLACES it, so the curve vanishes "
+    "although the hub holds the data — it comes back only on the next gesture.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_VANISH)
+def test_prefetch_fill_keeps_data_outside_the_loaded_window(rig):
+    r = rig()
+    r.frame(5)
+    r.timeline_load(prefetch="manual")
+    r.settle(40)
+    r.rubber_band(W0 - 1.5 * HOUR, W0 - 0.5 * HOUR)    # an hour before the loaded window
+    r.settle(40)
+    shown = r.rows()[-1]
+    _require(shown["n_view"] > 1000 and shown["frac"] > 0.95,
+             f"zoom re-query did not draw the pre-window data: {shown}")
+    f_fill = r.frames.n
+    _require(r.prefetch_pass_now() > 0, "the prefetcher had nothing to fill")
+    r.settle(40)
+    r.dump("prefetch_vanish")
+    after = [x for x in r.rows() if x["f"] > f_fill]
+    _require(_view_still(after), "the view moved")
+    worst = min(after, key=lambda x: x["n_view"])
+    assert worst["n_view"] > 0 and worst["frac"] > 0.9, (
+        f"view unchanged, curve went from {shown['n_view']} painted points "
+        f"(frac {shown['frac']:.2f}) to {worst['n_view']} (frac {worst['frac']:.2f}) at "
+        f"frame {worst['f']}; the hub covers the whole view\n"
+        + _excerpt(r, f_fill - 1, worst["f"] + 1))
+
+
+R_SUPERSEDED = (
+    "ZOOM STARVATION: the prefetch-fill reconcile(force=True) issues its full-window "
+    "draw under the SAME (panel, key) request slot (ChartFeed._stamp, "
+    "chartfeed.py:515-528) and ReadService key ('chart-win', id(panel), key) as the "
+    "zoom re-query, so a zoom still in flight is superseded and dropped (I-11 (1)); "
+    "ChartPanel._fire_zoom already stamped _last_zoom_x (panels.py:1024-1033) and "
+    "nothing re-requests it — the zoomed view is left at the full-window resolution "
+    "after the last fill.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_SUPERSEDED)
+def test_zoom_requery_is_not_lost_to_a_prefetch_redraw(rig):
+    r = rig()
+    r.frame(5)
+    r.timeline_load(prefetch="manual")
+    r.settle(40)
+    r.wheel(+8)                                  # the debounce fires 9 frames later
+    r.frame(1)
+    _require(r.prefetch_pass_now() > 0, "the prefetcher had nothing to fill")
+    r.settle(80)                                 # the last fill: nothing comes after
+    r.dump("zoom_superseded")
+    last = r.rows()[-1]
+    mp = max(400, int(r.panel.plot.width()) * 2)
+    ref = _on_worker(lambda: r.resolver.query(KEYS[0], last["vx0"], last["vx1"], mp))
+    want = int(np.isfinite(ref["res"][0]).sum())
+    lost = [(f, k[2]) for f, k, q in r.reads.superseded if q[0] == "query"
+            and abs(q[2] - last["vx0"]) < 1.0 and abs(q[3] - last["vx1"]) < 1.0]
+    _require(lost, "the zoom re-query was not superseded (timing changed?)")
+    assert last["n_view"] >= 0.5 * want, (
+        f"settled zoomed view [{_hm(last['vx0'])}, {_hm(last['vx1'])}] paints "
+        f"{last['n_view']} points; its re-query would give {want}. The zoom re-query was "
+        f"superseded (frame, key) {lost} by the prefetch redraw and never re-issued\n"
+        + _excerpt(r, r.frames.n - 75, r.frames.n - 50))
+
+
+R_ZOOM_OUT = (
+    "CHUNK GAPS on zoom-out: the zoom re-query REPLACES the whole owned curve with the "
+    "visible sub-window only (ChartFeed._query_zoom_curve → set_window_curve, "
+    "chartfeed.py:612-617; panels.py:1651-1688 clears the buffer). Zooming back out "
+    "shows only that chunk — the rest of the view, drawn a moment before by the "
+    "full-window envelope, is blank until the 150 ms debounce (panels.py:957-961) + "
+    "the next re-query land.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_ZOOM_OUT)
+def test_zoom_out_after_a_zoom_requery_keeps_the_curve_drawn(rig):
+    r = rig()
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    r.settle(40)
+    _require(r.rows()[-1]["frac"] > 0.9, "the loaded window was not drawn")
+    r.wheel(+8)
+    r.settle(40)
+    _require(r.rows()[-1]["n_view"] > 1000, "zoom re-query did not land")
+    f0 = r.frames.n
+    r.wheel(-6)
+    r.settle(40)
+    r.dump("zoom_out_chunk")
+    after = [x for x in r.rows() if x["f"] > f0]
+    worst = min(after, key=lambda x: x["frac"] / max(1e-9, x["truth"]))
+    assert worst["frac"] >= 0.9 * worst["truth"], (
+        f"zooming out, the curve spans only {worst['frac']:.0%} of the view at frame "
+        f"{worst['f']} (the hub covers {worst['truth']:.0%}; drawn "
+        f"[{_hm(worst['x_first'])}, {_hm(worst['x_last'])}] in view "
+        f"[{_hm(worst['vx0'])}, {_hm(worst['vx1'])}])\n" + _excerpt(r, f0, worst["f"] + 2))
+
+
+R_DRAG = (
+    "POP-OUT while dragging a zoomed chart: the curve holds only the last zoom "
+    "re-query's [lo, hi] (set_window_curve replaces the whole curve, "
+    "chartfeed.py:612-617) and the re-query is debounced 150 ms after the LAST "
+    "move (panels.py:957-961: every sigRangeChangedManually restarts the timer), so "
+    "during a drag toward the past the revealed side is blank (left-edge gap) and, "
+    "past one view width, the whole curve vanishes until the drag stops + the query "
+    "lands.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_DRAG)
+def test_dragging_a_zoomed_chart_keeps_the_curve_drawn(rig):
+    r = rig()
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    r.settle(40)
+    r.wheel(+8)
+    r.settle(40)
+    _require(r.rows()[-1]["n_view"] > 1000, "zoom re-query did not land")
+    f0 = r.frames.n
+    r.drag(-0.04, 40)                            # 1.6 view widths toward the past
+    r.settle(40)
+    r.dump("drag_zoomed")
+    rows = [x for x in r.rows() if x["f"] > f0]
+    gaps = _left_gaps(rows)
+    gone = [x["f"] for x in rows if x["n_view"] == 0 and x["truth"] > 0]
+    assert not gaps and not gone, (
+        f"{len(gaps)} frames with a left-edge gap (worst {max(g for _, g in gaps):.0%} "
+        f"of the view), {len(gone)} frames with the curve gone entirely "
+        f"(frames {gone[:1]}..{gone[-1:]}); the hub covers every frame's view\n"
+        + _excerpt(r, f0, f0 + 45))
+
+
+R_STALE_VIEW = (
+    "POP-OUT from a re-query for a view the user already left: the drag pauses > 150 ms "
+    "(the debounce fires and re-queries THAT view), then the user drags back; the "
+    "stale result lands after the view came to rest and replaces the curve (ChartFeed "
+    "applies the newest request per (panel, key) — I-11 (1), chartfeed.py:601-618 — "
+    "with no check that it matches the current view), blanking ~30% of a view that "
+    "was fully drawn the frame before, until the next debounced re-query lands.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_STALE_VIEW)
+def test_a_stale_requery_does_not_blank_a_resting_view(rig):
+    r = rig()
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    r.settle(40)
+    r.wheel(+8)
+    r.settle(40)
+    _require(r.rows()[-1]["n_view"] > 1000, "zoom re-query did not land")
+    f0 = r.frames.n
+    r.drag(-0.03, 10)                           # drag toward the past...
+    r.frame(9)                                  # ...pause 150 ms: re-query THIS view
+    r.drag(+0.03, 10)                           # ...drag back and let go: the stale
+    #                                             result lands 2 frames after release
+    r.settle(40)
+    r.dump("stale_requery")
+    rows = [x for x in r.rows() if x["f"] > f0]
+    drops = _unprompted_drops(rows, frac_drop=0.1)
+    assert not drops, (
+        f"view at rest, the painted curve lost part of the view: (frame, n before, n "
+        f"after, frac before, frac after) {drops}\n"
+        + _excerpt(r, f0 + 28, f0 + 34))
+
+
+R_HUB_FAIL = (
+    "POP-OUT on a failed hub read: HubReadTier.query swallows a failed/timed-out RPC "
+    "and returns EMPTY arrays (readtier.py:193-202), Resolver.query serves the empty "
+    "result as 'no data' (resolver.py:147-165), and ChartFeed's owned draw applies it "
+    "unconditionally (chartfeed.py:612-617, panels.py:1651-1688): the curve drawn a "
+    "frame earlier is erased although the hub holds the data.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_HUB_FAIL)
+def test_failed_hub_read_keeps_the_previous_drawing(rig):
+    r = rig()
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    r.settle(40)
+    _require(r.rows()[-1]["n_view"] > 1000, "the loaded window was not drawn")
+    r.stub.fail_next(len(KEYS))                  # the zoom re-query's hub RPCs time out
+    f0 = r.frames.n
+    r.wheel(+4)
+    r.settle(40)
+    r.dump("hub_read_failed")
+    _require(r.stub.failed == len(KEYS), f"{r.stub.failed} RPCs failed")
+    after = [x for x in r.rows() if x["f"] > f0]
+    worst = min(after, key=lambda x: x["n_view"])
+    assert worst["n_view"] > 0, (
+        f"curve erased at frame {worst['f']} after a hub Query timeout "
+        f"(painted {after[0]['n_view']} → {worst['n_view']}; the hub covers the view)\n"
+        + _excerpt(r, f0, worst["f"] + 1))
+
+
+R_SCENARIO = (
+    "The field report end to end: Timeline load of an 8 h hub window, the prefetcher "
+    "backfilling it (a fill every 1 s → reconcile(force=True)), then wheel zooms and "
+    "drags. Painted curves lose detail / vanish in frames where the view did not move "
+    "(prefetch redraws over the zoom), regions outside the last chunk go blank during "
+    "gestures, and the left edge stays empty while the hub holds the data.")
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_SCENARIO)
+def test_timeline_load_then_drag_and_zoom_never_pops(rig):
+    r = rig(pass_every=60)                       # one prefetch pass per second
+    r.frame(5)
+    r.timeline_load(prefetch="auto")
+    r.settle(40)
+    r.wheel(+8)
+    r.settle(60)
+    r.drag(-0.03, 30)
+    r.settle(60)
+    r.wheel(-6)
+    r.settle(60)
+    r.drag(-0.02, 30)                            # across W0 into the earlier hub data
+    r.settle(200)
+    r.dump("scenario")
+    report = []
+    for k in KEYS:
+        rows = r.rows(k)
+        report.append(dict(key=k, unprompted=_unprompted_drops(rows),
+                           pops=_pops(rows), left=len(_left_gaps(rows)),
+                           frames=len(rows)))
+    bad = [x for x in report if x["unprompted"] or x["pops"] or x["left"]]
+    assert not bad, "\n".join(
+        f"{x['key']}: {len(x['unprompted'])} unprompted drops {x['unprompted'][:4]}, "
+        f"{len(x['pops'])} pop-outs {x['pops'][:4]}, left-edge gap in {x['left']} of "
+        f"{x['frames']} frames" for x in report)
