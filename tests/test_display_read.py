@@ -47,6 +47,7 @@ class _Stub:
         self.fail_query = False
         self.fail_coverage = False
         self.coverage_calls = 0
+        self.queries = []                              # (t0, t1, max_points) per Query
 
     def GetCoverage(self, req, timeout=None):          # noqa: N802 — gRPC stub API
         self.coverage_calls += 1
@@ -56,6 +57,7 @@ class _Stub:
             types.SimpleNamespace(t0=a, t1=b) for a, b in self.store.coverage(req.source)])
 
     def Query(self, req, timeout=None):                # noqa: N802
+        self.queries.append((req.t0, req.t1, req.max_points))
         if self.fail_query:
             raise TimeoutError("DEADLINE_EXCEEDED")
         x, y = self.store.query(req.source, req.t0, req.t1, req.max_points or 2000)
@@ -393,6 +395,44 @@ def test_a_locally_recorded_chart_shows_no_load_label_while_the_hub_is_down():
     assert panel.drawn[KEY] > 0
     assert due == [] and set(panel.states) <= {None}
     assert cf.draws_pending() == 0
+
+
+# -- bracketed edges against today's hub (DESIGN §22 I-15) -------------------------
+
+def test_against_todays_hub_a_bracketed_read_asks_a_little_wider_and_trims():
+    """The hub's Query cannot be asked to bracket without a contract change (today's
+    hub runs plain ZarrStore.query), so the display read asks for the edge segment a
+    little wider — at most GAP_MIN_S, never past the hub's coverage — with the budget
+    scaled to keep the density, and keeps one sample beyond each edge. Without
+    ``bracket`` it asks exactly the window, as every other reader does."""
+    r, hub = _resolver()                                # hub-only, 1 Hz over [0, 3600]
+    t0, t1 = BASE + 600.5, BASE + 700.5
+    kind, (x, y, failed) = _on_worker(lambda: r.query_display(KEY, t0, t1, 400,
+                                                              bracket=True))
+    assert kind == "ok" and failed == []
+    (q0, q1, n), = hub.stub.queries
+    assert t0 - 30.0 <= q0 < t0 and t1 < q1 <= t1 + 30.0 and n > 400
+    fin = x[np.isfinite(x)]
+    assert fin[0] == BASE + 600.0 and fin[-1] == BASE + 701.0    # one sample beyond
+    hub.stub.queries.clear()
+    kind, plain = _on_worker(lambda: r.query_display(KEY, t0, t1, 400))
+    assert hub.stub.queries == [(t0, t1, 400)]          # unbracketed: the window
+    fin = plain[0][np.isfinite(plain[0])]
+    assert fin[0] == BASE + 601.0 and fin[-1] == BASE + 700.0
+    hub.stub.queries.clear()
+    kind, q = _on_worker(lambda: r.query(KEY, t0, t1, 400))
+    assert hub.stub.queries == [(t0, t1, 400)] and _same(q, plain[:2])
+
+
+def test_a_bracketed_hub_read_stays_inside_the_hubs_coverage():
+    """The widening never crosses a coverage edge of the hub: a window that opens at
+    the hub's first sample is asked from there."""
+    r, hub = _resolver(hub_span=(100, 3600))
+    kind, (x, _y, _f) = _on_worker(lambda: r.query_display(KEY, BASE + 100, BASE + 200,
+                                                           400, bracket=True))
+    (q0, _q1, _n), = hub.stub.queries
+    assert kind == "ok" and q0 == BASE + 100
+    assert x[np.isfinite(x)][0] == BASE + 100
 
 
 # -- ReadService ---------------------------------------------------------------------

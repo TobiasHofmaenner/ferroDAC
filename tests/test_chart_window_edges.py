@@ -66,46 +66,102 @@ _FOLD = "raw fold: bucket time = member mean, the window edges are not re-anchor
 _START = ("pyramid level, window opening inside the recording's first bucket: the "
           "bucket time is its member MEAN, so even the padded + clipped read starts late")
 
+# (t0 offset, span, max_points) and what the PLAIN query's line misses at each edge,
+# in seconds (left, right): the answer every non-display reader keeps (pinned below)
+_WINDOWS = [
+    pytest.param(3607.0, 90.0, 1600, (3.0, 7.0), id="raw-90s"),
+    pytest.param(3607.0, 1800.0, 50, (18.0, 22.0), id="fold-30min"),
+    pytest.param(3607.0, 4 * 3600.0 - 10.0, 100, (0.0, 0.0), id="pyramid-4h"),
+    pytest.param(7.0, 4 * 3600.0 - 10.0, 100, (68.0, 0.0),
+                 id="pyramid-at-recording-start"),
+]
 
-@pytest.mark.parametrize(("t0_off", "span", "mp"), [
-    pytest.param(3607.0, 90.0, 1600, id="raw-90s",
-                 marks=pytest.mark.xfail(strict=True, reason=_RAW)),
-    pytest.param(3607.0, 1800.0, 50, id="fold-30min",
-                 marks=pytest.mark.xfail(strict=True, reason=_FOLD)),
-    pytest.param(3607.0, 4 * 3600.0 - 10.0, 100, id="pyramid-4h"),   # padded + clipped
-    pytest.param(7.0, 4 * 3600.0 - 10.0, 100, id="pyramid-at-recording-start",
-                 marks=pytest.mark.xfail(strict=True, reason=_START)),
-])
-def test_store_query_line_reaches_both_window_edges(t0_off, span, mp):
+
+@pytest.mark.parametrize(("t0_off", "span", "mp", "_plain"), _WINDOWS)
+def test_store_query_line_reaches_both_window_edges(t0_off, span, mp, _plain):
     """Data exists on both sides of the window (same contiguous recording), so the
     drawn polyline must reach t0 and t1: a sample at-or-before t0 and one
-    at-or-after t1 (the plot clips to its view). Today only a mid-recording pyramid
-    read does (it pads one bucket and clips it onto the edge); a raw read stops at
-    the first sample >= t0 (+3 s here, one sample interval at worst) and a raw fold
-    at the first bucket MEAN (+18 s), so the edge gap changes with the read level
-    a zoom lands on."""
+    at-or-after t1 (the plot clips to its view).
+
+    Was (strict xfails): only a mid-recording pyramid read reached the edges (it
+    pads one bucket and clips it onto the edge); a raw read stopped at the first
+    sample >= t0 (+3 s here, one sample interval at worst), a raw fold at the first
+    bucket MEAN (+18 s), a pyramid read at a recording start at its first bucket
+    mean (+68 s) — the edge gap changed with the read level a zoom landed on.
+    Fixed for the chart (§22 I-15): its display read brackets the edges.
+
+    REWRITTEN for the fix: the repro asked ZarrStore.query and Resolver.query to
+    bracket. The hub's Query servicer IS ZarrStore.query, and every other reader of
+    both (exports, analysis, procedures, the Timeline preview) must keep its exact
+    answer, so bracketing is an opt-in of the chart's display read
+    (Resolver.query_display(bracket=True)). It asserts that read; the plain reads
+    are pinned unchanged by test_plain_reads_still_stop_short_of_the_edges."""
     st, _t = _slow_store()                               # 10 s cadence, 6 h
     t0 = BASE + t0_off                                   # 7 s after a sample
     t1 = t0 + span                                       # 3 s before one
-    for res in (st.query("dev/slow", t0, t1, mp),
-                Resolver([st]).query("dev/slow", t0, t1, mp)):
-        x = _finite_x(res)
-        assert len(x)
-        assert x[0] <= t0, f"line starts {x[0] - t0:+.1f} s after the left edge"
-        assert x[-1] >= t1, f"line ends {t1 - x[-1]:+.1f} s before the right edge"
+    x = _finite_x(Resolver([st]).query_display("dev/slow", t0, t1, mp, bracket=True))
+    assert len(x)
+    assert x[0] <= t0, f"line starts {x[0] - t0:+.1f} s after the left edge"
+    assert x[-1] >= t1, f"line ends {t1 - x[-1]:+.1f} s before the right edge"
+    assert x[0] >= t0 - 10.0 and x[-1] <= t1 + 10.0      # ONE sample beyond, no more
 
 
-@pytest.mark.xfail(strict=True, reason="PrefetchCache.query masks t >= t0 & t <= t1: "
-                   "the hub-filled cache tier has no bracketing sample either")
+@pytest.mark.parametrize(("t0_off", "span", "mp", "plain"), _WINDOWS)
+def test_plain_reads_still_stop_short_of_the_edges(t0_off, span, mp, plain):
+    """Pin (§22 I-15 is display-only): ZarrStore.query (the hub's Query servicer),
+    Resolver.query and the display read without ``bracket`` answer exactly as
+    before — the same arrays, the same edge gaps."""
+    st, _t = _slow_store()
+    t0 = BASE + t0_off
+    t1 = t0 + span
+    ref = st.query("dev/slow", t0, t1, mp)
+    x = _finite_x(ref)
+    assert (x[0] - t0, t1 - x[-1]) == pytest.approx(plain)
+    for res in (Resolver([st]).query("dev/slow", t0, t1, mp),
+                Resolver([st]).query_display("dev/slow", t0, t1, mp)[:2]):
+        assert all(np.array_equal(np.asarray(a, "f8"), np.asarray(b, "f8"), equal_nan=True)
+                   for a, b in zip(res, ref, strict=True))
+
+
 def test_prefetch_tier_query_line_reaches_both_window_edges():
+    """Was (strict xfail): PrefetchCache.query masks t >= t0 & t <= t1, so the
+    hub-filled cache tier had no bracketing sample either. Fixed for the chart:
+    its display read brackets the edges from the cache's raw samples (§22 I-15).
+    REWRITTEN as above (the bracketing is the display read's opt-in); the cache's
+    own query and Resolver.query are pinned unchanged."""
     _st, t = _slow_store()
     pc = PrefetchCache()
     pc.add_scalar("hub/slow", t, np.ones_like(t), float(t[0]), float(t[-1]))
     r = Resolver([])
     r.set_prefetch(pc)
     t0, t1 = BASE + 3607.0, BASE + 3697.0
-    x = _finite_x(r.query("hub/slow", t0, t1, 1600))
+    x = _finite_x(r.query_display("hub/slow", t0, t1, 1600, bracket=True))
     assert x[0] <= t0 and x[-1] >= t1
+    for plain in (r.query("hub/slow", t0, t1, 1600), pc.query("hub/slow", t0, t1, 1600)):
+        px = _finite_x(plain)
+        assert (px[0] - t0, t1 - px[-1]) == pytest.approx((3.0, 7.0))
+
+
+def test_bracketing_never_crosses_a_real_gap():
+    """I-15: the edge sample is looked for only inside the coverage interval that
+    holds the edge — a window opening just after a recording gap starts at the
+    recording's first sample, not with a line from the sample before the gap; one
+    opening just before a gap ends at the recording's last sample."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/g", name="g")
+    a = BASE + np.arange(0.0, 600.0, 1.0)                # [0, 599]
+    b = BASE + 1200.0 + np.arange(0.0, 600.0, 1.0)       # [1200, 1799]: a 600 s gap
+    st.append("dev/g", a, np.ones_like(a), epoch="e0")
+    st.append("dev/g", b, np.full_like(b, 2.0), epoch="e1")
+    st.finalize_rollups("dev/g")
+    r = Resolver([st])
+    x, y, _ = r.query_display("dev/g", BASE + 1100.0, BASE + 1300.0, 400, bracket=True)
+    fin = np.isfinite(x)
+    assert x[fin][0] == BASE + 1200.0 and np.all(y[fin] == 2.0)
+    x, y, _ = r.query_display("dev/g", BASE + 500.5, BASE + 900.0, 400, bracket=True)
+    fin = np.isfinite(x)
+    assert x[fin][0] == BASE + 500.0                     # the left edge: bracketed
+    assert x[fin][-1] == BASE + 599.0 and np.all(y[fin] == 1.0)
 
 
 # -- 2. "not loaded" vs "no data" --------------------------------------------------
