@@ -744,11 +744,72 @@ def record_changes(ours: dict, theirs: dict) -> list:
     return out
 
 
+def record_news(last: dict, rec: dict) -> list:
+    """What hub record ``rec`` holds that the record ``last`` did not: the user
+    content ``record_changes`` compares, plus a layout only ``rec`` lists; [] when
+    ``rec`` brings nothing new. ``git_remote`` and the hub's bookkeeping (version,
+    modified, origin_id) are not compared."""
+    known = set(last.get("layouts") or {})
+    return record_changes(last, rec) + [
+        f"layout “{name}”" for name in sorted(rec.get("layouts") or {})
+        if name not in known]
+
+
+def canonical_layout(layout) -> "str | None":
+    """A dashboard layout (``export_layout``) as one canonical string — sorted
+    keys, no whitespace — WITHOUT what is derived from this machine's window: a
+    group panel's Qt dock-arrangement blob (``state["dock"]``, pixel sizes that
+    follow the window). The session file's ``devices`` and ``dock`` sit outside
+    the layout and are per machine anyway. None when it does not serialise."""
+    if not isinstance(layout, dict):
+        return None
+    panels = []
+    for entry in layout.get("panels") or []:
+        st = entry.get("state") if isinstance(entry, dict) else None
+        if isinstance(st, dict) and "dock" in st:
+            entry = {**entry, "state": {k: v for k, v in st.items() if k != "dock"}}
+        panels.append(entry)
+    try:
+        return json.dumps({**layout, "panels": panels}, sort_keys=True,
+                          separators=(",", ":"), default=str)
+    except (TypeError, ValueError):
+        return None
+
+
+def _shared_layout(text: str):
+    """A named layout file's shared content: the canonical layout of its session
+    JSON (``canonical_layout``; its devices and window state are this machine's),
+    else the text itself, line endings aside (a text-mode write on Windows turns
+    the record's \n into \r\n). Never raises: a file that is JSON but not a
+    layout ``canonical_layout`` reads (``"panels": 5``, a hand edit or a foreign
+    tool's; nesting too deep to parse) is compared as text."""
+    try:
+        data = json.loads(text)
+    except (ValueError, RecursionError):
+        data = None
+    if isinstance(data, dict) and isinstance(data.get("layout"), dict):
+        try:
+            key = canonical_layout(data["layout"])
+        except (TypeError, ValueError, RecursionError):
+            key = None                               # not a layout it reads: as text
+        if key is not None:
+            return ("layout", key)
+    return ("text", text.replace("\r\n", "\n"))
+
+
+def _same_layout(raw: bytes, blob) -> bool:
+    """Whether a layout file (its bytes) holds the shared content of ``blob``."""
+    if not isinstance(blob, str):
+        return False
+    return _shared_layout(raw.decode("utf-8", "replace")) == _shared_layout(blob)
+
+
 class HubProject(Project):
     """A project that lives on the HUB. The folder here is a local CACHE — a
-    one-way render of the hub's authoritative record (written by apply_record;
-    the hub wins). Edits publish a new RECORD (LWW by version); we never two-way
-    sync the folder. `is_hub` lets the UI badge it and the app republish on change.
+    render of the hub's authoritative record (written by apply_record; the hub
+    wins), applied once per version: a re-sent record leaves the git edits made
+    since alone (``ProjectManager.apply_hub_record``). Edits publish a new RECORD
+    (LWW by version). `is_hub` lets the UI badge it and the app republish on change.
     The folder is also a complete local copy: it stays listed, openable and
     editable while the hub is not connected (DESIGN §20.1). An edit made then is
     noted next to the folder (``ProjectManager.bump_hub``): its record goes up when
@@ -782,6 +843,14 @@ class ProjectManager:
     #                             the hub's version N — the hub has not received them
     HIDDEN_NOTE = ".hidden"     # deleted on the hub, or removed here: not listed again
     #                             until a hub lists the project (its folder is kept)
+    APPLIED_NOTE = ".applied"   # {"version": N, "at": t, "record": {…}}: the last hub
+    #                             record this copy took in (``applied_record``);
+    #                             version 0 = none since the app's own optimistic apply
+    # The applied note is a contract across app versions (a rollback reads what a later
+    # version wrote): "version" an int; "record" the hub's record exactly as received,
+    # every field (1.4.1 compares its content to skip a re-send: a shortened record
+    # would make it re-apply, and revert, at every snapshot); version 0 with an empty
+    # record = the app's own optimistic apply. Later versions keep writing that form.
 
     def __init__(self, registry_path: str, hub_cache_dir: str = None):
         self.registry_path = os.path.abspath(registry_path)
@@ -797,6 +866,7 @@ class ProjectManager:
         self._gone_active = None         # the active project that just left the workspace
         #                                  (take_gone_active): the app saves its session
         #                                  into its (kept) folder and lands elsewhere
+        self._kept_layouts: dict = {}    # id -> layouts the last apply kept (kept_layouts)
         self._load_registry()
 
     # -- registry (the tracked-folder list) ----------------------------------
@@ -907,7 +977,7 @@ class ProjectManager:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(data, fh)
             os.replace(tmp, path)                    # atomic
-        except OSError:
+        except (OSError, TypeError, ValueError):     # (a record value JSON cannot hold)
             report(logging.getLogger("ferrodac"), "hub project note save", key=path)
 
     def _drop_note(self, pid: str, kind: str) -> None:
@@ -930,6 +1000,170 @@ class ProjectManager:
             return None
         except (OSError, ValueError, TypeError, AttributeError):
             return 0                                 # unreadable: edits, base unknown
+
+    def applied_record(self, pid: str):
+        """The last hub record this machine took in for ``pid`` (``APPLIED_NOTE``,
+        kept beside the cache folder, never in its files or history):
+        ``(version, record)``. Version 0 with an empty record after the app's own
+        optimistic apply (``apply_hub_record(optimistic=True)``). None when there is
+        no note — nothing was taken in since notes exist (the first contact after an
+        upgrade from 1.4.0) — or it cannot be read (an unreadable note is absent)."""
+        path = self._note_path(pid, self.APPLIED_NOTE)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                note = json.load(fh)
+            version = int(note.get("version") or 0)
+            rec = note.get("record", {})
+            if (not isinstance(rec, dict)
+                    or not isinstance(rec.get("layouts") or {}, dict)
+                    or not isinstance(rec.get("sources") or [], list)
+                    or not isinstance(rec.get("windows") or [], list)):
+                raise TypeError("the note's record is not a record")
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, TypeError, AttributeError, RecursionError):
+            report(logging.getLogger("ferrodac"), "hub project applied-note read",
+                   key=path)
+            return None
+        return version, rec
+
+    def _note_applied(self, pid: str, rec: dict) -> None:
+        self._write_note(pid, self.APPLIED_NOTE,
+                         {"version": int(rec.get("version") or 1), "at": time.time(),
+                          "record": rec})
+
+    def _taken_in(self, cur, rec: dict, note) -> str:
+        """How hub record ``rec`` (not older than the copy ``cur``) is taken in:
+        "apply" it, "skip" it (nothing in it is new here), or take its "git_remote"
+        alone. The hub re-sends every record at each (re)connect, at the version
+        this machine last took in; applying it again would put the record's
+        project.json, sources.json and layouts back over the git edits made since —
+        a colleague's chart name (bug #20) — and the git sync would then push that
+        revert to everyone.
+
+        - Newer than the last record taken in (``note``, ``applied_record``) →
+          "apply" (its version wins, as ever).
+        - At or below that version: "skip" when ``record_news`` finds nothing new
+          against that record and its git_remote is the same. A git_remote the hub
+          set at the same version → "git_remote": the deployed hub re-sends the
+          Gitea URL it made at the SAME version (the create/share echo, and
+          ``_late_git_remote`` when Gitea answers after 8 s), so a version-only rule
+          would leave the project without sync for good. Other news at the same
+          version (the hub changed the project) → "apply".
+        - No note (the first contact after an upgrade, or the note is unreadable):
+          a version newer than the copy's → "apply"; the copy's own version → its
+          content stays (1.4.0 re-applied that record at every connect, so what
+          differs from it came by git since), and a git_remote that differs from
+          the copy's is taken.
+        - An empty git_remote here always takes the hub's. An EMPTY one from the
+          hub is never taken at the same version: to the hub too "" means "no URL
+          known" (a hub without Gitea, a stale one), and blanking the URL here
+          would stop the project's git sync."""
+        version = int(rec.get("version") or 1)
+        theirs = rec.get("git_remote") or ""
+        if note is None:
+            if version > cur.version:
+                return "apply"
+            ref = cur.git_remote
+        else:
+            if version > note[0] or record_news(note[1], rec):
+                return "apply"
+            ref = note[1].get("git_remote") or ""
+        if theirs and (theirs != ref or not cur.git_remote):
+            return "git_remote"
+        return "skip"
+
+    @staticmethod
+    def _reread_meta(p) -> None:
+        """Read copy ``p``'s project.json into ``p.meta`` again: a git pull may have
+        changed it since it was loaded (a colleague's project name, bookmarks,
+        campaign span …), and every edit here saves ``p.meta`` whole — a stale one
+        puts the old values back in the file, the git sync pushes them, and the
+        next record publishes them over everyone's (DESIGN §8.2). Nothing is
+        written. The record's bookkeeping stays as this machine has it: the
+        version (set by the hub's records; a skipped record may have raised it in
+        memory only) and git_remote (the hub's URL for this copy, never a pulled
+        one). A file that cannot be read, or that names another project, leaves
+        the loaded copy as it is."""
+        try:
+            with open(os.path.join(p.path, _META), encoding="utf-8") as fh:
+                disk = json.load(fh)
+        except (OSError, ValueError, RecursionError):
+            return                                   # the copy loaded here stands
+        if not isinstance(disk, dict) or disk.get("id") != p.id:
+            return
+        p.meta = {**disk, "version": p.version, "git_remote": p.git_remote}
+
+    def reread_meta(self, pid: str) -> None:
+        """A git pull changed ``pid``'s project.json: read it again into the copy the
+        sync works on (``get``: a local working copy, else the ☁ copy), so the
+        next edit here saves — and publishes — what the pull brought
+        (``_reread_meta``)."""
+        p = self.get(pid)
+        if p is not None:
+            self._reread_meta(p)
+
+    @staticmethod
+    def _layouts_to_keep(p, rec: dict, note) -> dict:
+        """The named layout files ``apply_record`` would delete (``rec`` does not
+        list them) that must stay: each one that changed HERE after the last hub
+        record this machine took in (``note``) arrived — a layout a git commit
+        brought or changed since (a colleague's, pulled; or one made here) — so a
+        record that merely lacks it (its publisher never had it) never deletes
+        it, and the git sync never pushes that deletion to everyone.
+
+        "Changed" compares shared content, not commits or bytes: the layout as
+        ``canonical_layout`` reads it, without the devices and window state this
+        machine's autosave writes into the file (so a commit newer than the arrival
+        that only recorded what the record wrote, or this bench's arrangement, is
+        no change). A layout that the last record listed with the same content is
+        the hub's to delete (a colleague deleted it); one that record did not list
+        (or an optimistic apply's empty record) stays.
+
+        Without a note (the first record after an upgrade from 1.4.0, or an
+        unreadable note) the record before is unknown. A project that syncs by
+        git (a git_remote here or in ``rec``) keeps every layout ``rec`` does not
+        list: git may have brought it, and git carries a real deletion itself (a
+        pull deletes a file nobody changed here). Without git the records are the
+        only way a layout arrives, so ``apply_record``'s rule stands.
+
+        A keep wins over a delete: a colleague's deletion (or rename) of a layout
+        kept here is undone once this bench publishes its next record (the layout
+        is back on every bench, nothing is lost; deleting it again sticks) —
+        losing a colleague's layout for everyone is the worse error.
+
+        ``{name: the file's bytes}``: the caller lists them in the record it hands
+        ``apply_record`` (a copy: the hub's ``rec`` is not changed), which then
+        rewrites rather than deletes them, and puts their exact bytes back."""
+        if note is None:
+            if not (p.git_remote or rec.get("git_remote")):
+                return {}
+            note = (0, {})                           # unknown: none was the hub's
+        last = {_safe(n): blob for n, blob in (note[1].get("layouts") or {}).items()}
+        wanted = {_safe(n) for n in (rec.get("layouts") or {})}
+        keep: dict = {}
+        for name in p.layouts():
+            key = _safe(name)
+            if key in wanted:
+                continue
+            wanted.add(key)                          # (two names, one file: read once)
+            try:
+                with open(p.layout_path(name), "rb") as fh:
+                    raw = fh.read()
+            except FileNotFoundError:
+                continue                             # apply_record finds nothing either
+            except OSError:
+                report(logging.getLogger("ferrodac"), "hub project layout read",
+                       key=p.layout_path(name))
+                continue
+            if not _same_layout(raw, last.get(key)):
+                keep[name] = raw
+        return keep
+
+    def kept_layouts(self, pid: str) -> list:
+        """The named layouts the last apply of ``pid``'s record kept although the
+        record does not list them (``_layouts_to_keep``): they were not replaced."""
+        return list(self._kept_layouts.get(pid, ()))
 
     def bump_hub(self, p) -> dict:
         """A local edit to hub project ``p``: raise its version. Returns the record
@@ -1008,17 +1242,29 @@ class ProjectManager:
         return self._pending_active
 
     # -- hub projects (synced records, cached as folders; the hub is truth) --
-    def apply_hub_record(self, rec: dict, force: bool = False):
+    def apply_hub_record(self, rec: dict, force: bool = False,
+                         optimistic: bool = False):
         """Materialise/update a hub project from a wire record (LWW by version),
         rendered into the local cache folder. Returns the HubProject, or None if it
         was a tombstone (dropped) or its id is unsafe (ignored with a warning: the
         id names the cache folder, so it must not leave the hub cache). The caller
         refreshes the UI.
 
+        A record is applied once per version: one this machine already took in
+        (``APPLIED_NOTE``) is not applied again when it brings nothing new — the hub
+        re-sends every record at each (re)connect, and re-applying it reverted the
+        git edits made since (``_taken_in``; a git_remote the hub set at the same
+        version is still taken). Applying never deletes a layout file that changed
+        here since the last record arrived (``_layouts_to_keep``).
+
         ``force`` applies ``rec`` even when it is older than our copy: the hub's
         version wins a conflict with offline edits (``offline_loss``; the caller
         kept ours in the project history). Applying a record settles the offline
         edits (their note goes), and a project a hub lists is never hidden.
+
+        ``optimistic``: the app's own record, rendered before the hub echoes it
+        (create, share). It does not count as taken in from the hub: the hub's
+        next record of the project is applied whatever it holds.
 
         A tombstone hides the copy for good (``HIDDEN_NOTE``; its folder stays) —
         unless it holds offline edits no hub received: then it stays listed,
@@ -1042,11 +1288,30 @@ class ProjectManager:
             self.drop_hub(pid)
             return None
         self._drop_note(pid, self.HIDDEN_NOTE)       # a hub lists it: never hidden
+        self._kept_layouts.pop(pid, None)
         cur = self._hub_by_id.get(pid)
-        if (cur is not None and not force
-                and int(rec.get("version") or 1) < cur.version):
+        version = int(rec.get("version") or 1)
+        if cur is not None and not force and version < cur.version:
             self._hub_live.add(pid)                  # the hub lists it…
             return cur                               # stale — keep what we have
+        note = self.applied_record(pid)
+        if cur is not None and not force and not optimistic:
+            how = self._taken_in(cur, rec, note)
+            if how != "apply":                       # taken in already: the folder
+                self._reread_meta(cur)               # keeps its content (as pulled)
+                theirs = rec.get("git_remote") or ""
+                logging.getLogger("ferrodac").debug(
+                    "project %s: version %d taken in already (note: %s); %s", pid,
+                    version, "none" if note is None else note[0],
+                    "the hub's git_remote taken" if how == "git_remote" else "skipped")
+                if how == "git_remote" and cur.git_remote != theirs:
+                    cur.set_git_remote(theirs)       # (over the content as pulled)
+                if how == "git_remote" or note is None:
+                    self._note_applied(pid, rec)
+                if cur.version < version:            # never left below the hub's version
+                    cur.meta["version"] = version    # (the next bump publishes above it)
+                self._hub_live.add(pid)
+                return cur
         p = cur
         if p is None:
             folder = contained(self._hub_cache, pid)
@@ -1055,11 +1320,45 @@ class ProjectManager:
                     "ignoring hub project %r: cache folder outside %s", pid, self._hub_cache)
                 return None
             p = HubProject(folder)
-        p.apply_record(rec)
+        keep = self._layouts_to_keep(p, rec, note)
+        if keep:
+            logging.getLogger("ferrodac").info(
+                "project %s: keeping layout(s) %s, changed here after the last hub "
+                "record; version %d does not list them", pid, ", ".join(sorted(keep)),
+                version)
+            p.apply_record({**rec, "layouts": {
+                **(rec.get("layouts") or {}),
+                **{n: raw.decode("utf-8", "replace") for n, raw in keep.items()}}})
+            self._restore_layouts(p, keep)
+            self._kept_layouts[pid] = sorted(keep)
+        else:
+            p.apply_record(rec)
         self._hub_by_id[pid] = p
         self._hub_live.add(pid)
         self._drop_note(pid, self.OFFLINE_NOTE)      # this copy IS the hub's version now
+        if optimistic:                               # ours, not the hub's: its next
+            self._write_note(pid, self.APPLIED_NOTE,  # record applies whatever it holds
+                             {"version": 0, "at": time.time(), "record": {}})
+        else:
+            self._note_applied(pid, rec)
         return p
+
+    @staticmethod
+    def _restore_layouts(p, keep: dict) -> None:
+        """Put the exact bytes of each kept layout back (``apply_record`` wrote their
+        text in text mode, which can change line endings); unchanged ones are left."""
+        for name, raw in keep.items():
+            path = p.layout_path(name)
+            try:
+                with open(path, "rb") as fh:
+                    if fh.read() == raw:
+                        continue
+                tmp = path + ".tmp"                  # not *.json: never a layout
+                with open(tmp, "wb") as fh:
+                    fh.write(raw)
+                os.replace(tmp, path)                # atomic
+            except OSError:
+                report(logging.getLogger("ferrodac"), "kept layout restore", key=path)
 
     def drop_hub(self, pid: str) -> None:
         """Stop listing hub project ``pid`` (its cache folder stays on disk). When

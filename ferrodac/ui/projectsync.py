@@ -19,10 +19,11 @@ What it does, per hub project (shared on the hub, with a provisioned git remote)
   the active project's record (an edit on another machine, the repo URL
   arriving), and every ``PERIOD_MS`` while the link is up: a sync of the ACTIVE
   project. The others catch up when activated: the hub re-sends every record at
-  each (re)connect and applying one rewrites the cache's project.json and
-  layouts, so syncing projects nobody has open would publish those rewrites over
-  a collaborator's git-only edits on every bench at every connect. A nudge
-  inside the ``TOUCH_COOLDOWN_S`` cooldown is not dropped: it re-arms ONE
+  each (re)connect, and while a re-sent version is no longer applied
+  (``ProjectManager.apply_hub_record``), applying a newer one rewrites the
+  cache's project.json and layouts, so syncing projects nobody has open would
+  publish those rewrites over a collaborator's git-only edits from every bench.
+  A nudge inside the ``TOUCH_COOLDOWN_S`` cooldown is not dropped: it re-arms ONE
   deferred sync for when the cooldown ends. At most ``MAX_PARALLEL`` syncs run at
   once (the rest wait their turn, the active project first).
 
