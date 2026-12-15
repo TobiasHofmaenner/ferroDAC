@@ -40,6 +40,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+import contextlib
 import math
 import time
 from bisect import bisect_left, bisect_right
@@ -1820,6 +1821,19 @@ class ChartPanel(Panel):
     def pending_band(self) -> list:
         """The band drawn now: [(a, b, "loading" | "failed")], in time order."""
         return [(float(a), float(b), st) for a, b, st in self._band]
+
+    @contextlib.contextmanager
+    def band_hidden(self):
+        """The loading band hidden for an image render of this live chart (the
+        export dialog's preview): it is display-only, never part of a plot image."""
+        shown = [it for it in self._pending_items if it.isVisible()]
+        for it in shown:
+            it.hide()
+        try:
+            yield
+        finally:
+            for it in shown:
+                it.show()
 
     def _pending_breaks(self, key, x) -> list:
         """Where the line must break for ``key``'s pending spans: the middle of each

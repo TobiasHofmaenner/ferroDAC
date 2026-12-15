@@ -1797,3 +1797,26 @@ def test_an_in_flight_span_is_banded_only_beyond_the_drawn_extent_within_coverag
     assert panel.pending_band() == []                    # drawn in: neither bands it
     panel.set_pending("dev/a")
     assert panel.pending_band() == []
+
+
+@pytest.mark.ui
+def test_the_export_preview_never_shows_the_loading_band(qapp, monkeypatch):
+    """The band is display-only: the ⚙ ▸ Export… dialog's preview renders the live
+    chart through ImageExporter (a scene render), so it hides the band for the
+    render and shows it again after."""
+    from pyqtgraph.exporters import ImageExporter
+
+    from ferrodac.ui.workspace import Dashboard
+    st, tc, panel, reads, resolver, cf = _parked_rig()
+    assert panel.pending_band()                          # the base is still loading
+    seen = []
+    real = ImageExporter.export
+
+    def export(self, *a, **kw):
+        seen.append([it.isVisible() for it in panel._pending_items])
+        return real(self, *a, **kw)
+    monkeypatch.setattr(ImageExporter, "export", export)
+    pix = Dashboard._render_panel_preview(types.SimpleNamespace(), panel,
+                                          {"width": 400, "height": 200})
+    assert pix is not None and seen == [[False]]
+    assert all(it.isVisible() for it in panel._pending_items)   # shown again

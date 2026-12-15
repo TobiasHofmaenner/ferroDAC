@@ -28,6 +28,7 @@ manual routes are not affected.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -734,7 +735,10 @@ class Dashboard(QObject):
             h = int(spec.get("height", 0))
             if h > 0:
                 ex.parameters()["height"] = int(round(h * w / full))
-            img = ex.export(toBytes=True)
+            # the loading band is display-only: never in the preview's image
+            hidden = getattr(panel, "band_hidden", None)
+            with hidden() if hidden is not None else contextlib.nullcontext():
+                img = ex.export(toBytes=True)
             return QPixmap.fromImage(img) if img is not None else None
         except Exception:                           # noqa: BLE001
             return None
