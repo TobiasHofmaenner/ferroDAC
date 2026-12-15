@@ -11,6 +11,9 @@ name: Build Release Binaries
 # Both builds install the SAME locked environment as the tests (uv sync --locked ←
 # pyproject + uv.lock; --locked fails on a stale lockfile instead of re-resolving),
 # so a release ships exactly the dependency set the test suite ran against.
+# The Windows build bundles git: the official MinGit zip of a pinned Git for
+# Windows release, checked against its pinned SHA-256, ships as _internal/mingit/
+# (packaging/ferrodac.spec) and the frozen app puts it first on PATH.
 # Each build job unpacks its zip into a fresh directory and runs the frozen app's
 # own --self-check (ferrodac/selfcheck.py) from there before the zip is uploaded as
 # a workflow artifact: a failed required check fails the build (and so the
@@ -76,8 +79,39 @@ jobs:
       - name: Install locked environment (+ PyInstaller)
         run: uv sync --locked --group package
 
+      - name: Fetch MinGit (the git the app bundles)
+        # Project history and the hub file sync run git (DESIGN §8.2), and a lab PC
+        # without it used to fail silently. The official MinGit zip of a pinned Git
+        # for Windows release, checked against its pinned SHA-256 (a mismatch fails
+        # the build), is unpacked for packaging/ferrodac.spec via FERRODAC_MINGIT.
+        # The standard MinGit, not the BusyBox variant: the sync's credential helper
+        # is a shell function and runs in MinGit's sh. To bump it, take the new
+        # release's MinGit-<v>-64-bit.zip name and SHA-256 from its release page
+        # and update packaging/mingit/SOURCE-OFFER.txt to match.
+        shell: pwsh
+        env:
+          MINGIT_TAG: v2.56.1.windows.2
+          MINGIT_ZIP: MinGit-2.56.1.2-64-bit.zip
+          MINGIT_SHA256: e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28
+        run: |
+          $ProgressPreference = 'SilentlyContinue'    # the progress bar slows the download
+          $zip = Join-Path $env:RUNNER_TEMP $env:MINGIT_ZIP
+          $url = "https://github.com/git-for-windows/git/releases/download/$env:MINGIT_TAG/$env:MINGIT_ZIP"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $sha = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($sha -ne $env:MINGIT_SHA256) {
+            Write-Host "::error::$env:MINGIT_ZIP has SHA-256 $sha, expected $env:MINGIT_SHA256"
+            exit 1
+          }
+          $dest = Join-Path $env:RUNNER_TEMP 'mingit'
+          Expand-Archive -LiteralPath $zip -DestinationPath $dest
+          & (Join-Path $dest 'cmd/git.exe') --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          "FERRODAC_MINGIT=$dest" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build the app folder and its zip
         # dist/ferroDAC/ (ferroDAC.exe + _internal/) → dist/ferroDAC-<v>-windows-x64/,
+        # with the MinGit above as _internal/mingit/ (FERRODAC_MINGIT, from GITHUB_ENV);
         # zipped with that folder as the zip's single top-level entry.
         shell: bash
         run: |
@@ -93,7 +127,9 @@ jobs:
       - name: Self-check the frozen app + cold-start timing
         # Run the exe from the unpacked zip: its --self-check (ferrodac/selfcheck.py)
         # imports what PyInstaller tends to miss, round-trips the store, checks units,
-        # the hub contract, drivers and bundled assets, and builds a hidden MainWindow.
+        # the hub contract, drivers, bundled assets and the bundled git (required
+        # here: it must be the one git resolves to, commit, and answer the sync's
+        # credential helper), and builds a hidden MainWindow.
         # The exe is windowed (no console), so it is started with Start-Process and
         # judged by its exit code; selfcheck.json carries the detail. Fails on a
         # non-zero exit or after 240 s; a failed optional check (OCR) is a ::warning::

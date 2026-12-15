@@ -861,6 +861,24 @@ existing cache folder has its own). A failing project backs off five minutes
 and is reported once per reason. No hub change: the hub already provisions the
 repo and hands out the credential (`Projects.GetGitCredential`).
 
+**Never silent (1.4.x).** A lab PC without git logged `[WinError 2]` for weeks and
+nobody saw it. Now: the Windows release bundles the official MinGit (pinned version
+and SHA-256 in the build workflow; `_internal/mingit/`, first on PATH in the frozen
+app; its GPLv2 text and a source offer beside it), and its self-check requires that
+git to commit and to answer the sync's credential helper. At startup the app probes
+git (`core/gitbin.py`) and, while it does not run, a persistent status-bar chip
+says "Project file sync is off: git is not installed"; the same chip stays up while
+the active project's automatic sync is failing, and the History dialog shows each
+project's sync state and why it is off (`ProjectSyncService.eligible` returns the
+reason). `ProjectRepo.sync` really never raises. A repo the hub provisioned (named
+after the project id) is never synced without the hub's credential: when the hub
+does not hand it out, the sync is skipped and says so (git without it failed as a
+misleading "could not read Username"); a remote set by hand keeps using the
+machine's own git credentials, and the unattended sync never lets a credential
+helper open a window (`GCM_INTERACTIVE=never`). A nudge inside the 30 s cooldown
+re-arms one deferred sync instead of being dropped, a hub record arriving syncs
+THAT project (not only the active one), and at most two syncs run at once.
+
 ### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
 
 A project is a lens over the global store (§8.1) — but until now a lens with no time
