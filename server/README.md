@@ -100,6 +100,42 @@ client re-publishing a tag drops its non-project refs. A new client connected to
 an older hub (no Samples service) says once "this hub has no sample channel;
 upgrade the hub" and keeps its samples until a newer hub is connected.
 
+## Backups (Gitea repositories and shared records)
+
+The hub's Gitea holds every hub project's files (layouts, documents, reports,
+channel names) and, later, the shared Lab. Neither the hub nor Gitea backs itself
+up. `ops/ferrodac-backup.sh` does, from the host's user crontab (DESIGN §23.8,
+OPS-1):
+
+```
+mkdir -p ~/bin ~/backups/ferrodac && cp server/ops/ferrodac-backup.sh ~/bin/
+crontab -e   # add:
+PATH=/usr/local/bin:/usr/bin:/bin
+17 1 * * * $HOME/bin/ferrodac-backup.sh >> $HOME/backups/ferrodac/backup.log 2>&1
+```
+
+Each run writes `~/backups/ferrodac/<UTC stamp>/`: a verified `git bundle --all`
+of every non-empty Gitea repository, `hub-records.tar.gz` (the hub's `tags.json`,
+`samples.json`, `tags.json.pre-refs` and `projects/`, which holds the documents'
+live-editing baselines), on Sundays a full `gitea dump`, and a `MANIFEST.txt` of
+SHA-256 sums. A run works in `<stamp>.partial` and renames it only when everything
+succeeded; `LAST_OK` names the newest good one. Folders older than 14 days are
+removed, never the newest. The script only runs `docker exec` / `docker cp` in the
+RUNNING `ferrodac-gitea` and `ferrodac-hub` containers: it never starts, stops or
+creates one, so it keeps working while the host cannot start containers. Settings:
+`FERRODAC_BACKUP_ROOT`, `FERRODAC_GITEA_CONTAINER`, `FERRODAC_HUB_CONTAINER`,
+`FERRODAC_BACKUP_KEEP_DAYS`, `FERRODAC_GITEA_DUMP_WEEKDAY` (1-7, UTC; empty =
+never). Pick an hour when the host is quiet (not inside a known stall window).
+
+**Restore.** A repository: `git clone --mirror <owner>__<repo>.bundle <repo>.git`,
+then push it to a new or emptied Gitea repo of the same name
+(`git -C <repo>.git push --mirror <url>`). Everything at once (database, users,
+settings, repositories): the weekly `gitea-dump.zip`, following Gitea's
+"Restore Command" documentation for the Gitea version in `docker-compose.yml`. The
+hub's records: stop the hub, unpack `hub-records.tar.gz` into its `/data` volume
+(see "Record files and rolling back" above), start it. Test a restore now and then:
+clone a bundle and compare `git show-ref` with the live repository.
+
 ## The contract (`data_plane.proto`)
 
 Two services, one per role:
