@@ -1768,10 +1768,12 @@ def test_a_read_in_flight_never_breaks_a_drawn_line(qapp):
 
 
 @pytest.mark.ui
-def test_an_in_flight_span_is_banded_only_beyond_the_drawn_extent(qapp):
+def test_an_in_flight_span_is_banded_only_beyond_the_drawn_extent_within_coverage(qapp):
     """ChartPanel.set_pending(inflight=): an in-flight span never breaks the line; it
     is banded "loading" only beyond the curve's drawn extent (inside it the line is
-    drawn across)."""
+    drawn across), and there only where the curve's coverage says data exists — no
+    hatching past a recording's end while a drag reads past it. Unknown coverage:
+    the whole part beyond the extent (the read may still find data there)."""
     from ferrodac.ui.panels import ChartPanel
     panel = ChartPanel()
     panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
@@ -1786,6 +1788,10 @@ def test_an_in_flight_span_is_banded_only_beyond_the_drawn_extent(qapp):
     assert np.isfinite(np.asarray(cy)).all()             # never a break
     panel.set_pending("dev/a", inflight=[(BASE + 120, BASE + 180)])
     assert panel.pending_band() == []                    # all inside the drawn extent
+    panel.set_gap_provider(lambda key: [(BASE + 80, BASE + 250)])
+    panel.set_pending("dev/a", inflight=[(BASE + 50, BASE + 300)])
+    assert panel.pending_band() == [(BASE + 80, BASE + 100, "loading"),
+                                    (BASE + 200, BASE + 250, "loading")]
     panel.set_pending("dev/a", loading=[(BASE + 120, BASE + 180)],
                       inflight=[(BASE + 120, BASE + 180)])
     assert panel.pending_band() == []                    # drawn in: neither bands it

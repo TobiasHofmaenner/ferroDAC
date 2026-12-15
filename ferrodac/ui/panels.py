@@ -1795,9 +1795,10 @@ class ChartPanel(Panel):
         span NEVER breaks the line (I-12, "never less": a read on its way takes
         nothing away — a zoom between two drawn samples keeps the segment joining
         them until the result is spliced in); it is banded "loading" only beyond
-        the curve's drawn extent. A span the curve still shows data in (I-12 keeps
-        it) gets neither. Set by ChartFeed only; display-only (the recording plot
-        export's feed sends none, the export preview hides it)."""
+        the curve's drawn extent, and there only where the curve's coverage (the gap
+        provider, when it knows any) says data exists. A span the curve still shows
+        data in (I-12 keeps it) gets neither. Set by ChartFeed only; display-only
+        (the recording plot export's feed sends none, the export preview hides it)."""
         new = (tuple((float(a), float(b)) for a, b in loading),
                tuple((float(a), float(b)) for a, b in failed),
                tuple((float(a), float(b)) for a, b in inflight))
@@ -1840,7 +1841,10 @@ class ChartPanel(Panel):
         """Lay the band out from the pending spans and what each curve draws. A
         loading or failed span: the whole span where the curve has no sample in it,
         else the parts beyond the curve's drawn extent. An in-flight span: only the
-        parts beyond the drawn extent (inside it the line is drawn across, I-12)."""
+        parts beyond the drawn extent (inside it the line is drawn across, I-12),
+        clipped to where the curve's coverage says data exists — no hatching over
+        the plot before a recording starts or after it ends (a real gap is never
+        banded, I-14)."""
         from ..store.intervals import merge
         parts: dict = {"loading": [], "failed": []}
         for key, spans in self._pending.items():
@@ -1876,7 +1880,8 @@ class ChartPanel(Panel):
 
     def _inflight_band(self, key, x, spans) -> list:
         """The band over ``key``'s in-flight spans: what lies beyond the curve's
-        drawn extent."""
+        drawn extent, within its known coverage (all of it while the coverage is
+        unknown or empty: the read may still find data there)."""
         out = []
         for a, b in spans:
             if b <= a:
@@ -1888,7 +1893,16 @@ class ChartPanel(Panel):
                 out.append((a, min(b, float(x[0]))))
             if b > x[-1]:
                 out.append((max(a, float(x[-1])), b))
-        return out
+        if not out or self._gap_provider is None:
+            return out
+        try:
+            cov = self._gap_provider(key)
+        except Exception:                              # coverage unavailable → no clip
+            return out
+        if not cov:
+            return out
+        from ..store.intervals import intersect
+        return intersect(out, [(float(a), float(b)) for a, b in cov])
 
     def _band_item(self, i):
         """The i-th band region item (made on first use, then reused)."""
