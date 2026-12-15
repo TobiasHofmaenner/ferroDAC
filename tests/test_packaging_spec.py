@@ -163,3 +163,6 @@ def test_windows_build_fetches_a_pinned_standard_mingit():
         offer = f.read()
     for value in (env["MINGIT_TAG"], env["MINGIT_ZIP"], env["MINGIT_SHA256"]):
         assert value in offer, f"SOURCE-OFFER.txt does not name {value}"
+    # the written offer (GPLv2 §3(b)) says where to ask: an address, not just "ask"
+    offer_part = offer[offer.index("Written offer"):]
+    assert re.search(r"https://github\.com/\S+/issues", offer_part), offer_part
