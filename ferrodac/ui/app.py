@@ -1603,11 +1603,14 @@ class MainWindow(QMainWindow):
         self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed,
                               keep_offline=self._keep_offline_copy)
         # …and their FILES travel by git: this keeps a hub project's folder in step
-        # with its shared repo without anyone pressing Push or Pull (DESIGN §8.2)
+        # with its shared repo without anyone pressing Push or Pull (DESIGN §8.2).
+        # The first sync of each clone by this version backs it up into
+        # <data root>/pre-1.4.1/ first (the 1.4.1 backup floor).
+        from ..core.projectgit import F1_DIR
         from .projectsync import ProjectSyncChip, ProjectSyncService
         self._project_sync = ProjectSyncService(
             self._git_ops, self._project_mgr, self.hub, identity=self._git_identity,
-            parent=self)
+            backup_dir=os.path.join(self._app_dir(), F1_DIR), parent=self)
         self._project_sync.synced.connect(self._on_project_synced)
         self._project_sync.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
         # never silent: a persistent chip while git is missing or the active

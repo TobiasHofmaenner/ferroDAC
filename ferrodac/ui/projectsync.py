@@ -45,6 +45,17 @@ never synced without the credential the hub hands out: when the hub does not han
 it out, the sync is skipped and says so (git without it only failed with a
 misleading "could not read Username").
 
+The backup floor (1.4.1, DESIGN §8.2): with ``backup_dir`` (the app passes
+``<data root>/pre-1.4.1``) the first sync of each clone by this version backs it
+up before it merges anything (``ProjectRepo.take_f1_backup``: a local tag plus a
+verified bundle there, a watermark in the clone's ``.git/ferrodac/``), never
+leaving less free on that disk than the data store's free-space floor
+(``store.retention.FLOOR_BYTES``: the bundles share store.zarr's disk). The status
+bar says so once, with the sync's own line (a sync that failed after the backup
+says both in that one line, the failure last); a backup that fails stops that sync
+and is reported like any failing sync (the chip, ``describe``), and the next sync
+tries again.
+
 GUI thread only; the git work runs on the app's per-repo GitOpQueue (a worker
 thread, serialised with the boundary commits and the History dialog's own ops).
 The hub credential is fetched on that worker and never stored.
@@ -140,13 +151,14 @@ class ProjectSyncService(QObject):
     MAX_PARALLEL = 2                # syncs running at once; the rest wait their turn
 
     def __init__(self, git_ops, manager, hub=None, *, identity=None,
-                 allow_local: bool = False, parent=None):
+                 allow_local: bool = False, backup_dir: str = "", parent=None):
         super().__init__(parent)
         self._ops = git_ops
         self._mgr = manager
         self._hub = hub                        # .git_credential(pid) -> (url, user, pass) | None
         self._identity = identity              # () -> (name, email) | None
         self._allow_local = allow_local        # tests: a file:// remote
+        self._backup_dir = backup_dir          # where first-sync (F1) bundles go; "" = none
         self._connected = False
         self._inflight: set = set()            # pids with a sync queued or running
         self._again: set = set()               # asked for again while in flight
@@ -395,7 +407,11 @@ class ProjectSyncService(QObject):
         self._inflight.add(pid)
         self._last[pid] = time.monotonic()
         author = self._identity() if self._identity is not None else None
-        hub, allow_local = self._hub, self._allow_local
+        hub, allow_local, backup_dir = self._hub, self._allow_local, self._backup_dir
+        keep_free = 0
+        if backup_dir:                         # the bundles share store.zarr's disk:
+            from ..store import retention      # never push it below the store's floor
+            keep_free = retention.FLOOR_BYTES
         log.debug("project %s: sync (%s)", pid[:8], reason)
 
         def work(repo):                        # the git worker
@@ -407,7 +423,9 @@ class ProjectSyncService(QObject):
             cred = hub.git_credential(pid) if hub is not None else None
             if not cred and needs_hub_credential(url, pid):
                 return SyncResult(False, NO_CREDENTIAL)
-            return repo.sync(hub_credential_for(url, pid, cred), author=author)
+            return repo.sync(hub_credential_for(url, pid, cred), author=author,
+                             backup_dir=backup_dir, backup_name=pid,
+                             backup_keep_free=keep_free)
 
         self._ops.run(p.path, work, title="Syncing project with the hub",
                       why="Publishing this project's files and fetching the others' "
@@ -417,8 +435,12 @@ class ProjectSyncService(QObject):
         self.changed.emit(pid)
 
     def _done(self, pid: str, res) -> None:
+        backup = getattr(res, "backup", "") or ""
         if not getattr(res, "ok", False):
-            self._error(pid, getattr(res, "message", "") or "sync failed")
+            # taken, then the sync failed: one line says both, the failure last (a
+            # second line would overwrite the first in the status bar)
+            self._error(pid, getattr(res, "message", "") or "sync failed",
+                        backup=backup)
             return
         self._inflight.discard(pid)
         asked_by_image = pid in self._asset_reason
@@ -431,8 +453,12 @@ class ProjectSyncService(QObject):
         pushed = bool(getattr(res, "pushed", False))
         if pulled:
             self.synced.emit(pid, pulled)
-        if pulled or pushed:
-            self.status.emit(self._summary(pid, pulled, pushed, res.message))
+        line = self._summary(pid, pulled, pushed, res.message) if pulled or pushed else ""
+        if backup:                             # said once: the watermark makes it once
+            line = (f"{line.rstrip('.')}; {backup}" if line
+                    else self._backup_line(pid, backup))
+        if line:
+            self.status.emit(line)
         if asked_by_image and not pulled:
             self._asset_until[pid] = time.monotonic() + self.ASSET_IDLE_COOLDOWN_S
         if pid in self._again:
@@ -441,12 +467,17 @@ class ProjectSyncService(QObject):
         self._next_later()
         self.changed.emit(pid)
 
-    def _error(self, pid: str, msg: str) -> None:
+    def _error(self, pid: str, msg: str, backup: str = "") -> None:
         self._inflight.discard(pid)
         self._asset_reason.discard(pid)
         self._again.discard(pid)               # the backoff below would refuse it
         self._fail_until[pid] = time.monotonic() + self.FAIL_BACKOFF_S
-        if self._failed_msg.get(pid) != msg:
+        if backup:                             # said once (the watermark), with
+            self._failed_msg[pid] = msg        # the failure that followed it
+            log.warning("project %s: sync failed: %s", pid[:8], msg)
+            self.status.emit(f"{self._backup_line(pid, backup).rstrip('.')}; "
+                             f"then the sync failed: {msg}")
+        elif self._failed_msg.get(pid) != msg:
             self._failed_msg[pid] = msg
             log.warning("project %s: sync failed: %s", pid[:8], msg)
             self.status.emit(f"Project sync: {msg}")
@@ -462,6 +493,10 @@ class ProjectSyncService(QObject):
     def _start_waiting(self) -> None:
         while self._waiting and len(self._inflight) < self.MAX_PARALLEL:
             self.sync(self._waiting.pop(0), "queued")
+
+    def _backup_line(self, pid: str, backup: str) -> str:
+        p = self._mgr.get(pid)
+        return f"{getattr(p, 'name', '') or pid[:8]}: {backup}"
 
     def _summary(self, pid: str, pulled: list, pushed: bool, message: str) -> str:
         p = self._mgr.get(pid)

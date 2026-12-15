@@ -594,6 +594,9 @@ just mark + export it). The RAM ring stays the hot cache on top.
   abstraction (`LocalStore` vs an S3 store, same array API) means the resolver's
   **local and remote tiers run identical read code**, and **sync ≈ a chunk-set
   copy** (see §12.1). Rollups = **Zarr multiscale**, identical on disk and S3.
+  Each source is one top-level group; two names are not sources and every sweep
+  skips them: `devices` (per-device provenance) and `logs`, reserved since 1.4.1
+  for a later release's store logs (§8.2, the backup floor).
 - The **RAM ring is the live tier**; Zarr is the **durable** tier, fed
   **chunk-sized flushes** (never per-sample) — so Zarr's append ergonomics never
   bite.
@@ -952,6 +955,57 @@ machine's (the records own them).
 unchanged: the decisions are `ProjectManager.apply_hub_record`'s. Still open until R1
 merges layouts: a NEWER record that carries a layout unchanged since the last one
 still overwrites a git edit of it.
+
+**The backup floor (1.4.1).** 1.4.1 is the version every bench can be rolled back
+to, so it backs up before it changes anything and ignores what newer versions add:
+- *First-sync backup (F1).* The bundled MinGit turns the sync on for folders that
+  never had git, and most hub copies carry uncommitted residue from record
+  re-applies. So the first `ProjectRepo.sync` of each clone by this version commits
+  pending work as always (a folder without `.git` gets its initial commit), logs
+  what that residue commit holds (one line per file, also kept in the watermark;
+  a retry keeps the first attempt's list), and then, before it fetches anything,
+  tags HEAD `ferrodac-pre-1.4.1-<UTC stamp>` (a local tag, never pushed: the sync
+  pushes only its branch) and writes `git bundle create --all` to
+  `<data root>/pre-1.4.1/<project id>-<stamp>.bundle`, checked with
+  `git bundle verify`. `git clone <bundle>` restores the committed history, every
+  branch and tag; the ignored per-machine files (`working.json`,
+  `procedures/local.json`, `*.tmp`) are never in git and so not in the bundle. The
+  bundles share the disk of `store.zarr`, so a bundle that would leave less free
+  than the store writer's floor (`store/retention.py`, 2 GB by default) is not
+  written: the data store must not pause for a backup. Only after the verify is
+  the watermark written: `.git/ferrodac/backup.json` `{"f1": {release, version, at, head, tag,
+  bundle, residue}}`, per clone, never tracked and never deleted (one that does not
+  parse is set aside as `backup.json.corrupt-<stamp>`). A failed backup (no folder,
+  too little free space, a bundle that does not verify, a git that times out)
+  stops that sync with the reason on the sync chip and in the History line, leaves
+  no tag and no partial bundle, and the next sync tries again; the status bar says
+  once that the backup was taken (with the failure, when the sync failed after
+  it). A folder with nothing committed has nothing to back up. The History
+  dialog's manual Pull takes no backup.
+- *Merge rules of a newer version.* R1a writes its merge rules per clone into
+  `.git/info/attributes` between the lines `# ferrodac begin` and `# ferrodac end`.
+  Every sync and every Pull removes those blocks first and keeps every other byte of
+  the file; a file left empty is removed. A bench rolled back to 1.4.1 thus merges
+  as 1.4.1 again. The contract for later releases: the marker lines are exactly
+  these two texts, alone on their line (surrounding whitespace and CR aside); a
+  begin with no end is not a block and stays. A file that cannot be read is left
+  alone (git skips it too, so none of its rules are in effect).
+- *Store logs.* A top-level group `logs` in the Zarr store is reserved for the
+  shared store logs of a later release: `ZarrStore.sources()` and its sweeps
+  (`epoch_lengths`, `dirty_epochs`, `scan_nonmonotonic`) skip it like `devices`, so
+  a rollback shows no phantom "logs" source and uploads nothing from it.
+- *Commit trailers.* Every commit the app makes (`ProjectRepo.commit`, the merge
+  commits of the sync and of Pull) ends with `ferroDAC-Version: <version>` and
+  `Bench: ferrodac@<host>` (the hub link's agent id), appended to the message by
+  the app (older git has no `commit --trailer`); `git interpret-trailers` and
+  `%(trailers)` read them. The fleet check finds every bench that pushes this way,
+  viewers included, which the hub's catalog cannot see. A merge whose conflicts the
+  sync resolved names the resolution in its message instead of git's
+  `# Conflicts:` list. Pull merges with `--no-commit` and then makes the merge
+  commit itself (with the 120 s the `git pull` had; a commit that times out has its
+  index.lock dropped and the merge undone, never left half done), and says
+  "Merged the remote's changes." instead of git's "stopped before committing"
+  line.
 
 ### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
 
