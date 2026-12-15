@@ -46,6 +46,8 @@ _PAGE_VALUES = 500_000  # values one ReadRaw page may carry (samples, or scans x
 _MAX_DEPTH = 30         # page splits before a window is read unpaged (see _read_paged)
 _MAX_SPLIT = 64         # sub-windows one refused page splits into
 _WARN_EVERY = 60.0      # seconds between two warnings of one swallowed-failure kind
+_UNKNOWN_RECHECK = 1.0  # seconds: coverage_known re-asks a hub that sat on a GetCoverage
+_SLOW_RPC = 0.5         # seconds: a failed GetCoverage this slow sat on its deadline
 
 
 class HubReadError(RuntimeError):
@@ -58,7 +60,12 @@ class _Unknown(list):
     """An empty coverage that means "the hub has not said": no answer yet (the GUI
     thread's cold cache), or a GetCoverage that failed with nothing known before.
     It IS an empty list, so coverage() reads exactly as it always did for every
-    caller; only coverage_known() tells it from a real "no data" answer."""
+    caller; only coverage_known() tells it from a real "no data" answer. `slow`:
+    the failed GetCoverage behind it sat on its deadline (a hung hub)."""
+
+    def __init__(self, slow: bool = False):
+        super().__init__()
+        self.slow = slow
 
 
 _warned: dict = {}                       # kind -> monotonic time of its last warning
@@ -139,6 +146,7 @@ class HubReadTier:
         """The synchronous GetCoverage → cache update (the accurate path). Serves
         the last-known intervals if the hub is unreachable rather than raising
         (an empty `_Unknown` when nothing was known before)."""
+        asked = time.monotonic()
         try:
             resp = self.stub.GetCoverage(
                 pb.CoverageRequest(source=str(series), token=self.token),
@@ -147,7 +155,10 @@ class HubReadTier:
         except Exception as exc:                     # noqa: BLE001 (hub down → last known)
             _warn_limited("coverage", "hub coverage(%s) failed, serving the last "
                           "known: %s", series, exc)
-            cov = ent[1] if ent is not None else _Unknown()
+            if ent is not None and not isinstance(ent[1], _Unknown):
+                cov = ent[1]                         # the last known answer
+            else:
+                cov = _Unknown(slow=time.monotonic() - asked >= _SLOW_RPC)
         self._cov_cache[series] = (time.monotonic(), cov)
         return cov
 
@@ -155,19 +166,41 @@ class HubReadTier:
         """coverage() for the chart DISPLAY read (Resolver.query_display, DESIGN
         §22 I-14): the same answer, but a coverage the hub has not given (nothing
         known yet, or a GetCoverage that failed with nothing known before) RAISES
-        HubReadError instead of reading as "no data here". A cached failure is
-        asked again at once off the GUI thread (one GetCoverage, short timeout),
-        so a display retry is not held back by the TTL; on the GUI thread it
-        raises and refreshes in the background, as coverage() does."""
+        HubReadError instead of reading as "no data here". Off the GUI thread a
+        cached failure is asked again by the next display read (not held back by
+        the 3 s TTL, so a retry sees a hub that answers again), by ONE caller at
+        a time: while another read is asking, it raises at once. A failure that
+        sat on its deadline (a hung hub) is not asked again for _UNKNOWN_RECHECK
+        — each such GetCoverage holds one of the ReadService's two workers for
+        the RPC timeout, and base, detail and their retries would otherwise ask
+        on every read and starve the local reads. On the GUI thread it raises
+        and refreshes in the background, as coverage() does."""
         ent = self._cov_cache.get(series)
         if (ent is not None and isinstance(ent[1], _Unknown)
                 and threading.current_thread() is not threading.main_thread()):
-            cov = self._fetch_coverage_blocking(series, ent)
+            cov = self._recheck_unknown(series, ent)
         else:
             cov = self.coverage(series)
         if isinstance(cov, _Unknown):
             raise HubReadError(f"hub coverage of {series} is not known")
         return cov
+
+    def _recheck_unknown(self, series, ent) -> list:
+        """coverage_known's re-ask of a coverage the hub could not give (worker
+        thread): the cached `_Unknown` while a fetch of the series is in flight or
+        a slow failure is younger than _UNKNOWN_RECHECK, else one blocking
+        GetCoverage."""
+        if ent[1].slow and time.monotonic() - ent[0] < _UNKNOWN_RECHECK:
+            return ent[1]                            # a hung hub, asked moments ago
+        with self._cov_lock:
+            if series in self._cov_inflight:
+                return ent[1]                        # being asked right now
+            self._cov_inflight.add(series)
+        try:
+            return self._fetch_coverage_blocking(series, self._cov_cache.get(series))
+        finally:
+            with self._cov_lock:
+                self._cov_inflight.discard(series)
 
     def coverage_strict(self, series) -> list:
         """Fresh remote coverage, BLOCKING up to bulk_timeout on any thread (export

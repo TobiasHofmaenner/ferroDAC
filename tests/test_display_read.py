@@ -160,6 +160,71 @@ def test_coverage_known_on_the_gui_thread_raises_while_not_known():
     assert tier.coverage_known(KEY) == [(BASE, BASE + 600)]
 
 
+def test_a_hung_hub_is_asked_for_coverage_once_per_recheck(monkeypatch):
+    """Review should (phase A): a GetCoverage that sat on its 4 s deadline holds one
+    of the ReadService's two workers that long. While the hub's coverage is unknown,
+    base, detail, their retries and the other charts all read through
+    coverage_known: after such a slow failure they raise at once (no RPC) until the
+    recheck is due, so a hung hub cannot starve the local chart reads."""
+    from ferrodac.net import readtier
+    now = [100.0]
+    monkeypatch.setattr(readtier, "time", types.SimpleNamespace(monotonic=lambda: now[0]))
+    tier = _tier(_store(0, 600))
+    tier.stub.fail_coverage = True
+    real = tier.stub.GetCoverage
+
+    def hung(req, timeout=None):
+        if tier.stub.fail_coverage:
+            now[0] += 4.0                              # sat on its deadline
+        return real(req, timeout)
+    tier.stub.GetCoverage = hung
+    for _ in range(6):
+        kind, exc = _on_worker(lambda: tier.coverage_known(KEY))
+        assert kind == "raised" and isinstance(exc, HubReadError)
+    assert tier.stub.coverage_calls == 1
+    now[0] += 0.9
+    assert _on_worker(lambda: tier.coverage_known(KEY))[0] == "raised"
+    assert tier.stub.coverage_calls == 1
+    now[0] += 0.2                                      # the recheck is due, and the
+    tier.stub.fail_coverage = False                    # hub answers again
+    assert _on_worker(lambda: tier.coverage_known(KEY)) == ("ok", [(BASE, BASE + 600)])
+    assert tier.stub.coverage_calls == 2
+    # every other caller keeps coverage()'s contract: the failure read as [] meanwhile
+    tier._cov_cache.clear()
+    tier.stub.fail_coverage = True
+    assert _on_worker(lambda: tier.coverage(KEY)) == ("ok", [])
+
+
+def test_concurrent_display_reads_share_one_coverage_ask():
+    """Review should (phase A): while one read re-asks the hub for a coverage it could
+    not give, another display read of the series raises at once instead of sending
+    a second GetCoverage (base and detail of one curve run in parallel)."""
+    tier = _tier(_store(0, 600))
+    tier.stub.fail_coverage = True
+    assert _on_worker(lambda: tier.coverage_known(KEY))[0] == "raised"
+    tier.stub.fail_coverage = False
+    calls = tier.stub.coverage_calls
+    real = tier.stub.GetCoverage
+    entered, gate = threading.Event(), threading.Event()
+
+    def slow(req, timeout=None):
+        entered.set()
+        gate.wait(5.0)
+        return real(req, timeout)
+    tier.stub.GetCoverage = slow
+    box: dict = {}
+    first = threading.Thread(target=lambda: box.__setitem__(
+        "first", _on_worker(lambda: tier.coverage_known(KEY))))
+    first.start()
+    assert entered.wait(5.0)
+    kind, exc = _on_worker(lambda: tier.coverage_known(KEY))   # while it asks
+    assert kind == "raised" and isinstance(exc, HubReadError)
+    gate.set()
+    first.join(5.0)
+    assert box["first"] == ("ok", [(BASE, BASE + 600)])
+    assert tier.stub.coverage_calls == calls + 1
+
+
 def test_a_hub_that_answers_no_data_is_known_empty():
     tier = _tier(_store(0, 600))
     assert _on_worker(lambda: tier.coverage_known("hub/other")) == ("ok", [])
