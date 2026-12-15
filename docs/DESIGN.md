@@ -594,6 +594,9 @@ just mark + export it). The RAM ring stays the hot cache on top.
   abstraction (`LocalStore` vs an S3 store, same array API) means the resolver's
   **local and remote tiers run identical read code**, and **sync ≈ a chunk-set
   copy** (see §12.1). Rollups = **Zarr multiscale**, identical on disk and S3.
+  Each source is one top-level group; two names are not sources and every sweep
+  skips them: `devices` (per-device provenance) and `logs`, reserved since 1.4.1
+  for a later release's store logs (§8.2, the backup floor).
 - The **RAM ring is the live tier**; Zarr is the **durable** tier, fed
   **chunk-sized flushes** (never per-sample) — so Zarr's append ergonomics never
   bite.

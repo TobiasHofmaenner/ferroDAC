@@ -3,6 +3,10 @@
 On-disk layout (a Zarr group tree)::
 
     <root>/
+      devices/                       per-device provenance records (not a source)
+      logs/                          RESERVED for a later release's store logs: never
+                                     a source, skipped by sources() and every sweep
+                                     (a rollback must not show a phantom "logs" source)
       <source-uuid>/                 group = one source (logical identity)
         .attrs: name, unit, dtype, epochs:[keys...], config:[[t,key,val]...]
         <epoch-key>/                 group = one config-epoch (homogeneous shape)
@@ -175,6 +179,8 @@ def _locked(fn):
 
 class ZarrStore:
     _DEVICES = "devices"        # top-level group holding per-device provenance records
+    _LOGS = "logs"              # reserved top-level group (a later release's store logs)
+    _NOT_SOURCES = frozenset((_DEVICES, _LOGS))   # top-level groups that are no source
 
     # On-disk format version. Stamped on the store root + every source/device/epoch group
     # so a future breaking layout change has a home and a way to tell old bytes from new
@@ -301,7 +307,7 @@ class ZarrStore:
             return list(self._key_cache.values())
         out = []
         for n in names:
-            if n == self._DEVICES:
+            if n in self._NOT_SOURCES:
                 continue
             k = self._key_cache.get(n)
             if k is None:
@@ -528,7 +534,7 @@ class ZarrStore:
         if self._epoch_n is None:
             out = {}
             for n in self.root.group_keys():
-                if n == self._DEVICES:                   # not a source group
+                if n in self._NOT_SOURCES:               # not a source group
                     continue
                 g = self.root[n]
                 key = g.attrs.get("key", n)
@@ -1162,7 +1168,7 @@ class ZarrStore:
         skip = {exclude} if isinstance(exclude, str) else set(exclude or ())
         out = []
         for name in self.root.group_keys():
-            if name == self._DEVICES:                    # not a source group
+            if name in self._NOT_SOURCES:                # not a source group
                 continue
             g = self.root[name]
             key = g.attrs.get("key", name)
@@ -1192,7 +1198,7 @@ class ZarrStore:
         with self._lock:
             todo = []
             for name in self.root.group_keys():
-                if name == self._DEVICES:                # not a source group
+                if name in self._NOT_SOURCES:            # not a source group
                     continue
                 g = self.root[name]
                 key = g.attrs.get("key", name)
