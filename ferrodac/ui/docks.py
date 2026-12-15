@@ -8,6 +8,7 @@ callbacks), so they stay independently testable."""
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -42,6 +43,7 @@ from qtpy.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -50,13 +52,14 @@ from qtpy.QtWidgets import (
 )
 
 from ..core.manager import DeviceManager
-from ..core.device import DeviceDescriptor, RateMode, SinkKind
+from ..core.device import DeviceDescriptor, RateMode, SinkKind, is_simulated
 from ..core.reading import status_text
 from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
-from ._common import FLAG_COLOR, STATUS_COLORS, clear_layout, clock_text, color_for, fmt
+from ._common import (FLAG_COLOR, STATUS_COLORS, app_settings, clear_layout, clock_text,
+                      color_for, fmt)
 from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
@@ -231,6 +234,7 @@ class DeviceCard(QFrame):
     def __init__(self, desc: DeviceDescriptor, active: bool, on_action,
                  on_configure=None, awaiting=False, parent=None):
         super().__init__(parent)
+        self.desc = desc
         self.setObjectName("DeviceCard")
         self.setStyleSheet(
             "#DeviceCard { background:#171c26; border:1px solid #232a38;"
@@ -280,7 +284,23 @@ class DeviceCard(QFrame):
             bits.append(f"{n} source{'s' if n != 1 else ''}")
         info = QLabel("   ·   ".join(bits))
         info.setStyleSheet("color:#8b95a4; font-size:11px;")
-        lay.addWidget(info)
+        if is_simulated(desc):
+            # a fake_* dev/test device, not an instrument: badged on the status row
+            # (the header row is already full at the default window width)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            sim = QLabel("SIM")
+            sim.setObjectName("SimBadge")
+            sim.setStyleSheet("#SimBadge { color:#d2a8ff; background:#221a2e;"
+                              " border-radius:6px; padding:0 5px; font-size:10px;"
+                              " font-weight:700; }")
+            sim.setToolTip("Simulated device: no hardware behind it")
+            row.addWidget(sim)
+            row.addWidget(info)
+            row.addStretch(1)
+            lay.addLayout(row)
+        else:
+            lay.addWidget(info)
 
 
 # --------------------------------------------------------------------------- #
@@ -913,9 +933,38 @@ class RemoteControlDialog(QDialog):
 
 
 # --------------------------------------------------------------------------- #
-#  Devices panel (left dock)
+#  Devices panel (the Devices window's content)
 # --------------------------------------------------------------------------- #
+#: Per-machine settings of the Devices window (app_settings()).
+SHOW_SIM_KEY = "devices/show_sim"      # bool, default off: simulated devices hidden
+SPLIT_KEY = "devices/splitter"         # JSON [available, active, other clients] shares
+_DEFAULT_SPLIT = (0.25, 0.5, 0.25)     # the old fixed 1/2/1 stretches
+_SPLIT_SCALE = 10000                   # setSizes() units; QSplitter scales to its height
+
+
+def load_split_ratios() -> list:
+    """The Devices window's saved section proportions: three positive fractions that
+    sum to 1, or the default 1/2/1 when none are saved or the value is unreadable."""
+    raw = str(app_settings().value(SPLIT_KEY, "", type=str) or "")
+    try:
+        vals = [float(v) for v in json.loads(raw)] if raw else []
+    except (TypeError, ValueError):            # not JSON, not a list of numbers
+        vals = []
+    if len(vals) != 3 or not all(math.isfinite(v) and v > 0 for v in vals):
+        return list(_DEFAULT_SPLIT)
+    total = sum(vals)
+    return [v / total for v in vals]
+
+
 class DevicesPanel(QWidget):
+    """Available devices (this computer), Active devices and other clients' devices,
+    each a section of a vertical splitter whose boundaries the user drags (the
+    proportions are remembered per machine). Simulated devices are hidden unless
+    "Show simulated devices" is ticked (also per machine); an active one always shows,
+    badged SIM, so a running device never seems to vanish."""
+
+    SPLIT_SAVE_MS = 400                  # a drag's last move → save the proportions
+
     def __init__(self, manager: DeviceManager, on_configure, hub=None,
                  interactions=None, parent=None):
         super().__init__(parent)
@@ -926,6 +975,14 @@ class DevicesPanel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
+        # every bench has the fake_* devices (and 1.4 clients still advertise theirs),
+        # so they crowd out the instruments: off by default
+        self._show_sim = QCheckBox("Show simulated devices")
+        self._show_sim.setToolTip("List the simulated (hardware-free) devices of this "
+                                  "computer and of other clients. Active ones always show.")
+        self._show_sim.setChecked(bool(app_settings().value(SHOW_SIM_KEY, False, type=bool)))
+        self._show_sim.toggled.connect(self._on_show_sim)
+        root.addWidget(self._show_sim)
         # opt-out: advertise our AVAILABLE devices to other clients (default on)
         self._share = QCheckBox("Share my available devices with other clients")
         self._share.setChecked(hub.share_devices if hub is not None else True)
@@ -933,17 +990,30 @@ class DevicesPanel(QWidget):
         if hub is not None:
             self._share.toggled.connect(hub.set_share_devices)
         root.addWidget(self._share)
-        self._avail_label, avail_scroll, self._avail_layout = self._section("Available")
-        self._active_label, active_scroll, self._active_layout = self._section("Active")
+        self._avail_label, _, self._avail_layout, avail_pane = self._section("Available")
+        self._active_label, _, self._active_layout, active_pane = self._section("Active")
         # other clients' addable devices (grouped by client)
-        self._remote_label, self._remote_scroll, self._remote_layout = \
+        self._remote_label, _, self._remote_layout, self._remote_pane = \
             self._section("Available on other clients")
-        root.addWidget(self._avail_label)
-        root.addWidget(avail_scroll, 1)
-        root.addWidget(self._active_label)
-        root.addWidget(active_scroll, 2)
-        root.addWidget(self._remote_label)
-        root.addWidget(self._remote_scroll, 1)
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.setObjectName("DevicesSplitter")
+        self.splitter.setChildrenCollapsible(False)   # dragged small, never shut
+        self.splitter.setHandleWidth(9)
+        self.splitter.setStyleSheet(
+            "#DevicesSplitter::handle { background:#232a38; margin:3px 36px;"
+            " border-radius:1px; }"
+            "#DevicesSplitter::handle:hover { background:#3a4a63; }"
+            "#DevicesSplitter::handle:pressed { background:#58a6ff; }")
+        for i, pane in enumerate((avail_pane, active_pane, self._remote_pane)):
+            self.splitter.addWidget(pane)
+            self.splitter.setCollapsible(i, False)
+        self._restore_split()
+        root.addWidget(self.splitter, 1)
+        self._split_save = QTimer(self)
+        self._split_save.setSingleShot(True)
+        self._split_save.setInterval(self.SPLIT_SAVE_MS)
+        self._split_save.timeout.connect(self.save_split)
+        self.splitter.splitterMoved.connect(self._split_moved)
         manager.available_changed.connect(self._rebuild_available)
         manager.active_changed.connect(self._rebuild_active)
         if interactions is not None:            # an open/answered request → re-badge cards
@@ -955,26 +1025,84 @@ class DevicesPanel(QWidget):
         self._rebuild_remote()
 
     def _section(self, title):
+        """One splitter pane: a header over a scrolling list of cards. Its minimum
+        height (the header plus a sliver of the list) keeps the header in view."""
+        pane = QWidget()
+        pv = QVBoxLayout(pane)
+        pv.setContentsMargins(0, 2, 0, 0)
+        pv.setSpacing(4)
         label = QLabel(title)
         label.setStyleSheet("font-size:12px; font-weight:700; color:#c7d0db;")
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setMinimumHeight(28)
         host = QWidget()
         v = QVBoxLayout(host)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(6)
         v.addStretch(1)
         scroll.setWidget(host)
-        return label, scroll, v
+        pv.addWidget(label)
+        pv.addWidget(scroll, 1)
+        return label, scroll, v, pane
 
+    # -- simulated devices --
+    def _on_show_sim(self, on: bool) -> None:
+        app_settings().setValue(SHOW_SIM_KEY, bool(on))
+        self._rebuild_available()
+        self._rebuild_remote()
+
+    def _offered(self, descs) -> "tuple[list, int]":
+        """(the addable devices to list, how many simulated ones are hidden)."""
+        descs = list(descs)
+        if self._show_sim.isChecked():
+            return descs, 0
+        shown = [d for d in descs if not is_simulated(d)]
+        return shown, len(descs) - len(shown)
+
+    @staticmethod
+    def _header(title: str, shown: int, hidden: int) -> str:
+        note = f"  ·  {hidden} simulated hidden" if hidden else ""
+        return f"{title}  ({shown}){note}"
+
+    # -- section proportions --
+    def _split_moved(self, _pos: int, _index: int) -> None:
+        self._split_save.start()                 # (re)armed by every move of a drag
+
+    def _restore_split(self) -> None:
+        self.splitter.setSizes([round(r * _SPLIT_SCALE) for r in load_split_ratios()])
+
+    def save_split(self) -> None:
+        """Remember the sections' proportions, not their pixels, so they hold at any
+        window height. A hidden section (nothing listed from other clients) keeps its
+        saved share."""
+        self._split_save.stop()
+        sizes = self.splitter.sizes()
+        shown = [i for i in range(self.splitter.count())
+                 if not self.splitter.widget(i).isHidden()]
+        if not shown or any(sizes[i] <= 0 for i in shown):
+            return                               # not laid out yet: nothing to keep
+        ratios = load_split_ratios()
+        px = sum(sizes[i] for i in shown)
+        budget = sum(ratios[i] for i in shown)
+        for i in shown:
+            ratios[i] = sizes[i] / px * budget
+        app_settings().setValue(SPLIT_KEY, json.dumps([round(r, 4) for r in ratios]))
+
+    def hideEvent(self, event) -> None:
+        if self._split_save.isActive():          # closed right after a drag
+            self.save_split()
+        super().hideEvent(event)
+
+    # -- the lists --
     def _rebuild_available(self):
-        descs = self.manager.available_descriptors()
+        descs, hidden = self._offered(self.manager.available_descriptors())
         self._fill(self._avail_layout, descs, active=False)
-        self._avail_label.setText(f"Available  ({len(descs)})")
+        self._avail_label.setText(self._header("Available", len(descs), hidden))
 
     def _rebuild_active(self):
-        descs = self.manager.active_descriptors()
+        descs = self.manager.active_descriptors()   # simulated too: running ones stay
         self._fill(self._active_layout, descs, active=True)
         self._active_label.setText(f"Active  ({len(descs)})")
 
@@ -996,14 +1124,17 @@ class DevicesPanel(QWidget):
     def _rebuild_remote(self):
         """Other clients' devices, grouped by client. AVAILABLE ones show Add (ask that
         client to onboard it → it becomes an active remote device); the ACTIVE ones WE
-        onboarded show Remove (ask that client to retire it → it drops off the hub)."""
+        onboarded show Remove (ask that client to retire it → it drops off the hub).
+        Simulated available ones follow the toggle; the active ones always show."""
         clear_layout(self._remote_layout)
         avail = self._hub.remote_available() if self._hub is not None else {}
         active = self._hub.active_remote() if self._hub is not None else {}
-        total = 0
+        total = hidden = 0
         for agent in sorted(set(avail) | set(active)):
             rows = []                                    # (kind, desc, uuid)
-            for desc in sorted(avail.get(agent, []), key=lambda d: d.name):
+            offered, n_hidden = self._offered(avail.get(agent, []))
+            hidden += n_hidden
+            for desc in sorted(offered, key=lambda d: d.name):
                 rows.append(("add", desc, None))
             for uuid, desc in sorted(active.get(agent, []), key=lambda t: t[1].name):
                 rows.append(("remove", desc, uuid))
@@ -1024,10 +1155,16 @@ class DevicesPanel(QWidget):
                     self._remote_layout.addWidget(DeviceCard(desc, True, on_action))
                 total += 1
         self._remote_layout.addStretch(1)
-        self._remote_label.setText(f"On other clients  ({total})")
-        vis = self._hub is not None and total > 0
-        self._remote_label.setVisible(vis)
-        self._remote_scroll.setVisible(vis)
+        self._remote_label.setText(self._header("On other clients", total, hidden))
+        # shown while another client offers something listed; only hidden simulated
+        # ones would leave an empty section (the toggle at the top says why)
+        show = self._hub is not None and total > 0
+        if show == self._remote_pane.isHidden():
+            if self._split_save.isActive():      # keep a drag that is not saved yet
+                self.save_split()
+            self._remote_pane.setVisible(show)
+            if show:                             # back: at its saved share (a drag
+                self._restore_split()            # while hidden shrank it to nothing)
 
 
 class DeviceMetaDialog(QDialog):

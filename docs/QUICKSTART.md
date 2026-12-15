@@ -23,16 +23,24 @@ upgrading is: unzip the new version, start it.
 
 ## 2. Add a device
 
-Click **🔌 Devices** in the toolbar. The Devices window has two lists:
+Click **🔌 Devices** in the toolbar. The Devices window has three lists:
 
 - **Available**: everything found on this computer — instruments on serial ports
   (found automatically, give it a few seconds; the first scan on Windows can take
-  a while) and the simulated devices *Sim Gauge Ctrl*, *Sim Thermometer*,
-  *Sim Power Supply* and *Sim RGA*.
+  a while) and, once you tick **Show simulated devices** at the top, the
+  simulated devices *Sim Gauge Ctrl*, *Sim Thermometer*, *Sim Power Supply* and
+  *Sim RGA*.
 - **Active**: the devices you are using.
+- **On other clients**: once you are connected to a lab hub (see below), the
+  devices other computers offer; shown only while there are some.
 
-Click **Add** next to a device. It moves to *Active* and starts streaming. Pick
-*Sim Gauge Ctrl* and *Sim Thermometer* for a dry run.
+Simulated devices are hidden by default (an active one stays listed, marked
+*SIM*), and you can drag the bars between the lists to give one more room; the
+window remembers both on this computer.
+
+Click **Add** next to a device. It moves to *Active* and starts streaming. Tick
+**Show simulated devices** and pick *Sim Gauge Ctrl* and *Sim Thermometer* for a
+dry run.
 
 Each active device has **Configure…** for its options (a camera's format, a
 Modbus module's slave address, a gauge's unit) and **Test read** to check it
@@ -225,7 +233,8 @@ one copy), and reports anything else in the status bar — **Project ▸ History
 - *A device shows NaN or an error badge*: open 🔌 Devices; the device's row
   shows the last error. Serial instruments reconnect on their own when the cable
   comes back.
-- *The first device scan on Windows is slow*: known, and being worked on. The
-  simulated devices and cameras appear at once; serial instruments follow.
+- *The first device scan on Windows is slow*: known, and being worked on.
+  Cameras appear at once (and the simulated devices, with **Show simulated
+  devices** ticked); serial instruments follow.
 - *Something crashed*: the app writes a crash log next to its data in
   `Documents/ferroDAC`; attach it to your report.

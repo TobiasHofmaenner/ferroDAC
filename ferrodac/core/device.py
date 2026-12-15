@@ -223,6 +223,19 @@ class DeviceDescriptor:
         return None
 
 
+def is_simulated(desc) -> bool:
+    """True for a simulated, hardware-free device: the ``fake_*`` dev/test drivers
+    every bench ships (ferrodac.devices.fake). Works on a local descriptor (interface
+    kind ``sim``) and on another client's, which arrives over the hub as interface
+    kind ``hub`` with only its driver and instance id, so a ``fake_`` driver or a
+    ``sim:`` instance id counts too."""
+    if getattr(getattr(desc, "interface", None), "kind", "") == "sim":
+        return True
+    driver = str(getattr(desc, "driver", "") or "")
+    instance_id = str(getattr(desc, "instance_id", "") or "")
+    return driver.startswith("fake_") or instance_id.startswith("sim:")
+
+
 # --------------------------------------------------------------------------- #
 #  The Device contract
 # --------------------------------------------------------------------------- #
