@@ -27,6 +27,13 @@ from ._common import app_settings
 
 log = logging.getLogger("ferrodac.hubclient")
 
+# The refusal notices already shown (RecordSync's "<kind>:<id>:v<version>:<reason>"
+# keys), kept in the app settings across runs, newest last: a divergence that lasts —
+# a same-version collision, a record the hub refuses — meets the same refusal on
+# every connect, and is said once, not on every launch. Local preference state.
+_REFUSALS_SAID_KEY = "hub/refusals_said"
+_REFUSALS_SAID_MAX = 500
+
 
 class HubController(QObject):
     # emitted from worker threads → slots run on the GUI thread (queued)
@@ -134,7 +141,7 @@ class HubController(QObject):
                                   Qt.ConnectionType.QueuedConnection)
         self._record_refused.connect(self._on_record_refused_gui,
                                      Qt.ConnectionType.QueuedConnection)
-        self._refusals_said: set = set()   # keys said this run (survive a reconnect)
+        self._refusals_said: set = set()   # keys said this run (+ the settings' list)
         self._refusals: list = []          # messages waiting for the coalesced notice
         self._refusal_timer = QTimer(self)
         self._refusal_timer.setSingleShot(True)
@@ -528,13 +535,32 @@ class HubController(QObject):
         self._record_refused.emit(key, message)
 
     def _on_record_refused_gui(self, key: str, message: str) -> None:
-        """Queue one refusal for the coalesced notice — once per key for the life
-        of the app (a reconnect re-pushes the catalog and may meet the same one)."""
-        if key in self._refusals_said:
+        """Queue one refusal for the coalesced notice — once per key, ever (a
+        reconnect or the next launch re-pushes the catalog and may meet the same
+        one; the log still has it each time)."""
+        if not self._first_refusal(key):
             return
-        self._refusals_said.add(key)
         self._refusals.append(message)
         self._refusal_timer.start()
+
+    def _first_refusal(self, key: str) -> bool:
+        """Whether ``key`` is said for the first time — in this run or an earlier
+        one (the app settings, bounded, oldest dropped first) — and remember it."""
+        if key in self._refusals_said:
+            return False
+        self._refusals_said.add(key)
+        try:
+            said = [str(k) for k in (app_settings().value(
+                _REFUSALS_SAID_KEY, [], type=list) or [])]
+        except Exception:                             # noqa: BLE001 — per run then
+            log.warning("refusal notices said before could not be read",
+                        exc_info=True)
+            said = []
+        if key in said:
+            return False
+        said.append(key)
+        app_settings().setValue(_REFUSALS_SAID_KEY, said[-_REFUSALS_SAID_MAX:])
+        return True
 
     def _flush_refusals(self) -> None:
         """One status line for a burst: the sentence itself for one refusal, else a

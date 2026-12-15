@@ -430,10 +430,18 @@ def _pump(qapp, cond, timeout=4.0):
     return cond()
 
 
+def _forget_said_refusals():
+    """The settings store lives for the whole test session: start from none said."""
+    from ferrodac.ui._common import app_settings
+    from ferrodac.ui.hubclient import _REFUSALS_SAID_KEY
+    app_settings().remove(_REFUSALS_SAID_KEY)
+
+
 @pytest.mark.ui
 def test_refusal_notices_are_said_once_and_a_burst_is_summarised(qapp, make_window):
     """The hub controller shows one status line per burst of refusals (the sentence
     for one, a count for several) and never the same refusal twice in a run."""
+    _forget_said_refusals()
     w = make_window()
     shown = []
     w.hub.records_refused.connect(shown.append)
@@ -447,6 +455,46 @@ def test_refusal_notices_are_said_once_and_a_burst_is_summarised(qapp, make_wind
     w.hub._on_record_refused_gui("project:p:v5:conflict", "three")
     assert _pump(qapp, lambda: len(shown) == 2)
     assert "2 of your edits" in shown[1]
+
+
+@pytest.mark.ui
+def test_a_lasting_collision_is_said_once_across_app_runs(qapp, make_window):
+    """A and B both edited tag t1 v2 -> v3 and the hub kept A's; B keeps its own v3
+    (a same-version peer copy is not taken), so every connect of B pushes it, meets
+    the same refusal and RecordSync reports it again. Two app lifetimes over the
+    same collision show it once; a new one is still shown."""
+    _forget_said_refusals()
+    key, msg = "tag:t1:v3:conflict", "Your edit to the tag “t1” collided …"
+    shown: list = []
+    first = make_window()
+    first.hub.records_refused.connect(shown.append)
+    first.hub._refused_cb(key, msg)              # from the record worker thread
+    assert _pump(qapp, lambda: bool(shown))
+    second = make_window()                       # the next launch
+    second.hub.records_refused.connect(shown.append)
+    second.hub._refused_cb(key, msg)
+    second.hub._refused_cb("tag:t2:v1:refused", "The hub refused the tag “t2”: no.")
+    assert _pump(qapp, lambda: len(shown) == 2)
+    assert shown == [msg, "The hub refused the tag “t2”: no."]
+
+
+@pytest.mark.ui
+def test_a_refusal_notice_outlasts_the_next_status_line(qapp, make_window):
+    """The status line is replaced at once by the next message — at connect, the
+    hub's own "connected" line — so the sync read-out keeps a marker until it is
+    clicked; clicking it opens the Log, where each refusal is a WARNING."""
+    _forget_said_refusals()
+    w = make_window()
+    w.log_dock.setVisible(False)
+    marker = w.sync_status._not_kept
+    assert marker.isHidden()
+    w.hub._on_record_refused_gui("tag:t9:v2:conflict", "Your edit to the tag “t9” …")
+    assert _pump(qapp, lambda: not marker.isHidden())
+    w._on_hub_status("Cloud viewer: hub connected")
+    assert w.statusBar().currentMessage() == "Cloud viewer: hub connected"
+    assert not marker.isHidden() and "“t9”" in marker.toolTip()
+    marker.click()
+    assert marker.isHidden() and not w.log_dock.isHidden()
 
 
 # -- a real in-process hub ------------------------------------------------------------

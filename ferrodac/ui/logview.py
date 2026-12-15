@@ -17,7 +17,7 @@ import logging
 from collections import deque
 from html import escape
 
-from qtpy.QtCore import QSize, QTimer
+from qtpy.QtCore import QSize, QTimer, Signal
 from qtpy.QtGui import QTextCursor
 from qtpy.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
                             QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
@@ -143,7 +143,12 @@ class LogPanel(QWidget):
 
 
 class SyncStatusWidget(QFrame):
-    """A coloured dot + short label for the status bar: hub link + sync state."""
+    """A coloured dot + short label for the status bar: hub link + sync state —
+    plus a "⚠ not kept" marker while there are edits the hub did not keep that the
+    user has not looked at (``note_not_kept``; clicking it clears it and emits
+    ``not_kept_opened``, the app shows the Log)."""
+
+    not_kept_opened = Signal()
 
     _STATES = {
         "offline": ("#5b6472", "offline"),
@@ -164,6 +169,13 @@ class SyncStatusWidget(QFrame):
         self._text.setStyleSheet("color:#8a93a3;font-size:11px;")
         lay.addWidget(self._dot)
         lay.addWidget(self._text)
+        self._not_kept = QPushButton("⚠ not kept")
+        self._not_kept.setFlat(True)
+        self._not_kept.setStyleSheet("color:#f0883e;font-size:11px;padding:0 4px;")
+        self._not_kept.clicked.connect(self._open_not_kept)
+        self._not_kept.hide()
+        self._not_kept_msgs: list = []
+        lay.addWidget(self._not_kept)
         self.set_state("offline")
 
     def set_state(self, state: str, detail: str = "") -> None:
@@ -171,3 +183,18 @@ class SyncStatusWidget(QFrame):
         self._dot.setStyleSheet(f"color:{colour};font-size:13px;")
         self._text.setText(detail or label)
         self.setToolTip(detail or label)
+
+    def note_not_kept(self, message: str) -> None:
+        """An edit the hub did not keep: show the marker until it is clicked (the
+        status-bar line that says it is soon replaced by the next message); its
+        tooltip lists the latest notices."""
+        self._not_kept_msgs = (self._not_kept_msgs + [message])[-5:]
+        self._not_kept.setToolTip(
+            "Edits the hub did not keep — click to open the Log:\n"
+            + "\n".join(f"• {m}" for m in self._not_kept_msgs))
+        self._not_kept.show()
+
+    def _open_not_kept(self) -> None:
+        self._not_kept_msgs = []
+        self._not_kept.hide()
+        self.not_kept_opened.emit()

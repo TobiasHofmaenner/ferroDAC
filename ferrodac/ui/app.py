@@ -366,6 +366,7 @@ class MainWindow(QMainWindow):
         # button when connected (the sync runs headlessly in the background).
         self.sync_status = SyncStatusWidget()
         self.statusBar().addPermanentWidget(self.sync_status)
+        self.sync_status.not_kept_opened.connect(self._show_log)
         self.hub.sync_status.connect(self.sync_status.set_state, Qt.QueuedConnection)
         self.hub.connection_changed.connect(self._on_hub_connection,
                                             Qt.QueuedConnection)
@@ -1122,8 +1123,15 @@ class MainWindow(QMainWindow):
 
     def _on_records_refused(self, msg: str) -> None:
         """An edit of ours the hub did not keep — say it where it is seen (the
-        details are WARNINGs in the Log)."""
+        details are WARNINGs in the Log). The status line is soon replaced (e.g.
+        by the hub's own "connected" line, which comes with the connect-time
+        refusals), so the sync read-out keeps a marker until it is clicked."""
         self.statusBar().showMessage(msg, 20000)
+        self.sync_status.note_not_kept(msg)
+
+    def _show_log(self) -> None:
+        self.log_dock.setVisible(True)
+        self.log_dock.raise_()
 
     def _on_hub_connection(self, connected: bool) -> None:
         """Connection MODE changed (intent: objects exist / torn down). Seed the sync
