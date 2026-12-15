@@ -107,13 +107,18 @@ def configure_editor_command(parent=None) -> None:
 class DocBridge(QObject):
     """The Qt↔JS API (registered as ``bridge`` on the QWebChannel). Slice 1 just
     hands the renderer the current document's text and pushes a fresh copy on every
-    (external) change. The JS calls ``ready()`` once loaded so there's no race."""
+    (external) change. The JS calls ``ready()`` once loaded so there's no race.
 
-    docChanged = Signal(str, str)        # (relpath, text) — Qt → JS (load / external edit)
+    Every document carries a KEY (its absolute path): the editor takes a new key as
+    another document, and names the key it holds in every save. A save can reach Qt
+    after the view moved to another doc (a live session's final text, edits from
+    the autosave debounce), so "save" never means "into whatever is open now"."""
+
+    docChanged = Signal(str, str)        # (doc_key, text) — Qt → JS (load / external edit)
     docContext = Signal(str)             # (doc_dir) — Qt → JS, for resolving local images
     assetsChanged = Signal()             # Qt → JS: project files changed → reload local images
     imageMissingReported = Signal(str)   # (src) — JS → Qt: a local image failed to load
-    saveRequested = Signal(str)          # (text) — JS → Qt (autosave from the editor)
+    saveRequested = Signal(str, str)     # (doc_key, text) — JS → Qt (the editor's save)
     jsReady = Signal()                   # the JS bridge handshake completed (page ready)
 
     # Collaboration (Phase 2 relay). doc_id is IMPLICIT per DocView (Qt owns it);
@@ -174,24 +179,27 @@ class DocBridge(QObject):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._relpath = ""
+        self._key = ""
         self._text = ""
         self._docdir = ""
 
-    def set_doc(self, relpath: str, text: str, docdir: str = "") -> None:
-        self._relpath, self._text, self._docdir = relpath, text, docdir
+    def set_doc(self, key: str, text: str, docdir: str = "") -> None:
+        """Show ``text`` as the document ``key`` (the same key again: an external
+        edit of it; another key: another document)."""
+        self._key, self._text, self._docdir = key, text, docdir
         self.docContext.emit(docdir)
-        self.docChanged.emit(relpath, text)
+        self.docChanged.emit(key, text)
 
     @Slot()
     def ready(self) -> None:
         self.jsReady.emit()                               # JS bridge wired (collab-safe now)
         self.docContext.emit(self._docdir)                # (re)send to a just-loaded page
-        self.docChanged.emit(self._relpath, self._text)
+        self.docChanged.emit(self._key, self._text)
 
-    @Slot(str)
-    def save(self, text: str) -> None:
-        self.saveRequested.emit(text)
+    @Slot(str, str)
+    def save(self, key: str, text: str) -> None:
+        """The editor saves ``text`` as the document ``key`` it holds."""
+        self.saveRequested.emit(key, text)
 
     @Slot(str)
     def imageMissing(self, src: str) -> None:
@@ -320,6 +328,8 @@ class DocView(QWidget):
     """Renders a project markdown file live; an external editor editing the raw file
     is just another writer the watcher catches."""
 
+    _SHOWN_MAX = 32                  # docs a late save may still name (see _on_save)
+
     def __init__(self, services=None, parent=None):
         super().__init__(parent)
         # ONE bundle of app services instead of 11 loose constructor callbacks
@@ -335,6 +345,7 @@ class DocView(QWidget):
         self._js_ready = False           # has the JS bridge handshake completed?
         self._pending_collab = False     # asked to collaborate before the JS was ready
         self._save_failed = False        # the last in-app save failed (header shows it)
+        self._shown: dict = {}           # every doc this view showed (ordered, bounded)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -392,7 +403,7 @@ class DocView(QWidget):
         except Exception:                                # noqa: BLE001 — enum/binding variance
             pass
         self.bridge = DocBridge(self)
-        self.bridge.saveRequested.connect(self._write)   # in-app edits → the file
+        self.bridge.saveRequested.connect(self._on_save)  # in-app edits → their file
         self.bridge.imageMissingReported.connect(self._on_image_missing)
         self.bridge.jsReady.connect(self._on_js_ready)    # gate collab on the JS handshake
         # Collaboration: the bridge↔hub wiring is STATIC (connected once); the doc_id
@@ -443,10 +454,18 @@ class DocView(QWidget):
             return None
 
     def open(self, path: str) -> None:
+        """Show ``path``. A live session on the previous doc ends here; the editor's
+        final save of it (and any edits still in its autosave debounce) reach Qt
+        AFTER this switch, named with the previous doc's key, so they land in that
+        doc's own file (``_on_save``), never in this one."""
         self.set_collab_target(None, None)        # a new file → drop any collab target
         for w in self._watcher.files() + self._watcher.directories():
             self._watcher.removePath(w)
         self._path = os.path.abspath(path)
+        self._shown.pop(self._path, None)         # most recent last
+        self._shown[self._path] = None
+        while len(self._shown) > self._SHOWN_MAX:
+            self._shown.pop(next(iter(self._shown)))
         self._dir = os.path.dirname(self._path)
         self._save_failed = False
         self._title.setText(os.path.basename(self._path))
@@ -469,7 +488,7 @@ class DocView(QWidget):
             except Exception:            # noqa: BLE001 — unreadable/just-removed
                 pass
         self._mtime_seen = self._file_mtime(self._path)
-        self.bridge.set_doc(os.path.basename(self._path or ""), text, self._dir or "")
+        self.bridge.set_doc(self._path or "", text, self._dir or "")
         # re-arm watches — an atomic save drops the file watch (the dir watch persists)
         if (self._path and os.path.exists(self._path)
                 and self._path not in self._watcher.files()):
@@ -493,41 +512,59 @@ class DocView(QWidget):
         local images, so a plot that was a broken picture a moment ago appears."""
         self.bridge.assetsChanged.emit()
 
-    def _write(self, text: str) -> None:
-        """Persist the in-app editor's text (the file stays truth). Records our own
-        mtime so the watcher doesn't treat our save as an external change — and the
-        JS ignores the echoed text anyway (it equals what it just sent).
+    def _on_save(self, key: str, text: str) -> None:
+        """The editor saved ``text`` as the doc ``key`` it holds. The open doc →
+        ``_write``. A doc this view showed before → that doc's OWN file: the final
+        text of a session the switch ended, or edits from the autosave debounce,
+        which reach Qt after ``open`` moved on. Any other key is refused (logged),
+        so editor text never lands in a file the editor did not hold."""
+        if self._path and key == self._path:
+            self._write(text)
+        elif key and key in self._shown:
+            self._write(text, path=key)
+        else:
+            log.warning("document save refused: %r is not a document this view "
+                        "showed", key)
+
+    def _write(self, text: str, path: "str | None" = None) -> None:
+        """Persist the in-app editor's text (the file stays truth) to the open doc,
+        or to ``path``, a doc this view showed before. For the open doc, records
+        our own mtime so the watcher doesn't treat our save as an external change —
+        and the JS ignores the echoed text anyway (it equals what it just sent).
 
         A failed save is reported to the log (rate-limited, per path) and shown in
         the header, which reads "⚠ <name> — NOT saved" until a save succeeds. A
         failing post-save hook (``services.saved``) is reported; the save stands."""
-        if not self._path:
+        target = self._path if path is None else path
+        if not target:
             return
+        current = target == self._path
         try:
-            tmp = self._path + ".tmp"
+            tmp = target + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 fh.write(text)
-            os.replace(tmp, self._path)          # atomic
-            self._mtime_seen = self._file_mtime(self._path)
-            if self._path not in self._watcher.files():
-                self._watcher.addPath(self._path)
-            if (self._dir and os.path.isdir(self._dir)
-                    and self._dir not in self._watcher.directories()):
-                self._watcher.addPath(self._dir)
+            os.replace(tmp, target)              # atomic
+            if current:
+                self._mtime_seen = self._file_mtime(target)
+                if target not in self._watcher.files():
+                    self._watcher.addPath(target)
+                if (self._dir and os.path.isdir(self._dir)
+                        and self._dir not in self._watcher.directories()):
+                    self._watcher.addPath(self._dir)
             if self.services.saved is not None:        # e.g. schedule a debounced git commit
                 try:
                     self.services.saved()
                 except Exception:                # noqa: BLE001 — the save itself stands
-                    report(log, "post-save hook", key=self._path)
+                    report(log, "post-save hook", key=target)
         except Exception:                        # noqa: BLE001 — reported + shown in the header
-            report(log, "document save", key=self._path)
+            report(log, "document save", key=target)
             self._save_failed = True
-            self._title.setText(f"⚠ {os.path.basename(self._path)} — NOT saved "
+            self._title.setText(f"⚠ {os.path.basename(target)} — NOT saved "
                                 "(see the log)")
             return
-        if self._save_failed:                    # saved again: clear the header warning
+        if current and self._save_failed:        # saved again: clear the header warning
             self._save_failed = False
-            self._title.setText(os.path.basename(self._path))
+            self._title.setText(os.path.basename(target))
 
     def _open_picker(self) -> None:
         start = self._dir or os.getcwd()
@@ -552,10 +589,10 @@ class DocView(QWidget):
         a UNC path contacts that host (an NTLM leak), and following it would open,
         or autosave to, a share.
 
-        While collaborating, a document link is NOT followed in place: switching
-        docs ends the session, and the editor's final save of the session text
-        reaches Qt only after ``open`` has moved ``_path`` — it would overwrite the
-        linked file. (The JS saves pending solo edits before it asks.)"""
+        While collaborating, a document link is NOT followed in place: it would end
+        the live session under the user's hands (a status line says to stop first).
+        Saves name their doc, so ending it could not write into the linked file.
+        (The JS saves pending solo edits before it asks.)"""
         url = QUrl(href)
         scheme = url.scheme().lower()
         if scheme in ("http", "https", "mailto"):
@@ -921,18 +958,34 @@ class DocView(QWidget):
         """Ask the editor for its CURRENT text (unsaved edits and the live
         collaborative state included); ``callback(text | None | {"notReady": True})``
         on the GUI thread — the dict while collaborating without the room's state
-        yet (its document is still empty), None when the page has no editor."""
-        self.view.page().runJavaScript(
-            "window.__ferrodac ? window.__ferrodac.currentText() : null", callback)
+        yet (its document is still empty) or while the editor does not hold the
+        open doc yet (a switch in flight), None when the page has no editor."""
+        self._editor_call("currentText(%s)" % json.dumps(self._path or ""), callback)
 
     def apply_text(self, text: str, callback) -> None:
         """Apply ``text`` inside the editor — a minimal-diff Yjs transaction when
         collaborating, else one editor change saved at once — and call
-        ``callback(resulting text | None | {"notReady": True})``; not ready, the
-        text is left untouched."""
+        ``callback(resulting text | None | {"notReady": True})``; not ready (as for
+        ``current_text``), the text is left untouched."""
+        self._editor_call("applyText(%s, %s)" % (json.dumps(text),
+                                                  json.dumps(self._path or "")),
+                          callback)
+
+    def _editor_call(self, call: str, callback) -> None:
+        """Run ``window.__ferrodac.<call>`` in the page; ``callback`` gets its reply
+        as Python: a str, None, or the "not ready" dict. The reply crosses as JSON:
+        runJavaScript hands a JS OBJECT to Python as "" — the sentinel would read as
+        an empty document. A page that throws or has no editor answers None."""
+        def unwrap(raw) -> None:
+            try:
+                reply = json.loads(raw)["r"] if isinstance(raw, str) else None
+            except (ValueError, KeyError, TypeError):
+                reply = None
+            callback(reply)
+
         self.view.page().runJavaScript(
-            "window.__ferrodac ? window.__ferrodac.applyText(%s) : null"
-            % json.dumps(text), callback)
+            "JSON.stringify({r: window.__ferrodac ? window.__ferrodac.%s : null})"
+            % call, unwrap)
 
 
 def _not_ready(reply) -> bool:

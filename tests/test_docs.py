@@ -79,8 +79,8 @@ def test_docview_edit_mode_mounts_and_saves(qapp):
             if got["v"] == "yes":
                 break
         assert got["v"] == "yes", "CodeMirror did not mount in Edit mode"
-        # the editor autosaves via bridge.save → the file is written
-        dv.bridge.save("# edited in app\n\n$$x^2$$\n")
+        # the editor autosaves via bridge.save (naming its doc) → the file is written
+        dv.bridge.save(dv.path, "# edited in app\n\n$$x^2$$\n")
         for _ in range(10):
             qapp.processEvents()
             time.sleep(0.02)
@@ -595,7 +595,7 @@ def test_collab_reload_from_disk(qapp):
         dv.bridge.collabSeed.emit(True, "", "alice")     # enter collab, seed local "# live"
         _pump(qapp, lambda: True, 0.5)
         # an EXTERNAL editor saved the file → Qt pushes the new text in
-        dv.bridge.set_doc("R.md", "# external edit\n")
+        dv.bridge.set_doc(dv.path, "# external edit\n")
         assert _pump(qapp, lambda: _js(
             qapp, dv.view, "!document.getElementById('reload').hidden") is True), \
             "reload affordance did not appear on an external change"
@@ -1573,4 +1573,244 @@ def test_failed_save_is_reported_and_shown(qapp, tmp_path, caplog):
         assert dv._title.text() == "README.md"                # does not undo it
         assert any("post-save hook" in r.getMessage() for r in caplog.records)
     finally:
+        dv.deleteLater()
+
+
+# -- a doc switch never writes one document's text into another (P0.7) ----------
+
+def _collab_stub():
+    from types import SimpleNamespace
+    noop = lambda *a, **k: None                       # noqa: E731
+    return SimpleNamespace(doc_open=noop, doc_close=noop, doc_send_update=noop,
+                           doc_send_awareness=noop, doc_send_snapshot=noop)
+
+
+def _editor_text(qapp, dv):
+    return _js(qapp, dv.view, "window.__doc ? window.__doc.text() : null")
+
+
+@pytest.mark.ui
+def test_doc_switch_while_collaborating_keeps_the_room_text_in_its_own_file(
+        qapp, tmp_path):
+    """Opening another doc while collaborating (the navigator, a project switch,
+    the Open… picker) ends the session; the editor's final save of the room text
+    reaches Qt only after ``open`` moved to the new file. It must land in the doc
+    the session was on, never over the newly opened one, and the editor must
+    show the new doc."""
+    a = tmp_path / "a.md"
+    b = tmp_path / "b.md"
+    b.write_text("# doc B\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        dv.set_collab_target(_collab_stub(), "p::a.md")
+        dv.start_collab()
+        assert _pump(qapp, lambda: dv._collab_on)
+        dv.bridge.collabSeed.emit(True, "", "alice")    # seed the room from "# doc A"
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == "# doc A\n")
+        assert _js_once(qapp, dv.view, "window.__doc.insert('live'); true") is True
+        dv.open(str(b))                                 # e.g. a navigator click
+        assert dv.path == str(b)
+        _pump(qapp, lambda: False, 2.0)                 # the final save has landed
+        assert b.read_text(encoding="utf-8") == "# doc B\n", \
+            "the old room's text was written into the newly opened doc"
+        assert a.read_text(encoding="utf-8") == "# doc A\nlive"
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == "# doc B\n"), \
+            _editor_text(qapp, dv)
+        assert not dv._collab_on
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_doc_switch_saves_pending_solo_edits_to_their_own_file(qapp, tmp_path):
+    """Opening another doc from Qt (not a preview link) while edits still wait on
+    the 600 ms autosave debounce: the edits land in the doc they were typed in,
+    the new doc keeps its text on disk, and the editor shows the new doc (not the
+    old text under the new name)."""
+    a = tmp_path / "a.md"
+    b = tmp_path / "b.md"
+    b.write_text("# doc B\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        assert _js_once(qapp, dv.view, "document.querySelector("
+                        "'#toolbar [data-mode=split]').click(); true") is True
+        assert _pump(qapp, lambda: _js(
+            qapp, dv.view, "!!document.querySelector('.cm-editor')") is True)
+        assert _js_once(qapp, dv.view, "window.__doc.insert('typed in A'); true") is True
+        dv.open(str(b))                                 # inside the debounce
+        # past the debounce (a hidden page's timers can fire up to ~1 s late)
+        _pump(qapp, lambda: False, 2.5)
+        assert b.read_text(encoding="utf-8") == "# doc B\n", \
+            "doc A's pending edits were saved over the newly opened doc"
+        assert a.read_text(encoding="utf-8") == "# doc A\ntyped in A"
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == "# doc B\n"), \
+            _editor_text(qapp, dv)
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_undo_after_a_doc_switch_cannot_bring_the_old_doc_back(qapp, tmp_path):
+    """The new doc replaces the editor's state: Ctrl+Z right after a switch has
+    nothing to undo, so it cannot put the previous doc's text into this one (whose
+    autosave would then write it over the file)."""
+    b = tmp_path / "b.md"
+    b.write_text("# doc B\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        assert _js_once(qapp, dv.view, "document.querySelector("
+                        "'#toolbar [data-mode=split]').click(); true") is True
+        assert _pump(qapp, lambda: _js(
+            qapp, dv.view, "!!document.querySelector('.cm-editor')") is True)
+        dv.open(str(b))
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == "# doc B\n")
+        undo = ("(() => { const c = document.querySelector('.cm-content'); c.focus();"
+                " c.dispatchEvent(new KeyboardEvent('keydown', {key: 'z', code: 'KeyZ',"
+                " keyCode: 90, ctrlKey: true, bubbles: true, cancelable: true}));"
+                " return window.__doc.text(); })()")
+        assert _js_once(qapp, dv.view, undo) == "# doc B\n"
+        _pump(qapp, lambda: False, 2.0)                 # past any autosave
+        assert b.read_text(encoding="utf-8") == "# doc B\n"
+        # the synthetic Ctrl+Z does undo a real edit (the probe above is live)
+        assert _js_once(qapp, dv.view, "window.__doc.insert('x'); true") is True
+        assert _js_once(qapp, dv.view, undo) == "# doc B\n"
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_a_save_lands_only_in_a_doc_the_view_showed(qapp, tmp_path, caplog):
+    """A save names its doc: the open one is written; one this view showed before
+    is written to ITS file (a late final save); any other key is refused, logged,
+    and writes nothing."""
+    import logging
+
+    from ferrodac.ui.docs import DocView
+    a = tmp_path / "a.md"
+    b = tmp_path / "b.md"
+    c = tmp_path / "c.md"
+    for f, t in ((a, "A\n"), (b, "B\n"), (c, "C\n")):
+        f.write_text(t, encoding="utf-8")
+    dv = DocView()
+    try:
+        dv.open(str(a))
+        dv.open(str(b))
+        dv.bridge.save(str(b), "B2\n")
+        dv.bridge.save(str(a), "A2\n")                 # late, for the previous doc
+        with caplog.at_level(logging.WARNING, logger="ferrodac.ui.docs"):
+            dv.bridge.save(str(c), "never\n")          # never shown here
+            dv.bridge.save("", "never\n")
+        assert b.read_text(encoding="utf-8") == "B2\n"
+        assert a.read_text(encoding="utf-8") == "A2\n"
+        assert c.read_text(encoding="utf-8") == "C\n"
+        assert dv.path == str(b) and dv._title.text() == "b.md"
+        assert sum("save refused" in r.getMessage() for r in caplog.records) == 2
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_editor_text_calls_refuse_a_doc_the_editor_does_not_hold(qapp, tmp_path):
+    """The doc write service reads and applies through the editor, naming the doc
+    it means: an editor holding another doc (a switch still in flight) answers
+    "not ready" and is left untouched, so a report block cannot be built on, or
+    land in, the wrong document."""
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        here = json.dumps(dv.path)
+        other = json.dumps(str(tmp_path / "b.md"))
+        assert _js_once(qapp, dv.view,
+                        f"window.__ferrodac.currentText({here})") == "# doc A\n"
+        nr = '{"notReady":true}'
+        assert _js_once(qapp, dv.view, "JSON.stringify(window.__ferrodac"
+                        f".currentText({other}))") == nr
+        assert _js_once(qapp, dv.view, "JSON.stringify(window.__ferrodac"
+                        f".applyText('X', {other}))") == nr
+        assert _editor_text(qapp, dv) == "# doc A\n"
+        got = {}
+        dv.current_text(lambda r: got.__setitem__("v", r))
+        assert _pump(qapp, lambda: "v" in got) and got["v"] == "# doc A\n"
+    finally:
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+def test_doc_write_never_builds_on_a_not_ready_real_editor(qapp, tmp_path):
+    """The REAL editor's "not ready" reply reaches Python as the sentinel dict (a
+    JS object handed through runJavaScript arrives as "", which read as an EMPTY
+    document: the report block was built on "" and, once the room's state landed,
+    applied over the whole shared text). A collaborating view still awaiting the
+    room's state is asked again, then the job ends NOT_PLACED, untouched."""
+    from ferrodac.procedures import NOT_PLACED, docsection
+    from ferrodac.ui.docs import DocWriteService
+    a = tmp_path / "a.md"
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        dv.set_collab_target(_collab_stub(), "p::a.md")
+        dv.start_collab()
+        assert _pump(qapp, lambda: dv._collab_on)
+        dv.bridge.collabSeed.emit(False, "", "bob")     # joined, awaiting the state
+        replies = []
+        assert _pump(qapp, lambda: dv.current_text(replies.append) or (
+            replies and replies[-1] == {"notReady": True}))
+        svc = DocWriteService()
+        svc.REPLY_TIMEOUT_MS, svc.RETRY_MS, svc.VIEW_DEADLINE_MS = 2000, 50, 1500
+        seen, got = [], []
+
+        def mutate(t):
+            seen.append(t)
+            return docsection.upsert_block(t, "Pumpdown", "i:e", "BODY")
+        svc.write(str(a), mutate, got.append)
+        assert _pump(qapp, lambda: got, 10.0)
+        assert got[0] is NOT_PLACED and seen == []
+        assert a.read_text(encoding="utf-8") == "# doc A\n"
+        assert _editor_text(qapp, dv) == ""             # the room text untouched
+        # solo again: the same call reads the text (a plain str) and places it
+        dv._stop_collab()
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == "# doc A\n")
+        got.clear()
+        svc.write(str(a), mutate, got.append)
+        assert _pump(qapp, lambda: got, 10.0)
+        assert got[0] is not NOT_PLACED and seen == ["# doc A\n"]
+        assert _pump(qapp, lambda: "BODY" in a.read_text(encoding="utf-8"))
+    finally:
+        dv._stop_collab()
+        dv.deleteLater()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("how", ["stop", "switch"])
+def test_leaving_a_room_before_its_state_arrived_keeps_the_file(qapp, tmp_path, how):
+    """Joining a warm room clears the editor until the room's state arrives. Left
+    before that (Stop, or another doc opened), the view had no document: its empty
+    text is NOT saved over the file, and the editor shows the file's text again."""
+    a = tmp_path / "a.md"
+    b = tmp_path / "b.md"
+    b.write_text("# doc B\n", encoding="utf-8")
+    dv = _open_links_doc(tmp_path, "# doc A\n", name="a.md")
+    try:
+        _wait_html(qapp, dv.view, "doc A")
+        dv.set_collab_target(_collab_stub(), "p::a.md")
+        dv.start_collab()
+        assert _pump(qapp, lambda: dv._collab_on)
+        dv.bridge.collabSeed.emit(False, "", "bob")     # joined, awaiting the state
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == "")
+        if how == "stop":
+            dv._stop_collab()
+            want = "# doc A\n"
+        else:
+            dv.open(str(b))
+            want = "# doc B\n"
+        assert _pump(qapp, lambda: _editor_text(qapp, dv) == want), \
+            _editor_text(qapp, dv)
+        _pump(qapp, lambda: False, 2.0)                 # past any autosave
+        assert a.read_text(encoding="utf-8") == "# doc A\n"
+        assert b.read_text(encoding="utf-8") == "# doc B\n"
+    finally:
+        dv._stop_collab()
         dv.deleteLater()
