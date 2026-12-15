@@ -72,6 +72,9 @@ class RamTier:
         return self.history.ok_window(series, t0, t1)
 
 
+_NOT_KNOWN = object()   # _partition owner of a span a tier could not say anything about
+
+
 class Resolver:
     # `tiers` is REBOUND atomically on mutation (never mutated in place) and
     # readers bind it locally first — so resolver reads running on worker
@@ -163,6 +166,54 @@ class Resolver:
         if not xs:
             return np.array([]), np.array([])
         return np.concatenate(xs), np.concatenate(ys)
+
+    def query_display(self, series, t0, t1, max_points=2000, local_only: bool = False):
+        """query() for the CHART DISPLAY read (ChartFeed, DESIGN §22 I-14) →
+        ``(x, y, failed)``. A tier that FAILS is not read as "no data here": a hub
+        coverage that is not known (``coverage_known`` raises) leaves every span
+        no nearer tier covers unresolved, and a hub Query that errors
+        (``query_strict`` raises) leaves its own span unresolved. Those spans are
+        listed in ``failed`` [(a, b), ...]; (x, y) hold what the other spans served,
+        with the same budget split and NaN gap markers as query(). The chart keeps
+        what it drew in a failed span and retries; a real gap (every tier answered,
+        none holds data) is not in ``failed``.
+
+        query() itself is unchanged and keeps its contract for every other caller
+        (exports, analysis, procedures, the Timeline preview): a failed tier reads
+        as no data."""
+        failed: list = []
+        segs = self._partition(series, t0, t1, local_only=local_only, known=True)
+        owned = []
+        for a, b, tier in segs:
+            if tier is _NOT_KNOWN:
+                failed.append((a, b))
+            elif tier is not None:
+                owned.append((a, b, tier))
+        if not owned:
+            return np.array([]), np.array([]), failed
+        total = sum(b - a for a, b, _ in owned) or 1.0
+        xs, ys, prev_b = [], [], None
+        for a, b, tier in owned:
+            budget = max(50, int(max_points * (b - a) / total))
+            strict = getattr(tier, "query_strict", None)
+            if strict is None:
+                qx, qy = tier.query(series, a, b, budget)
+            else:
+                try:
+                    qx, qy = strict(series, a, b, budget)
+                except Exception:                        # noqa: BLE001 — a failed span
+                    failed.append((a, b))
+                    continue
+            if len(qx) == 0:
+                continue
+            if prev_b is not None and a > prev_b + GAP_JOIN_EPS:  # a real gap was skipped
+                xs.append(np.array([np.nan])); ys.append(np.array([np.nan]))
+            xs.append(np.asarray(qx)); ys.append(np.asarray(qy))
+            prev_b = b
+        failed.sort()
+        if not xs:
+            return np.array([]), np.array([]), failed
+        return np.concatenate(xs), np.concatenate(ys), failed
 
     @staticmethod
     def _raw_reader(tier, name: str, strict: bool):
@@ -281,14 +332,30 @@ class Resolver:
         return "scalar"
 
     def _partition(self, series, t0, t1, local_only: bool = False,
-                   strict: bool = False, problems: list = None):
+                   strict: bool = False, problems: list = None, known: bool = False):
         """Tile [t0,t1] into (a, b, tier|None) segments — nearest covering tier
         wins each segment; None = a true gap (no tier has it). `strict` uses the
         coverage_strict of a tier that has one (the hub: fresh, or raises); when
         it raises, a sentence goes to ``problems`` and the tier's cached_coverage
-        (its last known, [] without one) stands in."""
+        (its last known, [] without one) stands in. `known` (the display read,
+        query_display) uses the coverage_known of a tier that has one: when it
+        raises, a segment no NEARER tier covers is owned by _NOT_KNOWN instead of
+        being called a gap — it may hold that tier's data."""
         tiers = self._tiers(local_only)                  # atomic snapshot (§21.2)
-        covs = [self._tier_coverage(tier, series, strict, problems) for tier in tiers]
+        unknown_at = None                                # nearest tier that could not say
+        if known:
+            covs = []
+            for i, tier in enumerate(tiers):
+                ck = getattr(tier, "coverage_known", None)
+                try:
+                    covs.append(list(ck(series) if ck is not None
+                                     else tier.coverage(series)))
+                except Exception:                        # noqa: BLE001 — not known
+                    covs.append([])
+                    if unknown_at is None:
+                        unknown_at = i
+        else:
+            covs = [self._tier_coverage(tier, series, strict, problems) for tier in tiers]
         edges = {t0, t1}
         for cov in covs:
             for a, b in cov:
@@ -302,6 +369,9 @@ class Resolver:
             mid = 0.5 * (a + b)
             owner = None
             for i, cov in enumerate(covs):
+                if unknown_at is not None and i >= unknown_at:
+                    owner = _NOT_KNOWN                   # the unknown tier may hold it
+                    break
                 if any(lo <= mid <= hi for lo, hi in cov):
                     owner = tiers[i]                     # nearest tier wins
                     break

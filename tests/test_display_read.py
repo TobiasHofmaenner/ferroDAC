@@ -1,0 +1,264 @@
+"""The chart DISPLAY read: a failed hub read is not "no data" (DESIGN §22 I-14).
+
+v1.4.0 field report (2026-12-15): after a Timeline load from the hub, a drawn
+chart line vanished and came back. One mechanism: HubReadTier.query turns a
+failed/timed-out Query into empty arrays, and a GetCoverage that fails with
+nothing known before is cached as [] — so Resolver.query hands the chart "no
+data" and the chart erases the curve.
+
+The fix is opt-in and display-only: Resolver.query_display (ReadService.
+query_display) returns ``(x, y, failed)``, using the hub tier's checked twins
+``coverage_known`` / ``query_strict``. These tests pin both halves:
+
+- the display read lists the spans a failing tier could not serve, and only
+  those (a real recording gap is not a failure; a nearer tier covering the span
+  makes the hub's answer irrelevant);
+- every other caller of HubReadTier.coverage/query and Resolver.query (exports,
+  analysis, procedures, the Timeline preview) gets exactly what it got before.
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+import types
+
+import numpy as np
+import pytest
+
+pytest.importorskip("grpc")
+
+from ferrodac.net.readtier import HubReadError, HubReadTier  # noqa: E402
+from ferrodac.store import Resolver, ZarrStore  # noqa: E402
+from ferrodac.store.asyncread import ReadService  # noqa: E402
+
+BASE = 1_000_000.0
+KEY = "hub/p"
+
+
+class _Stub:
+    """The hub's Store service (GetCoverage + Query) over a real ZarrStore, with
+    switches that make the next calls fail the way a 4 s deadline does."""
+
+    def __init__(self, store):
+        self.store = store
+        self.fail_query = False
+        self.fail_coverage = False
+        self.coverage_calls = 0
+
+    def GetCoverage(self, req, timeout=None):          # noqa: N802 — gRPC stub API
+        self.coverage_calls += 1
+        if self.fail_coverage:
+            raise TimeoutError("DEADLINE_EXCEEDED")
+        return types.SimpleNamespace(intervals=[
+            types.SimpleNamespace(t0=a, t1=b) for a, b in self.store.coverage(req.source)])
+
+    def Query(self, req, timeout=None):                # noqa: N802
+        if self.fail_query:
+            raise TimeoutError("DEADLINE_EXCEEDED")
+        x, y = self.store.query(req.source, req.t0, req.t1, req.max_points or 2000)
+        return types.SimpleNamespace(x=x, y=y)
+
+
+def _store(t0, t1, key=KEY, dt=1.0):
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source(key, name=key)
+    t = BASE + np.arange(t0, t1 + dt / 2, dt)
+    st.append(key, t, 1.0 + 0.1 * np.sin(t / 30.0), epoch="e0")
+    st.finalize_rollups(key)
+    return st
+
+
+def _tier(store):
+    t = HubReadTier.__new__(HubReadTier)               # no channel: the stub is faked
+    t.stub = _Stub(store)
+    t.token = ""
+    t.timeout = 4.0
+    t.bulk_timeout = 30.0
+    t.page_values = 500_000
+    t._dtypes = None
+    t._cov_ttl = 3.0
+    t._cov_cache = {}
+    t._cov_inflight = set()
+    t._cov_lock = threading.Lock()
+    t._reads = None
+    return t
+
+
+def _on_worker(fn):
+    """Run fn on a worker thread (HubReadTier.coverage blocks for a fresh answer
+    only off the GUI thread, as on the ReadService pool) → ('ok', res) or
+    ('raised', exc)."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["r"] = ("ok", fn())
+        except Exception as exc:                       # noqa: BLE001 — handed back
+            box["r"] = ("raised", exc)
+    th = threading.Thread(target=run)
+    th.start()
+    th.join()
+    return box["r"]
+
+
+def _same(a, b) -> bool:
+    return len(a) == len(b) and all(
+        np.array_equal(np.asarray(p, "f8"), np.asarray(q, "f8"), equal_nan=True)
+        for p, q in zip(a, b, strict=True))
+
+
+# -- HubReadTier: the checked twins; the plain reads unchanged -----------------------
+
+def test_hub_query_failure_reads_empty_but_query_strict_raises():
+    tier = _tier(_store(0, 600))
+    tier.stub.fail_query = True
+    x, y = tier.query(KEY, BASE, BASE + 600, 500)       # unchanged: error → empty
+    assert len(x) == 0 and len(y) == 0
+    with pytest.raises(HubReadError, match="hub query"):
+        tier.query_strict(KEY, BASE, BASE + 600, 500)
+    tier.stub.fail_query = False
+    assert _same(tier.query_strict(KEY, BASE, BASE + 600, 500),
+                 tier.query(KEY, BASE, BASE + 600, 500))
+
+
+def test_failed_coverage_reads_empty_but_coverage_known_raises_until_the_hub_answers():
+    tier = _tier(_store(0, 600))
+    tier.stub.fail_coverage = True
+    kind, cov = _on_worker(lambda: tier.coverage(KEY))
+    assert kind == "ok" and cov == [] and list(cov) == []   # unchanged: [] for 3 s
+    kind, exc = _on_worker(lambda: tier.coverage_known(KEY))
+    assert kind == "raised" and isinstance(exc, HubReadError)
+    calls = tier.stub.coverage_calls
+    kind, cov = _on_worker(lambda: tier.coverage(KEY))      # the cached failure is
+    assert kind == "ok" and cov == [] and tier.stub.coverage_calls == calls   # served
+    tier.stub.fail_coverage = False                     # the hub answers again:
+    kind, cov = _on_worker(lambda: tier.coverage_known(KEY))   # asked again at once
+    assert kind == "ok" and cov == [(BASE, BASE + 600)]
+    assert tier.stub.coverage_calls == calls + 1
+
+
+def test_coverage_known_serves_the_last_known_answer_when_a_refresh_fails():
+    tier = _tier(_store(0, 600))
+    assert _on_worker(lambda: tier.coverage_known(KEY)) == ("ok", [(BASE, BASE + 600)])
+    tier._cov_cache[KEY] = (time.monotonic() - 10.0, tier._cov_cache[KEY][1])  # stale
+    tier.stub.fail_coverage = True
+    assert _on_worker(lambda: tier.coverage_known(KEY)) == ("ok", [(BASE, BASE + 600)])
+    assert _on_worker(lambda: tier.coverage(KEY)) == ("ok", [(BASE, BASE + 600)])
+
+
+def test_coverage_known_on_the_gui_thread_raises_while_not_known():
+    tier = _tier(_store(0, 600))
+    tier.stub.fail_coverage = True
+    tier._cov_inflight.add(KEY)                         # no background refresh here
+    assert tier.coverage(KEY) == []                     # unchanged: [] at once
+    with pytest.raises(HubReadError):
+        tier.coverage_known(KEY)
+    tier._cov_cache[KEY] = (time.monotonic(), [(BASE, BASE + 600)])
+    assert tier.coverage_known(KEY) == [(BASE, BASE + 600)]
+
+
+def test_a_hub_that_answers_no_data_is_known_empty():
+    tier = _tier(_store(0, 600))
+    assert _on_worker(lambda: tier.coverage_known("hub/other")) == ("ok", [])
+
+
+# -- Resolver: query() unchanged, query_display() lists the failed spans ------------
+
+def _resolver(local_span=None, hub_span=(0, 3600)):
+    """A viewer: an (optional) local store over local_span and the hub over hub_span."""
+    tiers = [_store(*local_span)] if local_span is not None else []
+    r = Resolver(tiers)
+    hub = _tier(_store(*hub_span))
+    r.set_remote(hub)
+    return r, hub
+
+
+@pytest.mark.parametrize("fail", ["query", "coverage"])
+def test_resolver_query_is_unchanged_by_a_failing_hub(fail):
+    """Pin: Resolver.query (exports, analysis, procedures, the Timeline preview)
+    still reads a failed hub span as no data — the local span alone, budgeted as
+    before, no marker."""
+    r, hub = _resolver(local_span=(0, 1200))
+    setattr(hub.stub, f"fail_{fail}", True)
+    kind, res = _on_worker(lambda: r.query(KEY, BASE, BASE + 3600, 1200))
+    assert kind == "ok"
+    local = r.tiers[0]
+    if fail == "query":                                  # coverage known → partitioned
+        want = local.query(KEY, BASE, BASE + 1200, max(50, int(1200 * 1200 / 3600)))
+    else:                                                # coverage failed → local only
+        want = local.query(KEY, BASE, BASE + 1200, 1200)
+    assert _same(res, want)
+
+
+def test_display_read_matches_query_when_every_tier_answers():
+    r, _hub = _resolver(local_span=(0, 1200))
+    for t0, t1, mp in ((0, 3600, 1200), (600, 1800, 400), (1500, 3000, 1600)):
+        kind, q = _on_worker(lambda a=t0, b=t1, n=mp: r.query(KEY, BASE + a, BASE + b, n))
+        kind2, d = _on_worker(lambda a=t0, b=t1, n=mp:
+                              r.query_display(KEY, BASE + a, BASE + b, n))
+        assert kind == kind2 == "ok"
+        assert _same(q, d[:2]) and d[2] == []
+
+
+def test_display_read_lists_a_failed_hub_query_span_and_serves_the_rest():
+    r, hub = _resolver(local_span=(0, 1200))
+    hub.stub.fail_query = True
+    kind, (x, y, failed) = _on_worker(lambda: r.query_display(KEY, BASE, BASE + 3600, 1200))
+    assert kind == "ok"
+    assert failed == [(BASE + 1200, BASE + 3600)]       # the hub's span: not "no data"
+    assert len(x) and np.nanmax(x) <= BASE + 1200       # the local span is served
+
+
+def test_display_read_lists_spans_an_unknown_hub_coverage_could_hold():
+    r, hub = _resolver(local_span=(0, 1200))
+    hub.stub.fail_coverage = True
+    kind, (x, y, failed) = _on_worker(lambda: r.query_display(KEY, BASE, BASE + 3600, 1200))
+    assert kind == "ok"
+    assert failed == [(BASE + 1200, BASE + 3600)]
+    assert len(x) and np.nanmax(x) <= BASE + 1200
+    # a window the local tier covers whole needs no word from the hub
+    kind, (x, y, failed) = _on_worker(lambda: r.query_display(KEY, BASE + 100,
+                                                              BASE + 1100, 400))
+    assert kind == "ok" and failed == [] and len(x)
+
+
+def test_a_real_gap_is_not_a_failure():
+    """Every tier answered and none holds [1200, 1800]: a recording gap, drawn as a
+    line break as before — not a failed span."""
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source(KEY, name=KEY)
+    for a, b, ep in ((0, 1200, "e0"), (1800, 3600, "e1")):
+        t = BASE + np.arange(a, b + 0.5, 1.0)
+        st.append(KEY, t, np.ones_like(t), epoch=ep)
+    st.finalize_rollups(KEY)
+    r = Resolver([])
+    hub = _tier(st)
+    r.set_remote(hub)
+    kind, (x, y, failed) = _on_worker(lambda: r.query_display(KEY, BASE, BASE + 3600, 1200))
+    assert kind == "ok" and failed == []
+    assert np.isnan(x).any()                            # the gap marker, as query() has
+    assert _same(_on_worker(lambda: r.query(KEY, BASE, BASE + 3600, 1200))[1], (x, y))
+
+
+# -- ReadService ---------------------------------------------------------------------
+
+def test_read_service_delivers_the_display_triple_and_query_stays_a_pair():
+    r, hub = _resolver(local_span=(0, 1200))
+    hub.stub.fail_query = True
+    svc = ReadService(r)
+    got: dict = {}
+    try:
+        svc.query_display(KEY, BASE, BASE + 3600, 1200, key="d",
+                          on_result=lambda res: got.__setitem__("d", res))
+        svc.query(KEY, BASE, BASE + 3600, 1200, key="q",
+                  on_result=lambda res: got.__setitem__("q", res))
+        deadline = time.monotonic() + 5.0
+        while len(got) < 2 and time.monotonic() < deadline:
+            time.sleep(0.005)
+    finally:
+        svc.shutdown()
+    assert len(got["d"]) == 3 and got["d"][2] == [(BASE + 1200, BASE + 3600)]
+    assert len(got["q"]) == 2 and _same(got["q"], got["d"][:2])

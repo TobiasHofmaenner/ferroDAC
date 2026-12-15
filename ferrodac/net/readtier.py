@@ -7,7 +7,10 @@ local RAM and the local store win where they overlap; the hub fills in history
 the client doesn't have locally (e.g. after the local store was wiped, or on a
 viewer that never acquired). The display paths (coverage, query, read_raw,
 read_raw_trace) are synchronous + short-timeout + error→empty, so a slow/absent
-hub degrades to "no remote coverage" instead of freezing the UI.
+hub degrades to "no remote coverage" instead of freezing the UI. The chart
+display read (Resolver.query_display, DESIGN §22 I-14) asks for the checked twins
+instead, `coverage_known` and `query_strict`, which RAISE rather than pass a
+failure off as "no data here"; every other caller keeps error→empty.
 
 Full-res reads are PAGED (`_read_paged`): every ReadRaw asks for at most
 `page_values` values, and a window the hub counts over that is split in time and
@@ -49,6 +52,13 @@ class HubReadError(RuntimeError):
     """A hub read failed: the RPC errored or the hub refused the window. Raised
     by the strict reads, never by the display paths, so a caller can tell a
     failure from a window that holds no data."""
+
+
+class _Unknown(list):
+    """An empty coverage that means "the hub has not said": no answer yet (the GUI
+    thread's cold cache), or a GetCoverage that failed with nothing known before.
+    It IS an empty list, so coverage() reads exactly as it always did for every
+    caller; only coverage_known() tells it from a real "no data" answer."""
 
 
 _warned: dict = {}                       # kind -> monotonic time of its last warning
@@ -123,11 +133,12 @@ class HubReadTier:
         if threading.current_thread() is not threading.main_thread():
             return self._fetch_coverage_blocking(series, ent)   # worker → fresh, may block
         self._refresh_coverage_async(series)         # GUI thread → stale now, refresh bg
-        return ent[1] if ent is not None else []
+        return ent[1] if ent is not None else _Unknown()
 
     def _fetch_coverage_blocking(self, series, ent) -> list:
         """The synchronous GetCoverage → cache update (the accurate path). Serves
-        the last-known intervals if the hub is unreachable rather than raising."""
+        the last-known intervals if the hub is unreachable rather than raising
+        (an empty `_Unknown` when nothing was known before)."""
         try:
             resp = self.stub.GetCoverage(
                 pb.CoverageRequest(source=str(series), token=self.token),
@@ -136,8 +147,26 @@ class HubReadTier:
         except Exception as exc:                     # noqa: BLE001 (hub down → last known)
             _warn_limited("coverage", "hub coverage(%s) failed, serving the last "
                           "known: %s", series, exc)
-            cov = ent[1] if ent is not None else []
+            cov = ent[1] if ent is not None else _Unknown()
         self._cov_cache[series] = (time.monotonic(), cov)
+        return cov
+
+    def coverage_known(self, series) -> list:
+        """coverage() for the chart DISPLAY read (Resolver.query_display, DESIGN
+        §22 I-14): the same answer, but a coverage the hub has not given (nothing
+        known yet, or a GetCoverage that failed with nothing known before) RAISES
+        HubReadError instead of reading as "no data here". A cached failure is
+        asked again at once off the GUI thread (one GetCoverage, short timeout),
+        so a display retry is not held back by the TTL; on the GUI thread it
+        raises and refreshes in the background, as coverage() does."""
+        ent = self._cov_cache.get(series)
+        if (ent is not None and isinstance(ent[1], _Unknown)
+                and threading.current_thread() is not threading.main_thread()):
+            cov = self._fetch_coverage_blocking(series, ent)
+        else:
+            cov = self.coverage(series)
+        if isinstance(cov, _Unknown):
+            raise HubReadError(f"hub coverage of {series} is not known")
         return cov
 
     def coverage_strict(self, series) -> list:
@@ -190,16 +219,29 @@ class HubReadTier:
             threading.Thread(target=work, name="hub-cov-refresh",
                              daemon=True).start()
 
+    def _query_rpc(self, series, t0, t1, max_points):
+        resp = self.stub.Query(
+            pb.QueryRequest(source=str(series), t0=float(t0), t1=float(t1),
+                            max_points=int(max_points), token=self.token),
+            timeout=self.timeout)
+        return np.asarray(resp.x, dtype="f8"), np.asarray(resp.y, dtype="f8")
+
     def query(self, series, t0, t1, max_points=2000):
         try:
-            resp = self.stub.Query(
-                pb.QueryRequest(source=str(series), t0=float(t0), t1=float(t1),
-                                max_points=int(max_points), token=self.token),
-                timeout=self.timeout)
-            return np.asarray(resp.x, dtype="f8"), np.asarray(resp.y, dtype="f8")
+            return self._query_rpc(series, t0, t1, max_points)
         except Exception:                            # noqa: BLE001 — empty, reported
             report(log, "hub query", key=str(series))
             return np.array([]), np.array([])
+
+    def query_strict(self, series, t0, t1, max_points=2000):
+        """query() that RAISES HubReadError on a failed or timed-out Query instead
+        of returning empty: the chart display read (Resolver.query_display) keeps
+        what it drew and retries, where an empty answer would erase it (DESIGN §22
+        I-14; the hub aborts INTERNAL for exactly this reason, service.py)."""
+        try:
+            return self._query_rpc(series, t0, t1, max_points)
+        except Exception as exc:                     # noqa: BLE001 — named, then raised
+            raise _rpc_error(f"hub query of {series} [{t0!r}, {t1!r}]", exc) from exc
 
     # -- extras the resolver/replay can use ----------------------------------
     def read_raw(self, series, t0, t1):
