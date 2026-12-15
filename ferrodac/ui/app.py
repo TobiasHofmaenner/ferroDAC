@@ -4573,14 +4573,17 @@ class MainWindow(QMainWindow):
                         self._write_session(path)
                     return
                 before = self._file_bytes(path)
+                unshared = self._layout_baseline is None    # never shared / unknown
                 self._write_session(path)
                 self._layout_baseline = key
                 # …and if it's a HUB project, push the layout live (the named layout
                 # IS in the shared record; the working layout stays local). Inherits
                 # the autosave debounce, so this is ~one push per edit-burst. Only
-                # when it changed: a new version for the same layout is churn, and
-                # offline it reads as an edit the hub never got (bump_hub).
-                if self._file_bytes(path) != before:
+                # when it changed, or was never shared (a project's first layout is
+                # written before this autosave, so its bytes match): a new version
+                # for the same layout is churn, and offline it reads as an edit the
+                # hub never got (bump_hub).
+                if unshared or self._file_bytes(path) != before:
                     self._republish_active_if_hub()
         except Exception:                           # noqa: BLE001 — reported + shown
             report(logging.getLogger("ferrodac"), "layout autosave", path=path)
