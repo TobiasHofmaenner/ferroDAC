@@ -932,6 +932,9 @@ def test_hub_layout_live_sync(qapp, make_window):
         w._do_autosave()
         assert pushed and pushed[-1]["version"] == v + 1
         assert "shared" in pushed[-1]["layouts"]      # the live layout blob went up
+        # an autosave that leaves the layout as it was pushes no new version
+        w._do_autosave()
+        assert len(pushed) == 1 and hp.version == v + 1
     finally:
         w.close()
 

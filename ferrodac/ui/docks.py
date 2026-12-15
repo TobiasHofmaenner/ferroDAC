@@ -3563,7 +3563,11 @@ class ProjectNavigator(QWidget):
                 # the clone's credential comes from the hub: not for an offline copy
                 out.append(("⬇ Clone…", (lambda pid=p.id: self.actions.clone(pid))
                             if self._hub_live(p.id) else None))
-            out.append(("⌫ Remove", lambda d=dict(pay): e("remove_project", d)))
+            # a ☁ project the connected hub lists is the hub's to keep or delete;
+            # an offline copy (another hub's, or deleted there) can be hidden here
+            listed = getattr(p, "is_hub", False) and self._hub_live(p.id)
+            out.append(("⌫ Remove", (lambda d=dict(pay): e("remove_project", d))
+                        if not listed else None))
         elif t == "section":
             adders = {"Layouts": (self.actions.add_layout, "＋ Add layout"),
                       "Channels": (self.actions.curate, "✔ Curate…"),

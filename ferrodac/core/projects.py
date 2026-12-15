@@ -690,13 +690,57 @@ class Project:
         return p
 
 
+def record_changes(ours: dict, theirs: dict) -> list:
+    """What applying the hub record ``theirs`` would change of a copy whose record is
+    ``ours`` — the user content ``apply_record`` overwrites, named for a person
+    ("name", "channels", "layout “X”" …); [] when applying it changes nothing. A
+    layout only ``theirs`` has is no loss (it is added) and is not named; the hub's
+    bookkeeping (version, modified, git_remote, origin_id) is not compared."""
+    def wins(r):
+        out = []
+        for w in r.get("windows") or []:
+            try:
+                out.append((str(w.get("name", "")), float(w.get("t0") or 0.0),
+                            float(w.get("t1") or 0.0)))
+            except (TypeError, ValueError, AttributeError):
+                out.append((repr(w), 0.0, 0.0))
+        return sorted(out)
+
+    def span(r):
+        try:
+            return (float(r.get("span_t0") or 0.0), float(r.get("span_t1") or 0.0))
+        except (TypeError, ValueError):
+            return (0.0, 0.0)
+
+    out = []
+    if (theirs.get("name") or ours.get("name")) != ours.get("name"):
+        out.append("name")
+    if (theirs.get("description") or "") != (ours.get("description") or ""):
+        out.append("description")
+    if (sorted(map(str, theirs.get("sources") or []))
+            != sorted(map(str, ours.get("sources") or []))):
+        out.append("channels")
+    if wins(theirs) != wins(ours):
+        out.append("bookmarks")
+    if theirs.get("span_t0") and span(theirs) != span(ours):
+        out.append("campaign")
+    other = theirs.get("layouts") or {}
+    for name, blob in sorted((ours.get("layouts") or {}).items()):
+        if other.get(name) != blob:
+            out.append(f"layout “{name}”")
+    return out
+
+
 class HubProject(Project):
     """A project that lives on the HUB. The folder here is a local CACHE — a
     one-way render of the hub's authoritative record (written by apply_record;
     the hub wins). Edits publish a new RECORD (LWW by version); we never two-way
     sync the folder. `is_hub` lets the UI badge it and the app republish on change.
     The folder is also a complete local copy: it stays listed, openable and
-    editable while the hub is not connected (DESIGN §20.1).
+    editable while the hub is not connected (DESIGN §20.1). An edit made then is
+    noted next to the folder (``ProjectManager.bump_hub``): its record goes up when
+    the hub lists the project again, unless the hub changed it meanwhile — then the
+    hub's version wins and ours is kept in the project history (HubController).
 
     `bump()` raises the version and returns the record to publish — the app calls
     it after a local edit (curate/bookmark/layout) to push the change up."""
@@ -719,6 +763,12 @@ class ProjectManager:
     single parent.)"""
 
     DEFAULT_NAME = "Default"
+    # client-local notes kept NEXT TO a hub project's cache folder (never inside it,
+    # so never in its files or history; a dot is not a safe id, so never adopted):
+    OFFLINE_NOTE = ".offline"   # {"base": N}: edits made with no hub link, on top of
+    #                             the hub's version N — the hub has not received them
+    HIDDEN_NOTE = ".hidden"     # deleted on the hub, or removed here: not listed again
+    #                             until a hub lists the project (its folder is kept)
 
     def __init__(self, registry_path: str, hub_cache_dir: str = None):
         self.registry_path = os.path.abspath(registry_path)
@@ -731,6 +781,9 @@ class ProjectManager:
         self._pending_active: str = ""   # a persisted-active id not resolvable at cold start —
         #                                  typically a hub project synced only AFTER connect;
         #                                  kept so the app can land on it once it materialises.
+        self._gone_active = None         # the active project that just left the workspace
+        #                                  (take_gone_active): the app saves its session
+        #                                  into its (kept) folder and lands elsewhere
         self._load_registry()
 
     # -- registry (the tracked-folder list) ----------------------------------
@@ -766,13 +819,16 @@ class ProjectManager:
         goes up when the hub delivers the project again (an older hub version is
         answered with ours). Read-only: nothing in the folder is written. A folder
         whose name is not a safe id, that resolves outside the cache (a symlink),
-        whose project.json names another id, or that is already known is skipped."""
+        whose project.json names another id, that is already known, or that is
+        hidden (deleted on the hub, or removed here: ``HIDDEN_NOTE``) is skipped."""
         try:
             names = sorted(os.listdir(self._hub_cache))
         except OSError:
             return                                   # no cache yet
         for name in names:
             if name in self._hub_by_id or not is_safe_id(name):
+                continue
+            if os.path.lexists(self._note_path(name, self.HIDDEN_NOTE)):
                 continue
             folder = contained(self._hub_cache, name)
             if folder is None or not is_project(folder):
@@ -821,6 +877,98 @@ class ProjectManager:
         startup, or after a Disconnect) that the hub has not delivered (yet)."""
         return pid in self._hub_live and pid in self._hub_by_id
 
+    def hub_copy(self, pid: str):
+        """The ☁ copy of ``pid`` (its HubProject, cache folder) — even where a LOCAL
+        working copy of the same id hides it (``get`` returns that one) — or None."""
+        return self._hub_by_id.get(pid)
+
+    # -- client-local notes next to a hub project's cache folder ------------------
+    def _note_path(self, pid: str, kind: str) -> str:
+        return os.path.join(self._hub_cache, pid + kind)
+
+    def _write_note(self, pid: str, kind: str, data: dict) -> None:
+        path = self._note_path(pid, kind)
+        try:
+            os.makedirs(self._hub_cache, exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            os.replace(tmp, path)                    # atomic
+        except OSError:
+            report(logging.getLogger("ferrodac"), "hub project note save", key=path)
+
+    def _drop_note(self, pid: str, kind: str) -> None:
+        try:
+            os.remove(self._note_path(pid, kind))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            report(logging.getLogger("ferrodac"), "hub project note remove",
+                   key=self._note_path(pid, kind))
+
+    def offline_base(self, pid: str):
+        """The hub version this copy's OFFLINE edits started from (``OFFLINE_NOTE``):
+        edits made with no hub link, which the hub has not received. None when
+        there are none."""
+        try:
+            with open(self._note_path(pid, self.OFFLINE_NOTE), encoding="utf-8") as fh:
+                return int(json.load(fh).get("base") or 0)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, TypeError, AttributeError):
+            return 0                                 # unreadable: edits, base unknown
+
+    def bump_hub(self, p) -> dict:
+        """A local edit to hub project ``p``: raise its version. Returns the record
+        to publish when the connected hub lists the project (``is_on_hub``), else {}
+        — the edit stays in the folder and is NOTED (``offline_base``): the record
+        goes up once the hub lists the project at the version the edits started
+        from. Never published to a hub that does not list it (another hub's
+        project, or one deleted there)."""
+        pid = p.id
+        if self.is_on_hub(pid):
+            return p.bump()
+        if self.offline_base(pid) is None:           # the first edit since the hub's
+            self._write_note(pid, self.OFFLINE_NOTE, {"base": p.version})   # version
+        p.bump()
+        return {}
+
+    def save_offline_record(self, pid: str) -> str:
+        """Write the ☁ copy's record (everything a hub record overwrites: meta,
+        channels, bookmarks, layout files) NEXT TO its cache folder, as
+        ``<id>.offline-<UTC time>.json`` — the fallback when its folder could not be
+        committed before the hub's version replaces offline edits. Returns the
+        path, or "" when it could not be written (logged)."""
+        p = self._hub_by_id.get(pid)
+        if p is None:
+            return ""
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        path = self._note_path(pid, f".offline-{stamp}.json")
+        try:
+            rec = p.to_record()
+            with open(path, "x", encoding="utf-8") as fh:
+                json.dump(rec, fh, indent=2)
+            return path
+        except OSError:
+            report(logging.getLogger("ferrodac"), "offline project record save",
+                   key=path)
+            return ""
+
+    def offline_loss(self, rec: dict) -> list:
+        """What applying hub record ``rec`` would discard of this copy's OFFLINE
+        edits (``record_changes``): [] when there are none, or when the hub has not
+        changed the project since they started (its version is still their base —
+        then ours goes up instead). Non-empty means both sides edited: the hub's
+        version wins, so the caller keeps ours in the project history first."""
+        pid = rec.get("id") or ""
+        cur = self._hub_by_id.get(pid)
+        if cur is None or rec.get("deleted"):
+            return []
+        base = self.offline_base(pid)
+        if base is None or int(rec.get("version") or 1) <= base:
+            return []
+        return record_changes(cur.to_record(), rec)
+
     def set_hub_offline(self) -> None:
         """The hub link is gone (an explicit Disconnect): every hub project STAYS,
         as an offline copy (``is_on_hub`` False until the hub delivers it again).
@@ -847,12 +995,21 @@ class ProjectManager:
         return self._pending_active
 
     # -- hub projects (synced records, cached as folders; the hub is truth) --
-    def apply_hub_record(self, rec: dict):
+    def apply_hub_record(self, rec: dict, force: bool = False):
         """Materialise/update a hub project from a wire record (LWW by version),
         rendered into the local cache folder. Returns the HubProject, or None if it
         was a tombstone (dropped) or its id is unsafe (ignored with a warning: the
         id names the cache folder, so it must not leave the hub cache). The caller
-        refreshes the UI."""
+        refreshes the UI.
+
+        ``force`` applies ``rec`` even when it is older than our copy: the hub's
+        version wins a conflict with offline edits (``offline_loss``; the caller
+        kept ours in the project history). Applying a record settles the offline
+        edits (their note goes), and a project a hub lists is never hidden.
+
+        A tombstone hides the copy for good (``HIDDEN_NOTE``; its folder stays) —
+        unless it holds offline edits no hub received: then it stays listed,
+        offline, so that work is not hidden (⌫ Remove hides it)."""
         pid = rec.get("id")
         if not pid:
             return None
@@ -861,10 +1018,20 @@ class ProjectManager:
                 "ignoring hub project with unsafe id %r", pid)
             return None
         if rec.get("deleted"):
+            if pid in self._hub_by_id and self.offline_base(pid) is not None:
+                self._hub_live.discard(pid)          # kept, offline: unsent work
+                return None
+            if (os.path.isdir(os.path.join(self._hub_cache, pid)) and not
+                    os.path.lexists(self._note_path(pid, self.HIDDEN_NOTE))):
+                self._write_note(pid, self.HIDDEN_NOTE,
+                                 {"why": "deleted on the hub",
+                                  "version": int(rec.get("version") or 0)})
             self.drop_hub(pid)
             return None
+        self._drop_note(pid, self.HIDDEN_NOTE)       # a hub lists it: never hidden
         cur = self._hub_by_id.get(pid)
-        if cur is not None and int(rec.get("version") or 1) < cur.version:
+        if (cur is not None and not force
+                and int(rec.get("version") or 1) < cur.version):
             self._hub_live.add(pid)                  # the hub lists it…
             return cur                               # stale — keep what we have
         p = cur
@@ -878,25 +1045,37 @@ class ProjectManager:
         p.apply_record(rec)
         self._hub_by_id[pid] = p
         self._hub_live.add(pid)
+        self._drop_note(pid, self.OFFLINE_NOTE)      # this copy IS the hub's version now
         return p
 
     def drop_hub(self, pid: str) -> None:
-        self._hub_by_id.pop(pid, None)
+        """Stop listing hub project ``pid`` (its cache folder stays on disk). When
+        it was the active one, ``take_gone_active`` hands it to the app, which
+        lands on another project; the registry forgets it as the active one."""
+        gone = self._hub_by_id.pop(pid, None)
         self._hub_live.discard(pid)
-        if self._active == pid:
-            self._active = ""                        # caller picks a local fallback
+        if self._active == pid and self.get(pid) is None:
+            self._active = ""                        # the app picks a fallback
+            self._gone_active = gone
+            self._save_registry()
         if self._pending_active == pid:              # the awaited project was deleted → stop
             self._pending_active = ""                # remembering it
+            self._save_registry()
 
-    def clear_hub(self) -> None:
-        """Forget all hub projects for this session (their cache folders stay, and
-        are listed again at the next start). Falls back to a local project if the
-        active one was on the hub. A Disconnect does NOT do this: hub projects stay
-        usable offline (``set_hub_offline``)."""
-        self._hub_by_id.clear()
-        self._hub_live.clear()
-        if self.active is None and self._by_id:
-            self.set_active(self.projects()[0].id)
+    def forget_hub(self, pid: str) -> None:
+        """⌫ Remove for a ☁ copy the connected hub does not list (another hub's
+        project, or one deleted on the hub): hide it here for good (its folder
+        stays; a hub listing it again brings it back)."""
+        if pid not in self._hub_by_id:
+            return
+        self._write_note(pid, self.HIDDEN_NOTE, {"why": "removed here"})
+        self.drop_hub(pid)
+
+    def take_gone_active(self):
+        """The active project that just left the workspace (deleted on the hub,
+        or removed), once; None if none did."""
+        gone, self._gone_active = self._gone_active, None
+        return gone
 
     def share_to_hub(self, pid: str) -> dict:
         """Promote a LOCAL project to a hub project: returns the record to publish.
@@ -928,7 +1107,10 @@ class ProjectManager:
         share-to-hub, which MOVES a project to the hub (its hub copy, same id,
         takes over — offline too; the local folder remains as a backup)."""
         if pid in self._by_id:
-            self._by_id.pop(pid, None)
+            gone = self._by_id.pop(pid, None)
+            if self._active == pid and self.get(pid) is None:   # (a share keeps it:
+                self._active = ""                    # its ☁ copy has the same id)
+                self._gone_active = gone
             self._save_registry()
 
     def ensure_default(self, default_dir: str, legacy_root: str = None) -> Project:

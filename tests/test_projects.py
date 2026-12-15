@@ -256,15 +256,23 @@ def test_local_active_project_is_unaffected_by_pending_logic():
     assert mgr.get("h1") is None
 
 
-def test_clear_hub_falls_back_to_local_active():
+def test_dropping_the_active_hub_project_is_handed_to_the_app_and_persisted():
+    """A tombstone for the ACTIVE hub project: it leaves the workspace, the app is
+    handed it once (to save its session and land elsewhere), and the registry no
+    longer names it active (a restart does not land on a deleted project)."""
     d = tempfile.mkdtemp()
-    mgr = ProjectManager(os.path.join(d, "projects.json"))
-    local = mgr.track(os.path.join(d, "loc"), "Local")
-    mgr.apply_hub_record(_rec("h1", "Hub one"))
+    reg = os.path.join(d, "projects.json")
+    mgr = ProjectManager(reg, hub_cache_dir=os.path.join(d, "cache"))
+    mgr.track(os.path.join(d, "loc"), "Local")
+    hp = mgr.apply_hub_record(_rec("h1", "Hub one"))
     mgr.set_active("h1")
     assert mgr.active.id == "h1"
-    mgr.clear_hub()                                  # disconnect → hub projects vanish
-    assert mgr.get("h1") is None and mgr.active.id == local.id   # fell back to local
+    mgr.apply_hub_record(_rec("h1", "", version=2, deleted=True))
+    assert mgr.get("h1") is None and mgr.active is None
+    assert mgr.take_gone_active() is hp and mgr.take_gone_active() is None
+    with open(reg) as fh:
+        assert json.load(fh)["active"] == ""
+    assert os.path.isfile(os.path.join(hp.path, "project.json"))   # the folder stays
 
 
 def test_hubproject_bump_and_share_to_hub():
@@ -657,3 +665,87 @@ def test_shared_only_project_is_not_shadowed_by_its_old_folder_after_restart(tmp
     mgr3.ensure_default(default_dir=default_dir, legacy_root=legacy)
     assert {p.name for p in mgr3.projects()} == {"Worked on after sharing", "Other"}
     assert mgr3.get(pid).is_hub and mgr3.active.id == pid
+
+
+def test_an_offline_edit_is_noted_and_only_a_hub_change_since_is_a_loss(tmp_path):
+    """An edit to a hub project the hub does not list (no link) is not to be
+    published: bump_hub returns nothing and notes the version the edits started
+    from, beside the cache folder (across a restart). The hub still at that
+    version → nothing lost (ours goes up). The hub changed since (newer, EQUAL or
+    even older than our bumped copy) → offline_loss names what applying it would
+    replace. Applying a record settles the note."""
+    reg, cache = str(tmp_path / "projects.json"), str(tmp_path / "hub_cache")
+    mgr = ProjectManager(reg, hub_cache_dir=cache)
+    hp = mgr.apply_hub_record(_rec("h1", "Shared", version=3, sources=["a/b"]))
+    assert mgr.bump_hub(hp)["version"] == 4              # listed: publish it
+    assert mgr.offline_base("h1") is None
+    mgr.set_hub_offline()
+    with open(hp.layout_path("Bench_offline"), "w", encoding="utf-8") as fh:
+        fh.write("{}")
+    assert mgr.bump_hub(hp) == {} and hp.version == 5    # offline: noted, not sent
+    assert mgr.bump_hub(hp) == {} and hp.version == 6
+    assert mgr.offline_base("h1") == 4                   # the first edit's base
+    assert sorted(os.listdir(cache)) == ["h1", "h1.offline"]
+
+    mgr2 = ProjectManager(reg, hub_cache_dir=cache)      # restart
+    h = mgr2.get("h1")
+    assert mgr2.offline_base("h1") == 4
+    same = _rec("h1", "Shared", version=4, sources=["a/b"])
+    assert mgr2.offline_loss(same) == []                 # the hub did not change it
+    for v in (7, 6, 5):                                  # it did (more, as, fewer edits)
+        theirs = _rec("h1", "Colleague", version=v, sources=["a/b", "c/d"])
+        assert mgr2.offline_loss(theirs) == ["name", "channels",
+                                             "layout “Bench_offline”"]
+    assert mgr2.offline_loss({**_rec("h1", "", version=9), "deleted": True}) == []
+    ours = h.to_record()
+    assert mgr2.offline_loss({**ours, "version": 9}) == []   # nothing would be lost
+    mgr2.apply_hub_record({**ours, "version": 9})
+    assert mgr2.offline_base("h1") is None and h.version == 9
+    # force: an older record still applies (the hub wins a conflict)
+    assert mgr2.apply_hub_record(_rec("h1", "Older", version=2), force=True) is h
+    assert h.name == "Older" and h.version == 2
+
+
+def test_a_tombstone_hides_the_cache_unless_it_holds_offline_edits(tmp_path):
+    """The hub deleted a project: its cache folder stays but is not listed again
+    (it used to come back at every start, the ACTIVE project if it was). A copy
+    holding offline edits is kept, listed offline, so that work is not hidden;
+    ⌫ Remove (forget_hub) hides it. A hub listing a hidden project again shows it."""
+    reg, cache = str(tmp_path / "projects.json"), str(tmp_path / "hub_cache")
+    mgr = ProjectManager(reg, hub_cache_dir=cache)
+    mgr.track(str(tmp_path / "loc"), "Local")
+    plain = mgr.apply_hub_record(_rec("h1", "Plain", version=2))
+    worked = mgr.apply_hub_record(_rec("h2", "Worked on", version=2))
+    mgr.set_hub_offline()
+    mgr.bump_hub(worked)
+    for pid in ("h1", "h2", "never-cached"):
+        mgr.apply_hub_record(_rec(pid, "", version=3, deleted=True))
+    assert mgr.get("h1") is None and mgr.get("h2") is worked
+    assert not mgr.is_on_hub("h2")
+    assert os.path.isfile(os.path.join(plain.path, "project.json"))
+    assert not os.path.exists(os.path.join(cache, "never-cached.hidden"))
+    mgr2 = ProjectManager(reg, hub_cache_dir=cache)      # restart
+    assert mgr2.get("h1") is None and mgr2.get("h2") is not None
+    mgr2.forget_hub("h2")
+    assert mgr2.get("h2") is None
+    assert ProjectManager(reg, hub_cache_dir=cache).get("h2") is None
+    mgr2.apply_hub_record(_rec("h1", "Back", version=4))
+    assert ProjectManager(reg, hub_cache_dir=cache).get("h1").name == "Back"
+
+
+def test_removing_the_active_local_project_hands_it_to_the_app(tmp_path):
+    """⌫ Remove of the ACTIVE local project left no active project (the app's
+    switch then refused to run): it is handed to the app to land elsewhere. A
+    share keeps it active (its ☁ copy has the same id)."""
+    mgr = ProjectManager(str(tmp_path / "projects.json"),
+                         hub_cache_dir=str(tmp_path / "hub_cache"))
+    a = mgr.track(str(tmp_path / "a"), "A")
+    b = mgr.track(str(tmp_path / "b"), "B")
+    mgr.set_active(a.id)
+    mgr.untrack(a.id)
+    assert mgr.active is None and mgr.take_gone_active() is a
+    mgr.set_active(b.id)
+    mgr.apply_hub_record(mgr.share_to_hub(b.id))
+    mgr.untrack(b.id)
+    assert mgr.active.id == b.id and mgr.active.is_hub
+    assert mgr.take_gone_active() is None

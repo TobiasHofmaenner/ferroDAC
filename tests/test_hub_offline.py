@@ -131,3 +131,273 @@ def test_an_echo_of_an_earlier_publish_does_not_republish(qapp, make_window):
     w.hub._viewer = _inert_hub_client()
     w.hub._on_project_gui(dict(sent[1]))                  # the hub holds v3
     assert [r["version"] for r in sent] == [2, 3, 4]
+
+
+def _pump(qapp, cond, timeout=10.0) -> bool:
+    import time
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        qapp.processEvents()
+        if cond():
+            return True
+        time.sleep(0.01)
+    qapp.processEvents()
+    return bool(cond())
+
+
+def _recording_sync(sent):
+    """A project channel that records what is published (and looks connected)."""
+    return types.SimpleNamespace(publish=lambda rec: sent.append(dict(rec)),
+                                 request_stop=lambda: None,
+                                 join_worker=lambda timeout=None: True)
+
+
+@pytest.mark.ui
+def test_an_offline_copy_is_published_only_once_the_connected_hub_lists_it(
+        qapp, make_window, tmp_path):
+    """Every hub_cache folder is listed at startup, for every hub ever used. An
+    ordinary edit to one the CONNECTED hub does not list (another hub's project,
+    or one deleted there whose tombstone has not arrived yet) must not publish
+    it: that sent hub A's project to hub B (provisioned, sent to every member,
+    its history pushed), and brought a deleted project back on the hub. It goes
+    up once the hub lists it at an older version; a tombstone never publishes."""
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.hub._on_project_gui(_rec("fromA", "Hub A's project", version=5))
+    w.hub._on_project_gui(_rec("gone", "Deleted on the hub", version=3))
+    w._switch_project("fromA")
+    w.close()
+
+    w2 = make_window(app_dir=app_dir)                    # restart, then a link comes up
+    mgr = w2._project_mgr
+    sent, notices = [], []
+    w2.hub.notice.connect(notices.append)
+    w2.hub._projsync = _recording_sync(sent)
+    w2.hub._viewer = _inert_hub_client()
+    assert mgr.active.id == "fromA" and not mgr.is_on_hub("fromA")
+    # ordinary edits: the channel lens, a named layout, a bookmark on another
+    # project, a rename through the local API (all through the republish helpers)
+    mgr.active.set_sources([{"key": "dev/ch1"}])
+    w2._republish_active_if_hub()
+    w2._write_session(mgr.active.layout_path("Bench"))
+    w2._republish_active_if_hub()
+    gone = mgr.get("gone")
+    gone.add_window("w", 1.0, 2.0)
+    w2._republish_if_hub(gone)
+    gone.rename("Renamed")
+    w2._republish_if_hub(gone)                           # (what project.rename calls)
+    assert sent == []
+    w2.hub._on_project_gui(_rec("onB", "Hub B's own", version=1))   # the hub's list
+    w2._republish_active_if_hub()
+    assert sent == []
+    # the tombstone: never published; the copy holds offline edits, so it is kept
+    w2.hub._on_project_gui({**_rec("gone", "", version=4), "deleted": True})
+    assert sent == []
+    assert mgr.get("gone") is not None and not mgr.is_on_hub("gone")
+    assert len(notices) == 1 and "deleted on the hub" in notices[0]
+    assert "kept here" in notices[0]
+    assert _pump(qapp, lambda: "deleted on the hub" in w2.statusBar().currentMessage())
+    w2.hub._on_project_gui({**_rec("gone", "", version=4), "deleted": True})  # again
+    assert len(notices) == 1 and sent == []
+    # the hub lists fromA at an older version: ours goes up, once
+    fa = mgr.get("fromA")
+    w2.hub._on_project_gui(_rec("fromA", "Hub A's project", version=5))
+    assert [(r["id"], r["version"]) for r in sent] == [("fromA", fa.version)]
+    assert sent[0]["sources"] == ["dev/ch1"] and "Bench" in sent[0]["layouts"]
+    w2.hub._on_project_gui(_rec("fromA", "Hub A's project", version=5))   # again
+    assert len(sent) == 1
+    w2.hub._on_project_gui(dict(sent[0]))                # our echo settles it
+    assert mgr.offline_base("fromA") is None
+    w2._republish_active_if_hub()                        # live now: an edit goes up
+    assert [r["id"] for r in sent] == ["fromA", "fromA"]
+
+
+@pytest.mark.ui
+def test_a_deleted_project_without_offline_edits_is_hidden_for_good(
+        qapp, make_window, tmp_path):
+    """A tombstone for a cached copy with nothing unsent hides it (its folder is
+    kept): it does not come back at the next start. Deleted while ACTIVE, the app
+    saves its session into that folder and lands on another project (it used to
+    be left with no active project); the status bar says where the folder is."""
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.hub._on_project_gui(_rec("gone", "Deleted on the hub", version=3))
+    w._switch_project("gone")
+    folder = w._project_mgr.get("gone").path
+    w.close()
+
+    w2 = make_window(app_dir=app_dir)
+    mgr = w2._project_mgr
+    assert mgr.active.id == "gone"
+    w2.hub._projsync = _recording_sync([])
+    w2.hub._viewer = _inert_hub_client()
+    notices = []
+    w2.hub.notice.connect(notices.append)
+    import os
+    working = mgr.active.working_path
+    if os.path.exists(working):
+        os.remove(working)
+    w2.hub._on_project_gui({**_rec("gone", "", version=4), "deleted": True})
+    assert mgr.get("gone") is None
+    assert mgr.active is not None and mgr.active.id != "gone"
+    assert len(notices) == 1 and folder in notices[0]
+    assert "gone" not in w2.navigator.project_ids()
+    assert os.path.isfile(os.path.join(folder, "project.json"))
+    assert os.path.isfile(working)                       # its session, saved there
+    w2.close()
+
+    w3 = make_window(app_dir=app_dir)                    # the next start: not listed
+    assert w3._project_mgr.get("gone") is None
+    assert w3._project_mgr.active is not None
+    # a hub listing it again brings it back
+    w3.hub._on_project_gui(_rec("gone", "Back", version=6))
+    assert w3._project_mgr.get("gone").name == "Back"
+
+
+@pytest.mark.ui
+def test_remove_hides_an_offline_copy_and_is_off_for_a_listed_one(
+        qapp, make_window, tmp_path, monkeypatch):
+    """⌫ Remove did nothing for a hub project. For a copy the connected hub does
+    not list (another hub's, say) it now hides it for good (folder kept); for
+    one the hub lists it is disabled (the hub's to keep or delete)."""
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.hub._on_project_gui(_rec("fromA", "Hub A's project", version=2))
+    w.hub._on_project_gui(_rec("onB", "Hub B's", version=1))
+    w._switch_project("fromA")
+    w.close()
+    w2 = make_window(app_dir=app_dir)
+    mgr = w2._project_mgr
+    w2.hub._viewer = _inert_hub_client()
+    w2.hub._projsync = _recording_sync([])
+    w2.hub._on_project_gui(_rec("onB", "Hub B's", version=1))
+    acts = dict(w2.navigator._actions_for({"t": "project", "id": "onB"}))
+    assert acts["⌫ Remove"] is None
+    acts = dict(w2.navigator._actions_for({"t": "project", "id": "fromA"}))
+    assert callable(acts["⌫ Remove"])
+    monkeypatch.setattr(w2, "_confirm", lambda text: True)
+    folder = mgr.get("fromA").path
+    acts["⌫ Remove"]()
+    assert mgr.get("fromA") is None and mgr.active is not None
+    assert mgr.active.id != "fromA"
+    import os
+    assert os.path.isfile(os.path.join(folder, "project.json"))
+    w2.close()
+    w3 = make_window(app_dir=app_dir)
+    assert w3._project_mgr.get("fromA") is None
+
+
+@pytest.mark.ui
+def test_the_hubs_newer_version_replacing_offline_edits_is_kept_and_said(
+        qapp, make_window, tmp_path, caplog):
+    """A bench saved a named layout offline (v3 → v4), then restarted; meanwhile a
+    colleague made two edits (v5). Applying v5 deleted the layout file — nothing
+    logged, nothing shown. The hub's version still wins, but the offline state is
+    committed to the project history first, a WARNING is logged and the status
+    bar says what was replaced."""
+    import logging
+    import os
+    import subprocess
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.hub._on_project_gui(_rec("hubX", "Shared X", version=3))
+    w._switch_project("hubX")
+    w.hub.disconnect()
+    p = w._project_mgr.active
+    layout = p.layout_path("Bench_offline")
+    w._write_session(layout)
+    w._republish_active_if_hub()                         # offline: noted, not sent
+    assert p.version == 4 and w._project_mgr.offline_base("hubX") == 3
+    w.close()
+
+    w2 = make_window(app_dir=app_dir)
+    mgr = w2._project_mgr
+    sent, notices = [], []
+    w2.hub.notice.connect(notices.append)
+    w2.hub._projsync = _recording_sync(sent)
+    w2.hub._viewer = _inert_hub_client()
+    hp = mgr.get("hubX")
+    with caplog.at_level(logging.WARNING, logger="ferrodac.hubclient"):
+        w2.hub._on_project_gui(_rec("hubX", "Shared X (colleague)", version=5))
+        assert os.path.exists(layout)                    # held until the commit ran
+        assert _pump(qapp, lambda: hp.name == "Shared X (colleague)")
+    assert hp.version == 5 and hp.layouts() == []
+    assert not os.path.exists(layout) and sent == []
+    assert mgr.offline_base("hubX") is None and mgr.is_on_hub("hubX")
+    assert len(notices) == 1
+    assert "replaced changes made here offline" in notices[0]
+    assert "layout “Bench_offline”" in notices[0] and "project history" in notices[0]
+    assert any("replaced changes made here offline" in r.getMessage()
+               for r in caplog.records)
+    # the offline state is in the folder's history
+    show = subprocess.run(["git", "-C", hp.path, "log", "--name-only", "--format=%s"],
+                          capture_output=True, text=True, check=True).stdout
+    assert "layouts/Bench_offline.json" in show
+
+
+@pytest.mark.ui
+def test_an_older_hub_version_from_a_colleague_also_wins_over_offline_edits(
+        qapp, make_window, tmp_path):
+    """Both sides edited, ours more often: the hub's (lower) version is no longer
+    overwritten by ours on the hub (the colleague's edit lost there, silently);
+    the hub wins here too, ours kept. With no commit possible (no keeper) the
+    replaced record is saved beside the folder instead, and the message says so."""
+    import json
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.hub._on_project_gui(_rec("hubX", "Shared X", version=3))
+    w._switch_project("hubX")
+    w.hub.disconnect()
+    p = w._project_mgr.active
+    for name in ("one", "two", "three"):
+        p.rename(name)
+        w._republish_active_if_hub()                     # v4, v5, v6 offline
+    w.close()
+
+    w2 = make_window(app_dir=app_dir)
+    mgr = w2._project_mgr
+    sent, notices = [], []
+    w2.hub.notice.connect(notices.append)
+    w2.hub._projsync = _recording_sync(sent)
+    w2.hub._viewer = _inert_hub_client()
+    w2.hub._keep_offline = None                          # no git: the fallback
+    w2.hub._on_project_gui(_rec("hubX", "Colleague's", version=4))
+    hp = mgr.get("hubX")
+    assert hp.name == "Colleague's" and hp.version == 4 and sent == []
+    assert len(notices) == 1
+    assert "replaced changes made here offline (name" in notices[0]
+    saved = notices[0].split("saved in ", 1)[1].rstrip(".")
+    with open(saved, encoding="utf-8") as fh:
+        assert json.load(fh)["name"] == "three"
+    # the hub unchanged since the offline edits started → ours goes up instead
+    hp.rename("mine")
+    w2.hub.disconnect()
+    w2._republish_active_if_hub()                        # v5 on top of 4, offline
+    w2.hub._projsync = _recording_sync(sent)
+    w2.hub._viewer = _inert_hub_client()
+    w2.hub._on_project_gui(_rec("hubX", "Colleague's", version=4))
+    assert [r["name"] for r in sent] == ["mine"] and hp.name == "mine"
+
+
+@pytest.mark.ui
+def test_the_active_project_syncs_at_once_when_the_hub_lists_it_again(
+        qapp, make_window, monkeypatch):
+    """Hub projects go live only once the hub sends them, after the link's own
+    "connect" nudge found nothing eligible; the record nudge that follows is
+    throttled, so a Disconnect + Connect within the cooldown left the active
+    project's git sync waiting up to a period. Going live is a connect nudge."""
+    w = make_window()
+    touches = []
+    monkeypatch.setattr(w._project_sync, "touch",
+                        lambda pid, reason="": touches.append((pid, reason)))
+    w.hub._viewer = _inert_hub_client()
+    w.hub._projsync = _recording_sync([])
+    w.hub._on_project_gui(_rec("hubX", "Shared X"))
+    w._switch_project("hubX")
+    w.hub.disconnect()
+    touches.clear()
+    w.hub._viewer = _inert_hub_client()
+    w.hub._projsync = _recording_sync([])
+    w.hub._on_project_gui(_rec("hubX", "Shared X"))      # listed again
+    w.hub._on_project_gui(_rec("hubX", "Shared X", version=2))
+    assert touches == [("hubX", "connect"), ("hubX", "records")]
