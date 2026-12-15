@@ -72,6 +72,7 @@ import numpy as np
 
 from ..core.reading import Reading
 from ..core.trace import Trace
+from ..store.intervals import merge as _merge
 from ..store.replay import Mode
 
 _BACKFILL_POINTS = 4000
@@ -83,12 +84,18 @@ _BASE, _DETAIL = "base", "detail"            # the two request slots of a curve 
 log = logging.getLogger("ferrodac")
 
 
-def _clip(res, t1):
+def _clip(res, t1, bracket=False):
     """The query envelope up to the request's t1 (defensive: I-13 (2) keeps the
-    buffered samples past the envelope's last x, so that edge must not overshoot)."""
+    buffered samples past the envelope's last x, so that edge must not overshoot).
+    ``bracket`` (an owned, bracketed read, I-15) keeps the ONE sample (envelope
+    bucket) past t1 the read added so the line reaches the right edge."""
     x = np.asarray(res[0], dtype="f8")
     y = np.asarray(res[1], dtype="f8")
     keep = ~(x > t1)                       # NaN gap markers pass; the panel strips them
+    if bracket:
+        after = np.isfinite(x) & (x > t1)
+        if after.any():
+            keep |= np.isfinite(x) & (x == x[after].min())
     return x[keep], y[keep]
 
 
@@ -110,17 +117,18 @@ def _minus(span, cuts):
     return out
 
 
-def _unpack(res, t1):
+def _unpack(res, t1, bracket=False):
     """A display read's ``(x, y, failed)`` → the envelope clipped to t1 (see _clip) and
     the spans its read failed to serve (I-14); a plain ``(x, y)`` (a headless read)
     has none."""
-    x, y = _clip(res, t1)
+    x, y = _clip(res, t1, bracket)
     failed = [(float(a), float(b)) for a, b in res[2]] if len(res) > 2 else []
     return x, y, failed
 
 
 class ChartFeed:
-    def __init__(self, panels, resolver, reads, time_context, replay, later=None):
+    def __init__(self, panels, resolver, reads, time_context, replay, later=None,
+                 view_spec: bool = True):
         self._panels = panels           # () -> iterable of dashboard panels
         self._resolver = resolver       # () -> Resolver | None
         self._reads = reads             # () -> ReadService | None
@@ -128,6 +136,11 @@ class ChartFeed:
         self._replay = replay           # () -> ReplayController | None
         self._later = later             # (ms, fn): a GUI-thread single-shot for the I-14
         #                                 retries; None (tests, the plot export) = no retry
+        # I-13/I-15 for a PARKED chart: a navigation frames it on the window, its base
+        # and detail reach one view width past the view, the reads bracket the edges.
+        # The recording plot export passes False: it frames its own copies and draws
+        # exactly the recording's window, as it always did.
+        self._view_spec = bool(view_spec)
         self._last_mode: Mode | None = None
         self._is_derived = lambda key: False         # set by attach()
         # I-13 (1): the newest request per (id(panel), key, slot). A result whose seq
@@ -146,6 +159,11 @@ class ChartFeed:
         self._base_ok: set[tuple[int, str]] = set()
         self._fails: dict[tuple[int, str, str], int] = {}
         self._retry_due: set[tuple[int, str, str]] = set()
+        # PARKED: the base span each chart's curves were last asked for (the view's
+        # margin is grown from it, I-13), and the base spans the playback prefetcher
+        # keeps cached (rebound, never mutated: the prefetch worker reads it).
+        self._base_req: dict[int, tuple[float, float]] = {}
+        self.prefetch_spans: tuple = ()
         # advance() pump (PLAYING slices, off the GUI thread): one read in flight
         # per generation; `_adv_range` accumulates what the playhead walked
         # meanwhile; `_adv_trace` caches _is_trace per play session. _adv_reset()
@@ -436,9 +454,9 @@ class ChartFeed:
                          and not self._is_derived(source_key))
                 if owned:
                     panel.set_query_owned(panel._query_owned | {source_key})
-                mp = max(400, int(panel.plot.width()) * 2)
                 self._forget_curve(panel, source_key)                   # a new route
-                self._query_window_curve(panel, source_key, t0, t1, mp, owned)
+                a, b, mp = self._base_spec(panel, tc, owned)
+                self._query_window_curve(panel, source_key, a, b, mp, owned)
                 return
             # non-chart value displays (7-seg, bars): only the latest value is shown
             dev, _, src = source_key.rpartition("/")
@@ -528,7 +546,7 @@ class ChartFeed:
                         except Exception:            # noqa: BLE001 — display-only
                             pass
         if mode is Mode.PARKED:
-            self._draw_windows(tc, owned=True)
+            self._draw_windows(tc, owned=True, frame=force)
         else:
             for panel in self._panels():
                 if hasattr(panel, "set_query_owned"):
@@ -548,13 +566,16 @@ class ChartFeed:
         """Navigation (a reconcile that is forced or changes the mode): the details in
         flight are dropped at delivery, a scheduled retry is dropped when it fires,
         and the display spec + read state start over — the wanted views, the detail
-        spans, the base-drawn set, the failure counts and the load labels (I-13)."""
+        spans, the base-drawn set and base spans, the failure counts and the load
+        labels (I-13)."""
         self._gen += 1
         self._win_req = {t: s for t, s in self._win_req.items() if t[2] != _DETAIL}
         self._retry_due.clear()
         self._view.clear()
         self._detail_span.clear()
         self._base_ok.clear()
+        self._base_req.clear()
+        self.prefetch_spans = ()
         marked = {(t[0], t[1]) for t in self._fails}
         self._fails.clear()
         if not marked:
@@ -594,7 +615,7 @@ class ChartFeed:
                 and (resolver.knows(k, local_only=True)
                      or (remote and not self._is_derived(k)))]
 
-    def _draw_windows(self, tc, owned: bool) -> None:
+    def _draw_windows(self, tc, owned: bool, frame: bool = False) -> None:
         """Draw each chart's stored SCALAR curves from a pixel-budgeted store query
         (a min/max envelope) rather than the full-res re-stream fanned into the
         CurveBuffer — one uniform reduction, no old→new fidelity gradient, and zoom
@@ -610,7 +631,13 @@ class ChartFeed:
         Delivery follows I-13 (module docstring): superseded per (panel, key) in the
         BASE slot — the zoom re-query has its own DETAIL slot, which a navigation
         drops — owned results guarded by ownership, un-owned ones merged under the
-        newer buffered samples."""
+        newer buffered samples.
+
+        ``frame`` (a PARKED navigation, I-15): each time chart is framed on EXACTLY
+        the window (ChartPanel.frame_window: no padding, Y keeps autoranging) and that
+        becomes its view, so its base reaches one window width past both edges
+        (_base_spec): the line runs to the plot's edges, and a drag past them shows
+        data at once."""
         resolver, replay = self._resolver(), self._replay()
         if resolver is None or replay is None:
             return
@@ -618,6 +645,14 @@ class ChartFeed:
         for panel in self._panels():
             if not hasattr(panel, "set_window_curve"):
                 continue                             # not a chart
+            if frame and owned and self._view_spec:
+                fw = getattr(panel, "frame_window", None)
+                if fw is not None:
+                    try:
+                        fw(t0, t1)
+                        self._view[id(panel)] = (float(t0), float(t1))
+                    except Exception:                # noqa: BLE001 — display-only
+                        log.debug("chart not framed", exc_info=True)
             try:
                 # Every stored scalar the chart shows: the ones a LOCAL tier holds
                 # (O(1) presence test) and, with a hub attached, every non-derived one
@@ -634,11 +669,80 @@ class ChartFeed:
                 if not keys:
                     continue
                 panel.set_query_owned(keys if owned else ())
-                mp = max(400, int(panel.plot.width()) * 2)
+                a, b, mp = self._base_spec(panel, tc, owned)
                 for key in keys:
-                    self._query_window_curve(panel, key, t0, t1, mp, owned)
+                    self._query_window_curve(panel, key, a, b, mp, owned)
             except Exception:                        # noqa: BLE001 — never break a park
                 log.debug("parked window draw failed", exc_info=True)
+
+    # -- the display spec: window, view, budget (I-13/I-15) -------------------------
+    def _spec_on(self, tc, owned) -> bool:
+        return self._view_spec and owned and tc.mode is Mode.PARKED
+
+    @staticmethod
+    def _budget(panel) -> int:
+        return max(400, int(panel.plot.width()) * 2)
+
+    @staticmethod
+    def _now(tc) -> float:
+        fn = getattr(tc, "now", None)
+        return float(fn()) if fn is not None else float("inf")
+
+    def _base_spec(self, panel, tc, owned=True):
+        """(a, b, max_points) of `panel`'s BASE reads. PARKED with a view (framed at
+        navigation, or a settled gesture): the window and the view widened by one view
+        width each side, never past now — at up to 3x the pixel budget, so a window
+        framed exactly keeps its old density. Otherwise exactly the window at the
+        pixel budget."""
+        t0, t1 = (float(v) for v in tc.window)
+        mp = self._budget(panel)
+        view = self._view.get(id(panel)) if self._spec_on(tc, owned) else None
+        if view is None or not view[1] > view[0]:
+            return t0, t1, mp
+        lo, hi = view
+        w = hi - lo
+        a = min(t0, lo - w)
+        b = max(t1, min(hi + w, self._now(tc)))
+        return a, b, int(mp * min(3.0, max(1.0, (b - a) / w)))
+
+    def _detail_spec(self, panel, tc, lo, hi, owned):
+        """(a, b, max_points) of a DETAIL read for the view [lo, hi]. PARKED: one view
+        width past it each side (never past now) at the view's pixel density, so a pan
+        or drag of up to a view width shows detail at once. LIVE: the view itself."""
+        mp = self._budget(panel)
+        if not self._spec_on(tc, owned) or not hi > lo:
+            return lo, hi, mp
+        w = hi - lo
+        a, b = lo - w, min(hi + w, max(hi, self._now(tc)))
+        return a, b, int(mp * (b - a) / w)
+
+    def _set_base_req(self, panel, a, b) -> None:
+        """Record the base span `panel`'s curves were asked for; publish the parked
+        charts' base spans for the playback prefetcher (I-15)."""
+        if self._base_req.get(id(panel)) == (a, b):
+            return
+        self._base_req[id(panel)] = (a, b)
+        self.prefetch_spans = tuple(_merge(list(self._base_req.values())))
+
+    def _grow_base(self, panel, tc, keys) -> None:
+        """A settled gesture (PARKED): re-ask the base when the view came within half
+        a view width of the span the base was asked for, over the new spec (a full
+        view width): a drag or zoom-out past the window keeps finding data drawn
+        beyond the view. Spliced (I-12): what was drawn outside the new span stays."""
+        have = self._base_req.get(id(panel))
+        view = self._view.get(id(panel))
+        if have is None or view is None or not self._spec_on(tc, True):
+            return
+        lo, hi = view
+        w = hi - lo
+        t0, t1 = tc.window
+        need_lo = min(t0, lo - 0.5 * w)
+        need_hi = max(t1, min(hi + 0.5 * w, self._now(tc)))
+        if have[0] <= need_lo and have[1] >= need_hi:
+            return
+        a, b, mp = self._base_spec(panel, tc, True)
+        for key in keys:
+            self._query_window_curve(panel, key, a, b, mp, True, whole=False)
 
     def _stamp(self, panel, key, slot):
         """Issue the newest request id for (panel, key) in `slot` — I-13 (1). A retry
@@ -658,11 +762,13 @@ class ChartFeed:
         return True
 
     def _query_window_curve(self, panel, key, t0, t1, mp, owned, whole=True) -> None:
-        """The BASE slot: draw `key`'s envelope over the window [t0, t1]. `whole` (a
-        navigation's draw, a route backfill) replaces the whole curve; otherwise (a
-        fill refresh, a retry) the result is spliced over [t0, t1] (I-12). Either way
-        a detail drawn in this generation and the spans the read failed to serve keep
-        what the curve showed there."""
+        """The BASE slot: draw `key`'s envelope over the base span [t0, t1] (the window,
+        or for a parked chart the window and its view with margins, _base_spec). `whole`
+        (a navigation's draw, a route backfill) replaces the whole curve; otherwise (a
+        fill refresh, a retry, a grown margin) the result is spliced over [t0, t1]
+        (I-12). Either way a detail drawn in this generation and the spans the read
+        failed to serve keep what the curve showed there. A parked read brackets its
+        edges (I-15)."""
         reads = self._reads()
         if reads is None:                            # headless/tests: synchronous
             try:
@@ -671,6 +777,10 @@ class ChartFeed:
             except Exception:                        # noqa: BLE001 — one bad curve ≠ blank chart
                 log.debug("window query failed for %s", key, exc_info=True)
             return
+        if owned:
+            self._set_base_req(panel, t0, t1)
+        tc = self._tc()
+        bracket = tc is not None and self._spec_on(tc, owned)
         tag, seq = self._stamp(panel, key, _BASE)
         ref = weakref.ref(panel)                     # weak: see the module docstring
 
@@ -682,7 +792,7 @@ class ChartFeed:
                 return                               # the panel is gone
             if owned and key not in getattr(panel, "_query_owned", ()):
                 return                               # re-parked / gone live since submit
-            x, y, failed = _unpack(res, t1)
+            x, y, failed = _unpack(res, t1, bracket)
             keep = list(failed)                      # I-14: a failed span keeps its drawing
             keep += self._detail_span.get((id(panel), key), ())   # I-12: finer detail stays
             try:
@@ -703,8 +813,9 @@ class ChartFeed:
             panel = ref()
             if panel is not None:
                 self._outcome(panel, key, _BASE, [(t0, t1)], drawn=False)
+        kw = {"bracket": True} if bracket else {}
         reads.query_display(key, t0, t1, mp, key=("chart-win", id(panel), key),
-                            on_result=draw, on_error=failed)
+                            on_result=draw, on_error=failed, **kw)
 
     # -- read outcomes: retry, then "failed to load" (I-14) ---------------------------
     def _outcome(self, panel, key, slot, failed, drawn) -> None:
@@ -780,8 +891,8 @@ class ChartFeed:
         self._reissue(panel, tag[1], tag[2])
 
     def _reissue(self, panel, key, slot) -> None:
-        """Re-issue `key`'s read in `slot` from the CURRENT spec (I-13): the window for
-        a base (spliced, I-12), the wanted view for a detail. Nothing while PLAYING
+        """Re-issue `key`'s read in `slot` from the CURRENT spec (I-13): the base span
+        for a base (spliced, I-12), the wanted view for a detail. Nothing while PLAYING
         (advance() draws; the slot's count and label are dropped), for a curve gone
         from the chart or no longer query-owned while PARKED, or a detail with no
         wanted view."""
@@ -797,10 +908,9 @@ class ChartFeed:
             if key not in panel.curve_keys() or (
                     owned and key not in getattr(panel, "_query_owned", ())):
                 return
-            mp = max(400, int(panel.plot.width()) * 2)
             if slot == _BASE:
-                t0, t1 = tc.window
-                self._query_window_curve(panel, key, t0, t1, mp, owned, whole=False)
+                a, b, mp = self._base_spec(panel, tc, owned)
+                self._query_window_curve(panel, key, a, b, mp, owned, whole=False)
                 return
             view = self._view.get(id(panel))
             if view is None:
@@ -809,7 +919,8 @@ class ChartFeed:
             if not owned:
                 hi = min(hi, float(tc.head))         # nothing past the live edge
             if hi > lo:
-                self._query_zoom_curve(panel, key, lo, hi, mp, owned=owned)
+                a, b, mp = self._detail_spec(panel, tc, lo, hi, owned)
+                self._query_zoom_curve(panel, key, a, b, mp, owned=owned)
         except Exception:                            # noqa: BLE001 — never break a tick
             log.debug("chart read retry failed for %s", key, exc_info=True)
 
@@ -839,7 +950,6 @@ class ChartFeed:
         if mode is Mode.PLAYING:
             return
         owned = mode is Mode.PARKED
-        t0, t1 = tc.window
         for panel in self._panels():
             if not hasattr(panel, "set_window_curve"):
                 continue                             # not a chart
@@ -851,11 +961,11 @@ class ChartFeed:
                 if todo:
                     if owned:
                         panel.set_query_owned(set(panel._query_owned) | set(todo))
-                    mp = max(400, int(panel.plot.width()) * 2)
+                    a, b, mp = self._base_spec(panel, tc, owned)
                     for key in todo:
                         if not self._terminal((pid, key, _BASE)):
                             self._fails.pop((pid, key, _BASE), None)   # a fresh chain
-                        self._query_window_curve(panel, key, t0, t1, mp, owned,
+                        self._query_window_curve(panel, key, a, b, mp, owned,
                                                  whole=False)
                 for key in keys:
                     tag = (pid, key, _DETAIL)
@@ -904,17 +1014,22 @@ class ChartFeed:
             if not keys:
                 continue                             # nothing stored on this chart
             self._view[id(p)] = (lo, hi)             # the wanted view (I-13)
-            mp = max(400, int(p.plot.width()) * 2)
+            a, b, mp = self._detail_spec(p, tc, lo, hi, not live)
             for key in keys:
                 self._fails.pop((id(p), key, _DETAIL), None)   # a gesture re-arms retries
-                self._query_zoom_curve(p, key, lo, hi, mp, owned=not live)
+                self._query_zoom_curve(p, key, a, b, mp, owned=not live)
                 base = (id(p), key, _BASE)
                 if self._terminal(base) and self._idle(base):
                     self._reissue(p, key, _BASE)
+            if not live:
+                self._grow_base(p, tc, keys)         # the margin follows the view
 
     def _query_zoom_curve(self, panel, key, t0, t1, mp, owned: bool = True) -> None:
-        """The DETAIL slot: the wanted view [t0, t1] at pixel budget, SPLICED over that
+        """The DETAIL slot: the wanted view at pixel density over [t0, t1] (PARKED: the
+        view and one view width each side, bracketed, _detail_spec), SPLICED over that
         span (I-12) — owned (PARKED) or under the live tail (LIVE, keep_newer)."""
+        tc = self._tc()
+        bracket = tc is not None and self._spec_on(tc, owned)
         tag, seq = self._stamp(panel, key, _DETAIL)
         ref = weakref.ref(panel)                     # weak: see the module docstring
 
@@ -928,7 +1043,7 @@ class ChartFeed:
                 # owned: gone live / re-parked since submit; un-owned (a LIVE zoom):
                 # parked meanwhile, its owner redraws
                 return
-            x, y, failed = _unpack(res, t1)
+            x, y, failed = _unpack(res, t1, bracket)
             try:
                 panel.set_window_curve(key, x, y, keep_newer=not owned,
                                        span=(t0, t1), keep=failed)
@@ -948,5 +1063,6 @@ class ChartFeed:
             panel = ref()
             if panel is not None:
                 self._outcome(panel, key, _DETAIL, [(t0, t1)], drawn=False)
+        kw = {"bracket": True} if bracket else {}
         self._reads().query_display(key, t0, t1, mp, key=("chart-zoom", id(panel), key),
-                                    on_result=draw, on_error=failed)
+                                    on_result=draw, on_error=failed, **kw)

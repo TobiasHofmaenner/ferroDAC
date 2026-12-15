@@ -357,8 +357,9 @@ def test_a_locally_recorded_chart_shows_no_load_label_while_the_hub_is_down():
 
     class Reads:                                        # the pool: a worker, then deliver
         def query_display(self, series, t0, t1, mp, key=None, on_result=None,
-                          on_error=None):
-            kind, res = _on_worker(lambda: r.query_display(series, t0, t1, mp))
+                          on_error=None, bracket=False):
+            kind, res = _on_worker(lambda: r.query_display(series, t0, t1, mp,
+                                                           bracket=bracket))
             (on_result if kind == "ok" else on_error)(res)
 
     class Panel:

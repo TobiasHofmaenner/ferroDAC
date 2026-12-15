@@ -1900,6 +1900,19 @@ class ChartPanel(Panel):
     def zoom_time(self, t0, t1):
         self.plot.setXRange(t0, t1, padding=0.05)     # time is the X axis here
 
+    def frame_window(self, t0, t1):
+        """Frame X on EXACTLY [t0, t1] — a navigation onto a Timeline window, a
+        bookmark, a jump to a tag or a recording, a campaign landing (DESIGN §22
+        I-15): no padding, so the plot shows what the Timeline selected and the line
+        runs to both edges; Y keeps autoranging. Programmatic, not a gesture: no zoom
+        re-query, no X-link broadcast, and the stamps make a later Y-only gesture
+        read as X-unchanged (as set_x_range does)."""
+        if not t1 > t0:
+            return
+        self.plot.getViewBox().setXRange(t0, t1, padding=0)
+        self._last_zoom_x = (float(t0), float(t1))
+        self._last_x_broadcast = (float(t0), float(t1))
+
     def trim_to(self, x_min):
         """Drop buffered points older than x_min so the live window slides instead
         of growing (slide mode). In grow mode the buffer's own cap bounds it."""

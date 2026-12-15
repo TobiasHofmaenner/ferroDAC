@@ -72,14 +72,18 @@ class _Reads:
     def __init__(self):
         self.pending = []                              # (series, t0, t1, mp, on_result)
         self.display = []                              # per request: the display read?
+        self.bracket = []                              # ...asked to bracket its edges?
 
     def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
         self.pending.append((series, t0, t1, mp, on_result))
         self.display.append(False)
+        self.bracket.append(False)
 
-    def query_display(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
+    def query_display(self, series, t0, t1, mp, key=None, on_result=None, on_error=None,
+                      bracket=False):
         self.pending.append((series, t0, t1, mp, on_result))
         self.display.append(True)
+        self.bracket.append(bracket)
 
     def call(self, fn, *, key, on_result=None, on_error=None):
         pass
@@ -134,9 +138,11 @@ def _land(reads, resolver, req):
     """Run one queued request's read — the one it asked for — and deliver its result
     (pool + GUI marshal)."""
     series, t0, t1, mp, on_result = req
-    display = reads.display[reads.pending.index(req)]
-    read = resolver.query_display if display else resolver.query
-    on_result(read(series, t0, t1, mp))
+    i = reads.pending.index(req)
+    if reads.display[i]:
+        on_result(resolver.query_display(series, t0, t1, mp, bracket=reads.bracket[i]))
+    else:
+        on_result(resolver.query(series, t0, t1, mp))
 
 
 def _drawn(panel, a, b):
@@ -217,7 +223,8 @@ def test_prefetch_fill_redraw_removes_data_a_pan_brought_in(rig):
     real app glue a fill runs instead and lands whatever that requested."""
     tc, panel, feed, reads, resolver, _ = rig
     _park(tc, feed, reads, resolver, 100.0, 200.0)
-    feed.on_chart_zoom(panel, BASE + 80, BASE + 120)   # pan left past the window start
+    panel.plot.setXRange(BASE + 80, BASE + 120, padding=0)   # pan left past the window
+    feed.on_chart_zoom(panel, BASE + 80, BASE + 120)   # start; the pan settles
     _land(reads, resolver, reads.pending[-1])
     _require(_drawn(panel, 80, 99.9) > 0, "pan re-query drew nothing")
     n0 = len(reads.pending)
@@ -248,7 +255,8 @@ def test_prefetch_fill_redraw_drops_the_inflight_zoom_and_reverts_detail(rig):
     _prefetch_fill(feed, tc)                           # a prefetch chunk landed meanwhile
     fill = reads.pending[n0:]
     series, t0, t1, mp, _ = zoom
-    want = int(np.isfinite(resolver.query(series, t0, t1, mp)[0]).sum())
+    x = resolver.query(series, t0, t1, mp)[0]          # the zoom read's points in view
+    want = int(((x >= BASE + 140) & (x <= BASE + 150)).sum())
     _require(want > 100, "the zoom read holds no detail")
     _land(reads, resolver, zoom)                       # the zoom lands...
     for req in fill:                                   # ...then the fill's draws

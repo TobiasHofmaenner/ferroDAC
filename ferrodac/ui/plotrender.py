@@ -76,9 +76,12 @@ class OffscreenPlotRender:
             sources=sources if sources is not None else dashboard.replay_source_keys,
             on_reset=self._reset, reader=resolver, runner=runner, gui_pump=gui_pump,
             exclusive="plot-render")
+        # view_spec=False: the copies are framed by start() (zoom_time) and draw exactly
+        # the recording's window — no margins, no bracketing (DESIGN §22 I-15 is the
+        # interactive chart's)
         self.feed = ChartFeed(panels=self._panels, resolver=lambda: resolver,
                               reads=lambda: reads, time_context=lambda: self.tc,
-                              replay=lambda: self.replay)
+                              replay=lambda: self.replay, view_spec=False)
         # processors first: their outputs join the bus in the same drain loop
         self.replay.bus.subscribe(self._run_processors)
         self.feed.attach(None, self.replay.bus, is_derived=dashboard.is_derived_key)

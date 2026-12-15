@@ -5,13 +5,15 @@ then dragging / zooming a chart, "the data in the past should always go to the
 very edge of the graph or it looks as if the data only starts at that time - but
 it is not true, we just do not show the rest".
 
-These pin the edge contract at each layer, against the real pieces:
+These pin the edge contract at each layer, against the real pieces (what each
+one found when it was written; DESIGN §22 I-12..I-15 fixed all but the waterfall):
 
 - the windowed query (ZarrStore.query, PrefetchCache.query through the Resolver)
   returns only samples INSIDE [t0, t1]: no bracketing sample, so the polyline
   starts after t0 and ends before t1, by an amount that depends on the read level
   (raw: up to one sample interval; a raw fold: half a fold bucket more; a pyramid
-  level is padded one bucket and clipped onto the edge, so only it reaches);
+  level is padded one bucket and clipped onto the edge, so only it reaches). The
+  plain reads keep that answer (pinned); the chart's display read brackets;
 - the resolver cannot tell "this span is not loaded (the hub read failed)" from
   "this span holds no data": both come back as the same silent start;
 - the chart replaces the WHOLE curve with each zoom re-query's sub-window, so a
@@ -23,9 +25,9 @@ These pin the edge contract at each layer, against the real pieces:
 - a waterfall bins only the scans inside the window, so the first rows stay blank
   although the scan just before t0 is the last-known spectrum there.
 
-Each test asserts the behaviour the user expects. The ones still failing are
-``xfail(strict=True)`` with their mechanism as the reason (the edge contract:
-DESIGN §22 phase B); a fixed one keeps its old reason as its docstring.
+Each test asserts the behaviour the user expects. The one still failing is an
+``xfail(strict=True)`` with its mechanism as the reason (the waterfall: not part
+of the chart fix); a fixed one keeps its old reason in its docstring.
 """
 
 from __future__ import annotations
@@ -291,10 +293,13 @@ class _Reads:
     def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
         self.pending.append((series, t0, t1, mp, on_result, on_error, self.resolver.query))
 
-    def query_display(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
-        """The chart display read (Resolver.query_display, DESIGN §22 I-14)."""
-        self.pending.append((series, t0, t1, mp, on_result, on_error,
-                             self.resolver.query_display))
+    def query_display(self, series, t0, t1, mp, key=None, on_result=None, on_error=None,
+                      bracket=False):
+        """The chart display read (Resolver.query_display, DESIGN §22 I-14; a parked
+        chart's read brackets its edges, I-15)."""
+        def read(s, a, b, n, r=self.resolver.query_display):
+            return r(s, a, b, n, bracket=bracket)
+        self.pending.append((series, t0, t1, mp, on_result, on_error, read))
 
     def call(self, fn, *, key, on_result=None, on_error=None):
         pass
@@ -431,10 +436,12 @@ def test_a_zoom_on_one_chart_leaves_an_unlinked_chart_drawn(qapp):
     assert _view(pb) == (b0, b1)
 
 
-@pytest.mark.xfail(strict=True, reason="a parked chart autoranges X to its DATA with "
-                   "pyqtgraph's padding (charts ignore set_time_window) and the query "
-                   "has no bracketing samples: the line stops short of both edges")
 def test_a_parked_window_is_drawn_edge_to_edge(qapp):
+    """Was: a parked chart autoranged X to its DATA with pyqtgraph's padding (charts
+    ignored set_time_window) and the query had no bracketing samples: the line
+    stopped short of both edges. Fixed: a navigation frames the chart on exactly
+    the window, its base reaches one window width past it and the parked read
+    brackets its edges (§22 I-15)."""
     st, _ = _slow_store()                              # 10 s cadence, 6 h
     w = (BASE + 3607.0, BASE + 7203.0)                 # data on both sides
     (p,), _reads, _tc, _cf = _rig(qapp, Resolver([st]), "dev/slow", w=w)

@@ -345,13 +345,15 @@ class _FakeReads:
         self.calls = []                         # call(): (fn, on_result, on_error, key)
         self.keys = []                          # the matching supersession keys
 
-    def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
+    def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None,
+              bracket=False):
         self.pending.append((series, t0, t1, mp, on_result))
         self.errors.append(on_error)
         self.keys.append(key)
 
-    # the chart display read (ReadService.query_display, §22 I-14): the same queue;
-    # a test delivers a plain (x, y) or an (x, y, failed) triple by hand
+    # the chart display read (ReadService.query_display, §22 I-14; a parked chart's
+    # read brackets its edges, I-15): the same queue; a test delivers a plain (x, y)
+    # or an (x, y, failed) triple by hand
     query_display = query
 
     def call(self, fn, *, key, on_result=None, on_error=None):
@@ -401,7 +403,8 @@ def test_zoom_requeries_owned_curves_and_discards_stale_results():
     cf.on_chart_zoom(panel, BASE + 100, BASE + 110)
     assert len(reads.pending) == 2              # one owned curve → one re-query
     series, q0, q1, mp, deliver = reads.pending[1]
-    assert series == "dev/a" and (q0, q1) == (BASE + 100, BASE + 110)
+    # the view and one view width each side, at the view's density (§22 I-13/I-15)
+    assert series == "dev/a" and (q0, q1, mp) == (BASE + 90, BASE + 120, 4800)
     deliver(Resolver([st]).query(series, q0, q1, mp))
     assert panel.drawn["dev/a"] != full         # finer sub-window painted
 
@@ -1023,7 +1026,8 @@ def test_parked_draw_owns_and_draws_hub_only_curves_and_zoom_requeries_them():
     reads.pending.clear()
     cf.on_chart_zoom(panel, BASE + 120, BASE + 130)
     zoomed = [p for p in reads.pending if p[0] == "hub/b"]
-    assert zoomed and zoomed[0][1:4] == (BASE + 120, BASE + 130, 1600)
+    # the view [120, 130] and one view width each side, at its density (§22 I-15)
+    assert zoomed and zoomed[0][1:4] == (BASE + 110, BASE + 140, 4800)
     # and nothing is known about a key no tier holds: it is owned, asked, and draws empty
     panel.curve_keys = lambda: ["nobody/here"]
     reads.pending.clear()
@@ -1322,7 +1326,8 @@ def test_a_failed_read_keeps_the_drawing_retries_then_marks_failed_to_load(qapp)
         assert _in(panel, "dev/a", 90, 100) == drawn     # the drawing is kept
         assert cf.draws_pending() == (1 if len(delays) < 3 else 0)
         delays += later.fire()
-        assert reads.pending[-1][1:3] == (BASE + 90, BASE + 100)   # from the view
+        assert reads.pending[-1][1:3] == (BASE + 80, BASE + 110)   # from the view
+        #                                         (and one view width each side, I-15)
     assert delays == [250, 1000, 4000]
     assert panel.load_state("dev/a") == "failed"
     assert "Failed to load" in panel.load_text() and "dev/a" in panel.load_text()
@@ -1543,3 +1548,110 @@ def test_a_prefetch_fill_refreshes_and_never_navigates(qapp):
     tc.playing = True
     app_mod.MainWindow._flush_prefetch_redraw(app)
     assert calls == ["refresh"]                          # playing: advance() draws
+
+
+# -- §22 I-13/I-15 phase B: the view in the spec, the left edge (2026-12-15) ----------
+# The repros: test_chart_hub_flicker.py (the load edge, the end-to-end scenario) and
+# test_chart_window_edges.py (bracketing, the parked window edge to edge).
+
+def _parked_rig(later=None, view_spec=True):
+    """A REAL ChartPanel over a 300 s / 100 Hz store (y = 1), parked on [50, 150]
+    (now = 300) — the window draw NOT delivered yet."""
+    from ferrodac.ui.panels import ChartPanel
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    t = BASE + np.arange(30_000) * 0.01
+    st.add_source("dev/a", name="dev/a")
+    st.append("dev/a", t, np.ones_like(t), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = ChartPanel()
+    panel.resize(900, 300)
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    panel.apply_config({"logy": False})
+    reads = _FakeReads()
+    resolver = Resolver([st])
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay(), later=later, view_spec=view_spec)
+    tc.park_window(BASE + 50, BASE + 150)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    return st, tc, panel, reads, resolver, cf
+
+
+def _view_of(panel):
+    (a, b), _ = panel._pi.vb.viewRange()
+    return a, b
+
+
+@pytest.mark.ui
+def test_a_parked_navigation_frames_the_window_and_draws_past_its_edges(qapp):
+    """I-15: a navigation frames the chart on EXACTLY the window (no padding) and the
+    base reaches one window width past both edges (never past now) at 3x the pixel
+    budget, so the window keeps its density, the line runs to the plot's edges and a
+    drag past them shows data at once. The parked charts' base spans are published
+    for the playback prefetcher."""
+    st, tc, panel, reads, resolver, cf = _parked_rig()
+    assert _view_of(panel) == pytest.approx((BASE + 50, BASE + 150), abs=1e-6)
+    (s, q0, q1, mp, deliver), = reads.pending
+    mp1 = max(400, int(panel.plot.width()) * 2)
+    assert (q0, q1, mp) == (BASE - 50, BASE + 250, 3 * mp1)
+    assert cf.prefetch_spans == ((BASE - 50, BASE + 250),)
+    deliver(resolver.query_display(s, q0, q1, mp, bracket=True))
+    assert _in(panel, "dev/a", 0, 49) > 0 and _in(panel, "dev/a", 151, 250) > 0
+    assert _view_of(panel) == pytest.approx((BASE + 50, BASE + 150), abs=1e-6)
+
+
+@pytest.mark.ui
+def test_a_gesture_reads_its_view_with_margins_and_grows_the_base_near_its_edge(qapp):
+    """I-13: a settled gesture's DETAIL covers the view and one view width each side
+    (never past now) at the view's pixel density; when the view comes within half a
+    view width of the span the base was asked for, the base is asked again over the
+    new spec — spliced, so what was drawn outside it stays (I-12)."""
+    st, tc, panel, reads, resolver, cf = _parked_rig()
+    _deliver_all(reads, resolver)
+    n = len(reads.pending)
+    mp1 = max(400, int(panel.plot.width()) * 2)
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)      # deep inside: no new base
+    assert [k[0] for k in reads.keys[n:]] == ["chart-zoom"]
+    assert reads.pending[-1][1:4] == (BASE + 90, BASE + 120, 3 * mp1)
+    _deliver_all(reads, resolver, since=n)
+    n = len(reads.pending)
+    cf.on_chart_zoom(panel, BASE + 200, BASE + 240)      # within w/2 of the base's end
+    assert sorted(k[0] for k in reads.keys[n:]) == ["chart-win", "chart-zoom"]
+    spans = {k[0]: p[1:3] for k, p in zip(reads.keys[n:], reads.pending[n:], strict=True)}
+    assert spans["chart-zoom"] == (BASE + 160, BASE + 280)
+    assert spans["chart-win"] == (BASE + 50, BASE + 280)
+    assert cf.prefetch_spans == ((BASE + 50, BASE + 280),)
+    _deliver_all(reads, resolver, since=n)
+    assert _in(panel, "dev/a", 0, 49) > 0                # outside the new span: kept
+    assert _in(panel, "dev/a", 251, 280) > 0
+
+
+@pytest.mark.ui
+def test_the_plot_export_draws_exactly_the_window(qapp):
+    """view_spec=False (the recording plot export): no framing, no margins, no
+    bracketing — its copies are framed by zoom_time and draw exactly the window,
+    as they always did."""
+    st, tc, panel, reads, resolver, cf = _parked_rig(view_spec=False)
+    mp1 = max(400, int(panel.plot.width()) * 2)
+    (s, q0, q1, mp, deliver), = reads.pending
+    assert (q0, q1, mp) == (BASE + 50, BASE + 150, mp1)
+    assert panel._pi.vb.autoRangeEnabled()[0]            # not framed: X autoranges
+    deliver(resolver.query_display(s, q0, q1, mp))
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)
+    assert reads.pending[-1][1:4] == (BASE + 100, BASE + 110, mp1)
+    assert cf.prefetch_spans == ((BASE + 50, BASE + 150),)
+
+
+def test_an_owned_bracketed_read_keeps_its_one_sample_past_the_window():
+    """I-15: the defensive clip to the request's t1 keeps the ONE sample (envelope
+    bucket) a bracketed read added past it; an un-owned read (under a live tail)
+    still stops at t1."""
+    from ferrodac.ui.chartfeed import _clip
+    x = np.array([9.0, 10.0, 12.0, 12.0, 15.0, np.nan, 18.0])
+    y = np.arange(7.0)
+    cx, _ = _clip((x, y), 11.0, bracket=True)
+    assert list(cx[np.isfinite(cx)]) == [9.0, 10.0, 12.0, 12.0]
+    cx, _ = _clip((x, y), 11.0)
+    assert list(cx[np.isfinite(cx)]) == [9.0, 10.0]

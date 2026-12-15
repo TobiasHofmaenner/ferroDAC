@@ -380,6 +380,26 @@ def test_a_long_drag_re_queries_as_it_goes_not_only_at_release(qapp):
     assert not p._zoom_timer.isActive() and not p._zoom_more
 
 
+def test_frame_window_frames_x_exactly_and_is_not_a_gesture(qapp):
+    """DESIGN §22 I-15: a navigation / bookmark / jump frames the chart on EXACTLY the
+    window — no padding, Y keeps autoranging — without a zoom re-query or an X-link
+    broadcast; a later Y-only gesture reads as X-unchanged."""
+    p = _chart(qapp)
+    p.add_source("g/p", _src("P", "mbar"))
+    p.feed([types.SimpleNamespace(key="g/p", value=1.0 + i, status=0, t=1000.0 + i)
+            for i in range(100)])
+    zoomed, linked = [], []
+    p.on_zoom = lambda t0, t1: zoomed.append((t0, t1))
+    p.on_x_range = lambda t0, t1: linked.append((t0, t1))
+    p.frame_window(1010.0, 1050.0)
+    (x0, x1), _ = p._pi.vb.viewRange()
+    assert (x0, x1) == pytest.approx((1010.0, 1050.0), abs=1e-6)
+    assert p._pi.vb.autoRangeEnabled()[1]             # Y still autoranges
+    p._pi.vb.sigRangeChangedManually.emit([False, True])   # a Y-only gesture
+    p._fire_zoom()
+    assert zoomed == [] and linked == []
+
+
 def test_band_uses_inline_sigma_from_reading(qapp):
     """A processor output that CREATES uncertainty carries σ inline on the Reading; the
     chart draws the band from it — no provider needed (that's the gas-fit path)."""

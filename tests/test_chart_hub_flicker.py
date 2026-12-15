@@ -270,11 +270,12 @@ class _FrameReads:
                             ("query", series, t0, t1, max_points))
 
     def query_display(self, series, t0, t1, max_points=2000, *, key=None,
-                      on_result=None, on_error=None):
+                      on_result=None, on_error=None, bracket=False):
         """The chart display read (ReadService.query_display → Resolver.query_display,
-        DESIGN §22 I-14): logged as a "query" like the plain read."""
+        DESIGN §22 I-14/I-15): logged as a "query" like the plain read."""
         return self._submit(
-            lambda: self.resolver.query_display(series, t0, t1, max_points),
+            lambda: self.resolver.query_display(series, t0, t1, max_points,
+                                                bracket=bracket),
             key or ("query_display", series), on_result, on_error,
             ("query", series, t0, t1, max_points))
 
@@ -653,7 +654,8 @@ R_LOAD_EDGE = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_LOAD_EDGE)
+# Was a strict xfail (R_LOAD_EDGE); fixed: a navigation frames the chart on exactly
+# the window and its base reaches past both edges (§22 I-15).
 def test_timeline_load_draws_the_curve_to_the_left_edge(rig):
     r = rig()
     r.frame(5)

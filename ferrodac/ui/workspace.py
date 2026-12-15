@@ -867,13 +867,19 @@ class Dashboard(QObject):
 
     def zoom_to(self, t0: float, t1: float) -> None:
         """Frame every panel on the time window [t0,t1] (Zoom-to-recording /
-        jump-to-tag). Each panel maps it to its OWN time axis — a chart sets X, a
-        waterfall sets Y (its X is m/z) — so we dispatch through zoom_time rather
-        than blindly setting X (which jammed epoch time onto the waterfall's m/z)."""
+        jump-to-tag / a bookmark / a campaign landing). Each panel maps it to its OWN
+        time axis — a chart sets X, a waterfall sets Y (its X is m/z) — so we dispatch
+        through zoom_time rather than blindly setting X (which jammed epoch time onto
+        the waterfall's m/z). A chart frames the window EXACTLY (frame_window, no
+        padding: the line reaches the plot's edges, DESIGN §22 I-15)."""
         if t1 <= t0:
             t1 = t0 + 1.0
         for p in self._panels.values():
-            p.zoom_time(t0, t1)
+            frame = getattr(p, "frame_window", None)
+            if frame is not None:
+                frame(t0, t1)
+            else:
+                p.zoom_time(t0, t1)
 
     def export_sources(self) -> dict:
         """ALL data-bearing sources (scalar + trace), routed or not — live,
