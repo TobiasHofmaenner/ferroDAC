@@ -1690,7 +1690,7 @@ def test_undo_after_a_doc_switch_cannot_bring_the_old_doc_back(qapp, tmp_path):
 def test_a_save_lands_only_in_a_doc_the_view_showed(qapp, tmp_path, caplog):
     """A save names its doc: the open one is written; one this view showed before
     is written to ITS file (a late final save); any other key is refused, logged,
-    and writes nothing."""
+    and writes nothing; no key (nothing was open) writes nothing either."""
     import logging
 
     from ferrodac.ui.docs import DocView
@@ -1712,7 +1712,7 @@ def test_a_save_lands_only_in_a_doc_the_view_showed(qapp, tmp_path, caplog):
         assert a.read_text(encoding="utf-8") == "A2\n"
         assert c.read_text(encoding="utf-8") == "C\n"
         assert dv.path == str(b) and dv._title.text() == "b.md"
-        assert sum("save refused" in r.getMessage() for r in caplog.records) == 2
+        assert sum("save refused" in r.getMessage() for r in caplog.records) == 1
     finally:
         dv.deleteLater()
 

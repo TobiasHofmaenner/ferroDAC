@@ -517,12 +517,13 @@ class DocView(QWidget):
         ``_write``. A doc this view showed before → that doc's OWN file: the final
         text of a session the switch ended, or edits from the autosave debounce,
         which reach Qt after ``open`` moved on. Any other key is refused (logged),
-        so editor text never lands in a file the editor did not hold."""
+        so editor text never lands in a file the editor did not hold; no key (the
+        editor held no document: nothing was open) is dropped, as before."""
         if self._path and key == self._path:
             self._write(text)
         elif key and key in self._shown:
             self._write(text, path=key)
-        else:
+        elif key:
             log.warning("document save refused: %r is not a document this view "
                         "showed", key)
 
