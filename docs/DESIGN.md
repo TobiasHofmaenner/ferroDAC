@@ -3887,7 +3887,7 @@ Missing for a system operation:
 | G9 | **Silent paths**: `manager.write` to an inactive device returns None (`manager.py:756-758`); a remote write while disconnected returns silently (`ui/workspace.py:2061-2064`); a local-API `sink.set` to a remote sink returns ok before any Ack (`ui/appcontrol.py:1006-1020`); remote failures show 8 s on the status line | P7 |
 | G10 | **`latest()` depends on the GUI thread**: it updates only when the GUI QTimer drains the bus (`core/engine.py:103-118`, `core/bus.py:216-236`) | — |
 | G11 | **Hardware for the vent example**: the Edwards nEXT driver is read-only by construction (`devices/edwards_next.py:39-41`); Shelly relays are skipped (`devices/shelly_cloud.py:158-160`); valves are reachable only through LSC firmware sinks or a Python device | — |
-| G12 | **Prompt authority and typing**: every prompt is mirrored to the hub and any hub viewer or local-API connector may answer it, first responder wins; hub answers skip the kind check; a response with no value, or a trigger, arrives as True; the LSC maps any truthy answer to "yes". LSC firmware confirms are exposed today | `ui/app.py:1680-1686, 1773-1777`; `ui/appcontrol.py:30-51` (`_coerce_answer`, local API only), `:1720-1735`; `net/agent.py:396-402`; `devices/lsc.py:1081-1082` |
+| G12 | **Prompt authority and typing**: every prompt is mirrored to the hub and any hub viewer or local-API connector may answer it, first responder wins; hub answers skip the kind check; a response with no value, or a trigger, arrives as True; the LSC maps any truthy answer to "yes". LSC firmware confirms are exposed today | `ui/app.py:1680-1686, 1773-1777`; `ui/appcontrol.py:30-51` (`_coerce_answer`, local API only; replaced in 1.4.1 by `core/interaction.py` `coerce_answer` for every surface, so the typing half of G12 is closed — who may answer stays open), `:1720-1735`; `net/agent.py:396-402`; `devices/lsc.py:1081-1082` |
 
 **Verdict.** Build a bench-local, Qt-free operation runner on the sound lane layer, with
 leases, typed outcomes, readback confirmation, live guards, a safe state, a journal and
@@ -4569,6 +4569,27 @@ it, so a regression in one never forces rolling back the other. The alternative,
 before R1, brings history and per-field merge for tags sooner, at the cost of a hub
 redeploy before the bug fixes.
 
+**R0 status (2026-12-15, shipped on main for 1.4.1).** Items 1-9 in #53
+(`fix/silent-failures`, with MinGit 2.56.1.windows.2 bundled and the frozen self-check
+requiring it). Item 12 in #56: a per-machine `hub_cache/<id>.applied` note (version,
+arrival, the record exactly as received); a record at or below it is skipped when
+`record_news` finds nothing new and its `git_remote` is the same; a same-version
+non-empty `git_remote` is taken alone; layouts that changed here are never deleted
+(a keep wins over a delete); `project.json` is re-read after a pull. Items 10, 13 and 15
+plus the commit trailers (`ferroDAC-Version:`, `Bench: ferrodac@<host>`) in #57: the F1
+backup is a local tag `ferrodac-pre-1.4.1-<stamp>` and a verified bundle in
+`<data root>/pre-1.4.1/`, its watermark in `.git/ferrodac/backup.json` (an unreadable one is
+set aside as `backup.json.corrupt-<stamp>`, never overwritten); the attributes block is
+exactly the lines `# ferrodac begin` / `# ferrodac end`. Item 14 in #59: one check,
+`core/interaction.py` `coerce_answer`, inside `PendingInteractions.respond`; a refused hub
+answer closes the prompt with `refused: <reason>` and re-asks it under a new hub id
+(`HubAgent.reissue_prompt`, paced by `ui/interactions.py` `HubReasks`, one per second);
+the LSC takes only `True` as yes. Forward-compat guards in #58 (`core/reserved.py`: the
+Lab id and SYSTEM tags of kind `campaign-event`). Item 11 (command-plane silent paths)
+moved to the control plane list (C1), at the bottom of the priorities (user,
+2026-12-15). The release split that follows R0 is in the plan of 2026-12-15 (Release 1
+without a hub redeploy, Release 2 with one).
+
 **R0 content** (client only, no format change). The branches `fix/sync-visibility`
 (7 commits), `fix/record-acks` (6) and `fix/offline-hub-docs` (3) are in progress
 (VERIFIED 2026-12-15). They already let a record arrival nudge only the open project
@@ -4703,7 +4724,7 @@ No proto change and no hub image redeploy is needed for R0, R1a, R1b, R3 and R4.
 | A-13 | Typed files gain the reserved `_conflicts` and `format` keys and are written by one canonical writer; document and byte conflicts become committed sibling files | storage format (tracked files) | R1a | keep-ours and abort (today) |
 | A-14 | The layout split: shared `layouts/*.json` v2; `working.json` v2 `machine.layouts`; a bound shared layout offered per project; unique panel ids. Behaviour change: a colleague's layout no longer adopts their devices or window geometry | storage format | R1b | keep one session dict in shared layouts (devices and window travel; the ping-pong stays) |
 | A-15 | Lab formats (`format` as the version key everywhere, ISO-8601 UTC times, one `retired` flag; `FORMAT.md` in every repo): `lab.json`; `spec.json` incl. the default uncertainty model; `unit.json`, `journal.md`, immutable `certificates/`; `campaign.json`; `system.json`, `bindings.json`, `operations/*.json` | storage format | R1b-R4 | definitions stay in code and per-machine files |
-| A-16 | Per clone, never tracked: `.git/info/attributes`; `.git/ferrodac/{sync.json, docs.json, conflicts.json, backup/}` (the record version moves out of `project.json`); per machine `hub_index.json` | storage format (untracked) | R1a | per-command `-c core.attributesFile` for the attributes (Q-F1) |
+| A-16 | Per clone, never tracked: `.git/info/attributes`; `.git/ferrodac/{sync.json, docs.json, conflicts.json, backup/, backup.json}` (`backup.json` = the 1.4.1 F1 watermark, never deleted; unreadable copies kept as `backup.json.corrupt-<stamp>`) (the record version moves out of `project.json`); per machine `hub_index.json` | storage format (untracked) | R1a | per-command `-c core.attributesFile` for the attributes (Q-F1) |
 | A-17 | Git becomes mandatory for shared content; MinGit bundled in the Windows build (tens of MB, GPLv2 notice); Gitea mandatory and backed up, since it holds the Lab and the targets of the store's certificate references | dependency / deployment | R0-R1a | git optional, shared content silently unsynced (today) |
 | A-18 | A new typed file `source_wiring.json` (wiring notes, decision D), separate because 1.4 rewrites `source_names.json` | storage format (additive) | R1b | wiring only as notes inside systems |
 | A-19 | Identity concepts (instrument type/unit, acquisition channel, track, the time-interval binding table) and the reserved `track:` series namespace that layouts, exports, replay and procedure sinks may reference | data model (client-only) | R3 | none needed; flagged because layouts and exports start carrying a new kind of key |
