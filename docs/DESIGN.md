@@ -2392,10 +2392,11 @@ two-plane chosen; measured foundations show no ceiling justifying a rethink):
   streaming plane (lossless, ordered, off-GUI — §21). Nothing display-shaped
   subscribes to a bus for its *content*.
 - **I-6 Display pulls.** A chart's curve content is a **pure function of
-  (tiers, window, budget)**. One owner per dashboard (the ChartFeed) is the ONLY
-  writer of curve buffers; it reconciles on any (mode, window, sources) change via
-  `resolver.query` + gap-split. Park, zoom, route-add, scrub, grow-back are the
-  same code path: "spec changed → reconcile".
+  (tiers, window, view, budget)** — the view (the chart's last settled pan/zoom)
+  joined the spec on 2026-12-15 (I-13). One owner per dashboard (the ChartFeed) is
+  the ONLY writer of curve buffers; it reconciles on any (mode, window, sources)
+  change via `resolver.query` + gap-split. Park, zoom, route-add, scrub, grow-back
+  are the same code path: "spec changed → reconcile".
 - **I-7 Live is a query continuation.** Mode LIVE appends the engine tail through
   the same owner — an *optimization* of "the query result grew", never a second
   authority over the buffer.
@@ -2409,6 +2410,41 @@ two-plane chosen; measured foundations show no ceiling justifying a rethink):
   (write-boundary filtering: non-finite is never data; all-NaN bucket = break),
   budget allocation (proportional by overlap), and bucket timing live in ONE shared
   module used by the store pyramid, the RAM tier, and the buffer decimator.
+- **I-11 Async delivery** (chartfeed.py module docstring, ui-charts-4): a curve
+  result that lands after its submit is applied only if it is still current, an
+  un-owned result never overwrites samples newer than its own last sample, and an
+  owned one requires the key to still be query-owned. Its rule (1), "the newest
+  request per (panel, key) wins", is REPLACED by I-13.
+
+Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
+
+- **I-12 Never less.** A curve never shows less than it showed for the same time
+  range while a refinement of that range is pending, failed, or coarser. Every
+  result is SPLICED over its own span (`ChartPanel.set_window_curve(span=, keep=)`),
+  never over the whole curve — only a navigation's window draw (onto a buffer
+  `clear_history` just emptied, or the pause redraw) and a new route's first draw
+  replace a curve whole. A coarse window result never
+  overwrites the span of a finer detail drawn since the navigation, and no result
+  overwrites a span its own read failed to serve.
+- **I-13 The view is in the display spec; supersession is range-aware.** ChartFeed
+  holds each chart's wanted view (the last settled pan/zoom). A curve has two
+  request slots, BASE (the window envelope: navigation, route backfill, fill
+  refresh, retries) and DETAIL (the wanted view), with separate request tags and
+  ReadService keys, so a request supersedes only its own slot — a coarse base can
+  never cancel or overwrite a finer detail. Results are dropped only when a
+  navigation (a forced or mode-changing reconcile) started a new generation, the
+  key left the owned set, or a newer request of the same slot is in flight. A
+  prefetch fill is NOT navigation: `ChartFeed.refresh()` re-requests only curves
+  whose window draw is missing, empty or failed, and leaves drawn curves alone.
+- **I-14 Failure is not data.** The chart display reads through the opt-in
+  `Resolver.query_display` → `(x, y, failed)` (the hub tier's `coverage_known` /
+  `query_strict` raise where `coverage` / `query` answer empty): a span a failing
+  tier could not serve keeps what the curve showed there, the read is retried with
+  bounded backoff (0.25 s, 1 s, 4 s) from the current spec, and then the curve is
+  marked "failed to load" (a label over the plot; the drawing is still kept). Every
+  other caller of `Resolver.query` / `HubReadTier.query` / `coverage` (exports,
+  analysis, procedures, the Timeline preview) keeps the old contract: a failed tier
+  reads as no data. A visible loading band over pending spans is phase B.
 
 ### 22.2 Migration (strangler order; each step ships green)
 
@@ -2443,3 +2479,32 @@ two-plane chosen; measured foundations show no ceiling justifying a rethink):
 §22.2 is COMPLETE (all six steps landed 2026-07-09). The §22.1 invariants are now
 structural: hold them in review, and grow the transition matrix with every new
 display feature.
+
+### 22.3 Reopened 2026-12-15 — the hub-load flicker (v1.4.0 field report)
+
+Report: after loading a past window from the hub through the Timeline, dragging and
+wheel-zooming a chart made WHOLE lines vanish and reappear (read as data loss), and
+data before the window did not reach the plot's left edge. Not a 1.4 regression:
+the view was never part of the I-6 spec, so the zoom re-query was a second writer
+with its own window, arbitrated against the window draw by I-11 (1); on 2026-07-13
+every prefetch fill was wired to `reconcile(force=True)` (a third, hub-timed
+writer of the same slot), and hub-only curves joined the owned + zoom path in
+v1.2.1 (5a44748). Root causes: the zoom result replaced the whole curve with the
+visible sub-window; each fill redrew every chart over `tc.window` in the zoom's
+request slot (detail coarsened, data outside the window dropped, zooms in flight
+cancelled); a failed or timed-out hub Query, or a GetCoverage that failed with
+nothing known, read as "no data" and erased the curve.
+
+Phase A (landed, I-12/I-13/I-14): the splice write, the base/detail slots, the
+fill `refresh()`, and the display read with retries and the "failed to load"
+label. Repros: tests/test_chart_hub_flicker.py, test_chart_flicker_writepaths.py,
+test_chart_window_edges.py (strict xfails until fixed), invariants pinned in
+tests/test_chartfeed.py and tests/test_display_read.py.
+
+Still open (strict xfails mark them): the left edge — the parked view framing the
+Timeline window exactly (zoom_time and autorange pad it), a base span wider than
+the view so a drag past the window edge stays drawn, and **I-15 bracketed edges**
+(each tier returns the sample at-or-before t0 and at-or-after t1 within one
+coverage interval, opt-in for the display read, older hubs widened client-side)
+— phase B; the LIVE trim moving into ChartFeed, re-querying only linked charts,
+and absolute-time bucket anchoring — phase C.

@@ -12,17 +12,41 @@ Collaborators are injected as zero-arg accessors because they are created in
 stages during app startup and are None in degraded modes (no durable store,
 headless); accessors also keep ChartFeed constructible in Qt-free tests.
 
-I-11 — the asynchronous curve-result delivery invariant. A window/zoom query result
-that lands after its submit (ReadService → GUI thread) is applied only if:
+I-13 — the asynchronous curve-result delivery invariant (DESIGN §22; it replaced
+I-11 (1) "newest request wins" on 2026-12-15, after the v1.4.0 hub-load flicker).
+Each curve has TWO request slots: BASE (the window envelope: a navigation's draw, a
+route backfill, a prefetch-fill refresh, their retries) and DETAIL (the chart's
+wanted view, the last settled pan/zoom, which ChartFeed holds per chart). A
+window/zoom query result that lands after its submit (ReadService → GUI thread) is
+applied only if:
 
-1. it is the NEWEST request issued for that (panel, key) — checked on the GUI thread
-   at delivery (`_seq`/`_win_req`), not only on the read worker;
-2. an UN-OWNED result (LIVE reset, PLAYING backdrop, LIVE/PLAYING route backfill)
-   never overwrites samples newer than its own last sample: buffered samples past
-   the envelope's end (the live tail, or advance() slices that landed while it was in
-   flight) are kept — `set_window_curve(..., keep_newer=True)`; and
-3. an OWNED (PARKED) result additionally requires the key to still be query-owned,
-   and replaces the whole curve (the feed is gated off for owned keys).
+1. it is the NEWEST request issued in ITS slot for that (panel, key) — checked on the
+   GUI thread at delivery (`_seq`/`_win_req`), not only on the read worker. A request
+   supersedes only its own slot (the ReadService key is per slot too), so a coarse
+   base never cancels a finer detail; a navigation (a reconcile that is forced or
+   changes the mode) starts a new generation and drops every detail in flight;
+2. an UN-OWNED result (LIVE reset, PLAYING backdrop, LIVE/PLAYING route backfill,
+   LIVE zoom) never overwrites samples newer than its own last sample: buffered
+   samples past the envelope's end (the live tail, or advance() slices that landed
+   while it was in flight) are kept — `set_window_curve(..., keep_newer=True)`; and
+3. an OWNED (PARKED) result additionally requires the key to still be query-owned
+   (the feed is gated off for owned keys).
+
+I-12 — "never less". A result is SPLICED over its own span (`set_window_curve(...,
+span=, keep=)`), never over the whole curve, so a zoom or pan never removes what the
+chart drew outside the new view. Only a navigation's base draw (onto a buffer
+clear_history just emptied, or the pause redraw) and a new route's first draw
+replace the whole curve. A base result never overwrites the span of a detail drawn
+in this generation, and no result overwrites a span its own read failed to serve.
+
+I-14 — failure is not data. The display read is Resolver.query_display (through
+ReadService.query_display): a span a failing tier could not serve (a hub Query error,
+a hub coverage not known) keeps what the curve showed there, and the read is retried
+with backoff (`later`, the app's QTimer.singleShot) from the CURRENT spec — the
+window for a base, the wanted view for a detail. After the last retry the curve is
+marked "failed to load" (ChartPanel.set_load_state), its drawing still kept. A
+prefetch fill is not navigation: `refresh()` re-requests only curves whose base draw
+is not complete (never drawn, empty, failed) and leaves drawn curves alone.
 
 Every envelope is clipped to its request's t1 before it is handed over.
 
@@ -31,9 +55,10 @@ whose last reference went with them would be finalised on that worker thread (it
 Qt objects destroyed off the GUI thread, which crashes Qt later). A panel gone
 before delivery is simply not drawn.
 
-`draws_pending()` counts the window/zoom draws still in flight (one per (panel, key),
-closed by the current result or by a failed read), so a caller that must see the
-charts complete — the recording plot export — can wait for them.
+`draws_pending()` counts the window/zoom draws still in flight (one per (panel, key,
+slot), closed by the current result or by a failed read) and the retries scheduled,
+so a caller that must see the charts complete — the recording plot export — can wait
+for them.
 """
 
 from __future__ import annotations
@@ -57,7 +82,7 @@ log = logging.getLogger("ferrodac")
 
 
 def _clip(res, t1):
-    """The query envelope up to the request's t1 (defensive: I-11 (2) keeps the
+    """The query envelope up to the request's t1 (defensive: I-13 (2) keeps the
     buffered samples past the envelope's last x, so that edge must not overshoot)."""
     x = np.asarray(res[0], dtype="f8")
     y = np.asarray(res[1], dtype="f8")
@@ -381,7 +406,7 @@ class ChartFeed:
                 # collapse halved every spike, so the identical data showed a
                 # different amplitude depending on which path drew it. Ownership
                 # follows the mode, exactly like reconcile: PARKED → the query owns
-                # the new curve (feed skips it); LIVE/PLAYING → un-owned (I-11 (2)):
+                # the new curve (feed skips it); LIVE/PLAYING → un-owned (I-13 (2)):
                 # samples already buffered past the envelope's end are kept, and the
                 # tail / play slices append on top. A DERIVED key (processor output,
                 # never stored) stays on the feed path even PARKED — the synchronous
@@ -433,7 +458,7 @@ class ChartFeed:
                    the grow tail dragged back), draw the window's historic envelope
                    UN-OWNED so feed() keeps appending the live tail on top (the
                    feed monotonicity guard drops the overlap; a tail that landed
-                   while the query was in flight is kept — I-11 (2)).
+                   while the query was in flight is kept — I-13 (2)).
         - PARKED:  the query owns each STORED SCALAR curve (derived / trace /
                    unrecorded keys stay on the feed path): assign ownership, then
                    draw pixel-budgeted envelopes.
@@ -496,7 +521,7 @@ class ChartFeed:
                 # guard drops the overlap) — owned would make the feed skip it and the
                 # curve would scroll out of view as the window slides forward. The
                 # envelope lands async: what was appended meanwhile past its last
-                # sample survives the draw (I-11 (2)).
+                # sample survives the draw (I-13 (2)).
                 self._draw_windows(tc, owned=False)
 
     def _new_generation(self) -> None:
@@ -746,13 +771,12 @@ class ChartFeed:
         re-request the window draw only of curves whose base draw is not complete in
         this generation — never drawn (a hub-only key the last navigation could not
         see), drawn empty, or failed (a terminal failure is re-armed: the hub answers
-        again) — spliced over the window. A drawn curve is left
-        alone: the fill holds the data it already shows, at the same density.
-        Redrawing every curve over tc.window on each fill (the old
-        reconcile(force=True)) replaced zoom detail with the coarse window envelope,
-        dropped what a pan had drawn outside the window and cancelled zoom re-queries
-        in flight — the pops of the v1.4.0 report, timed by the hub. PLAYING:
-        nothing (advance() draws the head area)."""
+        again) — spliced over the window. A drawn curve is left alone: the fill holds
+        the data it already shows, at the same density. Redrawing every curve over
+        tc.window on each fill (the old reconcile(force=True)) replaced zoom detail
+        with the coarse window envelope, dropped what a pan had drawn outside the
+        window and cancelled zoom re-queries in flight — the pops of the v1.4.0
+        report, timed by the hub. PLAYING: nothing (advance() draws the head area)."""
         tc, resolver, replay = self._tc(), self._resolver(), self._replay()
         if tc is None or resolver is None or replay is None or self._reads() is None:
             return

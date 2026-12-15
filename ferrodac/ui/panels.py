@@ -1667,7 +1667,7 @@ class ChartPanel(Panel):
         owns its stored curves (feed skips them): the envelope replaces the WHOLE curve
         (``keep_newer=False``). An UN-OWNED envelope (LIVE reset, PLAYING backdrop,
         LIVE/PLAYING backfill) is drawn with the key simply NOT in the owned set and
-        ``keep_newer=True`` (chartfeed I-11 (2)): it replaces only the buffered samples up
+        ``keep_newer=True`` (chartfeed I-13 (2)): it replaces only the buffered samples up
         to its own last time and keeps the newer ones — the live tail or advance() slices
         that landed while the query was in flight — then feed() keeps appending, its
         monotonicity guard dropping the redundant older re-stream (≤ the curve's last time).
