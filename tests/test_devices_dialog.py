@@ -4,10 +4,12 @@ dialog? it really clutters everything, they should be hidden by default" and "th
 view is split into 3 parts, own, active and external; the UI should allow moving
 the boundary to show more or less of one category").
 
-Every bench ships the fake_* devices and every client advertises its own over the
+Every bench ships the fake_* devices and every client advertised its own over the
 hub, so "Available" and "Available on other clients" filled up with Sim Gauge Ctrl
 copies. They are hidden unless the toggle (off by default, remembered per machine)
-is on; an ACTIVE simulated device always shows, badged SIM. The three sections sit
+is on; an ACTIVE simulated device always shows, badged SIM. A bench no longer
+offers its available sims to other clients at all (one it added is active and is
+still shared); 1.4 benches still do, which the toggle covers. The three sections sit
 in a vertical splitter whose proportions are remembered per machine and restored
 at any window height."""
 
@@ -194,7 +196,7 @@ def test_simulated_devices_hidden_by_default_and_shown_when_toggled(devices_sett
 
 
 def test_other_clients_section_hidden_while_only_hidden_sims_remain(devices_settings):
-    """Every bench advertises its sims, so with the toggle off another client that
+    """A 1.4 bench still advertises its sims, so with the toggle off a client that
     offers only those would leave an empty section: it goes away (as with no other
     client at all) and comes back when the toggle lists them."""
     from ferrodac.ui.docks import DevicesPanel
@@ -382,3 +384,52 @@ def test_unreadable_saved_proportions_fall_back_to_the_default(qapp, devices_set
         assert load_split_ratios() == [0.25, 0.5, 0.25], bad
     devices_settings().setValue(SPLIT_KEY, "[2, 1, 1]")
     assert load_split_ratios() == pytest.approx([0.5, 0.25, 0.25])
+
+
+def test_a_bench_does_not_offer_its_simulated_devices_to_other_clients():
+    """Every bench ships the same sims: offering them to other clients only
+    cluttered everyone's Devices window. Available sims stay off the hub; a sim
+    this bench ADDED is active and is still published, and a remote add of an
+    unoffered sim is refused like any device not on offer."""
+    from ferrodac.core.device import DeviceDescriptor, Interface, Status
+    from ferrodac.ui.hubclient import HubController
+
+    sim = DeviceDescriptor(instance_id="sim:gauge:1", driver="fake_gauge",
+                           name="Sim Gauge", interface=Interface(kind="sim"),
+                           status=Status.DISCOVERED)
+    real = DeviceDescriptor(instance_id="serial:COM6", driver="lsc", name="LSC",
+                            interface=Interface(kind="serial"),
+                            status=Status.DISCOVERED)
+    running_sim = DeviceDescriptor(instance_id="sim:psu:1", driver="fake_psu",
+                                   name="Sim PSU", interface=Interface(kind="sim"),
+                                   status=Status.CONNECTED)
+
+    class _Mgr:
+        def available_descriptors(self):
+            return [sim, real]
+
+        def active_descriptors(self):
+            return [running_sim]
+
+        def is_active(self, iid):
+            return iid == running_sim.instance_id
+
+    class _Agent:
+        def __init__(self):
+            self.calls = []
+
+        def set_devices(self, active, available=()):
+            self.calls.append((list(active), list(available)))
+
+    hc = HubController(None, None, None)
+    hc.manager = _Mgr()
+    hc._agent = _Agent()
+    hc._advertise_now()
+    active, available = hc._agent.calls[-1]
+    assert [d.instance_id for d in available] == ["serial:COM6"]
+    assert [d.instance_id for d in active] == ["sim:psu:1"]       # added: still shared
+    ok, detail = hc._on_agent_add_device("sim:gauge:1")
+    assert not ok and detail == "no such available device"
+    hc.set_share_devices(False)
+    hc._advertise_now()
+    assert hc._agent.calls[-1][1] == []

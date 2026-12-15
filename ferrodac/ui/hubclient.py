@@ -787,8 +787,17 @@ class HubController(QObject):
     def _advertise_now(self) -> None:
         if self._agent is None:                # disconnected while the push was pending
             return
-        avail = self.manager.available_descriptors() if self._share_devices else []
+        avail = self._shared_available() if self._share_devices else []
         self._agent.set_devices(self.manager.active_descriptors(), available=avail)
+
+    def _shared_available(self) -> list:
+        """The AVAILABLE devices other clients are offered: every one this bench
+        found, except the simulated ones (``core.device.is_simulated``) — every bench
+        ships those, so advertising them only cluttered everyone's Devices window. A
+        sim this bench ADDED is active and still published (``active_descriptors``),
+        so others see and use what it really runs."""
+        from ..core.device import is_simulated
+        return [d for d in self.manager.available_descriptors() if not is_simulated(d)]
 
     # -- remote device addition (opt-out advertise + add another client's device) --
     @property
@@ -830,7 +839,7 @@ class HubController(QObject):
         """Another client asked us to onboard one of OUR available devices → marshal
         the add to the GUI thread (manager.add mutates + spawns threads). The Ack is
         'accepted'; the device re-announces as active once onboarded (the readback)."""
-        avail = {d.instance_id for d in self.manager.available_descriptors()}
+        avail = {d.instance_id for d in self._shared_available()}   # what we offer
         if instance_id not in avail:
             if self.manager.is_active(instance_id):
                 return True, "already added"
