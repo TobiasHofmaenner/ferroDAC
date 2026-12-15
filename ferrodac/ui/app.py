@@ -46,7 +46,8 @@ from .interactions import PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
 from .panels import PANEL_TYPES
 from .tasks import run_task
-from .workspace import DOCK_EDITABLE, Dashboard, WorkspaceArea, redock_floating
+from .workspace import (DOCK_EDITABLE, Dashboard, WorkspaceArea, mouse_is_up,
+                        note_redocked, redock_batch, redock_floating)
 # View widgets/dialogs live in docks.py; re-exported here so the shell
 # (and existing imports/tests) can reach them unchanged.
 from .docks import (   # noqa: F401,E501
@@ -660,6 +661,9 @@ class MainWindow(QMainWindow):
         self.edit_action.toggled.connect(self.dashboard.set_edit_mode)
         self.edit_action.toggled.connect(self._lock_chrome)
         self._lock_chrome(False)                    # Player/Log start locked too
+        # every toggle also docks again a dock a lost drag left floating (next turn)
+        self.edit_action.toggled.connect(
+            lambda _on: QTimer.singleShot(0, self, self._redock_strays))
         # Full-screen workspace: only the panels, on the whole screen (F11; Esc leaves) —
         # the dashboard on the lab monitor. The shortcuts live on the WINDOW (addAction),
         # so they work while the menu bar and toolbar are hidden; Ctrl+E keeps the
@@ -1061,12 +1065,21 @@ class MainWindow(QMainWindow):
         content intact (redock_floating). Every restore of the window goes through
         here: the session at startup, a named layout, leaving full screen."""
         ok = super().restoreState(state, version or 0)
-        fixed = redock_floating(self, self._dock_home)
-        if fixed:
-            logging.getLogger("ferrodac").info(
-                "re-docked %d floating window dock(s) on restore (docks no longer "
-                "float): %s", len(fixed), ", ".join(sorted(fixed)))
+        note_redocked(redock_floating(self, self._dock_home), "on restore")
         return ok
+
+    def _redock_strays(self, occasion: str = "after Edit layout toggled") -> None:
+        """Safety net outside a restore: dock again every dock a drag that lost its
+        mouse grab (Alt+Tab mid-drag) left floating, the main window's own and every
+        panel's (Dashboard.redock_strays), logged as one line. Runs a turn after each
+        Edit layout toggle, as full screen is entered (before the stash is taken) and
+        as it is left. Never while a mouse button is down, so a drag in progress is
+        not cut short."""
+        if not mouse_is_up():
+            return
+        with redock_batch(occasion):
+            note_redocked(redock_floating(self, self._dock_home), occasion)
+            note_redocked(self.dashboard.redock_strays(), occasion)
 
     # -- full-screen workspace -----------------------------------------------
     def _set_fullscreen(self, on: bool) -> None:
@@ -1081,6 +1094,7 @@ class MainWindow(QMainWindow):
         if on == (self._fullscreen is not None):
             return
         if on:
+            self._redock_strays("entering full screen")   # before the stash is taken
             self._fullscreen = {"state": self.saveState(), "geometry": self.saveGeometry(),
                                 "maximized": self.isMaximized()}
             for dock in self._outer_docks():
@@ -1103,9 +1117,11 @@ class MainWindow(QMainWindow):
                 self.showMaximized()
             else:
                 self.showNormal()
-            state = stash.get("state")
-            if state is not None:
-                self.restoreState(state)               # the docks come back as they were
+            with redock_batch("leaving full screen"):
+                state = stash.get("state")
+                if state is not None:
+                    self.restoreState(state)           # the docks come back as they were
+                self._redock_strays("leaving full screen")
         if self.fullscreen_action.isChecked() != on:
             self.fullscreen_action.setChecked(on)      # a direct call keeps the menu in step
 
@@ -4493,27 +4509,31 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Could not open layout: {exc}", 5000)
             return [f"could not open {os.path.basename(path)}: {exc}"]
         log = logging.getLogger("ferrodac")
-        # rebuild the model first (so docks exist), then restore Qt state
-        problems = self._import_layout_contained(data.get("layout", {}), path)
-        try:
-            self.manager.request_devices(data.get("devices", []))
-        except Exception as exc:                    # noqa: BLE001
-            log.error("saved devices could not be requested", exc_info=True)
-            problems.append(f"saved devices could not be requested: {exc}")
-        try:
-            dock = data.get("dock", {})
-            if dock.get("workspace"):               # the panel ARRANGEMENT — always restore it
-                self.workspace.restoreState(
-                    QByteArray.fromBase64(dock["workspace"].encode()))
-            # the main-window chrome (geometry + outer dock layout) only on a full/startup
-            # restore; a mid-session project switch keeps the window put (geometry=False).
-            if geometry and dock.get("geometry"):
-                self.restoreGeometry(QByteArray.fromBase64(dock["geometry"].encode()))
-            if geometry and dock.get("window"):
-                self.restoreState(QByteArray.fromBase64(dock["window"].encode()))
-        except Exception as exc:                    # noqa: BLE001
-            log.error("window arrangement could not be restored", exc_info=True)
-            problems.append(f"window arrangement could not be restored: {exc}")
+        # docks a legacy state left floating (group boxes', workspace's, window's) are
+        # docked again by each restoreState; one log line for the whole load
+        with redock_batch(f"loading {os.path.basename(path)}"):
+            # rebuild the model first (so docks exist), then restore Qt state
+            problems = self._import_layout_contained(data.get("layout", {}), path)
+            try:
+                self.manager.request_devices(data.get("devices", []))
+            except Exception as exc:                # noqa: BLE001
+                log.error("saved devices could not be requested", exc_info=True)
+                problems.append(f"saved devices could not be requested: {exc}")
+            try:
+                dock = data.get("dock", {})
+                if dock.get("workspace"):           # the panel ARRANGEMENT — always restore it
+                    self.workspace.restoreState(
+                        QByteArray.fromBase64(dock["workspace"].encode()))
+                # the main-window chrome (geometry + outer dock layout) only on a full/
+                # startup restore; a mid-session project switch keeps the window put
+                # (geometry=False).
+                if geometry and dock.get("geometry"):
+                    self.restoreGeometry(QByteArray.fromBase64(dock["geometry"].encode()))
+                if geometry and dock.get("window"):
+                    self.restoreState(QByteArray.fromBase64(dock["window"].encode()))
+            except Exception as exc:                # noqa: BLE001
+                log.error("window arrangement could not be restored", exc_info=True)
+                problems.append(f"window arrangement could not be restored: {exc}")
         self._remember(path)
         if problems:
             self._report_restore_problems(path, problems)

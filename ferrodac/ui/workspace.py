@@ -31,7 +31,8 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -40,8 +41,8 @@ from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from concurrent.futures import ThreadPoolExecutor
 
 from qtpy.QtCore import QByteArray, QEvent, QObject, Qt, QTimer, Signal
-from qtpy.QtWidgets import (QDockWidget, QFrame, QLabel, QMainWindow, QToolButton,
-                            QVBoxLayout, QWidget)
+from qtpy.QtWidgets import (QApplication, QDockWidget, QFrame, QLabel, QMainWindow,
+                            QToolButton, QVBoxLayout, QWidget)
 
 from ..core import units
 from ..core.device import Sink, SinkKind
@@ -147,8 +148,10 @@ def redock_floating(win: QMainWindow,
     session, a named layout, one from a colleague) can still restore a dock as a
     floating window. ``setFloating(False)`` returns it to the dock area it last sat
     in; a dock that never had one first goes to ``home(dock)`` (default: the top
-    area). The dock and its widget are kept, nothing is removed. Only ``win``'s own
-    docks are touched; a nested area (a group box's) repairs its own."""
+    area). A dock stranded mid-drag (its mouse grab lost, see Dashboard.redock_strays)
+    is fine too: setFloating(False) ends that drag and Qt puts the dock back where
+    the drag started. The dock and its widget are kept, nothing is removed. Only
+    ``win``'s own docks are touched; a nested area (a group box's) repairs its own."""
     fixed = []
     for dock in win.findChildren(QDockWidget):
         if dock.parentWidget() is not win or not dock.isFloating():
@@ -159,6 +162,49 @@ def redock_floating(win: QMainWindow,
         dock.setFloating(False)
         fixed.append(dock.windowTitle() or dock.objectName())
     return fixed
+
+
+# Titles re-docked while a redock_batch() is open (GUI thread only), else None.
+_redock_batch: list[str] | None = None
+
+
+@contextmanager
+def redock_batch(occasion: str) -> Iterator[None]:
+    """Report every dock re-docked inside the block (note_redocked: by a restoreState
+    of a group box, the workspace or the main window, or by a stray sweep) as ONE log
+    line naming ``occasion``, e.g. the layout being loaded. A nested batch joins the
+    outer one."""
+    global _redock_batch
+    if _redock_batch is not None:
+        yield
+        return
+    _redock_batch = []
+    try:
+        yield
+    finally:
+        fixed, _redock_batch = _redock_batch, None
+        _log_redocked(fixed, occasion)
+
+
+def note_redocked(fixed: list[str], occasion: str) -> None:
+    """Log the titles of docks just re-docked: into the open redock_batch, if there
+    is one, else as a line of its own."""
+    if _redock_batch is not None:
+        _redock_batch.extend(fixed)
+    else:
+        _log_redocked(fixed, occasion)
+
+
+def _log_redocked(fixed: list[str], occasion: str) -> None:
+    if fixed:
+        log.info("re-docked %d floating dock(s) %s (docks no longer float): %s",
+                 len(fixed), occasion, ", ".join(sorted(fixed)))
+
+
+def mouse_is_up() -> bool:
+    """No mouse button is down, so no dock drag is in progress: the safety-net
+    re-dock (Dashboard.redock_strays) never cuts a drag short."""
+    return QApplication.mouseButtons() == Qt.MouseButton.NoButton
 
 
 class _GearButton(QToolButton):
@@ -289,10 +335,7 @@ class WorkspaceArea(QMainWindow):
         """QMainWindow.restoreState, then any panel the state brought back as a
         floating window is docked again (redock_floating), content intact."""
         ok = super().restoreState(state, version or 0)
-        fixed = redock_floating(self)
-        if fixed:
-            log.info("re-docked %d floating panel(s) on restore (panels no longer "
-                     "float): %s", len(fixed), ", ".join(sorted(fixed)))
+        note_redocked(redock_floating(self), "on restore")
         return ok
 
     def _apply(self, dock: PanelDock) -> None:
@@ -2121,3 +2164,19 @@ class Dashboard(QObject):
         for p in self._panels.values():
             if isinstance(p, GroupPanel):
                 p.set_edit_mode(on)
+
+    def redock_strays(self) -> list[str]:
+        """Dock again every panel left floating outside a restore: the workspace's
+        and each group box's (redock_floating). Panels cannot float, but a drag whose
+        mouse grab is lost (Alt+Tab mid-drag, another window taking the grab) never
+        ends and strands its dock as a floating window; the app runs this whenever
+        Edit layout toggles and full screen is entered or left. Does nothing while a
+        mouse button is down (mouse_is_up), so a drag in progress is never cut
+        short. Returns the titles of the panels it docked; the caller logs them."""
+        if not mouse_is_up():
+            return []
+        fixed = redock_floating(self.area)
+        for p in list(self._panels.values()):
+            if isinstance(p, GroupPanel):
+                fixed += redock_floating(p.area)
+        return fixed
