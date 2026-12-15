@@ -2621,10 +2621,16 @@ wheel's Y zoom about the cursor pushing a curve not under the cursor out of the 
 view within a few notches, both curves with the cursor between them, while every
 curve's data is in the X view and the zoom re-queries landed: Y autorange is off
 from the first notch, so nothing brings the line back. That is pyqtgraph's gesture,
-not the data plane.
+not the data plane. So the mouse wheel over a time chart's PLOT zooms time only and
+Y keeps autoranging (`panels._TimeWheelViewBox`; docs/QUICKSTART.md §3): every
+curve stays in view. Y zooms with the wheel over the Y axis itself (pyqtgraph's
+axis wheel) or through the view box's right-click ▸ Y axis range; 'A' puts both
+axes back on auto. Left as pyqtgraph has it: a drag over the plot pans X and Y and
+turns Y autorange off as well, so a long drag along a pump-down can still carry a
+curve out of the frozen Y range (seen in a probe, not pinned) — a field check
+before changing a second gesture.
 
-Still open (strict xfails mark them): the real wheel's Y zoom taking a line out of
-the Y view (`test_a_wheel_zoom_keeps_every_curve_in_the_y_view`); the waterfall
-holding the scan before the window into its first rows (its scans come from the
-replay re-stream, which also drives processors, and `_time_binned` also draws the
-Timeline preview — a separate change).
+Still open (a strict xfail marks it): the waterfall holding the scan before the
+window into its first rows (its scans come from the replay re-stream, which also
+drives processors, and `_time_binned` also draws the Timeline preview — a separate
+change).

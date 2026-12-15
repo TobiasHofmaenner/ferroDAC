@@ -61,6 +61,15 @@ another program holds open.
 The chart shows live data immediately. The whole session (devices, panels,
 routes) is restored when you start the app again.
 
+**Zooming a chart.** The mouse wheel over a chart zooms its time axis around the
+cursor; the Y axis keeps fitting the curves in view, so no line slides out of
+sight while you zoom. To zoom the Y axis, turn the wheel over the Y axis itself
+(the numbers beside the plot), or right-click the chart ▸ *Y axis* to set a fixed
+range. Drag the plot to pan. The small **A** that appears in a chart's lower-left
+corner puts both axes back on auto-fit; on a past window it frames the window the
+Timeline selected. With **View ▸ Link time axes** on (the default), the other
+charts follow a time zoom or pan.
+
 A channel without a value right now shows *----* on a 7-seg display. When the
 instrument says why (a TPG 256 A gauge below or above its measuring range, or
 switched off), the display, gauge, bars and the channel's card in **Sources** show

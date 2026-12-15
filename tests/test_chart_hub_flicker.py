@@ -27,7 +27,8 @@ blocks for a fresh answer only off the main thread), with ReadService's key
 supersession; Qt single-shot timers (the 150 ms zoom debounce, the 150 ms
 prefetch-redraw coalesce) fire after the equivalent number of frames; gestures are
 the exact ViewBox calls a wheel notch (scaleBy about the cursor, X only — ``wheel_xy``
-drives the real ViewBox.wheelEvent, which zooms X and Y), a drag (translateBy) and a
+drives the chart view box's real wheelEvent, which zooms time only since the
+chart-wheel change; pyqtgraph's zooms X and Y), a drag (translateBy) and a
 rubber band (setRange) make, each followed by ``sigRangeChangedManually``. After every frame the harness records, per curve,
 what pyqtgraph PAINTS (``PlotDataItem.getData()``: after the log map, clipToView
 and peak downsampling): points in view, the drawn x extent, the fraction of the
@@ -486,11 +487,13 @@ class _Rig:
         self.event(f"drag release → {_view_txt(vb)}")
 
     def wheel_xy(self, notches, at=None):
-        """The REAL wheel over the plot (ViewBox.wheelEvent, one notch per frame):
-        it zooms X AND Y about the cursor and turns Y autorange off at the first
-        notch. ``at`` = the cursor in data coordinates (x, y as painted: log10 on a
-        log axis); default the view's centre in X and the first curve's painted y
-        there — the user puts the cursor on the feature they zoom into."""
+        """The REAL wheel over the plot (the chart view box's wheelEvent, one notch
+        per frame) about the cursor: pyqtgraph's zooms X AND Y and turns Y autorange
+        off at the first notch; the chart's zooms time only (panels.
+        _TimeWheelViewBox). ``at`` = the cursor in data coordinates (x, y as
+        painted: log10 on a log axis); default the view's centre in X and the first
+        curve's painted y there — the user puts the cursor on the feature they zoom
+        into."""
         from qtpy.QtCore import QPointF
         vb = self.panel._pi.vb
         for _ in range(abs(notches)):
@@ -1100,22 +1103,21 @@ def test_a_fast_wheel_spin_never_loses_the_drawn_line(rig, prefetch):
 
 
 @pytest.mark.ui
-def test_the_real_wheel_zooms_x_and_y_and_never_loses_the_drawn_line(rig):
-    """The scenario with the REAL wheel (ViewBox.wheelEvent): over the plot it zooms
-    X AND Y about the cursor and turns Y autorange off at the first notch — the rig's
-    plain wheel scales X only. The user zooms into what is under the cursor: the
-    line in view never pops, the X view never shows a left-edge gap, and the curve
-    under the cursor stays inside the Y view once the zoom re-query refined it (a
-    finer read lies within the coarse min/max envelope it replaces). A curve FAR
-    from the cursor may leave the Y view: that is the wheel's Y zoom (pyqtgraph),
-    not the data — the helios field check watches it (DESIGN §22.3)."""
+def test_the_real_wheel_zooms_time_and_never_loses_the_drawn_line(rig):
+    """The scenario with the REAL wheel (ViewBox.wheelEvent through the chart's view
+    box). Over the plot it zooms time only and Y keeps autoranging (it used to zoom
+    X AND Y about the cursor and turn Y autorange off at the first notch, so a curve
+    far from the cursor left the Y view: test_a_wheel_zoom_keeps_every_curve_in_the_
+    y_view). The line in view never pops, the X view never shows a left-edge gap,
+    and the curve under the cursor stays inside the Y view once the zoom re-query
+    refined it."""
     r = rig(pass_every=60)
     r.frame(5)
     r.timeline_load(prefetch="auto")
     r.settle(40)
     r.wheel_xy(+8)
     r.settle(60)
-    _require(not r.panel._pi.vb.autoRangeEnabled()[1], "the wheel kept Y autoranging")
+    assert r.panel._pi.vb.autoRangeEnabled()[1], "the wheel turned Y autorange off"
     under = r.rows(KEYS[0])[-1]
     r.drag(-0.03, 30)
     r.settle(60)
@@ -1153,7 +1155,8 @@ R_WHEEL_Y = (
 
 
 @pytest.mark.ui
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_WHEEL_Y)
+# Was a strict xfail (R_WHEEL_Y); fixed: the wheel over a chart's plot zooms time
+# only and Y keeps autoranging (panels._TimeWheelViewBox, DESIGN §22.3).
 @pytest.mark.parametrize("cursor", ["on_p1", "between"])
 def test_a_wheel_zoom_keeps_every_curve_in_the_y_view(rig, cursor):
     """The user wheels into a pump-down after a hub load, the cursor on the chamber

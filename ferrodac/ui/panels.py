@@ -823,6 +823,20 @@ def _unit_label(unit: str):
     return f"[{u}]" if u.casefold() not in _ARBITRARY else None
 
 
+class _TimeWheelViewBox(pg.ViewBox):
+    """A time chart's view box: the mouse wheel over the PLOT zooms time (X) only, so
+    Y keeps autoranging and every curve stays in view. pyqtgraph's plot-area wheel
+    zooms X AND Y about the cursor and turns Y autorange off at the first notch: on
+    a trending signal (a pump-down) the curves not under the cursor left the Y view
+    within a few notches, whole lines gone with their data on screen in X (the
+    v1.4.0 report, DESIGN §22.3). The wheel over the Y axis still zooms Y (the axis
+    passes axis=1), over the time axis X; the right-click menu sets Y explicitly and
+    'A' puts both axes back on auto."""
+
+    def wheelEvent(self, ev, axis=None):  # noqa: N802 — pyqtgraph/Qt override
+        super().wheelEvent(ev, axis=0 if axis is None else axis)
+
+
 class ChartPanel(Panel):
     kind = "chart"
     accepts = frozenset({"float", "bool"})
@@ -832,6 +846,7 @@ class ChartPanel(Panel):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.plot = pg.PlotWidget(
+            viewBox=_TimeWheelViewBox(),                   # the wheel zooms time only
             axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})  # absolute time
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
