@@ -1118,11 +1118,12 @@ class ChartFeed:
         Timeline's coverage tick, waterfall backfills and value displays."""
         if gen != self._gen or tag not in self._retry_due:
             return                                   # navigated, or a newer request
-        busy = self._retry_read                      #   covers the slot
-        if busy is not None and self._win_req.get(busy[0]) == busy[1]:
+        busy, later = self._retry_read, self._later  #   covers the slot
+        if (busy is not None and later is not None
+                and self._win_req.get(busy[0]) == busy[1]):
             n = max(1, min(self._fails.get(tag, 1), len(_RETRY_MS)))
             try:
-                self._later(_RETRY_MS[n - 1], lambda: self._retry(ref, tag, gen))
+                later(_RETRY_MS[n - 1], lambda: self._retry(ref, tag, gen))
             except Exception:                        # noqa: BLE001 — no timer, no retry
                 self._retry_due.discard(tag)
                 log.debug("chart read retry not rescheduled", exc_info=True)
