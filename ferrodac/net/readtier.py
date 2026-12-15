@@ -47,6 +47,8 @@ _MAX_DEPTH = 30         # page splits before a window is read unpaged (see _read
 _MAX_SPLIT = 64         # sub-windows one refused page splits into
 _WARN_EVERY = 60.0      # seconds between two warnings of one swallowed-failure kind
 _UNKNOWN_RECHECK = 1.0  # seconds: coverage_known re-asks a hub that sat on a GetCoverage
+_FAILED_RECHECK = 0.2   # seconds: ... and one that failed fast (under the first chart
+#                         retry's 250 ms, so a retry still sees a hub that answers again)
 _SLOW_RPC = 0.5         # seconds: a failed GetCoverage this slow sat on its deadline
 
 
@@ -187,11 +189,14 @@ class HubReadTier:
 
     def _recheck_unknown(self, series, ent) -> list:
         """coverage_known's re-ask of a coverage the hub could not give (worker
-        thread): the cached `_Unknown` while a fetch of the series is in flight or
-        a slow failure is younger than _UNKNOWN_RECHECK, else one blocking
-        GetCoverage."""
-        if ent[1].slow and time.monotonic() - ent[0] < _UNKNOWN_RECHECK:
-            return ent[1]                            # a hung hub, asked moments ago
+        thread): the cached `_Unknown` while a fetch of the series is in flight, a
+        slow failure is younger than _UNKNOWN_RECHECK or a fast one younger than
+        _FAILED_RECHECK, else one blocking GetCoverage. Without the floor a hub that
+        rejects fast (overloaded, an auth error) was asked again by every display
+        read: 144 GetCoverage RPCs in a 2 s drag."""
+        age = time.monotonic() - ent[0]
+        if age < (_UNKNOWN_RECHECK if ent[1].slow else _FAILED_RECHECK):
+            return ent[1]                            # asked moments ago
         with self._cov_lock:
             if series in self._cov_inflight:
                 return ent[1]                        # being asked right now

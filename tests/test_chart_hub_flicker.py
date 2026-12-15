@@ -324,6 +324,11 @@ class _Rig:
         self.qapp = QApplication.instance()
         self.frames = _Frames()
         monkeypatch.setattr(app_mod, "QTimer", _qtimer_shim(self.frames))
+        # the chart retries run on the frame clock, HubReadTier's re-ask floor for a
+        # failed coverage on the wall clock (a whole rig run takes well under a second
+        # of it): no floor here, it is pinned in test_display_read.py
+        from ferrodac.net import readtier
+        monkeypatch.setattr(readtier, "_FAILED_RECHECK", 0.0)
         mw = app_mod.MainWindow
 
         # the hub's complete copy (1 Hz, 12 h, two sources)

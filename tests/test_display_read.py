@@ -137,9 +137,33 @@ def test_failed_coverage_reads_empty_but_coverage_known_raises_until_the_hub_ans
     kind, cov = _on_worker(lambda: tier.coverage(KEY))      # the cached failure is
     assert kind == "ok" and cov == [] and tier.stub.coverage_calls == calls   # served
     tier.stub.fail_coverage = False                     # the hub answers again:
-    kind, cov = _on_worker(lambda: tier.coverage_known(KEY))   # asked again at once
+    _age(tier, 0.25)                                    # the first retry, 250 ms later,
+    kind, cov = _on_worker(lambda: tier.coverage_known(KEY))   # asks again
     assert kind == "ok" and cov == [(BASE, BASE + 600)]
     assert tier.stub.coverage_calls == calls + 1
+
+
+def _age(tier, seconds, key=KEY):
+    """Backdate the cached coverage answer of `key` by `seconds`."""
+    t, cov = tier._cov_cache[key]
+    tier._cov_cache[key] = (t - seconds, cov)
+
+
+def test_a_fast_coverage_failure_is_asked_again_only_after_a_floor():
+    """Review nit: a GetCoverage that failed FAST (a hub up but rejecting: overloaded,
+    an auth error) was asked again by every display read — 144 RPCs in a 2 s drag.
+    It is asked again once _FAILED_RECHECK (0.2 s, under the first chart retry's 250
+    ms) has passed; meanwhile coverage_known raises at once, no RPC."""
+    tier = _tier(_store(0, 600))
+    tier.stub.fail_coverage = True
+    assert _on_worker(lambda: tier.coverage_known(KEY))[0] == "raised"
+    calls = tier.stub.coverage_calls
+    for _ in range(5):
+        assert _on_worker(lambda: tier.coverage_known(KEY))[0] == "raised"
+    assert tier.stub.coverage_calls == calls            # no RPC within the floor
+    _age(tier, 0.21)
+    assert _on_worker(lambda: tier.coverage_known(KEY))[0] == "raised"
+    assert tier.stub.coverage_calls == calls + 1        # asked again after it
 
 
 def test_coverage_known_serves_the_last_known_answer_when_a_refresh_fails():
@@ -205,6 +229,7 @@ def test_concurrent_display_reads_share_one_coverage_ask():
     tier.stub.fail_coverage = True
     assert _on_worker(lambda: tier.coverage_known(KEY))[0] == "raised"
     tier.stub.fail_coverage = False
+    _age(tier, 0.25)                                    # a retry's time: asked again
     calls = tier.stub.coverage_calls
     real = tier.stub.GetCoverage
     entered, gate = threading.Event(), threading.Event()
