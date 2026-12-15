@@ -383,6 +383,10 @@ class MainWindow(QMainWindow):
 
         # working-LAYOUT autosave (per-project working.json) — layout only now
         self._active_layout_path = None    # a named layout open → autosave to it too
+        # the dashboard's layout CONTENT (_canonical_layout) as last loaded or written
+        # to the open named layout: a HUB project's autosave rewrites and republishes
+        # the shared layout only when it differs (None = unknown → it counts as changed)
+        self._layout_baseline = None
         self._autosave_on = False
         self._autosave_timer = QTimer(self)
         self._autosave_timer.setSingleShot(True)
@@ -2711,9 +2715,11 @@ class MainWindow(QMainWindow):
                         == os.path.abspath(pay["path"])):
                     self._active_layout_path = p.layout_path(name.strip())
                 self._refresh_explorer()
+                self._republish_active_if_hub()    # the layouts ARE the shared record
         elif verb == "duplicate_layout":
             p.duplicate_layout(self._layout_name(pay["path"]))
             self._refresh_explorer()
+            self._republish_active_if_hub()
         elif verb == "delete_layout":
             name = self._layout_name(pay["path"])
             if self._confirm(f"Delete layout “{name}”?"):
@@ -2722,6 +2728,7 @@ class MainWindow(QMainWindow):
                     self._active_layout_path = None
                 p.delete_layout(name)
                 self._refresh_explorer()
+                self._republish_active_if_hub()
         elif verb == "rename_doc":
             old = os.path.basename(pay["path"])
             name, ok = QInputDialog.getText(self, "Rename doc", "New name:", text=old)
@@ -2825,6 +2832,7 @@ class MainWindow(QMainWindow):
                 self.dashboard.add_panel("chart")  # a default chart to start from
             self._write_session(path)              # persist it as the project's first layout
             self._active_layout_path = path        # the open layout is live (autosaves to it)
+            self._layout_baseline = None           # not shared yet: the next autosave does
             self._remember(path)
         self._wire_doc_panels()                    # macro services for any doc panels
         self._land_on_campaign(p)                  # a finished campaign parks the clock on it
@@ -4393,7 +4401,15 @@ class MainWindow(QMainWindow):
     def _do_autosave(self):
         """Write the working layout (and the open named layout, pushed live for a
         hub project). A failure is reported to the log (rate-limited) and shown in
-        the status bar; the next autosave tries again."""
+        the status bar; the next autosave tries again.
+
+        On a HUB project the named layout is shared: it is rewritten and the record
+        republished only when this bench changed the layout's content since it was
+        loaded or last written (``_layout_baseline``). An autosave for anything
+        else — a device's ports re-emitted, the app closing, a window moved — must
+        not write this bench's (possibly stale) dashboard over a colleague's newer
+        version that a hub record already put on disk, nor bump-publish it over
+        theirs. The working layout (this bench's own session) is always written."""
         path = None                                 # the layout being written
         try:
             path = self._working_path()
@@ -4401,7 +4417,12 @@ class MainWindow(QMainWindow):
             # a named layout open → it tracks live edits too (layouts autosave)
             if self._active_layout_path:
                 path = self._active_layout_path
+                key = self._layout_content_key()
+                if (key is not None and key == self._layout_baseline
+                        and getattr(self._project_mgr.active, "is_hub", False)):
+                    return                          # nothing shared changed here
                 self._write_session(path)
+                self._layout_baseline = key
                 # …and if it's a HUB project, push the layout live (the named layout
                 # IS in the shared record; the working layout stays local). Inherits
                 # the autosave debounce, so this is ~one push per edit-burst.
@@ -4409,6 +4430,37 @@ class MainWindow(QMainWindow):
         except Exception:                           # noqa: BLE001 — reported + shown
             report(logging.getLogger("ferrodac"), "layout autosave", path=path)
             self.statusBar().showMessage("Layout NOT autosaved — see the log", 10000)
+
+    def _layout_content_key(self) -> "str | None":
+        """The live dashboard's layout as ``_canonical_layout``; None when it
+        cannot be read (logged) — then the next autosave counts as a change."""
+        try:
+            layout = self.dashboard.export_layout()
+        except Exception:                           # noqa: BLE001 — reported, never raises
+            report(logging.getLogger("ferrodac"), "layout content key")
+            return None
+        return self._canonical_layout(layout)
+
+    @staticmethod
+    def _canonical_layout(layout) -> "str | None":
+        """A dashboard layout (``export_layout``) as one canonical string — sorted
+        keys, no whitespace — WITHOUT what is derived from this machine's window: a
+        group panel's Qt dock-arrangement blob (``state["dock"]``, pixel sizes that
+        follow the window). The session file's ``devices`` and ``dock`` sit outside
+        the layout and are per machine anyway. None when it does not serialise."""
+        if not isinstance(layout, dict):
+            return None
+        panels = []
+        for entry in layout.get("panels") or []:
+            st = entry.get("state") if isinstance(entry, dict) else None
+            if isinstance(st, dict) and "dock" in st:
+                entry = {**entry, "state": {k: v for k, v in st.items() if k != "dock"}}
+            panels.append(entry)
+        try:
+            return json.dumps({**layout, "panels": panels}, sort_keys=True,
+                              separators=(",", ":"), default=str)
+        except (TypeError, ValueError):
+            return None
 
     def _init_session_persistence(self):
         if os.path.exists(self._working_path()):
@@ -4509,11 +4561,14 @@ class MainWindow(QMainWindow):
         overwrite it."""
         try:
             self.dashboard.import_layout(layout)
-            return self.dashboard.restore_problems()
+            problems = self.dashboard.restore_problems()
         except Exception as exc:                    # noqa: BLE001 — never lose the file
             logging.getLogger("ferrodac").error("layout import failed for %s", path,
                                                 exc_info=True)
+            self._layout_baseline = None
             return [f"layout import failed ({exc}); {self._quarantine_session(path)}"]
+        self._layout_baseline = self._layout_content_key()   # what was loaded
+        return problems
 
     def _report_restore_problems(self, path: str, problems: list) -> None:
         """Log one WARNING per restore problem of `path` and show them in the status
@@ -4670,6 +4725,7 @@ class MainWindow(QMainWindow):
             return
         self._write_session(path)                  # snapshot the current dashboard
         self._active_layout_path = path            # …then keep it live (autosaves)
+        self._layout_baseline = self._layout_content_key()
         self._remember(path)
         self._refresh_explorer()
         self._republish_active_if_hub()            # share the named layout if on hub

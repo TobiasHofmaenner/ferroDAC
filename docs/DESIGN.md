@@ -1426,6 +1426,29 @@ four-lens review):**
   `core/tag.py` + `net/convert.py`, stamping in `MarkerModel.stamp_membership`; pinned
   rules in `tests/test_record_rules.py`. The navigator section, chooser and Events
   name provider are the UI package.
+- *Built (no silent record failures, 1.4.x, 2026-12-15; client only, no format or
+  hub change):* `RecordSync` reads the Ack. A taken record leaves the pending map (only
+  unanswered records replay on a reconnect). One the hub did not keep — `ok=False`, or
+  `ok=True` with `"stale/duplicate"` — leaves it too and is judged against the hub's
+  own copy from the watch: a plain re-send is silent; a lost edit (a newer version
+  won, another bench's edit of the same version won, a peer deleted it, a newer peer
+  edit undid a delete) is said once as a WARNING and on the status bar. The app's
+  connect-time catalog push is marked `resync` (a copy, not an edit), so only a
+  same-version collision or an undone delete is said for it. A replay goes on past a
+  failing record; a lost link (UNAVAILABLE/CANCELLED) ends the session. A replayed
+  tombstone still goes through Publish, never Delete (whose bump would wipe a newer
+  peer edit); its loss is now said instead of the record silently coming back.
+  Project send failures are reported like tags and samples. `MarkerModel.upsert`
+  carries the never-synced `run_dir` and `immutable` over from the tag it replaces.
+  Stopgap until layouts merge: on a hub project the layout autosave rewrites the open
+  named layout and republishes the record only when the dashboard's layout content
+  (`MainWindow._canonical_layout`: the layout without the window-derived group dock
+  blobs; devices and window state are outside it) changed since it was loaded or
+  last written — a port re-emit or the app closing no longer puts a stale bench's
+  copy over a colleague's newer one. Renaming, duplicating or deleting a named layout
+  of a hub project now publishes at once. Not covered: an edit made while the app
+  was never connected that a peer then superseded at a HIGHER version is
+  indistinguishable from an old copy without a per-record sync base (Phase 2).
 - *Built (procedures UI, 2026-12-02):* procedure result tags carry the trigger's
   `sample:` refs (else the covering span's) and their `procedure:` ref through the
   host's tag upsert, error tags stay local (`MarkerModel.mark_local_only`), and
