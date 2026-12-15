@@ -9,7 +9,7 @@
 //     awareness. Three view modes — Read / Edit / Split. Bundled offline (no CDN).
 
 import { EditorView, basicSetup } from "codemirror";
-import { Compartment } from "@codemirror/state";
+import { Compartment, EditorState } from "@codemirror/state";
 import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { languages } from "@codemirror/language-data";
 import { startCompletion } from "@codemirror/autocomplete";
@@ -81,6 +81,10 @@ let awaitingMeta = false;               // the /meta front-matter block is being
 let mode = "read";        // read | edit | split
 let lastSynced = "";      // the text the file currently holds (per our knowledge)
 let saveTimer = null;
+// The document the editor holds: Qt's key for it (its absolute path). Every save
+// names it, so text can only land in the file it was typed in — a save that
+// reaches Qt after a doc switch still goes to its own file, never the new one.
+let docKey = null;
 
 // -- collaboration state --------------------------------------------------
 const collabCompartment = new Compartment();   // holds the yCollab binding (empty in solo)
@@ -289,10 +293,14 @@ function scheduleSave() {                       // SOLO only
 
 function saveNow() {                            // SOLO only: land pending edits now
   clearTimeout(saveTimer);
+  // A live session saves through scheduleMaterialise. A solo autosave still pending
+  // when a session starts must not run in it: the editor is cleared while a joining
+  // view awaits the room's state, and that "" would be written over the file.
+  if (collabActive) return;
   const t = text();
   if (t !== lastSynced && bridge) {
     lastSynced = t;
-    bridge.save(t);               // → Qt writes the .md (file stays truth)
+    bridge.save(docKey, t);       // → Qt writes the .md (file stays truth)
     status("saved");
   }
 }
@@ -525,20 +533,21 @@ function insertProcessorSource(kind, src, paperRel) {
                     selection: { anchor: at + block.length } });
 }
 
-function makeEditor(initial) {
+function editorExtensions() {
   const onChange = EditorView.updateListener.of((u) => {
     if (!u.docChanged) return;
     renderPreview();
     if (collabActive) { status("collaborating"); scheduleMaterialise(); }
     else { status("editing…"); scheduleSave(); }
   });
-  editor = new EditorView({
-    doc: initial,
-    extensions: [basicSetup, markdown({ codeLanguages: languages }), oneDark,
-                 markdownLanguage.data.of({ autocomplete: slashSource }),  // /rec macro
-                 collabCompartment.of([]), onChange],
-    parent: $("editor"),
-  });
+  return [basicSetup, markdown({ codeLanguages: languages }), oneDark,
+          markdownLanguage.data.of({ autocomplete: slashSource }),  // /rec macro
+          collabCompartment.of([]), onChange];
+}
+
+function makeEditor(initial) {
+  editor = new EditorView({ doc: initial, extensions: editorExtensions(),
+                            parent: $("editor") });
 }
 
 function setEditorText(t) {
@@ -546,8 +555,32 @@ function setEditorText(t) {
   editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: t } });
 }
 
-// A document arrived from Qt: the initial load, or an EXTERNAL edit (file-watch).
-function onIncoming(_relpath, incoming) {
+// A fresh editor state (a new undo history) for a text that is NOT an edit of what
+// the editor held: an undo could otherwise bring that text back, and the autosave
+// would write it into this file. No update listener runs: the caller re-renders.
+function resetEditor(t) {
+  if (!editor) { makeEditor(t); return; }
+  editor.setState(EditorState.create({ doc: t, extensions: editorExtensions() }));
+}
+
+// A document arrived from Qt: the initial load, ANOTHER document (a doc or project
+// switch: a new key), or an EXTERNAL edit of this one (file-watch: the same key).
+function onIncoming(key, incoming) {
+  if (key !== docKey) {
+    // What belongs to the old doc lands in ITS file first: a live session's final
+    // text (Qt stops the session before it switches) or edits still waiting on the
+    // autosave debounce. Both saves name the old key. Then the new doc replaces the
+    // editor outright, so neither "local edits win" below nor an undo can carry the
+    // old text into the new doc.
+    if (collabActive) leaveCollab(); else saveNow();
+    docKey = key;
+    lastSynced = incoming;
+    pendingDiskText = null;
+    showReload(false);
+    resetEditor(incoming);
+    renderPreview();
+    return;
+  }
   if (collabActive) {                           // the live session is truth, not the file
     // Don't auto-merge — an external save is a snapshot that could clobber others'
     // live edits. Offer an explicit "↻ Reload from disk" instead.
@@ -591,7 +624,7 @@ function scheduleMaterialise() {
     if (!collabActive || !collabReady || !bridge) return;
     const t = text();
     lastSynced = t;
-    bridge.save(t);                   // local .md — file-as-truth on this client
+    bridge.save(docKey, t);           // local .md — file-as-truth on this client
     bridge.collabSendSnapshot(t);     // server .md — the hub honours only the leader's
   }, 800);
 }
@@ -631,6 +664,10 @@ function enterCollab(shouldSeed, seedText, actor) {
     return;
   }
   actorName = actor || "editor";
+  // Edits still waiting on the solo autosave land in this doc's file NOW (its key),
+  // before the editor is cleared below: so the file and lastSynced hold them, and
+  // leaving before the room's state arrives puts them back, not an empty text.
+  saveNow();
   // The seeder establishes the shared doc. Prefer THIS view's current text (the
   // local .md the user is looking at) over the server's — on the FIRST ever
   // collaboration the server file is empty, and seeding from it would wipe the
@@ -677,7 +714,11 @@ function enterCollab(shouldSeed, seedText, actor) {
 
 function leaveCollab() {
   if (!collabActive) return;
-  const finalText = text();
+  // A view that never got the room's state holds no document (the editor was
+  // cleared on entry): saving its text would wipe the file. It goes back to the
+  // text it had (the file's, as last synced) and saves nothing.
+  const hadState = collabReady;
+  const finalText = hadState ? text() : lastSynced;
   editor.dispatch({ effects: collabCompartment.reconfigure([]) });
   if (awareness) awareness.destroy();
   if (ydoc) ydoc.destroy();
@@ -690,7 +731,8 @@ function leaveCollab() {
   compactTimer = null;
   updatesSinceCompact = 0;
   lastSynced = finalText;
-  if (bridge) bridge.save(finalText);            // land the final text in the local .md
+  if (!hadState) { resetEditor(finalText); renderPreview(); }   // nothing to save
+  else if (bridge) bridge.save(docKey, finalText);  // land the final text in its own .md
   renderPresence([]);
   pendingDiskText = null;
   showReload(false);
@@ -752,28 +794,34 @@ function applyTextToEditor(newText) {
 // Y.Doc: reading it would hand Python "" and writing into it would merge a second
 // copy of the document into the shared CRDT. Both calls answer this sentinel then,
 // and applyText leaves the ytext untouched; the doc write service asks again later.
+// So they do when Qt names a doc (`key`) the editor does not hold (yet): Qt moved to
+// another doc and the editor has not received it, so its text is the old doc's.
 const NOT_READY = { notReady: true };
 
 function collabNotReady() {
   return collabActive && (!collabReady || !ydoc);
 }
 
-function currentText() {
-  if (collabNotReady()) return NOT_READY;
+function otherDoc(key) {
+  return key !== undefined && key !== docKey;
+}
+
+function currentText(key) {
+  if (collabNotReady() || otherDoc(key)) return NOT_READY;
   if (collabActive) return ydoc.getText("md").toString();
   return text();
 }
 
-function applyText(newText) {
-  if (collabNotReady()) return NOT_READY;
+function applyText(newText, key) {
+  if (collabNotReady() || otherDoc(key)) return NOT_READY;
   if (collabActive) {
     applyTextToYText(ydoc.getText("md"), newText);   // broadcast like any local edit
-    return currentText();
+    return currentText(key);
   }
   applyTextToEditor(newText);
   renderPreview();
   saveNow();                                        // the editor's own save, now
-  return currentText();
+  return currentText(key);
 }
 
 window.__ferrodac = { currentText, applyText };

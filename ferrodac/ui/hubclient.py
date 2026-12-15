@@ -48,6 +48,8 @@ class HubController(QObject):
     _sources_loaded = Signal(object, object)  # (tier, [(key,name,unit,dtype)]) — the
     #                                           off-thread ListSources landed
     status = Signal(str)                  # human status line
+    notice = Signal(str)                  # a status line that must not be missed (a hub
+    #                                       project's local work replaced, hidden or kept)
     sync_status = Signal(str, str)        # store-sync (state, detail) — §12.1
     connection_changed = Signal(bool)     # connected ↔ disconnected (intent/mode)
     link_state = Signal(str, str)         # REAL gRPC link: connecting|connected|error|
@@ -99,6 +101,10 @@ class HubController(QObject):
         self._samples_wired = False
         self._promptwatch = None         # viewer-side WatchPrompts client (interaction §7.3)
         self._projsync = None            # hub project sync (opt-in, role-independent)
+        self._project_sent: dict = {}    # pid -> newest version handed to THIS _projsync
+        self._keep_offline = None        # (path, done) -> None: commit a folder (the app)
+        self._held: dict = {}            # pid -> [token, record] waiting on that commit
+        self._told_kept: set = set()     # deleted on the hub, kept here: said once
         self._docsync = None             # live collab-editing relay (role-independent)
         self._doc_bridges: dict = {}     # doc_id -> [DocBridge] currently collaborating
         self._aid = ""                   # this client's agent id (ferrodac@host)
@@ -148,12 +154,16 @@ class HubController(QObject):
         self._refusal_timer.setInterval(400)
         self._refusal_timer.timeout.connect(self._flush_refusals)
 
-    def set_projects(self, project_mgr, on_change) -> None:
+    def set_projects(self, project_mgr, on_change, keep_offline=None) -> None:
         """Wire hub-project sync to the client ProjectManager (called by the app
         after it builds the manager). `on_change(pid="")` refreshes the Projects
-        UI; `pid` names the project whose record arrived ("" on a disconnect)."""
+        UI; `pid` names the project whose record arrived ("" on a disconnect).
+        `keep_offline(path, done)` commits a project folder to its history and then
+        calls `done(kept: bool)`: run before the hub's version replaces offline
+        edits (``_on_project_gui``)."""
         self._project_mgr = project_mgr
         self._on_projects = on_change
+        self._keep_offline = keep_offline
 
     def set_samples(self, store) -> None:
         """Wire hub sample sync to the app's SampleStore (core.samples). Samples
@@ -169,9 +179,14 @@ class HubController(QObject):
                 sync.publish(smp, resync=True)
 
     def publish_project(self, record: dict) -> None:
-        """Push a project record up (opt-in: an 'on hub' create / edit / share)."""
+        """Push a project record up (opt-in: an 'on hub' create / edit / share).
+        With no link it is not sent (nor held): the edit stays in the folder, and
+        the record goes up when the hub lists the project again (_on_project_gui)."""
         if self._projsync is not None and record:
-            self._projsync.publish(record)
+            self._projsync.publish(record)     # held + replayed across link drops
+            pid = record.get("id") or ""
+            self._project_sent[pid] = max(self._project_sent.get(pid, 0),
+                                          int(record.get("version") or 1))
 
     @property
     def available(self) -> bool:
@@ -450,10 +465,15 @@ class HubController(QObject):
             stop_all(clients, timeout=2.0)
         self._agent = self._viewer = self._promptwatch = None
         self._tagsync = self._projsync = self._docsync = None
+        self._project_sent.clear()               # its pending records went with it
+        self._held.clear()                       # the next link delivers them again
         self._samplesync = None
         self._doc_bridges.clear()
         if self._project_mgr is not None:
-            self._project_mgr.clear_hub()        # hub projects aren't offline
+            # hub projects STAY, as offline copies: each folder is a complete local
+            # copy (DESIGN §20.1); edits are git commits, and the record goes up
+            # when the hub delivers the project again (_on_project_gui)
+            self._project_mgr.set_hub_offline()
             if self._on_projects is not None:
                 self._on_projects()
         self.dashboard.send_command = None       # control seam gone with the viewer
@@ -579,12 +599,111 @@ class HubController(QObject):
     def _on_project_gui(self, record) -> None:
         """An incoming project record from the hub (GUI thread). Materialise it into
         the ProjectManager cache (LWW); the manager ignores our own echo by version.
+
+        A record OLDER than our copy means edits the hub never got — made offline,
+        or before a restart, when there was no link to publish them on: ours goes
+        up now (the publish the edit would have made). Not when that version is
+        already on its way (the older record is the echo of an earlier publish).
+
+        A record that changed the project while this copy was edited offline
+        (``offline_loss``: both sides edited) wins — even an older one — but never
+        silently: the copy's folder is committed first (``keep_offline``, so the
+        offline state is in the project history), then the record is applied, a
+        WARNING is logged and the status bar says what was replaced. Records for
+        that project wait until the commit has run.
+
+        A tombstone hides the copy (its folder stays); the user is told when it was
+        the active project or held offline edits (then it is kept, offline).
         Then refresh the Projects UI, naming the project (its files may follow)."""
-        if self._project_mgr is None:
+        mgr = self._project_mgr
+        if mgr is None:
             return
-        self._project_mgr.apply_hub_record(record)
-        if self._on_projects is not None:
-            self._on_projects(str(record.get("id") or ""))
+        pid = str(record.get("id") or "")
+        held = self._held.get(pid)
+        if held is not None:                     # the offline copy is being committed:
+            held[1] = record                     # the newest record applies after it
+            return
+        if mgr.offline_loss(record) and self._keep_offline is not None:
+            copy = mgr.hub_copy(pid)
+            token = object()
+            self._held[pid] = [token, record]
+            try:
+                self._keep_offline(copy.path, lambda kept=True, t=token:
+                                   self._release_held(pid, t, bool(kept)))
+            except Exception:                    # noqa: BLE001 — apply it regardless
+                log.exception("project %s: could not commit the offline copy", pid)
+                self._release_held(pid, token, False)
+            return
+        self._apply_project(record, None)
+
+    def _release_held(self, pid: str, token, kept: bool) -> None:
+        held = self._held.get(pid)
+        if held is None or held[0] is not token:
+            return                               # a disconnect dropped it
+        del self._held[pid]
+        self._apply_project(held[1], kept)
+
+    def _apply_project(self, record, kept) -> None:
+        """Apply one hub record (see ``_on_project_gui``). ``kept``: whether the
+        offline copy was committed first (None: no commit was attempted)."""
+        mgr = self._project_mgr
+        if mgr is None:
+            return
+        pid = str(record.get("id") or "")
+        if record.get("deleted"):
+            self._apply_tombstone(record)
+        else:
+            lost = mgr.offline_loss(record)
+            saved = ""
+            if lost and not kept:                # no commit: keep the record beside it
+                saved = mgr.save_offline_record(pid)
+            p = mgr.apply_hub_record(record, force=bool(lost))
+            if lost and p is not None:
+                self._say_replaced(p, lost, kept, saved)
+            if (p is not None and getattr(p, "is_hub", False)
+                    and int(record.get("version") or 1) < p.version
+                    and self._project_sent.get(p.id, 0) < p.version):
+                self.publish_project(p.to_record())
+        if self._on_projects is not None and pid not in self._held:
+            self._on_projects(pid)
+
+    def _say_replaced(self, p, lost: list, kept, saved: str) -> None:
+        where = ("they are in the project history" if kept else
+                 f"they are saved in {saved}" if saved else
+                 "they could NOT be saved — see the log")
+        log.warning("project %s (%s): the hub's newer version replaced changes made "
+                    "here offline (differs in: %s); %s", p.id, p.name, ", ".join(lost),
+                    where)
+        self.notice.emit(f"Project “{p.name}”: the hub's newer version replaced changes "
+                         f"made here offline ({', '.join(lost)}); {where}.")
+
+    def _apply_tombstone(self, record) -> None:
+        mgr = self._project_mgr
+        if mgr is None:
+            return
+        pid = str(record.get("id") or "")
+        copy = mgr.hub_copy(pid)
+        was_active = copy is not None and mgr.active is copy
+        mgr.apply_hub_record(record)
+        if copy is None:
+            return
+        if mgr.hub_copy(pid) is copy:            # kept: it holds unsent offline edits
+            if pid in self._told_kept:           # (every snapshot repeats the tombstone)
+                return
+            self._told_kept.add(pid)
+            log.warning("project %s (%s) was deleted on the hub; this copy has changes "
+                        "made offline that no hub received, so it is kept (offline) at %s",
+                        pid, copy.name, copy.path)
+            self.notice.emit(f"Project “{copy.name}” was deleted on the hub — this copy "
+                             "has changes made offline and is kept here (⌫ Remove hides it).")
+        elif was_active:
+            log.warning("project %s (%s) was deleted on the hub; its folder is kept at %s",
+                        pid, copy.name, copy.path)
+            self.notice.emit(f"Project “{copy.name}” was deleted on the hub — its folder "
+                             f"is kept at {copy.path}")
+        else:
+            log.info("project %s (%s) was deleted on the hub; its folder is kept at %s",
+                     pid, copy.name, copy.path)
 
     # -- docs collab relay (role-independent; opt-in per DocView) ------------
     # The hub treats THIS APP as ONE member per doc (one Docs.Session stream), so a
