@@ -975,8 +975,8 @@ class DevicesPanel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
-        # every bench has the fake_* devices and every client advertises its own, so
-        # they crowd out the instruments: off by default
+        # every bench has the fake_* devices (and 1.4 clients still advertise theirs),
+        # so they crowd out the instruments: off by default
         self._show_sim = QCheckBox("Show simulated devices")
         self._show_sim.setToolTip("List the simulated (hardware-free) devices of this "
                                   "computer and of other clients. Active ones always show.")
