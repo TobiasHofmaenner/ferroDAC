@@ -1717,3 +1717,77 @@ def test_a_failed_span_is_banded_then_failed_and_never_bridged(qapp):
         deliver((np.array([]), np.array([]), [(q0, q1)]))
     assert panel.load_state("dev/a") == "failed"
     assert panel.pending_band() == [(BASE + 100, BASE + 120, "failed")]
+
+
+def _segments_over(panel, key, lo, hi):
+    """Painted line segments (both ends finite: connect="finite") overlapping [lo, hi]."""
+    x, y = panel._curves[key].getData()
+    x = np.asarray(x if x is not None else [], dtype="f8")
+    y = np.asarray(y if y is not None else [], dtype="f8")
+    if x.size < 2:
+        return 0
+    ok = np.isfinite(x[:-1]) & np.isfinite(x[1:]) & np.isfinite(y[:-1]) & np.isfinite(y[1:])
+    return int((ok & (x[:-1] <= hi) & (x[1:] >= lo)).sum())
+
+
+@pytest.mark.ui
+def test_a_read_in_flight_never_breaks_a_drawn_line(qapp):
+    """I-12 "never less" (review of phase B): zoomed between two drawn samples of a
+    sparse source (one per minute, a 10 s view), the detail on its way holds no
+    buffered sample — it must NOT break the line drawn across the view: the segment
+    joining the two samples stays painted until the result is spliced in. Only a
+    span a read FAILED to serve breaks the line (the next test's twin). It used to
+    vanish while the read was in flight: the user's "whole line vanishes"."""
+    from ferrodac.ui.panels import ChartPanel
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    t = BASE + np.arange(0.0, 3000.0, 60.0)
+    st.add_source("dev/a", name="dev/a")
+    st.append("dev/a", t, 1.0 + 0.1 * np.sin(t / 300.0), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 3000)
+    panel = ChartPanel()
+    panel.resize(900, 300)
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    panel.apply_config({"logy": False})
+    reads, resolver = _FakeReads(), Resolver([st])
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park_window(BASE + 600, BASE + 1800)
+    panel.clear_history()
+    cf.reconcile(force=True)
+    _deliver_all(reads, resolver)
+    lo, hi = BASE + 1215, BASE + 1225                    # between the samples at 1200, 1260
+    assert _segments_over(panel, "dev/a", lo, hi) == 1
+    panel.plot.getViewBox().setXRange(lo, hi, padding=0)
+    cf.on_chart_zoom(panel, lo, hi)                      # the detail is in flight
+    assert _segments_over(panel, "dev/a", lo, hi) == 1   # still drawn across the view
+    assert panel.pending_band() == []                    # inside the drawn extent: no band
+    _deliver_all(reads, resolver, since=len(reads.pending) - 1)
+    assert _segments_over(panel, "dev/a", lo, hi) == 1
+
+
+@pytest.mark.ui
+def test_an_in_flight_span_is_banded_only_beyond_the_drawn_extent(qapp):
+    """ChartPanel.set_pending(inflight=): an in-flight span never breaks the line; it
+    is banded "loading" only beyond the curve's drawn extent (inside it the line is
+    drawn across)."""
+    from ferrodac.ui.panels import ChartPanel
+    panel = ChartPanel()
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    panel.apply_config({"logy": False})
+    x = BASE + np.arange(100.0, 201.0)
+    panel.set_query_owned({"dev/a"})
+    panel.set_window_curve("dev/a", x, np.ones_like(x))
+    panel.set_pending("dev/a", inflight=[(BASE + 50, BASE + 300)])
+    assert panel.pending_band() == [(BASE + 50, BASE + 100, "loading"),
+                                    (BASE + 200, BASE + 300, "loading")]
+    cx, cy = panel._curves["dev/a"].getData()
+    assert np.isfinite(np.asarray(cy)).all()             # never a break
+    panel.set_pending("dev/a", inflight=[(BASE + 120, BASE + 180)])
+    assert panel.pending_band() == []                    # all inside the drawn extent
+    panel.set_pending("dev/a", loading=[(BASE + 120, BASE + 180)],
+                      inflight=[(BASE + 120, BASE + 180)])
+    assert panel.pending_band() == []                    # drawn in: neither bands it
+    panel.set_pending("dev/a")
+    assert panel.pending_band() == []

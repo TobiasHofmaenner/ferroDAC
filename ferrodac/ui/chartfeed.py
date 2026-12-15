@@ -63,7 +63,9 @@ a success clearing the mark. A prefetch fill is not navigation: `refresh()`
 re-requests only curves whose base draw is not complete (never drawn, empty, failed)
 and leaves drawn curves alone. Each slot's request in flight and the spans a failed
 read did not serve reach the panel as its loading band (ChartPanel.set_pending):
-"loading", then "failed" once the retries ran out, only where nothing is drawn.
+"loading", then "failed" once the retries ran out, only where nothing is drawn. Only
+a span a read FAILED to serve breaks the line; a request in flight never does (I-12:
+a zoom between two drawn samples keeps the segment joining them until it lands).
 
 Every envelope is clipped to its request's t1 before it is handed over.
 
@@ -919,24 +921,25 @@ class ChartFeed:
 
     def _show_pending(self, panel, key) -> None:
         """The curve's reads not served yet → its loading band (ChartPanel.set_pending):
-        "loading" over each slot's request in flight and over the spans a failed read
-        will retry, "failed" over the spans whose retries ran out. Not for a feed with
+        each slot's request in flight (banded, never a line break: I-12, a read on its
+        way takes nothing away), "loading" over the spans a failed read will retry,
+        "failed" over the spans whose retries ran out. Not for a feed with
         view_spec=False (the recording plot export): the band is a scene item and
         would land in the exported image."""
         fn = getattr(panel, "set_pending", None)
         if fn is None or not self._view_spec:
             return
-        loading, failed = [], []
+        loading, failed, inflight = [], [], []
         for slot in (_BASE, _DETAIL):
             tag = (id(panel), key, slot)
             span = self._inflight.get(tag)
             if span is not None:
-                loading.append(span)
+                inflight.append(span)
             spans = self._failed_spans.get(tag)
             if spans:
                 (failed if self._terminal(tag) and self._idle(tag) else loading).extend(spans)
         try:
-            fn(key, loading, failed)
+            fn(key, loading, failed, inflight)
         except Exception:                            # noqa: BLE001 — display-only
             log.debug("loading band not shown", exc_info=True)
 

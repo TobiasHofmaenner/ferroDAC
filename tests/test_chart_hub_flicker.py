@@ -26,9 +26,9 @@ Simulated time: ReadService results land a fixed number of frames after submit
 blocks for a fresh answer only off the main thread), with ReadService's key
 supersession; Qt single-shot timers (the 150 ms zoom debounce, the 150 ms
 prefetch-redraw coalesce) fire after the equivalent number of frames; gestures are
-the exact ViewBox calls a wheel notch (scaleBy about the cursor), a drag
-(translateBy) and a rubber band (setRange) make, each followed by
-``sigRangeChangedManually``. After every frame the harness records, per curve,
+the exact ViewBox calls a wheel notch (scaleBy about the cursor, X only — ``wheel_xy``
+drives the real ViewBox.wheelEvent, which zooms X and Y), a drag (translateBy) and a
+rubber band (setRange) make, each followed by ``sigRangeChangedManually``. After every frame the harness records, per curve,
 what pyqtgraph PAINTS (``PlotDataItem.getData()``: after the log map, clipToView
 and peak downsampling): points in view, the drawn x extent, the fraction of the
 view width the drawn polyline spans, and the curve buffer's extent.
@@ -389,6 +389,9 @@ class _Rig:
         self.pass_every = pass_every
         self.log: list = []
         self.events: list = []
+        # per curve: has its line been drawn in the view since the last navigation?
+        # (the loading band stands in for a line only before that: _shown)
+        self._drawn_since_nav: dict = {}
 
     # -- driving ------------------------------------------------------------------
     def timeline_load(self, a=W0, b=W1, prefetch="auto"):
@@ -399,6 +402,7 @@ class _Rig:
         the test (prefetch_pass_now); None never runs one."""
         self.tc.park_window(a, b)
         self.app._replay_reset()
+        self._drawn_since_nav.clear()                 # a navigation: a new display
         self.event("timeline load [%s, %s]" % (_hm(a), _hm(b)))
         if prefetch == "auto" and not self.prefetch_on:
             self.prefetch_on = True
@@ -467,6 +471,34 @@ class _Rig:
             self.frame()
         self.event(f"drag release → {_view_txt(vb)}")
 
+    def wheel_xy(self, notches, at=None):
+        """The REAL wheel over the plot (ViewBox.wheelEvent, one notch per frame):
+        it zooms X AND Y about the cursor and turns Y autorange off at the first
+        notch. ``at`` = the cursor in data coordinates (x, y as painted: log10 on a
+        log axis); default the view's centre in X and the first curve's painted y
+        there — the user puts the cursor on the feature they zoom into."""
+        from qtpy.QtCore import QPointF
+        vb = self.panel._pi.vb
+        for _ in range(abs(notches)):
+            if at is None:
+                (x0, x1), (y0, y1) = vb.viewRange()
+                cx = 0.5 * (x0 + x1)
+                px, py = self.panel._curves[KEYS[0]].getData()
+                px = np.asarray(px if px is not None else [], dtype="f8")
+                py = np.asarray(py if py is not None else [], dtype="f8")
+                ok = np.isfinite(px) & np.isfinite(py)
+                cy = (float(np.interp(cx, px[ok], py[ok])) if ok.sum() > 1
+                      else 0.5 * (y0 + y1))
+            else:
+                cx, cy = at
+            pos = vb.mapFromView(QPointF(cx, cy))
+            ev = types.SimpleNamespace(delta=lambda n=notches: 120 if n > 0 else -120,
+                                       pos=lambda pos=pos: pos,
+                                       accept=lambda: None, ignore=lambda: None)
+            vb.wheelEvent(ev)
+            self.event(f"wheel(xy) {'in' if notches > 0 else 'out'} → {_view_txt(vb)}")
+            self.frame()
+
     def rubber_band(self, a, b):
         """A rubber-band zoom (ViewBox.showAxRect: setRange, then
         sigRangeChangedManually) onto [a, b]."""
@@ -514,6 +546,8 @@ class _Rig:
             for a, b in band:
                 if a <= lead and b > lead:
                     lead = b
+            drawn_before = self._drawn_since_nav.get(k, False)
+            self._drawn_since_nav[k] = drawn_before or span > 0.0
             self.log.append(dict(
                 f=self.frames.n, key=k, vx0=vx0, vx1=vx1,
                 n_view=int(inv.sum()), frac=span / w,
@@ -524,7 +558,7 @@ class _Rig:
                 buf_x0=float(buf.x[0]) if len(buf) else math.nan,
                 buf_x1=float(buf.x[-1]) if len(buf) else math.nan,
                 y_in=int((inv & (y >= vy0) & (y <= vy1)).sum()),
-                band=cover, band_lead=lead))
+                band=cover, band_lead=lead, band_ok=not drawn_before))
 
     def rows(self, key=KEYS[0]):
         return [r for r in self.log if r["key"] == key]
@@ -570,8 +604,11 @@ def _render(rig) -> str:
 def _shown(r):
     """The share of the view the chart SHOWS: the drawn polyline, plus what its
     loading band covers — there the chart says the data is coming (DESIGN §22 I-14),
-    it does not claim there is none."""
-    return min(1.0, r["frac"] + r.get("band", 0.0))
+    it does not claim there is none. The band counts ONLY until the line was first
+    drawn in the view after the navigation (``band_ok``): from then on a band must
+    never stand in for a line that was drawn and went missing (I-12, "never less")."""
+    band = r.get("band", 0.0) if r.get("band_ok", True) else 0.0
+    return min(1.0, r["frac"] + band)
 
 
 def _pops(rows, drop=0.5, recover=0.9):
@@ -1017,3 +1054,73 @@ def test_timeline_load_then_drag_and_zoom_never_pops(rig):
         f"{x['key']}: {len(x['unprompted'])} unprompted drops {x['unprompted'][:4]}, "
         f"{len(x['pops'])} pop-outs {x['pops'][:4]}, left-edge gap in {x['left']} of "
         f"{x['frames']} frames" for x in report)
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("prefetch", [None, "auto"])
+def test_a_fast_wheel_spin_never_loses_the_drawn_line(rig, prefetch):
+    """I-12 under a read in flight (review of phase B): a fast 30-notch wheel spin
+    after a hub load, faster than the hub answers (200 ms latency > the 150 ms
+    throttle), so the intermediate details are superseded and the view ends up
+    narrower than the base's point spacing. The line drawn across the view must
+    stay drawn while the last detail is on its way: an in-flight span is banded,
+    never a line break (only a span a read FAILED to serve breaks the line). It
+    used to vanish for 12 frames under the band, then come back."""
+    r = rig(pass_every=60)
+    r.frame(5)
+    r.timeline_load(prefetch=prefetch)
+    r.settle(40)
+    _require(r.rows()[-1]["frac"] > 0.9, "the loaded window was not drawn")
+    r.wheel(+30)
+    r.settle(60)
+    r.dump(f"fast_wheel_{prefetch}")
+    for k in KEYS:
+        rows = r.rows(k)
+        last = rows[-1]
+        _require(last["vx1"] - last["vx0"] < 10.0, "the spin did not zoom in deep")
+        pops = _pops(rows)
+        assert not pops, (
+            f"{k}: the drawn line left the view while a detail was in flight "
+            f"(frame lost, frame back, before, low): {pops[:4]}\n"
+            + _excerpt(r, pops[0][0] - 2, pops[0][1] + 1, k))
+
+
+@pytest.mark.ui
+def test_the_real_wheel_zooms_x_and_y_and_never_loses_the_drawn_line(rig):
+    """The scenario with the REAL wheel (ViewBox.wheelEvent): over the plot it zooms
+    X AND Y about the cursor and turns Y autorange off at the first notch — the rig's
+    plain wheel scales X only. The user zooms into what is under the cursor: the
+    line in view never pops, the X view never shows a left-edge gap, and the curve
+    under the cursor stays inside the Y view once the zoom re-query refined it (a
+    finer read lies within the coarse min/max envelope it replaces). A curve FAR
+    from the cursor may leave the Y view: that is the wheel's Y zoom (pyqtgraph),
+    not the data — the helios field check watches it (DESIGN §22.3)."""
+    r = rig(pass_every=60)
+    r.frame(5)
+    r.timeline_load(prefetch="auto")
+    r.settle(40)
+    r.wheel_xy(+8)
+    r.settle(60)
+    _require(not r.panel._pi.vb.autoRangeEnabled()[1], "the wheel kept Y autoranging")
+    under = r.rows(KEYS[0])[-1]
+    r.drag(-0.03, 30)
+    r.settle(60)
+    r.wheel_xy(-6)
+    r.settle(60)
+    r.drag(-0.02, 30)                            # across W0 into the earlier hub data
+    r.settle(120)
+    r.dump("scenario_real_wheel")
+    report = []
+    for k in KEYS:
+        rows = r.rows(k)
+        report.append(dict(key=k, unprompted=_unprompted_drops(rows),
+                           pops=_pops(rows), left=len(_left_gaps(rows)),
+                           frames=len(rows)))
+    bad = [x for x in report if x["unprompted"] or x["pops"] or x["left"]]
+    assert not bad, "\n".join(
+        f"{x['key']}: {len(x['unprompted'])} unprompted drops {x['unprompted'][:4]}, "
+        f"{len(x['pops'])} pop-outs {x['pops'][:4]}, left-edge gap in {x['left']} of "
+        f"{x['frames']} frames" for x in report)
+    assert under["y_in"] > 0, (
+        f"after the wheel zoom the curve under the cursor has no point inside the Y "
+        f"view ({under['n_view']} points in the X view)")

@@ -970,8 +970,9 @@ class ChartPanel(Panel):
         # ChartFeed's reads not yet served, per curve (DESIGN §22 I-14): a hatched band
         # BEHIND the curves over each pending span the curve has nothing drawn in —
         # "loading", or "failed" once the retries ran out — and the line never bridges
-        # such a span (set_pending). Display only.
-        self._pending: dict = {}              # key -> (loading spans, failed spans)
+        # a span a read FAILED to serve; a read still in flight never breaks it (I-12,
+        # set_pending). Display only.
+        self._pending: dict = {}              # key -> (loading, failed, in flight)
         self._band: list = []                 # the band drawn: [(a, b, state)]
         self._pending_items: list = []        # the band's region items, reused
         self._init_procedure_menu()
@@ -1783,23 +1784,30 @@ class ChartPanel(Panel):
         self._set_curve_data(key)
 
     # -- pending reads: the loading band (DESIGN §22 I-14) --------------------
-    def set_pending(self, key, loading=(), failed=()) -> None:
-        """ChartFeed's reads of ``key`` not served yet: ``loading`` spans (a read in
-        flight, or one that failed with a retry due) and ``failed`` spans (its retries
-        ran out). Where the curve has nothing drawn in such a span, a hatched band is
-        drawn behind the curves ("loading" grey, "failed" in the flag colour) and the
-        line is broken there instead of bridging it with a straight segment. A span
-        the curve still shows data in (I-12 keeps it) gets neither. Set by ChartFeed
-        only; display-only, never in an export."""
+    def set_pending(self, key, loading=(), failed=(), inflight=()) -> None:
+        """ChartFeed's reads of ``key`` not served yet: ``loading`` spans (a read
+        failed to serve them, a retry is due), ``failed`` spans (their retries ran
+        out) and ``inflight`` spans (a read on its way asks for them).
+
+        A loading or failed span the curve has nothing drawn in gets a hatched band
+        behind the curves ("loading" grey, "failed" in the flag colour) and the line
+        is broken there instead of bridging it with a straight segment. An in-flight
+        span NEVER breaks the line (I-12, "never less": a read on its way takes
+        nothing away — a zoom between two drawn samples keeps the segment joining
+        them until the result is spliced in); it is banded "loading" only beyond
+        the curve's drawn extent. A span the curve still shows data in (I-12 keeps
+        it) gets neither. Set by ChartFeed only; display-only (the recording plot
+        export's feed sends none, the export preview hides it)."""
         new = (tuple((float(a), float(b)) for a, b in loading),
-               tuple((float(a), float(b)) for a, b in failed))
-        old = self._pending.get(key, ((), ()))
+               tuple((float(a), float(b)) for a, b in failed),
+               tuple((float(a), float(b)) for a, b in inflight))
+        old = self._pending.get(key, ((), (), ()))
         if new == old:
             return
         buf = self._buf.get(key)
         x = np.asarray(buf.x) if buf is not None else np.empty(0)
         before = self._pending_breaks(key, x)
-        if new == ((), ()):
+        if new == ((), (), ()):
             self._pending.pop(key, None)
         else:
             self._pending[key] = new
@@ -1814,7 +1822,8 @@ class ChartPanel(Panel):
 
     def _pending_breaks(self, key, x) -> list:
         """Where the line must break for ``key``'s pending spans: the middle of each
-        one that holds no buffered sample yet lies inside the drawn extent."""
+        loading or failed span (a read FAILED to serve it) that holds no buffered
+        sample yet lies inside the drawn extent. Never an in-flight span (I-12)."""
         spans = self._pending.get(key)
         if not spans or x.size < 2:
             return []
@@ -1828,9 +1837,10 @@ class ChartPanel(Panel):
         return out
 
     def _update_pending_band(self) -> None:
-        """Lay the band out from the pending spans and what each curve draws: the
-        whole span where the curve has no sample in it, else the parts beyond the
-        curve's drawn extent."""
+        """Lay the band out from the pending spans and what each curve draws. A
+        loading or failed span: the whole span where the curve has no sample in it,
+        else the parts beyond the curve's drawn extent. An in-flight span: only the
+        parts beyond the drawn extent (inside it the line is drawn across, I-12)."""
         from ..store.intervals import merge
         parts: dict = {"loading": [], "failed": []}
         for key, spans in self._pending.items():
@@ -1848,6 +1858,7 @@ class ChartPanel(Panel):
                         parts[state].append((a, float(x[0])))
                     if b > x[-1]:
                         parts[state].append((float(x[-1]), b))
+            parts["loading"] += self._inflight_band(key, x, spans[2])
         band = [(a, b, st) for st in ("loading", "failed") for a, b in merge(parts[st])]
         self._band = band
         for i, (a, b, st) in enumerate(band):
@@ -1862,6 +1873,22 @@ class ChartPanel(Panel):
             it.show()
         for it in self._pending_items[len(band):]:
             it.hide()
+
+    def _inflight_band(self, key, x, spans) -> list:
+        """The band over ``key``'s in-flight spans: what lies beyond the curve's
+        drawn extent."""
+        out = []
+        for a, b in spans:
+            if b <= a:
+                continue
+            if not x.size:
+                out.append((a, b))                     # nothing drawn at all
+                continue
+            if a < x[0]:
+                out.append((a, min(b, float(x[0]))))
+            if b > x[-1]:
+                out.append((max(a, float(x[-1])), b))
+        return out
 
     def _band_item(self, i):
         """The i-th band region item (made on first use, then reused)."""
