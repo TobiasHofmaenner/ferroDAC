@@ -19,36 +19,14 @@ import os
 import time
 
 from ..core.control import ControlError, ControlSurface, ControlTimeout
-from ..core.interaction import ACKNOWLEDGE, CHOICE, CONFIRM
+from ..core.interaction import AnswerRefused
 from ..core.media import MediaError
 from ..core.reading import status_text
+from ..core.reserved import (READ_ONLY_TAG, RESERVED_KIND, ReservedProjectError,
+                             is_reserved_project_id, is_reserved_tag_kind, lab_refusal)
 from ..core.sinkvalue import SinkValueError
-from ..core.tag import REF_DIMS, SAMPLE_KIND, SEVERITIES, marker_to_dict
+from ..core.tag import REF_DIMS, REF_PROJECT, SAMPLE_KIND, SEVERITIES, marker_to_dict
 from .tasks import GuiTimeout
-
-
-def _coerce_answer(prompt, answer):
-    """Validate/coerce a control-surface answer to the shape the prompt's ``kind`` expects,
-    BEFORE it reaches the driver callback. The GUI can only ever produce well-typed answers,
-    but a connector/agent POSTs free JSON — an unchecked ``"no"`` string to a confirm reads
-    truthy and could drive hardware. Raises :class:`ControlError` on a mismatch (fail safe)."""
-    kind = getattr(prompt, "kind", CONFIRM)
-    if kind == CONFIRM:
-        if not isinstance(answer, bool):
-            raise ControlError(
-                f"answer for a 'confirm' request must be a boolean (true/false), not {answer!r}")
-        return answer
-    if kind == ACKNOWLEDGE:
-        return True                      # an acknowledge is just 'seen' — the value is moot
-    if kind == CHOICE:
-        opts = list(getattr(prompt, "options", None) or [])
-        if answer not in opts:
-            raise ControlError(f"answer for a 'choice' request must be one of {opts}")
-        return answer
-    # TEXT (and any unknown kind) — a string; a missing/None answer is not one
-    if answer is None:
-        raise ControlError("answer for a 'text' request must be a string")
-    return str(answer)
 
 
 # The photo categories a companion (phone) upload can be filed under — a fixed,
@@ -168,7 +146,11 @@ def _project_dict(project) -> dict:
 
 
 def _project_by_id(app, pid: str):
-    """The tracked project with id `pid`, or a ControlError (also the None-manager guard)."""
+    """The tracked project with id `pid`, or a ControlError (also the None-manager
+    guard). The Lab (``core.reserved``) is refused by name: this version never opens
+    or changes it."""
+    if is_reserved_project_id(str(pid)):
+        raise ControlError(lab_refusal("opened or changed"))
     pm = getattr(app, "_project_mgr", None)
     proj = pm.get(str(pid)) if pm is not None else None
     if proj is None:
@@ -187,6 +169,8 @@ def _tag_add_fields(p: dict) -> dict:
     kw: dict = {}
     if p.get("kind"):
         kw["kind"] = str(p["kind"])
+        if is_reserved_tag_kind(kw["kind"]):
+            raise ControlError(f"tag.add: {RESERVED_KIND}")
     if "severity" in p:
         sev = str(p["severity"])
         if sev not in SEVERITIES:
@@ -209,6 +193,8 @@ def _tag_add_fields(p: dict) -> dict:
             dim, _, rid = str(r).partition(":")
             if dim not in REF_DIMS or not rid:
                 raise ControlError(f"tag.add: bad ref {r!r} (dims: {list(REF_DIMS)})")
+            if dim == REF_PROJECT and is_reserved_project_id(rid):
+                raise ControlError(f"tag.add: {lab_refusal('curated')}")
         kw["refs"] = [str(r) for r in refs]
     return kw
 
@@ -895,7 +881,9 @@ def build_control_surface(app) -> ControlSurface:
         projs = pm.projects() if pm is not None else []
         return {"active": active,
                 "projects": [{"id": p.id, "name": p.name} for p in projs]}
-    s.query("project.list", gui(_project_list), description="List projects + the active one.",
+    s.query("project.list", gui(_project_list),
+            description="List projects + the active one. The Lab (ferrodac-lab), "
+                        "which needs a newer ferroDAC, is not listed.",
             returns="{active: id, projects: [{id, name}]}")
 
     s.query("layout.get", gui(lambda _: app.dashboard.export_layout()),
@@ -916,7 +904,9 @@ def build_control_surface(app) -> ControlSurface:
         keep = _tag_list_filter(p)
 
         def read():
-            rows = app.dashboard.markers.to_list(include_unparsed=False)
+            # campaign events (core.reserved) are never listed: read-only here
+            rows = app.dashboard.markers.to_list(include_unparsed=False,
+                                                 include_reserved=False)
             return rows if keep is None else [d for d in rows if keep(d)]
         return on_gui(read, effect=False)
     s.query("tag.list", _tag_list,
@@ -926,7 +916,9 @@ def build_control_surface(app) -> ControlSurface:
                         "overlaps the window — an open 'sample' span runs on); 'ref' "
                         "('project:<id>', 'sample:<id>' or 'procedure:<instance>'); "
                         "'project' (a project id in its projects); "
-                        "'include_deleted': false drops the tombstones.",
+                        "'include_deleted': false drops the tombstones. Campaign "
+                        "events (kind 'campaign-event', written by a newer "
+                        "ferroDAC) are not listed.",
             params={"kind": {"type": "string"}, "t0": {"type": "number"},
                     "t1": {"type": "number"}, "ref": {"type": "string"},
                     "project": {"type": "string"},
@@ -1094,7 +1086,7 @@ def build_control_surface(app) -> ControlSurface:
     def _tag_add(p):
         if "label" not in p:
             raise ControlError("tag.add needs 'label'")
-        kw = _tag_add_fields(p)
+        kw = _tag_add_fields(p)             # refuses the campaign-event kind, the Lab
         mid = app.dashboard.markers.add(float(p.get("t") or time.time()),
                                         str(p["label"]), comment=str(p.get("comment", "")),
                                         **kw)
@@ -1116,6 +1108,8 @@ def build_control_surface(app) -> ControlSurface:
     def _project_switch(p):
         if "id" not in p:
             raise ControlError("project.switch needs 'id'")
+        if is_reserved_project_id(str(p["id"])):
+            raise ControlError(f"project.switch: {lab_refusal('opened')}")
         app._switch_project(str(p["id"]))
         return {"ok": True, "active": str(p["id"])}
     s.register("project.switch", gui(_project_switch),
@@ -1239,6 +1233,8 @@ def build_control_surface(app) -> ControlSurface:
     def _tag_update(p):
         mid = str(p["id"])
         markers = app.dashboard.markers
+        if markers.is_read_only(mid):                   # a campaign event (core.reserved)
+            raise ControlError(f"tag.update: {READ_ONLY_TAG}")
         if markers.get(mid) is None:                    # get() hides tombstones
             raise ControlError(f"tag.update: no tag {mid!r}")
         # whitelist the editable fields (update() blindly setattr()s anything given)
@@ -1271,6 +1267,8 @@ def build_control_surface(app) -> ControlSurface:
     def _tag_remove(p):
         mid = str(p["id"])
         markers = app.dashboard.markers
+        if markers.is_read_only(mid):                   # a campaign event (core.reserved)
+            raise ControlError(f"tag.remove: {READ_ONLY_TAG}")
         if markers.get(mid) is None:                    # already gone / tombstoned
             raise ControlError(f"tag.remove: no tag {mid!r}")
         markers.remove(mid)                             # tombstone (deleted=True, ver+1)
@@ -1715,8 +1713,8 @@ def build_control_surface(app) -> ControlSurface:
             description="List OPEN device requests — questions a device raised that need an "
                         "operator answer before it proceeds. Answer one with device.respond. "
                         "'kind' says how to answer: confirm→bool, choice→one of 'options', "
-                        "text→string, acknowledge→true. 'severity' critical means it is "
-                        "blocking + sticky (never auto-resolves).",
+                        "text→a non-blank string, acknowledge→true. 'severity' critical "
+                        "means it is blocking + sticky (never auto-resolves).",
             returns="[{id, device_id, question, kind, title, options, severity, timeout, "
                     "on_timeout, created}]")
 
@@ -1727,22 +1725,26 @@ def build_control_surface(app) -> ControlSurface:
         if "answer" not in p:
             raise ControlError("device.respond needs 'answer' (per the prompt's kind — see "
                                "device.prompts)")
-        prompt = app.interactions.get(pid)
-        if prompt is None:                         # unknown / already answered — not a no-op
+        if app.interactions.get(pid) is None:      # unknown / already answered — not a no-op
             raise ControlError(
                 f"no open request {pid!r} (already answered? check device.prompts)")
-        answer = _coerce_answer(prompt, p.get("answer"))   # a wrong-typed answer must not drive hardware
         by = f"connector:{p['_caller']}" if p.get("_caller") else "connector"
-        ok = app.interactions.resolve(pid, answer, by=by)
-        if not ok:                                 # lost the race to another responder
+        try:
+            # the store checks the answer against the prompt's kind (one check for every
+            # surface): a wrong-typed answer must not drive hardware
+            answer = app.interactions.respond(pid, p.get("answer"), by=by)
+        except AnswerRefused as exc:               # the request stays open
+            raise ControlError(f"answer refused: {exc}") from None
+        if answer is None:                         # lost the race to another responder
             raise ControlError(f"request {pid!r} was already answered (first-responder-wins)")
         return {"ok": True, "id": pid, "answer": answer}
     s.register("device.respond", gui(_device_respond),
                description="Answer an OPEN device request by id (see device.prompts). 'answer' "
                            "matches the prompt's kind: a bool for confirm, one of 'options' for "
-                           "choice, a string for text, true for acknowledge. First responder "
-                           "wins — resolving invokes the device's callback once, the prompt "
-                           "closes, and a provenance tag records the outcome.",
+                           "choice, a non-blank string for text, true for acknowledge; any "
+                           "other answer is refused with an error and the request stays open. "
+                           "First responder wins — resolving invokes the device's callback "
+                           "once, the prompt closes, and a provenance tag records the outcome.",
                params={"id": {"type": "string", "required": True},
                        "answer": {"type": "any"}},
                returns="{ok, id, answer}")
@@ -1774,7 +1776,10 @@ def build_control_surface(app) -> ControlSurface:
         # track() ADOPTS an existing project folder or CREATES one, then registers it
         # (Project.create refuses a filesystem/home/system root -> ControlError). It
         # does NOT steal the active project when one is already active.
-        proj = pm.track(str(path), str(name) if name else None)
+        try:
+            proj = pm.track(str(path), str(name) if name else None)
+        except ReservedProjectError as exc:     # a folder holding the Lab
+            raise ControlError(f"project.create: {exc}") from exc
         return _project_dict(proj)
     s.register("project.create", gui(_project_create),
                description="Create (or adopt) a LOCAL project folder at 'path' and track "
@@ -2032,7 +2037,9 @@ def build_control_surface(app) -> ControlSurface:
             sw = getattr(app, "store_writer", None)
             root = app._project_root() if hasattr(app, "_project_root") else None
             return {"sources": app.dashboard.export_sources(),
-                    "tags": app.dashboard.markers.to_list(include_unparsed=False),
+                    # campaign events (core.reserved) never reach tags.csv
+                    "tags": app.dashboard.markers.to_list(include_unparsed=False,
+                                                          include_reserved=False),
                     "t0": float(t0), "t1": float(t1),
                     "resolver": getattr(app, "resolver", None),
                     "store": sw.store if sw is not None else None, "root": root}

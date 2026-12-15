@@ -44,9 +44,13 @@ def test_selfcheck_core_checks_pass_in_dev_env(tmp_path):
     assert report["ok"] is True
     assert not failed
     names = [c["name"] for c in report["checks"]]
-    assert names == ["imports", "units", "contract", "store", "drivers", "assets", "ocr"]
+    assert names == ["imports", "units", "contract", "store", "drivers", "assets", "git",
+                     "ocr"]
     assert _check(report, "ocr")["required"] is False      # OCR never blocks a release
-    assert all(c["required"] for c in report["checks"] if c["name"] != "ocr")
+    git = _check(report, "git")                            # required only where the
+    assert git["required"] is False and git["ok"], git     # build bundles it (Windows)
+    assert "credential helper work" in git["detail"]
+    assert all(c["required"] for c in report["checks"] if c["name"] not in ("ocr", "git"))
     assert report["frozen"] is False
     assert report["version"] and report["platform"]
 
@@ -207,3 +211,39 @@ def test_assets_check_needs_the_bundled_procedure_library(tmp_path, monkeypatch)
         selfcheck._check_assets()
     (lib / "pumpdown.py").write_text("x")
     assert "1 built-in procedures" in selfcheck._check_assets()
+
+
+def _frozen_windows(monkeypatch, bundle):
+    """Pretend to be the frozen Windows app whose bundle folder is ``bundle`` (the
+    platform itself stays: shutil.which must keep working here)."""
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "_MEIPASS", str(bundle), raising=False)
+    monkeypatch.setattr(selfcheck, "_bundles_git", lambda: True)
+
+
+def test_git_check_is_required_where_the_build_bundles_mingit(monkeypatch):
+    assert dict((n, req) for n, req, _ in selfcheck._checks(False))["git"] is False
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert dict((n, req) for n, req, _ in selfcheck._checks(False))["git"] is True
+
+
+def test_git_check_fails_a_windows_build_without_its_mingit(tmp_path, monkeypatch):
+    """The CI runner has its own git on PATH, so 'git runs' alone would pass a build
+    that lost the bundled MinGit: the check requires the bundled one."""
+    _frozen_windows(monkeypatch, tmp_path)
+    with pytest.raises(selfcheck.CheckFailed, match="the bundled MinGit is missing"):
+        selfcheck._check_git()
+    cmd = tmp_path / "mingit" / "cmd"                     # there, but not what runs
+    cmd.mkdir(parents=True)
+    (cmd / "git.exe").write_bytes(b"MZ")
+    with pytest.raises(selfcheck.CheckFailed, match="not the bundled"):
+        selfcheck._check_git()
+
+
+def test_git_check_reports_a_missing_git(tmp_path, monkeypatch):
+    empty = tmp_path / "no-git-here"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    with pytest.raises(selfcheck.CheckFailed, match="git is not installed"):
+        selfcheck._check_git()

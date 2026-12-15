@@ -188,3 +188,95 @@ def test_set_remote_refuses_an_invalid_url(qapp, tmp_path, monkeypatch, git_isol
         assert changed == [typed["url"]] and repo.remote_url() == typed["url"]
     finally:
         dlg.deleteLater()
+
+
+def test_dialog_shows_the_automatic_sync_line_and_follows_it(qapp, tmp_path, git_isolated):
+    """Never silent: why a project does not sync (or fails to) is on the History
+    dialog, re-read when the sync state changes."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.history_view import HistoryDialog
+    p = tmp_path / "p"
+    p.mkdir()
+    line = ["Automatic sync with the hub: failing — Not synced: the hub did not hand "
+            "out the git credential. Next try in 5 min."]
+    dlg = HistoryDialog(ProjectRepo(str(p)), "P", None, sync_status=lambda: line[0])
+    try:
+        assert not dlg._sync_lbl.isHidden() and dlg._sync_lbl.text() == line[0]
+        line[0] = "Automatic sync with the hub: on — last synced at 14:02: Up to date."
+        dlg.refresh_sync()
+        assert dlg._sync_lbl.text() == line[0]
+        line[0] = ""
+        dlg.refresh_sync()
+        assert dlg._sync_lbl.isHidden()
+    finally:
+        dlg.deleteLater()
+
+
+def test_dialog_opens_without_git(qapp, tmp_path, monkeypatch):
+    """A PC without git: the dialog opens and says so (it used to raise
+    FileNotFoundError out of refresh())."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.history_view import HistoryDialog
+    p = tmp_path / "p"
+    (p / ".git").mkdir(parents=True)                      # a repo from when git was there
+    empty = tmp_path / "no-git-here"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    dlg = HistoryDialog(ProjectRepo(str(p)), "P", None,
+                        sync_status=lambda: "Project history and the hub file sync are "
+                                            "off: git is not installed.")
+    try:
+        assert dlg._remote_lbl.text() == "Remote: unknown — git does not run here"
+        assert "git is not installed" in dlg._sync_lbl.text()
+    finally:
+        dlg.deleteLater()
+
+
+def test_app_history_dialog_carries_the_sync_line_and_opens_without_git(
+        qapp, make_window, tmp_path, monkeypatch):
+    import time
+
+    from ferrodac.core.gitbin import GIT_MISSING, GitProbe
+    w = make_window()
+    end = time.monotonic() + 10                           # the startup probe lands first
+    while w._project_sync._git is None and time.monotonic() < end:
+        qapp.processEvents()
+        time.sleep(0.01)
+    assert w._project_sync._git is not None and w._project_sync._git.ok
+    w._project_sync.set_git(GitProbe(False, error=GIT_MISSING))
+    empty = tmp_path / "no-git-here"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+    w._open_history()                                     # no FileNotFoundError
+    dlg = w._history_dialog
+    assert dlg is not None
+    assert dlg._sync_lbl.text() == ("Project history and the hub file sync are off: "
+                                    "git is not installed.")
+    w._project_sync.set_git(GitProbe(True, version="git version 2", path="/x/git"))
+    assert dlg._sync_lbl.text() == ("Automatic sync with the hub: off — not a hub "
+                                    "project.")
+    dlg.close()
+    w.close()
+
+
+def test_app_history_dialog_sends_the_hub_token_only_to_the_hubs_repo(
+        qapp, make_window, monkeypatch, git_isolated):
+    """A manual push/pull of a remote set by hand (another host) uses this machine's
+    own git credentials — the hub's token is never handed to it."""
+    w = make_window()
+    pid = w._project_mgr.active.id
+    hub_url = f"https://hub.invalid/ferrodac/{pid}.git"
+    monkeypatch.setattr(w.hub, "git_credential", lambda p: (hub_url, "ferrodac", "TOKEN"))
+    repo = w._project_repo()
+    repo.init()
+    repo.set_remote("https://example.com/lab/data.git")
+    w._open_history()
+    dlg = w._history_dialog
+    assert dlg is not None
+    try:
+        assert dlg._git_cred() is None                    # a remote set by hand
+        repo.set_remote(hub_url)
+        assert dlg._git_cred() == ("ferrodac", "TOKEN")   # the hub's own repo
+    finally:
+        dlg.close()
+        w.close()

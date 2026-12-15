@@ -25,11 +25,13 @@ import asyncio
 import logging
 import threading
 import time
+import uuid as _uuid
 from collections import deque
 
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from ferrodac_contract.v1 import data_plane_pb2_grpc as rpc
 
+from ..core.interaction import NO_ANSWER, TRIGGER
 from . import CONTRACT_VERSION, call_soon_safe, convert, watch_connectivity
 from .session import ReconnectingClient
 
@@ -48,6 +50,23 @@ _LIFECYCLE_LANE = "\0lifecycle"
 # The Ack detail of an operation dropped because its deadline passed in the lane.
 _EXPIRED_DETAIL = ("expired on the agent before it could run (queued behind a slow "
                    "operation on this device) — NOT applied")
+
+
+# A hub id a prompt was re-asked away from (reissue_prompt) still names that prompt for
+# an answer already queued at the hub before its close: the newest few per prompt.
+_RETIRED_KEEP = 32
+# The longest answerer label (PromptResponse.by) handed on: any hub client sets it, and
+# it travels into the status line, the log, the provenance tag and every close.
+_MAX_BY = 120
+
+
+def _with_id(wire, prompt_id: str):
+    """A copy of a pb.WirePrompt under another id (the published one is never mutated:
+    a queued message may still hold it)."""
+    out = type(wire)()
+    out.CopyFrom(wire)
+    out.id = prompt_id
+    return out
 
 
 class _Uplink:
@@ -152,7 +171,14 @@ class HubAgent(ReconnectingClient):
         # network blip / hub restart left viewers blind to still-open prompts. Only
         # ever fed by publish_prompt (the app publishes LOCAL prompts only), so a
         # remote-injected prompt can never echo back through here.
+        # Keyed by the LOCAL prompt id (the app's store, the driver, the provenance
+        # tag); the wire carries the HUB id, which differs only after reissue_prompt
+        # asked the question again under a new id (a refused answer, G12).
         self._open_prompts: dict = {}
+        # local prompt id -> deque of the hub ids it was re-asked AWAY from (the newest
+        # _RETIRED_KEEP): an answer queued at the hub under one of them before its close
+        # still reaches us, and is for this prompt (see _local_prompt_id).
+        self._retired_prompt_ids: dict = {}
         # (uuid, source_id, active) — viewers started/stopped watching a camera
         # (§9). Called on the AGENT's asyncio thread; the wirer marshals.
         self._on_frame_demand = on_frame_demand
@@ -390,7 +416,18 @@ class HubAgent(ReconnectingClient):
         """A viewer answered one of THIS agent's prompts (§7.3) → hand the answer to the
         wirer, which resolves it in the local store (→ the driver's on_response → RESPOND to
         the device). first-responder-wins is arbitrated there; an answer for a gone prompt
-        no-ops. Runs on the agent loop — the callback marshals to the GUI thread."""
+        no-ops. Runs on the agent loop — the callback marshals to the GUI thread.
+
+        The answer is handed on as it came, never guessed (G12): boolean → a bool, text →
+        a str, a bare trigger → TRIGGER, no value → NO_ANSWER. The store checks it against
+        the prompt's kind (core.interaction.coerce_answer) and refuses what does not fit;
+        nothing here turns into True. ``by`` is cut to _MAX_BY characters.
+
+        The hub id is mapped back to the local prompt id (_local_prompt_id), also when it
+        is one the prompt was re-asked away from (reissue_prompt): the hub acked such an
+        answer to its viewer before the close reached it, and it answers the same, still
+        open question, so it is checked and counted like any other (first responder
+        wins) — never dropped unseen."""
         if self._on_prompt_response is None:
             return
         which = pr.WhichOneof("value")
@@ -398,31 +435,96 @@ class HubAgent(ReconnectingClient):
             answer = pr.boolean
         elif which == "text":
             answer = pr.text
+        elif which == "trigger" and pr.trigger:
+            answer = TRIGGER                       # the wire's acknowledge; typed in the store
         else:
-            answer = True                          # trigger → acknowledge
+            answer = NO_ANSWER                     # refused in the store, never read as True
+        by = pr.by if len(pr.by) <= _MAX_BY else pr.by[:_MAX_BY - 1] + "…"
+        with self._lock:
+            pid, retired = self._local_prompt_id(pr.id)
+        if retired:
+            log.info("hub answer to %s, an earlier id of prompt %s (asked again since), "
+                     "taken for that prompt", pr.id, pid)
         try:
-            self._on_prompt_response(pr.id, answer, pr.by)
+            self._on_prompt_response(pid, answer, by)
         except Exception:                          # noqa: BLE001 — a bad callback ≠ break session
             log.debug("prompt-response callback failed", exc_info=True)
+
+    def _local_prompt_id(self, hub_id: str) -> tuple:
+        """``(local id, retired)`` for a hub prompt id (caller holds ``_lock``): the open
+        prompt it is the current hub id of; or the one it was re-asked away from
+        (``retired`` True: the original id, or one of the newest _RETIRED_KEEP later
+        ones). An id the mirror does not know passes through unchanged: a closed
+        prompt's, which the store no-ops on."""
+        wire = self._open_prompts.get(hub_id)
+        if wire is not None:                       # a local id: current, or re-asked away
+            return hub_id, wire.id != hub_id
+        for local_id, w in self._open_prompts.items():
+            if w.id == hub_id:
+                return local_id, False
+        for local_id, ids in self._retired_prompt_ids.items():
+            if hub_id in ids:
+                return local_id, True
+        return hub_id, False
 
     # -- interaction prompts (§7.3): mirror opens/closes to the hub -----------
     def publish_prompt(self, wire) -> None:
         """Mirror an OPEN device prompt (a pb.WirePrompt) up to the hub so viewers see it.
         Also recorded in the open-prompt mirror, which _outgen replays on every
         (re)connect — so a prompt published while offline / before the first session
-        still reaches the hub, and a reconnect re-opens what the hub closed."""
+        still reaches the hub, and a reconnect re-opens what the hub closed. ``wire.id``
+        is the local id; a re-issued prompt goes out under its current hub id."""
+        local_id = wire.id
         with self._lock:
-            self._open_prompts[wire.id] = wire
-        self._send(pb.AgentMessage(prompt=pb.PromptEvent(opened=wire)))
+            known = self._open_prompts.get(local_id)
+            if known is not None and known.id != local_id:
+                wire = _with_id(wire, known.id)    # re-issued: keep its new hub id
+            self._open_prompts[local_id] = wire
+        self._send_prompt_opened(wire)
 
     def close_prompt(self, prompt_id: str, answer_text: str = "", by: str = "") -> None:
         """Mirror a prompt RESOLUTION up to the hub → every viewer withdraws it. Drops
         it from the replay mirror too, so a prompt resolved while offline is never
-        resurrected on the next (re)connect."""
+        resurrected on the next (re)connect. ``prompt_id`` is the local id; the close
+        names the id the hub knows it by."""
         with self._lock:
-            self._open_prompts.pop(str(prompt_id), None)
+            wire = self._open_prompts.pop(str(prompt_id), None)
+            self._retired_prompt_ids.pop(str(prompt_id), None)
+        self._send_prompt_closed(wire.id if wire is not None else str(prompt_id),
+                                 answer_text, by)
+
+    def reissue_prompt(self, prompt_id: str, answer_text: str = "", by: str = ""):
+        """Ask an open prompt's question again under a NEW hub id (G12), after the app
+        refused a viewer's answer to it. The hub acked that answer as soon as it queued
+        it and has no way to carry a refusal back, so the agent closes the prompt on the
+        hub (``answer_text`` says why, e.g. "refused: <reason>") and opens the same
+        question under a new id: every viewer, a 1.4.0 one included, withdraws the card
+        and gets it back. An answer to the old id that reaches the hub after the close is
+        refused there (ok=false); one it had queued already still reaches us and counts
+        for this prompt (see _local_prompt_id). Locally nothing changes: the store, the
+        driver and the provenance tag keep ``prompt_id``. Returns the new hub id, or None
+        when this agent never published the prompt. (The app paces re-asks:
+        ui.interactions.HubReasks.)"""
+        local_id = str(prompt_id)
+        with self._lock:
+            old = self._open_prompts.get(local_id)
+            if old is None:
+                return None
+            new = _with_id(old, _uuid.uuid4().hex)
+            self._open_prompts[local_id] = new
+            if old.id != local_id:                 # the local id itself is always known
+                self._retired_prompt_ids.setdefault(
+                    local_id, deque(maxlen=_RETIRED_KEEP)).append(old.id)
+        self._send_prompt_closed(old.id, answer_text, by)
+        self._send_prompt_opened(new)
+        return new.id
+
+    def _send_prompt_opened(self, wire) -> None:
+        self._send(pb.AgentMessage(prompt=pb.PromptEvent(opened=wire)))
+
+    def _send_prompt_closed(self, hub_id: str, answer_text="", by="") -> None:
         self._send(pb.AgentMessage(prompt=pb.PromptEvent(closed=pb.PromptClosed(
-            id=str(prompt_id), answer_text=str(answer_text), by=str(by)))))
+            id=str(hub_id), answer_text=str(answer_text), by=str(by)))))
 
     @staticmethod
     def _command_value(cmd):

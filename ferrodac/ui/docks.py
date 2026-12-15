@@ -8,6 +8,7 @@ callbacks), so they stay independently testable."""
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -42,6 +43,7 @@ from qtpy.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSpinBox,
+    QSplitter,
     QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
@@ -50,18 +52,21 @@ from qtpy.QtWidgets import (
 )
 
 from ..core.manager import DeviceManager
-from ..core.device import DeviceDescriptor, RateMode, SinkKind
+from ..core.device import DeviceDescriptor, RateMode, SinkKind, is_simulated
 from ..core.reading import status_text
 from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
-from ._common import FLAG_COLOR, STATUS_COLORS, clear_layout, clock_text, color_for, fmt
+from ._common import (FLAG_COLOR, STATUS_COLORS, app_settings, clear_layout, clock_text,
+                      color_for, fmt)
 from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
 from ..core.tag import color_for as tag_color
 from ..core.tag import NO_SAMPLE
+from ..core.reserved import (LAB_LABEL, RESERVED_KIND, is_reserved_project_id,
+                             is_reserved_tag_kind, lab_tip)
 
 
 # --------------------------------------------------------------------------- #
@@ -231,6 +236,7 @@ class DeviceCard(QFrame):
     def __init__(self, desc: DeviceDescriptor, active: bool, on_action,
                  on_configure=None, awaiting=False, parent=None):
         super().__init__(parent)
+        self.desc = desc
         self.setObjectName("DeviceCard")
         self.setStyleSheet(
             "#DeviceCard { background:#171c26; border:1px solid #232a38;"
@@ -280,7 +286,23 @@ class DeviceCard(QFrame):
             bits.append(f"{n} source{'s' if n != 1 else ''}")
         info = QLabel("   ·   ".join(bits))
         info.setStyleSheet("color:#8b95a4; font-size:11px;")
-        lay.addWidget(info)
+        if is_simulated(desc):
+            # a fake_* dev/test device, not an instrument: badged on the status row
+            # (the header row is already full at the default window width)
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            sim = QLabel("SIM")
+            sim.setObjectName("SimBadge")
+            sim.setStyleSheet("#SimBadge { color:#d2a8ff; background:#221a2e;"
+                              " border-radius:6px; padding:0 5px; font-size:10px;"
+                              " font-weight:700; }")
+            sim.setToolTip("Simulated device: no hardware behind it")
+            row.addWidget(sim)
+            row.addWidget(info)
+            row.addStretch(1)
+            lay.addLayout(row)
+        else:
+            lay.addWidget(info)
 
 
 # --------------------------------------------------------------------------- #
@@ -913,9 +935,38 @@ class RemoteControlDialog(QDialog):
 
 
 # --------------------------------------------------------------------------- #
-#  Devices panel (left dock)
+#  Devices panel (the Devices window's content)
 # --------------------------------------------------------------------------- #
+#: Per-machine settings of the Devices window (app_settings()).
+SHOW_SIM_KEY = "devices/show_sim"      # bool, default off: simulated devices hidden
+SPLIT_KEY = "devices/splitter"         # JSON [available, active, other clients] shares
+_DEFAULT_SPLIT = (0.25, 0.5, 0.25)     # the old fixed 1/2/1 stretches
+_SPLIT_SCALE = 10000                   # setSizes() units; QSplitter scales to its height
+
+
+def load_split_ratios() -> list:
+    """The Devices window's saved section proportions: three positive fractions that
+    sum to 1, or the default 1/2/1 when none are saved or the value is unreadable."""
+    raw = str(app_settings().value(SPLIT_KEY, "", type=str) or "")
+    try:
+        vals = [float(v) for v in json.loads(raw)] if raw else []
+    except (TypeError, ValueError):            # not JSON, not a list of numbers
+        vals = []
+    if len(vals) != 3 or not all(math.isfinite(v) and v > 0 for v in vals):
+        return list(_DEFAULT_SPLIT)
+    total = sum(vals)
+    return [v / total for v in vals]
+
+
 class DevicesPanel(QWidget):
+    """Available devices (this computer), Active devices and other clients' devices,
+    each a section of a vertical splitter whose boundaries the user drags (the
+    proportions are remembered per machine). Simulated devices are hidden unless
+    "Show simulated devices" is ticked (also per machine); an active one always shows,
+    badged SIM, so a running device never seems to vanish."""
+
+    SPLIT_SAVE_MS = 400                  # a drag's last move → save the proportions
+
     def __init__(self, manager: DeviceManager, on_configure, hub=None,
                  interactions=None, parent=None):
         super().__init__(parent)
@@ -926,6 +977,14 @@ class DevicesPanel(QWidget):
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
         root.setSpacing(6)
+        # every bench has the fake_* devices (and 1.4 clients still advertise theirs),
+        # so they crowd out the instruments: off by default
+        self._show_sim = QCheckBox("Show simulated devices")
+        self._show_sim.setToolTip("List the simulated (hardware-free) devices of this "
+                                  "computer and of other clients. Active ones always show.")
+        self._show_sim.setChecked(bool(app_settings().value(SHOW_SIM_KEY, False, type=bool)))
+        self._show_sim.toggled.connect(self._on_show_sim)
+        root.addWidget(self._show_sim)
         # opt-out: advertise our AVAILABLE devices to other clients (default on)
         self._share = QCheckBox("Share my available devices with other clients")
         self._share.setChecked(hub.share_devices if hub is not None else True)
@@ -933,17 +992,30 @@ class DevicesPanel(QWidget):
         if hub is not None:
             self._share.toggled.connect(hub.set_share_devices)
         root.addWidget(self._share)
-        self._avail_label, avail_scroll, self._avail_layout = self._section("Available")
-        self._active_label, active_scroll, self._active_layout = self._section("Active")
+        self._avail_label, _, self._avail_layout, avail_pane = self._section("Available")
+        self._active_label, _, self._active_layout, active_pane = self._section("Active")
         # other clients' addable devices (grouped by client)
-        self._remote_label, self._remote_scroll, self._remote_layout = \
+        self._remote_label, _, self._remote_layout, self._remote_pane = \
             self._section("Available on other clients")
-        root.addWidget(self._avail_label)
-        root.addWidget(avail_scroll, 1)
-        root.addWidget(self._active_label)
-        root.addWidget(active_scroll, 2)
-        root.addWidget(self._remote_label)
-        root.addWidget(self._remote_scroll, 1)
+        self.splitter = QSplitter(Qt.Orientation.Vertical)
+        self.splitter.setObjectName("DevicesSplitter")
+        self.splitter.setChildrenCollapsible(False)   # dragged small, never shut
+        self.splitter.setHandleWidth(9)
+        self.splitter.setStyleSheet(
+            "#DevicesSplitter::handle { background:#232a38; margin:3px 36px;"
+            " border-radius:1px; }"
+            "#DevicesSplitter::handle:hover { background:#3a4a63; }"
+            "#DevicesSplitter::handle:pressed { background:#58a6ff; }")
+        for i, pane in enumerate((avail_pane, active_pane, self._remote_pane)):
+            self.splitter.addWidget(pane)
+            self.splitter.setCollapsible(i, False)
+        self._restore_split()
+        root.addWidget(self.splitter, 1)
+        self._split_save = QTimer(self)
+        self._split_save.setSingleShot(True)
+        self._split_save.setInterval(self.SPLIT_SAVE_MS)
+        self._split_save.timeout.connect(self.save_split)
+        self.splitter.splitterMoved.connect(self._split_moved)
         manager.available_changed.connect(self._rebuild_available)
         manager.active_changed.connect(self._rebuild_active)
         if interactions is not None:            # an open/answered request → re-badge cards
@@ -955,26 +1027,84 @@ class DevicesPanel(QWidget):
         self._rebuild_remote()
 
     def _section(self, title):
+        """One splitter pane: a header over a scrolling list of cards. Its minimum
+        height (the header plus a sliver of the list) keeps the header in view."""
+        pane = QWidget()
+        pv = QVBoxLayout(pane)
+        pv.setContentsMargins(0, 2, 0, 0)
+        pv.setSpacing(4)
         label = QLabel(title)
         label.setStyleSheet("font-size:12px; font-weight:700; color:#c7d0db;")
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setMinimumHeight(28)
         host = QWidget()
         v = QVBoxLayout(host)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(6)
         v.addStretch(1)
         scroll.setWidget(host)
-        return label, scroll, v
+        pv.addWidget(label)
+        pv.addWidget(scroll, 1)
+        return label, scroll, v, pane
 
+    # -- simulated devices --
+    def _on_show_sim(self, on: bool) -> None:
+        app_settings().setValue(SHOW_SIM_KEY, bool(on))
+        self._rebuild_available()
+        self._rebuild_remote()
+
+    def _offered(self, descs) -> "tuple[list, int]":
+        """(the addable devices to list, how many simulated ones are hidden)."""
+        descs = list(descs)
+        if self._show_sim.isChecked():
+            return descs, 0
+        shown = [d for d in descs if not is_simulated(d)]
+        return shown, len(descs) - len(shown)
+
+    @staticmethod
+    def _header(title: str, shown: int, hidden: int) -> str:
+        note = f"  ·  {hidden} simulated hidden" if hidden else ""
+        return f"{title}  ({shown}){note}"
+
+    # -- section proportions --
+    def _split_moved(self, _pos: int, _index: int) -> None:
+        self._split_save.start()                 # (re)armed by every move of a drag
+
+    def _restore_split(self) -> None:
+        self.splitter.setSizes([round(r * _SPLIT_SCALE) for r in load_split_ratios()])
+
+    def save_split(self) -> None:
+        """Remember the sections' proportions, not their pixels, so they hold at any
+        window height. A hidden section (nothing listed from other clients) keeps its
+        saved share."""
+        self._split_save.stop()
+        sizes = self.splitter.sizes()
+        shown = [i for i in range(self.splitter.count())
+                 if not self.splitter.widget(i).isHidden()]
+        if not shown or any(sizes[i] <= 0 for i in shown):
+            return                               # not laid out yet: nothing to keep
+        ratios = load_split_ratios()
+        px = sum(sizes[i] for i in shown)
+        budget = sum(ratios[i] for i in shown)
+        for i in shown:
+            ratios[i] = sizes[i] / px * budget
+        app_settings().setValue(SPLIT_KEY, json.dumps([round(r, 4) for r in ratios]))
+
+    def hideEvent(self, event) -> None:
+        if self._split_save.isActive():          # closed right after a drag
+            self.save_split()
+        super().hideEvent(event)
+
+    # -- the lists --
     def _rebuild_available(self):
-        descs = self.manager.available_descriptors()
+        descs, hidden = self._offered(self.manager.available_descriptors())
         self._fill(self._avail_layout, descs, active=False)
-        self._avail_label.setText(f"Available  ({len(descs)})")
+        self._avail_label.setText(self._header("Available", len(descs), hidden))
 
     def _rebuild_active(self):
-        descs = self.manager.active_descriptors()
+        descs = self.manager.active_descriptors()   # simulated too: running ones stay
         self._fill(self._active_layout, descs, active=True)
         self._active_label.setText(f"Active  ({len(descs)})")
 
@@ -996,14 +1126,17 @@ class DevicesPanel(QWidget):
     def _rebuild_remote(self):
         """Other clients' devices, grouped by client. AVAILABLE ones show Add (ask that
         client to onboard it → it becomes an active remote device); the ACTIVE ones WE
-        onboarded show Remove (ask that client to retire it → it drops off the hub)."""
+        onboarded show Remove (ask that client to retire it → it drops off the hub).
+        Simulated available ones follow the toggle; the active ones always show."""
         clear_layout(self._remote_layout)
         avail = self._hub.remote_available() if self._hub is not None else {}
         active = self._hub.active_remote() if self._hub is not None else {}
-        total = 0
+        total = hidden = 0
         for agent in sorted(set(avail) | set(active)):
             rows = []                                    # (kind, desc, uuid)
-            for desc in sorted(avail.get(agent, []), key=lambda d: d.name):
+            offered, n_hidden = self._offered(avail.get(agent, []))
+            hidden += n_hidden
+            for desc in sorted(offered, key=lambda d: d.name):
                 rows.append(("add", desc, None))
             for uuid, desc in sorted(active.get(agent, []), key=lambda t: t[1].name):
                 rows.append(("remove", desc, uuid))
@@ -1024,10 +1157,16 @@ class DevicesPanel(QWidget):
                     self._remote_layout.addWidget(DeviceCard(desc, True, on_action))
                 total += 1
         self._remote_layout.addStretch(1)
-        self._remote_label.setText(f"On other clients  ({total})")
-        vis = self._hub is not None and total > 0
-        self._remote_label.setVisible(vis)
-        self._remote_scroll.setVisible(vis)
+        self._remote_label.setText(self._header("On other clients", total, hidden))
+        # shown while another client offers something listed; only hidden simulated
+        # ones would leave an empty section (the toggle at the top says why)
+        show = self._hub is not None and total > 0
+        if show == self._remote_pane.isHidden():
+            if self._split_save.isActive():      # keep a drag that is not saved yet
+                self.save_split()
+            self._remote_pane.setVisible(show)
+            if show:                             # back: at its saved share (a drag
+                self._restore_split()            # while hidden shrank it to nothing)
 
 
 class DeviceMetaDialog(QDialog):
@@ -1760,7 +1899,11 @@ class _MarkerDialog(QDialog):
 
     ``t`` (epoch seconds) names the time the tag is placed at — a chart's
     right-click *Add tag at …* — and is shown as the first row; without it the
-    dialog says nothing about time (the toolbar's ＋ Tag stamps "now" on OK)."""
+    dialog says nothing about time (the toolbar's ＋ Tag stamps "now" on OK).
+
+    The type ``campaign-event`` (``core.reserved``) is never offered and OK refuses
+    it with a line in the dialog: only a newer ferroDAC writes campaign events. A
+    tag a user gave that type before 1.4.1 keeps it when edited (``kind`` given)."""
 
     def __init__(self, label="", comment="", parent=None, *, kind=TAG,
                  severity="info", color=None, kinds=(), lock_kind=False,
@@ -1782,14 +1925,15 @@ class _MarkerDialog(QDialog):
         self._kind.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         opts = []
         for k in (*SUGGESTED_KINDS, *kinds, kind):
-            if k and k not in opts and (lock_kind or k not in (RECORDING, MEDIA)):
+            if (k and k not in opts and not is_reserved_tag_kind(k)
+                    and (lock_kind or k not in (RECORDING, MEDIA))):
                 opts.append(k)
         self._kind.addItems(opts)
         # the trigger kinds of enabled procedures, labelled with their names (§18.4):
         # the item's text names the procedure, its data is the kind itself
         if not lock_kind:
             for k, names in proc_kinds:
-                if k and k not in (RECORDING, MEDIA):
+                if k and k not in (RECORDING, MEDIA) and not is_reserved_tag_kind(k):
                     self._kind.addItem(f"{k}  ▶ {names}", k)
         self._kind.setCurrentText(kind)
         self._kind.setEnabled(not lock_kind)
@@ -1818,6 +1962,12 @@ class _MarkerDialog(QDialog):
         self._kind.currentTextChanged.connect(self._derive)
         self._sev.currentTextChanged.connect(self._derive)
         self._paint()
+        self._initial_kind = kind                # an edited tag may keep its type
+        self._refusal = QLabel()                 # why OK did not close the dialog
+        self._refusal.setWordWrap(True)
+        self._refusal.setStyleSheet("color:#ff6b6b;")
+        self._refusal.setVisible(False)
+        form.addRow(self._refusal)
         row = QHBoxLayout()
         row.addStretch(1)
         cancel = QPushButton("Cancel")
@@ -1828,6 +1978,19 @@ class _MarkerDialog(QDialog):
         row.addWidget(cancel)
         row.addWidget(ok)
         form.addRow(row)
+
+    def refusal(self) -> str:
+        """Why OK was refused ("" when it was not)."""
+        return self._refusal.text() if self._refusal.isVisibleTo(self) else ""
+
+    def accept(self) -> None:
+        """OK: refused, with the reason in the dialog, for the reserved type —
+        unless it is the type the edited tag already has."""
+        if is_reserved_tag_kind(self.kind()) and self.kind() != self._initial_kind:
+            self._refusal.setText(RESERVED_KIND)
+            self._refusal.setVisible(True)
+            return
+        super().accept()
 
     def _paint(self):
         self._swatch.setText(self._color)
@@ -3282,7 +3445,12 @@ class ProjectNavigator(QWidget):
     Docs, Bookmarks) → item rows (pages). Click a project to switch to it; click an
     item to open it; right-click for add / remove / share / clone. A VIEW over the
     unchanged ProjectManager/Project model — it scans disk fresh on every refresh,
-    keeping no mirrored index. Replaces the old Projects + Project Explorer panels."""
+    keeping no mirrored index. Replaces the old Projects + Project Explorer panels.
+
+    The Lab (``core.reserved``; the manager's ``reserved_projects``) gets one greyed
+    row "Lab (needs a newer ferroDAC)" after the projects: not selectable, no
+    actions, a click does nothing — this version never opens it. Its tooltip says
+    where the copy's folder is kept."""
 
     SECTIONS = ("Layouts", "Channels", "Recordings", "Docs", "Bookmarks",
                 "Procedures", "Samples")
@@ -3342,6 +3510,11 @@ class ProjectNavigator(QWidget):
         a = self.manager.active
         return a.id if a is not None else None
 
+    def _hub_live(self, pid) -> bool:
+        """The connected hub listed this ☁ project (else it is an offline copy)."""
+        on_hub = getattr(self.manager, "is_on_hub", None)
+        return bool(on_hub(pid)) if on_hub is not None else True
+
     def refresh(self):
         active = self.manager.active
         aid = active.id if active is not None else None
@@ -3352,7 +3525,8 @@ class ProjectNavigator(QWidget):
         self._tree.clear()
         projs = self.manager.projects()
         self._label.setText(f"Workspace  ({len(projs)})")
-        self._hub_action.setEnabled(self.actions.hub_enabled())
+        hub_on = self.actions.hub_enabled()       # a hub is connected
+        self._hub_action.setEnabled(hub_on)
         if self._expanded is None or switched:   # first build / switch → active project + sections open
             self._expanded = {("project", aid)} | {("section", s) for s in self.SECTIONS}
         self._last_active = aid
@@ -3360,18 +3534,27 @@ class ProjectNavigator(QWidget):
             on = aid is not None and p.id == aid
             pit = QTreeWidgetItem(self._tree)
             badge = "☁ " if getattr(p, "is_hub", False) else ""
+            offline = bool(badge) and not self._hub_live(p.id)
             # the campaign span (WHEN this project's data was taken, DESIGN §8.3)
             # sits on the row: a project opened years later says when it happened
             span = getattr(p, "span_text", "")
             pit.setText(0, ("●  " if on else "○  ") + badge + p.name
-                        + (f"   ·   {span}" if span else ""))
+                        + (f"   ·   {span}" if span else "")
+                        + ("   ·   offline" if offline else ""))
             pit.setData(0, Qt.UserRole, {"t": "project", "id": p.id})
             if on:
                 f = pit.font(0); f.setBold(True); pit.setFont(0, f)
             tip = p.description or ""
             if span:
                 tip = (tip + "  ·  " if tip else "") + f"campaign {span}"
-            if getattr(p, "is_hub", False):
+            if offline:
+                tip = (tip + "  ·  " if tip else "") + (
+                    "on the hub, but not listed by the connected hub (yet) — this "
+                    "local copy is kept and stays editable"
+                    if hub_on else
+                    "on the hub — not connected: this local copy stays editable; "
+                    "changes go up when the hub is connected again")
+            elif getattr(p, "is_hub", False):
                 tip = (tip + "  ·  " if tip else "") + "on the hub"
             if tip:
                 pit.setToolTip(0, tip)
@@ -3380,8 +3563,24 @@ class ProjectNavigator(QWidget):
                 pit.setExpanded(("project", p.id) in self._expanded)
             else:
                 pit.setChildIndicatorPolicy(QTreeWidgetItem.DontShowIndicator)
+        reserved = getattr(self.manager, "reserved_projects", None)
+        for p in (reserved() if reserved is not None else ()):
+            self._reserved_row(p)
         self._tree.blockSignals(False)
         self._update_action_bar()                # selection was cleared → clear the bar
+
+    def _reserved_row(self, p) -> None:
+        """The Lab's row: its fixed name (never the record's), greyed, enabled but
+        not selectable (no action bar), no children; ``{"t": "reserved"}`` has no
+        click, double-click or menu action. The tooltip names the copy's folder."""
+        pit = QTreeWidgetItem(self._tree)
+        badge = "☁ " if getattr(p, "is_hub", False) else ""
+        pit.setText(0, "○  " + badge + LAB_LABEL)
+        pit.setData(0, Qt.ItemDataRole.UserRole, {"t": "reserved", "id": p.id})
+        pit.setToolTip(0, lab_tip(getattr(p, "path", "") or ""))
+        pit.setForeground(0, QColor("#7f8a99"))
+        pit.setFlags(Qt.ItemFlag.ItemIsEnabled)
+        pit.setChildIndicatorPolicy(QTreeWidgetItem.ChildIndicatorPolicy.DontShowIndicator)
 
     def _build_sections(self, pit, p):
         self._section(pit, "Layouts", self._layout_rows(p))
@@ -3491,7 +3690,9 @@ class ProjectNavigator(QWidget):
         # Only the expand ARROW toggles fold/unfold (the tree handles that natively).
         # A click on the row BODY just SELECTS, so the bottom action bar shows the
         # node's actions without collapsing the section/project under the cursor.
-        if t == "project" and pay["id"] != self._active_id() and self.actions.activate is not None:
+        if (t == "project" and pay["id"] != self._active_id()
+                and not is_reserved_project_id(pay["id"])
+                and self.actions.activate is not None):
             QTimer.singleShot(0, lambda pid=pay["id"]: self.actions.activate(pid))  # switch (rebuilds)
         # section / active-project / item rows: selection only → _update_action_bar;
         # double-click opens an item row (the primary action), never a select-click.
@@ -3545,8 +3746,14 @@ class ProjectNavigator(QWidget):
                 if self.actions.reveal is not None:
                     out.append(("📂 Reveal", lambda: self.actions.reveal()))
             elif self.actions.clone is not None and getattr(p, "git_remote", ""):
-                out.append(("⬇ Clone…", lambda pid=p.id: self.actions.clone(pid)))
-            out.append(("⌫ Remove", lambda d=dict(pay): e("remove_project", d)))
+                # the clone's credential comes from the hub: not for an offline copy
+                out.append(("⬇ Clone…", (lambda pid=p.id: self.actions.clone(pid))
+                            if self._hub_live(p.id) else None))
+            # a ☁ project the connected hub lists is the hub's to keep or delete;
+            # an offline copy (another hub's, or deleted there) can be hidden here
+            listed = getattr(p, "is_hub", False) and self._hub_live(p.id)
+            out.append(("⌫ Remove", (lambda d=dict(pay): e("remove_project", d))
+                        if not listed else None))
         elif t == "section":
             adders = {"Layouts": (self.actions.add_layout, "＋ Add layout"),
                       "Channels": (self.actions.curate, "✔ Curate…"),

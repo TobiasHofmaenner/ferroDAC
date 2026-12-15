@@ -884,6 +884,20 @@ def test_confirm_answer_writes_respond_index(fake):
     assert _spin(lambda: fake.responded == ["RESPOND 7 1"])  # affirmative → option index 1
 
 
+def test_confirm_only_a_real_true_is_yes(fake):
+    """G12: only the bool True is the firmware's yes. The store refuses a mistyped answer
+    before the driver sees it; one that slipped through anyway ("yes", "No", 1 — all
+    truthy) is RESPONDed as no (index 0), never as yes."""
+    dev = _device(fake)
+    prompts = _capture_prompts(dev)
+    for n, answer in enumerate(("yes", "No", 1), start=1):
+        fake.inject(f"?ASK,{n},confirm,critical,0,2,No,Yes,Vent the chamber?")
+        assert _spin(lambda n=n: len(prompts) == n)
+        prompts[-1][1](answer)
+        assert _spin(lambda n=n: len(fake.responded) == n)
+    assert fake.responded == ["RESPOND 1 0", "RESPOND 2 0", "RESPOND 3 0"]
+
+
 def test_choice_answer_maps_to_option_index(fake):
     """A choice answer (an option STRING) is mapped back to its firmware option INDEX."""
     dev = _device(fake)

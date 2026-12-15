@@ -8,7 +8,9 @@ with tombstones so deletes propagate.
 Vocabulary:
 
 * ``kind`` — an OPEN string (``tag``, ``recording``, ``media``, ``alarm``,
-  ``sample``, ``result``, …); ``SUGGESTED_KINDS`` are the usual ones.
+  ``sample``, ``result``, …); ``SUGGESTED_KINDS`` are the usual ones. One is
+  reserved: ``campaign-event`` belongs to a newer ferroDAC and is read-only and
+  never shown here (``core.reserved``, DESIGN §8.4).
 * ``origin_kind`` — who emitted it: ``user`` | ``device`` | ``processor`` |
   ``system`` | ``procedure`` (a procedure run's result/error, DESIGN §18.4).
 * ``severity`` — a closed enum (``SEVERITIES``).

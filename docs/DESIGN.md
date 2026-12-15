@@ -594,6 +594,9 @@ just mark + export it). The RAM ring stays the hot cache on top.
   abstraction (`LocalStore` vs an S3 store, same array API) means the resolver's
   **local and remote tiers run identical read code**, and **sync ≈ a chunk-set
   copy** (see §12.1). Rollups = **Zarr multiscale**, identical on disk and S3.
+  Each source is one top-level group; two names are not sources and every sweep
+  skips them: `devices` (per-device provenance) and `logs`, reserved since 1.4.1
+  for a later release's store logs (§8.2, the backup floor).
 - The **RAM ring is the live tier**; Zarr is the **durable** tier, fed
   **chunk-sized flushes** (never per-sample) — so Zarr's append ergonomics never
   bite.
@@ -857,9 +860,152 @@ lost label is typed again). Any other conflict undoes the
 merge (`merge --abort`) and is reported with the file names — the user's work is
 never auto-merged away. A push origin rejects because it moved meanwhile is
 retried once after another fetch+merge. Unrelated histories merge (every
-existing cache folder has its own). A failing project backs off five minutes
+existing cache folder has its own) — but such a FIRST sync (no commit in common
+with origin: a cache folder that never had a remote, a bench that had no git)
+keeps ours only for the record files: the folder's README (often just the
+starter), documents, reports and channel names were made without the team's
+history, and keep-ours would push them over the team's copies. There origin's
+copy is taken and the folder's own is saved beside it as `<name> (copy from <host>
+<date>)<ext>` and published with the merge (nothing is lost; an untouched starter
+README is not kept). A failing project backs off five minutes
 and is reported once per reason. No hub change: the hub already provisions the
 repo and hands out the credential (`Projects.GetGitCredential`).
+
+**Never silent (1.4.x).** A lab PC without git logged `[WinError 2]` for weeks and
+nobody saw it. Now: the Windows release bundles the official MinGit (pinned version
+and SHA-256 in the build workflow; `_internal/mingit/`, first on PATH in the frozen
+app; its GPLv2 text and a source offer beside it), and its self-check requires that
+git to commit and to answer the sync's credential helper. At startup the app probes
+git (`core/gitbin.py`) and, while it does not run, a persistent status-bar chip
+says "Project file sync is off: git is not installed"; the same chip stays up while
+the active project's automatic sync is failing, and the History dialog shows each
+project's sync state and why it is off (`ProjectSyncService.eligible` returns the
+reason). `ProjectRepo.sync` really never raises. A repo the hub provisioned (named
+after the project id) is never synced without the hub's credential: when the hub
+does not hand it out, the sync is skipped and says so (git without it failed as a
+misleading "could not read Username"); a remote set by hand keeps using the
+machine's own git credentials, and the unattended sync never lets a credential
+helper open a window (`GCM_INTERACTIVE=never`); the hub's credential is injected
+only for the hub's own repo (the URL it was handed out for, or a provisioned
+repo), never sent to a remote set by hand. A nudge inside the 30 s cooldown
+re-arms one deferred sync instead of being dropped, and at most two syncs run at
+once. A hub record arriving nudges the OPEN project only, and only when it is
+that project's record: the hub re-sends every record at each (re)connect and each
+apply rewrites the cache's `project.json` and layouts, so syncing every project
+on every record would publish those rewrites over collaborators' git-only edits
+from every bench at every connect. Projects that are not open keep catching up
+when activated, until the record and git have one owner.
+
+**A record is applied once per version (1.4.1, R0 item 12).** 1.4.0 skipped only an
+OLDER record, so every (re)connect re-applied the record at the version a bench
+already had and put its `project.json`, `sources.json` and layouts back over the git
+edits made since — a colleague's chart name (bug #20) — which the open project's
+sync then pushed to everyone. Each machine now notes the last hub record it took in,
+per project, beside the cache folder (`hub_cache/<id>.applied`: version, arrival
+time and the record; per machine, never in the project's files or history; written
+atomically, an unreadable or malformed note counts as absent). A record at or below
+that version is not applied when it brings nothing new against it (`record_news`:
+the content `record_changes` compares, plus a layout only it lists) and its
+`git_remote` is the same. The deployed hub sends the Gitea URL it made at the SAME
+version (the echo of a create or share, and `_late_git_remote` when Gitea answers
+after 8 s), so a non-empty `git_remote` set at the same version is taken, alone (the
+rest of `project.json` stays as pulled); an empty `git_remote` here always takes the
+hub's, and an EMPTY one from the hub is never taken at the same version ("" means
+"no URL known" to the hub too; blanking it would stop the sync). Anything else new
+at the same version, and every newer version, is applied as before (the hub's
+version wins). The app's own optimistic apply (create, share) is not "taken in": the
+hub's next record is applied whatever it holds. With no note (the first contact
+after an upgrade from 1.4.0) a record at the copy's own version leaves the content
+(1.4.0 re-applied it at every connect, so what differs came by git) and seeds the
+note.
+
+*The note is a contract across versions* (a rollback reads what a later version
+wrote): `version` an int, `record` the hub's record exactly as received with every
+field (a shortened one makes 1.4.1 re-apply, and revert, at every snapshot), version
+0 with an empty record for an optimistic apply. Later versions keep writing that
+form.
+
+*Layouts a record does not list.* Applying a record never deletes a layout file that
+changed here after the last record arrived — one a git commit brought or changed
+since, or one made here (compared by content with what that record wrote, without
+this bench's devices and window state, so the sync's own commit of the record does
+not count; a file that is not a readable layout is compared as text): a record that
+merely lacks it (its publisher never had it) left it deleted and the deletion
+pushed; it stays, byte for byte. With no note the previous record is unknown: a
+project that syncs by git keeps every layout the record does not list (git carries a
+real deletion itself — a pull deletes a file nobody changed here), one without git
+keeps the old rule (records are its only way in). When the hub's version wins over
+offline edits, a layout made offline is kept, not named as replaced, and goes up at
+once in a new record (the publish its save would have made), so it reaches every
+bench, with or without git, and no bench that re-applies the record deletes it. *A
+keep wins over a delete:* a colleague's deletion or rename of a layout that changed
+here — or, at the first record after the upgrade, of one git has not deleted here
+yet — is undone once this bench publishes its next record (the layout is back
+everywhere, nothing is lost; deleting it again sticks). Losing a colleague's layout
+for everyone is the worse error.
+
+*project.json as pulled.* A copy's fields live in memory and every edit saves them
+whole, so a git pull of `project.json` is read into the copy (`reread_meta`, after
+the automatic sync and the History dialog's Pull; also when a re-sent record is
+skipped): the next edit no longer writes the values loaded before over a colleague's
+name or bookmarks and publishes them. The version and `git_remote` stay this
+machine's (the records own them).
+
+`Project.apply_record` (which the hub uses to write its project folders) is
+unchanged: the decisions are `ProjectManager.apply_hub_record`'s. Still open until R1
+merges layouts: a NEWER record that carries a layout unchanged since the last one
+still overwrites a git edit of it.
+
+**The backup floor (1.4.1).** 1.4.1 is the version every bench can be rolled back
+to, so it backs up before it changes anything and ignores what newer versions add:
+- *First-sync backup (F1).* The bundled MinGit turns the sync on for folders that
+  never had git, and most hub copies carry uncommitted residue from record
+  re-applies. So the first `ProjectRepo.sync` of each clone by this version commits
+  pending work as always (a folder without `.git` gets its initial commit), logs
+  what that residue commit holds (one line per file, also kept in the watermark;
+  a retry keeps the first attempt's list), and then, before it fetches anything,
+  tags HEAD `ferrodac-pre-1.4.1-<UTC stamp>` (a local tag, never pushed: the sync
+  pushes only its branch) and writes `git bundle create --all` to
+  `<data root>/pre-1.4.1/<project id>-<stamp>.bundle`, checked with
+  `git bundle verify`. `git clone <bundle>` restores the committed history, every
+  branch and tag; the ignored per-machine files (`working.json`,
+  `procedures/local.json`, `*.tmp`) are never in git and so not in the bundle. The
+  bundles share the disk of `store.zarr`, so a bundle that would leave less free
+  than the store writer's floor (`store/retention.py`, 2 GB by default) is not
+  written: the data store must not pause for a backup. Only after the verify is
+  the watermark written: `.git/ferrodac/backup.json` `{"f1": {release, version, at, head, tag,
+  bundle, residue}}`, per clone, never tracked and never deleted (one that does not
+  parse is set aside as `backup.json.corrupt-<stamp>`). A failed backup (no folder,
+  too little free space, a bundle that does not verify, a git that times out)
+  stops that sync with the reason on the sync chip and in the History line, leaves
+  no tag and no partial bundle, and the next sync tries again; the status bar says
+  once that the backup was taken (with the failure, when the sync failed after
+  it). A folder with nothing committed has nothing to back up. The History
+  dialog's manual Pull takes no backup.
+- *Merge rules of a newer version.* R1a writes its merge rules per clone into
+  `.git/info/attributes` between the lines `# ferrodac begin` and `# ferrodac end`.
+  Every sync and every Pull removes those blocks first and keeps every other byte of
+  the file; a file left empty is removed. A bench rolled back to 1.4.1 thus merges
+  as 1.4.1 again. The contract for later releases: the marker lines are exactly
+  these two texts, alone on their line (surrounding whitespace and CR aside); a
+  begin with no end is not a block and stays. A file that cannot be read is left
+  alone (git skips it too, so none of its rules are in effect).
+- *Store logs.* A top-level group `logs` in the Zarr store is reserved for the
+  shared store logs of a later release: `ZarrStore.sources()` and its sweeps
+  (`epoch_lengths`, `dirty_epochs`, `scan_nonmonotonic`) skip it like `devices`, so
+  a rollback shows no phantom "logs" source and uploads nothing from it.
+- *Commit trailers.* Every commit the app makes (`ProjectRepo.commit`, the merge
+  commits of the sync and of Pull) ends with `ferroDAC-Version: <version>` and
+  `Bench: ferrodac@<host>` (the hub link's agent id), appended to the message by
+  the app (older git has no `commit --trailer`); `git interpret-trailers` and
+  `%(trailers)` read them. The fleet check finds every bench that pushes this way,
+  viewers included, which the hub's catalog cannot see. A merge whose conflicts the
+  sync resolved names the resolution in its message instead of git's
+  `# Conflicts:` list. Pull merges with `--no-commit` and then makes the merge
+  commit itself (with the 120 s the `git pull` had; a commit that times out has its
+  index.lock dropped and the merge undone, never left half done), and says
+  "Merged the remote's changes." instead of git's "stopped before committing"
+  line.
 
 ### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
 
@@ -899,6 +1045,60 @@ in the order they land:
   the campaign name with a badge. A separate read-only *viewer* process was considered
   and rejected: it would be a second capability profile to keep in step with the app.
 - **Retention** (manual prune) gains a natural unit: "data outside any campaign".
+
+### 8.4 Forward-compat guards: what a newer ferroDAC owns (decided 2026-12-15, 1.4.1)
+
+Later versions put two things on today's shared channels (the foundation design,
+§23 on its branch): the **Lab**, a hub project with the reserved id `ferrodac-lab`
+(§23.2.2, A-12), and **campaign events**, create-once SYSTEM tags of kind
+`campaign-event` whose payload is the canonical event JSON and whose id is its hash.
+1.4.1 is the rollback floor, so it must keep both exactly as received and never act
+on them. The names and predicates live in the Qt-free `core/reserved.py`; no
+function the deployed hub imports changes (`is_safe_id` and `Project.apply_record`
+stay as they are).
+
+- **The Lab.** Its hub record is applied and its `hub_cache/ferrodac-lab` folder (or
+  a registered clone) kept exactly as today, but `ProjectManager` never lists it
+  (`projects`), resolves it (`get`), activates it (`set_active`, the startup restore,
+  the pending landing after a connect), adopts a clone of it (`track`), shares or
+  bumps it. The navigator shows one greyed, unselectable row "Lab (needs a newer
+  ferroDAC)" (`reserved_projects`) with no actions; its tooltip names the copy's
+  folder. A start whose remembered project was the Lab (a 1.4.0 bench could open it
+  and record into it) logs a WARNING and says in the status bar where it landed and
+  where the Lab's folder is kept (`take_lab_was_active`; the registry is not
+  rewritten for it, so a rollback to 1.4.0 opens the Lab as before);
+  `HubController.publish_project` never sends a Lab record (not even a tombstone);
+  the hub glue's notices about it (offline edits replaced, a delete on the hub) name
+  it as the Lab and its folder, never offer ⌫ Remove; `ProjectSyncService.eligible`
+  says it is not synced; the store prune still protects its recordings; tags are
+  never filed under it (`add`, procedures, `tag.add`, and the device tag sink
+  `upsert_local`). The local API refuses `project.switch`, `project.info`,
+  `project.rename`, `project.set_description`, `project.set_span`, `project.backup`,
+  `project.create` on a Lab folder and `tag.add` with `project:ferrodac-lab`, each
+  with "The Lab (ferrodac-lab) needs a newer ferroDAC: it cannot be … on this
+  version."; `project.list` leaves it out.
+- **Campaign events** are tags of kind `campaign-event` written as SYSTEM tags
+  (`is_reserved_tag`): tag kinds are free text, so a tag a user, device or procedure
+  gave that kind before 1.4.1 stays an ordinary tag (shown, editable, deletable),
+  and only new writes of the kind are refused (`is_reserved_tag_kind`).
+  `MarkerModel` stores events as received (`upsert`, `tags.json` through
+  `from_list`/`to_list`, `snapshot`, `raw`), and every query the views use leaves
+  them out (`all`, `visible`, `get`, `of_kind`), so the Events dock, its search and
+  filters, chart and waterfall tag lines and the Timeline never show them;
+  `tag.list` and `tags.csv` (`to_list(include_reserved=False)`, which also drops a
+  tombstone of the kind) never carry them. Every local change raises
+  `ReadOnlyTagError` (edit, drag, re-file, delete, a new tag of the kind, a kind
+  changed to it); the tag dialog never offers the type and refuses it when typed
+  (an edited tag that already has it keeps it); `tag.update` / `tag.remove` /
+  `tag.add` refuse with a message; procedures never see one and get a
+  `ProcedureError` writing one; a device's tag sink (`upsert_local`) drops one with a
+  warning; a hub refusal about one is logged, never shown. A peer's newer version (a
+  1.4.0 relabel or delete) is still stored as received: newer benches read only the
+  payload and re-assert the event. The connect-time push re-sends the unchanged live
+  copy but never a tombstone of the kind: the deployed hub's `DeleteTag` tombstones
+  over any stored version (it bumps past it), so a peer's delete re-sent from here
+  would undo a newer bench's re-assertion; the hub's tombstone keeps no origin, so
+  this goes by kind alone.
 
 ---
 
@@ -1426,6 +1626,47 @@ four-lens review):**
   `core/tag.py` + `net/convert.py`, stamping in `MarkerModel.stamp_membership`; pinned
   rules in `tests/test_record_rules.py`. The navigator section, chooser and Events
   name provider are the UI package.
+- *Built (no silent record failures, 1.4.x, 2026-12-15; client only, no format or
+  hub change):* `RecordSync` reads the Ack. A taken record leaves the pending map (only
+  unanswered records replay on a reconnect). The hub acks tags and samples before its
+  coalesced flush (~1 s), so a hub that dies right after an ack loses the record;
+  1.4 re-sent every record of the session on each reconnect and so healed that. Now
+  tags and samples keep what was taken and send it once more, quietly, at the next
+  session's replay (a hub that holds it, or newer, answers "stale/duplicate"; one
+  that lost it takes it back — safe because their tombstones are kept on the hub).
+  Projects are not re-sent: the hub writes a project's folder before it answers,
+  and keeps no project tombstones, so a re-send could undo a delete. A record the hub
+  did not keep — `ok=False`, or `ok=True` with `"stale/duplicate"` — leaves the
+  pending map too and is judged against the hub's own copy from the watch: a plain
+  re-send is silent; a lost edit (a newer version won, another bench's edit of the
+  same version won, a peer deleted it, a newer peer edit undid a delete) is said
+  once as a WARNING in the Log, on the status bar and as a "not kept" marker on the
+  sync read-out until clicked; the status-bar notice is said once ever (the keys are
+  kept in the app settings), since a same-version collision lasts and every connect
+  meets it again. The app's connect-time catalog push is marked `resync` (a copy,
+  not an edit), so only a same-version collision or an undone delete is said for it.
+  A replay goes on past a failing record; a lost link (UNAVAILABLE/CANCELLED) ends
+  the session. A replayed tombstone still goes through Publish, never Delete (whose
+  bump would wipe a newer peer edit); its loss is now said instead of the record
+  silently coming back.
+  Project send failures are reported like tags and samples. `MarkerModel.upsert`
+  carries the never-synced `run_dir` and `immutable` over from the tag it replaces.
+  Stopgap until layouts merge: on a hub project the layout autosave republishes the
+  record only when the dashboard's layout content (`MainWindow._canonical_layout`:
+  the layout without the window-derived group dock blobs; devices and the panel
+  arrangement are outside it) changed since it was loaded or last written — a port
+  re-emit or the app closing no longer puts a stale bench's copy over a colleague's
+  newer one. Without such a change the open named file is still rewritten (so the
+  arrangement and devices persist) while the layout in it is this bench's — the
+  dashboard's, or unchanged since this dashboard loaded or wrote it; a colleague's
+  layout that a hub record put there is left alone. An arrangement-only change is
+  therefore not shared until the next publish of the project. (A hub snapshot of the
+  same version put the hub's copy back in the file until the next autosave; since
+  1.4.1 a re-sent version is not applied again, §8.2.)
+  Renaming, duplicating or deleting a named layout of a hub project now publishes at
+  once. Not covered: an edit made while the app
+  was never connected that a peer then superseded at a HIGHER version is
+  indistinguishable from an old copy without a per-record sync base (Phase 2).
 - *Built (procedures UI, 2026-12-02):* procedure result tags carry the trigger's
   `sample:` refs (else the covering span's) and their `procedure:` ref through the
   host's tag upsert, error tags stay local (`MarkerModel.mark_local_only`), and

@@ -169,18 +169,19 @@ def test_devices_panel_lists_remote_available_and_add_routes(qapp):
             self.removed.append(uuid)
 
     hub = _FakeHub()
+    # a real instrument: an available simulated one is hidden by default
     hub._ra = {"ferrodac@rig-1": [DeviceDescriptor(
-        instance_id="sim:psu:1", driver="fake_psu", name="PSU",
+        instance_id="tpg:COM3", driver="tpg256a", name="Gauge",
         interface=Interface(kind="hub"), status=Status.DISCOVERED)]}
     mgr = DeviceManager([], engine=Engine(), registry=None)   # no local devices
     panel = DevicesPanel(mgr, on_configure=lambda iid: None, hub=hub)
 
-    assert not panel._remote_label.isHidden()                 # section shown
+    assert not panel._remote_pane.isHidden()                  # section shown
     assert "(1)" in panel._remote_label.text()
     adds = [b for b in panel.findChildren(QPushButton) if b.text() == "Add"]
     assert adds, "no Add button for the remote device"
     adds[0].click()
-    assert hub.added == [("ferrodac@rig-1", "sim:psu:1")]     # routed by agent_id
+    assert hub.added == [("ferrodac@rig-1", "tpg:COM3")]      # routed by agent_id
 
     assert panel._share.isChecked()                           # opt-out default on
     panel._share.setChecked(False)
@@ -188,7 +189,7 @@ def test_devices_panel_lists_remote_available_and_add_routes(qapp):
 
     hub._ra = {}                                              # client left → section hides
     panel._rebuild_remote()
-    assert panel._remote_label.isHidden()
+    assert panel._remote_pane.isHidden()
 
 
 def test_devices_panel_active_remote_shows_remove_and_routes(qapp):
@@ -233,7 +234,7 @@ def test_devices_panel_active_remote_shows_remove_and_routes(qapp):
     mgr = DeviceManager([], engine=Engine(), registry=None)     # no local devices
     panel = DevicesPanel(mgr, on_configure=lambda iid: None, hub=hub)
 
-    assert not panel._remote_label.isHidden() and "(1)" in panel._remote_label.text()
+    assert not panel._remote_pane.isHidden() and "(1)" in panel._remote_label.text()
     removes = [b for b in panel.findChildren(QPushButton) if b.text() == "Remove"]
     assert removes, "no Remove button for the active remote device"
     removes[0].click()

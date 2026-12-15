@@ -1,0 +1,44 @@
+Git (MinGit) bundled with ferroDAC for Windows
+==============================================
+
+This folder (_internal/mingit/ in the Windows release) holds MinGit 2.56.1.2,
+64-bit: the minimal Git for Windows distribution, UNMODIFIED, exactly as the
+Git for Windows project publishes it:
+
+    release:  https://github.com/git-for-windows/git/releases/tag/v2.56.1.windows.2
+    file:     MinGit-2.56.1.2-64-bit.zip
+    SHA-256:  e9a9cad9be796c049d2bf709aadb728d85615011675b8e0c67548bda66f30d28
+
+ferroDAC starts it as a separate program (git) for a project's version history
+and for the file sync with the ferroDAC hub; it is not linked into ferroDAC.
+
+Licences
+--------
+Git is free software under the GNU General Public License, version 2: see
+COPYING.GPLv2.txt next to this file and Git's own LICENSE.txt. The other
+components MinGit contains (curl, OpenSSL, the MSYS2 runtime and tools, Git
+Credential Manager, ...) keep their own licences, shipped inside this folder
+(ucrt64/share/licenses/, ucrt64/doc/, usr/share/). etc/package-versions.txt
+lists every package and its version.
+
+Source code
+-----------
+The complete corresponding source code of this MinGit is published by the Git
+for Windows project:
+
+    Git itself:          https://github.com/git-for-windows/git/tree/v2.56.1.windows.2
+    how MinGit is made:  https://github.com/git-for-windows/build-extra
+    its packages:        https://github.com/git-for-windows/MINGW-packages
+                         https://github.com/git-for-windows/MSYS2-packages
+                         (the versions are those in etc/package-versions.txt)
+
+Written offer: for at least three years after the ferroDAC release that
+contains this folder, the ferroDAC maintainers will give anyone who asks a copy
+of the complete corresponding source code of this MinGit, on a medium
+customarily used for software interchange, for a charge no more than the cost
+of physically performing that distribution. To ask, open an issue at
+
+    https://github.com/TobiasHofmaenner/ferroDAC/issues
+
+(the project that publishes the ferroDAC releases) and name the ferroDAC
+release you received.

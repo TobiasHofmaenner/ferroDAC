@@ -907,7 +907,8 @@ def test_waterfall_autorange_ignores_markers(qapp):
 @pytest.mark.ui
 def test_hub_project_incoming_appears_and_clears(qapp, make_window):
     """A project record arriving from the hub materialises into the ProjectManager
-    (as a hub project) and shows in the Projects dock; disconnect drops it."""
+    (as a hub project) and shows in the Projects dock; a disconnect keeps it, as an
+    offline copy (DESIGN §20.1)."""
     w = make_window()
     try:
         mgr = w._project_mgr
@@ -923,9 +924,10 @@ def test_hub_project_incoming_appears_and_clears(qapp, make_window):
         # a newer version edits in place (LWW); a stale one is ignored
         w.hub._on_project_gui({**rec, "name": "Shared X2", "version": 2})
         assert mgr.get("hubX").name == "Shared X2"
-        # disconnect → hub projects vanish (not available offline)
-        mgr.clear_hub()
-        assert mgr.get("hubX") is None
+        # disconnect → hub projects stay, offline (their folders are local copies)
+        w.hub.disconnect()
+        assert mgr.get("hubX") is not None and not mgr.is_on_hub("hubX")
+        assert "hubX" in w.navigator.project_ids()
     finally:
         w.close()
 
@@ -954,6 +956,9 @@ def test_hub_layout_live_sync(qapp, make_window):
         w._do_autosave()
         assert pushed and pushed[-1]["version"] == v + 1
         assert "shared" in pushed[-1]["layouts"]      # the live layout blob went up
+        # an autosave that leaves the layout as it was pushes no new version
+        w._do_autosave()
+        assert len(pushed) == 1 and hp.version == v + 1
     finally:
         w.close()
 

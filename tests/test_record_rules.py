@@ -63,6 +63,37 @@ def test_markermodel_upsert_table(qapp, cur_v, cur_d, new_v, new_d, accepted):
     assert raw.version == (new_v if accepted else cur_v)   # stored as sent, no bump
 
 
+def test_markermodel_upsert_keeps_the_local_only_fields(qapp):
+    """run_dir (where THIS machine keeps a recording's bundle) and immutable never
+    travel (convert.tag_to_proto). A peer's rename of a recording arrives without
+    them, and used to cut the recording off its bundle on the author's machine."""
+    pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
+    from ferrodac.core.tag import RECORDING
+    from ferrodac.net import convert
+    m = MarkerModel()
+    rid = m.add(1.0, label="REC run 7", kind=RECORDING, run_dir="/data/run7",
+                immutable=False)
+    mine = m.raw(rid)
+    assert mine.run_dir == "/data/run7" and mine.immutable is False
+    peer = convert.tag_from_proto(convert.tag_to_proto(mine))   # through the wire
+    peer.label, peer.version = "REC run 7 (renamed)", mine.version + 1
+    assert peer.run_dir is None and peer.immutable is None      # nothing travels
+    assert m.upsert(peer)
+    got = m.raw(rid)
+    assert got.label == "REC run 7 (renamed)"
+    assert got.run_dir == "/data/run7" and got.immutable is False
+    # …and a peer's delete keeps them too (the bundle on disk is still this one)
+    tomb = convert.tag_from_proto(convert.tag_to_proto(got))
+    tomb.version, tomb.deleted = got.version + 1, True
+    assert m.upsert(tomb)
+    assert m.raw(rid).run_dir == "/data/run7" and m.raw(rid).immutable is False
+    # a field the incoming record DOES carry wins; a new id has nothing to keep
+    other = _m("b", version=1)
+    other.run_dir, other.immutable = "/peer/path", True
+    assert m.upsert(other) and m.raw("b").run_dir == "/peer/path"
+    assert m.raw("b").immutable is True
+
+
 @pytest.mark.parametrize("cur_v,cur_d,new_v,new_d,accepted", UPSERT_TABLE)
 def test_markermodel_upsert_local_table(qapp, cur_v, cur_d, new_v, new_d, accepted):
     """upsert_local: the same acceptance rule, then +1 version and tag_changed."""
@@ -330,7 +361,10 @@ def test_hubtagsync_reports_errors(caplog):
     assert any("tag publish failed [d1]" in x for x in msgs), msgs
 
 
-def test_hubtagsync_replay_stops_at_first_error(caplog):
+def test_hubtagsync_replay_goes_on_past_a_failing_record(caplog):
+    """A record whose RPC fails is reported and stays pending for the next
+    reconnect; the records after it are still sent now (they used to wait for the
+    next reconnect: the replay stopped at the first error)."""
     from ferrodac.core import errors
     errors._reset_counts()
     s = _tagsync()
@@ -340,7 +374,8 @@ def test_hubtagsync_replay_stops_at_first_error(caplog):
     s._stub = stub
     with caplog.at_level(logging.WARNING, logger="hub.tags"):
         asyncio.run(s._replay())
-    assert len(stub.calls) == 1                   # the next reconnect replays the rest
+    assert len(stub.calls) == 3                   # every record was tried
+    assert sorted(s._pending) == ["t0", "t1", "t2"]   # …and all stay for the next one
     assert any("tag replay failed" in r.getMessage() for r in caplog.records)
 
 
