@@ -819,8 +819,8 @@ class ChartFeed:
         re-request the window draw only of curves whose base draw is not complete in
         this generation — never drawn (a hub-only key the last navigation could not
         see), drawn empty, or failed (the hub may answer again) — spliced over the
-        window. A drawn curve is left alone: the fill holds
-        the data it already shows, at the same density. Redrawing every curve over
+        window. A drawn curve is left alone: the fill holds the data it already
+        shows, at the same density. Redrawing every curve over
         tc.window on each fill (the old reconcile(force=True)) replaced zoom detail
         with the coarse window envelope, dropped what a pan had drawn outside the
         window and cancelled zoom re-queries in flight — the pops of the v1.4.0
