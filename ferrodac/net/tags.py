@@ -49,6 +49,7 @@ class HubTagSync(RecordSync):
     _thread_name = "hub-tags"
     _disconnect_label = "tag sync"
     _title_field = "label"                     # a tag is named by its label
+    _reassert_taken = True                     # the hub keeps tag tombstones
 
     def __init__(self, addr: str, agent_id: str = "ferrodac",
                  on_tag=None, on_state=None, on_refused=None):

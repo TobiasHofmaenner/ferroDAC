@@ -44,6 +44,7 @@ async def _watch(stub):
 class HubSampleSync(RecordSync):
     _thread_name = "hub-samples"
     _disconnect_label = "sample sync"
+    _reassert_taken = True                     # the hub keeps sample tombstones
 
     def __init__(self, addr: str, agent_id: str = "ferrodac",
                  on_sample=None, on_state=None, on_refused=None):

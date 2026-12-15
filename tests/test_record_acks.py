@@ -91,8 +91,26 @@ def _session(s, *, watch=True):
     asyncio.run(run())
 
 
+def _live(s, *records):
+    """Publish ``records`` as a connected client does: each one sent at once, by
+    ``_send_one`` on the client's loop."""
+    async def run():
+        s._loop = asyncio.get_running_loop()
+        try:
+            for r in records:
+                s.publish(r)
+            for _ in range(10):
+                await asyncio.sleep(0)
+        finally:
+            s._loop = None
+    asyncio.run(run())
+
+
 # -- taken -----------------------------------------------------------------------------
-def test_a_taken_record_leaves_pending_and_is_not_replayed_again():
+def test_a_taken_record_leaves_pending_and_is_re_sent_once_quietly():
+    """A taken record is no longer replayed on every reconnect. The hub acks before
+    its coalesced flush, so the next session sends a taken tag once more, quietly:
+    the hub still holding it answers 'stale/duplicate' and that is the end of it."""
     said: list = []
     hub = _TagsHub()
     s = _tagsync(hub, said)
@@ -100,18 +118,41 @@ def test_a_taken_record_leaves_pending_and_is_not_replayed_again():
     _session(s, watch=False)
     assert hub.calls == [("publish", "t1", 2, False)]
     assert s._pending == {} and said == []
-    _session(s, watch=False)                      # next reconnect: nothing to replay
-    assert len(hub.calls) == 1
+    hub.answers["t1"] = (True, STALE)             # the hub has it on disk
+    _session(s, watch=False)                      # next reconnect: one quiet re-send
+    assert hub.calls[1] == ("publish", "t1", 2, False) and said == []
+    _session(s, watch=False)                      # …and no more
+    assert len(hub.calls) == 2 and s._taken == {} and s._pending == {}
+
+
+def test_a_taken_record_the_hub_lost_is_taken_back(caplog):
+    """The hub died between its ack and its flush: the quiet re-send of the next
+    session puts the tag back, logged, said to no one."""
+    said: list = []
+    hub = _TagsHub()
+    s = _tagsync(hub, said)
+    s.publish(_m("t1", 2))
+    _session(s, watch=False)
+    with caplog.at_level(logging.INFO, logger="hub.tags"):
+        _session(s, watch=False)                  # the restarted hub takes it again
+    assert hub.calls == [("publish", "t1", 2, False)] * 2 and said == []
+    assert any("no longer had it" in r.getMessage() for r in caplog.records)
 
 
 def test_a_live_delete_is_taken_and_leaves_pending():
     """DeleteTag always lands (the hub bumps the version): the tombstone is answered
-    and no longer replayed on every reconnect."""
+    and no longer replayed on every reconnect. Its one quiet re-send goes through
+    PublishTag, never DeleteTag (whose bump could wipe a newer peer edit)."""
     said: list = []
     hub = _TagsHub()
     s = _tagsync(hub, said)
-    asyncio.run(s._send_one(_wire("gone", 3, deleted=True)))
-    assert hub.calls[0][:2] == ("delete", "gone") and s._pending == {}
+    _live(s, _m("gone", 3, deleted=True))         # the user deletes it, connected
+    assert hub.calls == [("delete", "gone", 3, True)] and s._pending == {}
+    hub.answers["gone"] = (True, STALE)
+    _session(s, watch=False)
+    assert hub.calls[1:] == [("publish", "gone", 3, True)] and said == []
+    _session(s, watch=False)
+    assert len(hub.calls) == 2
 
 
 def test_an_older_ack_does_not_drop_a_newer_pending_edit():
@@ -225,7 +266,22 @@ def test_a_replayed_tombstone_goes_through_publish_and_its_loss_is_said():
     assert ("publish", "t1", 3, True) in hub.calls
     assert not any(c[0] == "delete" for c in hub.calls)
     assert [k for k, _ in said] == ["tag:t1:v3:delete_undone"]
-    assert "it is back" in said[0][1]
+    assert "was deleted here" in said[0][1] and "it is back" in said[0][1]
+
+
+def test_an_undone_delete_of_a_catalog_copy_does_not_claim_it_was_deleted_here():
+    """A catalog tombstone may have come from a peer (C deleted it, this bench kept
+    the tombstone): when a newer edit undid that delete, the notice must not say
+    this bench deleted it."""
+    said: list = []
+    hub = _TagsHub(answers={"t1": (True, STALE)},
+                   events=[_wire("t1", 5, label="edited later")])
+    s = _tagsync(hub, said)
+    s.publish(_m("t1", 3, deleted=True, label="doomed"), resync=True)
+    _session(s)
+    assert [k for k, _ in said] == ["tag:t1:v3:delete_undone"]
+    assert "was deleted, but another bench" in said[0][1]
+    assert " here" not in said[0][1]
 
 
 def test_a_newer_local_edit_replaces_an_unjudged_contest():
@@ -343,6 +399,17 @@ def test_project_send_failures_are_reported_like_tags_and_samples(caplog):
     with caplog.at_level(logging.WARNING, logger="hub.projects"):
         asyncio.run(s._send_one(convert.project_to_proto(_rec())))
     assert any("project publish failed [p1]" in r.getMessage() for r in caplog.records)
+
+
+def test_a_taken_project_is_not_re_sent():
+    """The hub does not keep project tombstones: a re-sent project could undo a
+    peer's delete, so a taken project is not sent again."""
+    hub = _ProjectsHub()
+    s = _projsync(hub, [])
+    s.publish(_rec())
+    _session(s, watch=False)
+    _session(s, watch=False)
+    assert hub.calls == ["p1"] and s._pending == {} and s._taken == {}
 
 
 def test_a_refused_project_is_said_by_name():

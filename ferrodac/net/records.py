@@ -15,6 +15,12 @@ converters:
   peer edit, so a delete queued offline would wipe that edit — instead a replayed
   tombstone the hub refuses is reported (below) and the record stays live;
 * the hub's answer (the Ack) is read. Taken: the record leaves the pending map.
+  The hub acks before its coalesced flush (~1 s), so a hub that dies right after
+  could lose a taken record: tags and samples (``_reassert_taken``) therefore keep
+  what was taken and send it once more, quietly, at the next session's replay — a
+  hub that still holds it (or newer) answers "stale/duplicate" and nothing is said;
+  one that lost it takes it back. Not projects: the hub writes a project before
+  it answers, and keeps no project tombstones, so a re-send could undo a delete.
   Refused (``ok=False``, e.g. an invalid id) or kept-what-it-had (``ok=True`` with
   ``detail="stale/duplicate"``): the record leaves the pending map too (re-sending
   it would only be refused again) and is judged against the hub's own copy, which
@@ -111,14 +117,17 @@ class RecordSync(ReconnectingClient):
     * ``logger`` — where reports go.
 
     Subclasses may set ``_title_field`` (the wire field that names a record to the
-    user) and ``_volatile_fields`` (wire fields the hub or a re-read rewrites, left
-    out when telling a re-send from another edit of the same version).
+    user), ``_volatile_fields`` (wire fields the hub or a re-read rewrites, left
+    out when telling a re-send from another edit of the same version) and
+    ``_reassert_taken`` (re-send what the hub took at the next session — only for a
+    kind whose tombstones the hub keeps, so a re-send can never undo a delete).
     """
 
     _thread_name = "hub-records"
     _disconnect_label = "record sync"
     _title_field = "name"
     _volatile_fields: tuple = ()
+    _reassert_taken = False
 
     def __init__(self, addr: str, *, agent_id: str = "ferrodac",
                  stub_factory: Callable[[Any], Any],
@@ -153,6 +162,9 @@ class RecordSync(ReconnectingClient):
         # session if that copy never came
         self._contested: dict = {}
         self._refused: dict = {}               # id -> (version, reason) already said
+        # id -> wire the hub took, not yet seen held after a reconnect: re-sent
+        # quietly at the next replay (_reassert_taken kinds only)
+        self._taken: dict = {}
         self._hub_copy: dict = {}              # id -> wire: the hub's copy, from the
         #                                        watch (loop thread only; per session)
         self._kind = report_as or self._disconnect_label.replace(" sync", "")
@@ -174,6 +186,7 @@ class RecordSync(ReconnectingClient):
             old = self._contested.get(wire.id)
             if old is not None and wire.version > old[0].version:
                 del self._contested[wire.id]   # a newer edit of ours replaces it
+            self._taken.pop(wire.id, None)     # …and replaces what was taken before
         self._schedule(self._send_one(wire, live))
 
     def refused(self) -> dict:
@@ -219,19 +232,31 @@ class RecordSync(ReconnectingClient):
             self._notify(True, f"{self._disconnect_label} connected to {self._addr}")
 
     # -- the hub's answer ----------------------------------------------------
-    def _answered(self, wire: Any, live: bool, ack: Any) -> None:
+    def _answered(self, wire: Any, live: "bool | None", ack: Any) -> None:
         """Act on the Ack for ``wire``. Answered means out of the pending map (a
-        newer local wire for the same id stays: it is answered on its own)."""
+        newer local wire for the same id stays: it is answered on its own).
+        ``live`` None = a quiet re-send of a record taken before (``_replay``)."""
         ok = True if ack is None else bool(getattr(ack, "ok", True))
         detail = "" if ack is None else str(getattr(ack, "detail", "") or "")
+        taken = ok and detail != STALE
         with self._lock:
             cur = self._pending.get(wire.id)
             if cur is not None and cur[0] is wire:
                 del self._pending[wire.id]
             elif cur is not None:
                 return                         # superseded by our own newer publish
+            if self._reassert_taken:
+                if taken:
+                    self._taken[wire.id] = wire          # not on the hub's disk yet
+                elif self._taken.get(wire.id) is wire:
+                    del self._taken[wire.id]             # held there (or newer)
+        if live is None:                       # a quiet re-send: nothing to judge
+            if taken:
+                self._log.info("%s %s v%d: the hub no longer had it; sent again",
+                               self._kind, wire.id, int(wire.version))
+            return
         if not ok:
-            self._not_kept(wire, None, REFUSED, detail)
+            self._not_kept(wire, None, REFUSED, detail, live)
             return
         if detail != STALE:
             return                             # taken
@@ -247,7 +272,7 @@ class RecordSync(ReconnectingClient):
         what was lost, if anything."""
         reason = self._verdict(ours, live, theirs)
         if reason is not None:
-            self._not_kept(ours, theirs, reason, "")
+            self._not_kept(ours, theirs, reason, "", live)
 
     def _verdict(self, ours: Any, live: bool, theirs: Any) -> "str | None":
         if theirs.deleted:
@@ -276,7 +301,8 @@ class RecordSync(ReconnectingClient):
     def _title(self, wire: Any) -> str:
         return str(getattr(wire, self._title_field, "") or "") or wire.id
 
-    def _refusal_text(self, ours: Any, theirs: Any, reason: str, detail: str) -> str:
+    def _refusal_text(self, ours: Any, theirs: Any, reason: str, detail: str,
+                      live: bool = True) -> str:
         what = f"the {self._kind} “{self._title(ours)}”"
         now = self._title(theirs) if theirs is not None else ""
         if now and now != self._title(ours):
@@ -292,19 +318,21 @@ class RecordSync(ReconnectingClient):
                     f"share yours.")
         if reason == DELETED:
             return f"Your edit to {what} was not kept: another bench deleted it."
-        if reason == DELETE_UNDONE:
-            return (f"{what[0].upper()}{what[1:]} was deleted here, but another bench "
-                    f"edited it afterwards, so it is back{now}.")
+        if reason == DELETE_UNDONE:              # (a catalog copy's tombstone may
+            here = " here" if live else ""      # have come from a peer)
+            return (f"{what[0].upper()}{what[1:]} was deleted{here}, but another "
+                    f"bench edited it afterwards, so it is back{now}.")
         return f"The hub refused {what}: {detail or 'no reason given'}."
 
-    def _not_kept(self, ours: Any, theirs: Any, reason: str, detail: str) -> None:
+    def _not_kept(self, ours: Any, theirs: Any, reason: str, detail: str,
+                  live: bool = True) -> None:
         """Say ONCE per record version that the hub did not keep ``ours``."""
         mark = (int(ours.version), reason)
         with self._lock:
             if self._refused.get(ours.id) == mark:
                 return
             self._refused[ours.id] = mark
-        msg = self._refusal_text(ours, theirs, reason, detail)
+        msg = self._refusal_text(ours, theirs, reason, detail, live)
         self._log.warning("%s [%s %s: this bench v%d%s]", msg, self._kind, ours.id,
                           int(ours.version),
                           f", hub v{int(theirs.version)}" if theirs is not None
@@ -361,15 +389,18 @@ class RecordSync(ReconnectingClient):
     async def _replay(self) -> None:
         """A new session: forget the last session's view of the hub (its snapshot
         follows), put back what it never judged, and re-publish everything still
-        unanswered — through Publish, tombstones too. A record whose RPC fails stays
-        pending for the next reconnect and the replay goes on; a lost link ends the
-        session (every later RPC would fail the same way)."""
+        unanswered — through Publish, tombstones too — then, quietly, what the hub
+        took before (``_reassert_taken``: its flush may have lost it). A record
+        whose RPC fails stays for the next reconnect and the replay goes on; a lost
+        link ends the session (every later RPC would fail the same way)."""
         self._hub_copy = {}
         with self._lock:
             for rid, entry in self._contested.items():
                 self._pending.setdefault(rid, entry)
             self._contested.clear()
             pending = list(self._pending.values())
+            pending += [(w, None) for rid, w in self._taken.items()
+                        if rid not in self._pending]
         stub = self._stub
         for wire, live in pending:             # uniform replay (tombstones too)
             try:
