@@ -37,18 +37,32 @@ span=, keep=)`), never over the whole curve, so a zoom or pan never removes what
 chart drew outside the new view. Only a navigation's base draw (onto a buffer
 clear_history just emptied, or the pause redraw) and a new route's first draw
 replace the whole curve. A base result never overwrites the span of a detail drawn
-in this generation, and no result overwrites a span its own read failed to serve.
+in this generation, a detail never overwrites a FINER detail (a zoom-out's wider
+view is read coarser), and no result overwrites a span its own read failed to serve.
+
+The PARKED display spec (I-13 phase B, I-15): a navigation frames each chart on
+exactly the window (ChartPanel.frame_window) and that is its view; the BASE reads the
+window united with the view widened by one view width each side (never past now) at
+up to 3x the pixel budget, the DETAIL the view and one view width each side at the
+view's density, and a gesture re-asks the base when the view nears its span — so a
+drag past the window edge finds data drawn. The parked reads bracket their edges
+(the sample just outside each one, never across a real gap; _clip keeps it). The
+base spans are published as `prefetch_spans` for the playback prefetcher. LIVE and
+PLAYING read exactly the window (a LIVE zoom its view). `view_spec=False` (the
+recording plot export) turns the parked spec off: it draws exactly its window.
 
 I-14 — failure is not data. The display read is Resolver.query_display (through
 ReadService.query_display): a span a failing tier could not serve (a hub Query error,
 a hub coverage not known) keeps what the curve showed there, and the read is retried
-with backoff (`later`, the app's QTimer.singleShot) from the CURRENT spec — the
-window for a base, the wanted view for a detail. After the last retry the curve is
+with backoff (`later`, the app's QTimer.singleShot) from the CURRENT spec — the base
+span for a base, the wanted view for a detail. After the last retry the curve is
 marked "failed to load" (ChartPanel.set_load_state), its drawing still kept; a slot
 so marked gets ONE more attempt on each prefetch fill (and its base on each gesture),
 a success clearing the mark. A prefetch fill is not navigation: `refresh()`
 re-requests only curves whose base draw is not complete (never drawn, empty, failed)
-and leaves drawn curves alone.
+and leaves drawn curves alone. Each slot's request in flight and the spans a failed
+read did not serve reach the panel as its loading band (ChartPanel.set_pending):
+"loading", then "failed" once the retries ran out, only where nothing is drawn.
 
 Every envelope is clipped to its request's t1 before it is handed over.
 

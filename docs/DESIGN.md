@@ -2425,10 +2425,14 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   `clear_history` just emptied, or the pause redraw) and a new route's first draw
   replace a curve whole. A coarse window result never
   overwrites the span of a finer detail drawn since the navigation, and no result
-  overwrites a span its own read failed to serve. Keep means keep what is DRAWN: a
-  detail records only the sub-spans it served, a re-route (a fresh buffer: rename,
-  route toggle, display names synced in) forgets the curve's read state, and a keep
-  span that holds no buffered sample takes the result.
+  overwrites a span its own read failed to serve. Nor does a COARSER detail
+  overwrite a finer one (a zoom-out reads the wider view coarser than the zoomed-in
+  view was read): each curve remembers the pieces its details served with their
+  seconds per point, a base keeps them all, a detail keeps the finer ones. Keep
+  means keep what is DRAWN: a detail records only the sub-spans it served, a
+  re-route (a fresh buffer: rename, route toggle, display names synced in) forgets
+  the curve's read state, and a keep span that holds no buffered sample takes the
+  result.
 - **I-13 The view is in the display spec; supersession is range-aware.** ChartFeed
   holds each chart's wanted view (the last settled pan/zoom). A curve has two
   request slots, BASE (the window envelope: navigation, route backfill, fill
@@ -2439,6 +2443,22 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   key left the owned set, or a newer request of the same slot is in flight. A
   prefetch fill is NOT navigation: `ChartFeed.refresh()` re-requests only curves
   whose window draw is missing, empty or failed, and leaves drawn curves alone.
+  The PARKED spec (phase B): a navigation FRAMES each chart on exactly the window
+  (`ChartPanel.frame_window`: no padding, Y keeps autoranging — also for bookmarks,
+  jump-to-tag, zoom-to-recording and a campaign landing, through
+  `Dashboard.zoom_to`) and that is its view; the base span is the window united
+  with the view widened by one view width each side, never past now, at up to 3x
+  the pixel budget (a window framed exactly keeps its density); a detail reads the
+  view and one view width each side at the view's pixel density. A gesture re-asks
+  the base when the view comes within half a view width of the span the base was
+  asked for — park, fill, retry, route and gesture all read the same spec. The zoom
+  re-query is a leading + trailing 150 ms THROTTLE (the restart-debounce asked only
+  once a drag stopped). LIVE and PLAYING keep the window (and a LIVE zoom its
+  view) exactly; the recording plot export (`ChartFeed(view_spec=False)`) draws
+  exactly its window, framed by zoom_time as before. The prefetcher backfills the
+  parked charts' base spans (`ChartFeed.prefetch_spans`) after the window, for the
+  ROUTED sources only, keeps them protected from eviction and stops before the
+  cache is full, so a window bigger than the cache settles instead of thrashing.
 - **I-14 Failure is not data.** The chart display reads through the opt-in
   `Resolver.query_display` → `(x, y, failed)` (the hub tier's `coverage_known` /
   `query_strict` raise where `coverage` / `query` answer empty): a span a failing
@@ -2454,7 +2474,25 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   one read at a time (a hung hub must not hold both ReadService workers). Every
   other caller of `Resolver.query` / `HubReadTier.query` / `coverage` (exports,
   analysis, procedures, the Timeline preview) keeps the old contract: a failed tier
-  reads as no data. A visible loading band over pending spans is phase B.
+  reads as no data. The LOADING BAND (phase B, `ChartPanel.set_pending`): where a
+  read in flight, or a failed span awaiting its retry, covers what the curve has
+  nothing drawn in, a hatched grey band sits behind the curves ("failed" in the
+  flag colour once the retries ran out); a span a read already drew is not banded
+  again when a later retry of it fails. The line never bridges such a span with a
+  straight segment. A real recording gap (every tier answered) is only a line
+  break, never banded.
+- **I-15 Bracketed edges.** The parked chart's display read
+  (`Resolver.query_display(bracket=True)`, `ReadService.query_display(bracket=)`)
+  also returns the sample at-or-before t0 and the one at-or-after t1 where the
+  window opens or closes INSIDE a coverage interval of the tier serving that edge,
+  so the line reaches both edges whatever level the read lands on (raw, a raw fold,
+  a pyramid level at a recording start); never across a real gap. A local tier
+  (store, RAM, prefetch cache) gives it from `read_raw`; today's hub cannot be asked
+  (no contract change), so its edge segment is requested a little wider (at most
+  GAP_MIN_S, within the hub's coverage, the budget scaled) and trimmed to one
+  sample beyond each edge. `ZarrStore.query` (the hub's Query servicer),
+  `Resolver.query` and the display read without `bracket` answer exactly as
+  before (pinned).
 
 ### 22.2 Migration (strangler order; each step ships green)
 
@@ -2511,10 +2549,18 @@ label. Repros: tests/test_chart_hub_flicker.py, test_chart_flicker_writepaths.py
 test_chart_window_edges.py (strict xfails until fixed), invariants pinned in
 tests/test_chartfeed.py and tests/test_display_read.py.
 
-Still open (strict xfails mark them): the left edge — the parked view framing the
-Timeline window exactly (zoom_time and autorange pad it), a base span wider than
-the view so a drag past the window edge stays drawn, and **I-15 bracketed edges**
-(each tier returns the sample at-or-before t0 and at-or-after t1 within one
-coverage interval, opt-in for the display read, older hubs widened client-side)
-— phase B; the LIVE trim moving into ChartFeed, re-querying only linked charts,
-and absolute-time bucket anchoring — phase C.
+Phase B (landed, the left edge — I-13's view spec, I-14's loading band, I-15): a
+navigation frames the window exactly, the base and the detail reach one view width
+past the view, the zoom re-query is throttled instead of debounced, a coarser
+detail keeps a finer one, the parked read brackets its edges, the loading band, and
+the prefetcher following the spec (routed sources, protected, capped). The
+end-to-end repro (Timeline load, wheel zooms, drags across the window edge, the
+prefetcher filling) shows no unprompted drop, no pop and no left-edge gap; it
+counts a stretch under the loading band as shown (the chart says the data is
+coming there, it does not claim there is none).
+
+Still open (strict xfails mark them): the LIVE trim moving into ChartFeed —
+phase C, with re-querying only linked charts and absolute-time bucket anchoring;
+the waterfall holding the scan before the window into its first rows (its scans
+come from the replay re-stream, which also drives processors, and `_time_binned`
+also draws the Timeline preview — a separate change).
