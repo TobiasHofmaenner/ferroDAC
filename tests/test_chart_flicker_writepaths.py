@@ -1,0 +1,255 @@
+"""Reproductions: chart curves pop in and out while dragging/zooming after a hub
+load (user report against v1.4.0, 2026-12-15).
+
+"When we load data from the hub via the Timeline and then drag and zoom a chart,
+the chart lines pop in and out of existence; that looks like data loss. And the
+data in the past should always reach the very edge of the graph, or it looks as
+if the data only starts there."
+
+Each test drives the real ChartFeed, a real ChartPanel and a real HubReadTier
+(its gRPC stub replaced by one over a hub-side ZarrStore) for a REMOTE channel
+that only the hub holds, as on a viewer. Read results are delivered by hand, in
+the order the test picks, the way ReadService marshals them to the GUI thread.
+
+The invariant all of them check, from the user's side: a write to a curve never
+leaves LESS drawn data in a stretch of time where the chart already showed data,
+while the store/hub still holds that data. Every test here currently fails and is
+marked xfail(strict=True), so the suite stays green and a fix turns them into
+XPASS failures that say "remove the marker".
+"""
+
+import os
+import tempfile
+import types
+
+import numpy as np
+import pytest
+
+grpc = pytest.importorskip("grpc")
+
+from ferrodac.net.readtier import HubReadTier  # noqa: E402
+from ferrodac.store import Mode, Resolver, TimeContext, ZarrStore  # noqa: E402
+from ferrodac.ui.chartfeed import ChartFeed  # noqa: E402
+
+BASE = 1_000_000.0
+KEY = "rem/p"                    # a remote device's channel: only the hub holds it
+
+
+class _Deadline(grpc.RpcError):
+    """What a hub Query that outran its 4 s deadline raises."""
+
+    def code(self):
+        return grpc.StatusCode.DEADLINE_EXCEEDED
+
+    def details(self):
+        return "Deadline Exceeded"
+
+
+class _HubStub:
+    """The hub's Store service (GetCoverage + Query) over a real hub-side ZarrStore;
+    `fail_query` makes the next Query calls time out."""
+
+    def __init__(self, store):
+        self.store = store
+        self.fail_query = False
+
+    def GetCoverage(self, req, timeout=None):          # noqa: N802 — gRPC stub shape
+        return types.SimpleNamespace(intervals=[
+            types.SimpleNamespace(t0=a, t1=b) for a, b in self.store.coverage(req.source)])
+
+    def Query(self, req, timeout=None):                # noqa: N802
+        if self.fail_query:
+            raise _Deadline()
+        x, y = self.store.query(req.source, req.t0, req.t1, req.max_points or 2000)
+        return types.SimpleNamespace(x=[float(v) for v in x], y=[float(v) for v in y])
+
+
+class _Reads:
+    """ReadService.query stand-in: requests queue up, the test delivers them."""
+
+    def __init__(self):
+        self.pending = []                              # (series, t0, t1, mp, on_result)
+
+    def query(self, series, t0, t1, mp, key=None, on_result=None, on_error=None):
+        self.pending.append((series, t0, t1, mp, on_result))
+
+    def call(self, fn, *, key, on_result=None, on_error=None):
+        pass
+
+
+class _Replay:
+    playback = types.SimpleNamespace(_is_trace=lambda key: False)
+
+
+@pytest.fixture
+def rig(qapp):
+    """(tc, panel, feed, reads, resolver, stub): a viewer with an empty local store and
+    the hub holding 300 s of 100 Hz data for KEY; a real ChartPanel shows KEY."""
+    from ferrodac.ui.panels import ChartPanel
+    hub_store = ZarrStore(os.path.join(tempfile.mkdtemp(), "hub"))
+    hub_store.add_source(KEY, name="p")
+    t = BASE + np.arange(30_000) * 0.01                # BASE .. BASE+300
+    hub_store.append(KEY, t, 1.0 + 0.5 * np.sin(t), epoch="e0")
+    hub_store.finalize_rollups(KEY)
+    chan = grpc.insecure_channel("localhost:9")        # lazy: never connects
+    tier = HubReadTier(chan, coverage_ttl=1e9)
+    stub = _HubStub(hub_store)
+    tier.stub = stub
+    tier.coverage_strict(KEY)                          # warm the coverage cache
+    resolver = Resolver([ZarrStore(os.path.join(tempfile.mkdtemp(), "local"))])
+    resolver.set_remote(tier)
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = ChartPanel()
+    panel.add_source(KEY, types.SimpleNamespace(unit="", name="p", label="p"))
+    panel.apply_config({"logy": False})
+    reads = _Reads()
+    feed = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                     reads=lambda: reads, time_context=lambda: tc,
+                     replay=lambda: _Replay())
+    try:
+        yield tc, panel, feed, reads, resolver, stub
+    finally:
+        chan.close()
+
+
+class _Unexpected(RuntimeError):
+    """A reproduction's precondition failed: a real error, never the expected
+    AssertionError (every xfail below is raises=AssertionError)."""
+
+
+def _require(cond, msg):
+    if not cond:
+        raise _Unexpected(msg)
+
+
+def _land(reads, resolver, req):
+    """Run one queued request's read and deliver its result (pool + GUI marshal)."""
+    series, t0, t1, mp, on_result = req
+    on_result(resolver.query(series, t0, t1, mp))
+
+
+def _drawn(panel, a, b):
+    """Finite points the curve item holds in [BASE+a, BASE+b] — what is on screen
+    when that stretch is in view."""
+    x, y = panel._curves[KEY].getData()
+    if x is None or not len(x):
+        return 0
+    x = np.asarray(x, dtype="f8")
+    y = np.asarray(y, dtype="f8")
+    return int(((x >= BASE + a) & (x <= BASE + b) & np.isfinite(y)).sum())
+
+
+def _park(tc, feed, reads, resolver, t0=100.0, t1=200.0):
+    """A Timeline window picked on the hub data: park it and land its draw."""
+    tc.park_window(BASE + t0, BASE + t1)
+    feed.reconcile(force=True)                         # app._replay_reset's redraw
+    _require(tc.mode is Mode.PARKED, "not parked")
+    _land(reads, resolver, reads.pending[-1])
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "chart flicker: ChartFeed._query_zoom_curve replaces the WHOLE curve with the "
+    "visible sub-window (set_window_curve, keep_newer=False), so after a zoom the "
+    "curve is a chunk exactly the size of the view: the next pan reveals blank where "
+    "the chart had just drawn data, until the 150 ms debounce + async re-query lands"))
+def test_pan_after_a_zoom_reveals_blank_where_data_was_drawn(rig):
+    tc, panel, feed, reads, resolver, _ = rig
+    _park(tc, feed, reads, resolver)
+    _require(_drawn(panel, 135, 139.9) > 0, "parked draw missing")   # it shows it
+    feed.on_chart_zoom(panel, BASE + 140, BASE + 150)  # zoom settles
+    _land(reads, resolver, reads.pending[-1])
+    _require(_drawn(panel, 140, 150) > 100, "no zoom detail")       # as intended
+    # the user drags 5 s to the left: [135, 140) is in view again, no read yet
+    assert _drawn(panel, 135, 139.9) > 0, "the zoom chunk dropped data left of the view"
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "chart flicker: a zoom result is applied when it is the newest REQUEST for the "
+    "(panel, key) (I-11 (1)), not when it still matches the view; a drag that paused "
+    ">150 ms and moved on gets the curve cut to the range it LEFT, blanking the part "
+    "of the current view that the curve covered before the delivery"))
+def test_zoom_result_for_a_view_already_left_blanks_the_current_view(rig):
+    tc, panel, feed, reads, resolver, _ = rig
+    _park(tc, feed, reads, resolver)
+    panel.plot.setXRange(BASE + 140, BASE + 150, padding=0)
+    feed.on_chart_zoom(panel, BASE + 140, BASE + 150)  # a pause mid-drag: settle fires
+    stale = reads.pending[-1]
+    panel.plot.setXRange(BASE + 146, BASE + 156, padding=0)   # the drag goes on
+    before = _drawn(panel, 150.5, 156)
+    _require(before > 0, "nothing drawn in the new view")
+    _land(reads, resolver, stale)                      # the [140,150] result lands now
+    assert _drawn(panel, 150.5, 156) >= before, "data in view vanished on delivery"
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "chart flicker: every prefetch fill schedules ChartFeed.reconcile(force=True) "
+    "(app._on_prefetch_filled -> _flush_prefetch_redraw, app.py:1182-1207), which "
+    "redraws the Timeline window [tc.window] over the whole curve: data a pan past the "
+    "window edge had brought in pops out again, at a time set by the hub load"))
+def test_prefetch_fill_redraw_removes_data_a_pan_brought_in(rig):
+    tc, panel, feed, reads, resolver, _ = rig
+    _park(tc, feed, reads, resolver, 100.0, 200.0)
+    feed.on_chart_zoom(panel, BASE + 80, BASE + 120)   # pan left past the window start
+    _land(reads, resolver, reads.pending[-1])
+    _require(_drawn(panel, 80, 99.9) > 0, "pan re-query drew nothing")
+    feed.reconcile(force=True)                         # a prefetch chunk landed
+    _land(reads, resolver, reads.pending[-1])
+    assert _drawn(panel, 80, 99.9) > 0, "data before the window start popped out"
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "chart flicker: the prefetch-fill reconcile stamps a full-window request on the "
+    "same (panel, key) slot as the zoom, so an in-flight zoom result is dropped as "
+    "superseded and the zoomed view is repainted from the coarse whole-window "
+    "envelope (~1/10 of the points for a 10 % view) until the user moves again"))
+def test_prefetch_fill_redraw_drops_the_inflight_zoom_and_reverts_detail(rig):
+    tc, panel, feed, reads, resolver, _ = rig
+    _park(tc, feed, reads, resolver)
+    feed.on_chart_zoom(panel, BASE + 140, BASE + 150)
+    zoom = reads.pending[-1]
+    feed.reconcile(force=True)                         # a prefetch chunk landed meanwhile
+    full = reads.pending[-1]
+    series, t0, t1, mp, on_result = zoom
+    zx, _zy = resolver.query(series, t0, t1, mp)
+    want = int(np.isfinite(zx).sum())                  # what the zoom read returned
+    on_result((zx, _zy))                               # dropped: superseded
+    _land(reads, resolver, full)
+    assert _drawn(panel, 140, 150) >= want // 2, "zoom detail reverted to the overview"
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "chart flicker: HubReadTier.query turns a failed/timed-out Query into an EMPTY "
+    "result (readtier.py:193-202), Resolver.query returns empty, and the zoom draw "
+    "replaces the whole curve with it: the line vanishes and reappears on the next "
+    "pan whose hub read succeeds"))
+def test_a_failed_hub_query_erases_the_drawn_curve(rig):
+    tc, panel, feed, reads, resolver, stub = rig
+    _park(tc, feed, reads, resolver)
+    feed.on_chart_zoom(panel, BASE + 140, BASE + 150)
+    _land(reads, resolver, reads.pending[-1])
+    _require(_drawn(panel, 142, 150) > 100, "zoom detail missing")
+    stub.fail_query = True                             # the hub is busy: one deadline
+    feed.on_chart_zoom(panel, BASE + 142, BASE + 152)
+    _land(reads, resolver, reads.pending[-1])
+    assert _drawn(panel, 142, 150) > 0, "a failed hub read erased the visible curve"
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "chart flicker (LIVE): a zoom/pan past the live window's start re-queries and "
+    "draws that history, then the 500 ms live tick (app._tc_live_tick -> "
+    "Dashboard.trim_live -> ChartPanel.trim_to(tc.window[0])) cuts it off again; "
+    "every settle re-draws it, every tick removes it"))
+def test_live_trim_removes_history_a_zoom_just_drew(rig):
+    tc, panel, feed, reads, resolver, _ = rig
+    _require(tc.mode is Mode.LIVE, "not live")         # window [200, 300], following
+    feed.on_chart_zoom(panel, BASE + 150, BASE + 250)  # zoom out / pan into the past
+    _land(reads, resolver, reads.pending[-1])
+    _require(_drawn(panel, 150, 199.9) > 0, "live re-query drew nothing")
+    panel.trim_to(tc.window[0])                        # the next live tick
+    assert _drawn(panel, 150, 199.9) > 0, "history left of the live window popped out"
