@@ -418,22 +418,58 @@ def test_a_failed_hub_read_never_blanks_a_drawn_curve(qapp):
     assert ((x >= a) & (x <= b)).sum() > 10, "the curve vanished from the view"
 
 
+def _dashboard_zoom(cf, p, lo, hi, linked):
+    """The settled gesture through the REAL Dashboard glue (Dashboard._chart_zoomed,
+    View ▸ Link time axes on or off) into ChartFeed.on_chart_zoom."""
+    from ferrodac.ui.workspace import Dashboard
+    dash = types.SimpleNamespace(on_chart_zoom=cf.on_chart_zoom, x_link_enabled=linked)
+    Dashboard._chart_zoomed(dash, p, lo, hi)
+
+
 def test_a_zoom_on_one_chart_leaves_an_unlinked_chart_drawn(qapp):
     """Was: ChartFeed.on_chart_zoom re-queries EVERY chart for the gesture's range,
     so with View > Link time axes off a chart that never moved got its curve
     replaced by a sliver (and an autoranging one refitted its view onto it). Fixed
-    by the splice (§22 I-12): the unmoved chart keeps its curve; re-querying only
-    the linked charts is a separate cleanup (phase C)."""
-    st, _ = _slow_store("dev/a", dt=1.0, hours=1.0)
+    by the splice (§22 I-12): the unmoved chart keeps its curve; and since phase C
+    (C2) an unlinked chart is not re-queried at all: its curve stays exactly as it
+    was, and the moved chart's range never enters its spec."""
+    st, _ = _slow_store("dev/a", dt=0.1, hours=1.0)   # the base is coarser
     (pa, pb), reads, _tc, cf = _rig(qapp, Resolver([st]), "dev/a", n_panels=2)
     b0, b1 = _view(pb)
-    _gesture(qapp, cf, pa, BASE + 1000.0, BASE + 1100.0)   # pb is NOT moved (unlinked)
+    xb, yb = (np.array(v) for v in (pb._buf["dev/a"].x, pb._buf["dev/a"].y))
+    spec_b = cf._view.get(id(pb))                          # its framed window
+    pa.plot.setXRange(BASE + 1000.0, BASE + 1100.0, padding=0)   # pb is NOT moved
+    qapp.processEvents()
+    _dashboard_zoom(cf, pa, BASE + 1000.0, BASE + 1100.0, linked=False)
     reads.land_all()
     qapp.processEvents()
     first, last = _drawn_edges(pb, "dev/a")
     assert first <= BASE + 1.0 and last >= BASE + 3598.0, (
         f"unlinked chart now draws [{first - BASE:.0f}, {last - BASE:.0f}]")
     assert _view(pb) == (b0, b1)
+    buf = pb._buf["dev/a"]
+    assert np.array_equal(buf.x, xb) and np.array_equal(buf.y, yb), (
+        "the unlinked chart's curve was re-drawn for the other chart's range")
+    assert cf._view.get(id(pb)) == spec_b == (BASE, BASE + 3600.0)
+    assert cf._view[id(pa)] == (BASE + 1000.0, BASE + 1100.0)
+
+
+def test_a_zoom_on_a_linked_chart_re_queries_its_siblings(qapp):
+    """The control for C2: with View ▸ Link time axes on, the siblings moved with the
+    gesture (the X-link), so each is re-queried for the new range and draws its
+    detail there."""
+    st, _ = _slow_store("dev/a", dt=0.1, hours=1.0)   # the base is coarser
+    (pa, pb), reads, _tc, cf = _rig(qapp, Resolver([st]), "dev/a", n_panels=2)
+    for p in (pa, pb):                                     # the X-link moved both
+        p.plot.setXRange(BASE + 1000.0, BASE + 1100.0, padding=0)
+    qapp.processEvents()
+    _dashboard_zoom(cf, pa, BASE + 1000.0, BASE + 1100.0, linked=True)
+    reads.land_all()
+    qapp.processEvents()
+    for p in (pa, pb):
+        x = np.asarray(p._buf["dev/a"].x)
+        assert ((x >= BASE + 1000.0) & (x <= BASE + 1100.0)).sum() >= 900   # 10 Hz detail
+        assert cf._view[id(p)] == (BASE + 1000.0, BASE + 1100.0)
 
 
 def test_a_parked_window_is_drawn_edge_to_edge(qapp):

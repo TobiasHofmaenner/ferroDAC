@@ -1149,11 +1149,15 @@ class ChartFeed:
                 log.debug("chart refresh failed", exc_info=True)
 
     # -- zoom re-query (Fix B) ---------------------------------------------------
-    def on_chart_zoom(self, panel, t0, t1) -> None:
+    def on_chart_zoom(self, panel, t0, t1, linked: bool = True) -> None:
         """A manual pan/zoom settled on a chart → re-query the VISIBLE sub-window at
         pixel resolution so zooming in returns real store detail rather than magnifying the
-        full-window envelope (Fix B). The X-link moves every time-chart to this range, so
-        re-query them all for it. The range becomes each chart's wanted view (the DETAIL
+        full-window envelope (Fix B). With the X-link on (`linked`: View ▸ Link time axes,
+        passed by Dashboard._chart_zoomed) every time-chart moved to this range, so re-query
+        them all for it; with it off only this chart moved, so only it is re-queried — a
+        sibling keeps its curve, its wanted view and its base span (re-querying every chart
+        regardless wrote one chart's view into its unmoved siblings' spec). The range
+        becomes each moved chart's wanted view (the DETAIL
         slot, I-13) and the result is SPLICED over it (I-12): what the chart drew outside
         the view stays, so a pan or zoom-out never reveals blank plot where data was.
         PARKED: the owned curves (I-13 (3)). LIVE: a manual zoom holds the chart's X
@@ -1179,6 +1183,8 @@ class ChartFeed:
             return
         replay = self._replay()
         for p in self._panels():
+            if p is not panel and not linked:
+                continue                             # unlinked: this chart did not move
             if live:
                 if replay is None or not hasattr(p, "set_window_curve"):
                     continue                         # not a chart

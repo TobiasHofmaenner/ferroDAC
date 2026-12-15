@@ -608,7 +608,8 @@ class Dashboard(QObject):
                 panel.on_x_autorange = lambda p=panel: self._broadcast_x_autorange(p)
             # Zoom re-resolves detail: a manual pan/zoom re-queries the visible sub-window
             # at pixel resolution (the app owns the store read). The X-link moves the
-            # siblings to the same range, so the app re-queries every time-chart for it.
+            # siblings to the same range, so with it on the app re-queries every
+            # time-chart for it; with it off, only the chart the user moved.
             if hasattr(panel, "on_zoom"):
                 panel.on_zoom = lambda t0, t1, p=panel: self._chart_zoomed(p, t0, t1)
             # Live redraws: every chart consults the one dashboard-wide governor.
@@ -1813,9 +1814,12 @@ class Dashboard(QObject):
 
     def _chart_zoomed(self, panel, t0: float, t1: float) -> None:
         """A manual pan/zoom settled on a chart → hand the visible range to the app so it can
-        re-query the parked curves at pixel resolution (Fix B). No-op when unwired (live)."""
+        re-query the parked curves at pixel resolution (Fix B). `linked` says whether the
+        X-link moved the sibling time-charts with it (_broadcast_x_range): only the charts
+        that moved are re-queried (DESIGN §22 I-13). No-op when unwired (live)."""
         if self.on_chart_zoom is not None:
-            self.on_chart_zoom(panel, t0, t1)
+            self.on_chart_zoom(panel, t0, t1,
+                               linked=bool(getattr(self, "x_link_enabled", True)))
 
     def _migrate_refused_route(self, source_key: str, sink_key: str) -> None:
         """A source was refused by a chart (different dimension). Spawn a NEW chart for it and

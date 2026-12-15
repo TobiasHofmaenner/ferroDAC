@@ -1985,3 +1985,39 @@ def test_the_live_trim_keeps_the_history_of_a_held_view(qapp):
     assert panel.held_x_range() is None
     cf.trim_live(t0 + 200)
     assert np.asarray(panel._buf["dev/a"].x)[0] >= t0 + 200
+
+
+# -- §22 phase C: a gesture re-queries only the charts it moved (C2) -------------------
+
+@pytest.mark.parametrize("live", [False, True])
+def test_a_zoom_re_queries_only_the_charts_it_moved(live):
+    """Phase C (C2): a settled pan/zoom re-queries the chart the user moved and, with
+    View ▸ Link time axes on (Dashboard._chart_zoomed passes `linked`), the siblings
+    the X-link moved with it. Unlinked, a sibling is not re-queried: re-querying every
+    chart wrote one chart's range into the others' wanted view (I-13) and spent N
+    reads per gesture through the two read workers. LIVE and PARKED alike."""
+    from ferrodac.ui.workspace import Dashboard
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="a")
+    t = BASE + np.arange(3000) * 0.1
+    st.append("dev/a", t, np.sin(t), epoch="e0")
+    st.finalize_rollups("dev/a")
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    a, b = _FakePanel(), _FakePanel()
+    reads = _FakeReads()
+    cf = ChartFeed(panels=lambda: [a, b], resolver=lambda: Resolver([st]),
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    if not live:
+        tc.park(BASE + 150)
+        cf.reconcile(force=True)
+    view_b = cf._view.get(id(b))
+    for linked, moved in ((False, [a]), (True, [a, b])):
+        reads.pending.clear()
+        dash = types.SimpleNamespace(on_chart_zoom=cf.on_chart_zoom, x_link_enabled=linked)
+        Dashboard._chart_zoomed(dash, a, BASE + 100, BASE + 110)
+        assert len(reads.pending) == len(moved)          # one stored curve per chart
+        assert cf._view[id(a)] == (BASE + 100, BASE + 110)
+        if not linked:
+            assert cf._view.get(id(b)) == view_b         # the unmoved chart's spec
+    assert cf._view[id(b)] == (BASE + 100, BASE + 110)
