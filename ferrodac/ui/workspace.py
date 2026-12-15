@@ -494,8 +494,10 @@ class Dashboard(QObject):
     def routed_source_keys(self) -> list:
         """The sources routed somewhere — onto a display or into a processor: the
         ones a past window is read for. The playback prefetcher backfills only
-        these (DESIGN §22 I-15); an unrouted source is never drawn or processed."""
-        return [k for k, sinks in self._routes.items() if sinks]
+        these (DESIGN §22 I-15); an unrouted source is never drawn or processed.
+        Called on the prefetch worker: the routes are copied in one step first (the
+        GUI thread may add or drop one meanwhile)."""
+        return [k for k, sinks in list(self._routes.items()) if sinks]
 
     def replay_source_keys(self) -> list:
         """The sources the parked/playing re-stream must re-drive (§22 step 4 —

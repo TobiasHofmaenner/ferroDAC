@@ -289,6 +289,18 @@ def test_the_backfill_reads_only_the_routed_sources():
     assert lo_u >= 500.0                                 # the runway only
 
 
+def test_the_backfill_falls_back_to_every_source_when_the_routes_are_unavailable():
+    """display_sources_fn is the Dashboard's (called on the prefetch worker): if it
+    raises, the pass backfills every source, as before, instead of failing."""
+    pf, cache, _hub = _spec_wired(500.0)
+
+    def broken():
+        raise RuntimeError("dictionary changed size during iteration")
+    pf.display_sources_fn = broken
+    pf._pass()
+    assert min(a for a, _b in cache.coverage("u")) <= 490.0
+
+
 def test_a_window_bigger_than_the_cache_settles_instead_of_thrashing():
     """The backfill stops before the cache is full: a window that does not fit is
     filled up to the cap once, and later passes neither evict nor refetch (they used

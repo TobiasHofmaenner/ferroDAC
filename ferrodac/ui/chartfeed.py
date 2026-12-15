@@ -49,7 +49,8 @@ drag past the window edge finds data drawn. The parked reads bracket their edges
 (the sample just outside each one, never across a real gap; _clip keeps it). The
 base spans are published as `prefetch_spans` for the playback prefetcher. LIVE and
 PLAYING read exactly the window (a LIVE zoom its view). `view_spec=False` (the
-recording plot export) turns the parked spec off: it draws exactly its window.
+recording plot export) turns the parked spec and the loading band off: it draws
+exactly its window, as before.
 
 I-14 — failure is not data. The display read is Resolver.query_display (through
 ReadService.query_display): a span a failing tier could not serve (a hub Query error,
@@ -919,9 +920,11 @@ class ChartFeed:
     def _show_pending(self, panel, key) -> None:
         """The curve's reads not served yet → its loading band (ChartPanel.set_pending):
         "loading" over each slot's request in flight and over the spans a failed read
-        will retry, "failed" over the spans whose retries ran out."""
+        will retry, "failed" over the spans whose retries ran out. Not for a feed with
+        view_spec=False (the recording plot export): the band is a scene item and
+        would land in the exported image."""
         fn = getattr(panel, "set_pending", None)
-        if fn is None:
+        if fn is None or not self._view_spec:
             return
         loading, failed = [], []
         for slot in (_BASE, _DETAIL):

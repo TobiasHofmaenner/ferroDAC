@@ -1650,13 +1650,15 @@ def test_a_coarser_detail_never_overwrites_a_finer_one(qapp):
 @pytest.mark.ui
 def test_the_plot_export_draws_exactly_the_window(qapp):
     """view_spec=False (the recording plot export): no framing, no margins, no
-    bracketing — its copies are framed by zoom_time and draw exactly the window,
-    as they always did."""
+    bracketing, no loading band (a scene item: it would land in the exported image)
+    — its copies are framed by zoom_time and draw exactly the window, as they always
+    did."""
     st, tc, panel, reads, resolver, cf = _parked_rig(view_spec=False)
     mp1 = max(400, int(panel.plot.width()) * 2)
     (s, q0, q1, mp, deliver), = reads.pending
     assert (q0, q1, mp) == (BASE + 50, BASE + 150, mp1)
     assert panel._pi.vb.autoRangeEnabled()[0]            # not framed: X autoranges
+    assert panel.pending_band() == []                    # nothing drawn, yet no band
     deliver(resolver.query_display(s, q0, q1, mp))
     cf.on_chart_zoom(panel, BASE + 100, BASE + 110)
     assert reads.pending[-1][1:4] == (BASE + 100, BASE + 110, mp1)

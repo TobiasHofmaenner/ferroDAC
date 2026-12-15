@@ -160,8 +160,7 @@ class PlaybackPrefetcher:
         self.cache.set_protect(window + extra + [(head, front)])
         if self.cache.full():
             self.cache.evict_unprotected()       # e.g. a window no chart shows any more
-        shown = sources if self.display_sources_fn is None \
-            else list(self.display_sources_fn() or [])
+        shown = self._shown_sources(sources)
         budget = [self._per_pass]
         back = False
         for target in (window, extra):
@@ -176,6 +175,17 @@ class PlaybackPrefetcher:
             self._deliver(self._on_filled)    # debounced: one redraw per backfill pass
             if budget[0] <= 0:                # backfill hit the budget → more to do:
                 self._worker.wake()           # continue now, don't wait the heartbeat
+
+    def _shown_sources(self, sources) -> list:
+        """The sources phase 2 backfills: display_sources_fn's, or every source
+        without one (or when it fails)."""
+        if self.display_sources_fn is None:
+            return sources
+        try:
+            return list(self.display_sources_fn() or [])
+        except Exception:                             # noqa: BLE001 — every source
+            log.debug("prefetch: display sources unavailable", exc_info=True)
+            return sources
 
     def _spec_spans(self, now) -> list:
         """The parked charts' base spans (spans_fn), never past now; [] without one."""
