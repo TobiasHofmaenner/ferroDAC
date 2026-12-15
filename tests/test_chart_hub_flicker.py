@@ -338,9 +338,9 @@ class _Rig:
             p.add_source(k, types.SimpleNamespace(unit="mbar", name=k, label=k))
         p.resize(800, 400)
         p.show()
-        # the 150 ms zoom debounce on the frame clock (the signal's lambda looks the
+        # the 150 ms zoom throttle on the frame clock (the signal's lambda looks the
         # attribute up at emit time, so the swap is honoured)
-        p._zoom_timer = _FrameTimer(self.frames, 150, p._fire_zoom)
+        p._zoom_timer = _FrameTimer(self.frames, 150, p._zoom_tick)
         p._marker_win_timer = _FrameTimer(self.frames, 150, p._sync_markers)
         self.panel = p
         self.panels = [p]

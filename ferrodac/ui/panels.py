@@ -955,15 +955,18 @@ class ChartPanel(Panel):
         # chart re-queries the visible sub-window at pixel resolution, so zooming in returns
         # real store detail instead of magnifying the full-window envelope. Uses
         # sigRangeChangedManually — fires ONLY on user interaction, never on programmatic
-        # setData / autorange / the sibling X-link — so it can't loop with them. Debounced so
-        # a drag re-queries once it settles.
+        # setData / autorange / the sibling X-link — so it can't loop with them. THROTTLED,
+        # leading + trailing (≤ one re-query per 150 ms, the last view always asked): the
+        # old restart-debounce re-queried only once a drag STOPPED, so a long drag showed
+        # nothing new until release (DESIGN §22 I-13, the v1.4.0 hub-load report).
         self.on_zoom = None                   # callback(t0, t1) — set by the Dashboard
         self._last_zoom_x = None              # last X range re-queried (skip Y-only zooms)
+        self._zoom_more = False               # the view moved since the last re-query
         self._zoom_timer = QTimer(self)
         self._zoom_timer.setSingleShot(True)
         self._zoom_timer.setInterval(150)
-        self._zoom_timer.timeout.connect(self._fire_zoom)
-        self._pi.vb.sigRangeChangedManually.connect(lambda *_: self._zoom_timer.start())
+        self._zoom_timer.timeout.connect(self._zoom_tick)
+        self._pi.vb.sigRangeChangedManually.connect(lambda *_: self._zoom_gesture())
         self._init_procedure_menu()
 
     # -- the chart's right-click menu: Add tag at …, Procedures ▸ (DESIGN §18.4) --
@@ -1025,6 +1028,26 @@ class ChartPanel(Panel):
                 act.setToolTip(tip)
             if cb is not None:
                 act.triggered.connect(lambda _=False, cb=cb, t=t: cb(t))
+
+    def _zoom_gesture(self):
+        """A manual pan/zoom step (sigRangeChangedManually). Leading edge: the first
+        step of a gesture re-queries at once; while the 150 ms throttle runs, later
+        steps only mark the view moved, and _zoom_tick re-queries the view then."""
+        if self._zoom_timer.isActive():
+            self._zoom_more = True
+            return
+        self._zoom_more = False
+        self._fire_zoom()
+        self._zoom_timer.start()
+
+    def _zoom_tick(self):
+        """The throttle ran out: re-query the view if it moved meanwhile (and throttle
+        again), else the gesture is over."""
+        if not self._zoom_more:
+            return
+        self._zoom_more = False
+        self._fire_zoom()
+        self._zoom_timer.start()
 
     def _fire_zoom(self):
         if self.on_zoom is None:
@@ -1812,8 +1835,8 @@ class ChartPanel(Panel):
 
     def clear_history(self):
         self._zoom_timer.stop()                   # cancel a pending zoom re-query for the OLD
-        self._last_zoom_x = None                  #   window (else it fires _fire_zoom on the
-        #                                           stale viewRange and paints the wrong slice,
+        self._zoom_more = False                   #   window (else it fires _fire_zoom on the
+        self._last_zoom_x = None                  #   stale viewRange and paints the wrong slice,
         #                                           and its shared key kills the fresh park query)
         self._query_owned = set()                 # go-live / new window → feed drives again
         for key, buf in self._buf.items():
