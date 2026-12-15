@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -126,6 +127,40 @@ class SinkPort:
 # --------------------------------------------------------------------------- #
 #  Workspace area (dockable panels)
 # --------------------------------------------------------------------------- #
+# Docks never float (user request 2026-12-15). A panel dragged out of the window and
+# left there became a separate top-level window that a saved layout could not bring
+# back reliably and that fought full screen. In Edit layout a dock moves, tabs and
+# closes inside its own window, nothing else: without DockWidgetFloatable Qt shows no
+# float button, ignores a title-bar double-click and puts a dock dropped outside the
+# window back where it came from. The main window's own docks follow the same rule.
+DOCK_EDITABLE = (QDockWidget.DockWidgetFeature.DockWidgetMovable
+                 | QDockWidget.DockWidgetFeature.DockWidgetClosable)
+
+
+def redock_floating(win: QMainWindow,
+                    home: Callable[[QDockWidget], Qt.DockWidgetArea] | None = None,
+                    ) -> list[str]:
+    """Put every floating dock of ``win`` back into ``win``; returns the titles of
+    the docks it re-docked, in no particular order.
+
+    Docks cannot float any more, but a state saved before that (an old working
+    session, a named layout, one from a colleague) can still restore a dock as a
+    floating window. ``setFloating(False)`` returns it to the dock area it last sat
+    in; a dock that never had one first goes to ``home(dock)`` (default: the top
+    area). The dock and its widget are kept, nothing is removed. Only ``win``'s own
+    docks are touched; a nested area (a group box's) repairs its own."""
+    fixed = []
+    for dock in win.findChildren(QDockWidget):
+        if dock.parentWidget() is not win or not dock.isFloating():
+            continue
+        if win.dockWidgetArea(dock) == Qt.DockWidgetArea.NoDockWidgetArea:
+            win.addDockWidget(home(dock) if home is not None
+                              else Qt.DockWidgetArea.TopDockWidgetArea, dock)
+        dock.setFloating(False)
+        fixed.append(dock.windowTitle() or dock.objectName())
+    return fixed
+
+
 class _GearButton(QToolButton):
     """A small ⚙ overlay pinned to a panel's top-right corner, shown only in
     edit mode. Kept off the dock title bar so Qt's native drag-to-dock (with
@@ -250,16 +285,22 @@ class WorkspaceArea(QMainWindow):
         for dock in self._docks.values():
             self._apply(dock)
 
+    def restoreState(self, state, version: int | None = 0) -> bool:  # noqa: N802
+        """QMainWindow.restoreState, then any panel the state brought back as a
+        floating window is docked again (redock_floating), content intact."""
+        ok = super().restoreState(state, version or 0)
+        fixed = redock_floating(self)
+        if fixed:
+            log.info("re-docked %d floating panel(s) on restore (panels no longer "
+                     "float): %s", len(fixed), ", ".join(sorted(fixed)))
+        return ok
+
     def _apply(self, dock: PanelDock) -> None:
         if self._edit:
-            dock.setFeatures(
-                QDockWidget.DockWidgetMovable
-                | QDockWidget.DockWidgetFloatable
-                | QDockWidget.DockWidgetClosable
-            )
+            dock.setFeatures(DOCK_EDITABLE)         # move/tab/close; never float
             dock.setTitleBarWidget(None)            # native bar → native dragging
         else:
-            dock.setFeatures(QDockWidget.NoDockWidgetFeatures)
+            dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
             bar = QWidget()
             bar.setFixedHeight(0)
             dock.setTitleBarWidget(bar)
@@ -267,8 +308,8 @@ class WorkspaceArea(QMainWindow):
 
 @register_widget("Group box")
 class GroupPanel(Panel):
-    """A group box: a nested workspace area, so the panels placed in it move, float
-    and resize as one with the group (user request 2026-12-01). It carries no data
+    """A group box: a nested workspace area, so the panels placed in it move and
+    resize as one with the group (user request 2026-12-01). It carries no data
     port. Its children are ordinary Dashboard panels homed in ``self.area``
     (Dashboard.add_panel(group=) / move_panel); groups do not nest."""
 

@@ -46,7 +46,7 @@ from .interactions import PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
 from .panels import PANEL_TYPES
 from .tasks import run_task
-from .workspace import Dashboard, WorkspaceArea
+from .workspace import DOCK_EDITABLE, Dashboard, WorkspaceArea, redock_floating
 # View widgets/dialogs live in docks.py; re-exported here so the shell
 # (and existing imports/tests) can reach them unchanged.
 from .docks import (   # noqa: F401,E501
@@ -588,6 +588,7 @@ class MainWindow(QMainWindow):
             self.player_dock.raise_()
         else:
             self.log_dock.setVisible(False)
+        self._pin_outer_docks()              # every dock is in place: none may float
 
         self._build_menus()
 
@@ -1024,23 +1025,50 @@ class MainWindow(QMainWindow):
 
     def _lock_chrome(self, editable: bool) -> None:
         """Player + Log docks follow the 'Edit layout' toggle, like the panel
-        docks: locked (can't be dragged/floated/closed) when off, freely movable
-        when on. Keeps their title bars/tabs so they stay usable while locked."""
-        feats = (QDockWidget.DockWidgetMovable | QDockWidget.DockWidgetFloatable
-                 | QDockWidget.DockWidgetClosable) if editable \
-            else QDockWidget.NoDockWidgetFeatures
+        docks: locked (can't be dragged/closed) when off, movable within the window
+        when on (never floating, see DOCK_EDITABLE). Keeps their title bars/tabs so
+        they stay usable while locked."""
+        feats = DOCK_EDITABLE if editable \
+            else QDockWidget.DockWidgetFeature.NoDockWidgetFeatures
         for name in ("player_dock", "log_dock"):
             dock = getattr(self, name, None)
             if dock is not None:
                 dock.setFeatures(feats)
 
-    # -- full-screen workspace -----------------------------------------------
     def _outer_docks(self) -> list:
         """The main window's own docks (Workspace, Sources, Sinks, Events, Requests,
         Docs, Player, Log…) — not the panels' docks inside the workspace, which
         belong to its nested QMainWindow."""
         return [d for d in self.findChildren(QDockWidget) if d.parentWidget() is self]
 
+    def _pin_outer_docks(self) -> None:
+        """The main window's docks move, tab and close inside the window but never
+        float (DOCK_EDITABLE; Player + Log then follow Edit layout, _lock_chrome).
+        Each dock's area as built is its home: where redock_floating puts it if a
+        restored state leaves it floating with no area of its own."""
+        self._dock_homes = {}
+        for dock in self._outer_docks():
+            dock.setFeatures(DOCK_EDITABLE)
+            self._dock_homes[dock.objectName()] = self.dockWidgetArea(dock)
+
+    def _dock_home(self, dock) -> Qt.DockWidgetArea:
+        return getattr(self, "_dock_homes", {}).get(
+            dock.objectName(), Qt.DockWidgetArea.RightDockWidgetArea)
+
+    def restoreState(self, state, version: int | None = 0) -> bool:  # noqa: N802
+        """QMainWindow.restoreState, then any dock the state brought back as a
+        floating window (one saved before docks stopped floating) is docked again,
+        content intact (redock_floating). Every restore of the window goes through
+        here: the session at startup, a named layout, leaving full screen."""
+        ok = super().restoreState(state, version or 0)
+        fixed = redock_floating(self, self._dock_home)
+        if fixed:
+            logging.getLogger("ferrodac").info(
+                "re-docked %d floating window dock(s) on restore (docks no longer "
+                "float): %s", len(fixed), ", ".join(sorted(fixed)))
+        return ok
+
+    # -- full-screen workspace -----------------------------------------------
     def _set_fullscreen(self, on: bool) -> None:
         """View ▸ Full-screen workspace (F11; Esc leaves): only the panels, on the
         whole screen — a lab monitor showing the dashboard. The outer chrome (docks,
