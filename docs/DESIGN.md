@@ -893,6 +893,36 @@ on every record would publish those rewrites over collaborators' git-only edits
 from every bench at every connect. Projects that are not open keep catching up
 when activated, until the record and git have one owner.
 
+**A record is applied once per version (1.4.1, R0 item 12).** 1.4.0 skipped only an
+OLDER record, so every (re)connect re-applied the record at the version a bench
+already had and put its `project.json`, `sources.json` and layouts back over the git
+edits made since — a colleague's chart name (bug #20) — which the open project's
+sync then pushed to everyone. Each machine now notes the last hub record it took in,
+per project, beside the cache folder (`hub_cache/<id>.applied`: version, arrival
+time and the record; per machine, never in the project's files or history; written
+atomically, an unreadable note counts as absent). A record at or below that version
+is not applied when it brings nothing new against it (`record_news`: the content
+`record_changes` compares, plus a layout only it lists) and its `git_remote` is the
+same. The deployed hub sends the Gitea URL it made at the SAME version (the echo of a
+create or share, and `_late_git_remote` when Gitea answers after 8 s), so a
+`git_remote` set at the same version is taken, alone (only that key of
+`project.json` changes); an empty `git_remote` here always takes the hub's. Anything
+else new at the same version, and every newer version, is applied as before (the
+hub's version wins). The app's own optimistic apply (create, share) is not "taken
+in": the hub's next record is applied whatever it holds. With no note (the first
+contact after an upgrade from 1.4.0) a record at the copy's own version leaves the
+content (1.4.0 re-applied it at every connect, so what differs came by git) and
+seeds the note. Applying a record never deletes a layout file that changed here
+after the last record arrived — one a git commit brought or changed since, or one
+made here (compared by content with what that record wrote, so the sync's own commit
+of the record does not count): a record that merely lacks it (its publisher never
+had it) left it deleted and the deletion pushed; it stays, byte for byte, and is not
+named as replaced when the hub's version wins over offline edits.
+`Project.apply_record` (which the hub uses to write its project folders) is
+unchanged: the decisions are `ProjectManager.apply_hub_record`'s. Still open until R1
+merges layouts: a NEWER record that carries a layout unchanged since the last one
+still overwrites a git edit of it.
+
 ### 8.3 Measurement campaign = the project's time span; portable projects mount, never merge (decided 2026-12-02)
 
 A project is a lens over the global store (§8.1) — but until now a lens with no time
@@ -1492,8 +1522,9 @@ four-lens review):**
   arrangement and devices persist) while the layout in it is this bench's — the
   dashboard's, or unchanged since this dashboard loaded or wrote it; a colleague's
   layout that a hub record put there is left alone. An arrangement-only change is
-  therefore not shared until the next publish of the project, and a hub snapshot of
-  the same version puts the hub's copy back in the file until the next autosave.
+  therefore not shared until the next publish of the project. (A hub snapshot of the
+  same version put the hub's copy back in the file until the next autosave; since
+  1.4.1 a re-sent version is not applied again, §8.2.)
   Renaming, duplicating or deleting a named layout of a hub project now publishes at
   once. Not covered: an edit made while the app
   was never connected that a peer then superseded at a HIGHER version is

@@ -598,7 +598,8 @@ class HubController(QObject):
 
     def _on_project_gui(self, record) -> None:
         """An incoming project record from the hub (GUI thread). Materialise it into
-        the ProjectManager cache (LWW); the manager ignores our own echo by version.
+        the ProjectManager cache (LWW); the manager applies each version once — a
+        re-sent record (every (re)connect) leaves the git edits made since alone.
 
         A record OLDER than our copy means edits the hub never got — made offline,
         or before a restart, when there was no link to publish them on: ours goes
@@ -609,8 +610,9 @@ class HubController(QObject):
         (``offline_loss``: both sides edited) wins — even an older one — but never
         silently: the copy's folder is committed first (``keep_offline``, so the
         offline state is in the project history), then the record is applied, a
-        WARNING is logged and the status bar says what was replaced. Records for
-        that project wait until the commit has run.
+        WARNING is logged and the status bar says what was replaced (a layout
+        changed here that the record does not list is kept, so not named). Records
+        for that project wait until the commit has run.
 
         A tombstone hides the copy (its folder stays); the user is told when it was
         the active project or held offline edits (then it is kept, offline).
@@ -658,6 +660,10 @@ class HubController(QObject):
             if lost and not kept:                # no commit: keep the record beside it
                 saved = mgr.save_offline_record(pid)
             p = mgr.apply_hub_record(record, force=bool(lost))
+            # a layout changed here since the last hub record is never deleted by
+            # one that does not list it: it was kept, not replaced
+            stayed = {f"layout “{n}”" for n in mgr.kept_layouts(pid)}
+            lost = [what for what in lost if what not in stayed]
             if lost and p is not None:
                 self._say_replaced(p, lost, kept, saved)
             if (p is not None and getattr(p, "is_hub", False)

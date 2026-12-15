@@ -685,7 +685,7 @@ def test_an_offline_edit_is_noted_and_only_a_hub_change_since_is_a_loss(tmp_path
     assert mgr.bump_hub(hp) == {} and hp.version == 5    # offline: noted, not sent
     assert mgr.bump_hub(hp) == {} and hp.version == 6
     assert mgr.offline_base("h1") == 4                   # the first edit's base
-    assert sorted(os.listdir(cache)) == ["h1", "h1.offline"]
+    assert sorted(os.listdir(cache)) == ["h1", "h1.applied", "h1.offline"]
 
     mgr2 = ProjectManager(reg, hub_cache_dir=cache)      # restart
     h = mgr2.get("h1")

@@ -291,10 +291,11 @@ def test_remove_hides_an_offline_copy_and_is_off_for_a_listed_one(
 def test_the_hubs_newer_version_replacing_offline_edits_is_kept_and_said(
         qapp, make_window, tmp_path, caplog):
     """A bench saved a named layout offline (v3 → v4), then restarted; meanwhile a
-    colleague made two edits (v5). Applying v5 deleted the layout file — nothing
-    logged, nothing shown. The hub's version still wins, but the offline state is
-    committed to the project history first, a WARNING is logged and the status
-    bar says what was replaced."""
+    colleague made two edits (v5, a new name). Applying v5 deleted the layout file
+    — nothing logged, nothing shown. The hub's version still wins, but the offline
+    state is committed to the project history first, a WARNING is logged and the
+    status bar says what was replaced. The layout, made here after the last hub
+    record arrived, is not v5's to delete: it stays and is not named."""
     import logging
     import os
     import subprocess
@@ -321,12 +322,12 @@ def test_the_hubs_newer_version_replacing_offline_edits_is_kept_and_said(
         w2.hub._on_project_gui(_rec("hubX", "Shared X (colleague)", version=5))
         assert os.path.exists(layout)                    # held until the commit ran
         assert _pump(qapp, lambda: hp.name == "Shared X (colleague)")
-    assert hp.version == 5 and hp.layouts() == []
-    assert not os.path.exists(layout) and sent == []
+    assert hp.version == 5 and "Bench_offline" in hp.layouts()
+    assert os.path.exists(layout) and sent == []
     assert mgr.offline_base("hubX") is None and mgr.is_on_hub("hubX")
     assert len(notices) == 1
-    assert "replaced changes made here offline" in notices[0]
-    assert "layout “Bench_offline”" in notices[0] and "project history" in notices[0]
+    assert "replaced changes made here offline (name)" in notices[0]
+    assert "layout" not in notices[0] and "project history" in notices[0]
     assert any("replaced changes made here offline" in r.getMessage()
                for r in caplog.records)
     # the offline state is in the folder's history
