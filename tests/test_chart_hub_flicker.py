@@ -1086,6 +1086,47 @@ def test_timeline_load_then_drag_and_zoom_never_pops(rig):
 
 
 @pytest.mark.ui
+def test_drag_strokes_on_a_slow_hub_land_their_details(rig, monkeypatch):
+    """Review of the fix (I-13 (1)): within a request slot the newest read cancelled
+    the one in flight, and the 150 ms zoom throttle re-asks every tick of a drag, so on
+    a hub slower than the throttle no detail issued during a drag ever landed — a new
+    stroke even cancelled the previous stroke's last read, which the old debounce let
+    land. A 400 ms hub, a 1 h window zoomed to ~6 min, 24 strokes of one plot width
+    each re-grabbed after 0.25 s, past the base span: the line in view was under half
+    drawn for 45 frames per curve, 144 of 174 detail reads cancelled. One detail read
+    per curve is in flight now; a newer view waits for it and is sent when it lands."""
+    monkeypatch.setitem(globals(), "HUB_LATENCY", 24)
+    r = rig()
+    r.frame(5)
+    r.timeline_load(a=BASE + 7 * HOUR, b=BASE + 8 * HOUR, prefetch="auto")
+    r.settle(92)
+    r.wheel(+8)
+    r.settle(92)
+    _require(r.rows()[-1]["frac"] > 0.9, "the zoomed view was not drawn")
+    f0 = r.frames.n
+    for _ in range(24):
+        r.drag(-0.05, 20)
+        r.frame(15)
+    f1 = r.frames.n
+    r.settle(92)
+    r.dump("slow_hub_strokes")
+    _require(r.rows()[-1]["vx1"] < BASE + 6 * HOUR, "the strokes did not leave the base")
+    sent = [d for d in r.reads.log if d[2][0] == "chart-zoom" and f0 < d[0] <= f1]
+    landed = [d for d in r.reads.delivered if d[1][0] == "chart-zoom" and f0 < d[0] <= f1]
+    cancelled = [d for d in r.reads.superseded
+                 if d[1][0] == "chart-zoom" and f0 < d[0] <= f1]
+    assert sent and not cancelled and len(landed) >= len(sent) - len(KEYS), (
+        f"{len(cancelled)} of {len(sent)} detail reads issued during the drags were "
+        f"cancelled, {len(landed)} landed during them")
+    for k in KEYS:
+        rows = [x for x in r.rows(k) if f0 < x["f"] <= f1 + 48]
+        blank = [x["f"] for x in rows if x["frac"] < 0.5 and x["truth"] > 0]
+        assert len(blank) <= 10, (
+            f"{k}: the line in view under half drawn in {len(blank)} of {len(rows)} "
+            f"frames of the drags (first {blank[:4]})")
+
+
+@pytest.mark.ui
 @pytest.mark.parametrize("prefetch", [None, "auto"])
 def test_a_fast_wheel_spin_never_loses_the_drawn_line(rig, prefetch):
     """I-12 under a read in flight (review of phase B): a fast 30-notch wheel spin

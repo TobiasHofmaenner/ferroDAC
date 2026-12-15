@@ -222,6 +222,7 @@ class ChartFeed:
         self._base_req: dict[int, tuple[float, float]] = {}
         self._pf_req: dict[int, list] = {}
         self._inflight: dict[tuple[int, str, str], tuple[float, float]] = {}
+        self._next_detail: dict[tuple[int, str, str], tuple] = {}
         self._failed_spans: dict[tuple[int, str, str], list] = {}
         self._served: dict[tuple[int, str, str], list] = {}
         self.prefetch_spans: tuple = ()
@@ -251,6 +252,7 @@ class ChartFeed:
         self._win_req.clear()
         self._retry_due.clear()
         self._inflight.clear()
+        self._next_detail.clear()
         self._gen += 1
 
     # -- feed streams (DESIGN §22 steps 3+4) ---------------------------------------
@@ -671,6 +673,7 @@ class ChartFeed:
         self._win_req = {t: s for t, s in self._win_req.items() if t[2] != _DETAIL}
         dropped = {(t[0], t[1]) for t in self._inflight if t[2] == _DETAIL}
         self._inflight = {t: s for t, s in self._inflight.items() if t[2] != _DETAIL}
+        self._next_detail.clear()
         self._retry_due.clear()
         self._view.clear()
         self._detail_span.clear()
@@ -1292,7 +1295,21 @@ class ChartFeed:
     def _query_zoom_curve(self, panel, key, t0, t1, mp, owned: bool = True) -> None:
         """The DETAIL slot: the wanted view at pixel density over [t0, t1] (PARKED: the
         view and one view width each side, bracketed, _detail_spec), SPLICED over that
-        span (I-12) — owned (PARKED) or under the live tail (LIVE, keep_newer)."""
+        span (I-12) — owned (PARKED) or under the live tail (LIVE, keep_newer).
+
+        ONE detail read per curve is in flight (I-13 (1)): a request made while one is
+        on its way does not cancel it; it waits as the slot's next (a newer one
+        replaces it) and is sent when the one in flight lands or fails. A late detail
+        is harmless — spliced over its own span, never over a finer one (I-12). When
+        the newest request cancelled the older, a drag on a hub slower than the 150 ms
+        zoom throttle had no detail land until the user paused longer than the hub's
+        latency: the line under half drawn in view for 312 of ~840 frames (1 s hub)."""
+        tag = (id(panel), key, _DETAIL)
+        if tag in self._win_req:
+            self._next_detail[tag] = (weakref.ref(panel), t0, t1, mp, owned)
+            self._inflight[tag] = (float(t0), float(t1))   # the band shows what is wanted
+            self._show_pending(panel, key)
+            return
         tc = self._tc()
         bracket = tc is not None and self._spec_on(tc, owned)
         tag, seq = self._stamp(panel, key, _DETAIL, (t0, t1))
@@ -1300,7 +1317,13 @@ class ChartFeed:
 
         def draw(res):
             if not self._settle(tag, seq):
-                return                               # superseded since submit (I-13 (1))
+                return                               # navigated since submit (I-13 (1))
+            try:
+                land(res)
+            finally:
+                self._send_next(tag)                 # the slot's next request, if any
+
+        def land(res):
             panel = ref()
             if panel is None:
                 return                               # the panel is gone
@@ -1330,12 +1353,34 @@ class ChartFeed:
 
         def failed(exc):
             if not self._settle(tag, seq):
-                return                               # superseded: the newer one decides
+                return                               # navigated: the newer one decides
             log.debug("zoom query failed for %s: %s", key, exc)
+            if tag in self._next_detail:             # a newer view waits: it is the
+                self._send_next(tag)                 #   slot's request now, as if this
+                return                               #   one had been superseded
             panel = ref()
             if panel is not None:
                 self._outcome(panel, key, _DETAIL, [(t0, t1)], drawn=False,
                               span=(t0, t1))
         kw = {"bracket": True} if bracket else {}
-        self._reads().query_display(key, t0, t1, mp, key=("chart-zoom", id(panel), key),
-                                    on_result=draw, on_error=failed, **kw)
+        try:
+            self._reads().query_display(key, t0, t1, mp,
+                                        key=("chart-zoom", id(panel), key),
+                                        on_result=draw, on_error=failed, **kw)
+        except Exception:
+            self._settle(tag, seq)                   # not in flight: never blocks the next
+            raise
+
+    def _send_next(self, tag) -> None:
+        """Send the detail request that waited for `tag`'s read in flight (I-13 (1))."""
+        nxt = self._next_detail.pop(tag, None)
+        if nxt is None:
+            return
+        ref, t0, t1, mp, owned = nxt
+        panel = ref()
+        if panel is None:
+            return
+        try:
+            self._query_zoom_curve(panel, tag[1], t0, t1, mp, owned)
+        except Exception:                            # noqa: BLE001 — a delivery callback
+            log.debug("chart detail read not sent", exc_info=True)

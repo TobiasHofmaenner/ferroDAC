@@ -1074,6 +1074,8 @@ def test_live_zoom_into_the_past_requeries_under_the_live_tail():
     reads.pending.clear()
     cf.on_chart_zoom(panel, BASE + 250, BASE + 400)
     assert {p[1:3] for p in reads.pending} == {(BASE + 250, BASE + 300)}
+    for series, t0, t1, mp, on_result in reads.pending:      # they land
+        on_result(resolver.query(series, t0, t1, mp))
     # a result that lands after the chart was parked (owner redraws) is dropped
     reads.pending.clear()
     cf.on_chart_zoom(panel, BASE + 100, BASE + 110)
@@ -1497,7 +1499,11 @@ def test_a_failed_read_keeps_the_drawing_retries_then_marks_failed_to_load(qapp)
     drawn = _in(panel, "dev/a", 90, 100)
     assert drawn > 0
     cf.on_chart_zoom(panel, BASE + 80, BASE + 90)
-    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)       # the wanted view
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)       # the wanted view: it waits for
+    assert len(reads.pending) == 1                       #   the read in flight (I-13)
+    reads.errors[-1](RuntimeError("hub timeout"))        # that one fails: the newer view
+    assert reads.pending[-1][1:3] == (BASE + 80, BASE + 110)   # is the slot's read now,
+    assert later.due == [] and panel.load_state("dev/a") is None   # no retry of the old
     delays = []
     for _ in range(4):
         reads.errors[-1](RuntimeError("hub timeout"))
@@ -1813,6 +1819,36 @@ def test_a_gesture_reads_its_view_with_margins_and_grows_the_base_near_its_edge(
     _deliver_all(reads, resolver, since=n)
     assert _in(panel, "dev/a", 0, 49) > 0                # outside the new span: kept
     assert _in(panel, "dev/a", 251, 280) > 0
+
+
+@pytest.mark.ui
+def test_one_detail_read_in_flight_per_curve_the_newest_view_waits(qapp):
+    """I-13 (1), review of the fix: a detail request made while one is in flight does
+    not cancel it (on a hub slower than the zoom throttle none would ever land); it
+    waits as the slot's next, a newer one replacing it, and is sent when the read in
+    flight lands — which is drawn, spliced over its own span. A navigation drops
+    the waiting one with the one in flight."""
+    st, tc, panel, reads, resolver, cf = _parked_rig()
+    _deliver_all(reads, resolver)
+    n = len(reads.pending)
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 110)
+    cf.on_chart_zoom(panel, BASE + 60, BASE + 70)        # in flight: waits
+    cf.on_chart_zoom(panel, BASE + 70, BASE + 80)        # replaces the waiting one
+    assert [p[1:3] for p in reads.pending[n:]] == [(BASE + 90, BASE + 120)]
+    assert cf.draws_pending() == 1
+    _deliver_all(reads, resolver, since=n)               # lands: drawn, the next sent
+    assert _in(panel, "dev/a", 99, 111) > 500            # 100 Hz detail
+    assert [p[1:3] for p in reads.pending[n + 1:]] == [(BASE + 60, BASE + 90)]
+    _deliver_all(reads, resolver, since=n + 1)
+    assert cf.draws_pending() == 0 and len(reads.pending) == n + 2
+    cf.on_chart_zoom(panel, BASE + 100, BASE + 102)
+    cf.on_chart_zoom(panel, BASE + 104, BASE + 106)      # waits...
+    tc.park_window(BASE + 40, BASE + 140)
+    panel.clear_history()
+    cf.reconcile(force=True)                             # ...and a navigation drops it
+    m = len(reads.pending)
+    reads.pending[n + 2][4](resolver.query_display(*reads.pending[n + 2][:4]))
+    assert len(reads.pending) == m                       # nothing sent after it
 
 
 @pytest.mark.ui
@@ -2198,12 +2234,14 @@ def test_a_zoom_re_queries_only_the_charts_it_moved(live):
         tc.park(BASE + 150)
         cf.reconcile(force=True)
     view_b = cf._view.get(id(b))
-    for linked, moved in ((False, [a]), (True, [a, b])):
+    for linked, moved, lo in ((False, [a], 100), (True, [a, b], 120)):
+        for _s, q0, q1, mp, deliver in reads.pending:   # the last gesture's reads land
+            deliver(Resolver([st]).query("dev/a", q0, q1, mp))
         reads.pending.clear()
         dash = types.SimpleNamespace(on_chart_zoom=cf.on_chart_zoom, x_link_enabled=linked)
-        Dashboard._chart_zoomed(dash, a, BASE + 100, BASE + 110)
+        Dashboard._chart_zoomed(dash, a, BASE + lo, BASE + lo + 10)
         assert len(reads.pending) == len(moved)          # one stored curve per chart
-        assert cf._view[id(a)] == (BASE + 100, BASE + 110)
+        assert cf._view[id(a)] == (BASE + lo, BASE + lo + 10)
         if not linked:
             assert cf._view.get(id(b)) == view_b         # the unmoved chart's spec
-    assert cf._view[id(b)] == (BASE + 100, BASE + 110)
+    assert cf._view[id(b)] == (BASE + 120, BASE + 130)
