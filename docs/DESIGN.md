@@ -2435,6 +2435,10 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   result. A read IN FLIGHT takes nothing away: it never breaks the line drawn
   across its span (a zoom between two drawn samples keeps the segment joining them
   until the result is spliced in); only a span a read FAILED to serve does (I-14).
+  Nor does the sliding window's trim (the live and play ticks, `ChartFeed.
+  trim_live`, phase C) cut what a chart whose X the user holds shows: it trims at
+  min(window start, view left − one view width); a chart following on autorange,
+  and every other panel, at the window start.
 - **I-13 The view is in the display spec; supersession is range-aware.** ChartFeed
   holds each chart's wanted view (the last settled pan/zoom). A curve has two
   request slots, BASE (the window envelope: navigation, route backfill, fill
@@ -2455,10 +2459,14 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   the base when the view comes within half a view width of the span the base was
   asked for — park, fill, retry, route and gesture all read the same spec. The zoom
   re-query is a leading + trailing 150 ms THROTTLE (the restart-debounce asked only
-  once a drag stopped). LIVE and PLAYING keep the window (and a LIVE zoom its
-  view) exactly; the recording plot export (`ChartFeed(view_spec=False)`) draws
-  exactly its window, framed by zoom_time as before. The 'A' (auto-range) button of
-  a parked chart, and a linked sibling's, frames the window exactly
+  once a drag stopped). A gesture re-queries only the charts it MOVED (phase C): the
+  chart the user moved and, with View ▸ Link time axes on, the siblings the X-link
+  moved with it (`Dashboard._chart_zoomed` passes `linked`) — re-querying every
+  chart wrote one chart's range into its unmoved siblings' wanted view. LIVE and
+  PLAYING keep the window (and a LIVE zoom its view) exactly; the recording plot
+  export (`ChartFeed(view_spec=False)`) draws exactly its window, framed by
+  zoom_time as before. The 'A' (auto-range) button of a parked chart, and a linked
+  sibling's, frames the window exactly
   (`ChartPanel.frame_target`) and that becomes the view — the plain autorange fit
   the whole buffer (the margins, what a pan drew) with padding. A pause (LIVE or
   PLAYING → PARKED, no navigation) HOLDS each chart's X where it is
@@ -2588,8 +2596,35 @@ autorange off at the first notch). Field check on helios with FERRODAC_UI_TRACE:
 a curve far from the cursor leaving the Y view on a wheel zoom is the wheel's Y
 zoom (pyqtgraph), not the data — watch whether users read that as a vanished line.
 
-Still open (strict xfails mark them): the LIVE trim moving into ChartFeed —
-phase C, with re-querying only linked charts and absolute-time bucket anchoring;
-the waterfall holding the scan before the window into its first rows (its scans
-come from the replay re-stream, which also drives processors, and `_time_binned`
-also draws the Timeline preview — a separate change).
+Phase C (landed, scoped follow-ups): the live and play ticks trim through
+`ChartFeed.trim_live`, so `ChartPanel.trim_to` has one caller again (I-6), and a
+chart whose X the user holds keeps the history left of its view — a LIVE zoom into
+the past used to pop out on every 500 ms tick and back on every settle (I-12). A
+gesture re-queries only the charts it moved (I-13): since the splice (phase A)
+the unlinked re-query no longer blanked anything, but it kept the unmoved charts'
+spec wrong and cost a read per chart and curve on every gesture.
+
+Not done, on purpose: absolute-time bucket anchoring (I-10 bucket timing — the
+envelope texture changes on every pan because each read re-buckets from its own
+start). Every such grid sits in `ZarrStore.query`, which is also the hub's Query
+servicer and what exports, analysis and the Timeline preview read, so anchoring
+would need an opt-in display flag threaded through the store, the RAM tier, the
+prefetch cache and the buffer decimator, and still could not reach a hub-only
+curve (the reported case) without a contract change; the bucket width also follows
+the view width, so a zoom would re-texture anyway. It changes texture, never data:
+not a fix-release change.
+
+The field answers (2026-12-15): the WHOLE line vanishes (not dimmed), users zoom
+with the wheel over the plot, dashboards carry about four sources. The real-wheel
+repro on a trending signal (a pump-down, `_Rig(signal=_pumpdown)`) shows the
+wheel's Y zoom about the cursor pushing a curve not under the cursor out of the Y
+view within a few notches, both curves with the cursor between them, while every
+curve's data is in the X view and the zoom re-queries landed: Y autorange is off
+from the first notch, so nothing brings the line back. That is pyqtgraph's gesture,
+not the data plane.
+
+Still open (strict xfails mark them): the real wheel's Y zoom taking a line out of
+the Y view (`test_a_wheel_zoom_keeps_every_curve_in_the_y_view`); the waterfall
+holding the scan before the window into its first rows (its scans come from the
+replay re-stream, which also drives processors, and `_time_binned` also draws the
+Timeline preview — a separate change).
