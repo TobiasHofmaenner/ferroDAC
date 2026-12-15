@@ -17,7 +17,7 @@ import logging
 from collections import deque
 from html import escape
 
-from qtpy.QtCore import QSize, QTimer, Signal
+from qtpy.QtCore import QSize, QTimer, Signal  # pyright: ignore[reportPrivateImportUsage]
 from qtpy.QtGui import QTextCursor
 from qtpy.QtWidgets import (QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
                             QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)

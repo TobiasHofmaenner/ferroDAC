@@ -550,12 +550,12 @@ class HubController(QObject):
             return False
         self._refusals_said.add(key)
         try:
-            said = [str(k) for k in (app_settings().value(
-                _REFUSALS_SAID_KEY, [], type=list) or [])]
+            raw = app_settings().value(_REFUSALS_SAID_KEY, [], type=list)
         except Exception:                             # noqa: BLE001 — per run then
             log.warning("refusal notices said before could not be read",
                         exc_info=True)
-            said = []
+            raw = []
+        said = [str(k) for k in raw] if isinstance(raw, list) else []
         if key in said:
             return False
         said.append(key)
