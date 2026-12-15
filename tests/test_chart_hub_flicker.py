@@ -28,8 +28,9 @@ supersession; Qt single-shot timers (the 150 ms zoom debounce, the 150 ms
 prefetch-redraw coalesce) fire after the equivalent number of frames; gestures are
 the exact ViewBox calls a wheel notch (scaleBy about the cursor, X only — ``wheel_xy``
 drives the chart view box's real wheelEvent, which zooms time only since the
-chart-wheel change; pyqtgraph's zooms X and Y), a drag (translateBy) and a
-rubber band (setRange) make, each followed by ``sigRangeChangedManually``. After every frame the harness records, per curve,
+chart-wheel change; pyqtgraph's zooms X and Y), a drag (``drag`` drives the view
+box's real mouseDragEvent: translateBy) and a rubber band (setRange) make, each
+followed by ``sigRangeChangedManually``. After every frame the harness records, per curve,
 what pyqtgraph PAINTS (``PlotDataItem.getData()``: after the log map, clipToView
 and peak downsampling): points in view, the drawn x extent, the fraction of the
 view width the drawn polyline spans, and the curve buffer's extent.
@@ -473,16 +474,26 @@ class _Rig:
             self.frame()
 
     def drag(self, frac_per_frame, frames):
-        """A left-button drag, one mouse move per frame (ViewBox.mouseDragEvent:
-        translateBy, then sigRangeChangedManually). frac < 0 moves the view toward
-        the PAST (the data slides right)."""
+        """A left-button drag over the plot, one horizontal mouse move per frame,
+        through the chart view box's REAL mouseDragEvent (pyqtgraph's PanMode pans X
+        and Y — translateBy, which turns Y autorange off — then
+        sigRangeChangedManually). frac < 0 moves the view toward the PAST (the data
+        slides right)."""
+        import pyqtgraph as pg
+        from qtpy.QtCore import QPointF, Qt
         vb = self.panel._pi.vb
         self.event(f"drag start ({frames} frames, {frac_per_frame:+.3f} view/frame)")
         for _ in range(frames):
-            (x0, x1), _ = vb.viewRange()
-            vb._resetTarget()
-            vb.translateBy(x=(x1 - x0) * frac_per_frame, y=0.0)
-            vb.sigRangeChangedManually.emit([True, True])
+            (x0, x1), (y0, _y1) = vb.viewRange()
+            px = vb.mapFromView(QPointF(x1, y0)).x() - vb.mapFromView(QPointF(x0, y0)).x()
+            last = pg.Point(vb.boundingRect().center())   # MouseDragEvent.pos(): a Point
+            pos = last + pg.Point(-frac_per_frame * px, 0.0)  # the mouse moves right
+            ev = types.SimpleNamespace(
+                button=lambda: Qt.MouseButton.LeftButton,
+                pos=lambda pos=pos: pos, lastPos=lambda last=last: last,
+                isStart=lambda: False, isFinish=lambda: False,
+                accept=lambda: None, ignore=lambda: None)
+            vb.mouseDragEvent(ev)
             self.frame()
         self.event(f"drag release → {_view_txt(vb)}")
 
@@ -1186,6 +1197,50 @@ def test_a_wheel_zoom_keeps_every_curve_in_the_y_view(rig, cursor):
         gone = [x["f"] for x in rows if x["n_view"] > 0 and x["y_in"] == 0]
         if gone:
             bad.append(f"{k}: outside the Y view in {len(gone)} frames "
+                       f"({gone[0]}..{gone[-1]}), {rows[-1]['n_view']} points in the X "
+                       f"view at rest, Y autorange {vb.autoRangeEnabled()[1]}")
+    assert not bad, "\n".join(bad)
+
+
+R_DRAG_Y = (
+    "LINE OUT OF THE Y VIEW on a DRAG: a left-drag over the plot (ViewBox."
+    "mouseDragEvent, PanMode, axis=None) pans X AND Y — translateBy(x, y) sets both "
+    "ranges, which turns Y autorange off and freezes Y at the tight fit the time-only "
+    "wheel just produced (clipToView fits Y to the curves in the zoomed X view). "
+    "Dragged into the past along a pump-down the curves climb out of the frozen Y "
+    "range: the whole line is gone with its data in the X view, until 'A' (the field "
+    "report: 'dragging and zooming')."
+)
+
+
+@pytest.mark.ui
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=R_DRAG_Y)
+def test_a_drag_keeps_every_curve_in_the_y_view(rig):
+    """After a hub load the user wheels into a pump-down (4 notches) and drags the
+    chart 1.8 view widths into the past, through the chart view box's REAL
+    mouseDragEvent. In every frame of the drag, and once the re-queries landed, each
+    curve with data in the X view must have data inside the Y view."""
+    r = rig(pass_every=60, signal=_pumpdown)
+    r.frame(5)
+    r.timeline_load(prefetch="auto")
+    r.settle(40)
+    _require(all(r.rows(k)[-1]["y_in"] > 1000 for k in KEYS),
+             "the load did not show both curves")
+    r.wheel_xy(+4)
+    r.settle(60)
+    vb = r.panel._pi.vb
+    _require(vb.autoRangeEnabled()[1], "the wheel turned Y autorange off")
+    f0 = r.frames.n
+    r.drag(-0.06, 30)                            # 1.8 view widths toward the past
+    r.settle(60)                                 # the drag's re-queries landed
+    r.dump("drag_y")
+    bad = []
+    for k in KEYS:
+        rows = [x for x in r.rows(k) if x["f"] > f0]
+        _require(rows[-1]["n_view"] > 1000, f"{k}: the drag's re-query did not land")
+        gone = [x["f"] for x in rows if x["n_view"] > 0 and x["y_in"] == 0]
+        if gone:
+            bad.append(f"{k}: outside the Y view in {len(gone)} of {len(rows)} frames "
                        f"({gone[0]}..{gone[-1]}), {rows[-1]['n_view']} points in the X "
                        f"view at rest, Y autorange {vb.autoRangeEnabled()[1]}")
     assert not bad, "\n".join(bad)
