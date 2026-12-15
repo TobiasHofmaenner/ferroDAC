@@ -27,12 +27,18 @@ Click **🔌 Devices** in the toolbar. The Devices window has two lists:
 
 - **Available**: everything found on this computer — instruments on serial ports
   (found automatically, give it a few seconds; the first scan on Windows can take
-  a while) and the simulated devices *Sim Gauge Ctrl*, *Sim Thermometer*,
-  *Sim Power Supply* and *Sim RGA*.
+  a while) and, once you tick **Show simulated devices** at the top, the
+  simulated devices *Sim Gauge Ctrl*, *Sim Thermometer*, *Sim Power Supply* and
+  *Sim RGA*.
 - **Active**: the devices you are using.
 
-Click **Add** next to a device. It moves to *Active* and starts streaming. Pick
-*Sim Gauge Ctrl* and *Sim Thermometer* for a dry run.
+Simulated devices are hidden by default (an active one stays listed, marked
+*SIM*), and you can drag the bars between the lists to give one more room; the
+window remembers both on this computer.
+
+Click **Add** next to a device. It moves to *Active* and starts streaming. Tick
+**Show simulated devices** and pick *Sim Gauge Ctrl* and *Sim Thermometer* for a
+dry run.
 
 Each active device has **Configure…** for its options (a camera's format, a
 Modbus module's slave address, a gauge's unit) and **Test read** to check it
