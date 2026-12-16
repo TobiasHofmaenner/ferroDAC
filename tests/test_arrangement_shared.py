@@ -477,6 +477,96 @@ def test_a_rename_here_moves_the_record(qapp, make_window, tmp_path, monkeypatch
     assert _same(store.local("Chamber"), L) and store.record("Main") is None
 
 
+# -- content churn: the record keeps fitting (DESIGN §8.5.4 rule 2) -----------------
+
+FOUR = {"panels": [{"id": f"chart-{i}", "kind": "chart", "title": f"C{i}"}
+                   for i in (1, 2, 3, 4)],
+        "detectors": [], "processors": [], "routes": {}, "default_sink": "chart-1"}
+
+
+def _reopen(qapp, make_window, tmp_path, w, how, hub=None):
+    if how == "switch":
+        home = [q.id for q in w._project_mgr.projects() if q.id != w._project_mgr.active.id][0]
+        pid = w._project_mgr.active.id
+        w._switch_project(home)
+        w.statusBar().clearMessage()
+        w._switch_project(pid)
+        _pump(qapp, timeout=0.2)
+        return w
+    if hub is not None:
+        hub.benches.remove(w)
+    w.close()
+    _pump(qapp)
+    w2 = _bench(qapp, make_window, tmp_path / "A")
+    _pump(qapp, timeout=0.2)
+    return w2
+
+
+@pytest.mark.parametrize("how", ["switch", "restart"])
+@pytest.mark.parametrize("mine", [True, False], ids=["local", "follows"])
+@pytest.mark.parametrize("kind", ["hub", "git-remote"])
+def test_a_layout_this_bench_changed_a_lot_keeps_its_arrangement(
+        qapp, make_window, tmp_path, kind, mine, how):
+    """The review's churn probe: a layout without a key, whose panels this bench
+    replaced one by one (3 of 4 removed, 3 added) and then arranged, shows the same
+    arrangement after a reopen or a restart. Nobody shared anything, so nothing is
+    replaced and nothing goes to ``before``: the record remembers the panels the
+    layout has now, and still fits it (rule 2)."""
+    files = {"Main": {"version": 1, "devices": [], "layout": json.loads(json.dumps(FOUR)),
+                      "dock": {}}}
+    w, hub, p = _open(qapp, make_window, tmp_path, kind, files)
+    if mine:
+        _gesture(w, _t({"split": "v", "sizes": [0.4, 0.2, 0.2, 0.2],
+                        "items": [{"panel": f"chart-{i}"} for i in (1, 2, 3, 4)]}))
+    for pid in ("chart-2", "chart-3", "chart-4"):
+        w.dashboard.remove_panel(pid)
+    for _ in range(3):
+        w.dashboard.add_panel("chart")
+    _pump(qapp, timeout=0.1)
+    _autosave(w)
+    if mine:
+        ids = [r[0] for r in w._arranger.panel_rows()]
+        _gesture(w, _t({"split": "v", "sizes": [0.4, 0.2, 0.2, 0.2],
+                        "items": [{"panel": i} for i in ids]}))
+    _autosave(w)
+    before = _shown(w)
+    assert len(A.tree_leaves(before)) == 4
+    w = _reopen(qapp, make_window, tmp_path, w, how, hub)
+    assert w._project_mgr.active.id == p.id
+    assert _same(_shown(w), before)
+    store = w._arrangement_store()
+    assert store.before("Main") is None
+    assert (store.local("Main") is not None) == mine
+    assert "arrangement" not in w.statusBar().currentMessage()
+
+
+@pytest.mark.parametrize("kind", ["hub", "git-remote"])
+def test_a_layout_re_created_under_the_same_name_shows_its_own_arrangement(
+        qapp, make_window, tmp_path, kind):
+    """…while a layout deleted and re-created under the same name by someone else
+    (other panels) no longer fits this bench's record: at its next open (a reopen;
+    File ▸ Open in a local clone) its file's arrangement is shown (rule 3), and this
+    bench's own one, made for the old layout, is kept as
+    ``before`` rather than laid over the new panels."""
+    w, hub, p = _open(qapp, make_window, tmp_path, kind, {"Main": _file(key=_key(K0))})
+    _gesture(w, L)
+    other = {"panels": [{"id": "gauge-7", "kind": "gauge", "title": "G"},
+                        {"id": "numeric-8", "kind": "numeric", "title": "N"}],
+             "detectors": [], "processors": [], "routes": {}, "default_sink": None}
+    theirs = {"version": 1, "devices": [], "layout": other, "dock": {}}
+    if hub is not None:                            # a reopen shows it (reopen_choice)
+        hub.put({"Main": theirs})
+        w = _reopen(qapp, make_window, tmp_path, w, "switch")
+    else:                                          # a local project's session wins at
+        _write(p.layout_path("Main"), theirs)      # a reopen: File ▸ Open shows it
+        w._open_layout(p.layout_path("Main"))
+    assert [x.panel_id for x in w.dashboard.panels()] == ["gauge-7", "numeric-8"]
+    store = w._arrangement_store()
+    assert store.local("Main") is None
+    assert store.before("Main")["why"] == "file changed"
+    assert _same(store.before("Main")["tree"], L)
+
+
 # -- the migration (DESIGN §8.5.4) -----------------------------------------------------
 
 def _two_bench():
@@ -521,6 +611,52 @@ def test_the_upgrade_changes_nothing_on_screen_for_the_real_files(
     assert "arrangement" not in w.statusBar().currentMessage()
     _autosave(w)
     assert open(p.layout_path("Default"), "rb").read() == raw
+
+
+@pytest.mark.parametrize("kind", ["hub", "git-remote"])
+def test_the_first_share_after_the_upgrade_keeps_this_benchs_own_arrangement(
+        qapp, make_window, tmp_path, kind):
+    """An upgraded bench shows its own 1.4.2 arrangement, pinned as the layout's
+    shared one. The first real Share that reaches it later replaces it on screen
+    (Q-A9), and this bench's own one is kept as ``before`` (``why: replaced``), as a
+    ``local`` would be (Q-A1); the status line says so. 1.4.2's arrangement used to
+    be lost there, with no way back."""
+    pair = _two_bench()["A"]
+    w = _bench(qapp, make_window, tmp_path / "B", _Hub() if kind == "hub" else None)
+    if kind == "hub":
+        hub = _Hub()
+        hub.attach(w)
+        hub.put({"Default": pair["layout"]})
+        p = w._project_mgr.get(PID)
+    else:
+        hub = None
+        p = w._project_mgr.track(str(tmp_path / "Clone"), "Clone")
+        _with_remote(p.path)
+        os.makedirs(p.layouts_dir, exist_ok=True)
+        _write(p.layout_path("Default"), pair["layout"])
+    _write(p.working_path, pair["working"])
+    w._switch_project(p.id)
+    _pump(qapp, timeout=0.2)
+    mine = _shown(w)
+    assert w._arrangement_store().shared_info("Default")["from"] == "blob"
+    shared = _t({"split": "h", "sizes": [0.34, 0.33, 0.33], "items": [
+        {"panel": "chart-2"}, {"panel": "chart-3"}, {"panel": "group-4"}]})
+    shared["groups"] = {"group-4": {"format": 1, "areas": {"top": {"size": 1.0, "node": {
+        "split": "v", "sizes": [0.5, 0.5],
+        "items": [{"panel": "gauge-5"}, {"panel": "numeric-6"}]}}}}}
+    assert A.diff(mine, shared)
+    lay = _read(p.layout_path("Default"))
+    lay["arrangement"] = _key(shared, at=T1)
+    if hub is not None:
+        hub.put({"Default": lay})
+    else:
+        _write(p.layout_path("Default"), lay)
+    w = _reopen(qapp, make_window, tmp_path, w, "switch")
+    assert _same(_shown(w), shared)
+    store = w._arrangement_store()
+    assert store.before("Default")["why"] == "replaced"
+    assert _same(store.before("Default")["tree"], mine)
+    assert "Yours is kept on this bench." in w.statusBar().currentMessage()
 
 
 def test_an_upgraded_bench_keeps_its_arrangement_when_a_142_bench_rewrites_the_blob(
@@ -700,6 +836,40 @@ def test_the_reopen_matrix(qapp, make_window, tmp_path, case, mine, filekey):
         assert _read(p.layout_path("Main"))["arrangement"] == _key(K0)
 
 
+@pytest.mark.parametrize("record", ["local", "shared", "none"])
+@pytest.mark.parametrize("case", ["shared unreadable", "working unreadable"])
+def test_the_reopen_matrix_with_a_file_that_cannot_be_read(
+        qapp, make_window, tmp_path, case, record):
+    """The two unread-file rows of the reopen table (DESIGN §8.5.5). The layout file
+    cannot be read ("shared unreadable"): the session is shown with this bench's
+    ``local``, else this machine's shared arrangement, else (no record at all) the
+    session's own blob. working.json cannot be read (_open_unreadable_session): the
+    layout file is shown with this bench's ``local``, else the shared one."""
+    w, hub, p = _hub_bench(qapp, make_window, tmp_path, {"Main": _file(key=_key(K0))})
+    _autosave(w)
+    if record == "local":
+        _gesture(w, L)
+    elif record == "none":                         # this bench's own blob, no store
+        _gesture(w, OLD)
+        w._arr_store = None
+        os.remove(A.ArrangementStore.path_for(str(tmp_path / "A"), PID))
+    if case == "shared unreadable":
+        with open(p.layout_path("Main"), "w", encoding="utf-8") as fh:
+            fh.write("{ not json")
+    else:
+        with open(p.working_path, "w", encoding="utf-8") as fh:
+            fh.write("{ not json")
+    w._arr_store = None
+    w._restore_working_session(p, geometry=False)
+    titles = [x.title for x in w.dashboard.panels()]
+    assert titles == ["Pressure", "Temperature"]
+    if case == "shared unreadable":
+        want = {"local": L, "shared": K0, "none": OLD}[record]
+    else:                                          # (no record: the file's key)
+        want = {"local": L, "shared": K0, "none": K0}[record]
+    assert _same(_shown(w), want)
+
+
 # -- the catch-up (DESIGN §8.5.5) ------------------------------------------------------
 
 def _catch_up_bench(qapp, make_window, tmp_path, shared_at):
@@ -750,17 +920,79 @@ def test_the_catch_up_leaves_a_share_stamped_after_the_open_to_the_next_open(
     assert _same(_shown(b), K1)
 
 
-def test_the_catch_up_does_not_run_after_an_arrangement_gesture(
-        qapp, make_window, tmp_path):
-    """…and after an arrangement gesture made since the open, the catch-up does not
-    rebuild the dashboard under the user: everything waits for the next open."""
-    b, hub, theirs = _catch_up_bench(qapp, make_window, tmp_path,
-                                     A.format_stamp(time.time() - 60))
-    b._schedule_arrangement_save()                 # what a gesture emits
-    b._arrangement_timer.stop()
+def _tab_click(qapp, w):
+    """A real click on the other tab of the workspace's tab bar; the tab now in
+    front."""
+    from qtpy.QtCore import Qt
+    from qtpy.QtTest import QTest
+    from qtpy.QtWidgets import QTabBar
+    bars = [b for b in w.workspace.findChildren(QTabBar)
+            if b.parent() is w.workspace and b.isVisible() and b.count() > 1]
+    assert bars, "no tab bar"
+    bar = bars[0]
+    pos = bar.tabRect(1 - bar.currentIndex()).center()
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
+    _pump(qapp, timeout=0.3)
+    return bar.tabText(bar.currentIndex())
+
+
+@pytest.mark.parametrize("gesture", ["drag", "tab click"])
+def test_the_catch_up_after_an_arrangement_gesture_shows_the_content_and_keeps_the_arrangement(
+        qapp, make_window, tmp_path, gesture):
+    """An arrangement gesture made since the open (a drag, or one click on a tab)
+    does not hold back the colleague's content that the hub delivers after the open
+    (1.4.2 shows it): the catch-up shows it inside this bench's arrangement, and no
+    arrangement that arrived is adopted — a Share made before the open too waits for
+    the next open. This bench's next edit then publishes the colleague's content
+    with its own, not a revert of it (the review's probe: one tab click turned the
+    whole catch-up off)."""
+    three = json.loads(json.dumps(LAYOUT))
+    three["panels"].append({"id": "chart-3", "kind": "chart", "title": "Flow"})
+    tabbed = _t({"split": "h", "sizes": [0.3, 0.7], "items": [
+        {"panel": "chart-1"}, {"tabs": ["chart-2", "chart-3"], "current": "chart-3"}]})
+    hub = _Hub()
+    b = _bench(qapp, make_window, tmp_path / "B", hub)
+    hub.put({"Main": _file(three, key=_key(tabbed))})
+    b._switch_project(PID)
+    _autosave(b)
+    hub.benches.remove(b)
+    b.close()
+    _pump(qapp)
+    b = _bench(qapp, make_window, tmp_path / "B")  # a restart, before the hub delivers
+    assert b._open_before_delivery is not None and _same(_shown(b), tabbed)
+    if gesture == "drag":
+        mine = _t({"split": "v", "sizes": [0.6, 0.4], "items": [
+            {"panel": "chart-1"}, {"tabs": ["chart-2", "chart-3"], "current": "chart-3"}]})
+        b._arranger.apply(mine)
+        b._arranger.first_pass()
+        b._schedule_arrangement_save()             # what a gesture emits
+        b._arrangement_timer.stop()
+    else:
+        assert _tab_click(qapp, b) == "Temperature"
+        b._arrangement_timer.stop()
+        mine = A.with_fronts(tabbed, {"chart-2": "chart-2"})
+    assert b._gestures > 0
+    hub.attach(b)
+    theirs = _file(three, key=_key(K1, at=A.format_stamp(time.time() - 60)))
+    theirs["layout"]["panels"][0]["title"] = "Pressure NEW"
+    theirs["layout"]["panels"].append({"id": "chart-9", "kind": "chart",
+                                       "title": "Their new chart"})
     hub.put({"Main": theirs})
     _pump(qapp, timeout=0.3)
-    assert "Pressure NEW" not in [x.title for x in b.dashboard.panels()]
+    titles = [x.title for x in b.dashboard.panels()]
+    assert "Pressure NEW" in titles and "Their new chart" in titles
+    shown = _shown(b)
+    assert _same(A.fit(shown, [r for r in b._arranger.panel_rows() if r[0] != "chart-9"]),
+                 mine)
+    assert A.fronts(shown) == A.fronts(mine)
+    assert _same(b._arrangement_store().shared_info("Main")["tree"], tabbed)
+    b.dashboard.panel("chart-2").title = "Temperature (B)"
+    b.dashboard._emit_ports()
+    _autosave(b)
+    sent = json.loads(hub.published[b][-1]["layouts"]["Main"])
+    assert [e["title"] for e in sent["layout"]["panels"]] == [
+        "Pressure NEW", "Temperature (B)", "Flow", "Their new chart"]
+    assert sent["arrangement"] == theirs["arrangement"]      # their Share, kept
 
 
 # -- File ▸ Open (DESIGN §8.5.5) -------------------------------------------------------
@@ -786,6 +1018,81 @@ def test_file_open_saves_an_edit_made_within_the_debounce_first(
     w._open_layout(p.layout_path("Other"))
     titles = [e["title"] for e in _read(p.layout_path("Main"))["layout"]["panels"]]
     assert "Edited" in titles
+
+
+def test_a_locked_git_config_does_not_make_a_clone_write_like_a_solo_project(
+        qapp, make_window, tmp_path, monkeypatch):
+    """A git-remote project whose .git/config an antivirus holds during an autosave
+    stays a project with colleagues for that autosave: this bench's own arrangement,
+    window and devices are not written into the shared file as a stamped key (an
+    accidental Share), and its own arrangement stays its own."""
+    import builtins
+    w, hub, p = _git_bench(qapp, make_window, tmp_path, {"Main": _file(key=_key(K0))})
+    _gesture(w, L)
+    path = p.layout_path("Main")
+    raw = open(path, "rb").read()
+    config = os.path.join(p.path, ".git", "config")
+    real_open = builtins.open
+
+    def locked(file, *a, **k):
+        if os.path.abspath(str(file)) == os.path.abspath(config):
+            raise PermissionError(13, "The process cannot access the file", config)
+        return real_open(file, *a, **k)
+    monkeypatch.setattr(builtins, "open", locked)
+    w.dashboard._emit_ports()
+    _autosave(w)
+    w._save_arrangement()
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert open(path, "rb").read() == raw
+    assert _same(w._arrangement_store().local("Main"), L)
+
+
+# -- solo projects (Q-A6) ---------------------------------------------------------------
+
+def test_a_solo_layout_another_bench_wrote_into_a_synced_folder_is_not_rewritten(
+        qapp, make_window, tmp_path):
+    """Q-A6's caveat: two benches share a solo project's folder through a sync tool
+    (no git remote). The other bench's write arrives with its arrangement, devices
+    and window: device activity here (a bare autosave) does not write the layout
+    back — this bench did not change its arrangement since its last write — nor
+    does it after File ▸ Open of that file. A gesture here still writes this
+    bench's arrangement, as Q-A6 says."""
+    w = _bench(qapp, make_window, tmp_path / "A")
+    p = w._project_mgr.active
+    assert not A.has_colleagues(p)
+    w.dashboard.add_panel("chart")
+    w.dashboard.add_panel("chart")
+    _pump(qapp, timeout=0.1)
+    path = p.layout_path("Main")
+    w._write_session(path)
+    w._open_layout(path)
+    _autosave(w)
+    data = _read(path)
+    ids = [e["id"] for e in data["layout"]["panels"]]
+    sizes = [round(1 / len(ids), 4)] * len(ids)
+    theirs = _t({"split": "v", "sizes": sizes, "items": [{"panel": i} for i in ids]})
+    later = A.stamp([data["arrangement"]["shared_at"]])   # (it saw this bench's)
+    data["arrangement"] = _key(theirs, at=later, by="OTHER-BENCH")
+    data["devices"] = [{"uuid": "other", "driver": "fake_psu", "hardware_id": "sim"}]
+    data["dock"]["geometry"] = "OTHER-GEO"
+    _write(path, data)                             # the other bench's write, synced in
+    raw = open(path, "rb").read()
+    for _ in range(2):
+        w.dashboard._emit_ports()                  # device activity: a bare autosave
+        _autosave(w)
+    assert open(path, "rb").read() == raw
+    w._open_layout(path)                           # shows the file's arrangement
+    assert _same(_shown(w), theirs)
+    w.dashboard._emit_ports()
+    _autosave(w)
+    assert open(path, "rb").read() == raw
+    mine = _t({"split": "h", "sizes": [0.8] + [round(0.2 / (len(ids) - 1), 4)] * (len(ids) - 1),
+               "items": [{"panel": i} for i in ids]})
+    w._arranger.apply(mine)                        # a gesture here: written
+    w._arranger.first_pass()
+    _autosave(w)
+    after = _read(path)
+    assert _same(after["arrangement"], mine) and after["arrangement"]["shared_by"] != "OTHER-BENCH"
 
 
 # -- unknown keys (DESIGN §8.4, §8.5.2) ------------------------------------------------
@@ -817,3 +1124,146 @@ def test_unknown_keys_in_a_layout_and_a_panels_state_survive_an_import_and_expor
     assert "y_range_of_a_later_version" not in (
         {p["id"]: p.get("state") for p in d.export_layout()["panels"]}["chart-1"] or {})
     area.close()
+
+
+def test_the_legacy_markers_key_of_an_old_layout_is_not_exported_again(qapp):
+    """Layouts saved before 0.47 embedded the tags under ``markers`` (lifted into
+    tags.json once since). It is a key this build drops on purpose, not a later
+    version's: kept, it would carry a stale tag list into every write and publish of
+    the layout and into its content key."""
+    from ferrodac.core.engine import Engine
+    from ferrodac.core.manager import DeviceManager
+    from ferrodac.core.projects import canonical_layout
+    from ferrodac.ui.workspace import Dashboard, WorkspaceArea
+    engine = Engine()
+    area = WorkspaceArea()
+    d = Dashboard(area, engine, DeviceManager([], engine=engine, registry=None))
+    old = {"panels": [{"id": "chart-1", "kind": "chart", "title": "P"}],
+           "routes": {}, "default_sink": "chart-1",
+           "markers": [{"t": 1.0, "label": "old tag"}]}
+    d.import_layout(old)
+    out = d.export_layout()
+    assert "markers" not in out and "old tag" not in canonical_layout(out)
+    area.close()
+
+
+
+# -- line endings, File ▸ Open's devices, Add Layout after a sync, the pre-1.4.3 copy ---
+
+def test_a_layout_write_uses_this_systems_line_endings_as_142_did(
+        qapp, make_window, tmp_path, monkeypatch):
+    """1.4.2 and the hub's delivery (Project.apply_record) write layout files in text
+    mode: CRLF on Windows. A content write keeps that, so git shows only the lines
+    that changed; a file that already holds exactly those bytes is not rewritten."""
+    w, hub, p = _hub_bench(qapp, make_window, tmp_path, {"Main": _file(key=_key(K0))})
+    monkeypatch.setattr(os, "linesep", "\r\n")   # (a Windows bench)
+    _rename(w, "Pressure (calibrated)")
+    _autosave(w)
+    raw = open(p.layout_path("Main"), "rb").read()
+    assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n")
+    assert _read(p.layout_path("Main"))["layout"]["panels"][0]["title"] == \
+        "Pressure (calibrated)"
+    assert w._atomic_json(p.layout_path("Main"), _read(p.layout_path("Main"))) is False
+
+
+@pytest.mark.parametrize("kind", ["hub", "git-remote"])
+def test_file_open_says_when_it_does_not_start_the_layouts_devices(
+        qapp, make_window, tmp_path, kind):
+    """Q-A3: File ▸ Open of a layout in a project with colleagues keeps this bench's
+    window and devices. When the file lists devices that are not running here
+    (1.4.2 started them), the status bar says why they did not start."""
+    dev = {"uuid": "rga-uuid", "driver": "fake_psu", "hardware_id": "sim",
+           "friendly": "RGA", "options": {}, "rate_hz": 1.0}
+    w, hub, p = _open(qapp, make_window, tmp_path, kind,
+                      {"Main": _file(key=_key(K0)),
+                       "Bake-out": _file(key=_key(K0), devices=[dev])})
+    asked = []
+    w.manager.request_devices = lambda devs: asked.append(devs)
+    w.statusBar().clearMessage()
+    w._open_layout(p.layout_path("Bake-out"))
+    assert asked == []
+    msg = w.statusBar().currentMessage()
+    assert "does not start the devices it lists (1 not running here)" in msg
+    assert "🔌 Devices" in msg
+    w.statusBar().clearMessage()
+    w._open_layout(p.layout_path("Main"))          # (it lists none: no line)
+    assert "devices" not in w.statusBar().currentMessage()
+
+
+def test_add_layout_after_a_sync_says_when_another_project_was_opened(
+        qapp, make_window, tmp_path, monkeypatch):
+    """File ▸ Add Layout during a running sync waits for its end. When another
+    project is open by then, nothing is written and the status bar says so (the
+    add used to be dropped silently after "Adding layout … once the project sync
+    has finished")."""
+    from qtpy.QtWidgets import QInputDialog
+    w, hub, p = _hub_bench(qapp, make_window, tmp_path, {"Main": _file(key=_key(K0))})
+    running = {PID}
+    w._project_sync.running = lambda pid: pid in running
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("Bake", True))
+    w._on_add_layout()
+    assert "once the project sync has finished" in w.statusBar().currentMessage()
+    home = [q.id for q in w._project_mgr.projects() if q.id != PID][0]
+    w._switch_project(home)
+    running.clear()
+    w._project_sync.changed.emit(PID)
+    assert not os.path.exists(p.layout_path("Bake"))
+    assert w.statusBar().currentMessage() == (
+        "Layout “Bake” was not added: another project was opened before the project "
+        "sync finished.")
+
+
+def test_add_layout_after_a_sync_keeps_a_layout_of_that_name_the_sync_brought(
+        qapp, make_window, tmp_path, monkeypatch):
+    """…and when the merge brought a colleague's layout of the same name (the user
+    was not asked to replace one: there was none), that layout is kept and the new
+    one takes the next free name."""
+    from qtpy.QtWidgets import QInputDialog
+    w, hub, p = _hub_bench(qapp, make_window, tmp_path, {"Main": _file(key=_key(K0))})
+    running = {PID}
+    w._project_sync.running = lambda pid: pid in running
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("Bake", True))
+    w._on_add_layout()
+    theirs = _file(key=_key(K1), from_the_colleague=True)
+    _write(p.layout_path("Bake"), theirs)          # what the merge wrote
+    running.clear()
+    w._project_sync.changed.emit(PID)
+    assert _read(p.layout_path("Bake")) == theirs
+    assert os.path.exists(p.layout_path("Bake 2"))
+    assert w._active_layout_path == p.layout_path("Bake 2")
+    assert "“Bake” arrived with the project sync" in w.statusBar().currentMessage()
+
+
+def test_the_pre_143_copy_is_made_while_the_store_cannot_be_read(
+        qapp, make_window, tmp_path, monkeypatch):
+    """At the first 1.4.3 write of working.json an antivirus holds the arrangement
+    store: the copy of the 1.4.2 working.json is still made (it used to wait for a
+    store it could mark, and a later write then copied a working.json 1.4.3 had
+    written). The store is marked once it can be read, and no second copy is made."""
+    import builtins
+    w = _bench(qapp, make_window, tmp_path / "A")
+    p = w._project_mgr.active
+    _autosave(w)
+    dest = tmp_path / "A" / "pre-1.4.3" / f"{p.id}-working.json"
+    if dest.exists():
+        dest.unlink()
+    store_path = A.ArrangementStore.path_for(str(tmp_path / "A"), p.id)
+    data = _read(store_path)
+    data.pop("pre_1_4_3", None)                    # a store no 1.4.3 write marked yet
+    _write(store_path, data)
+    _write(p.working_path, {"version": 1, "devices": [], "layout": {"panels": []},
+                            "dock": {}, "written_by": "1.4.2"})
+    real_open = builtins.open
+
+    def locked(file, mode="r", *a, **k):
+        if os.path.abspath(str(file)) == os.path.abspath(store_path) and "r" in mode:
+            raise PermissionError(13, "The process cannot access the file", store_path)
+        return real_open(file, mode, *a, **k)
+    w._arr_store = None
+    monkeypatch.setattr(builtins, "open", locked)
+    w._write_session(p.working_path, working=True)
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert json.loads(dest.read_text(encoding="utf-8"))["written_by"] == "1.4.2"
+    _autosave(w)                                   # the store is readable again
+    assert json.loads(dest.read_text(encoding="utf-8"))["written_by"] == "1.4.2"
+    assert _read(store_path)["pre_1_4_3"] == str(dest)

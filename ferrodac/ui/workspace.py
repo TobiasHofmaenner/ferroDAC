@@ -416,9 +416,11 @@ class GroupPanel(Panel):
 # Built-in plot-export render settings (px + dpi). A project default and per-panel
 # overrides layer on top of this; height 0 = preserve the panel's on-screen aspect.
 EXPORT_DEFAULT = {"width": 1600, "height": 0, "dpi": 96}
-# the keys of a layout dict this build reads; any other (a later version's) is kept
+# the keys of a layout dict this build reads, or drops on purpose (the legacy
+# "cursors", read into processors, and "markers", the tags layouts embedded before
+# 0.47, lifted into tags.json once); any other (a later version's) is kept
 _LAYOUT_KEYS = frozenset({"panels", "detectors", "processors", "routes", "default_sink",
-                          "export_default", "cursors"})
+                          "export_default", "cursors", "markers"})
 
 
 class Dashboard(QObject):

@@ -5194,9 +5194,12 @@ class MainWindow(QMainWindow):
         return None
 
     def _atomic_json(self, path: str, data: dict) -> bool:
-        """Write ``data`` to ``path`` atomically with indent 2. False (nothing
-        written) when the file already holds exactly these bytes."""
-        raw = json.dumps(data, indent=2).encode("utf-8")
+        """Write ``data`` to ``path`` atomically with indent 2, with this system's
+        line endings, as a text-mode write gives them (1.4.2's layout writes and the
+        hub's delivery, Project.apply_record: CRLF on Windows), so a git diff of a
+        layout shows only what changed. False (nothing written) when the file
+        already holds exactly these bytes."""
+        raw = json.dumps(data, indent=2).replace("\n", os.linesep).encode("utf-8")
         if self._file_bytes(path) == raw:
             return False
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -5225,7 +5228,8 @@ class MainWindow(QMainWindow):
         have = arr.info_of(rec)
         if have is not None:
             known.append(have.get("shared_at"))
-        if self._arr_shared_form or arr.has_colleagues(p):
+        shared_form = bool(self._arr_shared_form or arr.has_colleagues(p))
+        if shared_form:
             key = arr.new_key(tree, bench_label(), arr.stamp(known))
             data = arr.new_layout_write(old, self.dashboard.export_layout(),
                                         self._b64(self.workspace.saveState()), key)
@@ -5244,6 +5248,8 @@ class MainWindow(QMainWindow):
                 store.pin(stem, arr.key_info(data[arr.KEY], arr.file_blobs(data)),
                           self._arranger.kinds())  # layout's shared one here now
                 store.clear_local(stem)
+                if not shared_form:                # a solo layout: what its file holds
+                    store.note_written(stem, arr.canonical(data[arr.KEY]))
             except Exception:                      # noqa: BLE001 — reported; secondary
                 report(logging.getLogger("ferrodac"), "arrangement record", key=path)
                 return
@@ -5281,8 +5287,12 @@ class MainWindow(QMainWindow):
     def _keep_pre_143_copy(self, path: str) -> None:
         """Before 1.4.3 first writes a project's working.json, copy it once to
         ``<data root>/pre-1.4.3/<project id>-working.json``, next to the F1 bundles
-        and outside the project (no git sees it). Never raises: a copy that cannot
-        be made is logged and the write goes on."""
+        and outside the project (no git sees it). The copy is made whenever there is
+        none yet and the store has no note of it, also while the store cannot be read
+        (a lock), so a later write never takes a working.json 1.4.3 wrote for the
+        pre-1.4.3 one; the store is marked only when it can be written. A store of a
+        later format (a newer version ran here) makes none. Never raises: a copy
+        that cannot be made is logged and the write goes on."""
         p = self._project_mgr.active if getattr(self, "_project_mgr", None) else None
         store = self._arr_store
         if p is not None and self._norm_dir(path) == self._norm_dir(p.working_path):
@@ -5292,7 +5302,8 @@ class MainWindow(QMainWindow):
             pid = store.project_id
         else:
             return
-        if not pid or store is None or not store.writable or store.data.get("pre_1_4_3"):
+        if (not pid or store is None or getattr(store, "newer", False)
+                or store.data.get("pre_1_4_3")):
             return
         safe = "".join(c if (c.isalnum() or c in "-_.") else "_" for c in str(pid))
         dest = os.path.join(self._app_dir(), "pre-1.4.3", f"{safe}-working.json")
@@ -5306,8 +5317,9 @@ class MainWindow(QMainWindow):
         except OSError:
             report(logging.getLogger("ferrodac"), "pre-1.4.3 copy", key=dest)
             return
-        store.data["pre_1_4_3"] = dest if os.path.exists(dest) else "-"
-        store.dirty = True
+        if store.writable:
+            store.data["pre_1_4_3"] = dest if os.path.exists(dest) else "-"
+            store.dirty = True
 
     # -- writes wait for a running sync (DESIGN §8.5.4) -------------------------
     def _sync_running(self, p) -> bool:
@@ -5443,12 +5455,16 @@ class MainWindow(QMainWindow):
 
     def _record_on_screen(self, store, key: str, tree: dict, kinds: dict) -> None:
         """Record ``tree`` (the intent on screen) for the layout ``key``: see
-        _note_arrangement."""
+        _note_arrangement. The record also remembers the layout's panels as they are
+        now (``note_panels``), so a layout this bench changed a lot, panel by panel,
+        still finds its record at the next open (rule 2)."""
         store.migrate(key)
         info = store.shared_info(key)
         if info is None:                           # (every open pins one; a safety net)
             store.pin(key, {"tree": tree, "from": "blob"}, kinds)
+            store.note_panels(key, kinds)
             return
+        store.note_panels(key, kinds)
         if not getattr(store, "colleagues", False):
             if arr.signature(tree) != arr.signature(info["tree"]):
                 store.pin(key, {"tree": tree, "from": "blob"}, kinds)
@@ -5588,7 +5604,19 @@ class MainWindow(QMainWindow):
 
     def _arrangement_solo_open(self, store, stem: str, bound: str, data, path: str,
                                is_working: bool, rows) -> dict:
-        """_arrangement_for_open in a solo project (Q-A6)."""
+        """_arrangement_for_open in a solo project (Q-A6). The record's ``written``
+        is the arrangement the layout file holds as this bench last wrote or loaded
+        it (the autosave writes the layout only when this bench's arrangement
+        differs from it, _solo_arrangement_changed); an open that shows the file's
+        own arrangement notes it, and the first 1.4.3 open notes what it shows."""
+        tree = self._arrangement_solo_tree(store, stem, bound, data, path, is_working,
+                                           rows)
+        if store.written(stem) is None:
+            store.note_written(stem, tree)
+        return tree
+
+    def _arrangement_solo_tree(self, store, stem: str, bound: str, data, path: str,
+                               is_working: bool, rows) -> dict:
         kinds = self._arranger.kinds()
         if is_working:
             dock = data.get("dock")
@@ -5619,6 +5647,8 @@ class MainWindow(QMainWindow):
             if old is not None and arr.diff(old, tree):
                 store.set_before(stem, old, "file changed")
             store.pin(stem, info, kinds)
+            if info["rule"] != "1r":               # the file's own arrangement, shown
+                store.note_written(stem, tree)
         store.note_file(stem, fsig)
         return tree
 
@@ -5654,7 +5684,8 @@ class MainWindow(QMainWindow):
                     store.set_before(stem, decoded, "replaced")
                     replaced = True
             else:                                  # this bench's own arrangement: the
-                store.pin(stem, {"tree": decoded, "from": "blob"}, kinds)   # screen stays
+                store.pin(stem, {"tree": decoded, "from": "blob",          # screen stays
+                                 "own": True}, kinds)
         elif decoded is not None:                  # upgraded again: an older version
             store.pin(stem, info, kinds)           # arranged it meanwhile
             old_local = store.local(stem)
@@ -5670,6 +5701,13 @@ class MainWindow(QMainWindow):
                     arr.fit(info["tree"], rows), mine_from_session):
                 store.set_mine(stem, mine_from_session, kinds,
                                arr.signature(info["tree"]))
+            elif (had is not None and had.get("own") and info["rule"] == 1
+                    and store.local(stem) is None
+                    and arr.diff(arr.fit(had["tree"], rows), arr.fit(info["tree"], rows))):
+                # the first Share after the upgrade replaces this bench's own 1.4.2
+                # arrangement (Q-A1, Q-A9): it is kept one click away, as `local` is
+                store.set_before(stem, arr.fit(had["tree"], rows), "replaced")
+                replaced = True
         now = store.shared_info(stem)
         sig_now = arr.signature(now["tree"]) if now is not None else None
         mine = store.local(stem)
@@ -5677,10 +5715,17 @@ class MainWindow(QMainWindow):
             base = store.local_base(stem)
             if base is None:                       # made against the one shown so far
                 store.set_mine(stem, mine, kinds, sig_now)
-            elif base != sig_now:                  # Q-A1: a newer Share replaces it at
-                store.set_before(stem, mine, "replaced")   # this open; kept as before
-                store.clear_local(stem)
-                replaced = True
+            elif base != sig_now and now is not None and now["from"] == "key":
+                store.set_before(stem, mine, "replaced")   # Q-A1: a newer Share replaces
+                store.clear_local(stem)                    # it at this open; kept as
+                replaced = True                            # `before`
+            elif base != sig_now:                  # re-derived (rules 3, 4), not shared:
+                if arr.fits(mine, store.kinds(stem), rows):   # this bench's own stays,
+                    store.set_mine(stem, mine, kinds, sig_now)   # made against it now
+                else:                              # …unless it is of another layout (one
+                    store.set_before(stem, mine, "file changed")   # re-created under
+                    store.clear_local(stem)                        # the same name)
+        store.note_panels(stem, kinds)
         if now is not None and now["from"] == "key" and store.local(stem) is None and (
                 replaced or (had is not None and prev != sig_now)):
             self._arr_notice = (
@@ -6323,7 +6368,9 @@ class MainWindow(QMainWindow):
         comes within CATCH_UP_WINDOW_S of the open: a change made here first, or
         a record that comes later (the hub was down), is left to the next reopen
         (live re-apply while a project is open: 1.4.3). While a dialog or a menu
-        is open, or a mouse button is down, it waits (_catch_up_open)."""
+        is open, or a mouse button is down, it waits (_catch_up_open). An arrangement
+        gesture since the open does not stop it, but no arrangement that arrived is
+        adopted then (DESIGN §8.5.5)."""
         pending = getattr(self, "_open_before_delivery", None)
         if pending is None or not pid or pid != pending[0]:
             return
@@ -6362,11 +6409,6 @@ class MainWindow(QMainWindow):
                 or not self._loaded_from(path)
                 or self._layout_content_key() != pending[2]):
             return
-        if self._gestures != pending[4]:           # the arrangement was changed since
-            logging.getLogger("ferrodac").info(    # the open: the colleague's version
-                "project %s: the arrangement was changed since the open; a newer "
-                "layout in its record shows at the next reopen", pid)
-            return
         data = self._read_session_data(path)
         now = safe_canonical(data.get("layout")) if data is not None else None
         if (data is not None and now is None) or now == disk[1]:
@@ -6380,7 +6422,11 @@ class MainWindow(QMainWindow):
             return
         log.info("project %s: the hub delivered a newer layout %s after the open; "
                  "opening the project again", p.id, os.path.basename(path))
-        self._arr_not_after = pending[5]           # a later Share waits for the next open
+        # a Share stamped after the open waits for the next open; after an arrangement
+        # gesture since the open (a tab click, a drag) every arrangement that arrived
+        # does: the gesture is this bench's own now (the working session written
+        # above recorded it), and the colleague's content is shown inside it
+        self._arr_not_after = -math.inf if self._gestures != pending[4] else pending[5]
         try:
             problems = self._restore_working_session(p, geometry=False, devices=False)
         finally:
@@ -6527,19 +6573,25 @@ class MainWindow(QMainWindow):
         return unshared or self._file_bytes(path) != before
 
     def _solo_arrangement_changed(self, path: str) -> bool:
-        """Whether the arrangement on screen differs (DESIGN §8.5.6's diff) from the
-        one the solo layout ``path`` holds: its key, else the one this bench keeps
-        for it. A key of a later format or an invalid one is never replaced."""
+        """Whether this bench changed its arrangement of the solo layout ``path``
+        since it last wrote or loaded the file: the arrangement on screen differs
+        (DESIGN §8.5.6's diff) from the one the file held then (the record's
+        ``written``; without a record, the file's key, else the one this bench keeps
+        for it). An arrangement someone else wrote into the file since (a folder
+        two benches share through a sync tool) is no reason to write (Q-A6). A key
+        of a later format or an invalid one is never replaced."""
         if not self._arranger.ready:
             return False
         status, key = arr.file_key(self._read_session_data(path))
         if status in ("newer", "invalid"):
             return False
-        ref = key
-        if status != "valid":
-            stem = self._layout_stem_of(path)
-            store = self._arrangement_store() if stem is not None else None
-            info = store.shared_info(stem) if store is not None else None
+        stem = self._layout_stem_of(path)
+        store = self._arrangement_store() if stem is not None else None
+        ref = store.written(stem) if store is not None and stem is not None else None
+        if ref is None:
+            ref = key if status == "valid" else None
+        if ref is None and store is not None:
+            info = store.shared_info(stem)
             ref = info["tree"] if info is not None else None
         if ref is None:
             return False
@@ -6829,14 +6881,41 @@ class MainWindow(QMainWindow):
             self._refresh_explorer()
             return
         self._active_layout_path = path
+        left = 0
         if inside and arr.has_colleagues(p):       # this bench's window and devices
             problems = self.open_session(path, geometry=False, devices=False)
+            left = self._devices_not_started(self._read_session_data(path))
         else:
             problems = self.open_session(path)
         notice = self._take_layout_notice()
+        if left:                                   # (1.4.2 started them: say why not)
+            notice = " ".join(t for t in (notice, (
+                "Kept this computer's window and devices: in a shared project, opening "
+                f"a layout does not start the devices it lists ({left} not running "
+                "here). Start them with 🔌 Devices.")) if t)
         if notice and not problems:
             self.statusBar().showMessage(notice, 15000)
         self._refresh_explorer()                   # mark the active layout
+
+    def _devices_not_started(self, data) -> int:
+        """How many of the devices the layout file ``data`` lists are not running
+        on this bench (File ▸ Open in a project with colleagues does not request
+        them, Q-A3). Never raises."""
+        entries = data.get("devices") if isinstance(data, dict) else None
+        n = 0
+        try:
+            reg = self.manager.registry
+            for e in entries if isinstance(entries, list) else ():
+                uuid = e.get("uuid") if isinstance(e, dict) else None
+                if not isinstance(uuid, str) or not uuid:
+                    continue
+                local = (reg.resolve(uuid) if reg is not None else None) or uuid
+                if self.manager.instance_for_uuid(local) is None:
+                    n += 1
+        except Exception:                          # noqa: BLE001 — reported; no line
+            report(logging.getLogger("ferrodac"), "devices of an opened layout")
+            return 0
+        return n
 
     # -- project git history (DESIGN §8.2) -----------------------------------
     def _project_repo(self):
@@ -6959,7 +7038,8 @@ class MainWindow(QMainWindow):
         if not ok or not name:
             return
         path = p.layout_path(name)
-        if os.path.exists(path) and QMessageBox.question(
+        existed = os.path.exists(path)
+        if existed and QMessageBox.question(
                 self, "Replace layout?",
                 f"A layout named “{name}” already exists. Replace it?") \
                 != QMessageBox.Yes:
@@ -6967,18 +7047,31 @@ class MainWindow(QMainWindow):
         if self._sync_running(p):                  # a merge may be writing layouts/:
             self.statusBar().showMessage(          # written once it has finished
                 f"Adding layout “{name}” once the project sync has finished…", 6000)
-            self._when_sync_done(p.id, lambda pid=p.id, name=name, path=path:
-                                 self._add_layout_now(pid, name, path))
+            self._when_sync_done(p.id, lambda pid=p.id, name=name, path=path,
+                                 existed=existed:
+                                 self._add_layout_now(pid, name, path, existed))
             return
-        self._add_layout_now(p.id, name, path)
+        self._add_layout_now(p.id, name, path, existed)
 
-    def _add_layout_now(self, pid: str, name: str, path: str) -> None:
+    def _add_layout_now(self, pid: str, name: str, path: str,
+                        existed: bool = True) -> None:
         """File ▸ Add Layout's write: the dashboard on screen becomes the layout
         ``name`` (in a project with colleagues with no devices or window, and the
-        arrangement on screen as its shared one), bound and autosaving."""
+        arrangement on screen as its shared one), bound and autosaving. After a
+        sync it waited for: when another project is open by now nothing is written
+        and the status bar says so; when the sync brought a layout of that name
+        (``existed`` False: the user was not asked to replace one), the new layout
+        takes the next free name instead."""
         p = self._project_mgr.active
         if p is None or p.id != pid:
-            return                                 # another project is open by now
+            self.statusBar().showMessage(
+                f"Layout “{name}” was not added: another project was opened before "
+                "the project sync finished.", 10000)
+            return
+        arrived = ""
+        if not existed and os.path.exists(path):   # the merge brought one: kept
+            arrived, name = name, unique_layout_name(p, name)
+            path = p.layout_path(name)
         try:
             self._write_session(path)              # snapshot the current dashboard
         except Exception:                          # noqa: BLE001 — reported + shown
@@ -6991,7 +7084,10 @@ class MainWindow(QMainWindow):
         self._remember(path)
         self._refresh_explorer()
         self._republish_active_if_hub()            # share the named layout if on hub
-        self.statusBar().showMessage(f"Added layout “{name}” — it now autosaves", 5000)
+        self.statusBar().showMessage(
+            f"Added layout “{name}” — it now autosaves"
+            + (f" (a layout “{arrived}” arrived with the project sync and is kept)"
+               if arrived else ""), 8000 if arrived else 5000)
         self._commit_project(f"Layout: {name}")    # §8.2 boundary commit
 
     def _on_open(self):
