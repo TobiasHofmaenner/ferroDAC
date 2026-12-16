@@ -268,6 +268,8 @@ class MainWindow(QMainWindow):
             reads=lambda: self.reads,
             time_context=lambda: self.time_context,
             replay=lambda: self.replay,
+            # a failed chart read is retried with backoff on the GUI thread (§22 I-14)
+            later=lambda ms, fn: QTimer.singleShot(ms, fn),
         )
 
         # the dashboard renders through the replay playback bus when available,
@@ -1227,11 +1229,19 @@ class MainWindow(QMainWindow):
                     and self.time_context is not None and self._prefetch_cache is not None)
         if want and self._prefetcher is None:
             from ..store import PlaybackPrefetcher
+            # the backfill follows what the parked charts show (their base spans and
+            # the curves drawn over them, published by ChartFeed for this worker) and
+            # reads only the sources routed somewhere (DESIGN §22 I-15); the play
+            # runway keeps every source
+            feed = self.chart_feed
             self._prefetcher = PlaybackPrefetcher(
                 resolver=self.resolver, hub=tier, cache=self._prefetch_cache,
                 tc=self.time_context, sources_fn=self.dashboard.source_keys,
                 store=self.store_writer.store if self.store_writer is not None else None,
-                deliver=self._gui_bridge.post, on_filled=self._on_prefetch_filled)
+                deliver=self._gui_bridge.post, on_filled=self._on_prefetch_filled,
+                spans_fn=lambda: feed.prefetch_spans if feed is not None else (),
+                display_sources_fn=self.dashboard.routed_source_keys,
+                span_sources_fn=lambda: feed.prefetch_keys if feed is not None else ())
             self._prefetcher.start()
             self.time_context.set_buffer_gate(self._prefetcher.buffered_until)
         elif not want and self._prefetcher is not None:
@@ -1267,12 +1277,13 @@ class MainWindow(QMainWindow):
                 f"Pin failed: {m}", 8000))
 
     def _on_prefetch_filled(self) -> None:
-        """A prefetched range landed (GUI thread) → re-read the now-fuller LOCAL tiers.
-        Hit back-to-back during a big backfill, so the redraws are COALESCED: while
-        PLAYING the chart is left to advance() (it draws the head area incrementally as
-        the head reaches each newly-cached slice) — a full-window reconcile per fill
-        here just saturates the GUI and stalls replay; while PARKED one reconcile is
-        scheduled per ~150 ms. The Timeline preview throttles itself (on_data_prefetched)."""
+        """A prefetched range landed (GUI thread) → let the charts pick up what the
+        now-fuller LOCAL tiers can complete. Hit back-to-back during a big backfill, so
+        it is COALESCED: while PLAYING the chart is left to advance() (it draws the head
+        area incrementally as the head reaches each newly-cached slice); otherwise one
+        ChartFeed.refresh() per ~150 ms. A fill is NOT navigation (§22 I-13): refresh()
+        redraws only curves whose window draw is missing, empty or failed, never a
+        drawn one. The Timeline preview throttles itself (on_data_prefetched)."""
         if self.reads is not None:
             self.reads.invalidate()             # local coverage grew
         tl = getattr(self, "_timeline_win", None)
@@ -1282,7 +1293,10 @@ class MainWindow(QMainWindow):
             return
         tc = self.time_context
         if tc is not None and tc.playing:
-            return                              # play: advance() draws it — don't re-query
+            pf = getattr(self, "_prefetcher", None)
+            if pf is not None:
+                pf.take_filled()                # play: advance() draws it, and the pause
+            return                              #   redraws the window — don't re-query
         if not self._prefetch_redraw_pending:   # parked: coalesce the full-window redraw
             self._prefetch_redraw_pending = True
             QTimer.singleShot(150, self._flush_prefetch_redraw)
@@ -1290,8 +1304,15 @@ class MainWindow(QMainWindow):
     def _flush_prefetch_redraw(self) -> None:
         self._prefetch_redraw_pending = False
         tc = self.time_context
+        # where the fills since the last flush brought data (None: no prefetcher)
+        pf = getattr(self, "_prefetcher", None)
+        filled = pf.take_filled() if pf is not None else None
         if self.chart_feed is not None and not (tc is not None and tc.playing):
-            self.chart_feed.reconcile(force=True)
+            # NOT reconcile(force=True): that is navigation, and redrawing every chart
+            # over tc.window on each fill replaced zoom detail, dropped data a pan had
+            # drawn outside the window and cancelled zoom re-queries in flight — curves
+            # popping in and out at the hub's pace (v1.4.0 report, §22 I-13)
+            self.chart_feed.refresh(filled)
 
     def _on_hub_link(self, state: str, detail: str) -> None:
         """Recolour the Cloud button from the ACTUAL gRPC link state, so it reflects
@@ -4777,6 +4798,7 @@ class MainWindow(QMainWindow):
             self._relink_active_layout(self._project_mgr.active,
                                        self._read_session_data(self._working_path()))
             self._refresh_explorer()            # mark it (● … · autosaving)
+            self._frame_restored_landing()
         except Exception as exc:                # a bad layout must never freeze the window
             logging.getLogger("ferrodac").warning("session restore failed: %s", exc)
         finally:
@@ -4785,6 +4807,16 @@ class MainWindow(QMainWindow):
         self._recover_open_recordings()         # finalise any crash-interrupted REC
         self._slim_bottom_dock()                # keep the transport/log strip modest even
         #                                         over a saved-tall layout (restore ran above)
+
+    def _frame_restored_landing(self) -> None:
+        """The startup landing on a finished campaign (_land_on_campaign, in __init__)
+        framed the panels __init__ built; this deferred restore replaced them, and the
+        restored charts autoranged with padding, the line short of both edges. While
+        the clock is still on that landing, frame the restored panels as well."""
+        tc, land = self.time_context, getattr(self, "_landing", None)
+        if tc is None or not land or tc.following or tc.nav != land.get("nav"):
+            return
+        self.dashboard.zoom_to(*tc.window)
 
     def _slim_bottom_dock(self):
         """The Player is a one-row transport bar, so the bottom dock it shares (tabbed)
@@ -5229,13 +5261,15 @@ class MainWindow(QMainWindow):
 
     def _tc_live_tick(self) -> None:
         """Advance the head to now while following (live), and slide the live
-        window — trim panels to the window start so live honours slide/grow."""
+        window — trim panels to the window start so live honours slide/grow, through
+        ChartFeed, the curve buffers' one writer: a chart whose view the user holds
+        keeps the history left of it (DESIGN §22 I-6/I-12)."""
         tc = self.time_context
         if tc is None:
             return
         tc.tick_live()
         if tc.following:
-            self.dashboard.trim_live(tc.window[0])
+            self.chart_feed.trim_live(tc.window[0])
         self.dashboard.set_time_window(*tc.window)   # waterfalls track the window
 
     def _tc_play_tick(self) -> None:
@@ -5265,7 +5299,7 @@ class MainWindow(QMainWindow):
         if tc.playing:
             ach = min(tc.speed, (tc.speed * 0.05) / max(1e-4, wall))
             tc.rate = 0.7 * tc.rate + 0.3 * ach
-        self.dashboard.trim_live(tc.window[0])       # slide: drop data behind the window
+        self.chart_feed.trim_live(tc.window[0])      # slide: drop data behind the window
         #                                              (playback now appends incrementally)
         self.dashboard.set_time_window(*tc.window)   # waterfalls follow the playhead
 

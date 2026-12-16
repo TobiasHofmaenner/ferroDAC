@@ -40,9 +40,11 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+import contextlib
 import math
 import time
 from bisect import bisect_left, bisect_right
+from collections.abc import Callable
 
 import numpy as np
 import pyqtgraph as pg
@@ -821,6 +823,28 @@ def _unit_label(unit: str):
     return f"[{u}]" if u.casefold() not in _ARBITRARY else None
 
 
+class _TimeViewBox(pg.ViewBox):
+    """A time chart's view box: over the PLOT the mouse wheel zooms time (X) only and
+    a left/middle drag pans time only, so Y keeps autoranging and every curve stays
+    in view. pyqtgraph's plot-area wheel zooms X AND Y about the cursor and its pan
+    drag moves X AND Y; either turns Y autorange off, and on a trending signal (a
+    pump-down) a curve then left the frozen Y range — whole lines gone with their
+    data on screen in X (the v1.4.0 report, DESIGN §22.3). The wheel or a drag over
+    the Y axis still zooms / pans Y (the axis passes axis=1), over the time axis X;
+    the right-drag zoom and the rubber-band mouse mode stay pyqtgraph's; the
+    right-click menu sets Y explicitly and 'A' puts both axes back on auto."""
+
+    def wheelEvent(self, ev, axis=None):  # noqa: N802 — pyqtgraph/Qt override
+        super().wheelEvent(ev, axis=0 if axis is None else axis)
+
+    def mouseDragEvent(self, ev, axis=None):  # noqa: N802 — pyqtgraph/Qt override
+        if (axis is None and self.state["mouseMode"] == self.PanMode
+                and ev.button() in (Qt.MouseButton.LeftButton,
+                                    Qt.MouseButton.MiddleButton)):
+            axis = 0                          # the pan moves time; Y keeps autoranging
+        super().mouseDragEvent(ev, axis=axis)
+
+
 class ChartPanel(Panel):
     kind = "chart"
     accepts = frozenset({"float", "bool"})
@@ -830,6 +854,7 @@ class ChartPanel(Panel):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.plot = pg.PlotWidget(
+            viewBox=_TimeViewBox(),            # the wheel and a drag move time only
             axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})  # absolute time
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
@@ -889,6 +914,13 @@ class ChartPanel(Panel):
         # ONLY by ChartFeed.reconcile (DESIGN §22 I-6/I-8) via set_query_owned — the chart
         # never decides it. DESIGN §7.4 / §11 / §22.
         self._query_owned: set = set()        # keys drawn from a window query (not feed)
+        # ChartFeed's word on each curve's last read (DESIGN §22 I-14): "loading"
+        # (a read failed, a retry is due) or "failed" (the retries ran out). The
+        # drawing is kept either way; a one-line label says so (set_load_state).
+        self._load_state: dict = {}           # key -> "loading" | "failed"
+        self._load_lbl = None                 # the label, made on first use
+        self._load_full = ""                  # its whole text (shown elided to the plot)
+        self._load_short = ""                 # ...with counts for names, when it does not fit
         self._bands: dict = {}                # key -> (lo, hi, fill)
         self._bands_on = False
         self._k = 1.0
@@ -910,6 +942,10 @@ class ChartPanel(Panel):
         # The 'A' (auto-range) button re-links: the Dashboard puts the linked siblings'
         # X back on autorange too, so 'A' undoes a linked pan the way the pan spread.
         self.on_x_autorange = None            # callback() — set by the Dashboard
+        # PARKED, ChartFeed's word on what 'A' frames (DESIGN §22 I-15): () -> the
+        # window (t0, t1), or None for the plain autorange (LIVE, PLAYING, no feed).
+        self.frame_target: Callable[[], tuple | None] | None = None   # set by ChartFeed
+        self._held_x = None                   # the X range frame_window last held
         self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the
         # tag SET changes (markers.changed, coalesced), on a mode flip (ChartFeed.
@@ -950,15 +986,29 @@ class ChartPanel(Panel):
         # chart re-queries the visible sub-window at pixel resolution, so zooming in returns
         # real store detail instead of magnifying the full-window envelope. Uses
         # sigRangeChangedManually — fires ONLY on user interaction, never on programmatic
-        # setData / autorange / the sibling X-link — so it can't loop with them. Debounced so
-        # a drag re-queries once it settles.
+        # setData / autorange / the sibling X-link — so it can't loop with them. THROTTLED,
+        # leading + trailing (≤ one re-query per 150 ms, the last view always asked): the
+        # old restart-debounce re-queried only once a drag STOPPED, so a long drag showed
+        # nothing new until release (DESIGN §22 I-13, the v1.4.0 hub-load report).
         self.on_zoom = None                   # callback(t0, t1) — set by the Dashboard
         self._last_zoom_x = None              # last X range re-queried (skip Y-only zooms)
+        self._zoom_more = False               # the view moved since the last re-query
+        self.zoom_trailing = False            # True while a throttle tick re-queries
+        #                                       (not a gesture's first step: ChartFeed
+        #                                       gives a failed base no extra attempt)
         self._zoom_timer = QTimer(self)
         self._zoom_timer.setSingleShot(True)
         self._zoom_timer.setInterval(150)
-        self._zoom_timer.timeout.connect(self._fire_zoom)
-        self._pi.vb.sigRangeChangedManually.connect(lambda *_: self._zoom_timer.start())
+        self._zoom_timer.timeout.connect(self._zoom_tick)
+        self._pi.vb.sigRangeChangedManually.connect(lambda *_: self._zoom_gesture())
+        # ChartFeed's reads not yet served, per curve (DESIGN §22 I-14): a hatched band
+        # BEHIND the curves over each pending span the curve has nothing drawn in —
+        # "loading", or "failed" once the retries ran out — and the line never bridges
+        # a span a read FAILED to serve; a read still in flight never breaks it (I-12,
+        # set_pending). Display only.
+        self._pending: dict = {}              # key -> (loading, failed, in flight)
+        self._band: list = []                 # the band drawn: [(a, b, state)]
+        self._pending_items: list = []        # the band's region items, reused
         self._init_procedure_menu()
 
     # -- the chart's right-click menu: Add tag at …, Procedures ▸ (DESIGN §18.4) --
@@ -1020,6 +1070,30 @@ class ChartPanel(Panel):
                 act.setToolTip(tip)
             if cb is not None:
                 act.triggered.connect(lambda _=False, cb=cb, t=t: cb(t))
+
+    def _zoom_gesture(self):
+        """A manual pan/zoom step (sigRangeChangedManually). Leading edge: the first
+        step of a gesture re-queries at once; while the 150 ms throttle runs, later
+        steps only mark the view moved, and _zoom_tick re-queries the view then."""
+        if self._zoom_timer.isActive():
+            self._zoom_more = True
+            return
+        self._zoom_more = False
+        self._fire_zoom()
+        self._zoom_timer.start()
+
+    def _zoom_tick(self):
+        """The throttle ran out: re-query the view if it moved meanwhile (and throttle
+        again), else the gesture is over."""
+        if not self._zoom_more:
+            return
+        self._zoom_more = False
+        self.zoom_trailing = True
+        try:
+            self._fire_zoom()
+        finally:
+            self.zoom_trailing = False
+        self._zoom_timer.start()
 
     def _fire_zoom(self):
         if self.on_zoom is None:
@@ -1345,6 +1419,8 @@ class ChartPanel(Panel):
         self._curves[key].setData(x, y, connect="finite")
         if self._bands_on:
             self._update_band(key)
+        if self._pending or self._band:
+            self._update_pending_band()               # what is drawn moved the band
 
     # -- uncertainty bands (DESIGN §19.0) ------------------------------------
     def set_sigma_provider(self, fn) -> None:
@@ -1367,22 +1443,25 @@ class ChartPanel(Panel):
         draw from live coverage. All arrays get the break at the SAME positions, so a
         curve and its σ band (and the fill's paired subpaths) stay aligned."""
         fn = self._gap_provider
-        if fn is None or x.size < 2:
+        if x.size < 2:
             return (x, *ys)
-        try:
-            cov = fn(key)
-        except Exception:                              # coverage unavailable → no break
-            return (x, *ys)
-        if not cov or len(cov) < 2:
-            return (x, *ys)
-        from ..store.intervals import GAP_JOIN_EPS     # the ONE gap-join test (§22 I-10)
-        mids, prev_b = [], cov[0][1]
-        for a, b in cov[1:]:
-            if a > prev_b + GAP_JOIN_EPS:              # a genuine gap (same test query() uses)
-                mids.append(0.5 * (prev_b + a))
-            prev_b = max(prev_b, b)
+        mids = self._pending_breaks(key, x)            # never bridge a pending span
+        cov = None
+        if fn is not None:
+            try:
+                cov = fn(key)
+            except Exception:                          # coverage unavailable → no break
+                cov = None
+        if cov and len(cov) >= 2:
+            from ..store.intervals import GAP_JOIN_EPS  # the ONE gap-join test (§22 I-10)
+            prev_b = cov[0][1]
+            for a, b in cov[1:]:
+                if a > prev_b + GAP_JOIN_EPS:          # a genuine gap (same test query() uses)
+                    mids.append(0.5 * (prev_b + a))
+                prev_b = max(prev_b, b)
         if not mids:
             return (x, *ys)
+        mids.sort()
         mids = np.asarray(mids, dtype="f8")
         mids = mids[(mids > x[0]) & (mids < x[-1])]    # only gaps within the drawn window
         if mids.size == 0:
@@ -1537,6 +1616,10 @@ class ChartPanel(Panel):
         self._buf.pop(key, None)
         self._query_owned.discard(key)            # else a re-route while parked stays blank
         #                                           (feed() would keep ignoring the stale key)
+        if self._load_state.pop(key, None) is not None:
+            self._show_load_state()               # a removed curve leaves the load label
+        if self._pending.pop(key, None) is not None:
+            self._update_pending_band()           # …and the loading band
         if curve is None:
             return
         self.plot.removeItem(curve)
@@ -1627,6 +1710,18 @@ class ChartPanel(Panel):
         stored one for the parked window draw."""
         return list(self._curves)
 
+    def gaps(self, key, a, b, wider) -> list:
+        """The stretches of [a, b] wider than ``wider`` in which the curve buffers no
+        sample, [(lo, hi), ...] (``a`` and ``b`` count as samples) — ChartFeed.refresh
+        asks it where a prefetch fill brought data the curve does not draw."""
+        buf = self._buf.get(key)
+        x = buf.x if buf is not None and len(buf) else np.empty(0)
+        i0 = int(np.searchsorted(x, a, side="right"))
+        i1 = int(np.searchsorted(x, b, side="left"))
+        pts = np.concatenate(([float(a)], np.asarray(x[i0:i1], dtype="f8"), [float(b)]))
+        return [(float(pts[i]), float(pts[i + 1]))
+                for i in np.flatnonzero(np.diff(pts) > wider)]
+
     def set_query_owned(self, keys) -> None:
         """Assign which curves the window QUERY owns — called ONLY by ChartFeed.reconcile
         (DESIGN §22 I-6/I-8); the chart never decides ownership itself. feed() skips owned
@@ -1648,7 +1743,7 @@ class ChartPanel(Panel):
                 self._curves[key].setData([], [])
         self._query_owned = new
 
-    def set_window_curve(self, key, x, y, keep_newer=False):
+    def set_window_curve(self, key, x, y, keep_newer=False, span=None, keep=()):
         """Draw a curve from a pre-reduced store-query envelope (min/max polyline, pixel-budgeted).
         Called ONLY by ChartFeed (DESIGN §22 I-6) — never wire another writer to this.
         Fed through the (now non-decimating) buffer so conversion, the σ band, and the coverage
@@ -1660,10 +1755,19 @@ class ChartPanel(Panel):
         owns its stored curves (feed skips them): the envelope replaces the WHOLE curve
         (``keep_newer=False``). An UN-OWNED envelope (LIVE reset, PLAYING backdrop,
         LIVE/PLAYING backfill) is drawn with the key simply NOT in the owned set and
-        ``keep_newer=True`` (chartfeed I-11 (2)): it replaces only the buffered samples up
+        ``keep_newer=True`` (chartfeed I-13 (2)): it replaces only the buffered samples up
         to its own last time and keeps the newer ones — the live tail or advance() slices
         that landed while the query was in flight — then feed() keeps appending, its
-        monotonicity guard dropping the redundant older re-stream (≤ the curve's last time)."""
+        monotonicity guard dropping the redundant older re-stream (≤ the curve's last time).
+
+        ``span=(lo, hi)`` / ``keep=[(a, b), ...]`` make the draw a SPLICE (DESIGN §22
+        I-12, "never less"): only the buffered samples inside ``span`` (widened to the
+        result's own first/last sample; ``keep_newer`` still stops it at the result's last
+        sample) are replaced, the rest of the curve stays drawn, and inside a ``keep``
+        span the drawn samples stay and the result's are dropped (a span the read failed
+        to serve, or finer detail a coarser result must not overwrite) — keep means keep
+        what is drawn: a keep span that holds no buffered sample takes the result. x stays
+        sorted, so the feed's monotonic guard and the σ band see one ordered curve."""
         buf = self._buf.get(key)
         if buf is None:
             return
@@ -1671,6 +1775,9 @@ class ChartPanel(Panel):
         y = np.asarray(y, dtype="f8")
         finite = np.isfinite(x)                    # drop resolver gap markers (gap_split re-adds)
         ex, ey = x[finite], y[finite]
+        if span is not None or keep:
+            self._splice_window_curve(key, buf, ex, ey, keep_newer, span, keep)
+            return
         tail = None
         if keep_newer and len(buf):
             cut = float(ex[-1]) if len(ex) else float("-inf")
@@ -1681,18 +1788,303 @@ class ChartPanel(Panel):
                 tail = (buf.x[i:].copy(), buf.y[i:].copy(),
                         buf.sigma_lo[i:].copy(), buf.sigma_hi[i:].copy())
         buf.clear()
-        buf.append(ex, ey)
+        nan = np.full(ex.shape[0], np.nan)
+        self._append_lanes(buf, (ex, ey, nan, nan))
         if tail is not None:
-            tx, ty, tlo, thi = tail
-            buf.append(tx, ty, (tlo, thi))
+            self._append_lanes(buf, tail)
         self._set_curve_data(key)
+
+    def _splice_window_curve(self, key, buf, ex, ey, keep_newer, span, keep) -> None:
+        """set_window_curve's splice (see there): the buffer becomes [samples before the
+        replaced range] + [kept samples and the result's samples inside it, merged in time
+        order] + [samples after it]. New samples carry no inline σ, as in the whole draw."""
+        lo, hi = ((-np.inf, np.inf) if span is None
+                  else (float(span[0]), float(span[1])))
+        if len(ex):
+            lo = min(lo, float(ex[0]))
+            hi = min(hi, float(ex[-1])) if keep_newer else max(hi, float(ex[-1]))
+        elif keep_newer:
+            return                                 # nothing to place under the newer samples
+        lanes = (buf.x, buf.y, buf.sigma_lo, buf.sigma_hi)
+        i0 = int(np.searchsorted(lanes[0], lo, side="left"))
+        i1 = int(np.searchsorted(lanes[0], hi, side="right"))
+        mx = lanes[0][i0:i1]
+        held = np.zeros(mx.shape[0], dtype=bool)
+        take = (ex >= lo) & (ex <= hi)
+        for a, b in keep:
+            inside = (mx >= a) & (mx <= b)
+            if not inside.any():
+                # nothing drawn there to keep (a buffer re-made or emptied since the
+                # span was named): the result fills it
+                continue
+            held |= inside
+            take &= ~((ex >= a) & (ex <= b))
+        nan = np.full(int(take.sum()), np.nan)
+        new = (ex[take], ey[take], nan, nan)
+        # COPIES: the lanes are views over the backing arrays clear() + append() overwrite
+        head = [a[:i0].copy() for a in lanes]
+        tail = [a[i1:].copy() for a in lanes]
+        mid = [np.concatenate([a[i0:i1][held], n]) for a, n in zip(lanes, new, strict=True)]
+        order = np.argsort(mid[0], kind="stable")
+        mid = [a[order] for a in mid]
+        buf.clear()
+        for lanes in (head, mid, tail):
+            self._append_lanes(buf, lanes)
+        self._set_curve_data(key)
+
+    @staticmethod
+    def _append_lanes(buf, lanes) -> None:
+        """Append ``(x, y, sigma_lo, sigma_hi)`` lanes to ``buf`` in pieces of at most
+        half its cap. A buffer a parked chart's details have filled holds up to the cap
+        (120k points), and one batch near the cap breaks CurveBuffer.append: a batch over
+        the cap keeps only its own newest samples (what was buffered before it, the
+        oldest of the curve, is gone: the line starts mid-plot), and one of exactly the
+        cap after a single buffered sample never ended. In pieces, an overflow goes
+        through the buffer's in-place 2:1 decimation instead, which keeps the whole span
+        with its left edge pinned and only coarsens it."""
+        px, py, plo, phi = lanes
+        step = max(1, buf.cap // 2)
+        for i in range(0, len(px), step):
+            j = i + step
+            buf.append(px[i:j], py[i:j], (plo[i:j], phi[i:j]))
+
+    # -- pending reads: the loading band (DESIGN §22 I-14) --------------------
+    def set_pending(self, key, loading=(), failed=(), inflight=()) -> None:
+        """ChartFeed's reads of ``key`` not served yet: ``loading`` spans (a read
+        failed to serve them, a retry is due), ``failed`` spans (their retries ran
+        out) and ``inflight`` spans (a read on its way asks for them).
+
+        A loading or failed span the curve has nothing drawn in gets a hatched band
+        behind the curves ("loading" grey, "failed" in the flag colour) and the line
+        is broken there instead of bridging it with a straight segment. An in-flight
+        span NEVER breaks the line (I-12, "never less": a read on its way takes
+        nothing away — a zoom between two drawn samples keeps the segment joining
+        them until the result is spliced in); it is banded "loading" only beyond
+        the curve's drawn extent, and there only where the curve's coverage (the gap
+        provider, when it knows any) says data exists. A span the curve still shows
+        data in (I-12 keeps it) gets neither. Set by ChartFeed only; display-only
+        (the recording plot export's feed sends none, the export preview hides it)."""
+        new = (tuple((float(a), float(b)) for a, b in loading),
+               tuple((float(a), float(b)) for a, b in failed),
+               tuple((float(a), float(b)) for a, b in inflight))
+        old = self._pending.get(key, ((), (), ()))
+        if new == old:
+            return
+        buf = self._buf.get(key)
+        x = np.asarray(buf.x) if buf is not None else np.empty(0)
+        before = self._pending_breaks(key, x)
+        if new == ((), (), ()):
+            self._pending.pop(key, None)
+        else:
+            self._pending[key] = new
+        if buf is not None and self._pending_breaks(key, x) != before:
+            self._set_curve_data(key)                  # the line's breaks moved
+        else:
+            self._update_pending_band()
+
+    def pending_band(self) -> list:
+        """The band drawn now: [(a, b, "loading" | "failed")], in time order."""
+        return [(float(a), float(b), st) for a, b, st in self._band]
+
+    @contextlib.contextmanager
+    def band_hidden(self):
+        """The loading band hidden for an image render of this live chart (the
+        export dialog's preview): it is display-only, never part of a plot image."""
+        shown = [it for it in self._pending_items if it.isVisible()]
+        for it in shown:
+            it.hide()
+        try:
+            yield
+        finally:
+            for it in shown:
+                it.show()
+
+    def _pending_breaks(self, key, x) -> list:
+        """Where the line must break for ``key``'s pending spans: the middle of each
+        loading or failed span (a read FAILED to serve it) that holds no buffered
+        sample yet lies inside the drawn extent. Never an in-flight span (I-12)."""
+        spans = self._pending.get(key)
+        if not spans or x.size < 2:
+            return []
+        out = []
+        for a, b in (*spans[0], *spans[1]):
+            if not (x[0] < 0.5 * (a + b) < x[-1]):
+                continue
+            i = int(np.searchsorted(x, a, side="left"))
+            if i >= x.size or x[i] > b:                # nothing drawn inside [a, b]
+                out.append(0.5 * (a + b))
+        return out
+
+    def _update_pending_band(self) -> None:
+        """Lay the band out from the pending spans and what each curve draws. A
+        loading or failed span: the whole span where the curve has no sample in it,
+        else the parts beyond the curve's drawn extent. An in-flight span: only the
+        parts beyond the drawn extent (inside it the line is drawn across, I-12),
+        clipped to where the curve's coverage says data exists — no hatching over
+        the plot before a recording starts or after it ends (a real gap is never
+        banded, I-14)."""
+        from ..store.intervals import merge
+        parts: dict = {"loading": [], "failed": []}
+        for key, spans in self._pending.items():
+            buf = self._buf.get(key)
+            x = np.asarray(buf.x) if buf is not None else np.empty(0)
+            for state, lst in (("loading", spans[0]), ("failed", spans[1])):
+                for a, b in lst:
+                    if b <= a:
+                        continue
+                    i = int(np.searchsorted(x, a, side="left")) if x.size else 0
+                    if not x.size or i >= x.size or x[i] > b:
+                        parts[state].append((a, b))    # nothing drawn in the span
+                        continue
+                    if a < x[0]:
+                        parts[state].append((a, float(x[0])))
+                    if b > x[-1]:
+                        parts[state].append((float(x[-1]), b))
+            parts["loading"] += self._inflight_band(key, x, spans[2])
+        band = [(a, b, st) for st in ("loading", "failed") for a, b in merge(parts[st])]
+        self._band = band
+        for i, (a, b, st) in enumerate(band):
+            it = self._band_item(i)
+            it.setRegion((a, b))
+            c = QColor(FLAG_COLOR if st == "failed" else "#8b949e")
+            c.setAlpha(110 if st == "failed" else 90)
+            brush = pg.mkBrush(c)
+            brush.setStyle(Qt.BrushStyle.BDiagPattern)
+            it.setBrush(brush)
+            it.setHoverBrush(brush)
+            it.show()
+        for it in self._pending_items[len(band):]:
+            it.hide()
+
+    def _inflight_band(self, key, x, spans) -> list:
+        """The band over ``key``'s in-flight spans: what lies beyond the curve's
+        drawn extent, within its known coverage (all of it while the coverage is
+        unknown or empty: the read may still find data there)."""
+        out = []
+        for a, b in spans:
+            if b <= a:
+                continue
+            if not x.size:
+                out.append((a, b))                     # nothing drawn at all
+                continue
+            if a < x[0]:
+                out.append((a, min(b, float(x[0]))))
+            if b > x[-1]:
+                out.append((max(a, float(x[-1])), b))
+        if not out or self._gap_provider is None:
+            return out
+        try:
+            cov = self._gap_provider(key)
+        except Exception:                              # coverage unavailable → no clip
+            return out
+        if not cov:
+            return out
+        from ..store.intervals import intersect
+        return intersect(out, [(float(a), float(b)) for a, b in cov])
+
+    def _band_item(self, i):
+        """The i-th band region item (made on first use, then reused)."""
+        while len(self._pending_items) <= i:
+            none = pg.mkPen(None)
+            it = pg.LinearRegionItem(values=(0.0, 1.0), orientation="vertical",
+                                     movable=False, pen=none, hoverPen=none)
+            it.setZValue(-30)                          # behind the curves and σ bands
+            self.plot.getViewBox().addItem(it, ignoreBounds=True)   # never drives autorange
+            self._pending_items.append(it)
+        return self._pending_items[i]
+
+    # -- load state (DESIGN §22 I-14) ----------------------------------------
+    def set_load_state(self, key, state) -> None:
+        """ChartFeed's word on a curve's last read: None (drawn), "loading" (a read
+        failed and a retry is due) or "failed" (the retries ran out). The drawing is
+        kept in every state, never replaced by "no data"; one line of text over the
+        plot's bottom-left corner names the curves that are loading or failed to load.
+        Set by ChartFeed only (DESIGN §22 I-14); display-only, never in an export."""
+        if state is None:
+            if self._load_state.pop(key, None) is None:
+                return
+        elif self._load_state.get(key) == state:
+            return
+        else:
+            self._load_state[key] = state
+        self._show_load_state()
+
+    def load_state(self, key):
+        """The curve's load state (None, "loading" or "failed")."""
+        return self._load_state.get(key)
+
+    def load_text(self) -> str:
+        """The load label's whole text ("" while every curve is drawn); the label shows
+        it elided to the plot's width."""
+        lbl = self._load_lbl
+        return self._load_full if lbl is not None and not lbl.isHidden() else ""
+
+    def _show_load_state(self) -> None:
+        def names(want):                           # in the legend's (curve) order
+            return [str(self._curves[k].name() or k) for k in self._curves
+                    if self._load_state.get(k) == want]
+        failed, loading = names("failed"), names("loading")
+        lbl = self._load_lbl
+        if not failed and not loading:
+            if lbl is not None:
+                lbl.hide()
+            return
+        if lbl is None:
+            lbl = self._load_lbl = QLabel(self.plot)
+            lbl.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            vb = getattr(self._pi, "vb", None)
+            if vb is not None:
+                vb.sigResized.connect(self._place_load_label)   # follow the plot area
+        def count(n):
+            return f"{n} curve" + ("s" if n != 1 else "")
+        parts, short = [], []
+        if failed:
+            parts.append("⚠ Failed to load " + ", ".join(failed) + " — pan or zoom to retry")
+            short.append(f"⚠ {count(len(failed))} failed to load — pan or zoom to retry")
+        if loading:
+            parts.append("Loading " + ", ".join(loading) + " …")
+            short.append(f"Loading {count(len(loading))} …")
+        lbl.setStyleSheet(
+            f"color: {FLAG_COLOR if failed else '#8b949e'};"
+            " background-color: rgba(13, 17, 23, 200); padding: 1px 5px;"
+            " border-radius: 3px;")
+        self._load_full = "   ".join(parts)
+        self._load_short = "   ".join(short)
+        self._place_load_label()
+        lbl.show()
+        lbl.raise_()
+
+    def _place_load_label(self, *_a) -> None:
+        """Pin the load label inside the plot area's bottom-left corner, its text elided
+        to the plot area's width (a dashboard tile with real curve names cut it
+        mid-word at the plot's right edge). A text that does not fit counts the curves
+        instead of naming them, so the state and the retry hint stay readable (the
+        label takes no mouse: no tooltip could show the rest)."""
+        lbl = self._load_lbl
+        vb = getattr(self._pi, "vb", None)
+        if lbl is None or vb is None:
+            return
+        rect = vb.sceneBoundingRect()
+        room = max(60, int(rect.width()) - 12 - 14)    # the margins, the label's padding
+        fm = lbl.fontMetrics()
+        text = self._load_full
+        if fm.horizontalAdvance(text) > room:
+            text = self._load_short
+        lbl.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, room))
+        lbl.adjustSize()
+        corner = self.plot.mapFromScene(rect.bottomLeft())
+        lbl.move(int(corner.x()) + 6, max(0, int(corner.y()) - lbl.height() - 6))
 
     def clear_history(self):
         self._zoom_timer.stop()                   # cancel a pending zoom re-query for the OLD
-        self._last_zoom_x = None                  #   window (else it fires _fire_zoom on the
-        #                                           stale viewRange and paints the wrong slice,
+        self._zoom_more = False                   #   window (else it fires _fire_zoom on the
+        self._last_zoom_x = None                  #   stale viewRange and paints the wrong slice,
         #                                           and its shared key kills the fresh park query)
         self._query_owned = set()                 # go-live / new window → feed drives again
+        self._held_x = None                       # X autoranges again (below)
+        if self._pending:                         # ChartFeed re-sends what the new view is
+            self._pending.clear()                 # waiting for (its navigation)
+            self._update_pending_band()
         for key, buf in self._buf.items():
             buf.clear()
             self._curves[key].setData([], [])
@@ -1730,9 +2122,28 @@ class ChartPanel(Panel):
 
     def _emit_x_autorange(self, *_):
         """The 'A' button was clicked (pyqtgraph has already re-enabled this chart's
-        autorange) → tell the Dashboard so the linked siblings autorange their X too."""
+        autorange) → tell the Dashboard so the linked siblings autorange their X too.
+        PARKED (frame_target answers a window): X frames that window EXACTLY instead,
+        Y keeps autoranging — the plain autorange fit the whole buffer (the base's
+        margins past the window and whatever a pan drew) with padding, so the line
+        started mid-plot again (DESIGN §22 I-15)."""
+        self._frame_parked()
         if self.on_x_autorange is not None:
             self.on_x_autorange()
+
+    def _frame_parked(self) -> bool:
+        """Frame X on ChartFeed's parked window (frame_target), if it names one."""
+        fn = self.frame_target
+        if fn is None:
+            return False
+        try:
+            span = fn()
+        except Exception:                         # noqa: BLE001 — plain autorange then
+            return False
+        if not span:
+            return False
+        self.frame_window(*span)
+        return True
 
     def set_x_range(self, t0, t1):
         """Adopt a sibling chart's X (time) range (cross-panel link) — exact, no padding.
@@ -1748,18 +2159,78 @@ class ChartPanel(Panel):
 
     def set_x_autorange(self):
         """Put this chart's X back on autorange (a linked sibling's 'A' button) — it then
-        fits its OWN data; there is no common window across the linked charts."""
-        self.plot.enableAutoRange(x=True)
+        fits its OWN data; there is no common window across the linked charts. PARKED:
+        it frames ChartFeed's window exactly, as its own 'A' does."""
+        if not self._frame_parked():
+            self.plot.enableAutoRange(x=True)
 
     def zoom_time(self, t0, t1):
         self.plot.setXRange(t0, t1, padding=0.05)     # time is the X axis here
 
+    def frame_window(self, t0, t1):
+        """Frame X on EXACTLY [t0, t1] — a navigation onto a Timeline window, a
+        bookmark, a jump to a tag or a recording, a campaign landing (DESIGN §22
+        I-15): no padding, so the plot shows what the Timeline selected and the line
+        runs to both edges; Y keeps autoranging. Programmatic, not a gesture: no zoom
+        re-query, no X-link broadcast, and the stamps make a later Y-only gesture
+        read as X-unchanged (as set_x_range does)."""
+        if not t1 > t0:
+            return
+        self.plot.getViewBox().setXRange(t0, t1, padding=0)
+        self._last_zoom_x = (float(t0), float(t1))
+        self._last_x_broadcast = (float(t0), float(t1))
+        self._held_x = (float(t0), float(t1))
+
+    def hold_view(self, t0, t1):
+        """A pause (LIVE or PLAYING → PARKED, no navigation): hold X where it is —
+        exact, no jump: a view still autoranging is frozen there (frame_window), a
+        view the user set stays — and return it, the parked chart's view (DESIGN
+        §22 I-15: its base then reads past the view's edges, so the line reaches
+        them). None — X untouched — when the view does not overlap the window
+        [t0, t1] (nothing of it shown yet)."""
+        vb = self.plot.getViewBox()
+        auto = bool(vb.autoRangeEnabled()[0])
+        if auto:
+            vb.updateAutoRange()                  # a pending fit first: the view shown next
+        (a, b), _ = vb.viewRange()
+        a, b = float(a), float(b)
+        if not (b > a and a < t1 and b > t0):
+            return None
+        if auto:
+            self.frame_window(a, b)
+        return a, b
+
+    def release_hold(self) -> None:
+        """Play (PARKED → PLAYING): X held by frame_window and not moved since — a
+        navigation's frame, a pause, 'A' — goes back on autorange, so the chart
+        follows the playhead as it did before the parked frame existed; a view the
+        user zoomed or panned stays where it is."""
+        held, self._held_x = self._held_x, None
+        if held is None:
+            return
+        (a, b), _ = self.plot.getViewBox().viewRange()
+        tol = 1e-6 * max(1e-9, held[1] - held[0])
+        if abs(a - held[0]) <= tol and abs(b - held[1]) <= tol:
+            self.plot.enableAutoRange(x=True)
+
     def trim_to(self, x_min):
         """Drop buffered points older than x_min so the live window slides instead
-        of growing (slide mode). In grow mode the buffer's own cap bounds it."""
+        of growing (slide mode). In grow mode the buffer's own cap bounds it.
+        Called by ChartFeed.trim_live only (DESIGN §22 I-6)."""
         for key, buf in self._buf.items():
             if buf.trim(x_min):
                 self._set_curve_data(key)
+
+    def held_x_range(self):
+        """The X (time) range while the chart HOLDS it — a user pan or zoom, a linked
+        sibling's (set_x_range) or a parked frame switched X autorange off — else
+        None (X follows its data). ChartFeed.trim_live keeps the history left of a
+        held view (DESIGN §22 I-12)."""
+        vb = self.plot.getViewBox()
+        if vb.autoRangeEnabled()[0]:
+            return None
+        (a, b), _ = vb.viewRange()
+        return float(a), float(b)
 
 
 class _FlagFace(QFrame):

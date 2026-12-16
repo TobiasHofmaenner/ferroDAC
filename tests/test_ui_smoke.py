@@ -822,6 +822,30 @@ def test_zoom_time_uses_correct_axis(qapp):
 
 
 @pytest.mark.ui
+def test_zoom_to_frames_a_chart_exactly_and_a_waterfall_by_its_time_axis(qapp):
+    """Bookmarks, jump-to-tag, zoom-to-recording and a campaign landing call
+    Dashboard.zoom_to: a chart frames the window EXACTLY (frame_window, no padding —
+    the line reaches the plot's edges, DESIGN §22 I-15); a waterfall frames its
+    time (Y) axis as before."""
+    from ferrodac.ui.panels import ChartPanel, WaterfallPanel
+    from ferrodac.ui.workspace import Dashboard
+    c = ChartPanel()
+    c.add_source("k", types.SimpleNamespace(name="p", label="p", unit="", dtype="float"))
+    c.feed([types.SimpleNamespace(key="k", t=1000.0 + i, value=1.0 + i, status=0)
+            for i in range(11)])
+    wf = WaterfallPanel()
+    wf.add_source("k", types.SimpleNamespace(name="spec", unit="", dtype="trace"))
+    t0 = 1_000_000.0
+    wf.set_window(t0, t0 + 600)
+    Dashboard.zoom_to(types.SimpleNamespace(_panels={"c": c, "w": wf}), 1002.0, 1006.0)
+    (cx0, cx1), _ = c.plot.getViewBox().viewRange()
+    assert (cx0, cx1) == pytest.approx((1002.0, 1006.0), abs=1e-6)
+    (wx0, wx1), (wy0, wy1) = wf.plot.getViewBox().viewRange()
+    assert wx1 < 1000                                  # m/z axis untouched (not epoch time)
+    assert abs(wy0 - 1002.0) < 1.0 and abs(wy1 - 1006.0) < 1.0
+
+
+@pytest.mark.ui
 def test_waterfall_markers_draggable_and_levels_lock(qapp):
     """On a waterfall the time axis is Y: tag/recording markers are draggable there
     (drag retimes them), and a user-set colour range isn't reset by every tick."""

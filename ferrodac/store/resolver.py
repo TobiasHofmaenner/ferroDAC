@@ -72,6 +72,76 @@ class RamTier:
         return self.history.ok_window(series, t0, t1)
 
 
+_NOT_KNOWN = object()   # _partition owner of a span a tier could not say anything about
+
+
+def _interval_at(tier, series, t):
+    """The (lo, hi) coverage interval of ``tier`` holding ``t``, or None. The hub
+    answers from its last known coverage (cached_coverage: no RPC; the partition
+    that just ran asked it), a local tier from coverage()."""
+    cov_fn = getattr(tier, "cached_coverage", None) or tier.coverage
+    try:
+        cov = cov_fn(series)
+    except Exception:  # noqa: BLE001  # silent-ok: coverage not known, so no bracket
+        return None
+    for lo, hi in cov:
+        if lo <= t <= hi:
+            return float(lo), float(hi)
+    return None
+
+
+def _edge_sample(tier, series, edge, limit, step, probes=12):
+    """``tier``'s raw sample nearest ``edge`` toward ``limit``: the last one in
+    [limit, edge] (limit < edge) or the first in [edge, limit] (limit > edge), as
+    (t, v), or None. Read with read_raw over a window growing x8 from ``step``, so a
+    dense series costs one small read and a sparse one a few; a window never passes
+    ``limit`` (the coverage interval's end: never across a real gap)."""
+    rr = getattr(tier, "read_raw", None)
+    if rr is None:
+        return None
+    before = limit < edge
+    d = max(float(step), 1e-3)
+    for _ in range(probes):
+        a, b = (max(limit, edge - d), edge) if before else (edge, min(limit, edge + d))
+        try:
+            t, v = rr(series, a, b)
+        except Exception:  # noqa: BLE001  # silent-ok: the edge sample is optional
+            return None
+        t = np.asarray(t, dtype="f8")
+        v = np.asarray(v, dtype="f8")
+        ok = np.isfinite(t) & np.isfinite(v)
+        if ok.any():
+            t, v = t[ok], v[ok]
+            i = int(np.argmax(t)) if before else int(np.argmin(t))
+            return float(t[i]), float(v[i])
+        if (a <= limit) if before else (b >= limit):
+            return None                                  # the whole interval side: none
+        d *= 8.0
+    return None
+
+
+def _trim_to_edges(x, y, a, b):
+    """A widened read's answer (see Resolver._widened) cut back to [a, b] plus ONE
+    sample (an envelope bucket: every point at that x) beyond each edge. NaN epoch
+    markers outside [a, b] go (the widening stayed inside one coverage interval,
+    so they are no real gaps); the ones between the samples kept stay."""
+    x = np.asarray(x, dtype="f8")
+    y = np.asarray(y, dtype="f8")
+    fin = np.isfinite(x)
+    inside = fin & (x >= a) & (x <= b)
+    keep = inside.copy()
+    idx = np.flatnonzero(inside)
+    if idx.size:
+        keep[idx[0]:idx[-1] + 1] |= ~fin[idx[0]:idx[-1] + 1]
+    before = fin & (x < a)
+    if before.any():
+        keep |= fin & (x == x[before].max())
+    after = fin & (x > b)
+    if after.any():
+        keep |= fin & (x == x[after].min())
+    return x[keep], y[keep]
+
+
 class Resolver:
     # `tiers` is REBOUND atomically on mutation (never mutated in place) and
     # readers bind it locally first — so resolver reads running on worker
@@ -163,6 +233,145 @@ class Resolver:
         if not xs:
             return np.array([]), np.array([])
         return np.concatenate(xs), np.concatenate(ys)
+
+    def query_display(self, series, t0, t1, max_points=2000, local_only: bool = False,
+                      bracket: bool = False):
+        """query() for the CHART DISPLAY read (ChartFeed, DESIGN §22 I-14) →
+        ``(x, y, failed)``. A tier that FAILS is not read as "no data here": a hub
+        coverage that is not known (``coverage_known`` raises) leaves every span
+        no nearer tier covers unresolved, and a hub Query that errors
+        (``query_strict`` raises) leaves its own span unresolved. Those spans are
+        listed in ``failed`` [(a, b), ...]; (x, y) hold what the other spans served,
+        with the same budget split and NaN gap markers as query(). The chart keeps
+        what it drew in a failed span and retries; a real gap (every tier answered,
+        none holds data) is not in ``failed``.
+
+        The coverage half is for a series only the hub holds (a viewer, a Timeline
+        load; the prefetch cache may hold part of it). A series a LOCAL BASE tier
+        (RAM, the local store) holds is partitioned as query() does — an unknown
+        hub coverage reads as none, so the windows beyond its recording, its epoch
+        gaps and the live edge are gaps, not failures, on an acquisition PC whose
+        hub is down; a hub span it does know still fails on a Query error.
+
+        ``bracket`` (the parked chart's read, DESIGN §22 I-15) also returns the
+        sample at-or-before t0 and the one at-or-after t1 where the window opens or
+        closes INSIDE a coverage interval of the tier serving that edge, so the drawn
+        line reaches both window edges whatever level the read lands on (raw, a raw
+        fold, a pyramid level at a recording start). Never across a real gap: the
+        edge sample is looked for only within that interval. A local tier gives it
+        from read_raw (_edge_sample); the hub, whose Query cannot be asked to bracket
+        without a contract change, is asked for its edge segment a little wider and
+        its answer trimmed to one sample (bucket) beyond each edge (_widened).
+
+        query() itself is unchanged and keeps its contract for every other caller
+        (exports, analysis, procedures, the Timeline preview): a failed tier reads
+        as no data, and nothing is bracketed."""
+        failed: list = []
+        segs = self._partition(series, t0, t1, local_only=local_only,
+                               known=not self._held_locally(series))
+        owned = []
+        for a, b, tier in segs:
+            if tier is _NOT_KNOWN:
+                failed.append((a, b))
+            elif tier is not None:
+                owned.append((a, b, tier))
+        if not owned:
+            return np.array([]), np.array([]), failed
+        total = sum(b - a for a, b, _ in owned) or 1.0
+        xs, ys, prev_b = [], [], None
+        for a, b, tier in owned:
+            budget = max(50, int(max_points * (b - a) / total))
+            strict = getattr(tier, "query_strict", None)
+            if strict is None:
+                qx, qy = tier.query(series, a, b, budget)
+            else:
+                qa, qb, qn = (self._widened(tier, series, a, b, budget, t0, t1)
+                              if bracket else (a, b, budget))
+                try:
+                    qx, qy = strict(series, qa, qb, qn)
+                except Exception:  # noqa: BLE001  # silent-ok: returned as a failed span
+                    failed.append((a, b))
+                    continue
+                if (qa, qb) != (a, b):
+                    qx, qy = _trim_to_edges(qx, qy, a, b)
+            if len(qx) == 0:
+                continue
+            if prev_b is not None and a > prev_b + GAP_JOIN_EPS:  # a real gap was skipped
+                xs.append(np.array([np.nan])); ys.append(np.array([np.nan]))
+            xs.append(np.asarray(qx)); ys.append(np.asarray(qy))
+            prev_b = b
+        failed.sort()
+        x = np.concatenate(xs) if xs else np.array([])
+        y = np.concatenate(ys) if ys else np.array([])
+        if bracket:
+            x, y = self._bracket_local(series, segs, x, y, t0, t1, max_points)
+        return x, y, failed
+
+    # -- bracketed edges (the parked chart's display read, DESIGN §22 I-15) --------
+    def _bracket_local(self, series, segs, x, y, t0, t1, max_points):
+        """query_display(bracket=True)'s edges from a LOCAL tier: where the window's
+        first (last) segment is served by a tier whose coverage interval holding t0
+        (t1) starts before t0 (ends after t1), and the envelope does not reach the
+        edge, that tier's last raw sample at-or-before t0 (first at-or-after t1)
+        within the interval is added. The hub's edges were bracketed by its widened
+        request (see _widened)."""
+        x = np.asarray(x, dtype="f8")
+        y = np.asarray(y, dtype="f8")
+        fin = x[np.isfinite(x)]
+        step = (t1 - t0) / max(1, int(max_points))
+        for i, edge in ((0, t0), (-1, t1)):
+            tier = segs[i][2] if segs else None
+            if tier is None or tier is _NOT_KNOWN \
+                    or getattr(tier, "query_strict", None) is not None:
+                continue                                 # a gap, not known, or the hub
+            if fin.size and (fin.min() <= edge if i == 0 else fin.max() >= edge):
+                continue                                 # the envelope reaches it already
+            iv = _interval_at(tier, series, edge)
+            if iv is None:
+                continue
+            limit = iv[0] if i == 0 else iv[1]
+            if (limit >= edge) if i == 0 else (limit <= edge):
+                continue                                 # the interval starts (ends) here
+            got = _edge_sample(tier, series, edge, limit, step)
+            if got is None:
+                continue
+            if i == 0:
+                x, y = np.concatenate([[got[0]], x]), np.concatenate([[got[1]], y])
+            else:
+                x, y = np.concatenate([x, [got[0]]]), np.concatenate([y, [got[1]]])
+        return x, y
+
+    @staticmethod
+    def _widened(tier, series, a, b, budget, t0, t1):
+        """The hub segment [a, b]'s request when bracketing: an edge of the window
+        (a == t0, b == t1) inside one of the hub's (last known) coverage intervals is
+        moved out by max(2 buckets, min(GAP_MIN_S, b - a)), never past that interval,
+        and the budget is scaled with the span so the density stays the same (at
+        most 3x the points). Today's hub answers it unchanged (Query is plain
+        ZarrStore.query); _trim_to_edges keeps one sample (bucket) beyond each edge.
+        Returns (qa, qb, budget)."""
+        pad = max(2.0 * (b - a) / max(1, budget), min(GAP_MIN_S, b - a))
+        qa, qb = a, b
+        if a == t0:
+            iv = _interval_at(tier, series, a)
+            if iv is not None and iv[0] < a:
+                qa = max(iv[0], a - pad)
+        if b == t1:
+            iv = _interval_at(tier, series, b)
+            if iv is not None and iv[1] > b:
+                qb = min(iv[1], b + pad)
+        if (qa, qb) == (a, b) or b <= a:
+            return a, b, budget
+        return qa, qb, max(budget, int(round(budget * (qb - qa) / (b - a))))
+
+    def _held_locally(self, series) -> bool:
+        """Does a LOCAL BASE tier (RAM, the local store) hold the series? The
+        prefetch cache does not count: what it holds is the hub's data."""
+        for tier in list(self._base):
+            has = getattr(tier, "has", None)
+            if has is not None and has(series):
+                return True
+        return False
 
     @staticmethod
     def _raw_reader(tier, name: str, strict: bool):
@@ -281,14 +490,31 @@ class Resolver:
         return "scalar"
 
     def _partition(self, series, t0, t1, local_only: bool = False,
-                   strict: bool = False, problems: list = None):
+                   strict: bool = False, problems: list = None, known: bool = False):
         """Tile [t0,t1] into (a, b, tier|None) segments — nearest covering tier
         wins each segment; None = a true gap (no tier has it). `strict` uses the
         coverage_strict of a tier that has one (the hub: fresh, or raises); when
         it raises, a sentence goes to ``problems`` and the tier's cached_coverage
-        (its last known, [] without one) stands in."""
+        (its last known, [] without one) stands in. `known` (the display read,
+        query_display, for a series no local base tier holds) uses the
+        coverage_known of a tier that has one: when it raises, a segment no NEARER
+        tier covers is owned by _NOT_KNOWN instead of being called a gap — it may
+        hold that tier's data."""
         tiers = self._tiers(local_only)                  # atomic snapshot (§21.2)
-        covs = [self._tier_coverage(tier, series, strict, problems) for tier in tiers]
+        unknown_at = None                                # nearest tier that could not say
+        if known:
+            covs = []
+            for i, tier in enumerate(tiers):
+                ck = getattr(tier, "coverage_known", None)
+                try:
+                    covs.append(list(ck(series) if ck is not None
+                                     else tier.coverage(series)))
+                except Exception:  # noqa: BLE001  # silent-ok: returned as not known (failed)
+                    covs.append([])
+                    if unknown_at is None:
+                        unknown_at = i
+        else:
+            covs = [self._tier_coverage(tier, series, strict, problems) for tier in tiers]
         edges = {t0, t1}
         for cov in covs:
             for a, b in cov:
@@ -302,6 +528,9 @@ class Resolver:
             mid = 0.5 * (a + b)
             owner = None
             for i, cov in enumerate(covs):
+                if unknown_at is not None and i >= unknown_at:
+                    owner = _NOT_KNOWN                   # the unknown tier may hold it
+                    break
                 if any(lo <= mid <= hi for lo, hi in cov):
                     owner = tiers[i]                     # nearest tier wins
                     break

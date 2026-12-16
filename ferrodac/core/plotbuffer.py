@@ -69,7 +69,11 @@ class CurveBuffer:
             slo, shi = slo[-self.cap:], shi[-self.cap:]
             self._n = 0                        # …keep only its most recent tail
         while self._n + k > self.cap:          # would overflow → coarsen to fit
+            n = self._n
             self._decimate()
+            if self._n >= n:                   # too few points to coarsen (n == 1):
+                self._n = 0                    #   the batch alone fills the cap
+                break
         self._reserve(self._n + k)
         self._x[self._n:self._n + k] = xs[:k]
         self._y[self._n:self._n + k] = ys[:k]
@@ -153,8 +157,9 @@ class CurveBuffer:
         # Pin the LEFT edge: bucket 0 must keep sample 0 or the span erodes into a
         # ring. The surviving second slot keeps bucket 0's break (NaN bucket) or its
         # stronger extremum — never index order, which could evict a spike. The right
-        # edge needs no pin: live appends extend it again within a batch, and parked
-        # buffers hold sub-cap envelopes that never decimate.
+        # edge needs no pin: decimation runs before an append, and the appended batch
+        # extends it again (a parked chart's splice appends in pieces of at most half
+        # the cap for this reason, ChartPanel._splice_window_curve).
         if nan_bucket[0]:
             slot_b[0] = int(isn[0].argmax())
         elif slot_a[0] != 0:                   # sample 0 not already kept → choose

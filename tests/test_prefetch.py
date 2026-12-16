@@ -100,6 +100,23 @@ def test_prefetcher_fills_the_parked_window_from_the_hub():
     assert len(t) > 0 and np.allclose(v, t * 10.0)
 
 
+def test_the_prefetcher_reports_where_its_fills_brought_data():
+    """take_filled() (ChartFeed.refresh redraws a drawn curve only where a fill brought
+    data it does not show): the sample extents of the chunks fetched WITH data since
+    the last call; a fetched-but-empty chunk is not reported; each call drains."""
+    pf, cache, _ = _wired(head=500.0)
+    assert pf.take_filled() == {}
+    pf._pass()
+    got = pf.take_filled()
+    assert list(got) == ["s"]
+    lo = min(a for a, _b in got["s"])
+    hi = max(b for _a, b in got["s"])
+    assert 490.0 <= lo <= 491.0 and hi >= 500.0       # integer-second samples
+    assert pf.take_filled() == {}                     # drained
+    pf._fetch_chunk("s", "scalar", 600.2, 600.8)      # a chunk with no sample in it
+    assert pf.take_filled() == {}
+
+
 def test_prefetcher_watermark_reaches_lookahead_when_filled():
     pf, cache, _ = _wired(head=500.0, playing=True, speed=1.0)
     pf._pass()
@@ -239,6 +256,141 @@ def test_a_non_hub_source_does_not_pin_a_hub_backed_one():
     pf._pass()
     wm = pf.buffered_until()
     assert wm is not None and wm > 500.0                 # gated by hub/a's runway, not pinned
+
+
+# -- the backfill follows the display spec (DESIGN §22 I-15, 2026-12-15) -----------
+class _CountingHub(_FakeHub):
+    """_FakeHub over two sources that counts its reads per source."""
+
+    def __init__(self):
+        self.reads: dict = {}
+
+    def read_raw(self, s, t0, t1):
+        self.reads[s] = self.reads.get(s, 0) + 1
+        return super().read_raw(s, t0, t1)
+
+
+def _spec_wired(head, spans=(), shown=None, cache=None, width=10.0, charted=None):
+    cache = cache if cache is not None else PrefetchCache()
+    resolver = Resolver([])
+    resolver.set_prefetch(cache)
+    hub = _CountingHub()
+    resolver.set_remote(hub)
+    pf = PlaybackPrefetcher(resolver=resolver, hub=hub, cache=cache,
+                            tc=_fake_tc(head, width=width), sources_fn=lambda: ["s", "u"],
+                            now_fn=lambda: 1000.0, chunk_s=10.0, per_pass=64,
+                            spans_fn=lambda: spans,
+                            display_sources_fn=None if shown is None else (lambda: shown),
+                            span_sources_fn=None if charted is None else (lambda: charted))
+    return pf, cache, hub
+
+
+def test_the_backfill_follows_what_the_parked_charts_show():
+    """The parked charts' base spans (the window and the view with margins,
+    ChartFeed.prefetch_spans) are backfilled too — after the window itself — so a pan
+    past the window edge reads locally; nothing past now."""
+    pf, cache, _hub = _spec_wired(500.0, spans=[(300.0, 520.0), (900.0, 1200.0)])
+    pf._pass()
+    cov = cache.coverage("s")
+    assert cov[0][0] <= 300.0 and any(a <= 490.0 and b >= 520.0 for a, b in cov)
+    assert any(a <= 900.0 for a, b in cov) and max(b for _a, b in cov) <= 1000.0
+
+
+def test_the_backfill_reads_only_the_routed_sources():
+    """Phase 2 reads only the sources routed somewhere (a display or a processor);
+    the play runway (phase 1, the gate) still covers every source."""
+    pf, cache, hub = _spec_wired(500.0, shown=["s"])
+    pf._pass()
+    lo_s = min(a for a, _b in cache.coverage("s"))
+    lo_u = min(a for a, _b in cache.coverage("u"))
+    assert lo_s <= 490.0                                 # the window: backfilled
+    assert lo_u >= 500.0                                 # the runway only
+
+
+def test_the_chart_margins_are_backfilled_only_for_the_curves_the_charts_draw():
+    """Review of phase B: the margins past the window (the charts' base spans) are
+    backfilled only for the curves the parked charts draw there (ChartFeed.
+    prefetch_keys) — a trace on a waterfall (it bins only the window) or a gauge's
+    value reads the window, never the margins: a trace's margin was 2x the window's
+    trace data in extra hub reads, competing with the chart's own reads. If the
+    call fails, no margin is backfilled (the chart reads them itself)."""
+    pf, cache, hub = _spec_wired(500.0, spans=[(300.0, 520.0)], charted=["s"])
+    pf._pass()
+    assert min(a for a, _b in cache.coverage("s")) <= 300.0     # the chart's margin
+    assert min(a for a, _b in cache.coverage("u")) >= 490.0     # the window only
+    pf, cache, hub = _spec_wired(500.0, spans=[(300.0, 520.0)], charted=["s"])
+
+    def broken():
+        raise RuntimeError("gone")
+    pf.span_sources_fn = broken
+    pf._pass()
+    assert min(a for a, _b in cache.coverage("s")) >= 490.0     # the window only
+
+
+def test_the_backfill_falls_back_to_every_source_when_the_routes_are_unavailable():
+    """display_sources_fn is the Dashboard's (called on the prefetch worker): if it
+    raises, the pass backfills every source, as before, instead of failing."""
+    pf, cache, _hub = _spec_wired(500.0)
+
+    def broken():
+        raise RuntimeError("dictionary changed size during iteration")
+    pf.display_sources_fn = broken
+    pf._pass()
+    assert min(a for a, _b in cache.coverage("u")) <= 490.0
+
+
+def test_a_window_bigger_than_the_cache_settles_instead_of_thrashing():
+    """The backfill stops before the cache is full: a window that does not fit is
+    filled up to the cap once, and later passes neither evict nor refetch (they used
+    to trim around the head and fetch the evicted chunks again, every pass)."""
+    cache = PrefetchCache(max_bytes=8000, keep_s=1800.0)  # ~500 samples (t, v: 16 B)
+    pf, cache, hub = _spec_wired(500.0, cache=cache, width=400.0)
+    for _ in range(4):
+        pf._pass()
+    n = dict(hub.reads)
+    assert cache.full() and cache._bytes <= cache._max
+    for _ in range(4):
+        pf._pass()
+    assert hub.reads == n                                # settled: no refetch
+
+
+def test_eviction_keeps_what_the_charts_show_first():
+    """Over the cap, data outside the protected spans (what the charts show, the
+    runway) and the focus neighbourhood goes first; a full cache of a window no
+    chart shows any more is dropped so the new one can fill."""
+    c = PrefetchCache(max_bytes=3000, keep_s=60.0)        # 3 × 60 samples fit, 4 do not
+    for base in (0.0, 1000.0, 2000.0):
+        t = np.arange(base, base + 60, 1.0)
+        c.add_scalar("s", t, t, base, base + 60)
+    c.set_focus(2000.0)
+    c.set_protect([(1000.0, 1060.0)])
+    t = np.arange(2060.0, 2120.0, 1.0)
+    c.add_scalar("s", t, t, 2060.0, 2120.0)              # over the cap
+    assert len(c.read_raw("s", 0.0, 60.0)[0]) == 0       # unprotected, far: dropped
+    assert len(c.read_raw("s", 1000.0, 1060.0)[0]) > 0   # protected: kept
+    c.set_protect([(2000.0, 2120.0)])                    # navigated: [1000, 1060] unshown
+    c.evict_unprotected()
+    assert len(c.read_raw("s", 1000.0, 1060.0)[0]) == 0
+    assert len(c.read_raw("s", 2000.0, 2120.0)[0]) > 0
+
+
+def test_a_full_cache_of_protected_data_is_not_rebuilt_on_every_pass():
+    """Once the cache is nearly full the prefetcher calls evict_unprotected() on every
+    pass (4x a second). With everything protected there is nothing to drop, and the
+    arrays are left as they are: rebuilding them (a boolean mask and a copy of every
+    cached series, under the lock the GUI thread's has()/coverage() take) cost tens of
+    ms per pass for a cache of a few hundred MiB."""
+    cache = PrefetchCache(max_bytes=8000, keep_s=1800.0)
+    pf, cache, _hub = _spec_wired(500.0, cache=cache, width=400.0)
+    for _ in range(4):
+        pf._pass()
+    assert cache.full()
+    arrays = {s: cache._sc[s] for s in cache._sc}
+    cov = {s: cache.coverage(s) for s in cache._sc}
+    for _ in range(3):
+        pf._pass()
+    assert arrays and all(cache._sc[s] is arrays[s] for s in arrays)   # not rebuilt
+    assert {s: cache.coverage(s) for s in cache._sc} == cov
 
 
 def test_pin_only_fetches_what_the_store_lacks_no_duplication(tmp_path):

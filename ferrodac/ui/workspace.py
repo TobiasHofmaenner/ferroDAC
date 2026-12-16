@@ -28,6 +28,7 @@ manual routes are not affected.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
 import time
@@ -575,6 +576,14 @@ class Dashboard(QObject):
         """All known source keys (device + virtual), online or placeholder."""
         return list(self._sources)
 
+    def routed_source_keys(self) -> list:
+        """The sources routed somewhere — onto a display or into a processor: the
+        ones a past window is read for. The playback prefetcher backfills only
+        these (DESIGN §22 I-15); an unrouted source is never drawn or processed.
+        Called on the prefetch worker: the routes are copied in one step first (the
+        GUI thread may add or drop one meanwhile)."""
+        return [k for k, sinks in list(self._routes.items()) if sinks]
+
     def replay_source_keys(self) -> list:
         """The sources the parked/playing re-stream must re-drive (§22 step 4 —
         replay serves ANALYSIS, not pixels): the TRACE sources (waterfall/spectrum
@@ -612,15 +621,6 @@ class Dashboard(QObject):
         the snapshot targets (DESIGN §9)."""
         return {k: p.label for k, p in self._sources.items()
                 if p.dtype == "image" and p.online}
-
-    def trim_live(self, t0: float) -> None:
-        """Drop live-accumulated data older than t0 (absolute) so the live window
-        slides (slide) / is bounded at the anchor (grow). Auto-range follows."""
-        for panel in self._panels.values():
-            try:
-                panel.trim_to(t0)                 # charts plot absolute time now
-            except Exception:
-                pass
 
     def set_time_window(self, t0: float, t1: float) -> None:
         """Push the shared timeline window [t0,t1] to time-axis panels (waterfall)
@@ -692,7 +692,8 @@ class Dashboard(QObject):
                 panel.on_x_autorange = lambda p=panel: self._broadcast_x_autorange(p)
             # Zoom re-resolves detail: a manual pan/zoom re-queries the visible sub-window
             # at pixel resolution (the app owns the store read). The X-link moves the
-            # siblings to the same range, so the app re-queries every time-chart for it.
+            # siblings to the same range, so with it on the app re-queries every
+            # time-chart for it; with it off, only the chart the user moved.
             if hasattr(panel, "on_zoom"):
                 panel.on_zoom = lambda t0, t1, p=panel: self._chart_zoomed(p, t0, t1)
             # Live redraws: every chart consults the one dashboard-wide governor.
@@ -810,7 +811,10 @@ class Dashboard(QObject):
             h = int(spec.get("height", 0))
             if h > 0:
                 ex.parameters()["height"] = int(round(h * w / full))
-            img = ex.export(toBytes=True)
+            # the loading band is display-only: never in the preview's image
+            hidden = getattr(panel, "band_hidden", None)
+            with hidden() if hidden is not None else contextlib.nullcontext():
+                img = ex.export(toBytes=True)
             return QPixmap.fromImage(img) if img is not None else None
         except Exception:                           # noqa: BLE001
             return None
@@ -951,13 +955,19 @@ class Dashboard(QObject):
 
     def zoom_to(self, t0: float, t1: float) -> None:
         """Frame every panel on the time window [t0,t1] (Zoom-to-recording /
-        jump-to-tag). Each panel maps it to its OWN time axis — a chart sets X, a
-        waterfall sets Y (its X is m/z) — so we dispatch through zoom_time rather
-        than blindly setting X (which jammed epoch time onto the waterfall's m/z)."""
+        jump-to-tag / a bookmark / a campaign landing). Each panel maps it to its OWN
+        time axis — a chart sets X, a waterfall sets Y (its X is m/z) — so we dispatch
+        through zoom_time rather than blindly setting X (which jammed epoch time onto
+        the waterfall's m/z). A chart frames the window EXACTLY (frame_window, no
+        padding: the line reaches the plot's edges, DESIGN §22 I-15)."""
         if t1 <= t0:
             t1 = t0 + 1.0
         for p in self._panels.values():
-            p.zoom_time(t0, t1)
+            frame = getattr(p, "frame_window", None)
+            if frame is not None:
+                frame(t0, t1)
+            else:
+                p.zoom_time(t0, t1)
 
     def export_sources(self) -> dict:
         """ALL data-bearing sources (scalar + trace), routed or not — live,
@@ -1888,9 +1898,13 @@ class Dashboard(QObject):
 
     def _chart_zoomed(self, panel, t0: float, t1: float) -> None:
         """A manual pan/zoom settled on a chart → hand the visible range to the app so it can
-        re-query the parked curves at pixel resolution (Fix B). No-op when unwired (live)."""
+        re-query the parked curves at pixel resolution (Fix B). Passes
+        linked=x_link_enabled: with View ▸ Link time axes on, the X-link moved the sibling
+        time-charts too (_broadcast_x_range), so all are re-queried; off, only this chart
+        (DESIGN §22 I-13). No-op when unwired (live)."""
         if self.on_chart_zoom is not None:
-            self.on_chart_zoom(panel, t0, t1)
+            self.on_chart_zoom(panel, t0, t1,
+                               linked=bool(getattr(self, "x_link_enabled", True)))
 
     def _migrate_refused_route(self, source_key: str, sink_key: str) -> None:
         """A source was refused by a chart (different dimension). Spawn a NEW chart for it and

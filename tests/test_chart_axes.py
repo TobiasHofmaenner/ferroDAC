@@ -349,6 +349,57 @@ def test_set_x_range_stamps_last_zoom_x(qapp):
     assert not fired
 
 
+def test_a_long_drag_re_queries_as_it_goes_not_only_at_release(qapp):
+    """DESIGN §22 I-13: the zoom re-query is a leading + trailing THROTTLE. The first
+    step of a gesture asks at once; while the 150 ms timer runs, later steps only mark
+    the view moved, and the timeout asks for the view then (and throttles again); a
+    timeout with no step since ends the gesture. The old restart-debounce asked only
+    once a drag STOPPED, so a long drag showed nothing new until release."""
+    p = _chart(qapp)
+    p.add_source("g/p", _src("P", "mbar"))
+    fired = []
+    p.on_zoom = lambda t0, t1: fired.append((t0, t1))
+    vb = p._pi.vb
+    p.plot.setXRange(1000.0, 2000.0, padding=0)
+    vb.sigRangeChangedManually.emit([True, True])     # the first step: asked at once
+    assert len(fired) == 1 and p._zoom_timer.isActive()
+    for k in range(1, 6):                             # the drag goes on within 150 ms
+        p.plot.setXRange(1000.0 - 10 * k, 2000.0 - 10 * k, padding=0)
+        vb.sigRangeChangedManually.emit([True, True])
+    assert len(fired) == 1                            # marked, not asked
+    p._zoom_timer.stop()
+    p._zoom_tick()                                    # the throttle ran out
+    assert len(fired) == 2 and fired[-1][0] == pytest.approx(950.0)
+    assert p._zoom_timer.isActive()                   # throttling again
+    p._zoom_timer.stop()
+    p._zoom_tick()                                    # no step since: the gesture is over
+    assert len(fired) == 2
+    p._zoom_timer.start()
+    p._zoom_more = True
+    p.clear_history()                                 # a navigation drops the pending ask
+    assert not p._zoom_timer.isActive() and not p._zoom_more
+
+
+def test_frame_window_frames_x_exactly_and_is_not_a_gesture(qapp):
+    """DESIGN §22 I-15: a navigation / bookmark / jump frames the chart on EXACTLY the
+    window — no padding, Y keeps autoranging — without a zoom re-query or an X-link
+    broadcast; a later Y-only gesture reads as X-unchanged."""
+    p = _chart(qapp)
+    p.add_source("g/p", _src("P", "mbar"))
+    p.feed([types.SimpleNamespace(key="g/p", value=1.0 + i, status=0, t=1000.0 + i)
+            for i in range(100)])
+    zoomed, linked = [], []
+    p.on_zoom = lambda t0, t1: zoomed.append((t0, t1))
+    p.on_x_range = lambda t0, t1: linked.append((t0, t1))
+    p.frame_window(1010.0, 1050.0)
+    (x0, x1), _ = p._pi.vb.viewRange()
+    assert (x0, x1) == pytest.approx((1010.0, 1050.0), abs=1e-6)
+    assert p._pi.vb.autoRangeEnabled()[1]             # Y still autoranges
+    p._pi.vb.sigRangeChangedManually.emit([False, True])   # a Y-only gesture
+    p._fire_zoom()
+    assert zoomed == [] and linked == []
+
+
 def test_band_uses_inline_sigma_from_reading(qapp):
     """A processor output that CREATES uncertainty carries σ inline on the Reading; the
     chart draws the band from it — no provider needed (that's the gas-fit path)."""

@@ -65,6 +65,16 @@ class ReadService:
         return self._submit("query", (series, t0, t1, max_points),
                             key or ("query", series), on_result, on_error)
 
+    def query_display(self, series, t0, t1, max_points=2000, *, key=None,
+                      on_result=None, on_error=None, bracket=False) -> Ticket:
+        """The chart display read (Resolver.query_display): delivers
+        ``(x, y, failed)``, where ``failed`` lists the spans a failing tier could
+        not serve (DESIGN §22 I-14); ``bracket`` adds the samples just outside the
+        window's edges (I-15, the parked chart). Every other reader uses query()."""
+        return self._submit("query_display", (series, t0, t1, max_points, False,
+                                              bool(bracket)),
+                            key or ("query_display", series), on_result, on_error)
+
     def query_trace(self, series, t0, t1, max_scans=400, *, key=None,
                     on_result=None, on_error=None) -> Ticket:
         return self._submit("query_trace", (series, t0, t1, max_scans),
@@ -87,6 +97,8 @@ class ReadService:
         r = self.resolver
         if kind == "query":
             return r.query(*args)
+        if kind == "query_display":
+            return r.query_display(*args)
         if kind == "query_trace":
             return r.query_trace(*args)
         if kind == "read_raw":

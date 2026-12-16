@@ -66,6 +66,10 @@ class TimeContext:
         w = t1 - t0
         return w if w > 1e-3 else self.width
 
+    def now(self) -> float:
+        """The clock the head is clamped to (wall time; a test's now_fn)."""
+        return float(self._now())
+
     @property
     def mode(self) -> Mode:
         """The named display state (DESIGN §22 I-8). The one derivation."""
