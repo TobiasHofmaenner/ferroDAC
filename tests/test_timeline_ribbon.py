@@ -130,6 +130,55 @@ def _list_shown(win):
             for i in range(lst.count()) if not lst.item(i).isHidden()]
 
 
+def _list_ticked(win):
+    lst = win._src_list
+    return [lst.item(i).data(QtCore.Qt.ItemDataRole.UserRole)
+            for i in range(lst.count())
+            if lst.item(i).checkState() == QtCore.Qt.CheckState.Checked]
+
+
+def _untick_all(win):
+    lst = win._src_list
+    for i in range(lst.count()):
+        lst.item(i).setCheckState(QtCore.Qt.CheckState.Unchecked)
+
+
+def _wheel(qapp, ribbon, pos, dx=0, dy=0):
+    """A real wheel turn at viewport point `pos`, as a mouse or touchpad sends it
+    (dy: up/down, dx: sideways; 120 = one notch)."""
+    from qtpy import QtGui
+    vp = ribbon.viewport()
+    ev = QtGui.QWheelEvent(QtCore.QPointF(pos), QtCore.QPointF(vp.mapToGlobal(pos)),
+                           QtCore.QPoint(0, 0), QtCore.QPoint(dx, dy),
+                           QtCore.Qt.MouseButton.NoButton,
+                           QtCore.Qt.KeyboardModifier.NoModifier,
+                           QtCore.Qt.ScrollPhase.NoScrollPhase, False)
+    QtWidgets.QApplication.sendEvent(vp, ev)
+    _pump(qapp, timeout=0.05)
+
+
+class _Click:
+    """A scene mouse click (what pyqtgraph's sigMouseClicked hands out)."""
+
+    def __init__(self, pos, button, double=False):
+        self._p, self._b, self._d = pos, button, double
+
+    def button(self):
+        return self._b
+
+    def double(self):
+        return self._d
+
+    def scenePos(self):
+        return self._p
+
+    def screenPos(self):
+        return QtCore.QPointF(0, 0)
+
+    def accept(self):
+        pass
+
+
 # -- fixed row height + scrolling ------------------------------------------------
 
 @pytest.mark.ui
@@ -182,33 +231,69 @@ def test_scrolling_reaches_every_row_at_the_same_height(qapp):
 
 @pytest.mark.ui
 def test_wheel_over_the_names_scrolls_rows(qapp):
-    """A wheel turn over the names scrolls the rows (over the bars it still zooms
-    time, the ribbon's existing gesture)."""
-    from ferrodac.ui.timeline import Ribbon
-
-    class _Wheel:
-        def __init__(self, delta):
-            self._d = delta
-            self.accepted = False
-
-        def delta(self):
-            return self._d
-
-        def accept(self):
-            self.accepted = True
-
-        def ignore(self):
-            self.accepted = False
-
+    """A real wheel turn over the names scrolls the rows (3 per notch) and leaves
+    time alone; over the bars it still zooms time (the ribbon's existing gesture)
+    and leaves the rows alone; a sideways swipe over the names (tilt wheel,
+    touchpad) scrolls nothing."""
     r, _keys = _ribbon(qapp, 60, size=(800, 300))
-    x_before = r.getPlotItem().getViewBox().viewRange()[0]
-    ev = _Wheel(-120)                                   # one notch down
-    r._gutter.wheelEvent(ev)
-    assert ev.accepted
-    assert r.vbar.value() == 3 * Ribbon.ROW_PX
-    assert r.getPlotItem().getViewBox().viewRange()[0] == pytest.approx(x_before)
-    r._gutter.wheelEvent(_Wheel(+240))                  # back up past the top
+    vb = r.getPlotItem().getViewBox()
+    names_pt = r.mapFromScene(r._gutter.sceneBoundingRect().center())
+    bars_pt = r.mapFromScene(vb.sceneBoundingRect().center())
+    step = r.vbar.singleStep()                          # one row
+    assert step == round(_pitch(r))
+    x_before = vb.viewRange()[0]
+    same_time = pytest.approx(x_before, rel=0, abs=1e-3)   # epoch s: no rel slack
+    _wheel(qapp, r, names_pt, dy=-120)                  # one notch down
+    assert r.vbar.value() == 3 * step
+    assert vb.viewRange()[0] == same_time
+    _wheel(qapp, r, names_pt, dx=-120)                  # sideways: no row scroll
+    assert r.vbar.value() == 3 * step
+    assert vb.viewRange()[0] == same_time
+    _wheel(qapp, r, names_pt, dy=+240)                  # back up past the top
     assert r.vbar.value() == 0
+    _wheel(qapp, r, bars_pt, dy=-120)                   # over the bars: time zoom
+    assert r.vbar.value() == 0
+    x0, x1 = vb.viewRange()[0]
+    assert abs((x1 - x0) - (x_before[1] - x_before[0])) > 1.0
+    r.close()
+
+
+@pytest.mark.ui
+def test_rows_grow_with_a_larger_font(qapp):
+    """A lab PC with a large (accessibility) font: a row stays a name's height plus
+    some air, so neighbouring names never touch (22 px is the least)."""
+    from qtpy import QtGui
+    old = QtWidgets.QApplication.font()
+    big = QtGui.QFont(old)
+    big.setPixelSize(28)
+    QtWidgets.QApplication.setFont(big)
+    try:
+        r, _keys = _ribbon(qapp, 30, size=(800, 300))
+        text_h = QtGui.QFontMetrics(r._gutter.font()).height()
+        assert text_h >= 28
+        assert _pitch(r) >= text_h + 2                  # used to stay at 22 px
+        assert r.vbar.singleStep() == round(_pitch(r))
+        r.close()
+    finally:
+        QtWidgets.QApplication.setFont(old)
+
+
+@pytest.mark.ui
+def test_the_scroll_bar_runs_beside_the_rows_not_the_time_axis(qapp):
+    """The row scroll bar spans the rows' height only: it ends where the time axis
+    under the rows begins."""
+    win, _keys, _names, _r = _open(qapp, 60)
+    try:
+        r = win.ribbon
+        assert r.vbar.isVisible()
+        plot = r.mapFromScene(
+            r.getPlotItem().getViewBox().sceneBoundingRect()).boundingRect()
+        top = r.vbar.mapTo(win, QtCore.QPoint(0, 0)).y() - r.mapTo(
+            win, QtCore.QPoint(0, 0)).y()
+        assert abs(top - plot.top()) <= 2
+        assert abs(top + r.vbar.height() - (plot.bottom() + 1)) <= 2
+    finally:
+        win.close()
 
 
 @pytest.mark.ui
@@ -240,7 +325,7 @@ def test_names_sit_left_of_the_bars_never_over_them(qapp):
     assert not [it for it in vb.addedItems if isinstance(it, pg.TextItem)]   # none in the plot
     assert r._gutter.geometry().right() <= vb.geometry().left() + 1
     shown = r.gutter_names()
-    assert shown[0].endswith("…") and shown[0] != long  # cut to the column's width
+    assert "…" in shown[0] and shown[0] != long         # cut to the column's width
     assert shown[1:] == [names[k] for k in keys[1:]]
     # hovering the cut name shows it in full, with its source id
     g = r._gutter
@@ -261,6 +346,31 @@ def test_names_sit_left_of_the_bars_never_over_them(qapp):
 
 
 @pytest.mark.ui
+def test_long_names_keep_the_part_that_tells_them_apart(qapp):
+    """Names that share a long start stay told apart in the name column: the
+    device part is cut first, then the middle of the channel's name, so the
+    channel number at its end stays readable (cutting at the end showed eight
+    identical "Bearing temperature rear flang…")."""
+    from ferrodac.ui.timeline import Ribbon
+    now = time.time()
+    keys = [f"hipace/ch{i}" for i in range(1, 9)]
+    names = {k: f"Bearing temperature rear flange {i} · Pfeiffer HiPace 80 "
+                f"turbo pump" for i, k in enumerate(keys, 1)}
+    keys.append("tpg/ch1")
+    names["tpg/ch1"] = "Pressure CH1 · Pfeiffer TPG 256A MaxiGauge controller"
+    r = Ribbon(keys, {}, now - 600, now, names=names)
+    r.resize(800, 300)
+    r.show()
+    _pump(qapp, timeout=0.2)
+    shown = r.gutter_names()
+    assert len(set(shown)) == len(keys)                 # every row told apart
+    for i, text in enumerate(shown[:8], 1):
+        assert text != names[keys[i - 1]] and text.endswith(f" {i}")
+    assert shown[8].startswith("Pressure CH1 · ") and shown[8].endswith("…")
+    r.close()
+
+
+@pytest.mark.ui
 def test_clicks_on_the_names_pick_no_time(qapp):
     """A right-click or double-click on the name column must not read a time off
     the plot (it lies left of the visible span); over the bars they still work."""
@@ -271,26 +381,6 @@ def test_clicks_on_the_names_pick_no_time(qapp):
     asked, centred = [], []
     tm.menu = lambda t: asked.append(t)                  # record; shows nothing
     r.recenter.connect(centred.append)
-
-    class _Click:
-        def __init__(self, pos, button, double=False):
-            self._p, self._b, self._d = pos, button, double
-
-        def button(self):
-            return self._b
-
-        def double(self):
-            return self._d
-
-        def scenePos(self):
-            return self._p
-
-        def screenPos(self):
-            return QtCore.QPointF(0, 0)
-
-        def accept(self):
-            pass
-
     gutter_pt = r.getAxis("left").sceneBoundingRect().center()   # the name column
     plot_pt = r.getPlotItem().getViewBox().sceneBoundingRect().center()
     right = QtCore.Qt.MouseButton.RightButton
@@ -302,6 +392,31 @@ def test_clicks_on_the_names_pick_no_time(qapp):
     r._click(_Click(plot_pt, left, double=True))
     assert len(asked) == 1 and len(centred) == 1
     r.close()
+
+
+@pytest.mark.ui
+def test_right_click_on_a_preview_charts_value_axis_offers_no_tag(qapp):
+    """A preview chart's value axis lies left of its time span: a right-click there
+    offers no "Add tag at …" (over the plot it still does)."""
+    win, _keys, _names, _r = _open(qapp, 5)
+    try:
+        assert win._charts and win._tag_menus           # the default previews
+        tm = win._tag_menus[0]
+        asked = []
+        tm.menu = lambda t: asked.append(t)              # record; shows nothing
+        p = tm.plot
+        plot = p.getPlotItem().getViewBox().sceneBoundingRect()
+        axis = p.getAxis("left")                         # (its bounding rect spans
+        col = axis.parentItem().mapRectToScene(axis.geometry())   # the grid lines)
+        axis_pt = QtCore.QPointF(col.center().x(), plot.center().y())
+        assert axis_pt.x() < plot.left()                 # left of the time span
+        right = QtCore.Qt.MouseButton.RightButton
+        tm._click(_Click(axis_pt, right))
+        assert asked == []
+        tm._click(_Click(plot.center(), right))
+        assert len(asked) == 1
+    finally:
+        win.close()
 
 
 # -- the splitter ---------------------------------------------------------------
@@ -329,6 +444,11 @@ def test_search_narrows_the_list_and_the_ribbon_and_counts(qapp):
     win, keys, names, _r = _open(qapp, 60)
     try:
         assert win._search.isClearButtonEnabled()
+        hint = win._search.placeholderText()            # says what it searches …
+        assert all(w in hint for w in ("name", "device", "ID"))
+        box = win._search                               # … and is not cut off
+        room = box.width() - 2 * 7 - 4
+        assert box.fontMetrics().horizontalAdvance(hint) <= room
         assert win._search.toolTip() and win._count.toolTip()
         assert win._count.text() == "60 of 60 channels"
         width = win.ribbon._gutter.width()
@@ -347,7 +467,7 @@ def test_search_narrows_the_list_and_the_ribbon_and_counts(qapp):
         assert win._count.text() == "1 of 60 channels"
         _search(qapp, win, "no such channel")
         assert win.ribbon._rows == [] and _list_shown(win) == []
-        assert win._count.text() == "0 of 60 channels"
+        assert win._count.text() == "No match (0 of 60 channels)"
         _search(qapp, win, "")                          # an empty box shows all
         assert win.ribbon._rows == keys and _list_shown(win) == keys
         assert win._count.text() == "60 of 60 channels"
@@ -424,17 +544,97 @@ def test_search_does_not_change_the_projects_curation(qapp, make_window):
 
 
 @pytest.mark.ui
-def test_search_is_remembered_on_this_computer(qapp):
-    from ferrodac.ui._common import app_settings
+def test_a_search_that_matches_nothing_says_so(qapp):
+    """A search with no match leaves the list and the ribbon empty: the count and
+    the ribbon say why (an empty ribbon must not read as "no data")."""
+    win, keys, _names, _r = _open(qapp, 60)
+    try:
+        r = win.ribbon
+        assert r.hint() == ""
+        _search(qapp, win, "xyzzy")
+        assert r._rows == [] and _list_shown(win) == []
+        assert win._count.text() == "No match (0 of 60 channels)"
+        assert "xyzzy" in r.hint() and "60" in r.hint()
+        _search(qapp, win, "tpg")
+        assert r.hint() == "" and win._count.text() == "12 of 60 channels"
+        _search(qapp, win, "xyzzy")
+        _search(qapp, win, "")
+        assert r.hint() == "" and r._rows == keys
+    finally:
+        win.close()
+
+
+@pytest.mark.ui
+def test_default_ticks_land_on_channels_the_search_shows(qapp):
+    """No saved tick applies (e.g. ticks saved in another project) and a search is
+    already typed when the store's catalog lands: the default three ticks go to
+    rows the list shows, never to channels hidden from the list and the ribbon,
+    and to none when nothing matches."""
     win, keys, _names, _r = _open(qapp, 20)
+    try:
+        _untick_all(win)
+        assert not win._charts
+        win._saved_checks = {"other/x"}                  # another project's ticks
+        _search(qapp, win, "motor")
+        win._restore_checks()
+        shown = _list_shown(win)
+        assert len(shown) == 4
+        assert _list_ticked(win) == shown[:3]            # used to tick hidden rows
+        assert set(win._charts) == set(shown[:3])
+        _untick_all(win)
+        _search(qapp, win, "no such channel")
+        win._restore_checks()
+        assert _list_ticked(win) == [] and not win._charts
+    finally:
+        win.close()
+
+
+@pytest.mark.ui
+def test_the_search_starts_empty_each_time(qapp):
+    """The search is not kept between openings: a leftover search would quietly
+    hide channels in another project, or from the next person at a shared lab
+    PC. A "search" an earlier build saved is ignored and not written again."""
+    from ferrodac.ui._common import app_settings
+    app_settings().setValue("timeline/state", json.dumps(
+        {"checked": [], "speed": 30.0, "search": "lsa"}))
+    win, keys, _names, _r = _open(qapp, 20)
+    assert win._search.text() == "" and win.ribbon._rows == keys
     _search(qapp, win, "lsa")
     win.close()
     saved = json.loads(app_settings().value("timeline/state", ""))
-    assert saved["search"] == "lsa" and "checked" in saved
+    assert "search" not in saved and "checked" in saved
     win, keys, _names, _r = _open(qapp, 20)
     try:
-        assert win._search.text() == "lsa"
-        assert win.ribbon._rows == [k for k in keys if k.startswith("lsa31-24281/")]
-        assert win._count.text() == "4 of 20 channels"
+        assert win._search.text() == ""
+        assert win.ribbon._rows == keys and _list_shown(win) == keys
+        assert win._count.text() == "20 of 20 channels"
+    finally:
+        win.close()
+
+
+@pytest.mark.ui
+def test_names_that_arrive_late_are_searched_and_shown(qapp):
+    """A device's name can land after the window opened (on a later catalog sync,
+    same channels): the list, the ribbon's names, the search and the preview
+    chart's axis follow it."""
+    from ferrodac.ui.timeline import TimelineWindow
+    keys, names, cover = _channels(10)
+    live: dict = {}
+    win = TimelineWindow(_Resolver(cover), _Store(keys), TimeContext(),
+                         names={}, sources_fn=lambda: dict(live))
+    win.resize(1100, 720)
+    win.show()
+    _pump(qapp, timeout=0.2)
+    try:
+        _search(qapp, win, "pump stand")
+        assert win.ribbon._rows == []
+        late = {k: names[k].split(" · ")[0] + " · Pump stand" for k in keys[:2]}
+        live.update(late)                                # the names land late
+        win._sync_sources()
+        assert win.ribbon._rows == keys[:2] and _list_shown(win) == keys[:2]
+        assert win._count.text() == "2 of 10 channels"
+        assert win._src_list.item(0).text() == late[keys[0]]
+        assert [t for t, *_ in win.ribbon._labels] == [late[k] for k in keys[:2]]
+        assert win._charts[keys[0]].getAxis("left").labelText == late[keys[0]]
     finally:
         win.close()

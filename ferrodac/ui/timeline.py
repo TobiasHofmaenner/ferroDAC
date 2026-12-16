@@ -71,6 +71,24 @@ def _over_time(plot, scene_pos) -> bool:
     return r.left() <= scene_pos.x() <= r.right()
 
 
+_NAME_SEP = " · "                            # "Pressure CH1 · TPG 256A": channel · device
+
+
+def _fit_name(fm, text: str, width: int) -> str:
+    """`text` cut to `width` px so names that share a long start stay told apart:
+    the device part (after " · ") is cut first; if even the channel part doesn't
+    fit, its middle is cut, so its end (usually the channel number) stays."""
+    if fm.horizontalAdvance(text) <= width:
+        return text
+    chan, sep, dev = text.partition(_NAME_SEP)
+    if sep:
+        room = width - fm.horizontalAdvance(chan + sep)
+        if room >= fm.horizontalAdvance("…"):
+            return chan + sep + fm.elidedText(dev, QtCore.Qt.TextElideMode.ElideRight,
+                                              room)
+    return fm.elidedText(chan, QtCore.Qt.TextElideMode.ElideMiddle, width)
+
+
 class CpuBars(QtWidgets.QWidget):
     """One mini bar per logical core (green/amber/red by load)."""
 
@@ -251,9 +269,10 @@ class _TagMenu(QtCore.QObject):
 class _RowGutter(pg.AxisItem):
     """The ribbon's left label column (request #21): each row's name beside its
     bars, never over them, in the row's colour and cut with "…" to the column's
-    width. Hovering a name shows it in full with its source id; a wheel turn over
-    the names scrolls the rows (over the bars the wheel still zooms time). It is
-    the plot's left axis, so it follows the rows' y range by itself."""
+    width (`_fit_name`: the device part first). Hovering a name shows it in full
+    with its source id; an up/down wheel turn over the names scrolls the rows
+    (over the bars the wheel still zooms time). It is the plot's left axis, so it
+    follows the rows' y range by itself."""
 
     _PAD = 6                                  # px of air left and right of a name
 
@@ -296,7 +315,7 @@ class _RowGutter(pg.AxisItem):
         b, lo, hi = fr
         fm = QtGui.QFontMetrics(self.font())
         w = max(1, int(b.width()) - 2 * self._PAD)
-        return [fm.elidedText(text, QtCore.Qt.TextElideMode.ElideRight, w)
+        return [_fit_name(fm, text, w)
                 for y, text, _c, _t in sorted(self._rows, key=lambda r: -r[0])
                 if lo <= y <= hi]
 
@@ -322,7 +341,7 @@ class _RowGutter(pg.AxisItem):
             p.drawText(QtCore.QRectF(b.left() + self._PAD, py - h, w, 2 * h),
                        int(QtCore.Qt.AlignmentFlag.AlignLeft
                            | QtCore.Qt.AlignmentFlag.AlignVCenter),
-                       fm.elidedText(text, QtCore.Qt.TextElideMode.ElideRight, w))
+                       _fit_name(fm, text, w))
 
     def hoverEvent(self, ev):
         if ev.isExit():
@@ -332,8 +351,9 @@ class _RowGutter(pg.AxisItem):
         self.setToolTip(row[3] if row is not None else "")
 
     def wheelEvent(self, event):
-        if self.on_wheel is None:
-            event.ignore()
+        if (self.on_wheel is None                     # a sideways swipe (tilt wheel,
+                or event.orientation() != QtCore.Qt.Orientation.Vertical):  # touchpad)
+            event.ignore()                            # scrolls no rows
             return
         self.on_wheel(float(event.delta()))
         event.accept()
@@ -348,13 +368,14 @@ class _RowGutter(pg.AxisItem):
 class Ribbon(pg.PlotWidget):
     """Per-source coverage tracks + a draggable window region + playhead.
 
-    Every row keeps a fixed height (`ROW_PX`) however many there are: the y range
+    Every row keeps a fixed height (`row_px`) however many there are: the y range
     is derived from the plot's pixel height, the rows sit at the top, and when they
-    do not fit, `vbar` (a scroll bar the window places beside the ribbon) and the
-    wheel over the names scroll them. The names live in a left column (`_RowGutter`),
-    so they never cover the bars."""
+    do not fit, `vbar` (a scroll bar the window places beside the ribbon, in
+    `scroll_column()`) and the wheel over the names scroll them. The names live in
+    a left column (`_RowGutter`), so they never cover the bars."""
 
-    ROW_PX = 22                    # one row's height in pixels: rows never squeeze
+    ROW_PX = 22                    # a row's least height in px: rows never squeeze
+    _ROW_AIR = 4                   # px a row is taller than a name (larger fonts)
     _GUTTER_MIN, _GUTTER_MAX = 90, 200       # the name column's width bounds (px)
     _WHEEL_ROWS = 3                # rows scrolled per wheel notch over the names
 
@@ -383,15 +404,29 @@ class Ribbon(pg.PlotWidget):
         self.hideButtons()
         self._gutter = gutter
         gutter.on_wheel = self._wheel_rows
+        # one row's height: 22 px, more where a large (accessibility) font would
+        # make neighbouring names touch
+        self.row_px = max(self.ROW_PX, QtGui.QFontMetrics(gutter.font()).height()
+                          + self._ROW_AIR)
         # rows scroll by y range; the window lays this bar out beside the ribbon
         # (a child until then, so showing it never opens a window of its own)
         self.vbar = QtWidgets.QScrollBar(QtCore.Qt.Orientation.Vertical, self)
         self.vbar.setToolTip("Scroll the channel rows (or turn the mouse wheel "
                              "over the channel names)")
-        self.vbar.setSingleStep(self.ROW_PX)
+        self.vbar.setSingleStep(self.row_px)
         self.vbar.hide()
         self.vbar.valueChanged.connect(self._on_vbar)
+        self._vbar_col = None                # its column, once the window asks
         self._scroll_px = 0.0                # how far the rows are scrolled down
+        # a short note over the rows when there are none to show (a search that
+        # matches nothing must not read as "no data"); clicks pass through it
+        self._hint = QtWidgets.QLabel(self)
+        self._hint.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self._hint.setWordWrap(True)
+        self._hint.setStyleSheet(f"color:{_MUTED}; background:transparent;")
+        self._hint.setAttribute(
+            QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self._hint.hide()
         self._names = names or {}
         self._labels = []                    # (text, y, colour, tip) per source row
         self._bars = {}                      # source key -> its ONE BarGraphItem
@@ -439,6 +474,7 @@ class Ribbon(pg.PlotWidget):
         vb.sigXRangeChanged.connect(self._reflow)
         vb.sigYRangeChanged.connect(self._reflow)   # the campaign label pins to the top
         vb.sigResized.connect(self._apply_yrange)   # a taller plot shows more rows
+        vb.sigResized.connect(self._fit_overlays)   # scroll bar + note follow it
         self._reflow()
 
     def _sync_bar_rows(self, rows, cover, items, state, y_of, style) -> None:
@@ -495,7 +531,7 @@ class Ribbon(pg.PlotWidget):
         return float(self.getPlotItem().getViewBox().height())
 
     def _apply_yrange(self, *_) -> None:
-        """Show the rows at `ROW_PX` each, top-aligned, scrolled down by
+        """Show the rows at `row_px` each, top-aligned, scrolled down by
         `_scroll_px`; size the scroll bar (hidden while every row fits). Rows
         occupy [y, y+1): source rows y = n-1 .. 0, camera lanes y = -1, -2, ...
         Before the plot has a height (not laid out yet) every row is shown."""
@@ -506,9 +542,9 @@ class Ribbon(pg.PlotWidget):
             self._scroll_px = overflow = 0.0
             hi, span = top, float(max(1, total))
         else:
-            overflow = max(0.0, total * self.ROW_PX - px)
+            overflow = max(0.0, total * self.row_px - px)
             self._scroll_px = min(max(0.0, self._scroll_px), overflow)
-            hi, span = top - self._scroll_px / self.ROW_PX, px / self.ROW_PX
+            hi, span = top - self._scroll_px / self.row_px, px / self.row_px
         self.setYRange(hi - span, hi, padding=0)
         self._sync_vbar(overflow, px)
 
@@ -521,13 +557,56 @@ class Ribbon(pg.PlotWidget):
         bar.blockSignals(False)
         bar.setVisible(overflow > 0.5)
 
+    def scroll_column(self) -> QtWidgets.QVBoxLayout:
+        """`vbar` in a column for the window to lay out beside the ribbon; its
+        margins keep the bar level with the rows (not the time axis below them)."""
+        if self._vbar_col is None:
+            col = QtWidgets.QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(0)
+            col.addWidget(self.vbar)
+            self._vbar_col = col
+            self._fit_overlays()
+        return self._vbar_col
+
+    def _plot_rect(self) -> QtCore.QRect:
+        """The rows' area (the plot, without the name column and time axis) in
+        this widget's pixels."""
+        pi = self.getPlotItem()
+        if pi is None:                       # torn down
+            return QtCore.QRect()
+        r = pi.getViewBox().sceneBoundingRect()
+        a = self.mapFromScene(r.topLeft())
+        b = self.mapFromScene(r.bottomRight())
+        return QtCore.QRect(a, b - QtCore.QPoint(1, 1))
+
+    def _fit_overlays(self, *_) -> None:
+        """Line the scroll bar's column and the note up with the rows' area."""
+        r = self._plot_rect()
+        if self._vbar_col is not None:
+            top, bottom = max(0, r.top()), max(0, self.height() - r.bottom() - 1)
+            m = self._vbar_col.contentsMargins()
+            if (m.top(), m.bottom()) != (top, bottom):
+                self._vbar_col.setContentsMargins(0, top, 0, bottom)
+        self._hint.setGeometry(r.adjusted(12, 0, -12, 0))
+
+    def set_hint(self, text: str) -> None:
+        """Show `text` over the rows' area ("" hides it)."""
+        self._hint.setText(text)
+        self._hint.setVisible(bool(text))
+        self._fit_overlays()
+
+    def hint(self) -> str:
+        """The note shown over the rows now ("" if none)."""
+        return self._hint.text() if not self._hint.isHidden() else ""
+
     def _on_vbar(self, value) -> None:
         self._scroll_px = float(value)
         self._apply_yrange()
 
     def _wheel_rows(self, delta: float) -> None:
         """A wheel turn over the names: `_WHEEL_ROWS` rows per notch (120)."""
-        self.scroll_by(-delta / 120.0 * self._WHEEL_ROWS * self.ROW_PX)
+        self.scroll_by(-delta / 120.0 * self._WHEEL_ROWS * self.row_px)
 
     def scroll_by(self, px: float) -> None:
         """Scroll the rows down by `px` pixels (up if negative), clamped."""
@@ -1021,7 +1100,10 @@ class TimelineWindow(QtWidgets.QMainWindow):
         if set(keys) != set(self._sources):
             self._rebuild_sources(keys, names)   # refreshes coverage for the rows
         else:
-            self._names = names                  # names may have resolved late
+            if names != self._names:             # names resolved late: the list,
+                self._names = names              # the ribbon and the search follow
+                self._rename_rows()
+                self._apply_search(rebuilt=True)
             if first:                            # the opening re-frame waits for an
                 self._refresh_coverage()         # answer on the complete rows
         if first:
@@ -1061,6 +1143,19 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._apply_search(rebuilt=True)      # the search box narrows list + ribbon
         self._refresh_coverage()
 
+    def _rename_rows(self) -> None:
+        """Give the list rows (and the preview charts' axes) the current names."""
+        self._src_list.blockSignals(True)        # a text change is no (un)tick
+        for i in range(self._src_list.count()):
+            it = self._src_list.item(i)
+            if it is not None:
+                key = str(it.data(QtCore.Qt.ItemDataRole.UserRole))
+                it.setText(str(self._name(key)))
+        self._src_list.blockSignals(False)
+        for key, p in self._charts.items():
+            if getattr(p, "_curve", None) is not None:   # a trace's axis is m/z
+                p.setLabel("left", self._name(key))
+
     # -- the channel search (request #21) ---------------------------------------
     def _search_words(self) -> list:
         return self._search.text().casefold().split()
@@ -1093,7 +1188,16 @@ class TimelineWindow(QtWidgets.QMainWindow):
             if not rebuilt:
                 self.ribbon.scroll_to_top()
         m = len(self._sources)
-        self._count.setText(f"{len(shown)} of {m} channel{'' if m == 1 else 's'}")
+        count = f"{len(shown)} of {m} channel{'' if m == 1 else 's'}"
+        text = self._search.text().strip()
+        if not shown and m and text:             # say why the list + ribbon are empty
+            every = f"all {m} channels" if m > 1 else "the channel"
+            self._count.setText(f"No match ({count})")
+            self.ribbon.set_hint(f"No channel matches “{text}”. Clear the search "
+                                 f"box to show {every}.")
+        else:
+            self._count.setText(count)
+            self.ribbon.set_hint("")
 
     # -- layout --
     def _build_ui(self):
@@ -1119,7 +1223,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         head.addWidget(self._all_chk)
         lv.addLayout(head)
         self._search = QtWidgets.QLineEdit()
-        self._search.setPlaceholderText("Search channels")
+        self._search.setPlaceholderText("Search: name, device, ID")   # fits the box
         self._search.setClearButtonEnabled(True)
         self._search.setToolTip(
             "Show only the channels whose name, device or ID contains every word "
@@ -1138,6 +1242,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         sbox.setSpacing(2)
         sbox.addWidget(self._search)
         self._count = QtWidgets.QLabel("")
+        self._count.setWordWrap(True)
         self._count.setStyleSheet(f"color:{_MUTED}; font-size:11px;")
         self._count.setToolTip("Channels shown in the list and on the ribbon, of "
                                "those this project shows (tick All for every "
@@ -1177,7 +1282,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         rp.setContentsMargins(0, 0, 0, 0)
         rp.setSpacing(0)
         rp.addWidget(self.ribbon, 1)
-        rp.addWidget(self.ribbon.vbar)
+        rp.addLayout(self.ribbon.scroll_column())   # level with the rows
         self._ribbon_tag_menu = _TagMenu(self.ribbon, self)
         self.ribbon.getPlotItem().getViewBox().sigRangeChangedManually.connect(
             self._note_manual_range)                         # mouse pan/zoom
@@ -1198,7 +1303,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         vsplit.addWidget(ribbon_pane)
         # the ribbon opens tall enough for its rows (fixed pitch), within bounds
         rows = len(self._sources) + len(self._video_cover)
-        rib = int(min(300, max(150, rows * Ribbon.ROW_PX + 40)))
+        rib = int(min(300, max(150, rows * self.ribbon.row_px + 40)))
         vsplit.setSizes([570 - rib, 200, rib] if self.video_preview is not None
                         else [630 - rib, rib])
         rv.addWidget(vsplit, 1)
@@ -1527,11 +1632,13 @@ class TimelineWindow(QtWidgets.QMainWindow):
 
     # -- persistence (reopen as left) ----------------------------------------
     def _restore_state(self) -> None:
-        """Reopen the Timeline the way it was left — the playback speed and the
-        channel search now, and which sources are shown once the store's catalog
-        is listed (_restore_checks: a saved source may exist only in the store).
-        (The data window, slide/grow and head live on the shared TimeContext, so
-        they already persist across open/close.)"""
+        """Reopen the Timeline the way it was left — the playback speed now, and
+        which sources are shown once the store's catalog is listed
+        (_restore_checks: a saved source may exist only in the store). (The data
+        window, slide/grow and head live on the shared TimeContext, so they
+        already persist across open/close.) The channel search starts empty every
+        time: a leftover one would quietly hide channels in another project or
+        from the next person at a shared lab PC."""
         import json
         raw = app_settings().value("timeline/state", "")
         st = {}
@@ -1544,15 +1651,11 @@ class TimelineWindow(QtWidgets.QMainWindow):
         sp = st.get("speed")
         if sp and self._speed.findText(f"{int(sp)}×") >= 0:
             self._speed.setCurrentText(f"{int(sp)}×")    # fires → sets tc.speed
-        text = st.get("search")
-        if isinstance(text, str) and text:               # this machine's last search
-            self._search.setText(text)
-            self._search_timer.stop()
-            self._apply_search()
 
     def _restore_checks(self) -> None:
-        """Check the saved sources, else the first three — once, on the first
-        store listing (every row is known by then)."""
+        """Check the saved sources, else the first three the list shows (a search
+        typed before the catalog landed may hide rows; none if it hides all) —
+        once, on the first store listing (every row is known by then)."""
         restored = 0
         for i in range(self._src_list.count()):
             it = self._src_list.item(i)
@@ -1562,8 +1665,11 @@ class TimelineWindow(QtWidgets.QMainWindow):
                 it.setCheckState(QtCore.Qt.Checked)      # fires _toggle → builds chart
                 restored += 1
         if restored == 0:                                # nothing saved/present → defaults
-            for i in range(min(3, self._src_list.count())):
-                self._src_list.item(i).setCheckState(QtCore.Qt.Checked)
+            shown = [it for i in range(self._src_list.count())
+                     if (it := self._src_list.item(i)) is not None
+                     and not it.isHidden()]
+            for it in shown[:3]:                         # never a chart for a hidden row
+                it.setCheckState(QtCore.Qt.Checked)
 
     def _save_state(self) -> None:
         import json
@@ -1574,8 +1680,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
             checked += [k for k in sorted(self._saved_checks)   # keep the saved set
                         if k not in checked]
         app_settings().setValue(
-            "timeline/state", json.dumps({"checked": checked, "speed": self.tc.speed,
-                                          "search": self._search.text()}))
+            "timeline/state", json.dumps({"checked": checked, "speed": self.tc.speed}))
 
     def set_pin_handler(self, fn) -> None:
         """Install `fn(t0,t1)` — pin the current window's hub data into the durable
