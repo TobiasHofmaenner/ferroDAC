@@ -412,7 +412,7 @@ class HubReadTier:
             else:
                 threading.Thread(target=work, name="hub-cov-refresh",
                                  daemon=True).start()
-        except Exception:                            # noqa: BLE001 — pool shut down
+        except Exception:  # noqa: BLE001  # silent-ok: the read pool is shut down (app closing)
             with self._cov_lock:
                 self._cov_inflight.discard(series)
                 if probe:
@@ -657,8 +657,8 @@ class HubReadTier:
         if cb is not None:
             try:
                 cb(srcs)
-            except Exception:                        # noqa: BLE001 — an observer
-                log.debug("on_catalog failed", exc_info=True)
+            except Exception:                        # noqa: BLE001 — an observer's bug
+                report(log, "hub catalog observer")
 
     def _catalog_due(self, now: float, miss: bool) -> bool:
         """Is a ListSources due (caller holds _cov_lock)? Never while one is in
@@ -710,7 +710,7 @@ class HubReadTier:
             else:
                 threading.Thread(target=self._catalog_run, args=(ev, asked),
                                  name="hub-catalog", daemon=True).start()
-        except Exception:                            # noqa: BLE001 — pool shut down
+        except Exception:  # noqa: BLE001  # silent-ok: the read pool is shut down (app closing)
             with self._cov_lock:
                 if self._cat_busy is ev:
                     self._cat_busy = None

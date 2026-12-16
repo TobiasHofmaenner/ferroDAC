@@ -39,6 +39,7 @@ from collections.abc import Callable, Iterable
 
 import numpy as np
 
+from ..core.errors import report
 from ..core.periodic import PeriodicWorker
 from .intervals import intersect as _intersect
 from .intervals import merge as _merge
@@ -362,8 +363,8 @@ class PlaybackPrefetcher:
         try:
             if pending is not None and pending(src):
                 return None
-        except Exception:                             # noqa: BLE001 — no evidence: the dtype
-            log.debug("prefetch: dtype_pending(%s) failed", src, exc_info=True)
+        except Exception:                             # noqa: BLE001 — a bug: use the dtype
+            report(log, "prefetch dtype_pending", key=str(src))
         return dt
 
     # -- Phase 3: pin a window into the DURABLE store ------------------------
@@ -394,7 +395,7 @@ class PlaybackPrefetcher:
             try:
                 if any(pending(s) for s in srcs):
                     settle()
-            except Exception:                         # noqa: BLE001 — the sources stay pending
+            except Exception:  # noqa: BLE001  # silent-ok: they stay pending; the pin leaves them out and says so
                 log.debug("pin: the hub catalog could not be settled", exc_info=True)
         self._pin_seq += 1
         # UNIQUE per pin: appends within one epoch stay monotonic, and a re-pin never

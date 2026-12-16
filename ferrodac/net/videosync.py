@@ -164,7 +164,7 @@ class VideoSyncRunner:
         if ch is not None:
             try:
                 ch.close()
-            except Exception:                            # noqa: BLE001 — best-effort
+            except Exception:  # noqa: BLE001  # silent-ok: a best-effort cancel; _close follows
                 log.debug("video sync channel close failed", exc_info=True)
         self._worker.stop(timeout=2.0)
 
@@ -206,7 +206,7 @@ class VideoSyncRunner:
         if ch is not None:
             try:
                 ch.close()                               # stop() may have closed it
-            except Exception:                            # noqa: BLE001 — best-effort
+            except Exception:  # noqa: BLE001  # silent-ok: stop() may have closed it already
                 log.debug("video sync channel close failed", exc_info=True)
         self._engine = None
         log.info("video sync stopped")
