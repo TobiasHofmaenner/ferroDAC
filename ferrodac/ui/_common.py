@@ -92,3 +92,33 @@ def clock_text(t: float, ref: "float | None" = None) -> str:
     if lt[0] == now[0]:
         return time.strftime("%d.%m. %H:%M:%S", lt)
     return time.strftime("%Y-%m-%d %H:%M:%S", lt)
+
+
+# -- *Add recording at <time>…* (user request #17): one wording for every view --
+_RECORD_TIP = ("A recording can only cover time that has already passed.\n"
+               "To record from now on, use ● Record.")
+
+
+def recording_refusal(t: float, reason: str) -> str:
+    """Why no recording is made at ``t`` (``core.recording.past_span``'s reason),
+    as one sentence for the status bar."""
+    return (f"No recording added at {clock_text(t)}: that moment is {reason}. "
+            "A recording added afterwards covers time that has already passed; "
+            "to record from now on, use ● Record.")
+
+
+def recording_entry(t: float, visible, now: "float | None" = None) -> tuple:
+    """``(text, enabled, tooltip)`` of the *Add recording at <time>…* entry a view's
+    right-click menu shows for the moment ``t`` when the view shows ``visible``
+    seconds of time: disabled, with the reason in its text, where
+    ``core.recording.past_span`` offers no recording (the moment is now or later)."""
+    from ..core.recording import PAST_SPAN_SHARE, past_span
+    when = clock_text(t)
+    _t0, _t1, why = past_span(t, visible, time.time() if now is None else now)
+    if why:
+        return f"Add recording at {when}: {why}", False, _RECORD_TIP
+    share = f"{PAST_SPAN_SHARE:.0%}"
+    return (f"Add recording at {when}…", True,
+            f"A recording from this moment over {share} of the visible time (never "
+            "past now),\nkept and exported like one made with ● Record and ■ Stop.\n"
+            "The dialog shows its start and end, and you can change them.")

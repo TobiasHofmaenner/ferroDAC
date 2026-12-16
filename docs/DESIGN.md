@@ -2075,6 +2075,27 @@ runner, context); the app adapts it through an injected services object.
   ribbon and previews (ViewBox menu off) offer the same entry on a right-click,
   and an event card's menu offers it at that event's time (the dock's background:
   a tag stamped now).
+  Since 2026-12-16 (user request #17) each of those menus offers **Add recording
+  at <time>…** right after it (`Dashboard.set_recording_handler`,
+  `on_add_recording(t, visible)`): a recording made afterwards over time that has
+  already passed. It starts at the clicked time and ends a tenth of the time span
+  the view shows along its time axis later (an event card: the time context's
+  window), clamped to now (`core.recording.past_span`). At a moment that is now or
+  later, or so close to now that less than 1 % of the visible time is left, the
+  entry is disabled and names the reason; the app re-checks on click and says so in
+  the status bar. The dialog is the tag dialog in recording mode (`_MarkerDialog(t,
+  t_end)`): the type fixed to recording, editable Start and End, OK refused for an
+  end that is not after the start or lies in the future. OK makes the same closed
+  REC marker ● Record / ■ Stop leave (`RecordingController.add_closed`: filed
+  under the active project, stamped with the sample at its start, published once),
+  then finalises it like a Stop: the run bundle export (into a folder of its own:
+  `run_<start>_2`… when two recordings start in the same second) and the camera
+  clips, where ambient video of that span exists. The export no longer replaces a
+  comment the user wrote with "N sources". The tag dialog in turn refuses a typed
+  `recording` or `media` type: it used to make an OPEN recording (no end), which
+  the next start closed at the last stored sample. The control surface has
+  `record.add {t0, t1, label?, comment?}` for the same, and `tag.add` refuses kind
+  `recording` without `t_end`.
 - The navigator shows a *Procedures* section under the active project; opening a
   procedure uses the editor command, else a plain text editor (Notepad on Windows,
   `$VISUAL`/`$EDITOR`/`xdg-open`), else reveals its folder — a `.py` is never handed

@@ -118,6 +118,12 @@ timeline on its data, however long ago that was.
   waterfall or the Timeline ▸ **Add tag at …** places the same note at the time
   under the cursor, so a moment you spot on the curve afterwards can still be
   tagged where it happened; on an event card it offers that event's time.
+- **Add recording at …**, right below it in the same menus, adds a recording
+  afterwards. It starts at that moment and ends a tenth of the time the view
+  shows later, but never later than now; the dialog shows Start and End, and
+  you can change both. The recording is kept, exported to the project's reports
+  and shared like one made with **● Record**. A moment that is now or later
+  cannot start one: the entry says so; use **● Record** to record from now on.
 - A tag's label is written along its line: top-down beside a chart's vertical
   line, level beside a waterfall's horizontal one. Where tags sit too close
   together for each label to be read, only the newest one's shows, followed by

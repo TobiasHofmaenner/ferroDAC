@@ -17,7 +17,7 @@ import numpy as np
 import pyqtgraph as pg
 from qtpy import QtCore, QtGui, QtWidgets
 
-from ._common import app_settings, clock_text, color_for
+from ._common import app_settings, clock_text, color_for, recording_entry
 
 _BG = "#161620"
 _PANEL = "#1e1e2a"
@@ -197,11 +197,13 @@ class DateJumpDialog(QtWidgets.QDialog):
 
 
 class _TagMenu(QtCore.QObject):
-    """*Add tag at <time>…* on a right-click over a Timeline plot (the ribbon, a
-    preview): their ViewBox menus are off, so the click is taken from the scene
-    and a one-entry menu is shown for the x under the cursor. The entry calls
-    ``owner.on_add_tag(t)`` — the app's tag dialog — and nothing is shown until
-    the app wires it (the window is also built in tests without an app)."""
+    """*Add tag at <time>…* and *Add recording at <time>…* on a right-click over a
+    Timeline plot (the ribbon, a preview): their ViewBox menus are off, so the
+    click is taken from the scene and a small menu is shown for the x under the
+    cursor. The entries call ``owner.on_add_tag(t)`` — the app's tag dialog — and
+    ``owner.on_add_recording(t, visible)`` — its recording dialog, ``visible`` the
+    time span this plot shows; each is left out until the app wires it (the window
+    is also built in tests without an app)."""
 
     def __init__(self, plot, owner):
         super().__init__(plot)
@@ -212,16 +214,36 @@ class _TagMenu(QtCore.QObject):
     def time_at(self, scene_pos) -> float:
         return float(self.plot.getPlotItem().getViewBox().mapSceneToView(scene_pos).x())
 
+    def visible(self) -> "float | None":
+        """The time span the plot shows (None without one)."""
+        try:
+            lo, hi = self.plot.getPlotItem().getViewBox().viewRange()[0]
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return None
+        span = float(hi) - float(lo)
+        return span if span > 0 else None
+
     def menu(self, t: float):
         """The menu for data time ``t`` (None while unwired)."""
         cb = getattr(self.owner, "on_add_tag", None)
-        if cb is None:
+        rec_cb = getattr(self.owner, "on_add_recording", None)
+        if cb is None and rec_cb is None:
             return None
         menu = QtWidgets.QMenu(self.plot)
         menu.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
-        act = menu.addAction(f"Add tag at {clock_text(t)}…")
-        if act is not None:
-            act.triggered.connect(lambda _=False: cb(float(t)))
+        menu.setToolTipsVisible(True)
+        if cb is not None:
+            act = menu.addAction(f"Add tag at {clock_text(t)}…")
+            if act is not None:
+                act.triggered.connect(lambda _=False: cb(float(t)))
+        if rec_cb is not None:
+            visible = self.visible()
+            text, enabled, tip = recording_entry(float(t), visible)
+            rec = menu.addAction(text)
+            if rec is not None:
+                rec.setEnabled(enabled)
+                rec.setToolTip(tip)
+                rec.triggered.connect(lambda _=False: rec_cb(float(t), visible))
         return menu
 
     def _click(self, ev):
@@ -617,6 +639,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self.speed = 30.0
         self._charts: dict = {}
         self.on_add_tag: "Callable[[float], object] | None" = None   # set by the app
+        self.on_add_recording: "Callable[[float, float | None], object] | None" = None
         self._tag_menus: list = []           # one _TagMenu per preview plot
         self._syncing = False                           # guard tc⇄ribbon feedback
 

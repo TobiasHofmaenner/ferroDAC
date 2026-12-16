@@ -42,7 +42,7 @@ from ..core.projects import ProjectManager, canonical_layout
 from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
-from ._common import app_settings, color_for, fmt
+from ._common import app_settings, color_for, fmt, recording_refusal
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
@@ -321,6 +321,7 @@ class MainWindow(QMainWindow):
         self.dashboard.set_media_provider(self._resolve_media)   # photo tile (§9)
         self.dashboard.set_snapshot_handler(lambda key: self._snap([key]))
         self.dashboard.set_tag_handler(self._add_tag_at)     # chart menu: Add tag at …
+        self.dashboard.set_recording_handler(self._add_recording_at)  # … Add recording at …
         # §9.3 ambient video: a segment store next to store.zarr + a rotation
         # service gated by each camera's mode + record state + a disk floor.
         try:
@@ -503,6 +504,8 @@ class MainWindow(QMainWindow):
             projects_provider=lambda: [(p.id, p.name)
                                        for p in self._project_mgr.projects()]
             if getattr(self, "_project_mgr", None) else [])
+        self.events_panel.on_add_recording = self._add_recording_at   # card ▸ Add recording
+        self.events_panel.visible_span = self._charts_visible_span
         self.events_dock = QDockWidget("Events", self)
         self.events_dock.setObjectName("EventsDock")
         self.events_dock.setWidget(self.events_panel)
@@ -787,6 +790,7 @@ class MainWindow(QMainWindow):
                                  video_store=self._video_store)
             win.destroyed.connect(lambda: setattr(self, "_timeline_win", None))
             win.on_add_tag = self._add_tag_at          # right-click ▸ Add tag at …
+            win.on_add_recording = self._add_recording_at   # … ▸ Add recording at …
             self._timeline_win = win
         # scrub-to-preview backfill: a hub-only instant pulls its segment (§9.3 ph3)
         self._timeline_win.set_video_backfill(self.hub.video_backfill)
@@ -1421,6 +1425,64 @@ class MainWindow(QMainWindow):
                                        kind=f["kind"], severity=f["severity"],
                                        color=f["color"])
             self.events_dock.raise_()
+
+    def _charts_visible_span(self) -> "float | None":
+        """The time span the charts show (the time context's window), for a view
+        without a time axis of its own (an event card's *Add recording at …*)."""
+        tc = self.time_context
+        return float(tc.window_width) if tc is not None else None
+
+    def _add_recording_at(self, t, visible=None):
+        """The right-click *Add recording at …* of a chart, a waterfall, the
+        Timeline or an event card (user request #17): the recording dialog for a
+        span that starts at ``t`` and ends a tenth of ``visible`` (the view's time
+        span, seconds; None: the charts') later, never past now
+        (``core.recording.past_span``). At a moment that is now or later the status
+        bar says why and no dialog opens. OK makes an ordinary recording
+        (``_place_recording``). Returns its marker id, or None."""
+        from ..core.recording import past_span
+        if visible is None:
+            visible = self._charts_visible_span()
+        t0, t1, why = past_span(float(t), visible, time.time())
+        if why:
+            self.statusBar().showMessage(recording_refusal(t0, why), 10000)
+            return None
+        dlg = _MarkerDialog(parent=self, t=t0, t_end=t1)
+        if not dlg.exec():
+            return None
+        f = dlg.fields()
+        try:
+            mid = self._place_recording(f["t"], f["t_end"], label=f["label"],
+                                        comment=f["comment"], severity=f["severity"],
+                                        color=f["color"])
+        except ValueError as exc:                    # the end passed "now" meanwhile
+            self.statusBar().showMessage(f"No recording added: {exc}.", 10000)
+            return None
+        self.events_dock.raise_()
+        return mid
+
+    def _place_recording(self, t0, t1, *, label="", comment="", severity="info",
+                         color=None) -> str:
+        """An ordinary recording over ``[t0, t1]``, time that has already passed:
+        the closed REC marker ● Record and ■ Stop leave behind, filed under the
+        active project, stamped with the sample and published to the hub like
+        theirs (``RecordingController.add_closed``), exported as a run bundle into
+        the project's reports, and its cameras' ambient video cut into clips —
+        what a Stop does. Raises ``ValueError`` unless ``t0 < t1 <= now``."""
+        mid = self._recording.add_closed(t0, t1, label=label, comment=comment,
+                                         severity=severity, color=color)
+        if self._video_store is not None:
+            # the same grace as after a Stop (an end at "now" may still be in the
+            # ambient segment being written), on a timer the window owns
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+
+            def clips(mid=mid, a=float(t0), b=float(t1)):
+                timer.deleteLater()
+                self._materialize_clips(mid, a, b)
+            timer.timeout.connect(clips)
+            timer.start(3000)
+        return mid
 
     # -- media (DESIGN §9: snapshots) ------------------------------------------
     def _media_service(self):
