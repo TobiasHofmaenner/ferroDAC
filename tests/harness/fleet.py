@@ -68,7 +68,11 @@ def _env_key(version: str) -> str:
 
 
 def _git(*args, cwd=ROOT, **kw):
-    return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, **kw)
+    """``git args`` in this checkout; no git at all reads as a failed command."""
+    try:
+        return subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, **kw)
+    except OSError as exc:
+        return subprocess.CompletedProcess(["git", *args], 127, b"", str(exc).encode())
 
 
 def source(version: str, cache: "str | os.PathLike | None" = None) -> Path:

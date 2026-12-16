@@ -188,8 +188,9 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
     shows); with a key, A's content write puts the key back into the file, the
     record and the repository, with Legacy blobs that hold that arrangement, and
     without one A never writes a key; every content edit reaches the other bench;
-    A shows a notice only after B changed content, and no arrangement news line;
-    a bench keeps a copy aside only by 1.4.2's content rule (``_Copies``)."""
+    each bench publishes once per content edit and never otherwise; A shows a
+    notice only after B changed content, and no arrangement news line; a bench
+    keeps a copy aside only by 1.4.2's content rule (``_Copies``)."""
     _need(fleet_cache, "1.4.2")
     world.seed({"Main": SEED})
     if upgraded:                                     # A ran 1.4.2 first, arranged
@@ -234,6 +235,7 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
 
     for i in range(1, 11):
         b_edits = i in (2, 5, 9)
+        sent = {n: len(world.hub.published(n)) for n in ("A", "B")}
         # -- B (1.4.2): takes A's changes in, reopens, writes its own arrangement
         b.deliver()
         b.sync()
@@ -295,6 +297,10 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
         else:
             assert _key_of(on_disk) is None and _key_of(rec) is None, i
         assert {p["id"]: p["title"] for p in rec["layout"]["panels"]} == titles, i
+        # one publish per content edit, on both sides: no restore, reopen, restart,
+        # sync or arrangement write publishes (#20's guard, §8.5.4's restore)
+        assert len(world.hub.published("A")) - sent["A"] == 1, i
+        assert len(world.hub.published("B")) - sent["B"] == (1 if b_edits else 0), i
 
     b.deliver()
     b.sync()
