@@ -1246,9 +1246,10 @@ stay as they are).
 
 *Designed 2026-12-16 from the user's decisions of that day, and revised the same day
 after three reviews (data safety, user goals, feasibility), each with offscreen
-probes. PRs 14a (the arrangement engine) and 14b (the shared arrangement) are built;
-what they do differently from the text below is in §8.5.14 and §8.5.15. 14c-d and
-15 are not built yet. For the panel arrangement
+probes. PRs 14a (the arrangement engine), 14b (the shared arrangement) and 14c (the
+chip and the three actions) are built; what they do differently from the text below
+is in §8.5.14, §8.5.15 and §8.5.16. 14d and 15 are not built yet. For the panel
+arrangement
 it replaces the foundation design's
 "shared, advisory, the newer side wins silently, still Qt's blob" (§23.4 and
 Q-F2(a) on branch `docs/foundation-design`), and in the release plan it replaces
@@ -3065,6 +3066,138 @@ differs from the text above, and why:
 - **Not in 14b:** the chip, Share and its retry, Save arrangement as new layout,
   Reset, Undo reset and Back to my arrangement, the window title and the `layout.*`
   verbs (14c); `panel_order` and view state (15).
+
+#### 8.5.16 As built: PR 14c (the chip and the three actions)
+
+14c adds the chip, the three actions with Undo reset and Back to my arrangement, the
+layout in the window title and the four `layout.*` verbs. It changes no file format,
+no content comparison and nothing the hub imports. What it built, where it differs
+from the text above, and why:
+
+- **Modules.** `ui/arrangement_actions.py` (`ArrangementActions`: the chip's state,
+  the menus, Share with its question and retry, Save arrangement as new layout,
+  Reset, Show the shared arrangement now, Undo reset / Back to my arrangement, and
+  the local API's `describe`; a refusal is `Refused`, whose text is the status
+  line, the disabled entry's tooltip and the API's error) and
+  `ui/arrangement_chip.py` (`ArrangementChip`, `SaveArrangementDialog` and every
+  text that says whom an action reaches). `core/arrangement.py` gains
+  `share_write`, `newer_key`, `stamp_parts` and `ArrangementStore.drop_before`.
+  The app wires them: the chip beside the sync and tag-lock chips, View ▸
+  Arrangement after Edit layout, an Arrangement submenu at the end of the open
+  layout's context menu in the Workspace navigator (not in its button bar), the
+  arrivals (`_on_hub_projects_changed`, `_on_project_synced`) and the gestures
+  (`_schedule_arrangement_save`).
+- **The chip's state is computed, not read from the store.** It compares the
+  arrangement on screen (`Arranger.tree()`) with the shared one this machine has
+  pinned, by §8.5.6's `diff` after fitting, exactly as `_record_on_screen` decides
+  `local` at each `working.json` write. The store's `local` is written up to 1.5 s
+  after a gesture (the debounce), so reading it would light the chip late. "A newer
+  shared arrangement arrived" is `newer_key`: the bound file holds a valid format-1
+  key ordered after the pinned one (`order`: stamp, bench, signature), so a file
+  whose key an older bench dropped, or a restored older copy, lights nothing. The
+  chip is refreshed on the turn after every open (`_arrange_open`) and every change
+  of the bound layout (`_active_layout_path` is a property now), at each gesture,
+  at each arrival, and after each action.
+- **The menus.** View ▸ Arrangement always lists four entries: Share arrangement,
+  Save arrangement as new layout…, Reset to the shared arrangement (labelled Show
+  the shared arrangement now in the chip's third state, where it does that), and
+  Undo reset or Back to my arrangement (by `before`'s `why`; with nothing kept it
+  reads Back to my arrangement, disabled). A disabled entry's tooltip says why:
+  no layout of the project open; a solo project; a hub dashboard that did not load
+  the bound file (`_loaded_from`); nothing of this bench's to share (the screen
+  shows a shared arrangement from a key, or, in the third state, a newer one is
+  waiting); already the shared arrangement; nothing kept to bring back. Share is
+  enabled with Q-A9's tooltip while the shared arrangement is not from a key. The
+  chip's menu offers Share, Save as and Reset in its first two states, and only
+  Show the shared arrangement now in the third. The navigator's submenu has View ▸
+  Arrangement's entries. Save arrangement as new layout stays available in a solo
+  project (its tooltip and dialog then say that "“Main” stays as it is"); Share and
+  Reset are disabled there.
+- **Share** is refused (with the reason) with no layout of the project open, in a
+  solo project, for a hub dashboard that did not load the bound file, when the file
+  is missing, cannot be read or is not a layout file, and while an open is still
+  arranging the dashboard. Its questions are §8.5.6's, with the buttons in the order
+  [Show theirs] [Replace] [Cancel] (Cancel is the default). It waits for a running
+  sync like every layout write, and runs only while the same layout is still open
+  then. The writer (`share_write`) writes a group's live blob only into a group
+  entry that has a `state` object: adding a `state` to an entry without one would
+  change `canonical_layout`, so such a group keeps no Legacy blob until its next
+  content write. The store pins the key with its blobs and clears `local`; `before`
+  stays. When the publish raises (`bump_hub`: a locked `project.json`), the key is
+  in the file, the status line says it goes out with the layout's next change (the
+  next content publish carries it), and no retry is armed. The commit's status
+  line repeats the reach text instead of "✔ Layout arrangement: Main"
+  (`_commit_project(say=…)`).
+- **The retry** watches the records of that project for 10 minutes (hub projects
+  only) and runs at the first one that leaves the layout file without this Share
+  (no key, or a key ordered before it): the Share's key and blobs are written into
+  the file as it is then (the colleague's content kept) and published, once. A
+  record that still carries the Share does not end the watch (the spec said "the
+  next record"; a record of the same project that touches another layout would
+  otherwise end it); a file of a later format or an invalid key, a deleted layout,
+  or the 10 minutes end it. Never more than once.
+- **Save arrangement as new layout.** A layout's name is its file's stem, and
+  `Project.layout_path` turns every character other than letters, digits, "." and
+  "-" into "_", so the spec's default "Main (LABOR-1)" would be saved as
+  "Main__LABOR-1". The default is "<layout>_<bench>" instead ("Main_LABOR-1"),
+  made unique, and the dialog names the layout as it will be saved (with a line
+  saying so when the typed name is changed). The rest is as specified: content
+  first, the new file through `_write_session` (the shared form with `"devices":
+  []` in a project with colleagues; a solo project's has this bench's session, as
+  File ▸ Add Layout writes it), bound, `working.json` written at once, published,
+  committed "Layout: <new> (arrangement of <old>)", and only then the original's
+  `local` cleared. It waits for a running sync too.
+- **Reset** reads the file's key as an open does (`effective_shared`, without
+  `not_after`), pins it, keeps this bench's arrangement as `before` (`why: reset`)
+  when it differs from the shared one, applies it, and writes the store and
+  `working.json`. **Show the shared arrangement now** is the same in the third
+  state, where nothing of this bench's is on screen: `before` is left alone, except
+  that a Share replacing this bench's own upgrade arrangement (`own`) keeps it as
+  `before` (`why: replaced`), as an open does. **Undo reset** and **Back to my
+  arrangement** apply `before`, make it `local` made against the shared one shown
+  now (`local_base`, so only a later Share replaces it at an open), and drop
+  `before`. In a solo project Back to my arrangement applies `before` and the
+  autosave writes it into the layout (Q-A6).
+- **`before` until the next gesture** (§8.5.4): a gesture that changes the
+  arrangement (§8.5.6's `diff` against the arrangement before it) drops `before`;
+  a tab switch does not (switching tabs is this bench's, Q-A4), so one click on a
+  tab does not lose an arrangement kept to bring back.
+- **The first time** is once per machine (QSettings `arrangement/first_change_said`),
+  at the first gesture that lights the chip. **The full-screen pill**
+  (`_show_fs_note`, the refusal pill's widget in the chip's blue) shows for 4 s at
+  each gesture that lights the chip while full screen is on. **An arrival** is said
+  once per project, layout and stamp in a session.
+- **Q-A1's status line** at an open now ends "Yours is kept: View ▸ Arrangement ▸
+  Back to my arrangement.", also for the first Share after the upgrade (14b said
+  "Yours is kept on this bench.").
+- **The window title** is "ferroDAC — <project> — <layout>" (then the campaign
+  span), the layout being the bound file's stem, also for a file outside
+  `layouts/` that a solo project autosaves into.
+- **The local API.** `layout.arrangement` (read) returns `layout`, `colleagues`,
+  `shared`, `shown`, `differs`, `shared_by`, `shared_at`, `state`, `newer`
+  ({shared_by, shared_at} or null) and `before` (the kept arrangement's `why`).
+  `layout.share_arrangement {replace?}`: where the menu asks, the verb is refused
+  with the question's text unless `replace` is true ("Show theirs" is
+  `layout.reset_arrangement`). `layout.save_arrangement_as {name?}`: the name is
+  optional (the default above) and an existing one is refused.
+  `layout.reset_arrangement` is Reset, or Show the shared arrangement now in the
+  third state. The three commands keep the default `control` scope and are not
+  `destructive`; Undo reset and Back to my arrangement have no verb (the spec names
+  four).
+- **Tests.** `tests/test_arrangement_chip.py` (the chip's three states and their
+  tooltips through real drags and arrivals; a drag out and back; a solo project;
+  View ▸ Arrangement and the navigator's submenu; Q-A9; Share's file diff, one
+  publish and one commit, its four refusals, a colleague's newer content, both
+  questions, the wait for a sync, the retry once and never twice, a publish that
+  fails; Q-A1 with Back to my arrangement across a restart; Reset and Undo reset
+  across a restart and with Edit layout on; `before` and a tab click; Save
+  arrangement as new layout, its refusals, a failed write and its dialog; the
+  full-screen pill and the one-time line; the window title; the four verbs) and
+  Qt-free cases in `tests/test_arrangement_model.py` (`share_write`, `newer_key`,
+  `drop_before`, `stamp_parts`). Changed on purpose:
+  `test_hub_layout_republish.py::test_an_arrangement_change_stays_on_this_bench_without_a_write_or_a_republish`
+  asserts the chip is lit (§8.5.11), and the first-Share-after-the-upgrade test of
+  `test_arrangement_shared.py` the new status line.
 
 ---
 

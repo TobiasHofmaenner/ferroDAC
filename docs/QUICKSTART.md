@@ -95,10 +95,41 @@ looks the same on every screen size. A computer that opens a layout for the firs
 time shows that shared arrangement inside its own window, with its own devices.
 When a colleague shares a newer arrangement, you get it the next time you open that
 layout (never while you are working in it); if you had changed the arrangement
-yourself, the status bar says so and your own is kept on this computer. A layout
-you add (**File ▸ Add Layout…**) takes the arrangement on screen as its shared one.
-(Sharing your arrangement of an existing layout on purpose is added in a later
-1.4.3 build.)
+yourself, the status bar says so and your own is kept on this computer:
+**View ▸ Arrangement ▸ Back to my arrangement** brings it back (until you next
+change the arrangement). A layout you add (**File ▸ Add Layout…**) takes the
+arrangement on screen as its shared one. The window title names the open layout
+("ferroDAC — Project — Main").
+
+**Sharing your arrangement, on purpose.** While your arrangement of the open layout
+differs from the shared one, a blue chip in the status bar says **Arrangement
+changed here** (the first time, the status bar also says what that means; in full
+screen a note over the panels says it for a few seconds). Click it, or use
+**View ▸ Arrangement** or the open layout's right-click menu in the Workspace tree:
+
+- **Share arrangement** makes yours the layout's shared arrangement. Colleagues on
+  ferroDAC 1.4.3 or newer see it the next time they open the layout; nothing else
+  in the layout changes, also not a colleague's newer chart names that arrived
+  meanwhile. If someone shared a newer arrangement while you had the layout open,
+  you are asked first (**Show theirs**, **Replace**, **Cancel**).
+- **Save arrangement as new layout…** keeps your arrangement as a new layout that
+  everyone can open (by default "Main_<your computer>"; an existing name is
+  refused). Nobody's dashboard changes, and this window switches to the new
+  layout: panels and settings you change from then on go into it, not into the
+  original, which is unchanged for everyone.
+- **Reset to the shared arrangement** puts this computer back on the newest shared
+  arrangement; **View ▸ Arrangement ▸ Undo reset** brings yours back (also after a
+  restart, until you next change the arrangement). Only this computer changes.
+
+When a colleague shares a new arrangement while you have the layout open, the
+status bar says so once and the chip reads **Arrangement changed here · newer
+shared one** (or **Shared arrangement updated** when you had not changed yours,
+with **Show the shared arrangement now** in its menu). Each entry's tooltip says
+whom it reaches; an entry that does not apply is greyed out and its tooltip says
+why. A project only you use (no hub, no git remote) has no chip: its layouts keep
+their arrangement themselves. After upgrading, each layout's author can share it
+once (**View ▸ Arrangement ▸ Share arrangement**), so every computer on 1.4.3 or
+newer gets it for every screen size.
 
 Upgrading changes nothing on screen: every computer keeps the arrangement it had,
 until a colleague shares one, or a layout made on 1.4.3 already carries one; that
