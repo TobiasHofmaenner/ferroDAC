@@ -100,16 +100,22 @@ you add (**File ▸ Add Layout…**) takes the arrangement on screen as its shar
 (Sharing your arrangement of an existing layout on purpose is added in a later
 1.4.3 build.)
 
-Upgrading changes nothing on screen: every computer keeps the arrangement it had.
+Upgrading changes nothing on screen: every computer keeps the arrangement it had,
+until a colleague shares one, or a layout made on 1.4.3 already carries one; that
+one is then shown, and the status bar says your own is kept on this computer.
 Opening a layout from the project's layouts in **File ▸ Open Layout** or the
-Workspace tree keeps your window and your devices in a shared project; in a project
-only you use, it still brings the layout's window and devices along, so a layout
-can stay a device set there. Such a solo project's layout is saved after you change
-its panels or their arrangement, not every few seconds; **File ▸ Open Layout** shows
-this computer's arrangement of it while the file is as this computer last saved or
-opened it, and the file's own when someone else saved it since (this computer keeps
-its own as well). A layout file is saved only when its panels or settings changed,
-and everything in it this version does not know (from a newer ferroDAC) is kept.
+Workspace tree keeps your window and your devices in a shared project (the status
+bar says so when the layout lists devices that are not running here: start them
+with **🔌 Devices**); in a project only you use, it still brings the layout's
+window and devices along, so a layout can stay a device set there. Such a solo
+project's layout is saved after you change its panels or their arrangement, not
+every few seconds, and not because someone else saved it in a folder you share
+with a sync tool; **File ▸ Open Layout** shows this computer's arrangement of it
+while the file is as this computer last saved or opened it, and the file's own when
+someone else saved it since (this computer keeps its own as well). In a shared
+project a layout file is saved only when its panels or settings changed; in every
+project, everything in it this version does not know (from a newer ferroDAC) is
+kept.
 This computer keeps its arrangements in the `arrangements` folder of your data
 folder (`Documents/ferroDAC`), outside every project, so no project history sees
 them; before its first save, 1.4.3 keeps a copy of each project's `working.json` in
@@ -384,7 +390,10 @@ on the other benches to see its chart names there. Deleting the layout you have
 open switches to the project's next layout. A layout a colleague renamed opens
 under its new name with your arrangement of it. While the project is being synced
 with its shared repository, a layout change waits for the sync to finish (a second
-or two) and is then saved and published as usual.
+or two) and is then saved and published as usual. A layout you add then is saved
+when the sync has finished; if the sync brought a layout of the same name, yours
+gets the next free name (for example "Bake 2"), and if you open another project
+before the sync ends, the status bar says the layout was not added.
 
 ## If something is off
 
