@@ -1044,16 +1044,18 @@ def test_gui_thread_gc(qapp):
     thread and frees a QObject-with-timer cross-thread), and collection is drained
     from a GUI-thread timer instead."""
     import gc
-    from ferrodac.diagnostics import install_gui_thread_gc
+    from ferrodac import diagnostics
     was = gc.isenabled()
+    session_timer = diagnostics._gc_timer   # the qapp fixture's collector
     timer = None
     try:
-        timer = install_gui_thread_gc(500)
+        timer = diagnostics.install_gui_thread_gc(500)
         assert not gc.isenabled()       # no cyclic GC on a worker thread, ever
         assert timer.isActive()         # …collected on the GUI thread instead
     finally:
         if timer is not None:
             timer.stop()
+        diagnostics._gc_timer = session_timer   # it keeps collecting for the session
         if was:
             gc.enable()
 

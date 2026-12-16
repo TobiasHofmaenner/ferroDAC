@@ -22,6 +22,10 @@ graphics items drops Python references that re-enter widget and QGraphicsScene
 teardown mid-destruction (SIGSEGV); with them gone the run exits through normal
 finalisation (atexit handlers, coverage data, the real exit status).
 
+Garbage collection: the session `qapp` fixture switches automatic collection off
+and drains it from a GUI-thread timer, as the app does (install_gui_thread_gc); an
+autouse check fails any later test that leaves it switched on.
+
 Selection: a test that uses a Qt fixture (qapp, make_window, control_surface) is
 marked `ui` at collection, before -m selection, so the Qt-free gates (-m "not ui",
 incl. Windows) never run it whatever its own marks say.
@@ -169,11 +173,18 @@ def _sweep_windows(app) -> None:
     _process_deferred_deletes()
 
 
+#: True once the qapp fixture has switched automatic garbage collection off for the
+#: session (install_gui_thread_gc); from then on it must stay off (see
+#: _automatic_gc_stays_off).
+_gui_thread_gc = False
+
+
 @pytest.fixture(scope="session")
 def qapp():
     """A single QApplication for the UI smoke tests. On teardown it deletes the
     windows still alive (see the module docstring) so the interpreter can exit
     normally."""
+    global _gui_thread_gc
     from qtpy.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
     _isolate_qsettings()
@@ -185,10 +196,30 @@ def qapp():
     try:
         from ferrodac.diagnostics import install_gui_thread_gc
         install_gui_thread_gc()
+        _gui_thread_gc = True
     except Exception:                       # noqa: BLE001 — guard is best-effort
         pass
     yield app
     _sweep_windows(app)
+
+
+@pytest.fixture(autouse=True)
+def _automatic_gc_stays_off():
+    """Once the qapp fixture has switched automatic garbage collection off, a test
+    that leaves it ON fails here, and it is switched off again. With it on, a
+    collection runs on whichever thread allocates; on a worker thread it frees
+    QObjects there (a cross-thread destruction), and the process SIGSEGVs later,
+    in some other test's processEvents (2026-12-16: one test's unconditional
+    gc.enable() crashed full suites at random points from then on). A test that
+    pauses the collector restores the state it found: ``was = gc.isenabled()`` …
+    ``if was: gc.enable()``."""
+    yield
+    if _gui_thread_gc and gc.isenabled():
+        gc.disable()
+        pytest.fail("this test left automatic garbage collection ON for the rest of "
+                    "the session (the qapp fixture had switched it off): restore the "
+                    "state it found instead (was = gc.isenabled() ... if was: "
+                    "gc.enable())", pytrace=False)
 
 
 @pytest.fixture(scope="session")
