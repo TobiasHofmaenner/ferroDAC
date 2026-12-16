@@ -632,13 +632,14 @@ class ChartFeed:
         while the hub could still name its source a TRACE, and that the catalog now
         does, is backfilled again, so a waterfall restored before the catalog gets
         its history. A route the catalog settled otherwise is forgotten; one it still
-        does not name keeps waiting; a removed panel or route is dropped."""
+        does not name keeps waiting; a removed panel or route is dropped. No replay
+        (being rebuilt): every route keeps waiting for the next catalog."""
         if not self._dtype_wait:
             return
-        wait, self._dtype_wait = self._dtype_wait, {}
         replay = self._replay()
         if replay is None:
             return
+        wait, self._dtype_wait = self._dtype_wait, {}
         pending = getattr(replay.playback, "dtype_pending", None)
         panels = {id(p): p for p in self._panels()}
         for key, pids in wait.items():

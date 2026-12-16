@@ -1257,6 +1257,9 @@ def _hub_error_text(exc) -> str:
             name = code().name
         except Exception:                              # noqa: BLE001 — a bare RpcError
             name = ""
+    if not name:                                       # a task's message: the text
+        text = str(exc)
+        name = next((n for n in ("DEADLINE_EXCEEDED", "UNAVAILABLE") if n in text), "")
     if name == "DEADLINE_EXCEEDED":
         return "the hub did not answer in time"
     if name == "UNAVAILABLE":
@@ -1269,10 +1272,13 @@ class BackupFolderDialog(QDialog):
     via the Backup service. A folder used by another project can't be taken; re-selecting
     this project's own folder re-attaches. DESIGN §20 Phase 2.
 
-    The hub calls run through ``run(fn, on_done, on_error)`` — the app passes the
-    ReadService, so they run OFF the GUI thread and the dialog stays responsive on a
+    The hub calls run through ``run(fn, on_done, on_error, write=)`` — the app's
+    ReadService (a listing) or TaskRunner (``write``: setting the folder), so they
+    run OFF the GUI thread and the dialog stays responsive on a
     hung hub (each call has a 10 s deadline; it used to freeze the whole window that
-    long). Without one (``run`` None: tests, headless) they run inline."""
+    long). Without one (``run`` None: tests, headless) they run inline. While the
+    hub is asked to use a folder the dialog cannot be cancelled: the hub applies
+    the request whatever the dialog does, so the answer is shown, not dropped."""
 
     def __init__(self, client, project_id, project_name, parent=None, run=None):
         super().__init__(parent)
@@ -1280,6 +1286,7 @@ class BackupFolderDialog(QDialog):
         self._pid = project_id
         self._selected = ""
         self._run_fn = run
+        self._setting = False                          # "Use this folder" is in flight
         self.result_detail = ""
         self.setWindowTitle(f"Hub backup folder — {project_name}")
         self.setMinimumSize(460, 440)
@@ -1309,15 +1316,17 @@ class BackupFolderDialog(QDialog):
         self._use_btn = bb.addButton("Use this folder", QDialogButtonBox.ButtonRole.AcceptRole)
         self._use_btn.setToolTip("Tell the hub to back this project up into the "
                                  "selected folder")
-        bb.addButton(QDialogButtonBox.StandardButton.Cancel)
+        self._cancel_btn = bb.addButton(QDialogButtonBox.StandardButton.Cancel)
+        self._cancel_btn.setToolTip("Close without changing the backup folder")
         bb.accepted.connect(self._use)
         bb.rejected.connect(self.reject)
         root.addWidget(bb)
         self._fill(self._tree.invisibleRootItem(), "")
 
-    def _run(self, fn, on_done, on_error) -> None:
+    def _run(self, fn, on_done, on_error, write: bool = False) -> None:
         """Run a hub call through the app's runner (off the GUI thread); its result
-        is dropped when the dialog is gone by then. Inline without a runner."""
+        is dropped when the dialog is gone by then. Inline without a runner.
+        ``write``: it changes the hub (the dialog waits for it)."""
         def alive() -> bool:
             try:
                 from shiboken6 import isValid
@@ -1347,7 +1356,7 @@ class BackupFolderDialog(QDialog):
                 return
             done(res)
             return
-        self._run_fn(fn, done, failed)
+        self._run_fn(fn, done, failed, write=write)
 
     def _fill(self, parent_item, path):
         root = parent_item is self._tree.invisibleRootItem()
@@ -1383,6 +1392,20 @@ class BackupFolderDialog(QDialog):
 
         self._run(lambda: self._client.list_folders(path), show, failed)
 
+    def reject(self) -> None:
+        """Cancel, Esc and the window's close: not while the hub is asked to use a
+        folder (it applies it anyway; its answer is shown here)."""
+        if self._setting:
+            return
+        super().reject()
+
+    def _set_busy(self, busy: bool) -> None:
+        self._setting = busy
+        self._use_btn.setEnabled(not busy)
+        self._cancel_btn.setEnabled(not busy)
+        self._cancel_btn.setToolTip("Waiting for the hub's answer" if busy else
+                                    "Close without changing the backup folder")
+
     def _on_expand(self, item):
         pay = item.data(0, Qt.ItemDataRole.UserRole) or {}
         if pay.get("_loaded"):
@@ -1409,11 +1432,11 @@ class BackupFolderDialog(QDialog):
             self._sel.setText("Pick or create a folder first.")
             return
         folder = self._selected
-        self._use_btn.setEnabled(False)
+        self._set_busy(True)
         self._sel.setText(f"Selected: {folder} — asking the hub to use it…")
 
         def done(res):
-            self._use_btn.setEnabled(True)
+            self._set_busy(False)
             self._sel.setText(f"Selected: {folder}")
             if res["ok"]:
                 self.result_detail = (("Re-attached to the backup at "
@@ -1425,12 +1448,13 @@ class BackupFolderDialog(QDialog):
                                     res["detail"] or "That folder can't be used.")
 
         def failed(exc):
-            self._use_btn.setEnabled(True)
+            self._set_busy(False)
             self._sel.setText(f"Selected: {folder}")
             QMessageBox.warning(self, "Backup",
                                 f"Could not set the folder: {_hub_error_text(exc)}")
 
-        self._run(lambda: self._client.set_folder(self._pid, folder), done, failed)
+        self._run(lambda: self._client.set_folder(self._pid, folder), done, failed,
+                  write=True)
 
 
 class DevicesWindow(QMainWindow):
@@ -1550,10 +1574,12 @@ class SourcesPanel(QWidget):
 
     def __init__(self, manager: DeviceManager, dashboard: Dashboard,
                  on_curate=None, on_lens=None, on_config=None, parent=None, *,
-                 on_settings=None):
+                 on_settings=None, hub_waiting=None):
         super().__init__(parent)
         self.manager = manager
         self.dashboard = dashboard
+        self._hub_waiting = hub_waiting          # () -> True while a connected hub has
+        #                                          not listed its channels yet
         self._on_curate = on_curate
         self._on_lens = on_lens
         self._on_config = on_config              # (source_key) -> open its device's config
@@ -1609,12 +1635,30 @@ class SourcesPanel(QWidget):
         readback fires the global active_changed → ports_changed every ~2 s; this
         signature stays identical, so the panel doesn't churn its cards."""
         d = self.dashboard
-        return (self._hide_offline.isChecked(),
+        return (self._hide_offline.isChecked(), self._waiting(),
                 tuple((p.key, p.name, p.origin, p.online, p.dtype, p.unit, p.kind,
                        getattr(p, "proc_id", ""), tuple(sorted(d.routed(p.key))))
                       for p in d.visible_source_ports()),
                 tuple((s.key, s.name, s.unit, tuple(sorted(s.accepts)), s.online)
                       for s in d.sink_ports()))
+
+    def refresh(self) -> None:
+        """Rebuild if anything it shows changed (the hub's list of sources asked
+        for, in, or failed: the empty-state text)."""
+        self._rebuild()
+
+    def _waiting(self) -> int:
+        """-1 when no hub list of sources is awaited; else how many routed sources
+        of the layout have no port yet (they appear when the hub lists them)."""
+        f = self._hub_waiting
+        try:
+            if f is None or not f():
+                return -1
+        except Exception:                              # noqa: BLE001 — no hint then
+            log.debug("hub waiting state unavailable", exc_info=True)
+            return -1
+        d = self.dashboard
+        return sum(1 for k in d.routed_source_keys() if d.source_port(k) is None)
 
     def _rebuild(self):
         sig = self._signature()
@@ -1644,6 +1688,10 @@ class SourcesPanel(QWidget):
             if hiding and visible:                         # everything shown is offline/historic
                 msg = (f"{len(visible)} channel(s) hidden (offline / historic).\n"
                        "Untick “Hide offline” to show them.")
+            elif (n := self._waiting()) >= 0:              # a hung hub: say so
+                msg = ("Waiting for the hub's list of sources.\nThe hub's sources "
+                       + (f"(and the {n} this layout routes) " if n else "")
+                       + "appear here when it answers.")
             elif lensed:
                 msg = ("No channels curated for this project.\nHit “✔ Curate”, or tick "
                        "“All”.")

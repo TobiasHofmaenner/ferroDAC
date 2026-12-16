@@ -51,6 +51,8 @@ class HubController(QObject):
     #                                           ListSources landed
     catalog_changed = Signal()            # the hub's source catalog landed (GUI thread):
     #                                       dtypes may be known now (ChartFeed rechecks)
+    catalog_state = Signal()              # catalog_pending() may have changed (connect,
+    #                                       the first answer or failure, disconnect)
     status = Signal(str)                  # human status line
     notice = Signal(str)                  # a status line that must not be missed (a hub
     #                                       project's local work replaced, hidden or kept)
@@ -97,6 +99,7 @@ class HubController(QObject):
         self._gitcred_client = None      # hub git-credential client (transparent dial)
         self._hub_sources: list = []     # cached [(key,name,unit,dtype)] from the hub
         self._hub_sources_loading = False  # the connect-time ListSources is in flight
+        self._hub_sources_known = False  # a ListSources answered since connect
         self._mgr_wired = False          # agent role: manager active/available → us
         self._agent = None
         self._viewer = None
@@ -249,6 +252,12 @@ class HubController(QObject):
         """True while the connect-time ListSources is still in flight."""
         return self._hub_sources_loading
 
+    def catalog_pending(self) -> bool:
+        """Connected to a hub that has not listed its sources yet (its ListSources
+        is in flight, or failed and is retried in the background). Cache only."""
+        tier = self._read_tier
+        return tier is not None and not tier.has_catalog()
+
     # -- lifecycle -----------------------------------------------------------
     def connect_to_hub(self, addr: str, as_agent: bool, as_viewer: bool) -> None:
         """Connect to the hub at `addr` in the given roles, dropping any current
@@ -343,6 +352,7 @@ class HubController(QObject):
                 self._read_tier = tier                # exposed for the playback prefetcher
                 self._load_hub_sources(tier)          # one ListSources, off the GUI thread
                 self._catalog_timer.start()
+                self.catalog_state.emit()
             # video read side: an engine that pulls the hub's segment covering a
             # scrubbed instant the local store lacks (§9.3 phase 3 backfill).
             if self._video_store is not None:
@@ -416,6 +426,7 @@ class HubController(QObject):
         drops a result for a tier torn down meanwhile. The fetch also fills the
         tier's dtype cache (source_dtype). The catalog timer refreshes it later."""
         self._hub_sources_loading = True
+        self._hub_sources_known = False
         tier.refresh_catalog()
 
     def _refresh_catalog(self) -> None:
@@ -439,10 +450,16 @@ class HubController(QObject):
             if first:
                 self.status.emit("ferroDAC Cloud: the hub did not list its sources "
                                  "(no answer); trying again in the background")
+                self.catalog_state.emit()
             return
-        new = list(srcs)
+        # by key: the hub lists its sources in a different order on almost every call
+        # (zarr's group listing), and a reorder is no change (no ports rebuild, no
+        # status line, no autosave every refresh)
+        new = sorted((tuple(s) for s in srcs), key=lambda s: s[0])
         changed = new != self._hub_sources
+        was_pending = not self._hub_sources_known
         self._hub_sources = new
+        self._hub_sources_known = True
         n = len(new)
         if changed:
             self.dashboard.refresh_ports()  # surface the hub's historic catalog as ports
@@ -450,6 +467,8 @@ class HubController(QObject):
             self.status.emit(f"ferroDAC Cloud: {n} hub source{'s' if n != 1 else ''} loaded")
         elif first:
             self.status.emit("ferroDAC Cloud: no hub sources listed (none recorded)")
+        if was_pending:
+            self.catalog_state.emit()
         self.catalog_changed.emit()
 
     @property
@@ -489,8 +508,11 @@ class HubController(QObject):
             self._read_chan = None
         self._hub_sources = []
         self._hub_sources_loading = False      # an in-flight fetch lands stale → dropped
+        self._hub_sources_known = False
         self._video_backfill = None
-        self._read_tier = None
+        had_tier, self._read_tier = self._read_tier is not None, None
+        if had_tier:
+            self.catalog_state.emit()
         if self._sync is not None:
             self._sync.stop()
             self._sync = None
