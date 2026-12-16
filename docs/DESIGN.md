@@ -1246,9 +1246,9 @@ stay as they are).
 
 *Designed 2026-12-16 from the user's decisions of that day, and revised the same day
 after three reviews (data safety, user goals, feasibility), each with offscreen
-probes. PRs 14a (the arrangement engine) and 14b (the shared arrangement) are built;
-what they do differently from the text below is in §8.5.14 and §8.5.15. 14c-d and
-15 are not built yet. For the panel arrangement
+probes. PRs 14a (the arrangement engine), 14b (the shared arrangement) and 15 (the
+order rider and view state) are built; what they do differently from the text below
+is in §8.5.14, §8.5.15 and §8.5.16. 14c-d are not built yet. For the panel arrangement
 it replaces the foundation design's
 "shared, advisory, the newer side wins silently, still Qt's blob" (§23.4 and
 Q-F2(a) on branch `docs/foundation-design`), and in the release plan it replaces
@@ -1450,10 +1450,12 @@ is asked in §8.5.13.
   is its share of the middle row's width.
 - **Groups.** `groups` holds each group box's inner area, keyed by the group's panel
   id. This also works for a group in a tab stack. Groups do not nest.
-- **Legends** (PR 15, if Q-A4 is answered as recommended). An optional
-  `"legends": {"<panel id>": [x, y]}` gives a dragged legend's offset as fractions
-  of its plot area. A panel with no entry keeps its default legend place. The key is
-  optional within format 1, and 14b readers keep it as an unknown key.
+- **Legends** (PR 15, Q-A4). An optional `"legends": {"<panel id>": [x, y]}` gives
+  a dragged legend's place as fractions of its plot area (as built, §8.5.16: the
+  position of the legend's corner nearest to the plot's edges, the way pyqtgraph
+  anchors a dragged legend; a value below 0.5 means its left or top edge). A panel
+  with no entry keeps its default legend place. The key is optional within format
+  1; a malformed entry is left out and never makes a tree invalid.
 - **Who shared it, and when.** `shared_by` is the bench label
   (`layoutbase.bench_label`). `shared_at` is UTC to the second and orders Shares.
   Both are set when a tree becomes a layout's shared arrangement (Share, or a new
@@ -1467,7 +1469,9 @@ is asked in §8.5.13.
     UI then names the bench but not the date ("shared by LABOR-1").
   - Equal stamps (two Shares in the same second) are ordered by `shared_by`, then by
     the signature, so every bench picks the same one.
-- **Signature.** The SHA-256 of the canonical `{format, areas, groups}`.
+- **Signature.** The SHA-256 of the canonical `{format, areas, groups}`, plus
+  `legends` when a legend was dragged aside (PR 15): a tree without one keeps the
+  signature it had before.
 - **Validation.**
   - A `format` above 1 means "needs a newer ferroDAC". The tree is not applied.
   - A tree is invalid if it has an unknown node type, the same id twice, a size that
@@ -1831,7 +1835,10 @@ were rejected:
                "kinds": {"chart-2": "chart", "group-7": "group", …},
                "local": {…tree…}, "local_base": "<signature of the shared tree it was made against>",
                "before": {"tree": {…tree…}, "why": "reset"},
-               "view": {…PR 15: Y zoom and colour levels per panel…}},
+               "view": {"chart-3": {"kind": "chart",
+                                    "state": {"y": [-9.2, -5.8], "logy": true}}},
+               "order": {"bars-11": {"kind": "bars",
+                                     "keys": ["ui/slider-13", "ui/slider-12"]}}},
   "Bake-out": {"shared": {…tree…}, "from": "blob", "kinds": {…}, "local": null,
                "front": {"numeric-4": "gauge-5"}, "missing_since": "2026-12-20"}}}
 ```
@@ -1860,7 +1867,9 @@ were rejected:
   It is kept, across restarts, until the next gesture or the next Reset.
 - **`front`** records which tab is in front, per tab stack (keyed by the stack's
   first panel), while `local` is null.
-- **`view`** is PR 15's per-machine view state (Y zoom, colour levels; Q-A4).
+- **`view`** is PR 15's per-machine view state (Y zoom, colour levels; Q-A4), and
+  **`order`** this bench's last channel order of each panel whose order it knows
+  (§8.5.9), each with the panel's kind.
 - **`missing_since`** is set when the layout is no longer in the project. The entry
   is dropped 30 days later, so a layout that comes back finds it again (a record
   that did not list it for a while, then `_layouts_to_keep`'s keep).
@@ -2367,11 +2376,13 @@ autosave, so within about 1.5 s of opening the layout.
 3. **Old blobs are ignored** once a layout has a record on this bench.
 4. **The order is kept.** `panel_order` is gone from the file, but nothing compares
    it, so no notice and no kept-aside copy follow. On import, a panel with no entry
-   keeps this bench's last order for the same panel id and kind (the live
-   dashboard's, else `working.json`'s), fitted to its current routes; a panel this
-   bench never knew an order for comes up in routing order and gets **no** entry,
-   so this bench's next content write does not spread a routing order as if it
-   were someone's choice. Entries this bench knows come back with that write.
+   keeps this bench's last order for the same panel id and kind (as built: its
+   arrangement store's record of the layout, which every `working.json` write
+   brings up to date, else `working.json`'s; §8.5.16), fitted to its current
+   routes; a panel this bench never knew an order for comes up in routing order and
+   gets **no** entry, so this bench's next content write does not spread a routing
+   order as if it were someone's choice. Entries this bench knows come back with
+   that write.
 5. **Competing restores.** When two 1.4.3 benches know different shared trees, the
    later stamp wins on both (rule 1), so restores converge on the newest Share.
 6. **Keys from later versions.** A key of a later format, or an invalid one, is kept
@@ -2473,8 +2484,8 @@ review moved a separator by 120 px exactly like a real click).
 | opening a named layout keeps this machine's window | 14b, moved to a hub project (Q-A3); a solo counterpart asserts 1.4.2's behaviour |
 | first open of a shared layout does not rewrite its arrangement | 14b (solo rule as written; plus hub and git-remote variants) |
 | device activity does not rewrite an unedited named layout | 14b (as above) |
-| bar and readout order; chart legend order survive a round trip | 15, rewritten to round-trip the file (`layout` plus `panel_order`), since the order sits outside `layout` |
-| chart view state survives a round trip | 15, split by Q-A4: the Y range per machine, the legend in the arrangement |
+| bar and readout order; chart legend order survive a round trip | 15, rewritten to round-trip the file (`layout` plus `panel_order`), since the order sits outside `layout` (built) |
+| chart view state survives a round trip | 15, split by Q-A4: the Y range per machine, the legend in the arrangement; rewritten as a restart of the real window, with a real legend drag, in a solo and a hub project (built) |
 | an arriving version of the open layout is not overwritten | stays xfail: content that arrives while a layout is open shows at the next reopen (decision 5); the reason is updated |
 | a layout that arrived while closed is not overwritten at restart (a local project) | stays xfail: a local project's session wins (§8.2, decision 5) |
 
@@ -3064,7 +3075,114 @@ differs from the text above, and why:
   the legacy `markers` key.
 - **Not in 14b:** the chip, Share and its retry, Save arrangement as new layout,
   Reset, Undo reset and Back to my arrangement, the window title and the `layout.*`
-  verbs (14c); `panel_order` and view state (15).
+  verbs (14c); `panel_order` and view state (15, §8.5.16).
+
+#### 8.5.16 As built: PR 15 (the order rider and view state)
+
+15 keeps the order of the channels in a panel with the layout, keeps a chart's Y
+zoom and a waterfall's colour range on this bench, and makes a dragged legend part
+of the arrangement (Q-A4, Q-A8). What it built, where it differs from the text
+above, and why:
+
+- **Modules.** `core/panelorder.py` (Qt-free: the `panel_order` key, `entry`,
+  `fit`, `insert_at`, `arranged`, `merged`, `put`, `memory_of`). `core/arrangement.py`
+  gains `LEGEND_KINDS`, `legend_value`, `legends_of`, `set_legend`, legends in
+  `canonical`, `fit` and `diff`, the `order` argument of the three writes, and the
+  store's `view` and `order` per layout. The dashboard keeps each panel's order
+  (`ui/workspace.py`); the bars, 7-seg and chart panels place a channel by it; the
+  chart, spectrum and spectrum + waterfall panels have a `_Legend` whose finished
+  drag is a gesture (`ui/panels.py`, `ui/arrangement.py`).
+- **Which panels have an order:** bars, 7-seg readouts, and a chart's curves with
+  its legend lines (`ORDERED_KINDS`), as §8.5.2 lists them. A spectrum's legend
+  keeps its routing order; it was left out because each of its channels has a
+  "previous" ghost line in the legend too, and a spectrum rarely shows more than
+  one trace.
+- **An entry** is the list of the panel's channel keys, in order (bars left to
+  right, readouts top to bottom, legend top to bottom and curves bottom to top).
+  It is written only for a panel whose order this bench knows and that orders at
+  least two channels. A panel's order is known when it came from the file's entry,
+  from this bench's memory of it (below), or when the user added the panel or
+  routed a channel into or out of it here. An import that has none shows the
+  routing order and writes no entry (§8.5.9). An order change alone (re-routing
+  the same channels) is not a content change, so it waits for the next content
+  write (Q-A8).
+- **A channel that appears later goes to its place.** The dashboard keeps the
+  order of every channel routed into a panel, also of one whose device or
+  recording is not there yet; when it appears it is put at its place, not at the
+  end. A channel renamed in Sources keeps its place too (1.4.2 moved it to the end
+  of every panel it was on).
+- **This bench's memory of an order** is, per layout, the `order` of its
+  arrangement store record (written with every `working.json` write while the
+  layout is open, each entry with the panel's kind), else `working.json`'s
+  `panel_order` when `working.json` is bound to that layout. §8.5.9 named the live
+  dashboard first; every reopen path writes `working.json` and the store before it
+  imports (File ▸ Open runs the pending autosave, a switch saves the session, the
+  catch-up writes `working.json`), so the store holds the live order at that
+  moment, and it also survives a rollback that rewrote `working.json`. When this
+  bench's own session is shown (startup, a switch), a panel the session has no
+  entry for takes the bound layout file's (a `working.json` written by 1.4.2 has
+  none; the file may hold a colleague's).
+- **Entries this build does not apply are written back as found:** one of a panel
+  of a kind this build does not know, one of a kind it does not order, and one in a
+  form it cannot read (a later version's). An entry of a panel no longer in the
+  layout is dropped with the panel.
+- **A content write keeps an order a colleague wrote since** (an addition to
+  §8.5.4's "live, known entries only"): the file's entries of panels of the
+  written layout whose order this bench does not decide stay (`merged`). An order
+  that reached the file while this bench had the layout open (content shows at the
+  next open, decision 5) is therefore not dropped by this bench's next content
+  write. A solo layout's write merges the same way; a new layout gets this bench's
+  entries; `working.json` gets them too.
+- **Position in the file:** `panel_order` before `arrangement`, which stays last.
+- **The legend's place** is the position of the legend's corner nearest to the
+  plot area's edges, as fractions of the plot area, clamped to 0..1 and rounded to
+  4 decimals: exactly how pyqtgraph anchors a legend dragged with the mouse, so a
+  restore puts it back where it was and it keeps that place at any plot size. A
+  finished drag (the mouse released on the legend) is a gesture: it sets that
+  legend in the intent and is saved like a separator drag, so in a project with
+  colleagues it becomes this bench's `local` (the chip's diff takes a legend more
+  than 0.5 point away, or dragged in one tree only), and a new layout (Add Layout,
+  a first "Default", Share in 14c) carries it in its key. An arrangement applied
+  at an open puts every legend where the tree has it, and back in its default
+  place when the tree names none. The signature covers `legends` when there are
+  any, so a tree without legends keeps its 14b signature. A plot exported from a
+  recording (the off-screen copy) keeps the legend where it is on screen.
+- **This bench's view (Q-A4)** is the store record's `view` of the layout: a
+  chart's Y range with its log mode while the user holds the Y axis at a range of
+  their own (Y autorange off), and a waterfall's (or spectrum + waterfall's) colour
+  range while the user holds the colour bar where they dragged it. It is recorded
+  at every `working.json` write while the layout is open; a user's change of it (a
+  Y zoom, its 'A', a colour-bar drag) schedules that write. Every open of the layout on this
+  bench brings it back on the panels of the same id and kind. A Y range is in the
+  units of its log mode, so it waits until the chart's axis is in that mode (a
+  channel's unit sets it when the channel arrives) and gives way to a user's zoom
+  or pan made before. As before, a new slice (park, scrub, back to live, and the
+  landing on a finished campaign at a switch) fits Y and the colour range again;
+  the next write then drops the kept one. No layout file holds it, and changing it
+  writes nothing shared. An unbound session keeps it in the store's `unbound`
+  record.
+- **Tests.** `tests/test_panel_order.py` (the order module Qt-free; on the
+  dashboard: a channel that appears late, no entry for an order this bench never
+  knew, entries kept as found, a renamed channel, the Y zoom's log mode; on the
+  real window: a file without `panel_order` from a 1.4.2 bench with and without a
+  content edit, a fresh bench, a colleague's order arriving while open,
+  `working.json`, Add Layout and a solo layout across a restart, the alternation
+  of §8.5.9 against an upgraded and a fresh bench (ten 1.4.2 autosaves, reopened by
+  a project switch and by File ▸ Open in turn), a dragged legend in a hub project
+  and in a new layout, a fresh bench showing a shared legend, the Y zoom per layout,
+  a waterfall's colour range across a restart). The 1.4.2 bench is simulated by
+  the file its autosave writes (its whole session, without the keys it does not
+  know); the alternation with the real 1.4.2 code stays PR 16's harness.
+  `tests/test_arrangement_model.py` gains the legends and the store's `view` and
+  `order`; the three probes of `tests/test_layout_fidelity.py` are tests now (the
+  view-state probe as a restart of the real window in a solo and a hub project,
+  with a real legend drag). Changed on purpose: the 14b signature test (`legends`
+  now signs; another unknown key stands in for it), and the 14b content-write test,
+  whose `panel_order` fixture became an entry in a later version's form (kept as
+  found), because a known entry is now fitted to the panel's routes.
+- **Not in 15:** Reset, Undo reset and Share of a legend's place (14c, through the
+  arrangement); a spectrum's legend order (above); keeping a Y zoom across a
+  navigation.
 
 ---
 
