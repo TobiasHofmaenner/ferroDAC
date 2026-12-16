@@ -30,12 +30,14 @@ import closure does not.
 from __future__ import annotations
 
 import base64
+import calendar
 import copy
 import hashlib
 import json
 import logging
 import math
 import os
+import re
 import struct
 import time
 from collections.abc import Iterable
@@ -978,7 +980,8 @@ class ArrangementStore:
         self.read_failed = False                 # could not be read (a lock): load again
         self.dirty = False
         self.project_id: "str | None" = None     # set by the app: whose store it is,
-        self.working_path = ""                   # and that project's working.json
+        self.working_path = ""                   # that project's working.json, and
+        self.colleagues = False                  # whether it has colleagues (14b)
 
     @staticmethod
     def path_for(app_dir: str, project_id: str) -> str:
@@ -1115,6 +1118,178 @@ class ArrangementStore:
             rec["front"] = {**front, first: current}
             self.dirty = True
 
+    # -- the shared arrangement (14b) ------------------------------------------
+    def record(self, key: "str | None") -> "dict | None":
+        """The raw record of a layout (or ``UNBOUND``), or None."""
+        return self._rec(key)
+
+    def shared_info(self, key: "str | None") -> "dict | None":
+        """The layout's shared arrangement as this machine knows it (``info_of``)."""
+        return info_of(self._rec(key))
+
+    def local_base(self, key: "str | None") -> "str | None":
+        rec = self._rec(key)
+        base = rec.get("local_base") if rec else None
+        return base if isinstance(base, str) else None
+
+    def migrate(self, key: "str | None") -> bool:
+        """The per-field migration of a record 14a wrote (``local`` but no
+        ``shared``): ``shared`` is pinned to that tree, ``from: blob``, and ``local``
+        becomes null, which changes nothing on screen. True when it ran."""
+        rec = self._rec(key)
+        if key is UNBOUND or rec is None or valid(rec.get("shared")):
+            return False
+        mine = rec.get("local")
+        if not isinstance(mine, dict) or not valid(mine):
+            return False
+        rec["shared"] = canonical(mine)
+        rec["from"] = "blob"
+        rec["local"] = None
+        rec.pop("local_base", None)
+        self.dirty = True
+        return True
+
+    def pin(self, key: str, info: dict, kinds: dict) -> None:
+        """``info`` (``effective_shared``'s) becomes the layout's shared arrangement
+        on this machine: its tree (as received, for a key), source, stamp and blobs,
+        and the kinds of its panels."""
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        frm = info.get("from") if info.get("from") in ("key", "blob", "none") else "blob"
+        new = {"shared": copy.deepcopy(info["tree"]) if frm == "key"
+               else canonical(info["tree"]), "from": frm}
+        if frm == "key":
+            new.update({"shared_by": info.get("shared_by"),
+                        "shared_at": info.get("shared_at"),
+                        "blobs": copy.deepcopy(info.get("blobs") or {})})
+        leaves_now = set(tree_leaves(info["tree"])) | set(tree_leaves(rec.get("local")
+                                                                    or {}))
+        had_kinds = rec.get("kinds")
+        old_kinds: dict = had_kinds if isinstance(had_kinds, dict) else {}
+        new["kinds"] = {pid: kinds.get(pid, old_kinds.get(pid)) for pid in sorted(leaves_now)
+                        if kinds.get(pid, old_kinds.get(pid)) is not None}
+        changed = any(rec.get(k) != v for k, v in new.items())
+        for k in ("shared_by", "shared_at", "blobs"):
+            if frm != "key" and k in rec:
+                rec.pop(k)
+                changed = True
+        if "missing_since" in rec:
+            rec.pop("missing_since")
+            changed = True
+        if changed:
+            rec.update(new)
+            self.dirty = True
+
+    def set_mine(self, key: "str | None", tree: Tree, kinds: dict, base: "str | None") -> None:
+        """This bench's own arrangement of a layout (``local``), made against the
+        shared one of signature ``base`` (``local_base``)."""
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        new = canonical(tree)
+        if (rec.get("local") != new or rec.get("local_base") != base
+                or rec.get("front")):
+            rec["local"] = new
+            rec["local_base"] = base
+            rec.pop("front", None)               # the front tabs are in `local` now
+            self.dirty = True
+        had = rec.get("kinds")
+        old: dict = had if isinstance(had, dict) else {}
+        merged = {**old, **{pid: kinds[pid] for pid in tree_leaves(new) if pid in kinds}}
+        if merged != old:
+            rec["kinds"] = merged
+            self.dirty = True
+
+    def clear_local(self, key: "str | None") -> None:
+        """The layout follows the shared arrangement again on this bench."""
+        rec = self._rec(key)
+        if rec is not None and (rec.get("local") is not None or "local_base" in rec):
+            rec["local"] = None
+            rec.pop("local_base", None)
+            self.dirty = True
+
+    def set_fronts(self, key: "str | None", front: dict) -> None:
+        """Which tab of each stack is in front (keyed by the stack's first panel),
+        while the layout follows the shared arrangement on this bench."""
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        front = {k: v for k, v in front.items() if isinstance(k, str) and isinstance(v, str)}
+        if (rec.get("front") or {}) != front:
+            if front:
+                rec["front"] = front
+            else:
+                rec.pop("front", None)
+            self.dirty = True
+
+    def set_before(self, key: "str | None", tree: Tree, why: str) -> None:
+        """Keep ``tree`` as the arrangement this bench may want back (``why``:
+        "replaced", "reset", "older version", "file changed")."""
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        rec["before"] = {"tree": canonical(tree), "why": why}
+        self.dirty = True
+
+    def shown(self, key: "str | None") -> "Tree | None":
+        """What an open of the layout shows on this bench: its ``local`` when it has
+        one, else the shared arrangement with this bench's front tabs."""
+        rec = self._rec(key)
+        if rec is None:
+            return None
+        if valid(rec.get("local")):
+            return canonical(rec["local"])
+        if valid(rec.get("shared")):
+            return with_fronts(canonical(rec["shared"]), rec.get("front"))
+        return None
+
+    def move(self, old: str, new: str) -> bool:
+        """A layout was renamed (here, or by a colleague and found by content): its
+        record follows when the new name has none. True when it moved."""
+        layouts = self.data["layouts"]
+        if old == new or not isinstance(layouts.get(old), dict) \
+                or isinstance(layouts.get(new), dict):
+            return False
+        rec = layouts.pop(old)
+        rec.pop("missing_since", None)
+        layouts[new] = rec
+        if self.data.get("working_key") == old:
+            self.data["working_key"] = new
+        self.dirty = True
+        return True
+
+    def sweep(self, stems: Iterable[str], day: "str | None" = None) -> None:
+        """Note ``missing_since`` on the record of each layout no longer in the
+        project, forget it when the layout is back, and drop a record missing for
+        more than MISSING_DAYS days (a layout that comes back meanwhile finds its
+        record again)."""
+        day = day or today()
+        here = set(stems)
+        try:
+            now = time.mktime(time.strptime(day, "%Y-%m-%d"))
+        except ValueError:
+            return
+        for name in list(self.data["layouts"]):
+            rec = self.data["layouts"][name]
+            if not isinstance(rec, dict):
+                continue
+            since = rec.get("missing_since")
+            if name in here:
+                if since is not None:
+                    rec.pop("missing_since")
+                    self.dirty = True
+                continue
+            if not isinstance(since, str):
+                rec["missing_since"] = day
+                self.dirty = True
+                continue
+            try:
+                then = time.mktime(time.strptime(since, "%Y-%m-%d"))
+            except ValueError:
+                rec["missing_since"] = day
+                self.dirty = True
+                continue
+            if now - then > MISSING_DAYS * 86400:
+                del self.data["layouts"][name]
+                self.dirty = True
+
     @property
     def working_sig(self) -> "str | None":
         sig = self.data.get("working_sig")
@@ -1145,3 +1320,355 @@ class ArrangementStore:
         os.replace(tmp, self.path)
         self.dirty = False
         return True
+
+
+# --------------------------------------------------------------------------- #
+#  the shared arrangement (PR 14b, DESIGN §8.5.3-§8.5.4)
+# --------------------------------------------------------------------------- #
+#: the top-level key of a layout file that holds its shared arrangement
+KEY = "arrangement"
+#: a record whose layout left the project is dropped this many days later
+MISSING_DAYS = 30
+#: a shared_at further ahead of this bench's clock than this is logged once
+AHEAD_S = 86400
+_STAMP_FMT = "%Y-%m-%dT%H:%M:%SZ"
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct",
+           "Nov", "Dec")
+_AHEAD_LOGGED: set = set()
+_INVALID_LOGGED: set = set()
+
+
+def parse_stamp(stamp: Any) -> "float | None":
+    """The UTC time of a ``shared_at`` ("2026-12-16T14:03:12Z"), or None."""
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return float(calendar.timegm(time.strptime(stamp, _STAMP_FMT)))
+    except (ValueError, OverflowError):
+        return None
+
+
+def format_stamp(t: float) -> str:
+    return time.strftime(_STAMP_FMT, time.gmtime(int(t)))
+
+
+def stamp(known: Iterable[Any] = (), now: "float | None" = None) -> str:
+    """A Lamport-style ``shared_at``: the later of now and one second after every
+    stamp in ``known`` (the file's and this machine's record's), so a Share always
+    beats every arrangement its bench had seen, whatever the clocks say."""
+    t = int(time.time() if now is None else now)
+    for k in known:
+        s = parse_stamp(k)
+        if s is not None:
+            t = max(t, int(s) + 1)
+    return format_stamp(t)
+
+
+def stamp_ahead(shared_at: Any, now: "float | None" = None) -> bool:
+    """Whether ``shared_at`` lies more than a day ahead of this bench's clock."""
+    s = parse_stamp(shared_at)
+    return s is not None and s > (time.time() if now is None else now) + AHEAD_S
+
+
+def stamp_text(shared_by: Any, shared_at: Any, *, year: bool = True) -> str:
+    """"LABOR-1 shared on 16 Dec 2026" for a status line; without the date when the
+    stamp is unreadable or more than a day ahead of this clock (logged once)."""
+    who = shared_by if isinstance(shared_by, str) and shared_by else "a colleague"
+    s = parse_stamp(shared_at)
+    if s is None or stamp_ahead(shared_at):
+        if s is not None and shared_at not in _AHEAD_LOGGED:
+            _AHEAD_LOGGED.add(shared_at)
+            log.warning("an arrangement shared by %s is stamped %s, more than a day "
+                        "ahead of this computer's clock", who, shared_at)
+        return f"{who} shared"
+    g = time.gmtime(int(s))
+    date = f"{g.tm_mday} {_MONTHS[g.tm_mon - 1]}" + (f" {g.tm_year}" if year else "")
+    return f"{who} shared on {date}"
+
+
+def order(info: "dict | None") -> tuple:
+    """The order of two shared arrangements: the later ``shared_at``, then
+    ``shared_by``, then the signature, so every bench picks the same one."""
+    if not info:
+        return (-math.inf, "", "")
+    s = parse_stamp(info.get("shared_at"))
+    by = info.get("shared_by")
+    return (s if s is not None else -math.inf, by if isinstance(by, str) else "",
+            signature(info["tree"]) if valid(info.get("tree")) else "")
+
+
+def file_key(data: Any) -> tuple[str, Any]:
+    """``(status, key)`` of a layout file's ``arrangement``: "none" (no key, or no
+    file), "valid" (a format-1 tree), "newer" (a later format: needs a newer
+    ferroDAC) or "invalid" (logged once per content). Neither of the last two is
+    ever applied or replaced, except by an explicit Share."""
+    key = data.get(KEY) if isinstance(data, dict) else None
+    if key is None:
+        return "none", None
+    why = check(key)
+    if not why:
+        return "valid", key
+    if why == "newer":
+        return "newer", key
+    sig = hashlib.sha256(json.dumps(key, sort_keys=True, default=str)
+                         .encode("utf-8")).hexdigest()
+    if sig not in _INVALID_LOGGED:
+        _INVALID_LOGGED.add(sig)
+        log.warning("a layout file's shared arrangement is invalid (%s); it is kept "
+                    "as it is and not applied", why)
+    return "invalid", key
+
+
+def key_info(key: dict, blobs: "dict | None" = None) -> dict:
+    """The shared-arrangement info of a valid key: the tree as received (unknown
+    keys kept, ``shared_by``/``shared_at`` taken out), its stamp and the Legacy
+    blobs written with it."""
+    tree = {k: copy.deepcopy(v) for k, v in key.items() if k not in ("shared_by",
+                                                                     "shared_at")}
+    return {"tree": tree, "from": "key", "shared_by": key.get("shared_by"),
+            "shared_at": key.get("shared_at"), "blobs": copy.deepcopy(blobs or {})}
+
+
+def key_of(info: dict) -> dict:
+    """The ``arrangement`` key that writes ``info`` back: its tree as received,
+    then ``shared_by`` and ``shared_at``."""
+    out = copy.deepcopy(info["tree"])
+    out.pop("shared_by", None)
+    out.pop("shared_at", None)
+    out["shared_by"] = info.get("shared_by")
+    out["shared_at"] = info.get("shared_at")
+    return out
+
+
+def new_key(tree: Tree, shared_by: str, shared_at: str) -> dict:
+    """The ``arrangement`` key of a tree made the shared one here (a new layout, a
+    Share): canonical, stamped."""
+    return {**canonical(tree), "shared_by": shared_by, "shared_at": shared_at}
+
+
+def file_blobs(data: Any) -> dict:
+    """``{"workspace": blob, "groups": {id: blob}}`` of a layout file: the Legacy
+    copy that goes with its arrangement."""
+    blob, groups = _session_blobs(data)
+    return {"workspace": blob, "groups": dict(groups)}
+
+
+def panel_rows_of(layout: Any) -> list:
+    """(id, kind, group) of each panel of a layout dict, in ``panels[]`` order (what
+    ``fit`` takes); entries of the wrong type are left out."""
+    panels = layout.get("panels") if isinstance(layout, dict) else None
+    rows = []
+    for p in panels if isinstance(panels, list) else ():
+        if isinstance(p, dict) and isinstance(p.get("id"), str):
+            g = p.get("group")
+            rows.append((p["id"], str(p.get("kind") or ""),
+                         g if isinstance(g, str) and g else None))
+    return rows
+
+
+def effective_shared(data: Any, rec: "dict | None", rows: list, *,
+                     trust_record: bool = True, not_after: "float | None" = None,
+                     fallback: Any = None) -> dict:
+    """The shared arrangement of a layout at an open (DESIGN §8.5.4), the first rule
+    that applies:
+
+    1. the file ``data`` has a valid format-1 ``arrangement``: it is adopted, unless
+       this machine's record ``rec`` holds one from a key with a later stamp (an
+       older bench or a restored older copy put the earlier one there). A key
+       stamped after ``not_after`` (the catch-up: later than the open) is passed
+       over: a later Share waits for the next open;
+    2. ``rec`` holds a shared arrangement that still fits the layout (half its
+       leaves, with their kinds): it is used, whatever its source — a file without
+       a key, or with one of a later format or an invalid one, changes nothing
+       here (``trust_record`` False: a solo project whose file was written since
+       by someone else, which shows its file's arrangement as 1.4.2 did);
+    3. the tree decoded from the file's blobs (``fallback``'s when the file could
+       not be read), pruned to the layout's panels: ``from: blob``;
+    4. nothing to decode: every panel side by side (place extras), ``from: none``.
+
+    Returns ``{"tree", "from", "shared_by", "shared_at", "blobs", "rule"}`` (rule
+    1-4; "1r" for rule 1 keeping the record's later key). Raises BlobError when
+    rule 3's blob cannot be decoded."""
+    have = info_of(rec)
+    status, key = file_key(data)
+    if status == "valid":
+        info = key_info(key, file_blobs(data))
+        s = parse_stamp(info["shared_at"])
+        if not (not_after is not None and s is not None and s > not_after):
+            if (have is not None and have["from"] == "key" and order(have) > order(info)
+                    and fits(have["tree"], rec.get("kinds") if rec else None, rows)):
+                return {**have, "rule": "1r"}
+            return {**info, "rule": 1}
+    if (have is not None and trust_record
+            and fits(have["tree"], rec.get("kinds") if rec else None, rows)):
+        return {**have, "rule": 2}
+    src = data if isinstance(data, dict) else fallback
+    tree, _floating = tree_from_session(src)
+    shown = fit(tree, rows)
+    if tree_leaves(tree) and set(tree_leaves(tree)) & set(tree_leaves(shown)):
+        return {"tree": shown, "from": "blob", "shared_by": None, "shared_at": None,
+                "blobs": {}, "rule": 3}
+    return {"tree": shown, "from": "none", "shared_by": None, "shared_at": None,
+            "blobs": {}, "rule": 4}
+
+
+def info_of(rec: "dict | None") -> "dict | None":
+    """The shared-arrangement info a store record holds, or None."""
+    if not isinstance(rec, dict) or not valid(rec.get("shared")):
+        return None
+    frm = rec.get("from")
+    blobs = rec.get("blobs")
+    return {"tree": rec["shared"], "from": frm if frm in ("key", "blob", "none") else "blob",
+            "shared_by": rec.get("shared_by"), "shared_at": rec.get("shared_at"),
+            "blobs": blobs if isinstance(blobs, dict) else {}}
+
+
+def restore_for(data: Any, rec: "dict | None") -> "dict | None":
+    """The shared arrangement a content write puts back into the file ``data``
+    (None: none). Only one this machine pinned from a key, with its own stamp and
+    blobs, and only when the file has no ``arrangement`` (an older bench dropped
+    it) or a valid format-1 one stamped earlier. A key of a later format or an
+    invalid one is written back unchanged; a tree decoded from a blob and this
+    bench's local tree are never written by a restore."""
+    have = info_of(rec)
+    if have is None or have["from"] != "key":
+        return None
+    status, key = file_key(data)
+    if status == "none":
+        return have
+    if status == "valid" and order(have) > order(key_info(key)):
+        return have
+    return None
+
+
+def _ordered(out: dict) -> dict:
+    """``out`` with its ``arrangement`` as the last top-level key, so a Share and a
+    colleague's content edit fall in separate git hunks."""
+    if KEY in out:
+        out[KEY] = out.pop(KEY)
+    return out
+
+
+def _group_panels(layout: Any) -> dict:
+    """{group id: its panel entry} of a layout dict."""
+    panels = layout.get("panels") if isinstance(layout, dict) else None
+    return {p["id"]: p for p in (panels if isinstance(panels, list) else ())
+            if isinstance(p, dict) and p.get("kind") == "group"
+            and isinstance(p.get("id"), str)}
+
+
+def content_write(data: Any, layout: dict, restore: "dict | None" = None) -> dict:
+    """What a content write puts in a shared layout file (a project with
+    colleagues; DESIGN §8.5.4): a read-modify-write of the file ``data`` (None when
+    it is missing). ``layout`` is the live content; each group's ``state["dock"]``
+    is the file's for a group the file has, the live one for a new group, the
+    record's with a ``restore``. ``arrangement`` and ``dock.workspace`` are the
+    file's, or the restore's with its blobs. ``devices``, ``dock.geometry``,
+    ``dock.window`` and every other key are the file's: never this bench's. A
+    missing file is written anew with no devices and no window."""
+    out = copy.deepcopy(data) if isinstance(data, dict) else {"version": 1, "devices": []}
+    layout = copy.deepcopy(layout)
+    filed = _group_panels(data.get("layout") if isinstance(data, dict) else None)
+    rgroups = ((restore.get("blobs") or {}).get("groups") or {}) if restore else {}
+    for gid, entry in _group_panels(layout).items():
+        st = entry.get("state")
+        st = dict(st) if isinstance(st, dict) else {}
+        if gid in rgroups and rgroups[gid]:
+            st["dock"] = rgroups[gid]
+        elif gid in filed:
+            fst = filed[gid].get("state")
+            fblob = fst.get("dock") if isinstance(fst, dict) else None
+            if fblob is None:
+                st.pop("dock", None)
+            else:
+                st["dock"] = fblob
+        if st:
+            entry["state"] = st
+        else:
+            entry.pop("state", None)
+    out["layout"] = layout
+    if restore is not None:
+        out[KEY] = key_of(restore)
+        rblob = (restore.get("blobs") or {}).get("workspace")
+        if rblob:
+            dock = out.get("dock")
+            dock = dict(dock) if isinstance(dock, dict) else {}
+            dock["workspace"] = rblob
+            out["dock"] = dock
+    return _ordered(out)
+
+
+def new_layout_write(data: Any, layout: dict, workspace_blob: "str | None",
+                     key: dict) -> dict:
+    """A new shared layout (Add layout, a first "Default", "Working layout <host>",
+    sharing a project): the live content and blobs, the arrangement on screen as
+    its stamped ``key``, ``"devices": []`` and no window. Unknown top-level keys of a
+    file it replaces are kept."""
+    out = copy.deepcopy(data) if isinstance(data, dict) else {}
+    out["version"] = out.get("version", 1)
+    out["devices"] = []
+    out["layout"] = copy.deepcopy(layout)
+    dock = out.get("dock")
+    dock = {k: v for k, v in dock.items() if k not in ("geometry", "window")} \
+        if isinstance(dock, dict) else {}
+    if workspace_blob:
+        dock["workspace"] = workspace_blob
+    else:
+        dock.pop("workspace", None)
+    out["dock"] = dock
+    out[KEY] = key
+    return _ordered(out)
+
+
+def solo_write(data: Any, session: dict, key: "dict | None") -> dict:
+    """A solo project's layout file (DESIGN §8.5.4, Q-A6): a read-modify-write of the
+    file ``data`` with this bench's ``session`` (devices, layout, window and blobs,
+    as 1.4.2 wrote) and its arrangement as the stamped ``key``. A key of a later
+    format or an invalid one in the file is kept unchanged; every other key too."""
+    out = copy.deepcopy(data) if isinstance(data, dict) else {}
+    out["version"] = out.get("version", session.get("version", 1))
+    out["devices"] = session.get("devices", [])
+    out["layout"] = session.get("layout", {})
+    dock = out.get("dock")
+    dock = dict(dock) if isinstance(dock, dict) else {}
+    dock.update(session.get("dock") or {})
+    out["dock"] = dock
+    if key is not None and file_key(data)[0] not in ("newer", "invalid"):
+        out[KEY] = key
+    return _ordered(out)
+
+
+def has_git_remote(path: str) -> bool:
+    """Whether the project folder ``path`` is a git repository with a remote (a
+    local clone of a hub project, a project pushed elsewhere): its ``.git/config``
+    names one. Read directly, so it costs no git process; never raises."""
+    gitdir = os.path.join(path, ".git")
+    try:
+        if os.path.isfile(gitdir):                 # a worktree or submodule pointer
+            with open(gitdir, encoding="utf-8") as fh:
+                line = fh.read().strip()
+            if not line.startswith("gitdir:"):
+                return False
+            gitdir = os.path.normpath(os.path.join(path, line[len("gitdir:"):].strip()))
+        with open(os.path.join(gitdir, "config"), encoding="utf-8",
+                  errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    return re.search(r'^\s*\[remote\s+"[^"]*"\s*\]', text, re.M) is not None
+
+
+def has_colleagues(project: Any) -> bool:
+    """Whether a project has colleagues to share layouts with: a hub project, or one
+    with a git remote (DESIGN §8.5.2). A solo project (neither) keeps 1.4.2's
+    layouts, with the arrangement stored as a tree (Q-A6)."""
+    if project is None:
+        return False
+    if getattr(project, "is_hub", False):
+        return True
+    path = getattr(project, "path", None)
+    return bool(path) and has_git_remote(path)
+
+
+def today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())

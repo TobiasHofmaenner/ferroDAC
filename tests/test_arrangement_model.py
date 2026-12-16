@@ -449,3 +449,227 @@ def test_a_store_that_could_not_be_read_says_so(tmp_path):
     os.rmdir(path)
     s = A.ArrangementStore.load(path)
     assert not s.read_failed and s.writable
+
+
+# -- the shared arrangement (PR 14b): stamps, effective_shared, writes, the store ------
+
+def _key(tree, by="LABOR-1", at="2026-12-16T14:03:12Z"):
+    return {**A.canonical(tree), "shared_by": by, "shared_at": at}
+
+
+def _rec(tree, frm="key", by="LABOR-1", at="2026-12-16T14:03:12Z", kinds=None, **kw):
+    rec = {"shared": A.canonical(tree), "from": frm, "kinds": kinds or {}}
+    if frm == "key":
+        rec.update({"shared_by": by, "shared_at": at,
+                    "blobs": {"workspace": "W-" + at, "groups": {}}})
+    rec.update(kw)
+    return rec
+
+
+AB = _tree(h([0.3, 0.7], P("a"), P("b")))
+AB2 = _tree(h([0.6, 0.4], P("a"), P("b")))
+AB3 = _tree(v([0.5, 0.5], P("a"), P("b")))
+ROWS = rows("a", "b")
+
+
+def test_the_stamp_is_lamport_style_and_ties_order_alike_on_every_bench():
+    now = A.parse_stamp("2026-12-16T12:00:00Z")
+    ahead = "2027-12-16T12:00:00Z"                       # a bench a year ahead
+    assert A.stamp([], now=now) == "2026-12-16T12:00:00Z"
+    assert A.stamp([ahead, "2025-01-01T00:00:00Z", None, "junk"], now=now) \
+        == "2027-12-16T12:00:01Z"                         # later than all it has seen
+    assert A.stamp_ahead(ahead, now=now) and not A.stamp_ahead(A.stamp([], now=now), now=now)
+    assert A.stamp_text("LABOR-1", "2026-12-16T14:03:12Z") == "LABOR-1 shared on 16 Dec 2026"
+    assert A.stamp_text("LABOR-1", "2099-01-01T00:00:00Z") == "LABOR-1 shared"
+    a = {"tree": AB, "shared_at": "2026-12-16T14:03:12Z", "shared_by": "B"}
+    b = {"tree": AB2, "shared_at": "2026-12-16T14:03:12Z", "shared_by": "A"}
+    c = {"tree": AB3, "shared_at": "2026-12-16T14:03:12Z", "shared_by": "B"}
+    assert A.order(a) > A.order(b)                        # same second: by bench
+    assert (A.order(a) > A.order(c)) == (A.signature(AB) > A.signature(AB3))
+    assert A.order({"tree": AB, "shared_at": "2026-12-16T14:03:13Z", "shared_by": "A"}) \
+        > A.order(a)
+
+
+def test_a_file_key_is_valid_newer_invalid_or_none():
+    assert A.file_key({"layout": {}}) == ("none", None)
+    assert A.file_key(None) == ("none", None)
+    assert A.file_key({"arrangement": _key(AB)})[0] == "valid"
+    assert A.file_key({"arrangement": {**_key(AB), "format": 2}})[0] == "newer"
+    assert A.file_key({"arrangement": {"format": 1, "areas": {"top": {"node": {"x": 1}}}}}
+                      )[0] == "invalid"
+    legend = {**_key(AB), "legends": {"a": [0.1, 0.2]}}  # PR 15's optional key: kept
+    info = A.key_info(legend)
+    assert info["tree"]["legends"] == {"a": [0.1, 0.2]} and "shared_at" not in info["tree"]
+    assert A.key_of(info) == legend
+
+
+@pytest.mark.parametrize("file_key,rec,want_rule,want", [
+    ("older", "key", "1r", AB2),      # the record's later key is kept (restored later)
+    ("equal", "key", 1, AB),
+    ("newer", "key", 1, AB3),
+    ("missing", "key", 2, AB2),
+    ("format2", "key", 2, AB2),
+    ("invalid", "key", 2, AB2),
+    ("newer", "blob", 1, AB3),
+    ("missing", "blob", 2, AB2),
+    ("missing", "none", 3, AB),       # no record: the file's blob is decoded
+    ("newer", "none", 1, AB3),
+])
+def test_effective_shared_takes_the_first_rule_that_applies(
+        monkeypatch, file_key, rec, want_rule, want):
+    keys = {"older": _key(AB, at="2026-12-15T00:00:00Z"),
+            "equal": _key(AB, at="2026-12-16T14:03:12Z"),
+            "newer": _key(AB3, at="2026-12-17T00:00:00Z"),
+            "format2": {**_key(AB3), "format": 2},
+            "invalid": {"format": 1, "areas": 5}}
+    data = {"layout": {}, "dock": {"workspace": "BLOB"}}
+    if file_key in keys:
+        data["arrangement"] = keys[file_key]
+    record = {"key": _rec(AB2 if file_key != "equal" else AB),
+              "blob": _rec(AB2, frm="blob"), "none": None}[rec]
+    monkeypatch.setattr(A, "tree_from_session", lambda d: (A.canonical(AB), []))
+    got = A.effective_shared(data, record, ROWS)
+    assert got["rule"] == want_rule
+    assert A.diff(got["tree"], want) == []
+
+
+def test_effective_shared_fit_check_and_the_later_stamp_cutoff(monkeypatch):
+    monkeypatch.setattr(A, "tree_from_session", lambda d: (A.canonical(AB), []))
+    old = _rec(AB2, frm="blob", kinds={"a": "chart", "b": "chart"})
+    # the layout was deleted and re-created under the same name: other kinds
+    assert A.effective_shared({"layout": {}}, old, ROWS)["rule"] == 3
+    # nothing to decode: every panel side by side
+    monkeypatch.setattr(A, "tree_from_session", lambda d: (A.empty_tree(), []))
+    got = A.effective_shared(None, None, ROWS)
+    assert got["rule"] == 4 and got["from"] == "none"
+    # a key stamped after the open waits for the next open (the catch-up)
+    data = {"arrangement": _key(AB3, at="2026-12-17T00:00:00Z")}
+    cut = A.parse_stamp("2026-12-16T23:00:00Z")
+    assert A.effective_shared(data, _rec(AB2), ROWS, not_after=cut)["rule"] == 2
+    # a solo project's file written since by someone else: the record is not trusted
+    monkeypatch.setattr(A, "tree_from_session", lambda d: (A.canonical(AB3), []))
+    assert A.effective_shared({"layout": {}}, _rec(AB2, frm="blob"), ROWS,
+                              trust_record=False)["rule"] == 3
+
+
+def test_a_restore_writes_only_a_key_this_machine_pinned_with_a_later_stamp():
+    later = _rec(AB2, at="2026-12-17T00:00:00Z")
+    assert A.restore_for({"layout": {}}, later)["tree"] == A.canonical(AB2)
+    assert A.restore_for(None, later) is not None                        # a missing file
+    assert A.restore_for({"arrangement": _key(AB, at="2026-12-16T00:00:00Z")}, later)
+    assert A.restore_for({"arrangement": _key(AB, at="2026-12-18T00:00:00Z")}, later) is None
+    assert A.restore_for({"arrangement": {**_key(AB), "format": 2}}, later) is None
+    assert A.restore_for({"arrangement": {"format": 1, "areas": 5}}, later) is None
+    assert A.restore_for({"layout": {}}, _rec(AB2, frm="blob")) is None  # never a blob's
+    assert A.restore_for({"layout": {}}, {**later, "local": A.canonical(AB3)}
+                         )["tree"] == A.canonical(AB2)                    # never `local`
+
+
+def test_a_content_write_keeps_everything_but_the_content():
+    layout_file = {"panels": [{"id": "g", "kind": "group", "title": "G",
+                               "state": {"dock": "FILE-G", "later": 1}},
+                              {"id": "c", "kind": "chart", "title": "Old", "group": "g"}]}
+    data = {"version": 1, "devices": [{"uuid": "theirs"}], "layout": layout_file,
+            "dock": {"geometry": "GEO", "window": "WIN", "workspace": "FILE-W"},
+            "panel_order": {"x": [1]}, "later_key": {"y": 2},
+            "arrangement": {**_key(AB), "format": 2}}
+    live = {"panels": [{"id": "g", "kind": "group", "title": "G",
+                        "state": {"dock": "LIVE-G", "later": 1}},
+                       {"id": "c", "kind": "chart", "title": "New", "group": "g"},
+                       {"id": "g2", "kind": "group", "title": "G2",
+                        "state": {"dock": "LIVE-G2"}}], "routes": {}}
+    out = A.content_write(data, live)
+    assert out["layout"]["panels"][1]["title"] == "New"
+    assert out["layout"]["panels"][0]["state"] == {"dock": "FILE-G", "later": 1}
+    assert out["layout"]["panels"][2]["state"] == {"dock": "LIVE-G2"}    # a new group
+    for k in ("devices", "dock", "panel_order", "later_key", "arrangement", "version"):
+        assert out[k] == data[k], k
+    assert list(out)[-1] == "arrangement"
+    rest = _rec(AB2, at="2026-12-17T00:00:00Z")
+    rest["blobs"] = {"workspace": "REC-W", "groups": {"g": "REC-G"}}
+    out = A.content_write({**data, "arrangement": None}, live, A.info_of(rest))
+    assert out["arrangement"]["shared_at"] == "2026-12-17T00:00:00Z"
+    assert out["dock"]["workspace"] == "REC-W" and out["dock"]["geometry"] == "GEO"
+    assert out["layout"]["panels"][0]["state"]["dock"] == "REC-G"
+    new = A.content_write(None, live)                        # a missing file
+    assert new["devices"] == [] and "dock" not in new and "arrangement" not in new
+
+
+def test_a_new_layout_has_no_devices_or_window_and_a_solo_one_keeps_them():
+    live = {"panels": [{"id": "a", "kind": "chart", "title": "A"}]}
+    old = {"devices": [{"uuid": "x"}], "dock": {"geometry": "G", "window": "W",
+                                                "workspace": "OLD", "later": 3},
+           "later_key": 1}
+    out = A.new_layout_write(old, live, "LIVE", _key(AB))
+    assert out["devices"] == [] and out["dock"] == {"workspace": "LIVE", "later": 3}
+    assert out["later_key"] == 1 and list(out)[-1] == "arrangement"
+    sess = {"version": 1, "devices": [{"uuid": "mine"}], "layout": live,
+            "dock": {"geometry": "MG", "window": "MW", "workspace": "MS"}}
+    solo = A.solo_write(old, sess, _key(AB2))
+    assert solo["devices"] == [{"uuid": "mine"}] and solo["dock"]["geometry"] == "MG"
+    assert solo["dock"]["later"] == 3 and solo["later_key"] == 1
+    assert A.diff(solo["arrangement"], AB2) == []
+    kept = A.solo_write({**old, "arrangement": {**_key(AB), "format": 2}}, sess, _key(AB2))
+    assert kept["arrangement"]["format"] == 2                 # a later format: never replaced
+
+
+def test_store_pin_mine_migration_missing_since_and_rename(tmp_path):
+    path = str(tmp_path / "s.json")
+    s = A.ArrangementStore(path)
+    s.set_local("Main", AB, {"a": "chart", "b": "chart"})    # what 14a wrote
+    assert s.migrate("Main") and not s.migrate("Main")
+    assert s.local("Main") is None and s.shared_info("Main")["from"] == "blob"
+    assert A.diff(s.shown("Main"), AB) == []
+    info = {"tree": _key(AB2), "from": "key", "shared_by": "LABOR-1",
+            "shared_at": "2026-12-16T14:03:12Z", "blobs": {"workspace": "W"}}
+    info["tree"] = {k: v for k, v in info["tree"].items() if k not in ("shared_by",
+                                                                       "shared_at")}
+    s.pin("Main", info, {"a": "chart", "b": "chart"})
+    s.set_mine("Main", AB3, {"a": "chart", "b": "chart"}, A.signature(AB2))
+    assert A.diff(s.shown("Main"), AB3) == [] and s.local_base("Main") == A.signature(AB2)
+    s.clear_local("Main")
+    s.set_fronts("Main", {"a": "b"})
+    s.set_before("Main", AB3, "replaced")
+    s.save()
+    s2 = A.ArrangementStore.load(path)
+    assert s2.shared_info("Main")["shared_by"] == "LABOR-1"
+    assert s2.record("Main")["front"] == {"a": "b"} and s2.before("Main")["why"] == "replaced"
+    s2.data["working_key"] = "Main"
+    assert s2.move("Main", "Chamber") and s2.record("Main") is None
+    assert s2.working_key == "Chamber"
+    s2.set_local("Other", AB, {})
+    assert not s2.move("Chamber", "Other")                   # the new name has one
+    s2.sweep(["Other"], day="2026-12-20")
+    assert s2.record("Chamber")["missing_since"] == "2026-12-20"
+    s2.sweep(["Other"], day="2027-01-10")                     # 21 days: still kept
+    assert s2.record("Chamber") is not None
+    s2.sweep(["Other", "Chamber"], day="2027-01-10")          # back: found again
+    assert "missing_since" not in s2.record("Chamber")
+    s2.sweep(["Other"], day="2027-01-10")
+    s2.sweep(["Other"], day="2027-02-10")                     # 31 days: dropped
+    assert s2.record("Chamber") is None and s2.record("Other") is not None
+
+
+def test_a_git_remote_makes_a_project_one_with_colleagues(tmp_path):
+    import types
+    folder = tmp_path / "p"
+    (folder / ".git").mkdir(parents=True)
+    (folder / ".git" / "config").write_text("[core]\n\tbare = false\n", encoding="utf-8")
+    solo = types.SimpleNamespace(path=str(folder), is_hub=False)
+    assert not A.has_colleagues(solo) and not A.has_colleagues(None)
+    (folder / ".git" / "config").write_text(
+        '[core]\n\tbare = false\n[remote "origin"]\n\turl = https://x.invalid/p.git\n',
+        encoding="utf-8")
+    assert A.has_colleagues(solo)
+    assert A.has_colleagues(types.SimpleNamespace(path=str(tmp_path / "none"), is_hub=True))
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    (wt / ".git").write_text(f"gitdir: {folder / '.git'}\n", encoding="utf-8")
+    assert A.has_git_remote(str(wt))
+
+
+def test_panel_rows_of_a_layout_dict():
+    layout = {"panels": [{"id": "g", "kind": "group"}, {"id": "c", "kind": "chart",
+                                                         "group": "g"}, 5, {"kind": "x"}]}
+    assert A.panel_rows_of(layout) == [("g", "group", None), ("c", "chart", "g")]
+    assert A.panel_rows_of({"panels": 5}) == [] and A.panel_rows_of(None) == []
