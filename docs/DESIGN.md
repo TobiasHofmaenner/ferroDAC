@@ -1246,8 +1246,9 @@ stay as they are).
 
 *Designed 2026-12-16 from the user's decisions of that day, and revised the same day
 after three reviews (data safety, user goals, feasibility), each with offscreen
-probes. PR 14a (the arrangement engine) is built; what it does differently from the
-text below is in §8.5.14. 14b-d and 15 are not built yet. For the panel arrangement
+probes. PRs 14a (the arrangement engine) and 14b (the shared arrangement) are built;
+what they do differently from the text below is in §8.5.14 and §8.5.15. 14c-d and
+15 are not built yet. For the panel arrangement
 it replaces the foundation design's
 "shared, advisory, the newer side wins silently, still Qt's blob" (§23.4 and
 Q-F2(a) on branch `docs/foundation-design`), and in the release plan it replaces
@@ -2861,6 +2862,126 @@ differs from the text above, and why:
   it about 44 %), and on a narrow window it can stop at its minimum width. An even
   share for a row that is still a plain side-by-side row would match 1.4.2 more
   closely and stay deterministic; left for the user to decide.
+
+
+#### 8.5.15 As built: PR 14b (the shared arrangement)
+
+14b gives each layout of a project with colleagues one shared arrangement, kept as
+the top-level `arrangement` key of its file, and makes every layout write a
+read-modify-write. It shows no chip and has no Share (14c). What it built, where it
+differs from the text above, and why:
+
+- **Modules.** `core/arrangement.py` gains the stamp (`stamp`, `order`,
+  `stamp_text`), the key (`file_key`, `key_info`, `key_of`, `new_key`),
+  `effective_shared`, `restore_for`, the three writes (`content_write`,
+  `new_layout_write`, `solo_write`), `panel_rows_of` and `has_colleagues` (a hub
+  project, or `.git/config` names a remote: read directly, no git process; a
+  worktree's `gitdir:` pointer is followed). The store gains `shared` with `from`,
+  the stamp, `blobs` and `kinds`, `local` with `local_base`, `front`, `before`
+  (`set_before`), `missing_since` (`sweep`), `move`, and `migrate` (per field, run
+  at each open: an entry with `local` and no `shared`). The `unbound` record keeps
+  14a's `local`. `ProjectSyncService` gains `running(pid)`; `Dashboard` keeps
+  unknown keys of `layout` and of a known panel's `state`.
+- **Every layout write goes through `_write_session`.** For a layout file it reads
+  the file just before the atomic replace and keeps every key it does not write.
+  In a project with colleagues that is a new shared layout (live content and
+  blobs, the arrangement on screen as the stamped key, `"devices": []`, no
+  geometry or window); content autosaves write through `_write_layout_content`
+  (`content_write`, with the restore). In a solo project, or for a file outside
+  every project, it is this bench's whole session as 1.4.2 wrote it plus its
+  stamped arrangement; the file's stamp is reused while the tree is unchanged, so
+  an unchanged layout gives the same bytes. Identical bytes are never written
+  again. Sharing a project (`_layout_for_share`) writes the layout it makes in the
+  shared form, although the project is still solo at that moment.
+- **When the read fails.** A lock raises: nothing is written, the autosave reports
+  "Layout NOT autosaved", and the baseline and `_publish_pending` stay. A file that
+  is not JSON is copied aside first (`_quarantine_session`: `<name>.json.restore-
+  failed-<time>` next to it, as 1.4.2 does for a layout that does not import);
+  **when that copy cannot be made the write is refused too**, rather than written
+  over bytes nobody kept. A missing file written by a content change gets the live
+  content (with the live group blobs, which are part of `layout`), no devices or
+  window, and the record's key with its blobs when it came from a key; without one
+  it gets no `dock.workspace` (the live one would be this bench's arrangement).
+- **The bug b gate** is as specified, for hub and git-remote projects alike; the
+  `_loaded_from` guard stays hub-only, as in 1.4.2. `_named_layout_is_ours` is
+  gone with the branch it served.
+- **A colleague's rename is also found by the content this bench loaded.** Since an
+  unedited file is no longer rewritten into the form its import gives, an older
+  file keeps the form it arrived in, and its canonical content can differ from the
+  session's. `_reopen_after_delete` therefore also matches a layout whose content
+  signature is the note's `shared` when the session is unchanged since (`here`).
+  Without it, `test_a_deleted_layout_is_not_brought_back[colleague-renamed]` kept a
+  copy aside and lost the rename.
+- **Writes that wait for a sync.** The content autosave waits while
+  `running(pid)`: it is queued once and runs from the sync service's `changed`
+  signal, and only while the same layout of the same project is still open (else
+  the change is in `working.json`, whose note says "changed here", and the next
+  open publishes it). File ▸ Add Layout waits the same way and says so in the status
+  bar. **Open-time new layouts do not wait** (the first "Default" of a project with
+  no layout, "Working layout <host>" of a binding, the layout Share project makes):
+  an open cannot be postponed, the "Working layout" name is unique to the bench, and
+  "Default" is made only when the project has no layout at all; they are as exposed
+  to the race as every 1.4.2 write was.
+- **Which tree an open shows** (`_arrangement_for_open`, with an explicit `bound`
+  where the bound layout is not `layout_from` or working.json's): in a project with
+  colleagues, the bound layout's `local` when it has one, else its pinned shared one
+  (`effective_shared`), with Q-A1's replacement; the first 1.4.3 open of
+  working.json's layout pins this bench's own blobs as the shared arrangement
+  (unless the file already has a key, which is adopted, and this bench's then goes
+  to `before`, `why: replaced`); a `working_sig` that no longer matches makes the
+  decoded tree `local` (an old `local` goes to `before`, `older version`). **A fresh
+  open shows `local` too** when this bench has one (the table says "shared"): a
+  first open has none, and a bench whose `working.json` is gone keeps its own
+  arrangement instead of losing it at the next write. In a solo project the store's
+  `shared` is the layout's arrangement as this bench keeps it; a File ▸ Open (and a
+  fresh open) keeps 14a's `file_sig` check, so a file someone else wrote since
+  without a newer key shows its own arrangement (`trust_record=False`), and this
+  bench's goes to `before` (`file changed`). The open saves the store at once.
+- **The status lines.** "Opened “Main” with the arrangement LABOR-1 shared on 16 Dec
+  2026." shows when the shared arrangement shown came from a key and differs from
+  the one this bench had pinned (or replaced its own); never at a bench's first
+  open of a layout. Q-A1 adds "Yours is kept on this bench." — the menu path
+  ("View ▸ Arrangement ▸ Back to my arrangement") joins the text in 14c, with the
+  menu. A colleague's rename says "…which holds the same dashboard, with this
+  bench's arrangement."
+- **Solo projects (Q-A6).** A gesture's save writes the open layout too (the
+  autosave runs). The autosave writes the layout after a content change or when
+  the arrangement on screen differs (`diff`) from the file's key (else from the
+  store's `shared`, for a file without one); a later-format or invalid key is never
+  replaced. The store's `shared` follows the intent at each `working.json` write
+  (`from: blob`) and is pinned `from: key` with the stamp the layout write used.
+  Front-tab changes are recorded but do not by themselves write the layout.
+- **The catch-up** keeps 1.4.2's tuple and adds the gesture count and the wall time
+  of the open. A gesture since the open skips the whole catch-up (the colleague's
+  content waits for the next open, as after an edit); a key stamped after the open is
+  passed over (`effective_shared(not_after=…)`), so the content shows and the Share
+  waits for the next open.
+- **Unknown keys.** A panel keeps the keys of its saved `state` that its `state()`
+  does not give back after `set_state` (a group box: every key but `dock`), and the
+  layout keeps keys outside the ones this build reads; the panel's own keys always
+  win, and a removed panel's kept keys go with it.
+- **The pre-1.4.3 copy** is made at the first `working.json` write of each project
+  on this bench, and the store notes it (`pre_1_4_3`), so a project 1.4.3 created
+  gets none later. A copy that cannot be made is logged; the write goes on.
+- **Existing tests changed** besides the three of §8.5.11: the 14b probes of
+  `tests/test_layout_fidelity.py` are tests now (with hub and git-remote variants, a
+  solo counterpart of the window probe, and the splitter-drag test run in a
+  git-remote and in a solo project); "a layout that arrived while closed" stays
+  xfail but makes an edit, since a bare autosave no longer rewrites a solo layout;
+  `SHARED_KEYS` of `tests/test_shared_layout_binding.py` includes `arrangement`;
+  14a tests that hand-edit a file "as 1.4.2 wrote it" now drop the key (1.4.2
+  does), a solo store's record is `shared`, and the fresh-open test asserts the
+  file's arrangement; `tests/test_no_floating_docks.py`'s legacy file has no key.
+  New: `tests/test_arrangement_shared.py` (write rules, restores, later formats,
+  clocks — each bench makes a new shared arrangement of the layout, as Share will
+  in 14c —, renames also through the catch-up, the migration of the seven real files
+  of the two-bench run in `tests/data/arrangement_two_bench.json`, the rule-3 probe
+  inverted, rollback and re-upgrade, the fresh open in the constructor, the reopen
+  matrix of 36 cases, the catch-up guards, File ▸ Open, unknown keys) and the
+  Qt-free cases in `tests/test_arrangement_model.py`.
+- **Not in 14b:** the chip, Share and its retry, Save arrangement as new layout,
+  Reset, Undo reset and Back to my arrangement, the window title and the `layout.*`
+  verbs (14c); `panel_order` and view state (15).
 
 ---
 
