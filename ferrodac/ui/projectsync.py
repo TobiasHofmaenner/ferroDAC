@@ -466,7 +466,9 @@ class ProjectSyncService(QObject):
             self._asset_until[pid] = time.monotonic() + self.ASSET_IDLE_COOLDOWN_S
         if pid in self._again:
             self._again.discard(pid)
-            QTimer.singleShot(0, lambda pid=pid: self.sync(pid, "again"))
+            # bound to this service: a follow-up left queued when it is deleted
+            # (its window closed) is dropped, not run on the deleted object
+            QTimer.singleShot(0, self, lambda pid=pid: self.sync(pid, "again"))
         self._next_later()
         self.changed.emit(pid)
 

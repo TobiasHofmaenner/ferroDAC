@@ -204,6 +204,25 @@ def test_requests_while_in_flight_run_once_more_afterwards(qapp, tmp_path, monke
     r.runner.complete_all()
 
 
+def test_the_sync_asked_for_again_ends_with_its_service(qapp, tmp_path, monkeypatch,
+                                                        git_isolated):
+    """The follow-up sync queued when an in-flight one ends belongs to its service:
+    once the service is deleted (its window closed) it asks for nothing. It used to
+    run anyway, on the deleted object, inside whatever processed events next: under
+    pytest-xdist that was a later test on the same worker, failing with 'Signal
+    source has been deleted'."""
+    from qtpy.QtCore import QCoreApplication, QEvent
+    r = _rig(qapp, tmp_path, monkeypatch)
+    assert r.svc.touch("p1", "activate")
+    assert r.svc.touch("p1", "activate")                  # asked for again in flight
+    r.runner.complete_all()                               # the follow-up is now queued
+    r.svc.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    for _ in range(5):
+        qapp.processEvents()                              # raised RuntimeError before
+    assert r.runner.pending() == []
+
+
 def test_nothing_happens_without_a_remote_or_a_link(qapp, tmp_path, monkeypatch,
                                                     git_isolated):
     r = _rig(qapp, tmp_path, monkeypatch, connected=False)
