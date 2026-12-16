@@ -223,6 +223,28 @@ def test_the_sync_asked_for_again_ends_with_its_service(qapp, tmp_path, monkeypa
     assert r.runner.pending() == []
 
 
+def test_the_syncs_waiting_for_a_slot_end_with_their_service(qapp, tmp_path,
+                                                             monkeypatch, git_isolated):
+    """The syncs waiting for a free slot are started on the next event-loop turn: that
+    call belongs to the service too. Deleted first (its window closed), nothing starts:
+    it used to start a git op on the deleted service and then raise 'Signal source has
+    been deleted' in whatever processed events next."""
+    from qtpy.QtCore import QCoreApplication, QEvent
+    r = _rig(qapp, tmp_path, monkeypatch)
+    for pid in ("q1", "q2", "q3"):
+        (tmp_path / pid).mkdir()
+        r.mgr.add(pid, tmp_path / pid, pid, remote=str(r.bare))
+        assert r.svc.touch(pid, "records")
+    assert r.svc._waiting == ["q3"]                       # both slots taken
+    r.runner.complete_all()                               # q1 + q2 done: q3 is queued
+    calls = len(r.runner.calls)
+    r.svc.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    for _ in range(5):
+        qapp.processEvents()                              # raised RuntimeError before
+    assert len(r.runner.calls) == calls                   # no git op on a deleted service
+
+
 def test_nothing_happens_without_a_remote_or_a_link(qapp, tmp_path, monkeypatch,
                                                     git_isolated):
     r = _rig(qapp, tmp_path, monkeypatch, connected=False)

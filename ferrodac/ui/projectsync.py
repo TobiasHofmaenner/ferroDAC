@@ -491,9 +491,10 @@ class ProjectSyncService(QObject):
 
     def _next_later(self) -> None:
         """A slot came free: start the syncs waiting for one (next event-loop turn,
-        after a follow-up sync of the project that just finished)."""
+        after a follow-up sync of the project that just finished). Bound to this
+        service like that follow-up: deleted first, nothing starts."""
         if self._waiting:
-            QTimer.singleShot(0, self._start_waiting)
+            QTimer.singleShot(0, self, self._start_waiting)
 
     def _start_waiting(self) -> None:
         while self._waiting and len(self._inflight) < self.MAX_PARALLEL:
