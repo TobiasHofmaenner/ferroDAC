@@ -32,16 +32,27 @@ OPEN_COMMENT = "recording…"
 #: A recording added at a past moment spans this share of the visible time axis
 #: from there (user request #17, 2026-12-14) — clamped to now, never in the future.
 PAST_SPAN_SHARE = 0.10
-#: ... and is not offered when the clamp to now leaves less than this share of the
-#: visible time: the moment is the live edge itself ("now"), not one that passed.
+#: ... and is not offered when the clamp to now leaves less than the last instant
+#: before now: under a second, or 1 % of the visible time on a view under 100 s.
+#: The moment is the live edge itself ("now"), not one that has passed.
+PAST_MIN_S = 1.0
 PAST_MIN_SHARE = 0.01
-#: the visible time assumed where a view has no time axis (the Events list) and
-#: the app knows no window: the time context's default width
+#: the visible time assumed where a view has no time axis (an event card): a
+#: recording added there spans a tenth of it, one minute
 DEFAULT_VISIBLE_S = 600.0
+#: no recording starts before this (2000-01-01 UTC): no data is from then, and an
+#: empty chart's default axis shows 1970 (a pre-1970 time also breaks Windows'
+#: localtime, which names the run folder)
+EARLIEST_T = 946684800.0
+#: a recording added afterwards that is longer than this asks for a second OK:
+#: its run bundle exports every channel's data over the span into the project's
+#: reports, and the project's history keeps it
+LONG_RECORDING_S = 3600.0
 
 #: why ``past_span`` offers no recording at a moment
 NOT_YET = "not recorded yet"
 TOO_CLOSE = "too close to now"
+TOO_EARLY = "no data from then"
 
 
 def past_span(t, visible, now) -> tuple:
@@ -50,9 +61,10 @@ def past_span(t, visible, now) -> tuple:
     not finite: ``DEFAULT_VISIBLE_S``), the end clamped to ``now``.
 
     Returns ``(t0, t1, "")``, or ``(t0, t0, reason)`` when no recording can be made
-    there: ``t`` is at or after ``now`` (``NOT_YET``), or so close to it that the
-    clamped span is shorter than ``PAST_MIN_SHARE`` of the visible time
-    (``TOO_CLOSE``). Never a zero-length or a future span."""
+    there: ``t`` is at or after ``now`` (``NOT_YET``); so close to it that the
+    clamped span is shorter than ``PAST_MIN_S`` (or ``PAST_MIN_SHARE`` of a view
+    under 100 s: ``TOO_CLOSE``); or before ``EARLIEST_T`` (``TOO_EARLY``). Never a
+    zero-length or a future span."""
     t0, now = float(t), float(now)
     try:
         vis = float(visible) if visible is not None else 0.0
@@ -62,8 +74,10 @@ def past_span(t, visible, now) -> tuple:
         vis = DEFAULT_VISIBLE_S
     if not t0 < now:
         return t0, t0, NOT_YET
+    if not t0 >= EARLIEST_T:
+        return t0, t0, TOO_EARLY
     t1 = min(t0 + PAST_SPAN_SHARE * vis, now)
-    if t1 - t0 < PAST_MIN_SHARE * vis:
+    if t1 - t0 < min(PAST_MIN_S, PAST_MIN_SHARE * vis):
         return t0, t0, TOO_CLOSE
     return t0, t1, ""
 
@@ -129,11 +143,13 @@ class RecordingController:
         closed REC marker ■ Stop leaves behind — filed, stamped and published by
         the marker model like any recording — then finalised (exported as a run
         bundle) like one. Returns the marker id. Raises ``ValueError`` unless
-        ``t0 < t1 <= now``: a recording made afterwards is never open, empty or in
-        the future."""
+        ``EARLIEST_T <= t0 < t1 <= now``: a recording made afterwards is never
+        open, empty, in the future or from before there was data."""
         t0, t1 = float(t0), float(t1)
         if not (math.isfinite(t0) and math.isfinite(t1)) or not t0 < t1:
             raise ValueError("a recording's end must be after its start")
+        if t0 < EARLIEST_T:
+            raise ValueError("a recording cannot start before the year 2000")
         if t1 > self._now():
             raise ValueError("a recording's end cannot be in the future")
         mid = self._markers.add(t0, kind=RECORDING, label=label or "REC",

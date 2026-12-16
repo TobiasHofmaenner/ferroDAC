@@ -505,7 +505,6 @@ class MainWindow(QMainWindow):
                                        for p in self._project_mgr.projects()]
             if getattr(self, "_project_mgr", None) else [])
         self.events_panel.on_add_recording = self._add_recording_at   # card ▸ Add recording
-        self.events_panel.visible_span = self._charts_visible_span
         self.events_dock = QDockWidget("Events", self)
         self.events_dock.setObjectName("EventsDock")
         self.events_dock.setWidget(self.events_panel)
@@ -1426,23 +1425,18 @@ class MainWindow(QMainWindow):
                                        color=f["color"])
             self.events_dock.raise_()
 
-    def _charts_visible_span(self) -> "float | None":
-        """The time span the charts show (the time context's window), for a view
-        without a time axis of its own (an event card's *Add recording at …*)."""
-        tc = self.time_context
-        return float(tc.window_width) if tc is not None else None
-
     def _add_recording_at(self, t, visible=None):
         """The right-click *Add recording at …* of a chart, a waterfall, the
         Timeline or an event card (user request #17): the recording dialog for a
         span that starts at ``t`` and ends a tenth of ``visible`` (the view's time
-        span, seconds; None: the charts') later, never past now
-        (``core.recording.past_span``). At a moment that is now or later the status
-        bar says why and no dialog opens. OK makes an ordinary recording
-        (``_place_recording``). Returns its marker id, or None."""
+        span, seconds) later, never past now (``core.recording.past_span``). An
+        event card has no time axis (``visible`` None): its recording spans one
+        minute — not a tenth of the charts' window, which in grow mode is the
+        time since the app started. Where no recording can start (now or later,
+        the last instant, before any data) the status bar says why and no dialog
+        opens. OK makes an ordinary recording (``_place_recording``). Returns its
+        marker id, or None."""
         from ..core.recording import past_span
-        if visible is None:
-            visible = self._charts_visible_span()
         t0, t1, why = past_span(float(t), visible, time.time())
         if why:
             self.statusBar().showMessage(recording_refusal(t0, why), 10000)
@@ -1456,7 +1450,8 @@ class MainWindow(QMainWindow):
                                         comment=f["comment"], severity=f["severity"],
                                         color=f["color"])
         except ValueError as exc:                    # the end passed "now" meanwhile
-            self.statusBar().showMessage(f"No recording added: {exc}.", 10000)
+            self.statusBar().showMessage(
+                f"No recording added: {str(exc).rstrip('.')}.", 10000)
             return None
         self.events_dock.raise_()
         return mid
@@ -1468,7 +1463,7 @@ class MainWindow(QMainWindow):
         active project, stamped with the sample and published to the hub like
         theirs (``RecordingController.add_closed``), exported as a run bundle into
         the project's reports, and its cameras' ambient video cut into clips —
-        what a Stop does. Raises ``ValueError`` unless ``t0 < t1 <= now``."""
+        what a Stop does. Raises ``ValueError`` unless ``2000 <= t0 < t1 <= now``."""
         mid = self._recording.add_closed(t0, t1, label=label, comment=comment,
                                          severity=severity, color=color)
         if self._video_store is not None:
@@ -5448,6 +5443,10 @@ class MainWindow(QMainWindow):
 # --------------------------------------------------------------------------- #
 #  Bootstrap / theming
 # --------------------------------------------------------------------------- #
+#: a disabled menu entry's text under the dark theme (the status bar's muted grey)
+DISABLED_MENU_TEXT = "#7f8a99"
+
+
 def apply_dark_theme(app: QApplication) -> None:
     app.setStyle("Fusion")
     hints = app.styleHints()
@@ -5468,6 +5467,15 @@ def apply_dark_theme(app: QApplication) -> None:
     pal.setColor(QPalette.Highlight, QColor("#4fc3f7"))
     pal.setColor(QPalette.HighlightedText, QColor("#0b0e13"))
     app.setPalette(pal)
+    # menus only: a disabled entry ("Add recording at … (not recorded yet)", "(no
+    # procedure with a manual trigger)") is drawn muted — the palette above gives
+    # every colour group the same text colour, so it looked clickable
+    menu_pal = QPalette(pal)
+    for role in (QPalette.ColorRole.Text, QPalette.ColorRole.WindowText,
+                 QPalette.ColorRole.ButtonText):
+        menu_pal.setColor(QPalette.ColorGroup.Disabled, role, QColor(DISABLED_MENU_TEXT))
+    # (PySide6's stub types the class name as bytes; at run time it takes a str)
+    app.setPalette(menu_pal, "QMenu")  # pyright: ignore[reportArgumentType]
     app.setStyleSheet(
         """
         QWidget { font-size: 12px; }

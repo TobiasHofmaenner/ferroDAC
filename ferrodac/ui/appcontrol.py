@@ -2182,9 +2182,9 @@ def build_control_surface(app) -> ControlSurface:
                         "recording tag when done"}
     s.register("record.add", gui(_record_add),
                description="Add a recording AFTERWARDS over [t0, t1], time that has already "
-                           "passed (unix seconds; t0 < t1 <= now) — the same closed recording "
-                           "tag and auto-exported run bundle a record.start / record.stop "
-                           "pair leaves. Optionally 'label'/'comment' it.",
+                           "passed (unix seconds; 2000 <= t0 < t1 <= now) — the same closed "
+                           "recording tag and auto-exported run bundle a record.start / "
+                           "record.stop pair leaves. Optionally 'label'/'comment' it.",
                params={"t0": {"type": "number", "required": True},
                        "t1": {"type": "number", "required": True},
                        "label": {"type": "string"}, "comment": {"type": "string"}},

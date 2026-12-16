@@ -55,12 +55,13 @@ from qtpy.QtWidgets import (
 from ..core.manager import DeviceManager
 from ..core.device import DeviceDescriptor, RateMode, SinkKind, is_simulated
 from ..core.reading import status_text
+from ..core.recording import EARLIEST_T, LONG_RECORDING_S
 from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
 from ._common import (FLAG_COLOR, STATUS_COLORS, app_settings, clear_layout, clock_text,
-                      color_for, fmt, recording_entry)
+                      color_for, fmt, recording_entry, span_text)
 from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
@@ -1909,15 +1910,20 @@ class _MarkerDialog(QDialog):
     ``t_end`` (with ``t``) makes it the dialog of a NEW recording over time that has
     already passed (a view's right-click *Add recording at …*): the type is fixed
     to recording, and editable Start and End rows replace the Time row; OK refuses
-    an end that is not after the start or lies in the future. A tag dialog never
-    yields a recording or a photo: typing either type is refused at OK the same way
-    (a recording needs an end, a photo its file)."""
+    an end that is not after the start or lies in the future, and a span longer than
+    ``LONG_RECORDING_S`` takes a second OK (its export goes into the project's
+    reports and history). It opens in the Label, as the tag dialog does: typing a
+    name never lands in a date (the edits step seconds, and start no earlier than
+    ``EARLIEST_T``). A tag dialog never yields a recording or a photo: typing
+    either type is refused at OK the same way (a recording needs an end, a photo
+    its file)."""
 
     def __init__(self, label="", comment="", parent=None, *, kind=TAG,
                  severity="info", color=None, kinds=(), lock_kind=False,
                  proc_kinds=(), t=None, t_end=None):
         super().__init__(parent)
         self._span = None                        # (start edit, end edit, t, t_end)
+        self._confirmed = None                   # the long span a first OK was shown
         new_recording = t is not None and t_end is not None   # over the past
         if new_recording:
             kind, lock_kind = RECORDING, True
@@ -1996,25 +2002,40 @@ class _MarkerDialog(QDialog):
         row.addWidget(cancel)
         row.addWidget(ok)
         form.addRow(row)
+        if self._span is not None:
+            # a new recording opens in its name, like the tag dialog: the habit
+            # "type a name, Enter" must not land in the Start's year
+            self._label.setFocus(Qt.FocusReason.OtherFocusReason)
 
     def _add_span_rows(self, form, t0: float, t1: float) -> None:
         """Start, End and Length rows of a new recording's dialog. An edit shows
-        whole seconds; an untouched one keeps the exact time it was given."""
+        whole seconds (milliseconds for a span under 10 s, which could otherwise
+        show the same second twice); an untouched one keeps the exact time it was
+        given. The edits step seconds (a wheel notch or an arrow key moves the
+        span by a second, not by a year) and go back no further than
+        ``EARLIEST_T``."""
+        fmt_ = "yyyy-MM-dd HH:mm:ss" + (".zzz" if t1 - t0 < 10.0 else "")
+        earliest = QDateTime.fromMSecsSinceEpoch(int(EARLIEST_T * 1000))
         edits = []
         for name, t, tip in (
                 ("Start", t0, "Where the recording begins: the moment you right-clicked"),
-                ("End", t1, "Where the recording ends: a tenth of the visible time "
-                            "later, never past now")):
+                ("End", t1, "Where the recording ends; it cannot be later than now")):
             e = QDateTimeEdit(QDateTime.fromMSecsSinceEpoch(int(round(t * 1000))))
-            e.setDisplayFormat("yyyy-MM-dd HH:mm:ss")
+            e.setDisplayFormat(fmt_)
+            e.setMinimumDateTime(earliest)
             e.setCalendarPopup(True)
+            e.setCurrentSection(QDateTimeEdit.Section.SecondSection)
             e.setToolTip(tip)
             form.addRow(name, e)
             edits.append(e)
         self._span = (edits[0], edits[1], t0, t1)
         self._length = QLabel()
-        self._length.setStyleSheet("color:#8b95a4;")
         form.addRow("Length", self._length)
+        self._long = QLabel()                    # the cost of a long recording
+        self._long.setWordWrap(True)
+        self._long.setStyleSheet(f"color:{FLAG_COLOR};")
+        self._long.setVisible(False)
+        form.addRow(self._long)
         for e in edits:
             e.dateTimeChanged.connect(self._show_length)
         self._show_length()
@@ -2028,7 +2049,17 @@ class _MarkerDialog(QDialog):
 
     def _show_length(self, *_) -> None:
         a, b = self.span() or (0.0, 0.0)
-        self._length.setText(_length_text(b - a) if b > a else "—")
+        self._length.setText(span_text(b - a) if b > a else "—")
+        long_ = b - a > LONG_RECORDING_S
+        self._length.setStyleSheet(f"color:{FLAG_COLOR if long_ else '#8b95a4'};")
+        self._long.setText(
+            f"Long recording: every channel's data over {span_text(b - a)} is "
+            "exported into the project's reports and kept in the project's "
+            "history." if long_ else "")
+        if long_ != self._long.isVisibleTo(self):
+            self._long.setVisible(long_)
+            if self.isVisible():                 # (before show: sized when shown)
+                self._fit()
 
     def refusal(self) -> str:
         """Why OK was refused ("" when it was not)."""
@@ -2036,9 +2067,14 @@ class _MarkerDialog(QDialog):
 
     def _refuse(self, text: str) -> None:
         """Show why OK did not close the dialog, the dialog grown to the wrapped
-        line (a top-level layout does not count a word-wrapped label's height)."""
+        line."""
         self._refusal.setText(text)
         self._refusal.setVisible(True)
+        self._fit()
+
+    def _fit(self) -> None:
+        """Grow the dialog to its wrapped lines (a top-level layout does not count
+        a word-wrapped label's height)."""
         lay = self.layout()
         if lay is not None:
             lay.activate()
@@ -2070,6 +2106,11 @@ class _MarkerDialog(QDialog):
             if b > time.time():
                 self._refuse("The end is in the future: a recording added afterwards "
                              "covers time that has already passed.")
+                return
+            if b - a > LONG_RECORDING_S and self._confirmed != span:
+                self._confirmed = span            # the same span's next OK adds it
+                self._refuse(f"This recording is {span_text(b - a)} long: press OK "
+                             "again to add it, or shorten it.")
                 return
         super().accept()
 
@@ -2129,19 +2170,6 @@ def _edit_time(edit, given: float) -> float:
     still shows it (the edit holds milliseconds; a click time has more)."""
     ms = edit.dateTime().toMSecsSinceEpoch()
     return float(given) if ms == int(round(given * 1000)) else ms / 1000.0
-
-
-def _length_text(seconds: float) -> str:
-    """A recording's length for the dialog: '0.5 s', '42 s', '6 min 30 s', '2.5 h'."""
-    if seconds < 9.95:
-        return f"{seconds:.1f} s"
-    whole = int(round(seconds))
-    if whole < 60:
-        return f"{whole} s"
-    if whole < 3600:
-        m, sec = divmod(whole, 60)
-        return f"{m} min {sec} s" if sec else f"{m} min"
-    return f"{seconds / 3600:.1f} h"
 
 
 def _dispose_widget(w) -> None:
@@ -2219,7 +2247,6 @@ class EventsPanel(QWidget):
         self._on_add_tag = on_add_tag                   # (t | None) -> the app's tag dialog
         self.on_add_recording = None                    # (t, visible) -> the app's
         #                                                 recording dialog (set by the app)
-        self.visible_span = lambda: None                # () -> seconds the charts show
         self._names_provider = names_provider           # (axis) -> {value: display name}
         self.procedure_kinds = lambda: []               # () -> [(kind, procedure names)]
         self._filters = None                            # the Filters group, built on demand
@@ -2863,7 +2890,7 @@ class EventsPanel(QWidget):
     def _group_menu(self, mid):
         """Right-click on a card: *Add tag at <this event's time>…* (a note at the
         moment a device event or another tag marks) and *Add recording at <that
-        time>…* (over a tenth of the time the charts show, ``visible_span``), then
+        time>…* (a card has no time axis: one minute from there), then
         hide (or show) every tag that shares this one's label, device, type,
         severity or origin, with the count, plus Edit."""
         m = self.markers.get(mid)
@@ -2880,14 +2907,13 @@ class EventsPanel(QWidget):
                 add.triggered.connect(lambda _=False, cb=cb, t=float(m.t): cb(t))
         rec_cb = self.on_add_recording
         if rec_cb is not None:
-            visible = self.visible_span()
-            text, enabled, tip = recording_entry(float(m.t), visible)
+            text, enabled, tip = recording_entry(float(m.t), None)
             rec = menu.addAction(text)
             if rec is not None:
                 rec.setEnabled(enabled)
                 rec.setToolTip(tip)
                 rec.triggered.connect(
-                    lambda _=False, cb=rec_cb, t=float(m.t), v=visible: cb(t, v))
+                    lambda _=False, cb=rec_cb, t=float(m.t): cb(t, None))
         if cb is not None or rec_cb is not None:
             menu.addSeparator()
         for axis, title in GROUP_AXES:

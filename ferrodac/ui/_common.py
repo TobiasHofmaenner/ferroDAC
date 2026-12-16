@@ -95,30 +95,53 @@ def clock_text(t: float, ref: "float | None" = None) -> str:
 
 
 # -- *Add recording at <time>…* (user request #17): one wording for every view --
-_RECORD_TIP = ("A recording can only cover time that has already passed.\n"
-               "To record from now on, use ● Record.")
+def span_text(seconds: float) -> str:
+    """A recording's length in words: '0.5 s', '42 s', '6 min 30 s', '2.5 h'."""
+    if seconds < 9.95:
+        return f"{seconds:.1f} s"
+    whole = int(round(seconds))
+    if whole < 60:
+        return f"{whole} s"
+    if whole < 3600:
+        m, sec = divmod(whole, 60)
+        return f"{m} min {sec} s" if sec else f"{m} min"
+    return f"{seconds / 3600:.1f} h"
+
+
+def _refusal_advice(reason: str) -> str:
+    """What to do instead, for ``core.recording.past_span``'s ``reason``."""
+    from ..core.recording import NOT_YET, TOO_CLOSE
+    if reason == NOT_YET:
+        return ("A recording added here covers time that has already passed.\n"
+                "To record from now on, use ● Record.")
+    if reason == TOO_CLOSE:
+        return ("That moment is less than a second ago: pick an earlier moment,\n"
+                "or use ● Record to record from now on.")
+    return "There is no data from that time: pick a moment that has data."
 
 
 def recording_refusal(t: float, reason: str) -> str:
     """Why no recording is made at ``t`` (``core.recording.past_span``'s reason),
-    as one sentence for the status bar."""
-    return (f"No recording added at {clock_text(t)}: that moment is {reason}. "
-            "A recording added afterwards covers time that has already passed; "
-            "to record from now on, use ● Record.")
+    as one line for the status bar."""
+    advice = _refusal_advice(reason).replace("\n", " ")
+    return f"No recording added at {clock_text(t)} ({reason}). {advice}"
 
 
 def recording_entry(t: float, visible, now: "float | None" = None) -> tuple:
     """``(text, enabled, tooltip)`` of the *Add recording at <time>…* entry a view's
     right-click menu shows for the moment ``t`` when the view shows ``visible``
-    seconds of time: disabled, with the reason in its text, where
-    ``core.recording.past_span`` offers no recording (the moment is now or later)."""
-    from ..core.recording import PAST_SPAN_SHARE, past_span
+    seconds of time (None: a view without a time axis, an event card): disabled,
+    with the reason in brackets, where ``core.recording.past_span`` offers no
+    recording (the moment is now or later, the last instant, or before any data);
+    otherwise the tooltip names the length it offers."""
+    from ..core.recording import past_span
     when = clock_text(t)
-    _t0, _t1, why = past_span(t, visible, time.time() if now is None else now)
+    t0, t1, why = past_span(t, visible, time.time() if now is None else now)
     if why:
-        return f"Add recording at {when}: {why}", False, _RECORD_TIP
-    share = f"{PAST_SPAN_SHARE:.0%}"
+        return f"Add recording at {when} ({why})", False, _refusal_advice(why)
+    rule = ("a tenth of the visible time, never past now" if visible is not None
+            else "never past now")
     return (f"Add recording at {when}…", True,
-            f"A recording from this moment over {share} of the visible time (never "
-            "past now),\nkept and exported like one made with ● Record and ■ Stop.\n"
+            f"A recording from this moment, {span_text(t1 - t0)} long ({rule}),\n"
+            "kept and exported like one made with ● Record and ■ Stop.\n"
             "The dialog shows its start and end, and you can change them.")
