@@ -79,6 +79,19 @@ class _Stub:
             types.SimpleNamespace(t0=a, t1=b) for a, b in self.cov])
 
 
+@pytest.fixture(autouse=True)
+def _no_hub_threads_left():
+    """The background fetches a test here starts (refresh_catalog's and the async
+    coverage refresh's daemon threads on a fake hung stub, each up to its timeout)
+    end before the next test, so they never run into another module's timing
+    test (Windows CI: test_hub_projects' loop-stall check failed after these)."""
+    yield
+    deadline = time.monotonic() + 5.0
+    for th in threading.enumerate():
+        if th.name in ("hub-catalog", "hub-cov-refresh") and th.is_alive():
+            th.join(max(0.0, deadline - time.monotonic()))
+
+
 def _tier(stub, timeout=0.4):
     t = HubReadTier.__new__(HubReadTier)                      # no channel: stub faked
     t.stub, t.token, t.timeout = stub, "", timeout

@@ -8,6 +8,7 @@ publish writes a real folder, a fresh hub reloads from the folders, LWW + delete
 work, and the folder round-trips through the local Project class.
 """
 
+import gc
 import os
 import tempfile
 
@@ -339,7 +340,15 @@ def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, mon
         assert ev.project.git_remote == "https://git/P1.git"
         assert ev.project.version == 1                  # same version: no LWW bump
 
-    asyncio.run(run())
+    # the stall check is about PublishProject blocking the loop, not a garbage
+    # collection pause landing in its window (0.13-0.27 s on Windows CI late in
+    # the suite): collect first, then keep the collector off while it runs
+    gc.collect()
+    gc.disable()
+    try:
+        asyncio.run(run())
+    finally:
+        gc.enable()
     assert gitea.calls == ["P1"]
     assert hub._projects["P1"].git_remote == "https://git/P1.git"
     assert Project(str(tmp_path / "p" / "P1")).git_remote == "https://git/P1.git"
