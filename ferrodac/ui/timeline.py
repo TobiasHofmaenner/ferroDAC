@@ -63,6 +63,14 @@ def _alive(widget) -> bool:
     return True                                      # unknown binding → assume alive
 
 
+def _over_time(plot, scene_pos) -> bool:
+    """True when a scene point lies over the plot's time span (horizontally inside
+    its data area), not over the name or value column at its left or right — a
+    time read there would be one off the visible span."""
+    r = plot.getPlotItem().getViewBox().sceneBoundingRect()
+    return r.left() <= scene_pos.x() <= r.right()
+
+
 class CpuBars(QtWidgets.QWidget):
     """One mini bar per logical core (green/amber/red by load)."""
 
@@ -227,6 +235,8 @@ class _TagMenu(QtCore.QObject):
     def _click(self, ev):
         if ev.button() != QtCore.Qt.MouseButton.RightButton or ev.double():
             return
+        if not _over_time(self.plot, ev.scenePos()):   # a name or value column
+            return
         try:
             t = self.time_at(ev.scenePos())
         except (AttributeError, TypeError, ValueError):
@@ -238,8 +248,115 @@ class _TagMenu(QtCore.QObject):
         menu.popup(ev.screenPos().toPoint())
 
 
+class _RowGutter(pg.AxisItem):
+    """The ribbon's left label column (request #21): each row's name beside its
+    bars, never over them, in the row's colour and cut with "…" to the column's
+    width. Hovering a name shows it in full with its source id; a wheel turn over
+    the names scrolls the rows (over the bars the wheel still zooms time). It is
+    the plot's left axis, so it follows the rows' y range by itself."""
+
+    _PAD = 6                                  # px of air left and right of a name
+
+    def __init__(self):
+        super().__init__("left")
+        self._rows: list = []                 # (y centre, text, colour, tip)
+        self.on_wheel: "Callable[[float], object] | None" = None   # set by the ribbon
+        self.setStyle(tickLength=0)           # no ticks: nothing reaches into the plot
+        self.setAcceptHoverEvents(True)
+
+    def set_rows(self, rows) -> None:
+        self._rows = list(rows)
+        self.update()
+
+    def _frame(self):
+        """(local rect, y range low, high), or None while it has no size/range."""
+        b = self.mapRectFromParent(self.geometry())
+        lo, hi = (float(v) for v in self.range)
+        if b.height() <= 0 or hi <= lo:
+            return None
+        return b, lo, hi
+
+    def row_at(self, y_local: float):
+        """The (y, text, colour, tip) row under local y, or None."""
+        fr = self._frame()
+        if fr is None:
+            return None
+        b, lo, hi = fr
+        v = hi - (y_local - b.top()) / b.height() * (hi - lo)
+        for row in self._rows:
+            if row[0] - 0.5 <= v < row[0] + 0.5:
+                return row
+        return None
+
+    def shown(self) -> list:
+        """The names drawn now, top to bottom, as painted (cut to the width)."""
+        fr = self._frame()
+        if fr is None:
+            return []
+        b, lo, hi = fr
+        fm = QtGui.QFontMetrics(self.font())
+        w = max(1, int(b.width()) - 2 * self._PAD)
+        return [fm.elidedText(text, QtCore.Qt.TextElideMode.ElideRight, w)
+                for y, text, _c, _t in sorted(self._rows, key=lambda r: -r[0])
+                if lo <= y <= hi]
+
+    def paint(self, p, opt, widget):
+        fr = self._frame()
+        if fr is None:
+            return
+        b, lo, hi = fr
+        p.setClipRect(b)
+        p.setRenderHint(QtGui.QPainter.RenderHint.TextAntialiasing, True)
+        p.setPen(QtGui.QColor("#2c2c3a"))                 # the column's right edge
+        x = b.right() - 1.0
+        p.drawLine(QtCore.QPointF(x, b.top()), QtCore.QPointF(x, b.bottom()))
+        p.setFont(self.font())
+        fm = QtGui.QFontMetrics(self.font())
+        w = max(1, int(b.width()) - 2 * self._PAD)
+        h = float(fm.height())
+        for y, text, colour, _tip in self._rows:
+            if y < lo - 1 or y > hi + 1:
+                continue
+            py = b.top() + (hi - y) / (hi - lo) * b.height()
+            p.setPen(QtGui.QColor(colour))
+            p.drawText(QtCore.QRectF(b.left() + self._PAD, py - h, w, 2 * h),
+                       int(QtCore.Qt.AlignmentFlag.AlignLeft
+                           | QtCore.Qt.AlignmentFlag.AlignVCenter),
+                       fm.elidedText(text, QtCore.Qt.TextElideMode.ElideRight, w))
+
+    def hoverEvent(self, ev):
+        if ev.isExit():
+            self.setToolTip("")
+            return
+        row = self.row_at(ev.pos().y())
+        self.setToolTip(row[3] if row is not None else "")
+
+    def wheelEvent(self, event):
+        if self.on_wheel is None:
+            event.ignore()
+            return
+        self.on_wheel(float(event.delta()))
+        event.accept()
+
+    def mouseDragEvent(self, event):
+        event.ignore()                        # the rows' y range is the scroll bar's
+
+    def mouseClickEvent(self, event):
+        event.ignore()
+
+
 class Ribbon(pg.PlotWidget):
-    """Per-source coverage tracks + a draggable window region + playhead."""
+    """Per-source coverage tracks + a draggable window region + playhead.
+
+    Every row keeps a fixed height (`ROW_PX`) however many there are: the y range
+    is derived from the plot's pixel height, the rows sit at the top, and when they
+    do not fit, `vbar` (a scroll bar the window places beside the ribbon) and the
+    wheel over the names scroll them. The names live in a left column (`_RowGutter`),
+    so they never cover the bars."""
+
+    ROW_PX = 22                    # one row's height in pixels: rows never squeeze
+    _GUTTER_MIN, _GUTTER_MAX = 90, 200       # the name column's width bounds (px)
+    _WHEEL_ROWS = 3                # rows scrolled per wheel notch over the names
 
     windowPreview = QtCore.Signal(float, float)         # live, during a drag (cheap)
     windowChanged = QtCore.Signal(float, float, str)    # release: mode front|back|move
@@ -257,15 +374,26 @@ class Ribbon(pg.PlotWidget):
 
     def __init__(self, sources, cover, t0, t1, names=None,
                  cameras=None, video_cover=None):
-        super().__init__(axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})
+        gutter = _RowGutter()
+        super().__init__(axisItems={"bottom": pg.DateAxisItem(orientation="bottom"),
+                                    "left": gutter})
         self.setBackground(_PANEL)
         self.setMenuEnabled(False)
         self.setMouseEnabled(x=True, y=False)
         self.hideButtons()
-        self.getAxis("left").setStyle(showValues=False)
-        self.getAxis("left").setWidth(60)
+        self._gutter = gutter
+        gutter.on_wheel = self._wheel_rows
+        # rows scroll by y range; the window lays this bar out beside the ribbon
+        # (a child until then, so showing it never opens a window of its own)
+        self.vbar = QtWidgets.QScrollBar(QtCore.Qt.Orientation.Vertical, self)
+        self.vbar.setToolTip("Scroll the channel rows (or turn the mouse wheel "
+                             "over the channel names)")
+        self.vbar.setSingleStep(self.ROW_PX)
+        self.vbar.hide()
+        self.vbar.valueChanged.connect(self._on_vbar)
+        self._scroll_px = 0.0                # how far the rows are scrolled down
         self._names = names or {}
-        self._labels = []
+        self._labels = []                    # (text, y, colour, tip) per source row
         self._bars = {}                      # source key -> its ONE BarGraphItem
         self._bar_state = {}                 # source key -> (y, intervals) last drawn
         self._region_ref = (t0, t1)          # last-set region (for edge detection)
@@ -282,14 +410,7 @@ class Ribbon(pg.PlotWidget):
         self._campaign = None
         self._campaign_item = None
         self._campaign_label = None
-        for i, key in enumerate(self._rows):
-            y = len(self._rows) - 1 - i
-            lab = pg.TextItem(self._names.get(key) or _label(key),
-                              color=color_for(key), anchor=(0, 0.5),
-                              fill=pg.mkBrush(18, 20, 30, 220))  # readable over its bar
-            self.addItem(lab)
-            lab.setZValue(25)             # keep labels above the coverage bars
-            self._labels.append((lab, y + 0.4))
+        self._label_rows()
         self._draw_bars(cover)
         self._draw_video_lanes()
         self._apply_yrange()
@@ -314,7 +435,10 @@ class Ribbon(pg.PlotWidget):
         self.set_now(t1)
         self.set_window(t0, t1)
         self.scene().sigMouseClicked.connect(self._click)
-        self.getPlotItem().getViewBox().sigXRangeChanged.connect(self._reflow)
+        vb = self.getPlotItem().getViewBox()
+        vb.sigXRangeChanged.connect(self._reflow)
+        vb.sigYRangeChanged.connect(self._reflow)   # the campaign label pins to the top
+        vb.sigResized.connect(self._apply_yrange)   # a taller plot shows more rows
         self._reflow()
 
     def _sync_bar_rows(self, rows, cover, items, state, y_of, style) -> None:
@@ -366,25 +490,94 @@ class Ribbon(pg.PlotWidget):
         """y of video lane j — a band directly below the scalar rows (negative)."""
         return -1.0 - j
 
-    def _apply_yrange(self) -> None:
-        lo = -(len(self._video_rows) + 0.5) if self._video_rows else -0.5
-        self.setYRange(lo, max(1, len(self._rows)), padding=0)
+    def _plot_px(self) -> float:
+        """The plot area's height in pixels (0 before it is laid out)."""
+        return float(self.getPlotItem().getViewBox().height())
+
+    def _apply_yrange(self, *_) -> None:
+        """Show the rows at `ROW_PX` each, top-aligned, scrolled down by
+        `_scroll_px`; size the scroll bar (hidden while every row fits). Rows
+        occupy [y, y+1): source rows y = n-1 .. 0, camera lanes y = -1, -2, ...
+        Before the plot has a height (not laid out yet) every row is shown."""
+        top = float(len(self._rows))
+        total = len(self._rows) + len(self._video_rows)
+        px = self._plot_px()
+        if px <= 1.0:                                # not laid out: show them all
+            self._scroll_px = overflow = 0.0
+            hi, span = top, float(max(1, total))
+        else:
+            overflow = max(0.0, total * self.ROW_PX - px)
+            self._scroll_px = min(max(0.0, self._scroll_px), overflow)
+            hi, span = top - self._scroll_px / self.ROW_PX, px / self.ROW_PX
+        self.setYRange(hi - span, hi, padding=0)
+        self._sync_vbar(overflow, px)
+
+    def _sync_vbar(self, overflow: float, page: float) -> None:
+        bar = self.vbar
+        bar.blockSignals(True)
+        bar.setRange(0, int(np.ceil(overflow)))
+        bar.setPageStep(max(1, int(page)))
+        bar.setValue(int(round(self._scroll_px)))
+        bar.blockSignals(False)
+        bar.setVisible(overflow > 0.5)
+
+    def _on_vbar(self, value) -> None:
+        self._scroll_px = float(value)
+        self._apply_yrange()
+
+    def _wheel_rows(self, delta: float) -> None:
+        """A wheel turn over the names: `_WHEEL_ROWS` rows per notch (120)."""
+        self.scroll_by(-delta / 120.0 * self._WHEEL_ROWS * self.ROW_PX)
+
+    def scroll_by(self, px: float) -> None:
+        """Scroll the rows down by `px` pixels (up if negative), clamped."""
+        self._scroll_px += float(px)
+        self._apply_yrange()
+
+    def scroll_to_top(self) -> None:
+        self._scroll_px = 0.0
+        self._apply_yrange()
+
+    # -- the name column ------------------------------------------------------
+    def _label_rows(self) -> None:
+        """One name per source row (text, y, colour, tip) for the gutter."""
+        n = len(self._rows)
+        self._labels = []
+        for i, key in enumerate(self._rows):
+            text = self._names.get(key) or _label(key)
+            self._labels.append((text, n - 1 - i + 0.4, color_for(key),
+                                 f"{text}\n{key}"))
+        self._update_gutter()
+
+    def _update_gutter(self) -> None:
+        """Hand the names to the gutter (aligned with the bars' centres) and size
+        it to the longest name known, so filtering the rows doesn't shift the time
+        axis sideways while you type."""
+        self._gutter.set_rows([(y, text, colour, tip)
+                               for text, y, colour, tip
+                               in self._labels + self._video_labels])
+        fm = QtGui.QFontMetrics(self._gutter.font())
+        texts = [r[0] for r in self._labels + self._video_labels]
+        texts += [str(v) for v in self._names.values()]
+        widest = max((fm.horizontalAdvance(t) for t in texts), default=0)
+        width = int(min(self._GUTTER_MAX,
+                        max(self._GUTTER_MIN, widest + 2 * _RowGutter._PAD + 2)))
+        if self._gutter.fixedWidth != width:
+            self._gutter.setWidth(width)
+
+    def gutter_names(self) -> list:
+        """The names the gutter shows now, top to bottom (as cut to its width)."""
+        return self._gutter.shown()
 
     def _video_label(self, cam: str) -> str:
         return "📷 " + (self._names.get(f"{cam}/frame") or _label(cam))
 
     def _draw_video_lanes(self) -> None:
-        for lab, _ in self._video_labels:
-            self.removeItem(lab)
-        self._video_labels = []
-        col = pg.mkColor(*self._VIDEO_HUE)
-        for j, cam in enumerate(self._video_rows):
-            y = self._video_y(j)
-            lab = pg.TextItem(self._video_label(cam), color=col, anchor=(0, 0.5),
-                              fill=pg.mkBrush(18, 20, 30, 220))
-            self.addItem(lab)
-            lab.setZValue(25)
-            self._video_labels.append((lab, y + 0.4))
+        col = pg.mkColor(*self._VIDEO_HUE).name()
+        self._video_labels = [(self._video_label(cam), self._video_y(j) + 0.4, col,
+                               f"{self._video_label(cam)}\ncamera {cam}")
+                              for j, cam in enumerate(self._video_rows)]
+        self._update_gutter()
         self._draw_video_bars()
 
     def _draw_video_bars(self) -> None:
@@ -414,19 +607,9 @@ class Ribbon(pg.PlotWidget):
         open. The region/head/now markers are independent and stay put."""
         if names is not None:
             self._names = names
-        for lab, _ in self._labels:
-            self.removeItem(lab)
-        self._labels = []
         self._rows = list(rows)
-        for i, key in enumerate(self._rows):
-            y = len(self._rows) - 1 - i
-            lab = pg.TextItem(self._names.get(key) or _label(key),
-                              color=color_for(key), anchor=(0, 0.5),
-                              fill=pg.mkBrush(18, 20, 30, 220))  # readable over its bar
-            self.addItem(lab)
-            lab.setZValue(25)             # keep labels above the coverage bars
-            self._labels.append((lab, y + 0.4))
-        self._apply_yrange()              # scalar + video band
+        self._label_rows()
+        self._apply_yrange()              # scalar + video band; keeps the scroll
         self._draw_bars(cover)
         self._reflow()
 
@@ -544,19 +727,13 @@ class Ribbon(pg.PlotWidget):
         self._region_ref = (a, b)
 
     def _click(self, ev):
-        if ev.double():
+        if ev.double() and _over_time(self, ev.scenePos()):   # not on the names
             t = self.getPlotItem().getViewBox().mapSceneToView(ev.scenePos()).x()
             self.recenter.emit(float(t))
             ev.accept()
 
     def _reflow(self, *_):
-        x0, x1 = self.getPlotItem().getViewBox().viewRange()[0]
-        px = x0 + (x1 - x0) * 0.006
         self._place_campaign()
-        for lab, y in self._labels:
-            lab.setPos(px, y)
-        for lab, y in self._video_labels:
-            lab.setPos(px, y)
 
 
 class _PreviewPlot(pg.PlotWidget):
@@ -932,14 +1109,23 @@ class TimelineWindow(QtWidgets.QMainWindow):
                              names=self._names,
                              cameras=list(self._video_cover),
                              video_cover=self._video_cover)
-        self.ribbon.setMinimumHeight(130)
+        self.ribbon.setMinimumHeight(130)    # the time axis and a few rows
+        ribbon_pane = QtWidgets.QWidget()    # the ribbon + its row scroll bar
+        rp = QtWidgets.QHBoxLayout(ribbon_pane)
+        rp.setContentsMargins(0, 0, 0, 0)
+        rp.setSpacing(0)
+        rp.addWidget(self.ribbon, 1)
+        rp.addWidget(self.ribbon.vbar)
         self._ribbon_tag_menu = _TagMenu(self.ribbon, self)
         self.ribbon.getPlotItem().getViewBox().sigRangeChangedManually.connect(
             self._note_manual_range)                         # mouse pan/zoom
         self.ribbon.windowPreview.connect(self._on_preview)  # dragging → live preview
         self.ribbon.windowChanged.connect(self._on_window)   # release → commit (heavy)
         self.ribbon.recenter.connect(self._recenter)
-        vsplit = QtWidgets.QSplitter(QtCore.Qt.Vertical)
+        vsplit = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        vsplit.setChildrenCollapsible(False)   # the ribbon can't be dragged to nothing
+        scroll.setMinimumHeight(80)
+        self._vsplit = vsplit
         vsplit.addWidget(scroll)
         self.video_preview = None
         if self._video_store is not None:
@@ -947,9 +1133,12 @@ class TimelineWindow(QtWidgets.QMainWindow):
             self.video_preview = VideoPreviewPanel(
                 self._video_store, names_fn=lambda: self._names)
             vsplit.addWidget(self.video_preview)
-        vsplit.addWidget(self.ribbon)
-        vsplit.setSizes([420, 200, 150] if self.video_preview is not None
-                        else [480, 150])
+        vsplit.addWidget(ribbon_pane)
+        # the ribbon opens tall enough for its rows (fixed pitch), within bounds
+        rows = len(self._sources) + len(self._video_cover)
+        rib = int(min(300, max(150, rows * Ribbon.ROW_PX + 40)))
+        vsplit.setSizes([570 - rib, 200, rib] if self.video_preview is not None
+                        else [630 - rib, rib])
         rv.addWidget(vsplit, 1)
         rv.addLayout(self._transport())
         self.perf = PerfStrip()                              # always-on resource HUD
