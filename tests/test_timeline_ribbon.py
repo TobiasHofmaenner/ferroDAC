@@ -181,6 +181,19 @@ class _Click:
 
 # -- fixed row height + scrolling ------------------------------------------------
 
+def _as_drawn(r, name: str) -> str:
+    """``name`` as the ribbon's name column draws it NOW: cut to the column's width
+    with the gutter's own font (``timeline._fit_name``). The column's font and width
+    differ between machines (CI runners lack the desktop fonts), so a test compares
+    names as drawn, never assumes a full name fits."""
+    from qtpy import QtGui
+    from ferrodac.ui.timeline import _fit_name
+    g = r._gutter
+    b = g._frame()[0]
+    w = max(1, int(b.width()) - 2 * g._PAD)
+    return _fit_name(QtGui.QFontMetrics(g.font()), name, w)
+
+
 @pytest.mark.ui
 def test_sixty_channels_keep_readable_rows_and_scroll(qapp):
     """60 channels in a normal-size Timeline: every row is ROW_PX high (used to be
@@ -217,7 +230,7 @@ def test_scrolling_reaches_every_row_at_the_same_height(qapp):
     from ferrodac.ui.timeline import Ribbon
     r, keys = _ribbon(qapp, 60, size=(800, 300))
     names = r._names
-    first, last = names[keys[0]], names[keys[-1]]
+    first, last = _as_drawn(r, names[keys[0]]), _as_drawn(r, names[keys[-1]])
     assert r.vbar.isVisible() and r.vbar.value() == 0
     assert r.gutter_names()[0] == first and last not in r.gutter_names()
     r.vbar.setValue(r.vbar.maximum())                  # scroll to the end
@@ -326,7 +339,7 @@ def test_names_sit_left_of_the_bars_never_over_them(qapp):
     assert r._gutter.geometry().right() <= vb.geometry().left() + 1
     shown = r.gutter_names()
     assert "…" in shown[0] and shown[0] != long         # cut to the column's width
-    assert shown[1:] == [names[k] for k in keys[1:]]
+    assert shown[1:] == [_as_drawn(r, names[k]) for k in keys[1:]]   # the rest as they fit
     # hovering the cut name shows it in full, with its source id
     g = r._gutter
     b = g.mapRectFromParent(g.geometry())

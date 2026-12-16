@@ -1223,7 +1223,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         head.addWidget(self._all_chk)
         lv.addLayout(head)
         self._search = QtWidgets.QLineEdit()
-        self._search.setPlaceholderText("Search: name, device, ID")   # fits the box
+        self._search.setPlaceholderText("Find: name, device, ID")   # fits the box in DejaVu Sans too
         self._search.setClearButtonEnabled(True)
         self._search.setToolTip(
             "Show only the channels whose name, device or ID contains every word "

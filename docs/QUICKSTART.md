@@ -147,7 +147,7 @@ dragged shut. A long name is shortened in the column, the device part first;
 hover a name to read it in full.
 
 **Many channels?** Type in the search box above the Timeline's channel list
-(**Search: name, device, ID**). The list and the ribbon then show only the
+(**Find: name, device, ID**). The list and the ribbon then show only the
 channels whose name, device or ID contains every word you type, in any case
 (`tpg ch2`, `leak`); the line under the box counts them ("12 of 60 channels"),
 and the ✕ clears the box. When nothing matches, the ribbon says so. The search
