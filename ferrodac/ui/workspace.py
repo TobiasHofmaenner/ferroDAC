@@ -46,7 +46,7 @@ from qtpy.QtCore import QByteArray, QEvent, QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import (QApplication, QDockWidget, QFrame, QLabel, QMainWindow,
                             QToolButton, QVBoxLayout, QWidget)
 
-from ..core import units
+from ..core import panelorder, units
 from ..core.device import Sink, SinkKind
 from ..core.markers import MarkerModel, SessionClock
 from ..core.reading import Reading, status_text
@@ -536,6 +536,22 @@ class Dashboard(QObject):
         # them (DESIGN §8.4, §8.5.2)
         self._foreign_layout: dict = {}
         self._foreign_state: dict = {}           # panel id -> {key: value}
+        # the order of the channels in each bars, 7-seg and chart panel (DESIGN §8.5.9,
+        # core.panelorder): panel id -> its routed source keys in order (an absent
+        # channel too: it goes to its place when it appears). Known: the panels whose
+        # order somebody made (read from a file, remembered by this bench, or routed
+        # here), the only ones the layout file gets an entry for. Kept: entries the
+        # last import did not apply (a panel of a kind this build does not order, or
+        # one it does not know, or an entry it cannot read), written back as found.
+        self._orders: dict[str, list] = {}
+        self._order_known: set = set()
+        self._order_kept: dict = {}
+        # (panel id) -> None: the user finished dragging a panel's legend (the app's
+        # arrangement engine takes it, ui/arrangement.py)
+        self.on_legend_moved = None
+        # () -> None: the user changed what a panel's view keeps on this bench (a
+        # chart's Y zoom, a waterfall's colour range): the app saves it
+        self.on_view_changed = None
         self._restore_problems: list = []
         self._remote_names: dict = {}            # uuid -> name (hub-viewer devices)
         self._remote_sinks: dict = {}            # uuid -> [app Sink] (for the control dialog)
@@ -748,6 +764,15 @@ class Dashboard(QObject):
             panel.on_add_tag = getattr(self, "_tag_handler", None)
         if hasattr(panel, "on_add_recording"):                # … and Add recording at …
             panel.on_add_recording = getattr(self, "_recording_handler", None)
+        if self._ordered(panel):                  # the channels' order (§8.5.9)
+            self._orders[pid] = []
+            if not self._importing:               # a panel made here: its routing
+                self._order_known.add(pid)        # order is this bench's making
+        legend = panel.legend_item() if hasattr(panel, "legend_item") else None
+        if legend is not None:                    # its place: the arrangement
+            legend.on_moved = lambda pid=pid: self._legend_moved(pid)
+        if isinstance(panel, Panel):              # Y zoom, colour range (this bench)
+            panel.on_view_changed = self._view_changed
 
         if isinstance(panel, GroupPanel):
             panel.area.on_configure = self._configure_panel
@@ -899,6 +924,9 @@ class Dashboard(QObject):
         if panel is None:
             return
         self._foreign_state.pop(pid, None)
+        self._orders.pop(pid, None)
+        self._order_known.discard(pid)
+        self._order_kept.pop(pid, None)
         if isinstance(panel, GroupPanel):        # its children survive at the top level
             for child in [c for c, g in self._group_of.items() if g == pid]:
                 self.move_panel(child, None)
@@ -950,6 +978,8 @@ class Dashboard(QObject):
             src = self._sources.get(key)
             if src is not None:
                 cp.add_source(key, src)
+        if hasattr(panel, "legend_place") and hasattr(cp, "place_legend"):
+            cp.place_legend(panel.legend_place())   # the legend where it is on screen
         return cp
 
     # -- CV detectors (virtual sources reading an image sink's ROI) ----------
@@ -1059,7 +1089,10 @@ class Dashboard(QObject):
         else the sources routed into it."""
         if hasattr(panel, "curve_keys"):
             return list(panel.curve_keys())
-        return [k for k, tg in list(self._routes.items()) if panel.panel_id in tg]
+        routed = [k for k, tg in list(self._routes.items()) if panel.panel_id in tg]
+        if hasattr(panel, "source_order"):       # bars, readouts: in their order
+            return panelorder.fit(panel.source_order(), routed)
+        return routed
 
     def detectors_for(self, sink_key: str) -> list:
         with self._det_lock:
@@ -1254,11 +1287,15 @@ class Dashboard(QObject):
             self.default_sink_id = None
             self._rebuild_device_ports()
 
-    def import_layout(self, data: dict) -> None:
+    def import_layout(self, data: dict, order=None, memory=None) -> None:
+        """Rebuild the dashboard from the layout ``data``. ``order``: the layout
+        file's ``panel_order`` (the channels' order in each panel, which sits beside
+        ``layout`` in the file); ``memory``: {panel id: (kind, keys)}, this bench's
+        last order of a panel the file has no entry for (DESIGN §8.5.9)."""
         self._importing += 1
         try:
             with self.freeze_ports():          # one notification for the whole import
-                self._import_layout_inner(data)
+                self._import_layout_inner(data, order, memory)
                 if self.on_layout_imported is not None:
                     # the procedure host re-applies its bindings over whatever the
                     # layout said (DESIGN §18.4: instances belong to the project)
@@ -1301,7 +1338,7 @@ class Dashboard(QObject):
     def _apply_pending_group_states(self) -> None:
         self.apply_group_states(self.take_pending_group_states())   # (logged)
 
-    def _import_layout_inner(self, data: dict) -> None:
+    def _import_layout_inner(self, data: dict, order=None, memory=None) -> None:
         """Rebuild the dashboard from a layout. Each entry is restored on its own: an
         entry of an unknown kind, or one whose restore raises, is logged, recorded in
         restore_problems() and (when it was not created) kept verbatim for
@@ -1320,6 +1357,7 @@ class Dashboard(QObject):
         self._foreign_layout = {k: copy.deepcopy(v) for k, v in data.items()
                                 if k not in _LAYOUT_KEYS}
         self._foreign_state = {}
+        self._order_kept = {}
         self._restore_problems = []
         problem = self._restore_problems.append
         entries = data.get("panels", [])
@@ -1361,6 +1399,12 @@ class Dashboard(QObject):
                     self._foreign_panels.append(p)
                 problem(f"panel {pid!r} ({kind}) could not be restored: {exc}")
         self._pending_group_states = deferred_groups     # applied after the import
+        try:                                     # each panel's channels' order, before
+            self._apply_orders(order, memory)    # the routes bring the channels
+        except Exception as exc:                         # noqa: BLE001 — never stops it
+            log.warning("the order of the panels' channels could not be read",
+                        exc_info=True)
+            problem(f"the order of the panels' channels could not be read: {exc}")
         if data.get("default_sink"):
             self.default_sink_id = data["default_sink"]
         for d in data.get("detectors", []):
@@ -1421,6 +1465,7 @@ class Dashboard(QObject):
                     log.warning("route %s -> %s could not be applied", src, sink,
                                 exc_info=True)
                     problem(f"route {src} -> {sink} could not be applied: {exc}")
+        self._fit_orders()
         self._emit_ports()
 
     def _keep_foreign_state(self, pid: str, panel, saved) -> None:
@@ -1446,6 +1491,158 @@ class Dashboard(QObject):
         """What the last import_layout could not restore, one human-readable line per
         entry (empty when everything restored). A copy; the app surfaces it."""
         return list(self._restore_problems)
+
+    # -- the channels' order in each panel (DESIGN §8.5.9; core.panelorder) ------
+    @staticmethod
+    def _ordered(panel) -> bool:
+        return panel.kind in panelorder.ORDERED_KINDS and hasattr(panel, "set_source_order")
+
+    def _routed_into(self, pid: str) -> list:
+        """The source keys routed into the panel ``pid``, in routing order."""
+        return [k for k, tg in self._routes.items() if pid in tg]
+
+    def _note_order(self, pid: str, key: str, on: bool, *, made_here: bool = True) -> None:
+        """A channel was routed into (``on``) or out of an ordered panel: it joins the
+        end of the panel's order, or leaves it. Done by a user (``made_here``, not an
+        import), the panel's order is this bench's making from now on."""
+        order = self._orders.setdefault(pid, [])
+        if on and key not in order:
+            order.append(key)
+        elif not on and key in order:
+            order.remove(key)
+        else:
+            return
+        panel = self._panels.get(pid)
+        if panel is not None:
+            panel.set_source_order(order)
+        if made_here and not self._importing:
+            self._order_known.add(pid)
+            self._order_kept.pop(pid, None)       # (ours replaces an entry kept as found)
+
+    def _apply_orders(self, order, memory) -> None:
+        """Give each ordered panel of the import its channels' order, before the
+        routes are replayed: the file's entry (``order``, a ``panel_order`` object),
+        else, for a panel the file has none for, this bench's last order of it
+        (``memory``: {id: (kind, keys)}, the same id and kind). A panel with neither
+        comes up in routing order and is not known (it gets no entry). Entries this
+        build does not apply are kept as found."""
+        entries = order if isinstance(order, dict) else {}
+        memory = memory if isinstance(memory, dict) else {}
+        foreign = {p.get("id") for p in self._foreign_panels if isinstance(p, dict)}
+        for pid, raw in entries.items():
+            panel = self._panels.get(pid)
+            if panel is None:
+                if pid in foreign:                # a panel this build does not know
+                    self._order_kept[pid] = copy.deepcopy(raw)
+                continue
+            keys = panelorder.entry(raw) if self._ordered(panel) else None
+            if keys is None:                      # not ours to read: kept as found
+                self._order_kept[pid] = copy.deepcopy(raw)
+                continue
+            self._orders[pid] = keys
+            self._order_known.add(pid)
+        for pid, panel in self._panels.items():
+            if not self._ordered(panel) or pid in entries:
+                continue
+            mem = memory.get(pid)
+            keys = (panelorder.entry(mem[1]) if isinstance(mem, (tuple, list))
+                    and len(mem) == 2 and mem[0] == panel.kind else None)
+            if keys is not None:
+                self._orders[pid] = keys
+                self._order_known.add(pid)
+        for pid, keys in self._orders.items():
+            panel = self._panels.get(pid)
+            if panel is not None:
+                panel.set_source_order(keys)
+
+    def _fit_orders(self) -> None:
+        """After the import's routes: each panel's order holds exactly the channels
+        routed into it (the ones it names in its order, then the others in routing
+        order)."""
+        for pid in list(self._orders):
+            keys = panelorder.fit(self._orders[pid], self._routed_into(pid))
+            self._orders[pid] = keys
+            panel = self._panels.get(pid)
+            if panel is not None:
+                panel.set_source_order(keys)
+
+    def export_panel_order(self) -> dict:
+        """The ``panel_order`` this dashboard gives a layout file (DESIGN §8.5.9): the
+        order of each panel somebody made (known), fitted to its routes, when it
+        orders at least two channels; and the entries the last import kept as found,
+        for panels still in the layout."""
+        out = {}
+        here = set(self._panels) | {p.get("id") for p in self._foreign_panels
+                                    if isinstance(p, dict)}
+        for pid, raw in self._order_kept.items():
+            if pid in here:
+                out[pid] = copy.deepcopy(raw)
+        for pid in self._order_known:
+            if pid not in self._panels or pid not in self._orders:
+                continue
+            keys = panelorder.fit(self._orders[pid], self._routed_into(pid))
+            if len(keys) >= 2:
+                out[pid] = keys
+        return {pid: out[pid] for pid in sorted(out)}
+
+    def order_owned(self) -> set:
+        """The panels whose ``panel_order`` entry this dashboard decides (an order
+        it knows, or an entry it kept as found): a write keeps the file's entries
+        of every other panel (core.panelorder.merged)."""
+        return ({pid for pid in self._order_known if pid in self._panels}
+                | set(self._order_kept))
+
+    def known_orders(self) -> dict:
+        """{panel id: (kind, keys)} of every panel whose order this bench knows: what
+        it remembers per layout, for an import of a file without that entry."""
+        out = {}
+        for pid in self._order_known:
+            panel = self._panels.get(pid)
+            if panel is not None and pid in self._orders:
+                out[pid] = (panel.kind,
+                            panelorder.fit(self._orders[pid], self._routed_into(pid)))
+        return out
+
+    # -- what each panel's view keeps on this bench (DESIGN §8.5.2, Q-A4) ---------
+    def view_state(self) -> dict:
+        """{panel id: its view_state()} of every panel that keeps one now (a chart's
+        Y zoom, a waterfall's colour range): this bench's, per layout, never in a
+        layout file."""
+        out = {}
+        for pid, panel in self._panels.items():
+            try:
+                st = panel.view_state() if isinstance(panel, Panel) else None
+            except Exception:                            # noqa: BLE001 — per panel
+                log.warning("panel %r: its view could not be read", pid, exc_info=True)
+                continue
+            if st:
+                out[pid] = st
+        return out
+
+    def apply_view_state(self, view, kinds) -> None:
+        """Bring back ``view`` ({panel id: view_state}) on the panels of the same id
+        and kind (``kinds``: {id: kind} as the view was kept)."""
+        if not isinstance(view, dict):
+            return
+        kinds = kinds if isinstance(kinds, dict) else {}
+        for pid, st in view.items():
+            panel = self._panels.get(pid)
+            if (panel is None or not isinstance(panel, Panel)
+                    or kinds.get(pid) != panel.kind):
+                continue
+            try:
+                panel.set_view_state(st)
+            except Exception:                            # noqa: BLE001 — per panel
+                log.warning("panel %r: its view could not be restored", pid,
+                            exc_info=True)
+
+    def _view_changed(self) -> None:
+        if self.on_view_changed is not None:
+            self.on_view_changed()
+
+    def _legend_moved(self, pid: str) -> None:
+        if self.on_legend_moved is not None:
+            self.on_legend_moved(pid)
 
     # -- device ports --------------------------------------------------------
     def refresh_ports(self, *_):
@@ -1580,6 +1777,8 @@ class Dashboard(QObject):
                     self._on_display(skey, sink.panel)
         for skey, sink_key in refused:
             self._routes.get(skey, set()).discard(sink_key)
+            if sink_key in self._orders:          # (not a user's: no order made here)
+                self._note_order(sink_key, skey, False, made_here=False)
             if self._on_route_refused is not None:
                 self._on_route_refused(skey, sink_key)
 
@@ -1972,11 +2171,16 @@ class Dashboard(QObject):
                 targets.discard(sink_key)
                 if self._on_route_refused is not None:
                     self._on_route_refused(source_key, sink_key)
-            elif (self._on_display is not None and sink is not None
-                    and sink.kind == "display" and sink.panel is not None):
-                self._on_display(source_key, sink.panel)   # backfill history (#8)
+            else:
+                if sink_key in self._orders:      # it joins the end of the panel's order
+                    self._note_order(sink_key, source_key, True)
+                if (self._on_display is not None and sink is not None
+                        and sink.kind == "display" and sink.panel is not None):
+                    self._on_display(source_key, sink.panel)   # backfill history (#8)
         else:
             targets.discard(sink_key)
+            if sink_key in self._orders:
+                self._note_order(sink_key, source_key, False)
             if sink is not None and sink.kind == "display" and sink.panel is not None:
                 sink.panel.remove_source(source_key)
             elif sink is not None and sink.kind == "processor":

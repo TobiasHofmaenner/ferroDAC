@@ -15,7 +15,8 @@ The intended arrangement of the dashboard is a tree of fractions
   touched: a separator drag takes the measured fractions of the one split it
   dragged (between two dock areas: the shares of those two); a tab clicked, wheeled
   to or moved updates that stack; a dock moved in Edit layout replaces the smallest
-  subtree whose structure changed. A resize, full screen, a clamp or a restore never
+  subtree whose structure changed; a legend dragged aside takes its new place (a
+  fraction of its plot, PR 15). A resize, full screen, a clamp or a restore never
   changes it. Every gesture starts with a user's press (or a wheel or a key on a tab
   bar); programmatic dock changes (build, restore, adding or moving a panel) raise
   a guard, and a press under it is ignored.
@@ -375,6 +376,7 @@ class Arranger(QObject):
         self._mouse.setInterval(30)
         self._mouse.timeout.connect(self._poll_mouse)
         dashboard.on_panels_changed = self._content_changed
+        dashboard.on_legend_moved = self._legend_moved
 
     # -- the intent ----------------------------------------------------------
     @property
@@ -434,6 +436,7 @@ class Arranger(QObject):
         for sid, k in self._keepers.items():
             if sid:
                 k.build()
+        self._place_legends()
 
     def adopt(self) -> None:
         """Take what the widgets show as the intent: after a blob was restored the
@@ -447,6 +450,9 @@ class Arranger(QObject):
             area = getattr(p, "area", None)
             if p.kind == "group" and isinstance(area, QMainWindow):
                 tree["groups"][p.panel_id] = capture(area) or {"areas": {}}
+            place = p.legend_place() if hasattr(p, "legend_place") else None
+            if place is not None:
+                A.set_legend(tree, p.panel_id, place)
         self._tree = A.fit(tree, self.panel_rows())
         self._stale = False
         self._sync_keepers()
@@ -525,6 +531,28 @@ class Arranger(QObject):
         the intent (as 1.4.2 showed it), so nothing on screen moves."""
         if self._stale and _alive(self._ws):
             self.adopt()
+
+    # -- legends (PR 15) ---------------------------------------------------------
+    def _place_legends(self) -> None:
+        """Put each panel's legend where the intent has it (its default place when
+        the intent names none). Programmatic: never a gesture."""
+        legends = A.legends_of(self._tree)
+        with programmatic():
+            for p in self._dash.panels():
+                if hasattr(p, "place_legend"):
+                    want = legends.get(p.panel_id)
+                    if p.legend_place() != want:
+                        p.place_legend(want)
+
+    def _legend_moved(self, pid: str) -> None:
+        """The user finished dragging the legend of panel ``pid`` aside: its place
+        joins the intent (a gesture, like a separator drag)."""
+        if not self.ready or in_programmatic():
+            return
+        panel = self._dash.panel(pid)
+        place = panel.legend_place() if hasattr(panel, "legend_place") else None
+        if place is not None and A.set_legend(self._tree, pid, place):
+            self.changed.emit()
 
     # -- edit mode -------------------------------------------------------------
     def set_edit_mode(self, on: bool) -> None:

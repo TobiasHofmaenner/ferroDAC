@@ -37,9 +37,9 @@ from ferrodac.core.projects import canonical_layout
 PID = "h1"
 #: what a layout file and a record's layout blob hold — 1.4.1 reads (and writes)
 #: exactly the first four; the per-machine keys stay in working.json. 1.4.3 adds
-#: the layout's shared arrangement at the top level (DESIGN §8.5.4), which every
-#: older version ignores
-SHARED_KEYS = {"version", "devices", "layout", "dock", "arrangement"}
+#: the layout's shared arrangement and the channels' order at the top level (DESIGN
+#: §8.5.4, §8.5.9), which every older version ignores
+SHARED_KEYS = {"version", "devices", "layout", "dock", "arrangement", "panel_order"}
 
 
 def _layout(title, pid="chart-1"):
