@@ -1246,8 +1246,9 @@ stay as they are).
 
 *Designed 2026-12-16 from the user's decisions of that day, and revised the same day
 after three reviews (data safety, user goals, feasibility), each with offscreen
-probes. PRs 14a (the arrangement engine) and 14b (the shared arrangement) are built;
-what they do differently from the text below is in §8.5.14 and §8.5.15. 14c-d and
+probes. PRs 14a (the arrangement engine), 14b (the shared arrangement) and 16 (the
+mixed-fleet harness and the fidelity measurement) are built; what they do
+differently from the text below is in §8.5.14, §8.5.15 and §8.5.16. 14c-d and
 15 are not built yet. For the panel arrangement
 it replaces the foundation design's
 "shared, advisory, the newer side wins silently, still Qt's blob" (§23.4 and
@@ -2581,7 +2582,8 @@ review moved a separator by 120 px exactly like a real click).
     copy, and the order kept; a panel whose order this bench never knew gets no
     entry. Unknown keys in a known panel's `state` and in `layout` survive an import
     and export (14b).
-- **Mixed fleet** (PR 16's harness, with a v1.4.2 fixture beside 1.4.0 and 1.4.1):
+- **Mixed fleet** (PR 16's harness, with a v1.4.2 fixture beside 1.4.0 and 1.4.1;
+  as built: §8.5.16):
   - ten alternations with the real 1.4.2 `_session_data` write, against an upgraded
     and against a fresh 1.4.3 bench (§8.5.9);
   - a 1.4.2 fresh open, then a 1.4.3 reopen: no notice, no kept-aside copy, the
@@ -2599,7 +2601,8 @@ review moved a separator by 120 px exactly like a real click).
     in this Qt, so it is dropped.
   - It has two scenarios: one area with tabs and a group, and four areas.
   - It writes the per-split error table and the first-frame errors as JSON, and
-    fails above 0.1 point wherever nothing is clamped.
+    fails above 0.1 point wherever nothing is clamped (as built: or one pixel where
+    0.1 point is less than a pixel; §8.5.16).
 
 #### 8.5.12 PRs for 1.4.3, and what moves
 
@@ -3065,6 +3068,133 @@ differs from the text above, and why:
 - **Not in 14b:** the chip, Share and its retry, Save arrangement as new layout,
   Reset, Undo reset and Back to my arrangement, the window title and the `layout.*`
   verbs (14c); `panel_order` and view state (15).
+
+
+#### 8.5.16 As built: PR 16 (the mixed-fleet harness and the fidelity measurement)
+
+PR 16 changes nothing users see. It runs the released versions next to this one, on
+one machine, and measures the arrangement at many window sizes. What it built,
+where it differs from §8.5.11, and why:
+
+- **Pinned releases** (`tests/harness/fleet.py`). `RELEASES` pins 1.4.0, 1.4.1 and
+  1.4.2 by their tags' commits, so a moved tag cannot change what is tested.
+  `source(version)` extracts `ferrodac/` and `server/gen/` of that commit with
+  `git archive` into a cache (no worktree, no checkout, nothing written into
+  `.git`) and stamps `__version__` as a release build does. `FERRODAC_FLEET_<1_4_2>`
+  names an existing tree instead (a detached worktree, an unpacked release),
+  `FERRODAC_FLEET_CACHE` keeps the trees between runs, and `FERRODAC_FLEET_CURRENT`
+  runs another tree as the new bench. A clone without the release (CI's shallow
+  checkout) gets a skip that says `git fetch --depth=1 origin tag v1.4.2`.
+- **Benches** (`tests/harness/fleet_bench.py`). Each bench is a process of its own
+  that runs the real `MainWindow` of its version, offscreen, on a 3840x2160 virtual
+  screen. A bench is a machine: its data root, home, XDG config, QSettings INI, git
+  identity, temp dir and host name (the bench label a Share is signed with) live
+  under `<world>/benches/<name>`, so starting another version on the same name is
+  an upgrade or a rollback of that machine. Real serial ports are guarded as in
+  `tests/conftest.py`. The harness drives it line by line (JSON): start, deliver,
+  reconnect, offline, online, switch, reopen, rename, add_panel, autosave,
+  wait_autosave, sync, add_layout (File ▸ Add Layout with its dialog answered),
+  open_layout (File ▸ Open), drag (a real separator drag through the window), resize,
+  screenshot, close, state, and `py` for 1.4.3-only introspection. Only names every
+  version from 1.4.0 on has are used, with fallbacks where 1.4.0 lacks one
+  (`deferred`, `last_error`, `_layout_content_key`).
+- **The world.** One hub project and one bare git repository. The hub is the
+  suite's `_ProjectsHub` with its record on disk (`FileHub`): a publish is taken
+  when its version is higher, through the real wire conversion, and fanned out to
+  every connected bench (the echo included) until its next delivery; a reconnect
+  sends the current record; an offline bench's publishes are dropped, as the client
+  drops them without a link. The record's `git_remote` is the bare repository, which
+  the real `ProjectSyncService` of each version syncs (`allow_local`, cooldowns
+  zeroed). The deployed hub's gRPC service is not in the loop: the record rules are
+  the ones the suite already models.
+- **Reading a bench.** `state` returns Qt's own `saveState()` of the workspace and
+  the exported layout (with each group's blob); `shown()` decodes them with this
+  checkout's decoder into a fitted tree, so every version is read the same way. It
+  also returns the status-bar messages since the last state, the copies kept aside
+  (`<id>.working-*.json`, `*.restore-failed-*`), device requests, window and
+  workspace sizes, and on 1.4.3 the intent and the store.
+- **The tests** (`tests/test_mixed_fleet.py`, marker `fleet`, 13 cases):
+  - **The alternation**, 10 rounds, × the 1.4.3 bench upgraded from 1.4.2 or fresh
+    × a layout with a shared arrangement (made by File ▸ Add Layout) or without one.
+    The 1.4.2 bench reopens or restarts and autosaves (bug b), git-syncs, drags its
+    own separators in two rounds and edits content in three (once offline); fresh
+    1.4.2 benches open the project in rounds 3 and 8; the 1.4.3 bench takes it all in,
+    reopens or restarts, and edits content every round (once offline). Asserted every
+    round: the 1.4.3 bench's intent and what Qt shows never move; with a key, its
+    content write puts the key back into the file, the record and the repository
+    with blobs that hold it, and without one it never writes a key; content arrives
+    on both sides; no arrangement news line; and the upgrade itself changes nothing
+    on screen (G6).
+  - A 1.4.0, 1.4.1 and 1.4.2 bench opening the layout fresh (bug b, pushed by git)
+    costs the 1.4.3 bench nothing at a reopen and a restart, and its next content
+    write restores the key (the data-safety review's probe inverted).
+  - A 1.4.0, 1.4.1 and 1.4.2 bench's File ▸ Open of a layout 1.4.3 made keeps its
+    window, requests no device, and shows the Legacy blob's arrangement (the top
+    level within 3 points; 1.4.2's own group restore is bug a).
+  - 1.4.0 publishing at every autosave: the key comes back with each 1.4.3 content
+    write, no notice, no copy, the arrangement unchanged.
+  - Rollback to 1.4.2 and back: 1.4.2 shows this bench's own arrangement (closer to
+    it than to the key, with 1.4.2's restore flaws), never touches the store (its
+    bytes are compared), drops the key; a drag made under 1.4.2 becomes `local` at
+    the upgrade back, the shared one stays the key's, the replaced `local` is kept as
+    `before` (`older version`), and the next content write restores the key.
+  - Two Shares and competing restores: A's Add Layout, then C's Add Layout replacing
+    it (a later stamp), a 1.4.2 bench drops the key, A restores its earlier key, C
+    keeps and restores its later one, and A shows C's at its next reopen (with the
+    arrangement news line naming C). File ▸ Add Layout over an existing layout is
+    14b's only way to give a layout a new shared arrangement; Share (14c) joins the
+    tests when it is built.
+- **Deviations from §8.5.11, and why.**
+  - **Copies kept aside.** "Neither side keeps a copy aside or shows a notice"
+    holds while only the 1.4.3 bench edits content (§8.5.9's alternation). Once the
+    1.4.2 bench edits content too, 1.4.2's content rule (`reopen_choice`, "changed
+    elsewhere" with `wrote`) keeps a session aside whenever a colleague's content
+    replaces content this bench wrote itself, on both benches. That is content sync
+    (decision 5, unchanged), not the arrangement. The alternation therefore asserts:
+    no notice on the 1.4.3 bench in a round where the 1.4.2 bench changed only the
+    arrangement, and a copy only by that rule, at most one per such round, holding
+    that bench's own last write (`_Copies`): in ten rounds, at most three per bench.
+  - **1.4.0's bug #20.** A 1.4.0 bench republishes its stale session over a
+    colleague's edit (fixed in 1.4.1). The 1.4.0 test shows the layout's latest
+    content on 1.4.0 with File ▸ Open in its rounds, and ends with one round of #20:
+    the 1.4.3 bench then shows 1.4.0's content with a notice and keeps its own edit
+    in a copy (the rule above), and its arrangement does not move.
+  - **Order** (`panel_order`, bar, readout and legend order) is PR 15's and is not
+    asserted yet.
+  - **The fidelity tolerance** is 0.1 point, or one pixel where 0.1 point is less
+    than a pixel: Qt lays docks out in whole logical pixels (as in 14a's tests).
+- **The fidelity measurement** (`tests/harness/arrangement_fidelity.py`, marker
+  `fidelity`, `tests/test_arrangement_fidelity.py`). The two scenarios of §8.5.11 are
+  built at 1600x1000 and their arrangement captured from the widgets; each is
+  applied at 1024x640, 1280x720, 1600x1000, 1920x1080, 2560x1440 and 3200x1800, live
+  (a resize: the Keeper) and through a restart (the window left at that size, the
+  app closed and started on the same data root), with the error at the first frame
+  painted after each. With `QT_SCALE_FACTOR=1.25` the sizes are device pixels, so
+  the logical workspace shrinks as on a screen set to 125 %; given as logical sizes,
+  the 1.25 run repeated the scale-1 run exactly. A split is clamped when one of its
+  laid-out docks sits at its minimum along the split's axis; an area's share when any
+  dock of the scope does along that axis. Measured (worst unclamped split, live =
+  restart = first frame): scale 1, 0.03-0.14 points; scale 1.25, 0.02-0.19 points.
+  - The same rule fixed `_split_errors` in `tests/test_arrangement.py`: it counted
+    a dock parked behind a tab (Qt moves it off the area) as clamped, so the root
+    split of the 14a scenario was never checked. It holds.
+- **What it catches.** With `FERRODAC_FLEET_CURRENT` set to the 1.4.2 tree, all 13
+  fleet tests fail (the keyed ones find no key; in the keyless alternation the
+  arrangement of the "new" bench moves in the first round). With the Keeper's size
+  pass disabled after the first one, the fidelity measurement reports 147 splits off
+  by 20-57 points.
+- **What runs where.** The fleet and fidelity tests are opt-in (`tests/conftest.py`):
+  they run when `-m` names their marker or with `FERRODAC_FLEET=1` /
+  `FERRODAC_FIDELITY=1`, and are skipped otherwise. CI runs both in the job "mixed
+  fleet + fidelity" on Linux, which fetches the three release tags first, sets
+  `FERRODAC_FLEET_REQUIRE=1` (a missing release fails instead of skipping) and
+  uploads the fidelity report. `tests/test_fleet_harness.py` (the hub model, the
+  extraction, the state reader) is Qt-free and runs in every job, Windows included.
+  Locally: `make test-fleet`. On the dev box the fleet takes about 6.5 minutes and
+  the fidelity measurement about 30 seconds.
+- **Not in 16:** the design's "1.4.2 blob, restored as today" column (the fleet
+  tests against the 1.4.2 tree show its drift instead); the real gRPC hub in the
+  loop; a Share variant (14c) and the order checks (15).
 
 ---
 
