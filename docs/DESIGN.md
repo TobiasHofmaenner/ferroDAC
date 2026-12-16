@@ -2825,7 +2825,12 @@ Added 2026-12-16 (§22.4, the per-chart completeness indicator):
   never "missing". INCOMPLETE: a read failed and its retries ran out; the hub did
   not answer when asked for its map after the read (for a series a local tier
   holds too, only this PC's data could be checked — never "checked against the
-  hub"); or a missing stretch stayed missing after `_REREADS` re-reads OF THAT
+  hub"), or no hub tier is attached although one is set up on this PC (an address
+  remembered from a connect: `MainWindow._hub_configured`; the same words, "the hub
+  is not connected"; a PC with no hub set up is complete against its own map, and
+  the tooltip says "checked against the list of stretches this PC holds data
+  for" — the hub is named only when a curve's map holds its answer, `CurveCheck.
+  hub_checked`); or a missing stretch stayed missing after `_REREADS` re-reads OF THAT
   STRETCH (a hole met later, elsewhere, has its own budget; a map that changed for
   the curve — data arriving — starts the budget over). The badge's click (and the
   status bar's) gives the chart's failed reads a fresh retry chain
@@ -2841,24 +2846,55 @@ Added 2026-12-16 (§22.4, the per-chart completeness indicator):
   first; it stops asking the hub after `_JOB_BUDGET_S` (the rest go in the next
   job) and at the first ask that sat on its deadline, after which the hub is asked
   again only once per `_BACKOFF_S`, one curve first — a hung hub holds at most one
-  read worker for one RPC timeout a minute (§21.4). Curves the window reads do not
-  draw (processor outputs) are not counted; the badge's tooltip names them. The
-  plot export (`view_spec=False`) gets the chart's retries and then FAILS, naming
-  each curve and span, when a window read could not serve a span
+  read worker for one RPC timeout a minute (§21.4); `coverage_fresh` takes the
+  tier's per-series in-flight guard, so the job and a display read never wait on
+  one series' deadline together (`(None, None)`: not asked, `HUB_CACHED`). A job
+  of periodic re-asks only (maps already compared: late data, a hub coming back)
+  starts no sooner than `_DUTY_K` times the last job's length after it — on a slow
+  hub that still answers the re-asks keep a read worker busy about a fifth of the
+  time, not all of it; a curve not compared yet is asked at once; a key a job
+  answered is not asked again by the next. Curves the window reads do not draw
+  (processor outputs) are not counted: the badge's tooltip names them, a complete
+  chart with such curves reads "✓ Stored data complete", and the status bar ("✓
+  All chart curves loaded" / "✓ Stored chart curves loaded · N not checked") counts
+  them; waterfalls and spectra are not checked. While playing the badge's strip
+  stays (the plot does not jump at play / pause); LIVE gives it back. The plot
+  export (`view_spec=False`) gets the chart's retries and then FAILS, naming each
+  curve and span, when a window read could not serve a span
   (`ChartFeed.failed_reads`, `OffscreenPlotRender.missing`) or the private
-  re-stream could not read a processor curve's hub-only input (it reads those
-  strictly: `_CheckedReplayReader`), and when its deadline passes with a stored
-  curve's read still in flight (`still_loading`; a procedure's plot also with the
-  re-stream still feeding processor curves); the data exports read through
-  `store.exportcheck.export_checked` (CheckedExportReader): a failed hub read, and
-  a hub coverage unknown for a source no local tier holds, stop the export with
-  the channel and the span named in a sentence (`ExportIncomplete`; the hub's own
-  error on its cause, in the log) and remove what it wrote — the folder it made,
-  or only the entries it added. File ▸ Export and a recording card's export show
-  the failure in a box; the export at Stop marks the recording's card ("export
-  failed — use ⬇ CSV …"). export.csv / export.window take `sources` to export only
-  some (this PC's own while the hub is down). `Resolver.query`, `coverage`,
-  `read_raw(_strict)` keep their contracts for every other caller.
+  re-stream could not read a hub-only series a copy draws from it — a processor
+  curve's input, a spectrum's or waterfall's trace (it reads those strictly:
+  `_CheckedReplayReader`) —, and when its deadline passes with a stored curve's
+  read still in flight or such a series not read yet (a hung hub;
+  `still_loading`; a procedure's plot also with the re-stream still feeding
+  processor curves — the hub is named only when something waits on it); the data
+  exports read through `store.exportcheck.export_checked` (CheckedExportReader): a
+  failed hub read, and a hub coverage the hub never gave for a WATCHED source no
+  local tier holds, stop the export with the channel and the span named in a
+  sentence (`ExportIncomplete`; the hub's own error on its cause, in the log).
+  Watched (`Workspace.export_watched_keys`): the channels from elsewhere (a
+  hub-announced device of another bench, a recorded channel) routed onto a display
+  or into a processor, or named by an API caller's `sources` — never this PC's own
+  device, an input or a processor output (stored nowhere: no tier and no hub holds
+  it), nor a catalog channel nothing shows (the catalog is every channel the hub
+  ever stored, every bench's); for those, and for a watched source whose last-known
+  hub coverage holds nothing in the window, it is a manifest warning. With no hub
+  tier attached but one set up, a watched source this PC does not hold is a
+  warning too. The bundle is written in a staging folder inside the destination
+  (`.export-*.tmp`, ignored by the project's .gitignore) and moved into place,
+  manifest.json last, only once every read succeeded; the span's media are copied
+  after it as before. A stopped or failed export (a full disk too) removes only its
+  staging folder, and the destination only when it made it and it is still empty —
+  never a file another writer put there (the project sync, a colleague's plots,
+  another export). File ▸ Export and a recording card's export show the failure in
+  a box; the export at Stop marks the recording's card ("export failed — use ⬇ CSV
+  on this card to save it to the project again"): the card's ⬇ CSV then redoes
+  that export into the project's run folder (`RecordingController.export_again`,
+  run_dir and the boundary commit as at Stop), and it and the doc /rec Export now
+  clear the mark. export.csv / export.window take `sources` to export only some
+  (this PC's own while the hub is down); export.window's default folder is a new
+  one per call. `Resolver.query`, `coverage`, `read_raw(_strict)` keep their
+  contracts for every other caller.
 
 ### 22.2 Migration (strangler order; each step ships green)
 
@@ -3058,11 +3094,28 @@ job on a hung and a slow hub with the real ReadService and HubReadTier (one ask 
 a time, a local read never waits, one deadline per backoff; short jobs, every
 chart completes) and the states.
 
+The merge gate's second round (2026-12-16) narrowed the export's stop rule. As
+first built it stopped for every source no local tier holds whose hub coverage
+could not be fetched — that is also a trend cursor's output (stored nowhere) and
+every channel of the hub catalog the app unions into its ports (all benches',
+years of them), so during any hub outage every export on every bench stopped,
+the one at Stop included, and the message blamed the hub for a channel it never
+held. It now stops only where the hub may hold data the user is looking at and
+nothing says where (the watched channels above, the hub never having given their
+coverage); a failed hub read of a span the hub's last-known map lists still stops
+any export, as before this indicator. Why a staging folder: the first cleanup
+removed whatever appeared in the destination while the export ran — reports/ is
+versioned and synced, so a colleague's file pulled in meanwhile was deleted and
+the deletion pushed. Why the re-asks are paced: on a hub answering in a second,
+the periodic re-asks of a dozen curves kept one of the ReadService's two workers
+on GetCoverage all the time (measured 66–99 %), and local chart reads waited up
+to a hub latency whenever the other served a hub read.
+
 Not done, on purpose: processor curves on the interactive charts are not counted
 (the shared re-stream still reads a failed hub read as no data; the badge's
 tooltip names them, and the plot export reads their hub-only inputs strictly);
 the export at Stop is not retried by itself once the hub answers (its card says
-it failed; ⬇ CSV exports again). Found on the way, not changed: a pyramid-level
+it failed; its ⬇ CSV saves it to the project again). Found on the way, not changed: a pyramid-level
 read pads one bucket past each edge and clips its time to the edge
 (`ZarrStore._query_epoch`), and the resolver ends a segment at a recording gap, so
 the last point drawn before a gap inside an epoch can carry the extremes of the
