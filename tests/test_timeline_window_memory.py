@@ -16,6 +16,11 @@ fix/layout-fidelity) is the first test here. Its `vsplit.setSizes()` became a re
 mouse drag of the divider through the window system: the split is remembered
 from the user's drag, not from a split the program sets (the default one follows
 the number of channels).
+
+Every test starts with nothing saved for the Timeline window: the root conftest's
+autouse `_first_open_timeline_window` removes the two keys from the test settings
+store before each test, so a Timeline another test left behind never sizes this
+one.
 """
 
 import json
@@ -42,23 +47,6 @@ def _pump(qapp, ms=60):
         qapp.processEvents()
         time.sleep(0.002)
     qapp.processEvents()
-
-
-@pytest.fixture(autouse=True)
-def _no_saved_window(qapp):
-    """Each test starts, and leaves, with nothing saved for the Timeline window (in
-    the test settings store: the qapp fixture has redirected app_settings())."""
-    from ferrodac.ui._common import app_settings
-
-    def clear():
-        s = app_settings()
-        s.remove(GEOMETRY)
-        s.remove(SPLIT)
-        s.sync()
-
-    clear()
-    yield
-    clear()
 
 
 def _open(qapp, w):
@@ -250,6 +238,126 @@ def test_unreadable_saved_values_open_the_default_window(qapp, make_window, tmp_
         _pump(qapp, 60)
 
 
+def test_byte_strings_in_the_settings_open_the_window(qapp, make_window, tmp_path):
+    """A byte string where text is expected (bytes that are not UTF-8 make a type=str
+    read raise) opens the default window; the raw saveGeometry() bytes, which a
+    later version may store in place of base64, give the size and place back."""
+    from qtpy.QtCore import QByteArray
+    from ferrodac.ui._common import app_settings
+    w = make_window(app_dir=tmp_path / "app")
+    tl = _open(qapp, w)
+    _pump(qapp, 100)
+    default = (tl.size().toTuple(), tl._vsplit.sizes())
+    tl.close()
+    _pump(qapp, 100)
+    bad = QByteArray(b"\xff\xfe\xd9")
+    for geometry, split in ((bad, bad), (bad, None), (None, bad),
+                            (QByteArray(b"not a geometry"), b"\x80{}")):
+        s = app_settings()
+        for key, value in ((GEOMETRY, geometry), (SPLIT, split)):
+            if value is None:
+                s.remove(key)
+            else:
+                s.setValue(key, value)
+        s.sync()
+        tl = _open(qapp, w)
+        _pump(qapp, 60)
+        assert (tl.size().toTuple(), tl._vsplit.sizes()) == default, (geometry, split)
+        tl.close()
+        _pump(qapp, 60)
+
+    tl = _open(qapp, w)
+    tl.resize(1000, 500)
+    _pump(qapp, 100)
+    blob = tl.saveGeometry()                     # the raw bytes, not base64
+    tl.close()
+    _pump(qapp, 100)
+    app_settings().setValue(GEOMETRY, QByteArray(blob))
+    tl = _open(qapp, w)
+    _pump(qapp, 60)
+    assert tl.size().toTuple()[1] == 500         # (the 800 px wide screen fits the width)
+    tl.close()
+
+
+def test_a_window_closed_maximised_reopens_maximised_with_its_split(
+        qapp, make_window, tmp_path):
+    """Maximised, the window gets its full size only after it is shown, so the split
+    laid at the first show (at the window's normal size, where the panes' minimum
+    heights bend it) is laid again over the maximised height."""
+    w = make_window(app_dir=tmp_path / "app")
+    tl = _open(qapp, w)
+    tl.resize(1000, 420)                         # a small normal size …
+    _pump(qapp, 100)
+    tl.showMaximized()                           # … then maximised
+    _pump(qapp, 150)
+    assert tl.isMaximized()
+    shown = _shown(tl)
+    sizes = tl._vsplit.sizes()
+    # the charts down to their minimum: at the normal size the ribbon could not
+    # keep this share and the charts no less than 80 px
+    _drag_ribbon_divider(qapp, tl, -(sizes[shown[0]] - 80))
+    left = tl._vsplit.sizes()
+    assert left[shown[0]] == 80
+    tl.close()
+    _pump(qapp, 100)
+
+    tl2 = _open(qapp, w)
+    _pump(qapp, 200)
+    assert tl2.isMaximized()
+    assert tl2._vsplit.sizes() == left
+    tl2.close()
+
+
+def _add_camera(w) -> None:
+    """A camera with one recorded segment in the window's video store."""
+    root = w._video_store.root
+    d = os.path.join(root, "camA")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "seg_1.mp4"), "wb") as f:
+        f.write(b"x")
+    now = time.time()
+    with open(os.path.join(d, "index.json"), "w", encoding="utf-8") as f:
+        json.dump([{"t0": now - 600, "t1": now - 10, "file": "seg_1.mp4", "size": 1,
+                    "synced": False}], f)
+
+
+def test_the_video_preview_coming_brings_its_split(qapp, make_window, tmp_path):
+    """A camera's video appears while the Timeline is open: the split saved for
+    charts, video and ribbon is laid out; when it goes, the one saved without it."""
+    from ferrodac.ui._common import app_settings
+    app_settings().setValue(SPLIT, json.dumps({"charts+video+ribbon": [0.3, 0.3, 0.4],
+                                               "charts+ribbon": [0.75, 0.25]}))
+    w = make_window(app_dir=tmp_path / "app")
+    if getattr(w, "_video_store", None) is None:
+        pytest.skip("no video store")
+    tl = _open(qapp, w)
+    _pump(qapp, 100)
+    if [tl._pane_names[i] for i in _shown(tl)] != ["charts", "ribbon"]:
+        pytest.skip("a camera has video here")
+
+    def shares():
+        shown = _shown(tl)
+        sizes = tl._vsplit.sizes()
+        return [sizes[i] / sum(sizes[j] for j in shown) for i in shown]
+
+    assert shares() == pytest.approx([0.75, 0.25], abs=0.005)
+    _add_camera(w)
+    tl._refresh_video_coverage()                 # what the live tick does every 2 s
+    end = time.time() + 5
+    while "camA" not in tl._video_cover and time.time() < end:
+        _pump(qapp, 20)
+    tl._sync_video_cameras()
+    _pump(qapp, 60)
+    assert [tl._pane_names[i] for i in _shown(tl)] == ["charts", "video", "ribbon"]
+    assert shares() == pytest.approx([0.3, 0.3, 0.4], abs=0.005)
+    tl._video_cover = {}                         # … and the camera's video goes
+    tl._sync_video_cameras()
+    _pump(qapp, 60)
+    assert [tl._pane_names[i] for i in _shown(tl)] == ["charts", "ribbon"]
+    assert shares() == pytest.approx([0.75, 0.25], abs=0.005)
+    tl.close()
+
+
 def test_each_set_of_panes_keeps_its_own_split(qapp, make_window, tmp_path):
     """The video preview shows only while a camera has video: a split dragged
     without it leaves the one saved with it alone, and is not applied to it."""
@@ -290,11 +398,13 @@ def test_quitting_the_app_with_the_timeline_open_keeps_its_size(qapp, make_windo
     close = QTimer(singleShot=True, interval=0)
     close.timeout.connect(w.close)               # → QApplication.quit()
     guard = QTimer(singleShot=True, interval=20_000)
-    guard.timeout.connect(qapp.quit)             # never hang the suite
+    # never hang the suite: exit() can't be refused, as a refused quit() could be
+    guard.timeout.connect(lambda: qapp.exit(1))
     close.start()
     guard.start()
-    qapp.exec()
+    rc = qapp.exec()
     guard.stop()
+    assert rc == 0, "the main window's close did not quit the app"
     assert _saved(GEOMETRY) and _saved(SPLIT)
 
     w2 = make_window(app_dir=tmp_path / "app")
@@ -314,3 +424,21 @@ def test_whole_pixels_round_trip_through_shares(px):
     assert _apportion(norm, total) == px
     assert sum(_apportion(norm, total + 37)) == total + 37
     assert all(math.isfinite(s) for s in norm)
+
+
+def test_a_timeline_left_by_another_test_is_forgotten_1_of_2(qapp, make_window,
+                                                            tmp_path):
+    """Leaves a resized Timeline and a dragged split saved: the next test must not
+    see them (the conftest clears both keys before every test)."""
+    w = make_window(app_dir=tmp_path / "app")
+    tl = _open(qapp, w)
+    tl.resize(900, 450)
+    _pump(qapp, 100)
+    _drag_ribbon_divider(qapp, tl, -40)
+    tl.close()
+    _pump(qapp, 100)
+    assert _saved(GEOMETRY) and _saved(SPLIT)
+
+
+def test_a_timeline_left_by_another_test_is_forgotten_2_of_2(qapp):
+    assert _saved(GEOMETRY) is None and _saved(SPLIT) is None

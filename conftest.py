@@ -208,6 +208,28 @@ def _isolated_settings():
         _isolate_qsettings()
 
 
+#: Per-computer settings of the Timeline window (ferrodac.ui.timeline GEOMETRY_KEY,
+#: SPLIT_KEY), written at every close of a shown Timeline.
+_TIMELINE_WINDOW_KEYS = ("timeline/geometry", "timeline/split")
+
+
+@pytest.fixture(autouse=True)
+def _first_open_timeline_window(_isolated_settings):
+    """Each test's Timeline opens as on a first run (1100 × 720, the default split):
+    the size, place and split an earlier test's Timeline left in the session's
+    settings store are removed first, so no test's window depends on test order.
+    Only once settings are isolated; never imports Qt into a Qt-free run."""
+    if _qsettings_isolated:
+        from qtpy.QtCore import QSettings
+        s = QSettings(QSettings.defaultFormat(), QSettings.Scope.UserScope,
+                      "ferroDAC", "ferroDAC")    # = ferrodac.ui._common.app_settings()
+        left = [k for k in _TIMELINE_WINDOW_KEYS if s.contains(k)]
+        for k in left:
+            s.remove(k)
+        if left:
+            s.sync()
+
+
 @pytest.fixture
 def make_window(qapp, tmp_path):
     """Factory for real offscreen MainWindows: ``make_window(app_dir=None, **kw)``.

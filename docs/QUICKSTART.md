@@ -167,11 +167,14 @@ the divider above the ribbon to show more rows at once; the ribbon can't be
 dragged shut. A long name is shortened in the column, the device part first;
 hover a name to read it in full.
 
-The Timeline opens at the size and place you last closed it at, with the
-dividers where you last dragged them, also after a restart. This is kept on
-this computer only and does not change what your colleagues see. Until you drag
-a divider, the ribbon opens tall enough for the project's channels. If the
-screen is now smaller, the window is fitted onto it.
+The Timeline opens at the size and place you last closed it at (maximised if
+it was), with the dividers where you last dragged them, also after a restart.
+This is kept on this computer only and does not change what your colleagues
+see. Until you drag a divider, the ribbon opens tall enough for the project's
+channels. If the screen is now smaller, the window is fitted onto it. The
+dividers are kept separately for the Timeline with and without the camera
+preview: when a camera's video appears or goes while the Timeline is open, they
+move to where you last had them for that view.
 
 **Many channels?** Type in the search box above the Timeline's channel list
 (**Find: name, device, ID**). The list and the ribbon then show only the

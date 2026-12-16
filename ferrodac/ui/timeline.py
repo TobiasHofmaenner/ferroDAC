@@ -859,12 +859,39 @@ GEOMETRY_KEY = "timeline/geometry"     # base64 of QWidget.saveGeometry()
 SPLIT_KEY = "timeline/split"           # JSON {"charts+ribbon": [0.7, 0.3], ...}
 _SPLIT_DIGITS = 6                      # a share to 1 ppm: whole pixels round-trip
 _SPLIT_SCALE = 1_000_000               # setSizes() units before the first layout
+_SPLIT_SETTLE_MS = 1000                # the saved split follows the window's first sizes
+
+
+def _setting_bytes(v) -> "bytes | None":
+    """A setting read without a type, as bytes when it is a byte string (QSettings
+    gives a QByteArray for one), else None."""
+    if isinstance(v, QtCore.QByteArray):
+        return bytes(v.data())
+    if isinstance(v, (bytes, bytearray)):
+        return bytes(v)
+    return None
+
+
+def _setting_text(key: str) -> str:
+    """A text setting of the Timeline's own, "" when it is missing or not text (a
+    byte string that is not UTF-8, a number, a list …). Read without a type: a
+    QSettings type=str conversion raises on bytes that are not UTF-8."""
+    v = app_settings().value(key, None)
+    if isinstance(v, str):
+        return v
+    raw = _setting_bytes(v)
+    if raw is None:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeError:                       # not text
+        return ""
 
 
 def _saved_splits() -> dict:
     """Every saved split, ``{"charts+ribbon": [shares], ...}`` (one per set of
     shown panes); {} when none is saved or the value is unreadable."""
-    raw = str(app_settings().value(SPLIT_KEY, "", type=str) or "")
+    raw = _setting_text(SPLIT_KEY)
     try:
         saved = json.loads(raw) if raw else {}
     except ValueError:                         # not JSON
@@ -900,6 +927,18 @@ def _apportion(shares, total: int) -> list:
     for i in order[:max(0, total - sum(px))]:
         px[i] += 1
     return px
+
+
+class _VSplit(QtWidgets.QSplitter):
+    """The Timeline's vertical split (charts, video preview, ribbon). `resized` is
+    emitted after each resize, once the panes have their new heights, so the window
+    can lay its saved split over the height the split settles to (a window reopened
+    maximised gets its full size only after it is shown)."""
+    resized = QtCore.Signal()  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
+
+    def resizeEvent(self, ev):
+        super().resizeEvent(ev)
+        self.resized.emit()
 
 
 class TimelineWindow(QtWidgets.QMainWindow):
@@ -1372,7 +1411,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self.ribbon.windowPreview.connect(self._on_preview)  # dragging → live preview
         self.ribbon.windowChanged.connect(self._on_window)   # release → commit (heavy)
         self.ribbon.recenter.connect(self._recenter)
-        vsplit = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        vsplit = _VSplit(QtCore.Qt.Orientation.Vertical)
         vsplit.setChildrenCollapsible(False)   # the ribbon can't be dragged to nothing
         scroll.setMinimumHeight(80)
         self._vsplit = vsplit
@@ -1391,7 +1430,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
                                else [630 - rib, rib])
         vsplit.setSizes(self._split_default)
         # … until the user drags a divider on this computer: then that split, kept
-        # per set of panes shown, applied at the first show (_restore_split)
+        # per set of panes shown, applied at the first show and when the video
+        # preview comes or goes (_restore_split)
         self._pane_names = (["charts", "video", "ribbon"]
                             if self.video_preview is not None else ["charts", "ribbon"])
         self._split_restored = False
@@ -1399,7 +1439,15 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._split_save.setSingleShot(True)
         self._split_save.setInterval(400)    # a drag's last move → save the shares
         self._split_save.timeout.connect(self.save_split)
+        # the saved split just laid, (pane names, shares), while the window settles
+        # to its first size: laid again over each new height until then
+        self._split_pending = None
+        self._split_settle = QtCore.QTimer(self)
+        self._split_settle.setSingleShot(True)
+        self._split_settle.setInterval(_SPLIT_SETTLE_MS)
+        self._split_settle.timeout.connect(self._split_settled)
         vsplit.splitterMoved.connect(self._split_moved)
+        vsplit.resized.connect(self._split_resized)
         rv.addWidget(vsplit, 1)
         rv.addLayout(self._transport())
         self.perf = PerfStrip()                              # always-on resource HUD
@@ -1873,21 +1921,30 @@ class TimelineWindow(QtWidgets.QMainWindow):
         if vp is not None:
             # cameras were already enumerated OFF the paint thread by the coverage
             # refresh (_video_cover keys) — reuse that, don't os.listdir on the tick.
+            before = self._shown_names()
             vp.refresh_cameras(list(self._video_cover))
+            if self._split_restored and self._shown_names() != before:
+                # the preview came or went: the split saved for the panes now shown
+                self._vsplit.refresh()         # their heights with the new set first
+                self._restore_split()
 
     # -- the window's size, place and split (this computer only) ---------------
     def _restore_geometry(self) -> None:
         """Open at the size and place (and maximised or not) the Timeline had when it
         was last closed on this computer; the default size when nothing readable
         is saved. Qt moves a place that is off every screen now back onto one."""
-        raw = str(app_settings().value(GEOMETRY_KEY, "", type=str) or "")
-        if not raw:
-            return
-        try:
-            blob = QtCore.QByteArray.fromBase64(raw.encode("ascii"))
-        except UnicodeError:                   # not base64 text
-            return
-        if not self.restoreGeometry(blob):
+        v = app_settings().value(GEOMETRY_KEY, None)
+        if v is None or (isinstance(v, str) and not v):
+            return                             # nothing saved on this computer
+        blob = None
+        if isinstance(v, str):                 # base64, as this version writes it
+            try:
+                blob = QtCore.QByteArray.fromBase64(v.encode("ascii"))
+            except UnicodeError:               # not base64 text
+                blob = None
+        elif (raw := _setting_bytes(v)) is not None:
+            blob = QtCore.QByteArray(raw)      # the saveGeometry() bytes themselves
+        if blob is None or not self.restoreGeometry(blob):
             log.info("timeline: the saved window size is unreadable; using the default")
 
     def save_geometry(self) -> None:
@@ -1903,17 +1960,32 @@ class TimelineWindow(QtWidgets.QMainWindow):
         return [(name, i) for i, name in enumerate(self._pane_names)
                 if not self._vsplit.widget(i).isHidden()]
 
+    def _shown_names(self) -> list:
+        return [name for name, _ in self._shown_panes()]
+
     def _restore_split(self) -> None:
-        """Apply the split saved on this computer for the panes shown, once, when
-        the splitter has its real height (the first show, before the first paint):
-        whole pixels from the saved shares, so a split comes back to the pixel at
-        the same window size and in proportion at any other. Nothing saved for
+        """Apply the split saved on this computer for the panes shown: at the first
+        show, before the first paint, and when the video preview comes or goes.
+        Whole pixels from the saved shares, so a split comes back to the pixel at
+        the same height and in proportion at any other. The window may still change
+        size right after it is shown (one reopened maximised gets its full size only
+        then): the shares are laid again over every new height until the window has
+        kept its size for a moment, or the user drags a divider. Nothing saved for
         these panes → the default (the ribbon tall enough for its rows)."""
         self._split_restored = True
+        self._split_pending = None
+        self._split_settle.stop()
         panes = self._shown_panes()
         shares = load_split_shares([name for name, _ in panes])
         if shares is None:
             return
+        self._lay_split(panes, shares)
+        self._split_pending = ([name for name, _ in panes], shares)
+        self._split_settle.start()
+
+    def _lay_split(self, panes, shares) -> None:
+        """Size the shown `panes` ((name, index), top first) by `shares` over the
+        height they have now; a hidden pane keeps its default."""
         sizes = self._vsplit.sizes()
         total = sum(sizes[i] for _, i in panes)
         new = list(self._split_default)        # a hidden pane keeps its default
@@ -1925,7 +1997,25 @@ class TimelineWindow(QtWidgets.QMainWindow):
             new[i] = p
         self._vsplit.setSizes(new)
 
+    def _split_resized(self) -> None:
+        """The split changed height while the saved split settles: lay the saved
+        shares over the new height (Qt would stretch the pixels laid at the old one,
+        where the panes' minimum heights may have bent them)."""
+        pending = self._split_pending
+        if pending is None:
+            return
+        panes = self._shown_panes()
+        if [name for name, _ in panes] != pending[0]:
+            return                             # another set: _sync_video_cameras
+        self._lay_split(panes, pending[1])
+        self._split_settle.start()             # settled once the size holds a moment
+
+    def _split_settled(self) -> None:
+        self._split_pending = None             # from now on the user's resizes, as Qt
+
     def _split_moved(self, _pos: int, _index: int) -> None:
+        self._split_pending = None             # the user's split from here on
+        self._split_settle.stop()
         self._split_save.start()               # (re)armed by every move of a drag
 
     def save_split(self) -> None:
@@ -1958,7 +2048,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self.save_geometry()                   # … and this window's size and place
         self._live_timer.stop(); self._preview_timer.stop()
         self._refresh_timer.stop(); self._cov_timer.stop()
-        self._search_timer.stop()
+        self._search_timer.stop(); self._split_settle.stop()
         if getattr(self, "video_preview", None) is not None:
             self.video_preview.stop()
         try:

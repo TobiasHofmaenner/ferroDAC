@@ -1584,23 +1584,34 @@ WA_DeleteOnClose and rebuilt on every open; up to 1.4.2 it came back at 1100 × 
 with the default split every time. It now keeps, per machine in `app_settings()`:
 - `timeline/geometry`: `saveGeometry()` as base64, written at every close of a
   shown window (the app's quit closes it too), applied in `__init__` with
-  `restoreGeometry()`. Qt fits a saved window that no longer fits on the screen
-  onto it. Nothing saved, or unreadable: 1100 × 720 as before.
+  `restoreGeometry()`; the raw `saveGeometry()` bytes are read too, should a later
+  version store those. Qt fits a saved window that no longer fits on the screen
+  onto it. Nothing saved, or unreadable (any other type, bytes that are not a
+  geometry): 1100 × 720 as before. Read without `type=str`, which raises on bytes
+  that are not UTF-8.
 - `timeline/split`: the vertical split (charts, video preview, ribbon) as each
   shown pane's share, rounded to 1 ppm, under the set of shown panes
   (`{"charts+ribbon": [0.62, 0.38], "charts+video+ribbon": [...]}`), because the
   video preview hides itself without a camera. Written only after a drag of a
   divider (`splitterMoved`, 400 ms after the last move, or at close if the drag
   has not settled), so an undragged split keeps following the number of rows.
-  Applied once at the first show, when the splitter has its real height and
-  before the first paint: whole pixels by largest remainder, so a split comes back
-  to the pixel at the same height and in proportion at any other. Nothing saved
-  for the panes shown, or unreadable: the default (the ribbon sized to its rows).
+  Applied at the first show, before the first paint, as whole pixels by largest
+  remainder, and laid again from the shares (not from the pixels) over every new
+  height of the splitter until the window has kept its size for 1 s or the user
+  drags a divider: a window reopened maximised or full screen gets its size only
+  after it is shown, and Qt would otherwise stretch the pixels laid at the normal
+  size, where the panes' minimum heights (charts 80 px, ribbon 130 px) bend them.
+  So a split comes back to the pixel at the same height, maximised too, and in
+  proportion at any other. When the video preview comes or goes with the window
+  open, the split saved for the new set of panes is laid the same way. Nothing
+  saved for the panes shown, or unreadable: the default (the ribbon sized to its
+  rows), or Qt's own share-out when the preview comes or goes.
 
 Both keys are new and separate from `timeline/state` (ticked channels, speed),
 which 1.4.2 and older rewrite whole at every close: older versions neither read
 nor drop them, so a downgrade and an upgrade keep them. Nothing in a project or a
-layout file changes.
+layout file changes. The test harness (root `conftest.py`) removes both keys
+before every test, so each test's Timeline opens as on a first run.
 
 **Primary client: Qt (PySide6 + pyqtgraph).** One app is simultaneously bench
 tool ⊕ publishing agent ⊕ remote viewer (over the network) ⊕ analysis launcher.
