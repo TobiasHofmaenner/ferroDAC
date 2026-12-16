@@ -1319,10 +1319,14 @@ class ChartFeed:
         left a zoom into an old stretch of a long grow window magnifying the route-time
         envelope: minutes per point (2026-12-02).
 
-        A gesture re-arms the detail's retries (a new view, a new spec). A curve whose
-        BASE retries ran out ("failed to load") gets one more base attempt from the
-        window, its count kept (see refresh()): without it the label outlived a hub
-        that answers again until the next navigation."""
+        A gesture re-arms a failed detail's retries (a new view, a new spec) — not
+        while its retry is due: that retry reads the wanted view, this one, when it is
+        due (one retry read in flight per feed). On a hung hub every gesture re-armed
+        every failed curve, one read worker each for the RPC deadline, all the time:
+        the other UI reads (the Timeline, value displays, local charts) waited 15-28 s
+        instead of 5-12 s. A curve whose BASE retries ran out ("failed to load") gets
+        one more base attempt from the window, its count kept (see refresh()): without
+        it the label outlived a hub that answers again until the next navigation."""
         tc, reads, resolver = self._tc(), self._reads(), self._resolver()
         if tc is None or reads is None or resolver is None:
             return
@@ -1355,8 +1359,9 @@ class ChartFeed:
             if ask:
                 self._detail_req[id(p)] = (lo, hi, a, b, frozenset(keys))
             for key in keys:
-                if ask:
-                    self._fails.pop((id(p), key, _DETAIL), None)   # a gesture re-arms
+                tag = (id(p), key, _DETAIL)
+                if ask and tag not in self._retry_due:       # due: the retry reads it
+                    self._fails.pop(tag, None)               # a gesture re-arms
                     self._query_zoom_curve(p, key, a, b, mp, owned=not live)
                 base = (id(p), key, _BASE)
                 if leading and self._terminal(base) and self._idle(base):
@@ -1371,7 +1376,8 @@ class ChartFeed:
         generation) still serves the view [lo, hi], so a gesture need not ask again:
         about the same width (within 25 %: the same density) and the view inside the
         request's span with half a view width to spare each side, for the same curves,
-        none of whose detail reads failed. The zoom throttle re-asks every 150 ms of a
+        none of whose detail reads failed (but for one whose retry is due: the retry
+        reads the wanted view). The zoom throttle re-asks every 150 ms of a
         drag: 5 of every 8 fires were inside the last detail with data already drawn
         (32 hub Queries per second of drag for 4 curves). A LIVE detail is the view
         itself, so it never covers a moved view."""
@@ -1384,8 +1390,9 @@ class ChartFeed:
             return False
         if lo - 0.5 * w < a or hi + 0.5 * w > b:
             return False
-        pid = id(panel)
-        return all(k in rkeys and not self._fails.get((pid, k, _DETAIL)) for k in keys)
+        due = self._retry_due
+        return all(k in rkeys and (not self._fails.get((id(panel), k, _DETAIL))
+                                   or (id(panel), k, _DETAIL) in due) for k in keys)
 
     def _query_zoom_curve(self, panel, key, t0, t1, mp, owned: bool = True) -> None:
         """The DETAIL slot: the wanted view at pixel density over [t0, t1] (PARKED: the

@@ -1854,6 +1854,33 @@ def test_one_retry_read_is_in_flight_at_a_time(qapp):
 
 
 @pytest.mark.ui
+def test_a_gesture_leaves_a_failed_detail_to_its_due_retry(qapp):
+    """Merge-gate should (soak): on a hung hub every gesture re-armed every failed
+    curve's detail and sent it at once, so each hub curve held a read worker for the
+    RPC deadline all the time (a probe read queued behind them waited 16.6 s median,
+    5.4 s on main). While a failed detail's retry is due, a gesture asks nothing for
+    it: the retry, one read at a time per feed, reads the wanted view — the last
+    gesture's."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later, keys=("dev/a", "dev/b"))
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
+    n = len(reads.pending)
+    _fail_all(reads, since=n - 2)                       # both details fail: retries due
+    for lo in (60, 70, 120, 75):                        # gestures, far and near
+        cf.on_chart_zoom(panel, BASE + lo, BASE + lo + 10)
+    assert reads.keys[n:] == []                         # nothing sent meanwhile
+    later.fire()                                        # due: one retry read at a time,
+    assert [p[1:3] for p in reads.pending[n:]] == [(BASE + 65, BASE + 95)]   # the view
+    _deliver_all(reads, resolver, since=n)
+    later.fire()
+    assert [p[1:3] for p in reads.pending[n + 1:]] == [(BASE + 65, BASE + 95)]
+    _deliver_all(reads, resolver, since=n + 1)
+    assert {p[0] for p in reads.pending[n:]} == {"dev/a", "dev/b"}
+    assert cf.draws_pending() == 0 and later.due == []
+    assert _in(panel, "dev/a", 75, 85) > 900 and _in(panel, "dev/b", 75, 85) > 900
+
+
+@pytest.mark.ui
 def test_a_throttle_tick_gives_a_failed_base_no_extra_attempt(qapp):
     """Review of the fix: a "failed to load" base got one more attempt on every 150 ms
     throttle tick of a drag (each, on a hung hub, holding a read worker for the RPC
@@ -1879,7 +1906,10 @@ def test_a_throttle_tick_gives_a_failed_base_no_extra_attempt(qapp):
     n = len(reads.keys)
     panel._zoom_tick()                                  # a throttle tick of the drag
     panel._zoom_timer.stop()
-    assert [k[0] for k in reads.keys[n:]] == ["chart-zoom"]     # no extra base read
+    assert reads.keys[n:] == []                         # no extra base read (the
+    later.fire()                                        #   detail's retry is due: it
+    assert [k[0] for k in reads.keys[n:]] == ["chart-zoom"]   # reads the tick's view)
+    assert reads.pending[-1][1:3] == (BASE + 90, BASE + 120)
 
 
 @pytest.mark.ui

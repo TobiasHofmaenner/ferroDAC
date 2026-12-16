@@ -1292,3 +1292,34 @@ def test_a_drag_keeps_every_curve_in_the_y_view(rig):
                        f"({gone[0]}..{gone[-1]}), {rows[-1]['n_view']} points in the X "
                        f"view at rest, Y autorange {vb.autoRangeEnabled()[1]}")
     assert not bad, "\n".join(bad)
+
+
+def test_the_chart_gap_provider_asks_one_coverage_refresh_per_key_at_a_time():
+    """Merge-gate should (soak): every redraw and loading-band update asks the gap
+    provider (MainWindow._chart_coverage), and on a hung hub each coverage refresh
+    holds a read worker for the GetCoverage deadline. A miss asked while that key's
+    refresh was still running submitted another (both workers on one key's coverage,
+    the other UI reads waiting). One refresh per key at a time; a refresh that never
+    delivered is asked again after _COVERAGE_ASK_S."""
+    from ferrodac.ui import app as app_mod
+    asked = []
+
+    class _Reads:
+        def coverage_many(self, series, *, key, on_result):
+            asked.append((tuple(series), on_result))
+
+    app = types.SimpleNamespace(resolver=object(), reads=_Reads(),
+                                _coverage_cache={}, _coverage_stale={})
+
+    def cov(key):
+        return app_mod.MainWindow._chart_coverage(app, key)
+
+    assert cov("a") == [] and cov("a") == [] and cov("b") == []
+    assert [s for s, _ in asked] == [("a",), ("b",)]       # one per key in flight
+    asked[0][1]({"a": [(0.0, 1.0)]})                        # a's refresh lands
+    assert cov("a") == [(0.0, 1.0)] and len(asked) == 2     # served from the cache
+    app._coverage_cache.clear()                             # the 2 s slow tick
+    assert cov("a") == [(0.0, 1.0)] and len(asked) == 3     # asked again, stale served
+    assert cov("b") == [] and len(asked) == 3               # b: still on its way...
+    app._coverage_asked["b"] -= app_mod._COVERAGE_ASK_S     # ...for too long
+    assert cov("b") == [] and len(asked) == 4
