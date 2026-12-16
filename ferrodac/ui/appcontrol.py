@@ -26,7 +26,8 @@ from ..core.reading import status_text
 from ..core.reserved import (READ_ONLY_TAG, RESERVED_KIND, ReservedProjectError,
                              is_reserved_project_id, is_reserved_tag_kind, lab_refusal)
 from ..core.sinkvalue import SinkValueError
-from ..core.tag import REF_DIMS, REF_PROJECT, SAMPLE_KIND, SEVERITIES, marker_to_dict
+from ..core.tag import (RECORDING, REF_DIMS, REF_PROJECT, SAMPLE_KIND, SEVERITIES,
+                        marker_to_dict)
 from .tasks import GuiTimeout
 
 
@@ -182,6 +183,11 @@ def _tag_add_fields(p: dict) -> dict:
             kw["t_end"] = float(p["t_end"])
         except (TypeError, ValueError) as exc:
             raise ControlError(f"tag.add: 't_end' is not a time: {exc}") from exc
+    elif kw.get("kind") == RECORDING:
+        # an open recording (no end) is what a crash leaves: the next start would
+        # close it at the last stored sample. A recording added here has an end.
+        raise ControlError("tag.add: a recording needs 't_end' (or use record.add, "
+                           "which also exports it like ■ Stop)")
     if p.get("payload") is not None:
         if not isinstance(p["payload"], dict):
             raise ControlError("tag.add: 'payload' must be an object")
@@ -2205,6 +2211,32 @@ def build_control_surface(app) -> ControlSurface:
                            "reports dir, stamping run_dir on the recording tag. Errors if not "
                            "recording.",
                returns="{ok, recording, mid, label, t0, t1}")
+
+    def _record_add(p):
+        _rec_ctl()
+        try:
+            t0, t1 = float(p["t0"]), float(p["t1"])
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ControlError(f"record.add needs numbers 't0' and 't1': {exc}") from exc
+        try:
+            mid = app._place_recording(t0, t1, label=str(p.get("label") or ""),
+                                       comment=str(p.get("comment") or ""))
+        except ValueError as exc:
+            raise ControlError(f"record.add: {exc}") from exc
+        m = app.dashboard.markers.get(mid)
+        return {"ok": True, "mid": mid, "label": (m.label if m else "REC"),
+                "t0": t0, "t1": t1,
+                "note": "the run bundle exports in the background; run_dir lands on the "
+                        "recording tag when done"}
+    s.register("record.add", gui(_record_add),
+               description="Add a recording AFTERWARDS over [t0, t1], time that has already "
+                           "passed (unix seconds; 2000 <= t0 < t1 <= now) — the same closed "
+                           "recording tag and auto-exported run bundle a record.start / "
+                           "record.stop pair leaves. Optionally 'label'/'comment' it.",
+               params={"t0": {"type": "number", "required": True},
+                       "t1": {"type": "number", "required": True},
+                       "label": {"type": "string"}, "comment": {"type": "string"}},
+               returns="{ok, mid, label, t0, t1}")
 
     def _record_status(_):
         rc = getattr(app, "_recording", None)

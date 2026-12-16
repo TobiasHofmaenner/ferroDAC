@@ -11,14 +11,76 @@ It operates on INJECTED collaborators (a marker model, the tiered resolver, the
 store writer, an export runner, and small callbacks), so it imports no Qt and is
 unit-testable with fakes. The MainWindow supplies the real (Qt) collaborators + a
 status-line callback and keeps only the thin view wiring.
+
+A recording can also be added AFTERWARDS over time that has already passed (a
+chart's right-click ▸ *Add recording at …*, the local API's ``record.add``):
+``past_span`` is the rule for the span such an entry offers, ``add_closed`` makes
+the same closed REC marker Stop leaves behind and finalises it the same way.
 """
 
 from __future__ import annotations
 
+import math
 import os
 import time
 
 from .tag import RECORDING       # the Qt-free source (markers.py re-exports it but is Qt)
+
+#: the comment an open REC marker carries until its export names its sources
+OPEN_COMMENT = "recording…"
+
+#: A recording added at a past moment spans this share of the visible time axis
+#: from there (user request #17, 2026-12-14) — clamped to now, never in the future.
+PAST_SPAN_SHARE = 0.10
+#: ... and is not offered when the clamp to now leaves less than the last instant
+#: before now: under a second, or 1 % of the visible time on a view under 100 s.
+#: The moment is the live edge itself ("now"), not one that has passed.
+PAST_MIN_S = 1.0
+PAST_MIN_SHARE = 0.01
+#: the visible time assumed where a view has no time axis (an event card): a
+#: recording added there spans a tenth of it, one minute
+DEFAULT_VISIBLE_S = 600.0
+#: no recording starts before this (2000-01-01 UTC): no data is from then, and an
+#: empty chart's default axis shows 1970 (a pre-1970 time also breaks Windows'
+#: localtime, which names the run folder)
+EARLIEST_T = 946684800.0
+#: a recording added afterwards that is longer than this asks for a second OK:
+#: its run bundle exports every channel's data over the span into the project's
+#: reports, and the project's history keeps it
+LONG_RECORDING_S = 3600.0
+
+#: why ``past_span`` offers no recording at a moment
+NOT_YET = "not recorded yet"
+TOO_CLOSE = "too close to now"
+TOO_EARLY = "no data from then"
+
+
+def past_span(t, visible, now) -> tuple:
+    """The span a recording added at the past moment ``t`` covers: from ``t`` over
+    ``PAST_SPAN_SHARE`` of the ``visible`` time span (seconds; ``None``, zero or
+    not finite: ``DEFAULT_VISIBLE_S``), the end clamped to ``now``.
+
+    Returns ``(t0, t1, "")``, or ``(t0, t0, reason)`` when no recording can be made
+    there: ``t`` is at or after ``now`` (``NOT_YET``); so close to it that the
+    clamped span is shorter than ``PAST_MIN_S`` (or ``PAST_MIN_SHARE`` of a view
+    under 100 s: ``TOO_CLOSE``); or before ``EARLIEST_T`` (``TOO_EARLY``). Never a
+    zero-length or a future span."""
+    t0, now = float(t), float(now)
+    try:
+        vis = float(visible) if visible is not None else 0.0
+    except (TypeError, ValueError):
+        vis = 0.0
+    if not (math.isfinite(vis) and vis > 0):
+        vis = DEFAULT_VISIBLE_S
+    if not t0 < now:
+        return t0, t0, NOT_YET
+    if not t0 >= EARLIEST_T:
+        return t0, t0, TOO_EARLY
+    t1 = min(t0 + PAST_SPAN_SHARE * vis, now)
+    if t1 - t0 < min(PAST_MIN_S, PAST_MIN_SHARE * vis):
+        return t0, t0, TOO_CLOSE
+    return t0, t1, ""
+
 
 # a recording card's comment when its export at Stop failed (the data stays in the
 # store): the card's ⬇ CSV then writes the bundle into the project again
@@ -46,6 +108,8 @@ class RecordingController:
         self._open_mid = None              # the open REC marker id, or None
         self.last_closed_mid = None        # the marker id the last Stop closed (§9.3
         #                                    clip materialization keys off it)
+        self._claimed: set = set()         # run folders handed to an export this
+        #                                    session (it may not have made them yet)
 
     @property
     def recording(self) -> bool:
@@ -60,7 +124,7 @@ class RecordingController:
         'started' or 'stopped' so the view updates its Record button/label."""
         if self._open_mid is None:
             self._open_mid = self._markers.add(
-                self._now(), kind=RECORDING, label="REC", comment="recording…")
+                self._now(), kind=RECORDING, label="REC", comment=OPEN_COMMENT)
             self._on_status("● Recording — persisting to the store")
             return "started"
         mid, self._open_mid = self._open_mid, None
@@ -81,6 +145,42 @@ class RecordingController:
             self._markers.update(mid, t_end=self._now())
         return mid
 
+    def add_closed(self, t0, t1, *, label="", comment="", severity="info",
+                   color=None) -> str:
+        """A recording over ``[t0, t1]``, time that has already passed: the same
+        closed REC marker ■ Stop leaves behind — filed, stamped and published by
+        the marker model like any recording — then finalised (exported as a run
+        bundle) like one. Returns the marker id. Raises ``ValueError`` unless
+        ``EARLIEST_T <= t0 < t1 <= now``: a recording made afterwards is never
+        open, empty, in the future or from before there was data."""
+        t0, t1 = float(t0), float(t1)
+        if not (math.isfinite(t0) and math.isfinite(t1)) or not t0 < t1:
+            raise ValueError("a recording's end must be after its start")
+        if t0 < EARLIEST_T:
+            raise ValueError("a recording cannot start before the year 2000")
+        if t1 > self._now():
+            raise ValueError("a recording's end cannot be in the future")
+        mid = self._markers.add(t0, kind=RECORDING, label=label or "REC",
+                                comment=comment, t_end=t1, severity=severity,
+                                color=color)
+        self.finalize(mid, t0, t1)
+        return mid
+
+    def _run_dest(self, t0) -> str:
+        """The run folder for a recording starting at ``t0``: ``run_<start>``, or
+        ``run_<start>_2``, ``_3``, … when that one exists or an export of this
+        session already took it — two recordings that start in the same second
+        (one added afterwards at an existing one's start) never share a bundle."""
+        base = os.path.join(
+            self._runs_dir(),
+            "run_" + time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(t0)))
+        dest, n = base, 1
+        while dest in self._claimed or os.path.exists(dest):
+            n += 1
+            dest = f"{base}_{n}"
+        self._claimed.add(dest)
+        return dest
+
     def export_again(self, mid, on_fail=None) -> bool:
         """Redo the export Stop made, into the project's reports (its card's ⬇ CSV
         after that export failed): the run folder, the card's run_dir and comment
@@ -94,19 +194,28 @@ class RecordingController:
 
     def finalize(self, mid, t0, t1, on_fail=None) -> None:
         """Materialise the span [t0,t1] as a bundle via the export runner (off the
-        GUI thread). The durable Zarr store IS the crash-safe data, so a failed
-        export never risks loss — the recording marker is kept either way.
-        `on_fail(msg)` (optional) is told a failure besides the status line."""
+        GUI thread), into a run folder of its own (``_run_dest``). The durable Zarr
+        store IS the crash-safe data, so a failed export never risks loss — the
+        recording marker is kept either way. When the export lands the marker gets
+        its ``run_dir``, and "N sources" as its comment unless it carries one the
+        user wrote. `on_fail(msg)` (optional) is told a failure besides the status
+        line; a failed export that left no folder frees its name, so the card's
+        export_again writes the run folder Stop would have."""
         if self._resolver is None:
             return
         sources = self._export_sources()
-        dest = os.path.join(
-            self._runs_dir(),
-            "run_" + time.strftime("%Y-%m-%dT%H-%M-%S", time.localtime(t0)))
+        dest = self._run_dest(t0)
 
         def ok(man):
             n = len(man.get("sources", []))
-            self._markers.update(mid, run_dir=dest, comment=f"{n} sources")
+            m = self._markers.get(mid)
+            fields = {"run_dir": dest}
+            # a placeholder (none, "recording…", or the failed export's mark, which
+            # export_again redoes) becomes the count; a comment the user wrote stays
+            if m is None or (getattr(m, "comment", "") or "") in (
+                    "", OPEN_COMMENT, EXPORT_FAILED_COMMENT):
+                fields["comment"] = f"{n} sources"
+            self._markers.update(mid, **fields)
             self._on_saved(mid, dest, n)
             self._commit(f"Recorded {os.path.basename(dest)}")
 
@@ -116,6 +225,8 @@ class RecordingController:
             m = self._markers.get(mid)
             if m is not None and (m.comment or "") in ("recording…", ""):
                 self._markers.update(mid, comment=EXPORT_FAILED_COMMENT)
+            if not os.path.exists(dest):          # it left nothing: free the name
+                self._claimed.discard(dest)
             self._on_status(f"Recording kept; export failed: {msg}", 30000)
             if on_fail is not None:
                 on_fail(msg)

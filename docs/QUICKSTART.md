@@ -118,6 +118,15 @@ timeline on its data, however long ago that was.
   waterfall or the Timeline ▸ **Add tag at …** places the same note at the time
   under the cursor, so a moment you spot on the curve afterwards can still be
   tagged where it happened; on an event card it offers that event's time.
+- **Add recording at …**, right below it in the same menus, adds a recording
+  afterwards. It starts at that moment and ends a tenth of the time the view
+  shows later (on an event card: one minute later), but never later than now;
+  the dialog shows Start and End, and you can change both. The recording is
+  kept, exported to the project's reports and shared like one made with
+  **● Record**. A recording longer than an hour asks you to press OK twice: all
+  of its data goes into the project's reports and history. A moment that is now
+  or later cannot start one: the entry says so; use **● Record** to record from
+  now on.
 - A tag's label is written along its line: top-down beside a chart's vertical
   line, level beside a waterfall's horizontal one. Where tags sit too close
   together for each label to be read, only the newest one's shows, followed by
@@ -137,6 +146,23 @@ ribbon; markers and photos sit at their time. From a recording's menu you can
 zoom the charts to it or **export it as CSV**: choose a folder and you get CSV
 files with the raw samples and their uncertainty columns, plus a manifest that
 names what was exported.
+
+The ribbon at the bottom of the Timeline has one row per channel, its name in
+the column on the left. Rows keep the same height however many channels there
+are; when they don't all fit, a scroll bar appears on the ribbon's right (or turn
+the mouse wheel over the names). Over the bars the wheel zooms time. Drag
+the divider above the ribbon to show more rows at once; the ribbon can't be
+dragged shut. A long name is shortened in the column, the device part first;
+hover a name to read it in full.
+
+**Many channels?** Type in the search box above the Timeline's channel list
+(**Find: name, device, ID**). The list and the ribbon then show only the
+channels whose name, device or ID contains every word you type, in any case
+(`tpg ch2`, `leak`); the line under the box counts them ("12 of 60 channels"),
+and the ✕ clears the box. When nothing matches, the ribbon says so. The search
+only changes this window: the project's channel selection (**Sources ▸ ✔
+Curate**) and the ticked charts stay as they are. The box is empty each time you
+open the Timeline.
 
 **File → Export CSV…** does the same for whatever time window the charts show
 right now, recording or not.
