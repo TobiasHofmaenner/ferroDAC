@@ -298,7 +298,8 @@ class SampleChooser(QWidget):
         self.combo.setToolTip(
             "The sample mounted now. Choosing one starts a 'sample' span tag here and "
             "ends the previous one; new tags carry the sample whose span covers "
-            "them. Drag a span's edge to fix a switch made late.")
+            "them. To fix a switch made late, unlock tags (right-click a chart ▸ "
+            "Lock tags), drag the span's edge, and lock them again.")
         self.combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.combo.activated.connect(self._on_activated)
         row.addWidget(self.combo, 1)

@@ -47,6 +47,8 @@ from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
 from .panels import PANEL_TYPES
+from .taglock import MENU_TEXT as LOCK_TAGS_TEXT
+from .taglock import REFUSED_MS, UnlockedChip, lock_tip, tag_lock
 from .tasks import run_task
 from .workspace import (DOCK_EDITABLE, Dashboard, WorkspaceArea, mouse_is_up,
                         note_redocked, redock_batch, redock_floating)
@@ -634,6 +636,43 @@ class MainWindow(QMainWindow):
         if self._lab_notice:                    # queued AFTER the session restore, so
             QTimer.singleShot(0, self._show_lab_notice)   # its "Loaded …" is not last
 
+    def _show_tag_lock(self, locked: bool) -> None:
+        """View ▸ Lock tags shows the tag lock's state."""
+        self.lock_tags_action.setChecked(bool(locked))
+        self.lock_tags_action.setToolTip(lock_tip(locked))
+
+    def _tag_drag_refused(self, message: str) -> None:
+        """A drag on a tag the lock holds: one line in the status bar — and in full
+        screen, where that bar is hidden, the same line in a pill over the panels."""
+        self.statusBar().showMessage(message, REFUSED_MS)
+        if self._fullscreen is None:
+            return
+        note = self._fs_note
+        if note is None:
+            note = self._fs_note = QLabel(self.workspace)
+            note.setStyleSheet(
+                "background:#1f2733; color:#ffa94d; border:1px solid #3a4454;"
+                " border-radius:12px; padding:6px 14px; font-size:12px;")
+            note.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+            self._fs_note_timer = QTimer(self)
+            self._fs_note_timer.setSingleShot(True)
+            self._fs_note_timer.timeout.connect(note.hide)
+        note.setText(message)
+        note.adjustSize()
+        note.show()
+        note.raise_()
+        self._place_fullscreen_note()
+        self._fs_note_timer.start(REFUSED_MS)       # a new refusal restarts the clock
+
+    def _place_fullscreen_note(self) -> None:
+        """The full-screen refusal pill: centred, low over the panels (near where
+        the status bar would be), clear of a bottom chart's time-axis labels."""
+        note = self._fs_note
+        if note is not None and note.isVisible():
+            ws = self.workspace
+            note.move(max(0, (ws.width() - note.width()) // 2),
+                      max(0, ws.height() - note.height() - 40))
+
     def _build_menus(self):
         filemenu = self.menuBar().addMenu("&File")
         filemenu.addAction("Export CSV…", self._on_export)
@@ -682,6 +721,22 @@ class MainWindow(QMainWindow):
             self.dashboard.x_link_enabled = on
             app_settings().setValue("view/xlink", "true" if on else "false")
         self.xlink_action.toggled.connect(_set_xlink)
+        # The tag lock (user request #18): on (the default), no tag or recording can be
+        # dragged in any view. Per machine (app settings), never synced; the Events dock
+        # and the charts' right-click menus switch the same lock.
+        lock = tag_lock()
+        self.lock_tags_action = view.addAction(LOCK_TAGS_TEXT)
+        self.lock_tags_action.setCheckable(True)
+        self.lock_tags_action.triggered.connect(lock.set_locked)
+        view.setToolTipsVisible(True)               # the lock's (only explicit tips show)
+        lock.changed.connect(self._show_tag_lock)
+        lock.refused.connect(self._tag_drag_refused)
+        self._fs_note = None                        # the refusal pill in full screen
+        self._show_tag_lock(lock.locked())
+        # while UNLOCKED (remembered across restarts) a chip keeps it in sight; a
+        # click on it locks again
+        self.tag_lock_chip = UnlockedChip(self)
+        self.statusBar().addPermanentWidget(self.tag_lock_chip)
         view.addSeparator()
         self.edit_action = view.addAction("Edit layout")
         self.edit_action.setCheckable(True)
@@ -1143,6 +1198,8 @@ class MainWindow(QMainWindow):
             self._fullscreen = None
             self._fs_escape.setEnabled(False)
             self._hide_fullscreen_hint()
+            if self._fs_note is not None:
+                self._fs_note.hide()                   # the status bar is back
             self.menuBar().show()
             self.main_toolbar.show()
             self.statusBar().show()
@@ -5383,6 +5440,8 @@ class MainWindow(QMainWindow):
             toast.reposition()                    # keep the request banner top-right
         if getattr(self, "_fs_hint", None) is not None:
             self._place_fullscreen_hint()         # the full-screen hint stays centred
+        if getattr(self, "_fs_note", None) is not None:
+            self._place_fullscreen_note()         # …and the refusal pill
 
     def closeEvent(self, event):  # noqa: N802
         if getattr(self, "procedures", None) is not None:

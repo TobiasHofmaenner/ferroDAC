@@ -379,10 +379,11 @@ markers) — so dragging a marker never re-serialises a long run.
   only the backing store graduates (per-record file → TSDB).
 - **Markers/tags are one primitive on a shared session time base.** Event **tags**
   (timestamp + comment) and record **start/stop** are the same draggable vertical
-  time-marker, held in one `MarkerModel`; every chart renders them (pyqtgraph
-  `InfiniteLine`) against a single session clock, so they stay **synced across all
-  graphs**. Tags are session/run metadata: saved with the layout, auto-appended to
-  `log.md` (§10), and (later) jump-to points on the replay timeline.
+  time-marker (draggable once tags are unlocked: §7.3, tag lock), held in one
+  `MarkerModel`; every chart renders them (pyqtgraph `InfiniteLine`) against a
+  single session clock, so they stay **synced across all graphs**. Tags are
+  session/run metadata: saved with the layout, auto-appended to `log.md` (§10),
+  and (later) jump-to points on the replay timeline.
   A label lies along its line (top-down beside a chart's vertical line), on the
   earlier-time side so the newest tag at the live edge is never clipped (the
   later side within one label thickness of the earliest edge); a line off screen
@@ -526,6 +527,27 @@ button. Once it exists, alarms / notifications / automation / audit-log all fall
 out as tag-stream consumers with **no new plumbing** — the channel is already
 built. Seam is ready (`TagOrigin.DEVICE`/`PROCESSOR`, `origin_id`, `scope`,
 `severity`, open `payload`).
+
+**Tag lock (1.4.2, user request #18).** A tag's line and a recording's span were
+draggable in time on every chart and waterfall, and were moved by accident while
+panning. A per-machine lock (`ui/taglock.py`, one `TagLock` per app, app setting
+`tags/locked`, absent = locked) now decides whether a movable tag
+(`core.tag.is_movable`) can be dragged: locked (the default), no tag item is
+draggable or takes a hover highlight, the drag goes to the view (it pans), and a
+drag that starts on a tag line or a recording's edge puts "Tags are locked —
+unlock to move them (right-click ▸ Lock tags)" in the status bar (in full
+screen, where the status bar is hidden, in a pill over the panels; a drag on a
+recording's body pans silently: that is how the view is panned inside a long
+recording). Every panel that draws tags applies the lock as it syncs its markers
+and re-syncs when it changes; a finished drag the lock forbids is put back,
+never written. The lock governs the drag only: the tag dialog, the local API
+(`tag.add`, `tag.update`) and adding tags work either way, and fixed facts stay
+fixed either way. It is switched from View ▸ Lock tags, the Events dock header
+and the charts' and waterfalls' right-click menus; while it is OFF (remembered
+across restarts) an amber "🔓 Tags unlocked" chip stays in the status bar, and a
+click on it locks again. It is local: not in a project, layout or tag, never
+synced, and the hub is unchanged, so a colleague's bench (any version) can still
+move tags; a shared per-tag lock would need a hub change and is not proposed.
 
 ---
 

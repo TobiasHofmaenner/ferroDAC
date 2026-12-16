@@ -62,6 +62,7 @@ from ..vision.detector import (
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
 from ._common import (FLAG_COLOR, STATUS_COLORS, app_settings, clear_layout, clock_text,
                       color_for, fmt, recording_entry, span_text)
+from .taglock import lock_tip, tag_lock
 from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
@@ -2189,6 +2190,22 @@ def _same_widgets(a, b) -> bool:
 
 _SMALL_BTN_QSS = ("QToolButton { color:#8b95a4; font-size:11px; border:none;"
                   " padding:3px 4px; } QToolButton:hover { color:#c7d0db; }")
+# the tag lock's button: a button like "Hidden (N)" beside it (_SMALL_BTN_QSS on the
+# theme's button box), grey text while locked (the usual state, quiet), amber text
+# and outline while UNLOCKED (tags can be dragged; the outline still tells the two
+# apart when the button is the padlock alone). It is checked while locked, and
+# checked it keeps that same box: the theme's bright checked fill would shout the
+# default state.
+_LOCK_BOX_QSS = (" QToolButton:checked { background:#222b3a; border:none; }"
+                 " QToolButton:checked:hover { background:#2b3850; }")
+_LOCKED_BTN_QSS = ("QToolButton { color:#8b95a4; font-size:11px; border:none;"
+                   " padding:3px 4px; } QToolButton:hover { color:#c7d0db; }"
+                   + _LOCK_BOX_QSS + " QToolButton:checked { color:#8b95a4; }"
+                   " QToolButton:checked:hover { color:#c7d0db; }")
+_UNLOCKED_BTN_QSS = ("QToolButton { color:#ffa94d; font-size:11px;"
+                     " border:1px solid #b36b1e; padding:2px 3px; }"
+                     " QToolButton:hover { color:#ffc078; border-color:#ffa94d; }"
+                     + _LOCK_BOX_QSS)
 
 
 _clock_text = clock_text        # the Events list's stamp (shared with the chart menu)
@@ -2294,6 +2311,14 @@ class EventsPanel(QWidget):
         self._hidden_btn.toggled.connect(lambda _on: self._refresh())
         self._hidden_btn.setVisible(False)
         head.addWidget(self._hidden_btn)
+        self._lock_btn = QToolButton()              # the tag lock (ui/taglock.py): on =
+        self._lock_btn.setCheckable(True)           # no tag can be dragged on a chart
+        self._lock_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        lock = tag_lock()
+        self._lock_btn.clicked.connect(lock.set_locked)
+        lock.changed.connect(self._show_lock)       # also switched from a menu
+        self._show_lock(lock.locked())
+        head.addWidget(self._lock_btn)
         root.addLayout(head)
         lenses = QHBoxLayout()                      # the two lenses, on their own row
         #                                             (one row with the title is wider
@@ -2333,6 +2358,20 @@ class EventsPanel(QWidget):
         root.addWidget(scroll, 1)
         markers.changed.connect(self._refresh)          # coalesced per loop turn
         self._refresh()
+
+    def _show_lock(self, locked: bool) -> None:
+        """The lock button shows the tag lock's state: grey "🔒 Tags locked", or
+        amber "🔓 Tags unlocked" while tags can be dragged. Beside "Hidden (N)" it
+        is the padlock alone (its tooltip still says it all): the title, Hidden and
+        the full text in one row would be wider than the dock's minimum width."""
+        b = self._lock_btn
+        b.setChecked(bool(locked))
+        text = "🔒 Tags locked" if locked else "🔓 Tags unlocked"
+        if not self._hidden_btn.isHidden():
+            text = text.split(" ", 1)[0]            # the padlock alone
+        b.setText(text)
+        b.setToolTip(lock_tip(locked))
+        b.setStyleSheet(_LOCKED_BTN_QSS if locked else _UNLOCKED_BTN_QSS)
 
     def _refresh(self):
         """Sync the cards with the markers; while hidden (after the first sync),
@@ -2382,7 +2421,10 @@ class EventsPanel(QWidget):
             _dispose_widget(self._groups.pop(title))
         n_hidden = self.markers.hidden_count()
         self._hidden_btn.setText(f"Hidden ({n_hidden})")
-        self._hidden_btn.setVisible(n_hidden > 0 or show_hidden)
+        want_hidden_btn = n_hidden > 0 or show_hidden
+        if self._hidden_btn.isHidden() == want_hidden_btn:    # it comes or goes:
+            self._hidden_btn.setVisible(want_hidden_btn)
+            self._show_lock(tag_lock().locked())    # the lock's text follows (_show_lock)
         n_out = self._n_outside()
         self._sync_devices_tip(n_out)
         if not ms:

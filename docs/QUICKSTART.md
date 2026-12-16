@@ -135,6 +135,18 @@ timeline on its data, however long ago that was.
   always shows. The tag lines themselves are thin and faint and run behind a
   chart's curves; hovering a tag's card in the **Events** dock brings its line
   to the front.
+- Tags and recordings are **locked in place** by default, so a drag on a chart
+  or a waterfall moves the view and never a tag by accident. To move a tag, or
+  stretch a recording by its edges, click **🔒 Tags locked** (just **🔒** while
+  **Hidden** shows beside it) at the top of the **Events** dock (it turns into
+  an amber **🔓 Tags unlocked**), drag it, and click again to lock. **View ▸ Lock
+  tags** and the chart's right-click menu ▸ **Lock tags** do the same. While
+  tags are unlocked, an amber **🔓 Tags unlocked** stays in the status bar at the
+  bottom; click it to lock them again. While locked, a drag that starts on a tag
+  line says *Tags are locked — unlock to move them (right-click ▸ Lock tags)* in
+  the status bar. Editing a tag (the pencil) and adding tags work either way;
+  photos and device events never move. The lock is a setting of this computer:
+  colleagues on other computers can still move tags.
 
 Data is written continuously whether you record or not; a recording marks the
 span that matters and keeps it from ever being pruned.
@@ -239,10 +251,11 @@ To look at one sample's tags, open **Filters** in the Events dock, set *Group by
 to **Sample** and untick the others; **No sample** is the group of tags made with
 nothing mounted.
 
-**Forgot to switch?** The span is an ordinary tag on the charts: drag its start
-(or, once it has ended, either edge of the band) to when you really swapped the
-sample. Tags made from then on follow the corrected span; tags already made keep
-the sample they were given.
+**Forgot to switch?** The span is an ordinary tag on the charts: unlock tags
+(**🔒 Tags locked** in the Events dock), drag its start (or, once it has ended,
+either edge of the band) to when you really swapped the sample, and lock again.
+Tags made from then on follow the corrected span; tags already made keep the
+sample they were given.
 
 ## Connecting to the lab hub
 

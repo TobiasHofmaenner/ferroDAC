@@ -50,7 +50,7 @@ import numpy as np
 import pyqtgraph as pg
 
 from ..core import units
-from ..core.markers import MEDIA, RECORDING, is_movable
+from ..core.markers import MEDIA, RECORDING
 from ..core.plotbuffer import CurveBuffer
 from ..core.reading import status_text
 from ..core.trace import Trace
@@ -63,6 +63,7 @@ from .taglabels import (
     cluster_tooltip,
     label_on_later_side,
 )
+from .taglock import MENU_TEXT, lock_tip, note_refused_drag, tag_lock
 from .widget import WIDGET_TYPES, Widget
 
 # antialias=False (pyqtgraph's own default): curve AA is SOFTWARE rasterization on
@@ -367,9 +368,13 @@ class _TagLine(pg.InfiniteLine):
     """A tag's line. Its label (``.label``, a _TagLabel; an unlabeled line has
     none) is its sibling, not its child, so the line carries it along: to its
     parent (into and out of the plot), to its position, and hidden with it.
-    ``pen_alpha`` is its _tag_pen's alpha, kept for a colour edit."""
+    ``pen_alpha`` is its _tag_pen's alpha, kept for a colour edit.
+    ``lock_held``: the tag lock holds a tag that could be dragged (_apply_tag_lock);
+    a drag on it moves the view and says why the tag did not move
+    (_hint_held_tag_drags)."""
 
     pen_alpha = _TAG_PEN_ALPHA
+    lock_held = False
 
     def itemChange(self, change, value):
         ret = super().itemChange(change, value)
@@ -382,6 +387,69 @@ class _TagLine(pg.InfiniteLine):
             elif change == self.GraphicsItemChange.ItemVisibleHasChanged:
                 label.apply_visible()
         return ret
+
+
+class _TagRegion(pg.LinearRegionItem):
+    """A recording's span on a chart or a waterfall. ``lock_held`` as on _TagLine."""
+
+    lock_held = False
+
+
+def _holds_tag(item) -> bool:
+    """``item`` is a tag line, or a recording's EDGE, that the tag lock holds. A
+    recording's body is not: inside a long recording a drag is how the view is
+    panned, and a word on every such pan would be noise."""
+    if isinstance(item, _TagLine):
+        return item.lock_held
+    region = item.parentItem() if isinstance(item, pg.InfiniteLine) else None
+    return isinstance(region, _TagRegion) and region.lock_held and item in region.lines
+
+
+def _hint_held_tag_drags(vb) -> None:
+    """A drag on ``vb`` (a panel's time view) that starts on a tag the lock holds
+    says so in the status bar (taglock.note_refused_drag). The held item is not
+    draggable, so pyqtgraph hands the drag to the view, which pans as usual; the
+    view is the one place every such drag reaches: a chart's tag lines sit below
+    its view box in pyqtgraph's drag order (behind the curves), a waterfall's above.
+    Wraps this view box's mouseDragEvent (_TagMenuEntry wraps raiseContextMenu)."""
+    inner = vb.mouseDragEvent
+
+    def drag(ev, axis=None, inner=inner, vb=vb):
+        if ev.isStart() and axis is None:            # over the plot, not an axis
+            scene = vb.scene()
+            if scene is not None and any(_holds_tag(it) for it in scene.itemsNearEvent(ev)):
+                note_refused_drag(ev)
+        inner(ev, axis=axis)
+    vb.mouseDragEvent = drag
+
+
+def _apply_tag_lock(item, m) -> None:
+    """Make a tag's line or a recording's span draggable exactly when the tag may
+    be dragged now: a movable tag (core.tag.is_movable) while the tag lock is off.
+    A held item drops its hover highlight, and so do a recording's edges, which
+    have their own (none takes hover events any more, so the mouse leaving it
+    would never clear it)."""
+    lock = tag_lock()
+    can = lock.can_drag(m)
+    if bool(item.movable) != can:
+        item.setMovable(can)
+        if not can:
+            item.setMouseHover(False)
+            for edge in getattr(item, "lines", ()):     # a recording's two edges
+                edge.setMouseHover(False)
+    item.lock_held = lock.holds(m)
+
+
+def _drag_refused(panel, mid: str) -> bool:
+    """A finished drag of tag ``mid``'s item that the tag lock (or the tag's pin)
+    forbids — a drag begun before the lock was switched on, a stray signal: put
+    the item back at the tag's time and refuse it. Normally such an item is not
+    draggable at all (_apply_tag_lock); this guards the model all the same."""
+    m = panel.markers.get(mid)
+    if m is not None and tag_lock().can_drag(m):
+        return False
+    panel._sync_markers()                    # snaps the item back to the tag
+    return True
 
 
 def _tag_line(pos, angle: int, movable: bool, color, label,
@@ -581,13 +649,15 @@ class _TagMenuEntry:
     through ``owner.on_add_recording(t, visible)``: ``visible`` is the time span the
     view shows along that axis, the recording's end a tenth of it later, never
     past now. At a moment that is now or later the entry is disabled and says so
-    (``recording_entry``)."""
+    (``recording_entry``). *Lock tags* follows them (``lock``, checkable): the tag
+    lock (ui/taglock.py), shown once the panel draws tags (``owner.markers`` is set)."""
 
     def __init__(self, owner, vb, axis: int = 0):
         self.owner = owner
         self.axis = axis
         self.action = None
         self.rec_action = None
+        self.lock = None
         self.sep = None
         self._vb = vb
         menu = getattr(vb, "menu", None)
@@ -601,6 +671,10 @@ class _TagMenuEntry:
         self.rec_action = menu.addAction("Add recording here…")
         self.rec_action.triggered.connect(self.trigger_recording)
         menu.insertAction(first, self.rec_action)
+        self.lock = menu.addAction(MENU_TEXT)
+        self.lock.setCheckable(True)
+        self.lock.triggered.connect(tag_lock().set_locked)
+        menu.insertAction(first, self.lock)
         self.sep = menu.insertSeparator(first)
         menu.aboutToShow.connect(self.refresh)
         self.refresh()
@@ -637,7 +711,13 @@ class _TagMenuEntry:
         rec_wired = getattr(self.owner, "on_add_recording", None) is not None
         act.setVisible(wired)
         rec.setVisible(rec_wired)
-        sep.setVisible(wired or rec_wired)
+        tags = getattr(self.owner, "markers", None) is not None
+        if self.lock is not None:
+            locked = tag_lock().locked()
+            self.lock.setVisible(tags)
+            self.lock.setChecked(locked)
+            self.lock.setToolTip(lock_tip(locked))
+        sep.setVisible(wired or rec_wired or tags)
         if wired:
             act.setText(f"Add tag at {clock_text(self.time())}…")
         if rec_wired:
@@ -675,6 +755,13 @@ class Panel(Widget):
     def flush_pending_draws(self) -> None:
         """Draw now whatever a throttle timer is still holding back, so an image
         export renders the data the panel already has. Default: nothing held."""
+
+    def _on_tag_lock(self, _locked: bool = True) -> None:
+        """The tag lock was switched: a panel that draws tags re-syncs them, which
+        makes each one draggable or not (_apply_tag_lock)."""
+        sync = getattr(self, "_sync_markers", None)
+        if sync is not None:
+            sync()
 
 
 class PanelConfigDialog(QDialog):
@@ -1065,6 +1152,7 @@ class ChartPanel(Panel):
         if vb is None or menu is None:
             return
         self._tag_menu = _TagMenuEntry(self, vb, axis=0)   # records _menu_t when raised
+        _hint_held_tag_drags(vb)              # a drag on a locked tag says why
         self._proc_menu = QMenu("Procedures", menu)
         self._proc_menu.setToolTipsVisible(True)
         self._proc_menu.aboutToShow.connect(self._fill_procedure_menu)
@@ -1190,6 +1278,7 @@ class ChartPanel(Panel):
         self.clock = clock
         self.markers = markers
         markers.changed.connect(self._sync_markers)
+        tag_lock().changed.connect(self._on_tag_lock)  # (un)locked: re-sync the drag
         self._hl_mid = ""                              # the hovered tag ("" = none)
         self._hl_base: dict = {}                       # mid -> (pen, z) under highlight
         if hasattr(markers, "highlight_changed"):      # the Events list's hover
@@ -1294,7 +1383,7 @@ class ChartPanel(Panel):
         if entry is None:
             # the label runs top-down along the line (_TagLabel); _TagLabels folds
             # the ones that would overlap into "label +N" after the re-sync
-            line = _tag_line(x, 90, is_movable(m), m.color,
+            line = _tag_line(x, 90, False, m.color,
                              m.label if want_label else None)
             line.setZValue(_TAG_LINE_Z)      # behind the curves, its label on top
             line.sigPositionChangeFinished.connect(
@@ -1303,8 +1392,10 @@ class ChartPanel(Panel):
             # auto-range so a tag off to the side can't drag the time axis open.
             self.plot.addItem(line, ignoreBounds=True)
             self._marker_lines[mid] = (line, "line")
+            _apply_tag_lock(line, m)         # draggable: movable and unlocked
         else:
             line = entry[0]
+            _apply_tag_lock(line, m)         # the lock (or the tag's pin) changed
             if abs(line.value() - x) > 1e-9:
                 line.blockSignals(True)
                 line.setValue(x)
@@ -1328,8 +1419,8 @@ class ChartPanel(Panel):
     def _sync_region(self, mid, m, entry):
         x0, x1 = self._x(m.t), self._x(m.t_end)
         if entry is None:
-            reg = pg.LinearRegionItem(              # its edges: a tag line's pen
-                values=[x0, x1], movable=is_movable(m),
+            reg = _TagRegion(                       # its edges: a tag line's pen
+                values=[x0, x1], movable=False,
                 brush=pg.mkBrush(255, 107, 107, 38), pen=_tag_pen(m.color))
             reg.setZValue(-10)
             reg.sigRegionChangeFinished.connect(
@@ -1338,8 +1429,10 @@ class ChartPanel(Panel):
             # "A" auto-range (else the whole span is forced on screen).
             self.plot.addItem(reg, ignoreBounds=True)
             self._marker_lines[mid] = (reg, "region")
+            _apply_tag_lock(reg, m)
         else:
             reg = entry[0]
+            _apply_tag_lock(reg, m)
             cur = reg.getRegion()
             if abs(cur[0] - x0) > 1e-9 or abs(cur[1] - x1) > 1e-9:
                 reg.blockSignals(True)
@@ -1357,11 +1450,15 @@ class ChartPanel(Panel):
         entry = self._marker_lines.get(mid)
         if entry is None or self.markers is None:
             return
+        if _drag_refused(self, mid):
+            return
         self.markers.move(mid, entry[0].value())      # x is the absolute timestamp
 
     def _on_region_drag(self, mid):
         entry = self._marker_lines.get(mid)
         if entry is None or self.markers is None:
+            return
+        if _drag_refused(self, mid):
             return
         x0, x1 = entry[0].getRegion()                  # absolute timestamps
         self.markers.update(mid, t=min(x0, x1), t_end=max(x0, x1))
@@ -2673,6 +2770,7 @@ class WaterfallPanel(Panel):
         self.on_add_recording = None          # callback(t, visible): its recording dialog
         self._menu_t = None                   # data time (y) of the last right-click
         self._tag_menu = _TagMenuEntry(self, self.plot.getViewBox(), axis=1)
+        _hint_held_tag_drags(self.plot.getViewBox())   # a drag on a locked tag says why
 
     def config_fields(self):
         return super().config_fields() + [
@@ -2706,6 +2804,7 @@ class WaterfallPanel(Panel):
     def attach_session(self, clock, markers):
         self.markers = markers
         markers.changed.connect(self._sync_markers)
+        tag_lock().changed.connect(self._on_tag_lock)  # (un)locked: re-sync the drag
         self._sync_markers()
 
     def add_source(self, key, source):
@@ -2842,8 +2941,8 @@ class WaterfallPanel(Panel):
                 if not isinstance(item, pg.LinearRegionItem):
                     if item is not None:
                         self.plot.removeItem(item)
-                    item = pg.LinearRegionItem(
-                        orientation="horizontal", movable=is_movable(m),  # drag to retime
+                    item = _TagRegion(
+                        orientation="horizontal", movable=False,  # _apply_tag_lock
                         brush=pg.mkBrush(m.color[0], m.color[1], m.color[2], 40)
                         if isinstance(m.color, (tuple, list)) else pg.mkBrush(77, 171, 247, 40))
                     item.setZValue(10)
@@ -2853,6 +2952,7 @@ class WaterfallPanel(Panel):
                     # auto-range (else a far recording forces the time axis open).
                     self.plot.addItem(item, ignoreBounds=True)
                     self._marker_lines[mid] = item
+                _apply_tag_lock(item, m)               # drag to retime, when unlocked
                 if item.getRegion() != (m.t, m.t_end):     # don't fight a live drag
                     item.blockSignals(True)
                     item.setRegion((m.t, m.t_end))
@@ -2861,7 +2961,7 @@ class WaterfallPanel(Panel):
                 if not isinstance(item, pg.InfiniteLine):
                     if item is not None:
                         self.plot.removeItem(item)
-                    item = _tag_line(m.t, 0, is_movable(m),   # drag to retime the tag
+                    item = _tag_line(m.t, 0, False,   # _apply_tag_lock below
                                      m.color, m.label or "",
                                      alpha=_TAG_PEN_ALPHA_ON_IMAGE)
                     item.setZValue(11)            # over the opaque heatmap (_TAG_LINE_Z)
@@ -2869,6 +2969,7 @@ class WaterfallPanel(Panel):
                         lambda _=None, mid=mid: self._on_marker_drag(mid))
                     self.plot.addItem(item, ignoreBounds=True)   # annotation, not data
                     self._marker_lines[mid] = item
+                _apply_tag_lock(item, m)          # drag to retime the tag, when unlocked
                 if abs(item.value() - m.t) > 1e-9:
                     item.blockSignals(True)
                     item.setPos(m.t)
@@ -2886,11 +2987,15 @@ class WaterfallPanel(Panel):
     def _on_marker_drag(self, mid):
         item = self._marker_lines.get(mid)
         if item is not None and self.markers is not None:
+            if _drag_refused(self, mid):
+                return
             self.markers.move(mid, float(item.value()))   # Y value IS the absolute time
 
     def _on_region_drag(self, mid):
         item = self._marker_lines.get(mid)
         if item is None or self.markers is None:
+            return
+        if _drag_refused(self, mid):
             return
         a, b = item.getRegion()
         self.markers.update(mid, t=min(a, b), t_end=max(a, b))
@@ -2981,6 +3086,7 @@ class SpectrumWaterfallPanel(Panel):
         self.on_add_recording = None          # callback(t, visible): its recording dialog
         self._menu_t = None                   # data time (y) of the last right-click
         self._tag_menu = _TagMenuEntry(self, self.p_wf.getViewBox(), axis=1)
+        _hint_held_tag_drags(self.p_wf.getViewBox())   # a drag on a locked tag says why
 
     # -- configuration -------------------------------------------------------
     def config_fields(self):
@@ -3021,6 +3127,7 @@ class SpectrumWaterfallPanel(Panel):
     def attach_session(self, clock, markers):
         self.markers = markers
         markers.changed.connect(self._sync_markers)
+        tag_lock().changed.connect(self._on_tag_lock)  # (un)locked: re-sync the drag
         self._sync_markers()
 
     # -- data ----------------------------------------------------------------
@@ -3188,8 +3295,8 @@ class SpectrumWaterfallPanel(Panel):
                         self.p_wf.removeItem(item)
                     br = (m.color if isinstance(m.color, (tuple, list))
                           else (77, 171, 247))
-                    item = pg.LinearRegionItem(
-                        orientation="horizontal", movable=is_movable(m),  # drag to retime
+                    item = _TagRegion(
+                        orientation="horizontal", movable=False,  # _apply_tag_lock
                         brush=pg.mkBrush(br[0], br[1], br[2], 40))
                     item.setZValue(10)
                     item.sigRegionChangeFinished.connect(
@@ -3198,6 +3305,7 @@ class SpectrumWaterfallPanel(Panel):
                     # auto-range (else a far recording forces the time axis open).
                     self.p_wf.addItem(item, ignoreBounds=True)
                     self._marker_lines[mid] = item
+                _apply_tag_lock(item, m)               # drag to retime, when unlocked
                 if item.getRegion() != (m.t, m.t_end):     # don't fight a live drag
                     item.blockSignals(True)
                     item.setRegion((m.t, m.t_end))
@@ -3206,7 +3314,7 @@ class SpectrumWaterfallPanel(Panel):
                 if not isinstance(item, pg.InfiniteLine):
                     if item is not None:
                         self.p_wf.removeItem(item)
-                    item = _tag_line(m.t, 0, is_movable(m),   # drag to retime the tag
+                    item = _tag_line(m.t, 0, False,   # _apply_tag_lock below
                                      m.color, m.label or "",
                                      alpha=_TAG_PEN_ALPHA_ON_IMAGE)
                     item.setZValue(11)            # over the opaque heatmap (_TAG_LINE_Z)
@@ -3214,6 +3322,7 @@ class SpectrumWaterfallPanel(Panel):
                         lambda _=None, mid=mid: self._on_marker_drag(mid))
                     self.p_wf.addItem(item, ignoreBounds=True)    # annotation, not data
                     self._marker_lines[mid] = item
+                _apply_tag_lock(item, m)          # drag to retime the tag, when unlocked
                 if abs(item.value() - m.t) > 1e-9:
                     item.blockSignals(True)
                     item.setPos(m.t)
@@ -3231,11 +3340,15 @@ class SpectrumWaterfallPanel(Panel):
     def _on_marker_drag(self, mid):
         item = self._marker_lines.get(mid)
         if item is not None and self.markers is not None:
+            if _drag_refused(self, mid):
+                return
             self.markers.move(mid, float(item.value()))
 
     def _on_region_drag(self, mid):
         item = self._marker_lines.get(mid)
         if item is None or self.markers is None:
+            return
+        if _drag_refused(self, mid):
             return
         a, b = item.getRegion()
         self.markers.update(mid, t=min(a, b), t_end=max(a, b))
