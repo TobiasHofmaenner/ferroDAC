@@ -157,6 +157,7 @@ uv sync --group dev           # the same locked env CI uses
 make test                     # everything (offscreen Qt)
 make test-core                # fast gate: Qt-free data plane + in-process gRPC e2e
 make test-ui                  # PySide6 smoke tests only
+make test-fleet               # opt-in: mixed fleet + arrangement fidelity (minutes)
 ```
 
 - **data plane** (`tests/test_dataplane.py`) — the Qt-free store / resolver /
@@ -167,6 +168,18 @@ make test-ui                  # PySide6 smoke tests only
   in-process hub: store-and-forward sync + the hub-as-resolver-tier read path.
 - **UI smoke** (`tests/test_ui_smoke.py`, marker `ui`) — offscreen widget build
   + the paths that have actually regressed (replay, time-axis waterfall, labels).
+- **mixed fleet** (`tests/test_mixed_fleet.py`, marker `fleet`, opt-in) — benches
+  of the released 1.4.0, 1.4.1 and 1.4.2 (extracted from git by pinned commit,
+  `tests/harness/fleet.py`) and of this checkout, each in a process of its own, take
+  turns on one hub project and its git repository; nothing they share may be lost.
+  Needs the release tags (`git fetch --depth=1 origin tag v1.4.2` in a shallow clone).
+- **arrangement fidelity** (`tests/test_arrangement_fidelity.py`, marker `fidelity`,
+  opt-in) — an arrangement captured at one window size and applied at six others on
+  a 3840x2160 virtual screen (also at 125 %), reported per split in points
+  (`tests/harness/arrangement_fidelity.py`).
+
+The opt-in markers run only when named (`-m fleet`, `-m fidelity`) or with
+`FERRODAC_FLEET=1` / `FERRODAC_FIDELITY=1`; CI runs both in their own job.
 
 ## Design docs
 

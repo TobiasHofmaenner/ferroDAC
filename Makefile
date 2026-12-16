@@ -4,7 +4,7 @@
 QT := QT_QPA_PLATFORM=offscreen
 UV := uv run
 
-.PHONY: help sync test test-core test-ui test-int lint lint-baseline bench run hub hub-lock codegen render
+.PHONY: help sync test test-core test-ui test-int test-fleet lint lint-baseline bench run hub hub-lock codegen render
 
 help:  ## show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) \
@@ -21,6 +21,9 @@ test-core:  ## fast gate: Qt-free data-plane + in-process gRPC e2e
 
 test-ui:  ## UI smoke tests only (offscreen Qt)
 	$(QT) $(UV) pytest -m ui -ra
+
+test-fleet:  ## opt-in: the mixed fleet (1.4.0-1.4.2 benches) and the arrangement fidelity measurement
+	$(QT) $(UV) pytest -m "fleet or fidelity" -ra
 
 test-int:  ## the real-gRPC end-to-end tests only
 	$(UV) pytest -m integration -ra
