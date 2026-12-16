@@ -1246,7 +1246,9 @@ stay as they are).
 
 *Designed 2026-12-16 from the user's decisions of that day, and revised the same day
 after three reviews (data safety, user goals, feasibility), each with offscreen
-probes; not built yet. For the panel arrangement it replaces the foundation design's
+probes. PR 14a (the arrangement engine) is built; what it does differently from the
+text below is in §8.5.14. 14b-d and 15 are not built yet. For the panel arrangement
+it replaces the foundation design's
 "shared, advisory, the newer side wins silently, still Qt's blob" (§23.4 and
 Q-F2(a) on branch `docs/foundation-design`), and in the release plan it replaces
 PRs 14 and 15 and pulls PR 45 forward (§8.5.12).*
@@ -1503,8 +1505,12 @@ is asked in §8.5.13.
   cell's width and height, top-down. Separator widths are taken off, and leftover
   pixels go to the largest remainders.
 
-**Capture.** Capture lives in `ui/arrangement.py` and uses public Qt API only. It
-takes 0.09 ms. It reads:
+**Capture.** Capture lives in `ui/arrangement.py` and uses public Qt API only. As
+built (§8.5.14), it reads the area's own layout state through `saveState()` and the
+blob decoder below, which holds the sizes and order Qt lays out even while a dropped
+dock is still animating or the area is hidden; the rectangles are read for the
+separator hit test and for the measurements. The prototype's capture took 0.09 ms
+and read:
 1. each area's tab stacks, from the area's tab bars. In PySide6 6.9.3,
    `tabData(i)` is the dock's C++ pointer; when it is not, the order of
    `tabifiedDockWidgets` is the fallback;
@@ -1529,8 +1535,9 @@ clamp into the intent, and dragging back did not undo it. The gestures are:
 - **A separator drag.** The area itself receives the press and the release; a real
   click sent through the window reaches the `WorkspaceArea` (checked in review). An
   event filter on the workspace and on each group area hit-tests the press against
-  the area's cells: the press lies in the gap between children i and i+1 of exactly
-  one split. At the release, only that split takes its measured fractions, for all
+  the area's cells: the press lies on no child widget, in the gap between children
+  i and i+1 of exactly one split (or between two dock areas, whose shares it then
+  sets). At the release, only that split takes its measured fractions, for all
   of its children, because Qt can push beyond the two neighbours. Its descendants,
   every other split, other areas and the groups keep their intended fractions. One
   size pass then puts the nested splits back to their intent on screen. A press
@@ -1558,10 +1565,14 @@ clamp into the intent, and dragging back did not undo it. The gestures are:
 **Programmatic dock changes are never gestures.** `dockLocationChanged` also fires
 when the app moves docks: in review, one apply of a tree emitted it 6 times, and
 Place in ▸ group once. A depth counter is raised around every programmatic dock
-change: build and rebuild, `restoreState`, `add_panel`, `remove_panel`,
-`move_panel`, `redock_floating`, `_redock_strays`, and the import. Gesture signals
+change: build and rebuild, the size pass, `restoreState`, `add_panel`,
+`remove_panel`, `move_panel` (detach and adopt), and the import. Gesture signals
 are ignored while it is above zero, and until the event-loop turn after it drops
-back. The title-bar press is the second guard.
+back. The title-bar press is the second guard. As built (§8.5.14), every gesture
+starts with a user's press (on a separator, a dock's title bar in Edit layout, or a
+tab bar) and is taken once the mouse is up. No Qt signal starts one, so the counter
+only marks a press made inside a programmatic change as no gesture, and nothing is
+muted after it: a press right after a Keeper's size pass is the user's.
 
 **A gesture is saved on this bench only.** Each gesture that changes the intent
 schedules a save of this bench's arrangement record (§8.5.4) and of `working.json`,
@@ -2215,6 +2226,9 @@ arrangement directly (§8.5.4).
     pixel-exact through the default deferral; with a hand-over to the app alone it
     would stay failing. On its own the blob fix covers a restart at the same size;
     the tree covers other sizes too.
+  - As built (§8.5.14), the fallback restores the window's geometry and state
+    before the workspace blob too, so the outer blob is also applied at the final
+    size.
 
 **(b) A fresh bench writes its default arrangement over the author's.**
 1. `_open_first_layout` handles fresh opens: startup, project switch, or an
@@ -2463,6 +2477,10 @@ review moved a separator by 120 px exactly like a real click).
 - The guard `test_returning_to_a_project_keeps_an_unsaved_splitter_drag` (14a): the
   `resizeDocks` "drag" becomes a real drag. With `resizeDocks` it would start
   failing, because switching back re-applies the intent.
+- `test_hub_layout_republish.py::test_an_arrangement_change_is_kept_in_the_hub_layout_without_a_republish`
+  also changes in 14a, minimally: its programmatic `tabifyDockWidget` is made inside
+  Edit layout, so leaving Edit layout takes it (a programmatic tabify alone is
+  undone at the next open). 14b rewrites the rest as described above.
 
 **New tests:**
 - **Qt-free** (`tests/test_arrangement_model.py`, 14a and 14b):
@@ -2724,6 +2742,72 @@ Each question has a recommended answer, which the design above already assumes.
     shared arrangement yet: "“Main” has no arrangement saved for every screen size.
     View ▸ Arrangement ▸ Share arrangement stores this one for everyone." The risk is
     that a bench shares a default nobody chose.
+
+#### 8.5.14 As built: PR 14a (the arrangement engine)
+
+14a keeps this bench's arrangement of each layout as a tree of fractions and fixes
+restore fidelity. It writes nothing new into shared files and shows no chip; layout
+files are written as in 1.4.2 (bug b stays until 14b). What it built, where it
+differs from the text above, and why:
+
+- **Modules.** `core/arrangement.py` (Qt-free: model, validation, canonical form,
+  signature, prune, place extras, cells, `diff`, `merge_structure`, the blob decoder,
+  the store) and `ui/arrangement.py` (capture, build, the size pass, the Keeper per
+  area, the gesture watcher and its guard: `Arranger`, `AreaKeeper`). The stamp,
+  `effective_shared` and the restore are 14b's.
+- **The intent is always fitted to the panels.** A content change (a panel added,
+  removed, or moved by Place in ▸) refits it by prune and place extras, rebuilds the
+  areas and runs a size pass; it is never measured. Place extras adds one panel at a
+  time (each takes an average column's share, at most a quarter), so adding panels
+  one by one or all at once gives the same tree.
+- **The store as 14a writes it.** Each `working.json` write also writes this bench's
+  record of the layout open in it: `local` (the intent on screen, content refits
+  included) and `kinds`. There is no `shared` yet; 14b's per-field migration turns
+  such an entry into `shared` with `local` null, which changes nothing on screen. A
+  dashboard bound to no layout of the project's `layouts/` folder keeps its record
+  under a top-level `unbound` key. `front` is supported by the store but not used
+  yet, because every 14a record has a `local`.
+- **`working_sig` is pulled forward from 14b, with `working_key`.** The store notes
+  the SHA-256 of the `dock.workspace` blob written into `working.json` and the record
+  written with it. A restore from `working.json` uses that record only while the
+  blob is still the one written with it; otherwise (a rollback to 1.4.2 rearranged
+  it, or no store yet) the blob is decoded. Without it, a rollback and re-upgrade
+  would have shown the older record over 1.4.2's rearrangement.
+- **Which tree an open shows in 14a.** From `working.json`: the record above if it
+  still fits the panels (§8.5.4 rule 2's half-the-leaves test), else the tree decoded
+  from the session's blobs. File ▸ Open of a layout in `layouts/`: this bench's
+  record of that layout if it fits, else its blobs decoded; the window and devices
+  still come from the file (Q-A3 is 14b). A fresh open (no session): this bench's
+  record if it fits, else every panel side by side (place extras), as in 1.4.2, with
+  each group box's inner arrangement decoded from the layout and applied at the
+  group's final size (bug a fixed there too); 14b adds the file's workspace
+  arrangement (rule 3). An import that no open arranges in the same turn adopts what
+  Qt shows.
+- **Front tabs built before `show()`** are raised in the area's Show event: the
+  Resize that `show()` delivers comes before the area counts as visible.
+- **A blob saved floating** (before docks stopped floating) decodes with the dock in
+  the place it sat, at an average share, and is logged as re-docked, as 1.4.2 did.
+- **Capture and gestures** are described in §8.5.3 as built: capture reads Qt's
+  layout state through `saveState()` and the decoder; gestures start with a press
+  and are taken when the mouse is up, so the guard needs no settle turn (in an early
+  build it muted presses for two turns after every size pass, which swallowed a real
+  drag that followed a resize). Leaving Edit layout's structure check is not muted.
+- **The decoder's fallback** restores the window first, then the workspace blob,
+  then the group blobs, then captures (§8.5.7).
+- **`_open_layout`** first saves an arrangement change still in its 1.5 s debounce,
+  so a drag reaches the record of the layout it was made in. Running the pending
+  content autosave there stays 14b's.
+- **`_slim_bottom_dock`** runs only when the open restored no window state.
+- **Tests.** `tests/test_arrangement_model.py` (Qt-free, with Qt-written golden blobs
+  in `tests/data/arrangement_golden.json`: generated scenarios and three 1.4.2 files
+  of the two-bench run), `tests/test_arrangement.py` (sizes, first frames, five
+  restarts plain and maximised, gestures as real mouse events, the fallback, the
+  migration rules) and `tests/test_layout_fidelity.py` (the probes, those of 14a
+  turned into tests; the 14b probes now arrange their panels with gestures, so they
+  keep failing for their own reason). The offscreen screen is 800x800 and a restored
+  geometry is fitted to it, so the restart tests run a 780x740 window (or maximised)
+  with the side docks hidden, and their tolerance is one pixel where 0.1 point is
+  less than a pixel. The measurement harness on a large virtual screen stays PR 16's.
 
 ---
 

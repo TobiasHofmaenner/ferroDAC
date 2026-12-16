@@ -73,6 +73,18 @@ another program holds open.
 The chart shows live data immediately. The whole session (devices, panels,
 routes) is restored when you start the app again.
 
+**Panel sizes are kept as proportions.** When you drag the line between two panels
+(also inside a group box), click a tab or move a panel in Edit layout, this
+computer saves it within a couple of seconds, so a crash no longer loses it. After
+a restart, or in a bigger or smaller window, every panel takes the same share of
+the space as before, and the first picture you see is already right. A window too
+small for a panel's minimum size squeezes that panel for now; your proportions come
+back once there is room again. Only your own drags, tab clicks and Edit layout
+moves change the arrangement, never a resize or full screen. A Player/Log strip you
+dragged taller stays that tall. This computer keeps its arrangements in the
+`arrangements` folder of your data folder (`Documents/ferroDAC`), outside every
+project, so no project history sees them.
+
 **Zooming a chart.** The mouse wheel over a chart zooms its time axis around the
 cursor, and dragging the plot moves along the time axis; the Y axis keeps fitting
 the curves in view, so no line slides out of sight while you zoom or pan. To zoom
