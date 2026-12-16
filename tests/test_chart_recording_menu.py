@@ -477,7 +477,10 @@ def test_recording_dialog_opens_in_the_label_like_the_tag_dialog(qapp):
 def test_recording_dialog_dates_step_seconds_and_start_no_earlier_than_2000(qapp):
     from qtpy.QtWidgets import QDateTimeEdit
     now = time.time()
-    d = _MarkerDialog(t=now - 3600.0, t_end=now - 3540.0)
+    # second :30 of a minute an hour ago: at :00 the step down has nothing to step
+    # (QDateTimeEdit never carries a step into the minutes; it flaked 1 run in 60)
+    t0 = (now - 3600.0) // 60 * 60 + 30.0
+    d = _MarkerDialog(t=t0, t_end=t0 + 60.0)
     try:
         start, end = d._span[0], d._span[1]
         for e in (start, end):
