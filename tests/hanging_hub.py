@@ -12,19 +12,24 @@ it, the way helios answered nothing under boot I/O pressure (2026-12-16).
 - ``StallProbe``: a QTimer heartbeat on the GUI thread and a watcher thread that
   records every gap over ``threshold`` seconds with the main thread's stack while
   it is still stalled (the app's watchdog, ``diagnostics.install_gui_watchdog``,
-  made assertable).
+  made assertable), sampled every 10 ms through the stall: a ``Stall`` says whether
+  the GUI thread WAITED in it (a lock, an event, a sleep, a join, a future) or sat
+  in hub code, or only computed (a frame counts when two samples in a row find the
+  thread at the same line: a blocking call, not code passing through).
 
 Import with ``from hanging_hub import ...`` (pytest puts tests/ on sys.path).
 """
 
 from __future__ import annotations
 
+import re
 import sys
 import threading
 import time
 import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 
 import grpc
 from ferrodac_contract.v1 import data_plane_pb2 as pb
@@ -216,9 +221,38 @@ class GuiRpcRecorder:
         return [m for m, _s in self.on_gui]
 
 
+HUB_FRAMES = ("ferrodac/net/", "grpc/", "hanging_hub")    # code that talks to the hub
+_WAIT_FILES = ("threading.py", "concurrent/futures/_base.py", "queue.py")
+_WAIT_LINE = re.compile(r"\.acquire\(|\bsleep\(|^with\b.*lock")   # caller of a C wait
+
+
+@dataclass
+class Stall:
+    """One GUI-thread stall: how long, the main thread's stack when it began, and
+    from the samples taken through it whether the thread WAITED (its innermost
+    frame a blocking call) or was in hub code at any of them."""
+    seconds: float
+    stack: str
+    waited: bool = False
+    hub: bool = False
+    where: list = field(default_factory=list)   # the distinct innermost frames
+
+    def __iter__(self):                         # (seconds, stack), as before
+        return iter((self.seconds, self.stack))
+
+
+def _is_wait(frame) -> bool:
+    code = frame.f_code.co_filename.replace("\\", "/")
+    if code.endswith(_WAIT_FILES):
+        return True
+    line = traceback.extract_stack(frame, limit=1)[-1].line or ""
+    return bool(_WAIT_LINE.search(line.strip()))
+
+
 class StallProbe:
-    """GUI-thread stalls longer than ``threshold`` s while armed: [(seconds, stack)]
-    (the stack is the main thread's, taken while it was still stalled)."""
+    """GUI-thread stalls longer than ``threshold`` s while armed: ``Stall`` records
+    (they unpack as (seconds, stack); the stack is the main thread's, taken while it
+    was still stalled)."""
 
     def __init__(self, threshold: float = 0.25, beat_ms: int = 10):
         from qtpy.QtCore import QTimer
@@ -245,17 +279,28 @@ class StallProbe:
 
     def _watch(self) -> None:
         main = threading.main_thread()
-        since, stack = None, ""
+        since, cur, prev = None, None, None
         while not self._quit.wait(0.01):
             gap = time.monotonic() - self._beat
             if self._armed and gap > self.threshold:
+                frame = sys._current_frames().get(main.ident)
+                stack = "".join(traceback.format_stack(frame)) if frame else "?"
                 if since is None:
                     since = self._beat
-                    frame = sys._current_frames().get(main.ident)
-                    stack = "".join(traceback.format_stack(frame)) if frame else "?"
-            elif since is not None:
-                self.stalls.append((time.monotonic() - since, stack))
-                since = None
+                    cur, prev = Stall(0.0, stack), None
+                if frame is not None and cur is not None:
+                    top = traceback.extract_stack(frame, limit=1)[-1]
+                    here = f"{top.filename}:{top.lineno} {top.name}: {top.line}"
+                    if here == prev:                 # held there: not passing through
+                        cur.waited |= _is_wait(frame)
+                        cur.hub |= any(f in stack for f in HUB_FRAMES)
+                    prev = here
+                    if not cur.where or cur.where[-1] != here:
+                        cur.where.append(here)
+            elif since is not None and cur is not None:
+                cur.seconds = time.monotonic() - since
+                self.stalls.append(cur)
+                since, cur, prev = None, None, None
 
     def close(self) -> None:
         self._quit.set()
@@ -263,7 +308,14 @@ class StallProbe:
         self._th.join(1.0)
 
     def worst(self) -> float:
-        return max((s for s, _ in self.stalls), default=0.0)
+        return max((s.seconds for s in self.stalls), default=0.0)
 
-    def report(self) -> str:
-        return "\n".join(f"--- stall {s * 1000:.0f} ms:\n{st}" for s, st in self.stalls)
+    def waits(self) -> list:
+        """The stalls in which the GUI thread waited or was in hub code."""
+        return [s for s in self.stalls if s.waited or s.hub]
+
+    def report(self, stalls=None) -> str:
+        return "\n".join(
+            f"--- stall {s.seconds * 1000:.0f} ms (waited={s.waited}, hub={s.hub}):\n"
+            + "\n".join(f"  at {w}" for w in s.where[-6:]) + "\n" + s.stack
+            for s in (self.stalls if stalls is None else stalls))
