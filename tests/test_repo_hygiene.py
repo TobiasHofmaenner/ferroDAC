@@ -10,6 +10,10 @@
   silently re-resolving.
 - A release is gated on the whole test workflow: both build jobs need it, and only
   the single tag-gated release job may write to the repo (contents: write).
+- Every pytest run in the test workflow is parallel (pytest-xdist ``-n``), and a job
+  that uploads coverage measures its workers with pytest-cov (``--cov``):
+  ``coverage run -m pytest -n ...`` would measure only the controller, which runs
+  no tests.
 - The in-app doc-view bundle (ferrodac/ui/web/dist) is committed, so the npm
   lockfile it was built from must be committed too, or CI cannot rebuild it
   reproducibly.
@@ -200,6 +204,30 @@ def test_build_workflow_needs_tests():
     publishers = sorted(j for j, block in jobs.items()
                         if "softprops/action-gh-release@" in block)
     assert publishers == ["release"], f"jobs that publish a Release: {publishers}"
+
+
+_PYTEST_RUN = re.compile(r"^\s*(?:-\s+)?run:\s*(?P<cmd>.*\bpytest\b.*)$")
+
+
+def test_ci_test_jobs_run_in_parallel_and_measure_their_workers():
+    jobs = _jobs((WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))
+    seen, bad = 0, []
+    for name, block in jobs.items():
+        uploads_coverage = re.search(r"^\s+name:\s*coverage-", block, re.M)
+        for line in block.splitlines():
+            m = _PYTEST_RUN.match(line.split(" #", 1)[0])
+            if not m:
+                continue
+            seen += 1
+            cmd = m.group("cmd")
+            if not re.search(r"\s-n\s+(?:auto|logical|\d+)\b", cmd):
+                bad.append(f"{name}: not parallel (no -n): {cmd}")
+            if re.search(r"\bcoverage\s+run\b", cmd):
+                bad.append(f"{name}: `coverage run` measures the controller only: {cmd}")
+            if uploads_coverage and not re.search(r"\s--cov\b", cmd):
+                bad.append(f"{name}: uploads coverage but runs without --cov: {cmd}")
+    assert seen >= 3, f"found {seen} pytest runs in tests.yml; the scan is broken"
+    assert not bad, "\n".join(bad)
 
 
 def test_web_lockfile_tracked():

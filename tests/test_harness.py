@@ -198,6 +198,21 @@ def test_strict_skips_fail_the_session_on_a_locked_import(tmp_path):
     assert xdg and not os.path.exists(xdg), log           # XDG dir removed at exit
 
 
+def test_strict_skips_fail_a_parallel_session_too(tmp_path):
+    """CI runs every suite under pytest-xdist: the skips happen in the workers and
+    reach the controller as reports, which must still fail the session."""
+    pytest.importorskip("xdist")
+    proc, xdg = _run_probe(tmp_path, True, "-n", "2")
+    log = proc.stdout + proc.stderr
+    assert "2 workers" in log, log
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
+    summary = _strict_section(log)
+    assert "ferrodac_probe_missing_dep" in summary, log
+    assert "ferrodac_probe_missing_module_level" in summary, log
+    assert "xarray" not in summary and "POSIX only" not in summary, log
+    assert xdg and not os.path.exists(xdg), log           # the worker's, removed
+
+
 def test_without_strict_skips_import_skips_stay_skips(tmp_path):
     proc, xdg = _run_probe(tmp_path, strict=False)
     log = proc.stdout + proc.stderr
@@ -205,6 +220,36 @@ def test_without_strict_skips_import_skips_stay_skips(tmp_path):
     assert _strict_section(log) == "", log
     assert "1 deselected" in log, log
     assert xdg and not os.path.exists(xdg), log
+
+
+# -- parallel runs: -n schedules with worksteal unless --dist says otherwise -------
+# a plugin (-p), so it runs in the controller: the workers' own config always says
+# dist "no" (xdist resets it there)
+_PROBE_DIST_PLUGIN = textwrap.dedent('''
+    import os
+
+
+    def pytest_configure(config):
+        if not hasattr(config, "workerinput"):
+            with open(os.environ["PROBE_OUT"], "w") as f:
+                f.write(config.getoption("dist"))
+''')
+
+
+@pytest.mark.parametrize("args, want", [(("-n", "2"), "worksteal"),
+                                        (("-n", "2", "--dist", "load"), "load"),
+                                        ((), "no")])
+def test_a_parallel_run_schedules_with_worksteal(tmp_path, args, want):
+    """`-n` alone schedules with worksteal (conftest.pytest_cmdline_main): xdist's
+    `load` left the doc tests' two minutes on one worker. An explicit --dist wins,
+    and a run without -n stays serial."""
+    pytest.importorskip("xdist")
+    (tmp_path / "probe_dist_plugin.py").write_text(_PROBE_DIST_PLUGIN)
+    proc = _run_pytest(tmp_path, {"test_probe_dist.py": "def test_nothing():\n    pass\n"},
+                       "-p", "probe_dist_plugin", *args)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.OK, log
+    assert (tmp_path / "xdg.txt").read_text() == want, log
 
 
 # -- garbage collection is process-wide: a test leaves it as it found it ----------

@@ -6,6 +6,13 @@ name: Tests
 # web bundle is exactly what its sources + lockfile build.
 # The Linux test jobs run under coverage (the data-plane job with its own floor)
 # and a coverage job enforces a floor on their combined data.
+# Every pytest job runs in parallel (pytest-xdist): one worker process per logical
+# CPU (`-n logical`, 4 on these runners; `-n auto` counts physical cores, which on
+# an SMT runner is half that), scheduled with worksteal (conftest.py). Each worker
+# has its own QApplication, settings dir and HOME. Coverage comes from pytest-cov
+# (`--cov`): it measures every worker and combines them into the one file
+# COVERAGE_FILE names; `coverage run -m pytest -n ...` would measure only the
+# controller, which runs no tests.
 # All test jobs install the SAME locked environment (uv sync --locked ← pyproject +
 # uv.lock; the combined-coverage job only its locked dev group): --locked fails the
 # job on a uv.lock that no longer matches pyproject instead of silently
@@ -59,8 +66,10 @@ jobs:
           enable-cache: true
       - name: Install locked environment
         run: uv sync --locked --group dev
-      - name: Run data-plane + gRPC suite (under coverage)
-        run: uv run coverage run -m pytest -m "not ui" -ra
+      - name: Run data-plane + gRPC suite (in parallel, under coverage)
+        env:
+          COVERAGE_FILE: .coverage.dataplane    # the combined data of all workers
+        run: uv run pytest -n logical -m "not ui" -ra --cov --cov-report=
       - name: Upload data-plane coverage data
         # before the floor step: combine (and report) consume the per-process files
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
@@ -92,7 +101,7 @@ jobs:
       - name: Install locked environment
         run: uv sync --locked --group dev
       - name: Run data-plane suite (store/path layer; gRPC e2e covered on Linux)
-        run: uv run pytest -m "not ui and not integration" -ra
+        run: uv run pytest -n logical -m "not ui and not integration" -ra
 
   ui:
     # Heavier: PySide6 offscreen smoke tests (window build, replay, the time-axis
@@ -112,10 +121,11 @@ jobs:
           enable-cache: true
       - name: Install locked environment
         run: uv sync --locked --group dev
-      - name: Run UI smoke tests (under coverage)
+      - name: Run UI smoke tests (in parallel, under coverage)
         env:
           QT_QPA_PLATFORM: offscreen
-        run: uv run coverage run -m pytest -m ui -ra
+          COVERAGE_FILE: .coverage.ui           # the combined data of all workers
+        run: uv run pytest -n logical -m ui -ra --cov --cov-report=
       - name: Upload UI coverage data
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:

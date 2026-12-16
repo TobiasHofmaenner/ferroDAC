@@ -3,6 +3,9 @@
 .DEFAULT_GOAL := help
 QT := QT_QPA_PLATFORM=offscreen
 UV := uv run
+# pytest-xdist: one worker process per physical core (`make test PAR=` runs serially,
+# `PAR="-n 4"` picks the count); conftest.py schedules -n runs with worksteal
+PAR ?= -n auto
 
 .PHONY: help sync test test-core test-ui test-int lint lint-baseline bench run hub hub-lock codegen render
 
@@ -13,17 +16,17 @@ help:  ## show this help
 sync:  ## create/refresh the locked environment (.venv)
 	uv sync --all-groups
 
-test:  ## run the whole suite (data-plane + gRPC + UI, offscreen Qt)
-	$(QT) $(UV) pytest -ra
+test:  ## run the whole suite in parallel (data-plane + gRPC + UI, offscreen Qt)
+	$(QT) $(UV) pytest $(PAR) -ra
 
 test-core:  ## fast gate: Qt-free data-plane + in-process gRPC e2e
-	$(UV) pytest -m "not ui" -ra
+	$(UV) pytest $(PAR) -m "not ui" -ra
 
 test-ui:  ## UI smoke tests only (offscreen Qt)
-	$(QT) $(UV) pytest -m ui -ra
+	$(QT) $(UV) pytest $(PAR) -m ui -ra
 
 test-int:  ## the real-gRPC end-to-end tests only
-	$(UV) pytest -m integration -ra
+	$(UV) pytest $(PAR) -m integration -ra
 
 # The lint ratchet (tools/lint_ratchet.py): ruff, pyright and broad-except counts per
 # (file, rule) may not grow past tools/baselines/*.json; zero-tolerance codes

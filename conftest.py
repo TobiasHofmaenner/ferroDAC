@@ -33,10 +33,14 @@ so the ad-hoc tempfile.mkdtemp() dirs tests make are pruned with it (pytest keep
 Strict skips: with FERRODAC_STRICT_SKIPS=1 (set in CI) a test or module skipped
 because pytest.importorskip could not import a locked dependency fails the session —
 in a `uv sync`-ed environment that is a broken install, not an optional feature.
+Under pytest-xdist the skips reach the controller as reports and fail it the same.
 
-Process-wide state: what one test leaves behind in its process meets the next test.
-A test that changes garbage collection (on/off, or the GUI-thread collector) fails
-at its own teardown and the state is put back.
+Parallel runs (pytest-xdist, `-n`): every worker is its own process and imports this
+file itself, so each has its own XDG config dir, HOME, settings INI, basetemp and
+QApplication. `-n` without `--dist` schedules with worksteal. What one test leaves
+behind in its process meets the next test on that worker, in an order that changes
+from run to run: a test that changes garbage collection (on/off, or the GUI-thread
+collector) fails at its own teardown and the state is put back.
 """
 
 import gc
@@ -330,6 +334,25 @@ def pytest_collection_modifyitems(items):
         if (_QT_FIXTURES.intersection(getattr(item, "fixturenames", ()))
                 and item.get_closest_marker("ui") is None):
             item.add_marker(pytest.mark.ui)
+
+
+# -- parallel runs (pytest-xdist) ---------------------------------------------------
+@pytest.hookimpl(wrapper=True)
+def pytest_cmdline_main(config):
+    """`-n N` without `--dist` schedules with `worksteal`, not xdist's `load`.
+
+    `load` hands each worker runs of consecutive tests, and a run it has handed out
+    stays with that worker: the QtWebEngine doc tests (~2 min in all) landed on one
+    worker and held the whole -n 14 run at 128 s while the other 13 sat idle from
+    52 s on. `worksteal` lets an idle worker take half of a busy one's queue: 69 s.
+    An explicit --dist (load, loadfile, ...) is left alone. A wrapper, so this runs
+    before xdist's own hook turns an unset --dist into `load` (a tryfirst hook in a
+    plugin registered before xdist, `-p conftest`, would run after it)."""
+    opt = config.option
+    if getattr(opt, "numprocesses", None) and getattr(opt, "dist", "no") == "no" \
+            and not getattr(opt, "distload", False):
+        opt.dist = "worksteal"
+    return (yield)
 
 
 # -- temp dirs ---------------------------------------------------------------------

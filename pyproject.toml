@@ -71,6 +71,13 @@ dev = [
     "httpx>=0.28.1",
     "pytest>=8",
     "pytest-benchmark>=4",
+    # Coverage of an xdist run: each worker measures itself and the controller
+    # combines (`pytest --cov`); `coverage run -m pytest -n ...` would measure the
+    # controller only.
+    "pytest-cov>=7",
+    # The suite runs in parallel (`pytest -n auto`, CI and `make test`): one process
+    # per worker, each with its own QApplication, settings dir and HOME (conftest.py).
+    "pytest-xdist>=3.8",
 ]
 package = [
     # The one-dir release build (packaging/ferrodac.spec; CI + local builds): uv sync
