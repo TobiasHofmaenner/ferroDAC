@@ -247,7 +247,12 @@ def test_an_arrangement_change_is_kept_in_the_hub_layout_without_a_republish(
         qapp, make_window):
     """Tabbing two charts changes no layout CONTENT: nothing is republished, but the
     named layout still keeps the arrangement (and the devices) — reopening it after
-    another layout shows the charts tabbed, as before the patch."""
+    another layout shows the charts tabbed, as before the patch.
+
+    1.4.3 (DESIGN §8.5.3): only a user's gesture changes the arrangement, so the
+    tabbing is made in Edit layout (a programmatic tabifyDockWidget alone is undone
+    by the next open); leaving Edit layout takes the new structure. PR 14b rewrites
+    this test (the shared file's bytes then stay unchanged: bug b)."""
     w = make_window()
     hub = _shared_project(w)
     c1 = w.dashboard.default_sink_id
@@ -257,7 +262,10 @@ def test_an_arrangement_change_is_kept_in_the_hub_layout_without_a_republish(
     sent = len(hub.published[w])
     w._write_session(w._project_mgr.get(PID).layout_path("Other"))   # untabbed
     before = _session_on_disk(w, "Default")["dock"]["workspace"]
+    w.edit_action.setChecked(True)               # Edit layout: the user tabs them
     w.workspace.tabifyDockWidget(_dock(w, c1), _dock(w, c2))
+    _pump(qapp, lambda: False, 0.05)
+    w.edit_action.setChecked(False)
     w._do_autosave()                             # what closeEvent runs
     assert len(hub.published[w]) == sent         # an arrangement is not republished…
     assert _session_on_disk(w, "Default")["dock"]["workspace"] != before   # …but kept

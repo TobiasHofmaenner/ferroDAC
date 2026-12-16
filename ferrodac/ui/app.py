@@ -32,6 +32,7 @@ from qtpy.QtWidgets import (
     QProgressBar,
 )
 
+from ..core import arrangement as arr
 from ..core.engine import Engine
 from ..core.errors import report
 from ..core.history import HistoryBuffer
@@ -45,6 +46,7 @@ from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
 from ._common import app_settings, color_for, fmt, recording_refusal
+from .arrangement import Arranger
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
@@ -344,6 +346,16 @@ class MainWindow(QMainWindow):
             # heavy processors run off-GUI while live, inline while parked (§21.3)
             is_live=(lambda: self.time_context.following)
             if self.time_context is not None else None)
+        # the panel arrangement as fractions, held on screen by a Keeper per area
+        # (DESIGN §8.5.3); a gesture saves this bench's record of it (§8.5.4)
+        self._arranger = Arranger(self.dashboard, self.workspace, self)
+        self._arr_store = None                # the active project's ArrangementStore
+        self._window_restored = False         # the last open restored the window chrome
+        self._arrangement_timer = QTimer(self)
+        self._arrangement_timer.setSingleShot(True)
+        self._arrangement_timer.setInterval(1500)
+        self._arrangement_timer.timeout.connect(self._save_arrangement)
+        self._arranger.changed.connect(self._schedule_arrangement_save)
         # §22 steps 3+4: panels are fed through ChartFeed's single forwarding point —
         # raw live tail from the ENGINE bus (LIVE mode only), derived readings and
         # traces from the playback bus. Raw historic scalars never reach a panel.
@@ -834,6 +846,7 @@ class MainWindow(QMainWindow):
         self.edit_action.setCheckable(True)
         self.edit_action.setChecked(False)          # start in locked layout
         self.edit_action.toggled.connect(self.dashboard.set_edit_mode)
+        self.edit_action.toggled.connect(self._arranger.set_edit_mode)
         self.edit_action.toggled.connect(self._lock_chrome)
         self._lock_chrome(False)                    # Player/Log start locked too
         # every toggle also docks again a dock a lost drag left floating (next turn)
@@ -1263,7 +1276,10 @@ class MainWindow(QMainWindow):
             return
         with redock_batch(occasion):
             note_redocked(redock_floating(self, self._dock_home), occasion)
-            note_redocked(self.dashboard.redock_strays(), occasion)
+            fixed = self.dashboard.redock_strays()
+            note_redocked(fixed, occasion)
+        if fixed:                                  # back where the intended arrangement
+            self._arranger.rebuild()               # has it: a rebuild, not a capture
 
     # -- full-screen workspace -----------------------------------------------
     def _set_fullscreen(self, on: bool) -> None:
@@ -3434,6 +3450,7 @@ class MainWindow(QMainWindow):
         cur = gone if gone is not None else mgr.active
         if cur is None or mgr.get(pid) is None or (gone is None and cur.id == pid):
             return
+        self._arrangement_timer.stop()             # (saved with the working session below)
         if gone is None and getattr(self, "_autosave_on", False):
             # save current the way an autosave does: an edit made inside the autosave
             # debounce also reaches its named layout (and a hub project's record),
@@ -5062,6 +5079,8 @@ class MainWindow(QMainWindow):
         with open(tmp, "w", encoding="utf-8") as fh:   # working autosave; a crash mid-write
             json.dump(data, fh, indent=2)              # must not truncate & lose the layout
         os.replace(tmp, path)
+        if working:                                # this bench's arrangement record, with
+            self._note_arrangement(path, data)     # the blob it was written with
         if not working:                            # a layout file: what it now holds
             self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
             self._layout_wrote = True
@@ -5080,6 +5099,142 @@ class MainWindow(QMainWindow):
                 "workspace": self._b64(self.workspace.saveState()),
             },
         }
+
+    # -- this bench's arrangement (DESIGN §8.5.3, §8.5.4) ----------------------
+    def _arrangement_store(self) -> "arr.ArrangementStore | None":
+        """The active project's per-machine arrangement store (loaded once per
+        project): ``<app data dir>/arrangements/<project id>.json``."""
+        p = self._project_mgr.active if getattr(self, "_project_mgr", None) else None
+        if p is None:
+            return None
+        store = self._arr_store
+        if store is None or getattr(store, "project_id", None) != p.id:
+            store = arr.ArrangementStore.load(
+                arr.ArrangementStore.path_for(self._app_dir(), p.id))
+            store.project_id = p.id
+            store.working_path = p.working_path
+            self._arr_store = store
+        return store
+
+    def _note_arrangement(self, path: str, data: dict) -> None:
+        """``path`` (a project's working.json) now holds ``data``: record the
+        intended arrangement on screen as this bench's ``local`` of the open layout,
+        with the SHA-256 of the blob written beside it (``working_sig``), and save the
+        store. Raises what the write raises (OSError)."""
+        if not self._arranger.ready:
+            return
+        store = self._arrangement_store()
+        if store is None or self._norm_dir(store.working_path) != self._norm_dir(path):
+            store = self._arr_store                # the project being left (a switch)
+            if store is None or self._norm_dir(store.working_path) != self._norm_dir(path):
+                return
+        key = self._active_layout_stem()
+        tree = self._arranger.tree()
+        kinds = self._arranger.kinds()
+        store.set_local(key, tree, {pid: kinds[pid] for pid in arr.tree_leaves(tree)
+                                    if pid in kinds})
+        store.note_working(key, arr.blob_signature((data.get("dock") or {}).get("workspace")))
+        store.save()
+
+    def _layout_stem_of(self, path) -> "str | None":
+        """The stem of ``path`` when it is a layout in the active project's layouts/
+        folder, else None."""
+        p = self._project_mgr.active
+        if p is None or not path:
+            return None
+        if self._norm_dir(os.path.dirname(path)) != self._norm_dir(p.layouts_dir):
+            return None
+        return os.path.splitext(os.path.basename(path))[0]
+
+    def _arrangement_for_open(self, data: dict, path: str,
+                              layout_from: "str | None") -> "dict | None":
+        """The arrangement an open of the session ``data`` (read from ``path``; its
+        layout from ``layout_from``) shows, once its layout is imported: this bench's
+        own record when it still fits the panels — for this machine's working
+        session, the record written with the blob it holds (an older version that
+        rearranged it since wins, ``working_sig``); for a layout, that layout's —
+        else the arrangement the file's blobs hold (decoded; a file written before
+        1.4.3), else an empty tree (place extras). None when a blob cannot be
+        decoded: the caller restores it the 1.4.2 way and captures the result."""
+        p = self._project_mgr.active
+        store = self._arrangement_store()
+        rows = self._arranger.panel_rows()
+        rec, kinds = None, {}
+        if store is not None and p is not None:
+            if self._norm_dir(path) == self._norm_dir(p.working_path):
+                blob = (data.get("dock") or {}).get("workspace")
+                if store.working_sig and store.working_sig == arr.blob_signature(blob):
+                    rec, kinds = store.local(store.working_key), store.kinds(store.working_key)
+            else:
+                stem = self._layout_stem_of(layout_from or path)
+                if stem is not None:
+                    rec, kinds = store.local(stem), store.kinds(stem)
+        if rec is not None and arr.fits(rec, kinds, rows):
+            return rec
+        try:
+            tree, floating = arr.tree_from_session(data)
+        except arr.BlobError as exc:
+            logging.getLogger("ferrodac").warning(
+                "the panel arrangement of %s could not be read (%s); restoring it as "
+                "saved", os.path.basename(layout_from or path), exc)
+            return None
+        if floating:                               # saved floating: docked again
+            titles = {pp.panel_id: pp.title for pp in self.dashboard.panels()}
+            note_redocked([titles.get(pid, pid) for pid in floating], "on restore")
+        return tree
+
+    def _arrange_open(self, tree: "dict | None", held: list) -> None:
+        """Show the arrangement of an open, in its first synchronous pass (before
+        the window paints): ``tree``, fitted to the panels; or, when the blob could
+        not be decoded (None), what 1.4.2's restore of it gave — the group blobs
+        applied once the outer arrangement has its size (bug a), then captured."""
+        if tree is not None:
+            self._arranger.apply(tree)
+            self._arranger.first_pass()
+            return
+        for lay in (self.layout(), self.workspace.layout()):
+            if lay is not None:
+                lay.activate()
+        self.dashboard.apply_group_states(held)
+        self._arranger.adopt()
+
+    def _arrange_fresh(self, path, layout: "dict | None" = None) -> None:
+        """A layout's panels imported without a session (a fresh open): this bench's
+        arrangement of it when it has one that fits, else every panel side by side
+        (place extras) with each group box's inner arrangement decoded from the
+        layout (bug a: no longer applied at 100x30), applied before the window
+        paints. 14b adds the file's own workspace arrangement (§8.5.4 rule 3)."""
+        self.dashboard.take_pending_group_states()      # the tree holds the groups
+        stem = self._layout_stem_of(path)
+        store = self._arrangement_store()
+        tree = store.local(stem) if (store is not None and stem is not None) else None
+        if tree is not None and not arr.fits(tree, store.kinds(stem) if store else {},
+                                             self._arranger.panel_rows()):
+            tree = None
+        if tree is None and layout:
+            try:
+                tree, _floating = arr.tree_from_session({"layout": layout})
+            except arr.BlobError:
+                tree = None                              # side by side in the group too
+        self._arranger.apply(tree)
+        self._arranger.first_pass()
+
+    def _schedule_arrangement_save(self) -> None:
+        if getattr(self, "_autosave_on", False):
+            self._arrangement_timer.start()
+
+    def _save_arrangement(self) -> None:
+        """A gesture changed this bench's arrangement: save its record and this
+        machine's working session — never a shared layout file (DESIGN §8.5.3)."""
+        self._arrangement_timer.stop()
+        if not getattr(self, "_autosave_on", False) or self._project_mgr.active is None:
+            return
+        path = self._working_path()
+        try:
+            self._write_session(path, working=True)
+        except Exception:                          # noqa: BLE001 — reported + shown
+            report(logging.getLogger("ferrodac"), "arrangement save", path=path)
+            self.statusBar().showMessage("Layout NOT autosaved — see the log", 10000)
 
     @staticmethod
     def _norm_dir(path: str) -> str:
@@ -5177,6 +5332,7 @@ class MainWindow(QMainWindow):
                 # contained and reported exactly like open_session: never raises (a failed
                 # import quarantines the file first)
                 got = self._import_layout_contained(layout, path)
+                self._arrange_fresh(path, layout)
                 self._report_restore_problems(path, got)
             else:
                 got = self._open_session_data({**session, "layout": layout}, wpath,
@@ -5206,6 +5362,8 @@ class MainWindow(QMainWindow):
                                                geometry=geometry, devices=devices)
         if not self.dashboard.panels():
             self.dashboard.add_panel("chart")      # a default chart to start from
+        if session is None:
+            self._arrange_fresh(None)
         path = p.layout_path("Default")
         try:
             self._write_session(path)              # persist it as the project's first layout
@@ -5807,6 +5965,7 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self._slim_bottom_dock)   # fresh start: after show()
 
     def _restore_and_enable_autosave(self):
+        self._window_restored = False
         try:
             # a named layout open at quit keeps autosaving after the restart (a hub
             # project's shared layout: a colleague's newer version of it is shown)
@@ -5828,8 +5987,8 @@ class MainWindow(QMainWindow):
             self._publish_after_restore = False   # layout never got goes out
             self._autosave_timer.start()
         self._recover_open_recordings()         # finalise any crash-interrupted REC
-        self._slim_bottom_dock()                # keep the transport/log strip modest even
-        #                                         over a saved-tall layout (restore ran above)
+        if not self._window_restored:           # a fresh start only: a Player/Log strip
+            self._slim_bottom_dock()            # the user dragged taller survives restarts
 
     def _frame_restored_landing(self) -> None:
         """The startup landing on a finished campaign (_land_on_campaign, in __init__)
@@ -5895,17 +6054,19 @@ class MainWindow(QMainWindow):
             # rebuild the model first (so docks exist), then restore Qt state
             problems = self._import_layout_contained(data.get("layout", {}), src,
                                                      once=layout_from is not None)
+            held = self.dashboard.take_pending_group_states()
             try:
                 if devices:
                     self.manager.request_devices(data.get("devices", []))
             except Exception as exc:                # noqa: BLE001
                 log.error("saved devices could not be requested", exc_info=True)
                 problems.append(f"saved devices could not be requested: {exc}")
+            # the panel ARRANGEMENT as fractions (§8.5.3): applied below, after the
+            # window, at its final size; only a blob the decoder cannot read is
+            # restored as saved (1.4.2's restore, also after the window)
+            tree = self._arrangement_for_open(data, path, layout_from)
             try:
                 dock = data.get("dock", {})
-                if dock.get("workspace"):           # the panel ARRANGEMENT — always restore it
-                    self.workspace.restoreState(
-                        QByteArray.fromBase64(dock["workspace"].encode()))
                 # the main-window chrome (geometry + outer dock layout) only on a full/
                 # startup restore; a mid-session project switch keeps the window put
                 # (geometry=False).
@@ -5913,9 +6074,14 @@ class MainWindow(QMainWindow):
                     self.restoreGeometry(QByteArray.fromBase64(dock["geometry"].encode()))
                 if geometry and dock.get("window"):
                     self.restoreState(QByteArray.fromBase64(dock["window"].encode()))
+                    self._window_restored = True
+                if tree is None and dock.get("workspace"):   # after the window: its size
+                    self.workspace.restoreState(
+                        QByteArray.fromBase64(dock["workspace"].encode()))
             except Exception as exc:                # noqa: BLE001
                 log.error("window arrangement could not be restored", exc_info=True)
                 problems.append(f"window arrangement could not be restored: {exc}")
+            self._arrange_open(tree, held)
         self._remember(path)
         if problems:
             self._report_restore_problems(src, problems)
@@ -6010,6 +6176,8 @@ class MainWindow(QMainWindow):
         project's shared layouts — the one with the same content, else a new one
         named after this bench, published (_bind_shared_layout)."""
         p = self._project_mgr.active
+        if self._arrangement_timer.isActive():     # a drag just made: saved with the
+            self._save_arrangement()               # layout it was made in
         if (getattr(p, "is_hub", False)
                 and self._norm_dir(os.path.dirname(path)) != self._norm_dir(p.layouts_dir)):
             self._active_layout_path = None
@@ -6440,6 +6608,7 @@ class MainWindow(QMainWindow):
         if getattr(self, "_recording", None) is not None:
             self._recording.close_open_marker()   # store_writer.stop() below flushes it
         if self._autosave_on:
+            self._arrangement_timer.stop()  # (this bench's arrangement: saved below)
             self._do_autosave()
             self._save_global_tags()        # flush the global tag catalog
             self._save_samples()            # …and the sample catalog

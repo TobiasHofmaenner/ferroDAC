@@ -1,0 +1,774 @@
+"""The arrangement engine on the real MainWindow (DESIGN §8.5.3, §8.5.11, PR 14a).
+
+Sizes at three window sizes, the first frame painted after a resize and after a
+restart, restarts through the real _restore_and_enable_autosave (a saved geometry
+that is not the constructor's, and maximised), gestures sent as real mouse events,
+bug a (a group's inner split) through the decoder's fallback, and the per-machine
+store's migration rules.
+
+The offscreen screen is 800x800 and a restored geometry is fitted to it, so the
+restart tests run a 780x740 window (or maximised) with the side docks hidden; the
+size tests resize a shown window directly, which may exceed the screen.
+"""
+
+import json
+import os
+import time
+
+import pytest
+
+pytest.importorskip("qtpy")
+
+from ferrodac.core import arrangement as A  # noqa: E402
+
+pytestmark = pytest.mark.ui
+
+S1 = {"areas": {"top": {"size": 1.0, "node": {
+    "split": "h", "sizes": [0.35, 0.65], "items": [
+        {"split": "v", "sizes": [0.6, 0.4], "items": [
+            {"panel": "Pressure"},
+            {"tabs": ["N1", "Gauge", "N2"], "current": "Gauge"}]},
+        {"split": "v", "sizes": [0.55, 0.45], "items": [
+            {"panel": "Temperature"},
+            {"split": "h", "sizes": [0.6, 0.4], "items": [
+                {"panel": "Turbo"}, {"panel": "N3"}]}]}]}}},
+    "groups": {"Turbo": {"areas": {"top": {"size": 1.0, "node": {
+        "split": "h", "sizes": [0.25, 0.75], "items": [
+            {"panel": "Speed"}, {"panel": "Current"}]}}}}}}
+S1_PANELS = [("chart", "Pressure", None), ("chart", "Temperature", None),
+             ("numeric", "N1", None), ("gauge", "Gauge", None), ("numeric", "N2", None),
+             ("group", "Turbo", None), ("numeric", "N3", None),
+             ("chart", "Speed", "Turbo"), ("chart", "Current", "Turbo")]
+SIDE_DOCKS_KEPT = ("LogDock", "PlayerDock")
+
+
+def _pump(qapp, ms=60, cond=None):
+    end = time.time() + ms / 1000
+    while time.time() < end:
+        qapp.processEvents()
+        if cond is not None and cond():
+            break
+        time.sleep(0.003)
+    qapp.processEvents()
+
+
+def _start(qapp, make_window, size, app_dir=None, pos=(10, 30), side=True):
+    w = make_window(app_dir=app_dir)
+    w.resize(*size)
+    w.move(*pos)
+    w.show()
+    _pump(qapp, 5000, lambda: w._autosave_on)
+    assert w._autosave_on
+    if not side:
+        for d in w._outer_docks():
+            if d.objectName() not in SIDE_DOCKS_KEPT:
+                d.hide()
+    _pump(qapp, 100)
+    return w
+
+
+def _restart(qapp, make_window, app_dir, spy=None):
+    """The entry point's order: construct, show(), the restore runs on the first
+    event-loop turn (_init_session_persistence → _restore_and_enable_autosave)."""
+    w = make_window(app_dir=app_dir)
+    if spy is not None:
+        spy.window = w
+        qapp.installEventFilter(spy)
+    try:
+        w.show()
+        _pump(qapp, 5000, lambda: w._autosave_on)
+        _pump(qapp, 200)
+    finally:
+        if spy is not None:
+            qapp.removeEventFilter(spy)
+    return w
+
+
+def _resolve(node, ids):
+    if "panel" in node:
+        return {"panel": ids[node["panel"]]}
+    if "tabs" in node:
+        return {"tabs": [ids[t] for t in node["tabs"]], "current": ids[node["current"]]}
+    return {"split": node["split"], "sizes": list(node["sizes"]),
+            "items": [_resolve(c, ids) for c in node["items"]]}
+
+
+def _build(qapp, w, intent=S1, panels=S1_PANELS):
+    """A dashboard of ``panels`` arranged as ``intent`` (by title) — this bench's
+    arrangement, as an open applies it. Returns ({title: id}, the canonical tree)."""
+    d = w.dashboard
+    d.import_layout({})
+    ids = {}
+    for kind, title, group in panels:
+        ids[title] = d.add_panel(kind, title=title, group=ids.get(group) if group else None)
+    tree = {"format": 1,
+            "areas": {a: {"size": x["size"], "node": _resolve(x["node"], ids)}
+                      for a, x in intent["areas"].items()},
+            "groups": {ids[g]: {"areas": {a: {"size": x["size"],
+                                              "node": _resolve(x["node"], ids)}
+                                          for a, x in gt["areas"].items()}}
+                       for g, gt in intent.get("groups", {}).items()}}
+    w._arranger.apply(tree)
+    w._arranger.first_pass()
+    _pump(qapp, 200)
+    return ids, A.canonical(tree)
+
+
+def _areas(w):
+    """{scope id: area} — the workspace ("") and each group box's inner area."""
+    out = {"": w.workspace}
+    for p in w.dashboard.panels():
+        if p.kind == "group":
+            out[p.panel_id] = p.area
+    return out
+
+
+def _split_errors(w, want):
+    """[(where, points off, extent px, clamped)] for every split of ``want`` as the
+    widgets show it now. ``clamped``: a dock of the split sits at its minimum size
+    along the split's axis."""
+    from ferrodac.ui import arrangement as UA
+    out = []
+    for sid, area in _areas(w).items():
+        scope = want if not sid else (want.get("groups") or {}).get(sid)
+        if not scope:
+            continue
+        rects = UA.node_rects(area, scope)
+        docks = area.panel_docks()
+
+        def at_min(pid, axis, docks=docks):
+            d = docks[pid]
+            m = d.minimumSizeHint().expandedTo(d.minimumSize())
+            return d.width() <= m.width() if axis == "h" else d.height() <= m.height()
+
+        def walk(node, where, rects=rects, at_min=at_min):
+            if "split" not in node:
+                return
+            ext = [rects[id(c)].width() if node["split"] == "h" else rects[id(c)].height()
+                   for c in node["items"]]
+            tot = sum(ext)
+            pp = max(abs(100.0 * e / tot - 100.0 * s) for e, s in
+                     zip(ext, node["sizes"], strict=True))
+            clamped = any(at_min(p, node["split"]) for p in A.leaves(node))
+            out.append((where, pp, tot, clamped))
+            for i, c in enumerate(node["items"]):
+                walk(c, f"{where}/{i}")
+        for name, a in (scope.get("areas") or {}).items():
+            walk(a["node"], f"{sid}:{name}")
+    return out
+
+
+def _off(errs):
+    """The splits off by more than 0.1 point and more than one pixel, not clamped."""
+    return [e for e in errs if not e[3] and e[1] > max(0.1, 100.0 / e[2])]
+
+
+def _rects(w):
+    out = {}
+    for area in _areas(w).values():
+        for pid, d in area.panel_docks().items():
+            g = d.geometry()
+            if d.isVisible() and g.x() >= 0 and g.y() >= 0:
+                out[pid] = g.getRect()
+    return out
+
+
+def _fronts(w):
+    from qtpy.QtWidgets import QTabBar
+    return sorted(bar.tabText(bar.currentIndex()) for area in _areas(w).values()
+                  for bar in area.findChildren(QTabBar)
+                  if bar.parent() is area and bar.isVisible() and bar.count() > 1)
+
+
+def _drag(qapp, w, area, x, y, dx, dy=0, steps=6):
+    """A real mouse drag, sent through the window like a real click (the press
+    reaches the area under the cursor); waits until the gesture is taken."""
+    from qtpy.QtCore import QPoint, Qt
+    from qtpy.QtTest import QTest
+    win = w.windowHandle()
+    p = area.mapTo(w, QPoint(x, y))
+    QTest.mousePress(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+    for i in range(1, steps + 1):
+        QTest.mouseMove(win, QPoint(p.x() + dx * i // steps, p.y() + dy * i // steps))
+        _pump(qapp, 20)
+    QTest.mouseRelease(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(p.x() + dx, p.y() + dy))
+    _pump(qapp, 3000, lambda: not w._arranger.busy)  # the gesture is taken
+    _pump(qapp, 50)
+
+
+def _gap_right_of(area, pid):
+    g = area.panel_docks()[pid].geometry()
+    return g.x() + g.width() + 2, g.y() + g.height() // 2
+
+
+class _FirstPaint:
+    """An application event filter: what the workspace showed at its first Paint
+    (after ``arm()``): ``probe(window)``'s result."""
+
+    def __init__(self, probe):
+        from qtpy.QtCore import QEvent, QObject
+        from qtpy.QtWidgets import QWidget
+        outer = self
+        self.window, self.seen, self.armed = None, [], True
+
+        class Filter(QObject):
+            def eventFilter(self, obj, ev):  # noqa: N802
+                w = outer.window
+                if (outer.armed and w is not None and ev.type() == QEvent.Type.Paint
+                        and isinstance(obj, QWidget)
+                        and (obj is w.workspace or w.workspace.isAncestorOf(obj))):
+                    outer.armed = False
+                    outer.seen.append(probe(w))
+                return False
+        self.filter = Filter()
+
+    def arm(self):
+        self.armed = True
+
+
+def _spy_install(qapp, spy):
+    qapp.installEventFilter(spy.filter)
+
+
+# -- sizes and the first frame -------------------------------------------------------
+
+def test_the_arrangement_holds_its_fractions_at_any_window_size(qapp, make_window):
+    """Captured at 1600x1000 and applied at 1280x720, 1600x1000 and 2560x1440, in any
+    order: every split within 0.1 point (or one pixel) of the intent wherever nothing
+    is clamped. A clamp at the small size is flagged, and the proportion comes back
+    once the window grows. A resize never changes the intent. 1.4.2's Qt fit drifted
+    2-5 points with one area."""
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w)
+    seen_clamp = False
+    for size in [(1280, 720), (1600, 1000), (2560, 1440), (1280, 720), (2560, 1440),
+                 (1600, 1000)]:
+        w.resize(*size)
+        _pump(qapp, 150)
+        errs = _split_errors(w, intent)
+        assert _off(errs) == [], (size, _off(errs))
+        seen_clamp |= any(e[3] for e in errs)
+    assert seen_clamp                                  # 1280x720 clamps a group chart
+    assert all(e[1] <= max(0.1, 100.0 / e[2]) for e in _split_errors(w, intent))
+    assert A.max_error(intent, w._arranger.tree(), front=True) == 0.0
+
+
+def test_the_first_frame_after_a_resize_is_already_right(qapp, make_window):
+    """The Keeper sizes every cell in the area's own Resize event and activates the
+    layout, so the first Paint after a resize shows the intended fractions — not Qt's
+    own fit for one frame (a zero-timer painted 10-23 points off with four areas)."""
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w)
+    spy = _FirstPaint(lambda win: _off(_split_errors(win, intent)))
+    spy.window = w
+    _spy_install(qapp, spy)
+    try:
+        for size in [(1280, 720), (2560, 1440), (2000, 1200), (1600, 1000)]:
+            spy.arm()
+            w.resize(*size)
+            _pump(qapp, 150)
+            assert not spy.armed, size                 # a frame was painted
+            assert spy.seen[-1] == [], (size, spy.seen[-1])
+    finally:
+        qapp.removeEventFilter(spy.filter)
+
+
+def test_four_areas_hold_their_shares(qapp, make_window):
+    """Top, left, right and bottom dock areas keep their shares and inner splits at
+    every size (1.4.2's fit drifted 10-23 points)."""
+    four = {"areas": {
+        "top": {"size": 0.45, "node": {"split": "h", "sizes": [0.3, 0.7],
+                                       "items": [{"panel": "C1"}, {"panel": "C2"}]}},
+        "left": {"size": 0.3, "node": {"panel": "Left"}},
+        "right": {"size": 0.7, "node": {"split": "v", "sizes": [0.4, 0.6],
+                                        "items": [{"panel": "R1"}, {"panel": "R2"}]}},
+        "bottom": {"size": 0.2, "node": {"panel": "Strip"}}}, "groups": {}}
+    panels = [("chart", t, None) for t in ("C1", "C2", "Left", "R1", "R2", "Strip")]
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w, four, panels)
+    for size in [(2560, 1440), (1600, 1000), (2000, 1100)]:
+        w.resize(*size)
+        _pump(qapp, 150)
+        assert _off(_split_errors(w, intent)) == [], size
+        got = A.empty_tree()
+        from ferrodac.ui import arrangement as UA
+        got["areas"] = UA.measure(w.workspace, intent)["areas"]
+        for name, a in intent["areas"].items():
+            assert abs(got["areas"][name]["size"] - a["size"]) * 100 <= 0.5, (size, name)
+
+
+def test_front_tabs_built_before_the_window_is_shown_come_up_in_front(qapp, make_window):
+    """A tree built before show() (the fresh open in the constructor): raise_() does
+    nothing before the area's tab bar exists, so the front tabs wait on a one-shot
+    list for the first size pass with the area laid out and shown (in review every
+    stack came up on its first tab)."""
+    w = make_window()
+    tabbed = json.loads(json.dumps(S1))
+    tabbed["groups"]["Turbo"]["areas"]["top"]["node"] = {
+        "tabs": ["Speed", "Current"], "current": "Current"}
+    ids, intent = _build(qapp, w, tabbed)
+    assert not w.isVisible()
+    w.resize(1400, 900)
+    w.show()
+    _pump(qapp, 300)
+    assert sorted(_fronts(w)) == ["Current", "Gauge"]
+    assert _off(_split_errors(w, intent)) == []
+
+
+# -- restarts ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("maximised", [False, True])
+def test_five_restarts_bring_the_arrangement_back_exactly(
+        qapp, make_window, tmp_path, maximised):
+    """Through the real _restore_and_enable_autosave, with a saved geometry that is
+    not the constructor's 1320x840 (and once maximised): five restarts give the same
+    intent (0.00) and the same pixels, the group's inner split included (bug a lost
+    it at every restart: 25.07 points), and the first frame painted already shows
+    the intended cells at the size the window has then."""
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    if maximised:
+        w.showMaximized()
+        _pump(qapp, 200)
+    ids, intent = _build(qapp, w)
+    rects, fronts = _rects(w), _fronts(w)
+    assert fronts == ["Gauge"]
+    assert _off(_split_errors(w, intent)) == []
+    w.close()
+    for _ in range(5):
+        spy = _FirstPaint(lambda win: (win.workspace.size().toTuple(),
+                                       _off(_split_errors(win, intent))))
+        w2 = make_window(app_dir=app_dir)
+        spy.window = w2
+        _spy_install(qapp, spy)
+        try:
+            w2.show()
+            _pump(qapp, 5000, lambda w2=w2: w2._autosave_on)
+            _pump(qapp, 200)
+        finally:
+            qapp.removeEventFilter(spy.filter)
+        assert w2.isMaximized() == maximised
+        if not maximised:
+            assert w2.size().toTuple() == (780, 740)
+        assert A.max_error(intent, w2._arranger.tree(), front=True) == 0.0
+        assert _rects(w2) == rects and _fronts(w2) == fronts
+        assert spy.seen and spy.seen[0][1] == [], spy.seen
+        w2.close()
+
+
+def test_a_restart_keeps_a_group_behind_a_tab_and_survives_resizes(
+        qapp, make_window, tmp_path):
+    """A group in a tab stack, behind another tab, has its inner split when it is
+    raised after a restart (a one-shot apply gave 20 points), and a sequence of
+    resizes after the restart leaves no drift."""
+    tabbed = json.loads(json.dumps(S1))
+    right = tabbed["areas"]["top"]["node"]["items"][1]
+    right["items"][1] = {"tabs": ["N3", "Turbo"], "current": "N3"}
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w, tabbed)
+    rects = _rects(w)
+    w.close()
+    w2 = _restart(qapp, make_window, app_dir)
+    assert _rects(w2) == rects and sorted(_fronts(w2)) == ["Gauge", "N3"]
+    for size in [(700, 600), (790, 760), (650, 700), (780, 740)]:
+        w2.resize(*size)
+        _pump(qapp, 120)
+    assert _rects(w2) == rects                         # no drift
+    w2.workspace.panel_docks()[ids["Turbo"]].raise_()
+    _pump(qapp, 200)
+    errs = [e for e in _split_errors(w2, intent) if e[0].startswith(ids["Turbo"])]
+    assert errs and _off(errs) == [], errs
+    assert A.max_error(intent, w2._arranger.tree()) == 0.0
+
+
+def test_a_removed_and_an_added_panel_survive_a_restart(qapp, make_window, tmp_path):
+    """A panel removed: its siblings share its room (prune). A panel added: it goes
+    to the right of the top area with at most a quarter (place extras). Neither is
+    measured, and both come back after a restart."""
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w)
+    w.dashboard.remove_panel(ids["N3"])
+    new = w.dashboard.add_panel("numeric", title="New")
+    _pump(qapp, 200)
+    tree = w._arranger.tree()
+    rows = w._arranger.panel_rows()
+    assert tree == A.fit(intent, rows)
+    root = tree["areas"]["top"]["node"]
+    assert root["sizes"] == [0.2625, 0.4875, 0.25] and root["items"][2] == {"panel": new}
+    assert root["items"][1] == {"split": "v", "sizes": [0.55, 0.45], "items": [
+        {"panel": ids["Temperature"]}, {"panel": ids["Turbo"]}]}
+    rects = _rects(w)
+    w.close()
+    w2 = _restart(qapp, make_window, app_dir)
+    assert w2._arranger.tree() == tree and _rects(w2) == rects
+
+
+# -- gestures ------------------------------------------------------------------------
+
+def test_a_separator_drag_changes_only_that_split_and_is_saved(qapp, make_window, tmp_path):
+    """A real drag of the root separator takes that split's measured fractions; every
+    other split, the group's included, keeps its intent (Qt re-fits nested splits
+    during a drag; they are put back). The save of this bench's record is
+    scheduled."""
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w)
+    w._autosave_timer.stop()
+    x, y = _gap_right_of(w.workspace, ids["Pressure"])
+    _drag(qapp, w, w.workspace, x, y, 0)               # a click: nothing moves
+    assert w._arranger.tree() == intent and not w._arrangement_timer.isActive()
+    _drag(qapp, w, w.workspace, x, y, 120)
+    after = w._arranger.tree()
+    moved = {where: pp for where, kind, pp in A.errors(intent, after) if pp}
+    assert list(moved) == ["top"] and moved["top"] > 5
+    assert w._arrangement_timer.isActive() and not w._autosave_timer.isActive()
+    assert _off(_split_errors(w, after)) == []
+    w.resize(1300, 900)                                # kept through a resize
+    _pump(qapp, 150)
+    assert w._arranger.tree() == after
+    ga = w.dashboard.panel(ids["Turbo"]).area           # a group's inner separator
+    x, y = _gap_right_of(ga, ids["Speed"])
+    _drag(qapp, w, ga, x, y, 40)
+    inner = {where for where, kind, pp in A.errors(after, w._arranger.tree()) if pp}
+    assert inner == {f"{ids['Turbo']}:top"}
+
+
+def test_a_drag_out_and_back_with_a_clamp_on_the_way_leaves_the_intent(
+        qapp, make_window):
+    """Dragging the root separator far enough clamps a nested split; Qt's measured
+    clamp is never written into it (only the dragged split is taken), so dragging back
+    leaves the arrangement as it started (within the 0.5 point tolerance; the nested
+    splits exactly)."""
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w)
+    x, y = _gap_right_of(w.workspace, ids["Pressure"])
+    _drag(qapp, w, w.workspace, x, y, 330)
+    from ferrodac.ui import arrangement as UA
+    assert UA.clamped(w.dashboard.panel(ids["Turbo"]).area) or UA.clamped(w.workspace)
+    x2, y2 = _gap_right_of(w.workspace, ids["Pressure"])
+    _drag(qapp, w, w.workspace, x2, y2, x - x2)
+    back = w._arranger.tree()
+    assert A.diff(intent, back) == []
+    assert {where for where, kind, pp in A.errors(intent, back) if pp} <= {"top"}
+    w.resize(2000, 1200)
+    _pump(qapp, 150)
+    assert _off(_split_errors(w, back)) == []
+
+
+def test_code_that_moves_docks_is_not_a_gesture(qapp, make_window):
+    """resizeDocks, a content change, a rebuild and the stray re-dock are
+    programmatic: the intent changes only by prune and place extras, never by
+    measuring, and the next resize puts the screen back to it."""
+    from qtpy.QtCore import Qt
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w)
+    ws, d = w.workspace, w.dashboard
+    docks = ws.panel_docks()
+    ws.resizeDocks([docks[ids["Pressure"]], docks[ids["Temperature"]]], [200, 760],
+                   Qt.Orientation.Horizontal)
+    _pump(qapp, 100)
+    assert w._arranger.tree() == intent and not w._arrangement_timer.isActive()
+    w.resize(1601, 1000)
+    _pump(qapp, 100)
+    assert _off(_split_errors(w, intent)) == []
+    w.edit_action.setChecked(True)                    # Edit layout on throughout
+    _pump(qapp, 50)
+    c = d.add_panel("chart", title="Added")
+    _pump(qapp, 100)
+    assert w._arranger.tree() == A.fit(intent, w._arranger.panel_rows())
+    fitted = w._arranger.tree()
+    d.move_panel(c, ids["Turbo"])                     # Place in ▸ Turbo
+    _pump(qapp, 100)
+    assert w._arranger.tree() == A.fit(fitted, w._arranger.panel_rows())
+    placed = w._arranger.tree()
+    assert placed["groups"][ids["Turbo"]]["areas"]["top"]["node"]["sizes"] == [
+        0.1875, 0.5625, 0.25]
+    w._arranger.rebuild()
+    _pump(qapp, 100)
+    assert w._arranger.tree() == placed
+    stray = ws.panel_docks()[ids["Temperature"]]
+    stray.setFloating(True)                           # a drag that lost its mouse grab
+    _pump(qapp, 50)
+    w._redock_strays("test")
+    _pump(qapp, 150)
+    assert not stray.isFloating() and w._arranger.tree() == placed
+    w.edit_action.setChecked(False)
+    _pump(qapp, 100)
+    assert w._arranger.tree() == placed
+    assert _off(_split_errors(w, placed)) == []
+
+
+def test_a_tab_click_changes_only_the_front_tab(qapp, make_window):
+    from qtpy.QtCore import Qt
+    from qtpy.QtTest import QTest
+    from qtpy.QtWidgets import QTabBar
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w)
+    bar = [b for b in w.workspace.findChildren(QTabBar) if b.isVisible() and b.count() == 3][0]
+    assert bar.tabText(bar.currentIndex()) == "Gauge"
+    QTest.mouseClick(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                     bar.tabRect(2).center())
+    _pump(qapp, 200)
+    after = w._arranger.tree()
+    assert [k for _w, k, pp in A.errors(intent, after) if pp is None] == ["front tab"]
+    assert A.fronts(after)[ids["N1"]] == ids["N2"] and A.diff(intent, after) == []
+    assert w._arrangement_timer.isActive()
+
+
+def test_a_tab_dragged_along_its_bar_changes_that_stack_only(qapp, make_window):
+    from qtpy.QtCore import QPoint, Qt
+    from qtpy.QtTest import QTest
+    from qtpy.QtWidgets import QTabBar
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w)
+    bar = [b for b in w.workspace.findChildren(QTabBar) if b.isVisible() and b.count() == 3][0]
+    a, b = bar.tabRect(0).center(), bar.tabRect(2).center()
+    QTest.mousePress(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, a)
+    for i in range(1, 11):
+        QTest.mouseMove(bar, QPoint(a.x() + (b.x() + 10 - a.x()) * i // 10, a.y()))
+        _pump(qapp, 20)
+    QTest.mouseRelease(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(b.x() + 10, a.y()))
+    _pump(qapp, 250)
+    after = w._arranger.tree()
+    stack = after["areas"]["top"]["node"]["items"][0]["items"][1]
+    assert stack["tabs"] == [ids["Gauge"], ids["N2"], ids["N1"]]
+    assert [k for _w, k, pp in A.errors(intent, after) if pp is None] == ["tab order"]
+    assert all(not pp for _w, k, pp in A.errors(intent, after) if pp is not None)
+
+
+def test_a_dock_moved_in_edit_layout_replaces_only_the_changed_subtree(qapp, make_window):
+    """In Edit layout a press on a dock's title bar starts a gesture; at the mouse-up
+    the structure Qt now has replaces the smallest subtree that changed, and every
+    fraction outside it is kept."""
+    from qtpy.QtCore import QPoint, Qt
+    from qtpy.QtTest import QTest
+    w = _start(qapp, make_window, (1600, 1000))
+    ids, intent = _build(qapp, w)
+    w.edit_action.setChecked(True)
+    _pump(qapp, 100)
+    ws = w.workspace
+    docks = ws.panel_docks()
+    title = docks[ids["N3"]]
+    win = w.windowHandle()
+    at = title.mapTo(w, QPoint(title.width() // 2, 6))
+    QTest.mousePress(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at)
+    ws.tabifyDockWidget(docks[ids["Turbo"]], docks[ids["N3"]])   # where it was dropped
+    QTest.mouseRelease(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, at)
+    _pump(qapp, 300)
+    after = w._arranger.tree()
+    right = after["areas"]["top"]["node"]["items"][1]
+    assert right["sizes"] == [0.55, 0.45]              # kept
+    assert set(right["items"][1]["tabs"]) == {ids["Turbo"], ids["N3"]}
+    assert after["areas"]["top"]["node"]["sizes"] == [0.35, 0.65]
+    assert after["groups"] == intent["groups"]
+    w.edit_action.setChecked(False)
+    _pump(qapp, 100)
+    assert w._arranger.tree() == after
+
+
+def test_the_guard_marks_code_that_moves_docks(qapp):
+    from ferrodac.ui import arrangement as UA
+    assert not UA.in_programmatic()
+    with UA.programmatic():
+        assert UA.in_programmatic()
+        with UA.programmatic():
+            pass
+        assert UA.in_programmatic()
+    assert not UA.in_programmatic()
+    with pytest.raises(ValueError), UA.programmatic():
+        raise ValueError("a failed build")
+    assert not UA.in_programmatic()
+
+
+# -- bug a, the decoder's fallback, migration ----------------------------------------
+
+def test_the_decoder_fallback_restores_the_blob_with_the_group_split(
+        qapp, make_window, tmp_path, monkeypatch, caplog):
+    """When a blob cannot be decoded, 1.4.2's restore runs once — the group blobs
+    applied after the outer arrangement has its final size and before the window
+    paints (bug a: 1.4.2 applied them at 100x30 and a 25/75 split came back even) —
+    and what it shows becomes this bench's arrangement."""
+    import logging
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w)
+    rects = _rects(w)
+    w.close()
+    for name in os.listdir(app_dir / "arrangements"):
+        os.remove(app_dir / "arrangements" / name)    # no record: the blob is read
+
+    def refuse(data):
+        raise A.BlobError("a Qt state this build does not read")
+    monkeypatch.setattr(A, "tree_from_session", refuse)
+    caplog.set_level(logging.WARNING, logger="ferrodac")
+    w2 = _restart(qapp, make_window, app_dir)
+    assert any("could not be read" in r.getMessage() for r in caplog.records)
+    got = _rects(w2)
+    for pid in (ids["Speed"], ids["Current"]):         # the group's inner split
+        assert all(abs(u - v) <= 1 for u, v in zip(got[pid], rects[pid], strict=True)), pid
+    assert A.diff(intent, w2._arranger.tree()) == []   # adopted as this bench's
+
+
+def test_the_first_run_after_the_upgrade_changes_nothing_on_screen(
+        qapp, make_window, tmp_path):
+    """No store yet (a working.json 1.4.2 wrote): the arrangement is decoded from its
+    blobs, so the screen shows what 1.4.2 showed, and the first autosave writes this
+    bench's record in <app data dir>/arrangements/, outside the project."""
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w)
+    rects = _rects(w)
+    pid = w._project_mgr.active.id
+    project = w._project_mgr.active.path
+    w.close()
+    store = app_dir / "arrangements" / f"{pid}.json"
+    assert store.exists()
+    store.unlink()
+    w2 = _restart(qapp, make_window, app_dir)
+    got = _rects(w2)
+    assert got.keys() == rects.keys()
+    assert all(abs(u - v) <= 1 for k in rects for u, v in zip(got[k], rects[k], strict=True))
+    assert A.diff(intent, w2._arranger.tree()) == []
+    w2._do_autosave()
+    rec = json.loads(store.read_text(encoding="utf-8"))
+    assert rec["working_sig"] and A.diff(intent, rec["unbound"]["local"]) == []
+    found = [f for _r, _d, files in os.walk(project) for f in files if "arrangement" in f]
+    assert found == []
+
+
+def test_an_older_version_rearranging_working_json_wins_over_the_record(
+        qapp, make_window, tmp_path):
+    """Rolled back to 1.4.2 and upgraded again: the blob in working.json is no longer
+    the one written with the record (working_sig), so the arrangement 1.4.2 left is
+    shown, not the older record."""
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w)
+    p = w._project_mgr.active
+    w.close()
+    other = json.loads(json.dumps(S1))
+    other["areas"]["top"]["node"]["sizes"] = [0.6, 0.4]   # what 1.4.2 arranged
+    w1 = _start(qapp, make_window, (780, 740), tmp_path / "older", side=False)
+    _ids2, older = _build(qapp, w1, other)
+    blob = w1._b64(w1.workspace.saveState())
+    w1.close()
+    data = json.loads(open(p.working_path, encoding="utf-8").read())
+    data["dock"]["workspace"] = blob                  # 1.4.2's own write of working.json
+    with open(p.working_path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    w2 = _restart(qapp, make_window, app_dir)
+    shown = w2._arranger.tree()["areas"]["top"]["node"]["sizes"]
+    assert abs(shown[0] - 0.6) < 0.01, shown
+    w2.close()
+    rec = json.loads((app_dir / "arrangements" / f"{p.id}.json").read_text("utf-8"))
+    assert abs(rec["unbound"]["local"]["areas"]["top"]["node"]["sizes"][0] - 0.6) < 0.01
+
+
+def test_a_damaged_store_is_kept_aside_and_the_session_still_restores(
+        qapp, make_window, tmp_path):
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w)
+    rects = _rects(w)
+    pid = w._project_mgr.active.id
+    w.close()
+    store = app_dir / "arrangements" / f"{pid}.json"
+    store.write_text("{ damaged", encoding="utf-8")
+    w2 = _restart(qapp, make_window, app_dir)
+    got = _rects(w2)
+    assert all(abs(u - v) <= 1 for k in rects for u, v in zip(got[k], rects[k], strict=True))
+    assert any(n.startswith(f"{pid}.json.corrupt-") for n in os.listdir(store.parent))
+
+
+def test_a_fresh_open_keeps_a_group_split_and_places_the_rest_side_by_side(
+        qapp, make_window, tmp_path):
+    """A project opened with no session of its own (a fresh clone, a first switch):
+    its panels come side by side, as in 1.4.2 (the file's arrangement is PR 14b's),
+    but a group box's inner arrangement is decoded from the layout and applied with
+    the group at its final size — 1.4.2 applied it at 100x30 and a 25/75 split came
+    back even (bug a)."""
+    w = _start(qapp, make_window, (780, 740), side=False)
+    ids, intent = _build(qapp, w)
+    gid = ids["Turbo"]
+    other = w._project_mgr.track(str(tmp_path / "Other"), "Other")
+    w._write_session(other.layout_path("Bench"))
+    w._switch_project(other.id)
+    _pump(qapp, 300)
+    tree = w._arranger.tree()
+    top = [pid for pid, kind, group in w._arranger.panel_rows() if not group]
+    assert A.leaves(tree["areas"]["top"]["node"]) == top
+    assert A.diff({"areas": intent["groups"][gid]["areas"]},
+                  {"areas": tree["groups"][gid]["areas"]}) == []
+    errs = [e for e in _split_errors(w, tree) if e[0].startswith(gid)]
+    assert errs and _off(errs) == [], errs
+
+
+def test_a_fresh_start_still_slims_the_bottom_strip(qapp, make_window, tmp_path):
+    """No window state to restore (no working.json): the Player/Log strip starts at
+    the Log's modest height, as before."""
+    w = make_window(app_dir=tmp_path / "fresh")
+    if getattr(w, "player_dock", None) is None:
+        pytest.skip("no Player dock (durable store unavailable)")
+    w.show()
+    _pump(qapp, 300)
+    assert w.player_dock.height() <= w.log_panel.sizeHint().height() + 40
+
+
+def _golden_cases():
+    path = os.path.join(os.path.dirname(__file__), "data", "arrangement_golden.json")
+    with open(path, encoding="utf-8") as fh:
+        return {n: c for n, c in json.load(fh)["cases"].items() if "expect" in c}
+
+
+@pytest.mark.parametrize("name", sorted(_golden_cases()))
+def test_the_decoder_equals_qts_own_restore_of_each_golden_blob(qapp, name):
+    """Qt restores each golden blob (1.4.2 files and generated ones) into a real
+    WorkspaceArea of the size it was saved at; what Qt lays out is the decoded tree,
+    to the pixel, the group's inner area included."""
+    import base64
+    import struct
+    from qtpy.QtCore import QByteArray
+    from ferrodac.core.engine import Engine
+    from ferrodac.core.manager import DeviceManager
+    from ferrodac.ui import arrangement as UA
+    from ferrodac.ui.workspace import Dashboard, WorkspaceArea
+    case = _golden_cases()[name]
+    blob = case["session"]["dock"]["workspace"]
+    raw = base64.b64decode(blob)
+    count = struct.unpack(">i", raw[9:13])[0]
+    size = struct.unpack(">ii", raw[17:25]) if count == 1 else (1000, 700)
+    engine = Engine()
+    area = WorkspaceArea()
+    area.resize(*size)
+    area.show()
+    _pump(qapp, 30)
+    dash = Dashboard(area, engine, DeviceManager([], engine=engine, registry=None))
+    try:
+        dash.import_layout(json.loads(json.dumps(case["session"]["layout"])))
+        assert area.restoreState(QByteArray.fromBase64(blob.encode("ascii")))
+        _pump(qapp, 150)                               # the group blobs follow (bug a)
+        want = case["expect"]
+        assert area.size().toTuple() == tuple(size)
+        for sid, scope_area in [("", area)] + [
+                (p.panel_id, p.area) for p in dash.panels() if p.kind == "group"]:
+            scope = want if not sid else want["groups"][sid]
+            rects = UA.node_rects(scope_area, scope)
+
+            def walk(node, rects=rects, sid=sid):
+                if "split" not in node:
+                    return
+                ext = [rects[id(c)].width() if node["split"] == "h" else rects[id(c)].height()
+                       for c in node["items"]]
+                for e, s in zip(ext, node["sizes"], strict=True):
+                    assert abs(e - s * sum(ext)) <= 1.0, (name, sid, ext, node["sizes"])
+                for c in node["items"]:
+                    walk(c)
+            for a in scope["areas"].values():
+                walk(a["node"])
+            measured = UA.capture(scope_area)              # Qt's state read back
+            assert A.diff({"areas": scope["areas"]}, measured, 0.05) == [], (name, sid)
+    finally:
+        area.close()
