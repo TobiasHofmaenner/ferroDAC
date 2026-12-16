@@ -108,6 +108,14 @@ def _arrange(bench, group=True):
         bench.drag(panel="chart-5", dx=90, group="group-4")
 
 
+def _sync(bench):
+    """One git sync of the shared project, which must succeed (a failed one backs
+    off for five minutes, and the repository would silently fall behind)."""
+    res = bench.call("sync")
+    assert res["started"] and not res["error"], (bench.name, res)
+    return res
+
+
 def _file(bench, name):
     return bench.py(f"import json\nresult = json.load(open(w._project_mgr.get(PID)"
                     f".layout_path({name!r}), encoding='utf-8'))")
@@ -197,12 +205,12 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
         a, st = _start(world, "A", "1.4.2")          # "Main" its own way, quit
         _arrange(a)
         a.autosave()
-        a.sync()
+        _sync(a)
         shown_142 = fleet.shown(a.state())
         a.quit()
     b, _ = _start(world, "B", "1.4.2")
     b.autosave()
-    b.sync()
+    _sync(b)
     a, st = _start(world, "A", fleet.CURRENT)
     if upgraded:                                     # the upgrade changes nothing on
         assert fleet.max_points(fleet.shown(st), shown_142) <= 1.0   # screen (G6),
@@ -210,20 +218,20 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
         assert rec.get("local") is None and rec["from"] == "blob"    # shared one
         assert not [m for m in st["messages"] if "with the arrangement" in m]
     a.deliver()
-    a.sync()
+    _sync(a)
     st = a.reopen()
     name = "Main"
     if keyed:
         _arrange(a, group=not upgraded)
         name = "Bake-out"
         st = a.add_layout(name=name)
-        a.sync()
+        _sync(a)
         key = _key_of(_file(a, name))
         assert key is not None and key["shared_by"] == "bench-A"
         b.deliver()
         b.open_layout(name=name)                    # B opens the new layout
         b.autosave()
-        b.sync()
+        _sync(b)
     elif not upgraded:
         _arrange(a)                                  # A's own arrangement (local)
         st = a.state()
@@ -238,7 +246,7 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
         sent = {n: len(world.hub.published(n)) for n in ("A", "B")}
         # -- B (1.4.2): takes A's changes in, reopens, writes its own arrangement
         b.deliver()
-        b.sync()
+        _sync(b)
         b, st_b = _restart(world, b) if i % 3 == 0 else (b, b.reopen())
         assert st_b["layout"] == name, (i, st_b["layout"])
         assert fleet.titles(st_b) == titles, (i, fleet.titles(st_b), titles)
@@ -256,19 +264,19 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
             copies["B"].wrote_content(titles)
             if i == 5:
                 b.online()                           # the edit goes up at reconnect
-        b.sync()
+        _sync(b)
         if i in (3, 8):                              # a 1.4.2 bench opens it fresh
             fresh += 1
             f, st_f = _start(world, f"F{fresh}", "1.4.2")
             assert not st_f["kept_aside"] and not _notices(st_f), st_f["messages"]
             assert fleet.titles(st_f) == titles, i
             f.autosave()
-            f.sync()
+            _sync(f)
             f.quit()
 
         # -- A (1.4.3): takes it all in, reopens, edits content
         a.deliver()
-        a.sync()
+        _sync(a)
         a, st = _restart(world, a) if i % 3 == 1 else (a, a.reopen())
         assert st["layout"] == name, (i, st["layout"])
         assert _same(_intent(st), intent0, tol=0.01), (i, _intent(st), intent0)
@@ -286,7 +294,7 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
         copies["A"].wrote_content(titles)
         if i == 7:
             a.online()                               # the edit goes up at reconnect
-        a.sync()
+        _sync(a)
         on_disk = _file(a, name)
         rec = world.record_layout(name)
         if keyed:
@@ -303,7 +311,7 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
         assert len(world.hub.published("B")) - sent["B"] == (1 if b_edits else 0), i
 
     b.deliver()
-    b.sync()
+    _sync(b)
     st_b = b.reopen()
     assert fleet.titles(st_b) == titles
     st = a.reopen()
@@ -318,7 +326,7 @@ def _keyed_layout(world, bench_name="A", name="Bake-out"):
     a, st = _start(world, bench_name, fleet.CURRENT)
     _arrange(a)
     st = a.add_layout(name=name)
-    a.sync()
+    _sync(a)
     key = _key_of(_file(a, name))
     assert key is not None
     return a, st, key
@@ -342,10 +350,10 @@ def test_an_older_bench_opening_the_layout_fresh_costs_the_143_bench_nothing(
     st_f = f.switch()                                # a fresh open: the first layout
     assert st_f["layout"] == "Bake-out" and not st_f["kept_aside"]
     f.autosave()
-    f.sync()
+    _sync(f)
     assert _key_of(world.remote_layout("Bake-out")) is None      # bug b, pushed
     a.deliver()
-    a.sync()
+    _sync(a)
     assert _key_of(_file(a, "Bake-out")) is None
     for st in (a.reopen(), _restart(world, a)[1]):
         a = world.benches[-1] if a.proc.poll() is not None else a
@@ -356,7 +364,7 @@ def test_an_older_bench_opening_the_layout_fresh_costs_the_143_bench_nothing(
     a = [b for b in world.benches if b.name == "A"][0]
     a.rename(panel="chart-3", title="Flow (l/min)")
     a.autosave()
-    a.sync()
+    _sync(a)
     assert _key_of(_file(a, "Bake-out")) == key
     assert _key_of(world.record_layout("Bake-out")) == key
     assert _key_of(world.remote_layout("Bake-out")) == key
@@ -410,13 +418,13 @@ def test_a_140_bench_publishing_at_every_autosave_costs_the_143_bench_nothing(
     before = len(world.hub.published("B"))
     for i in range(4):
         b.deliver()
-        b.sync()
+        _sync(b)
         b.open_layout(name="Bake-out")               # the latest content
         b.autosave()                                 # 1.4.0: a publish, every time
-        b.sync()
+        _sync(b)
         assert _key_of(world.record_layout("Bake-out")) is None
         a.deliver()
-        a.sync()
+        _sync(a)
         st = a.reopen()
         assert not st["kept_aside"] and not _notices(st), (i, st["messages"])
         assert _same(_intent(st), intent0, tol=0.01), i
@@ -424,7 +432,7 @@ def test_a_140_bench_publishing_at_every_autosave_costs_the_143_bench_nothing(
         titles["chart-3"] = f"Flow {i}"
         a.rename(panel="chart-3", title=titles["chart-3"])
         a.autosave()
-        a.sync()
+        _sync(a)
         assert _key_of(world.record_layout("Bake-out")) == key, i
     assert len(world.hub.published("B")) - before >= 4   # it is 1.4.0's behaviour
     mine = dict(titles)
@@ -514,40 +522,40 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     assert key_c["shared_by"] == "bench-C"
     assert A.parse_stamp(key_c["shared_at"]) > A.parse_stamp(key_a["shared_at"])
     assert A.diff(_key_tree(key_a), _key_tree(key_c))
-    c.sync()
+    _sync(c)
     b, _ = _start(world, "B", "1.4.2", open_project=False)
     b.deliver()
     b.switch()
     b.open_layout(name="Bake-out")
     b.rename(panel="numeric-6", title="Current (A)")
     b.autosave()                                     # published without a key
-    b.sync()
+    _sync(b)
     assert _key_of(world.record_layout("Bake-out")) is None
     a.deliver()
-    a.sync()
+    _sync(a)
     a.reopen()
     a.rename(panel="chart-3", title="Flow (A)")
     a.autosave()                                     # restores what A knows: A's
-    a.sync()
+    _sync(a)
     wrote.append(fleet.titles(a.state()))
     assert _key_of(world.record_layout("Bake-out")) == key_a
     c.deliver()
-    c.sync()
+    _sync(c)
     st_c = c.reopen()
     assert _same(_intent(st_c), _key_tree(key_c), tol=0.01)  # the later one stays
     c.rename(panel="chart-2", title="Temperature (C)")
     c.autosave()
-    c.sync()
+    _sync(c)
     wrote.append(fleet.titles(c.state()))
     assert _key_of(world.record_layout("Bake-out")) == key_c
     a.deliver()
-    a.sync()
+    _sync(a)
     st_a = a.reopen()
     assert _same(_intent(st_a), _key_tree(key_c), tol=0.01)
     assert any("bench-C" in m and "with the arrangement" in m for m in st_a["messages"])
     a.rename(panel="chart-3", title="Flow (A again)")
     a.autosave()
-    a.sync()
+    _sync(a)
     assert _key_of(world.record_layout("Bake-out")) == key_c
     assert _key_of(world.remote_layout("Bake-out")) == key_c
     for path in _kept_aside(world):                 # 1.4.2's content rule only: what

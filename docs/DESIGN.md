@@ -3107,6 +3107,16 @@ where it differs from §8.5.11, and why:
   the real `ProjectSyncService` of each version syncs (`allow_local`, cooldowns
   zeroed). The deployed hub's gRPC service is not in the loop: the record rules are
   the ones the suite already models.
+- **Deliveries and syncs.** A bench takes the hub's records one at a time, each
+  once the git sync the one before started has finished, and every explicit sync
+  must succeed. In one of about thirty alternation runs, with records applied 50 ms
+  apart, a sync of the 1.4.3 bench failed with "Not synced: the merge did not
+  complete (fatal: stash failed). Nothing was changed." and then backed off for five
+  minutes, so the repository lagged behind the record (nothing was lost: the record
+  and the bench's file had the change). The likely cause is a record's files
+  written into the folder while the sync merged; a deliberate burst of two records
+  did not reproduce it in eight tries on 1.4.2 and 1.4.3. It is not 1.4.3's (the
+  record apply and the sync are 1.4.2's) and is left open.
 - **Reading a bench.** `state` returns Qt's own `saveState()` of the workspace and
   the exported layout (with each group's blob); `shown()` decodes them with this
   checkout's decoder into a fitted tree, so every version is read the same way. It
@@ -3123,8 +3133,9 @@ where it differs from §8.5.11, and why:
     round: the 1.4.3 bench's intent and what Qt shows never move; with a key, its
     content write puts the key back into the file, the record and the repository
     with blobs that hold it, and without one it never writes a key; content arrives
-    on both sides; no arrangement news line; and the upgrade itself changes nothing
-    on screen (G6).
+    on both sides; each bench publishes once per content edit and never otherwise
+    (the restore rides on that publish); no arrangement news line; and the upgrade
+    itself changes nothing on screen (G6).
   - A 1.4.0, 1.4.1 and 1.4.2 bench opening the layout fresh (bug b, pushed by git)
     costs the 1.4.3 bench nothing at a reopen and a restart, and its next content
     write restores the key (the data-safety review's probe inverted).

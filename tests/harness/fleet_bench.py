@@ -282,12 +282,17 @@ class Bench:
         return self.op_reconnect()
 
     def op_deliver(self):
-        """Every record the hub took since this bench's last delivery, in order."""
+        """Every record the hub took since this bench's last delivery, in order,
+        each once the git sync the one before started has finished. (Applied while
+        that sync merges, a record's files make git's ``stash create`` fail: the
+        sync gives up, "Nothing was changed", and backs off for five minutes. That
+        is the app's behaviour in 1.4.2 and 1.4.3 alike, seen in a round of the
+        alternation; the harness keeps its rounds deterministic.)"""
         n = 0
         for rec in self.hub.pop(self.name):
             self.w.hub._on_project_gui(json.loads(json.dumps(rec)))
             n += 1
-            _settle(self.app, 0.05)
+            self.settle(0.05)
         self.settle(0.2)
         return n
 
