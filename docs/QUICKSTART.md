@@ -142,30 +142,42 @@ names what was exported.
 right now, recording or not.
 
 **Is all the data in?** While the charts show a past window (not live, not
-playing), the lower-right corner of each chart says how far it is:
+playing), a small badge under each chart's time axis, at the right, says how far
+it is:
 
-- **✓**: everything the hub and this PC hold for the time the chart shows is
-  drawn. The chart has compared its curves with the list of stretches the hub
-  and the local store hold data for; a stretch where nothing was recorded does
-  not count as missing.
+- **✓ Complete**: everything the hub and this PC hold for the time the chart
+  shows is drawn. The chart has compared its curves with the list of stretches
+  the hub and the local store hold data for, asked after it read them; a stretch
+  where nothing was recorded does not count as missing.
 - **Loading 73 %**: data is still on its way; the number is the share of the
   time shown (where data exists) that is drawn so far.
-- **⚠ Incomplete — retry**: the hub did not answer, even after a few tries, so
-  part of the data is not drawn (the hatched stretch, and the line at the
-  chart's lower left names the curves). Click it when the hub is back to read
-  the missing data again; hover it to see which curves and times are missing.
+- **⚠ Incomplete — retry**: part of the data is not drawn, or could not be
+  checked: the hub did not answer, even after a few tries (the hatched stretch,
+  and the line at the chart's lower left names the curves). Click the badge when
+  the hub is back to read the missing data again; hover it to see which curves
+  and times. If the hub only failed to say which data it holds, the chart checks
+  again by itself and turns *Complete* once the hub answers. On a PC that records
+  its own data, its charts also say *Incomplete* while the hub cannot be reached:
+  only this PC's data could be checked, and the hub may hold more.
+
+Curves computed by a processor are not counted; the badge's tooltip names them.
 
 The status bar sums this up for all charts: *All chart data loaded*, *Loading
-chart data 73 %*, or *2 charts incomplete — click to retry*. It is hidden while
-the charts are live, where there is nothing to load. If the hub receives data
-later (a bench still uploading), the chart notices within a few seconds, goes
+chart data 73 %*, or *2 charts incomplete — click to retry* (one click reads every
+incomplete chart again). It is hidden while the charts are live, where there is
+nothing to load. If the hub receives data later (a bench still uploading, or
+catching up after an outage), the chart notices within about ten seconds, goes
 back to *Loading* and draws it.
 
 An export never comes out quietly incomplete: when the hub does not deliver data
 it holds for the export's time window, the CSV export stops before it writes
-`data.csv` and the manifest, and the recording plot export writes no plot. Both
-say which channel and which time span could not be read. Try again when the hub
-answers.
+`data.csv` and the manifest (and removes what it had written), and the recording
+plot export writes no plot. Both say which channel and which time span could not
+be read. While the hub cannot be reached, an export that includes channels only
+the hub holds (a colleague's) stops: File ▸ Export and a recording card's ⬇ CSV
+show the reason in a box, and the automatic export when you stop a recording marks
+the recording's card "export failed" — the data stays in the store, so export it
+again with ⬇ CSV once the hub answers.
 
 **Too many tags on the charts?** The **Events** dock (next to Sources) is the
 place to thin them out. The eye on a card hides that one tag from the list and
