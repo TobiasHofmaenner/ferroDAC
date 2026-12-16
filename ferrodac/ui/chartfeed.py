@@ -73,7 +73,8 @@ first step), a success clearing the mark. One retry read is in flight per feed (
 hung hub keeps at most one read worker on retries). A prefetch fill is not
 navigation: `refresh(filled)` re-requests a base only where the fill can change it
 (never drawn, failed, drawn empty with its source filled, or drawn with filled data
-it does not show — _base_stale) and leaves the other curves alone. Each slot's
+it does not show — _base_stale) and leaves the other curves alone; filled data a
+detail piece does not show is read by the detail again as well (_late_detail). Each slot's
 request in flight (less what it already served) and the spans a failed
 read did not serve reach the panel as its loading band (ChartPanel.set_pending):
 "loading", then "failed" once the retries ran out, only where nothing is drawn. Only
@@ -1180,9 +1181,13 @@ class ChartFeed:
         can change (_base_stale): one never drawn in this generation (a hub-only key
         the last navigation could not see) or whose base read failed (the hub may
         answer again); one drawn empty, when the fill brought its source data in its
-        base span; one drawn, when the fill brought its source data there that the
-        curve draws nothing near (data the hub received after the base read: a window
-        ending near now, an hour an acquisition PC is still uploading). ``filled`` is
+        base span; one drawn, when the fill brought its source data there in a stretch
+        the curve draws nothing in (_late_holes: data the hub received after the base
+        read — a window ending near now, an hour an acquisition PC is still uploading,
+        the minute a backlog re-uploads inside a gap the base drew). Such a hole inside
+        a detail piece leaves the piece, and the detail is read again (_late_detail):
+        a base result keeps every detail piece (I-12) and a gesture inside the last
+        detail asks nothing, so the late data was never drawn there. ``filled`` is
         where the fills brought data, {source: [(a, b), ...]}
         (PlaybackPrefetcher.take_filled); None (not known) re-requests every curve
         whose base is not complete. A curve whose base read is in flight when its
@@ -1214,7 +1219,10 @@ class ChartFeed:
                 a, b, mp = self._base_spec(panel, tc, owned)
                 todo = []
                 for k in keys:
-                    if not self._base_stale(panel, k, filled, a, b, mp):
+                    holes = self._late_holes(panel, k, filled, a, b, mp)
+                    if holes:
+                        self._late_detail(panel, k, holes)
+                    if not self._base_stale(panel, k, filled, a, b, holes):
                         continue
                     if self._idle((pid, k, _BASE)):
                         todo.append(k)
@@ -1235,16 +1243,13 @@ class ChartFeed:
             except Exception:                        # noqa: BLE001 — never break a fill
                 log.debug("chart refresh failed", exc_info=True)
 
-    def _base_stale(self, panel, key, filled, a, b, mp) -> bool:
+    def _base_stale(self, panel, key, filled, a, b, holes) -> bool:
         """refresh(): may the fill have changed what `key`'s base draws over its base
-        span [a, b] (read at `mp` points)? Never drawn or failed: yes. Drawn empty: if
-        the fill brought its source data in [a, b] (always while `filled` is None).
-        Drawn: if a filled stretch of its source data in [a, b] has an end the curve
-        has no sample near (within four of the base's points, ~2 px: a base bucket
-        holds its samples' extremes; never while `filled` is None) — the late data
-        after a drawn right edge, or inside a gap the base drew. A fill the curve
-        already draws (the backfill of a window the base read from the hub) is no
-        reason to read it again."""
+        span [a, b]? Never drawn or failed: yes. Drawn empty: if the fill brought its
+        source data in [a, b] (always while `filled` is None). Drawn: if the fill
+        brought data in a stretch the curve draws nothing in (`holes`, _late_holes;
+        never while `filled` is None). A fill the curve already draws (the backfill of
+        a window the base read from the hub) is no reason to read it again."""
         pid = id(panel)
         tag = (pid, key, _BASE)
         if (pid, key) not in self._base_ok:
@@ -1252,18 +1257,47 @@ class ChartFeed:
                 return True                          # failed, or never drawn
             return filled is None or any(fb >= a and fa <= b
                                          for fa, fb in filled.get(key, ()))
-        if filled is None:
-            return False
-        has = getattr(panel, "has_samples", None)
-        if has is None:
-            return False
+        return bool(holes)
+
+    @staticmethod
+    def _late_holes(panel, key, filled, a, b, mp) -> list:
+        """Where the fill brought `key`'s source data in [a, b] (the base span, read at
+        `mp` points) that the curve does not draw: the stretches of each filled
+        stretch, and of four base points (~2 px) round its ends, wider than eight of
+        the base's points with no drawn sample (ChartPanel.gaps; a base bucket holds
+        its samples' extremes) — the late data after a drawn right edge, or inside a
+        gap the base or a detail drew before the hub had it. None while `filled` is
+        None. A real gap inside a filled stretch is one too: its re-read draws nothing
+        there and costs one read for that fill."""
+        gaps = getattr(panel, "gaps", None)
+        if gaps is None or not filled:
+            return []
         tol = 4.0 * (b - a) / max(1, int(mp))
+        out = []
         for fa, fb in filled.get(key, ()):
             lo, hi = max(float(fa), a), min(float(fb), b)
-            if hi >= lo and not (has(key, lo - tol, lo + tol)
-                                 and has(key, hi - tol, hi + tol)):
-                return True                          # data the curve does not draw
-        return False
+            if hi >= lo:
+                out += gaps(key, lo - tol, hi + tol, 2.0 * tol)
+        return out
+
+    def _late_detail(self, panel, key, holes) -> None:
+        """refresh(): a fill brought data inside a detail piece drawn in this
+        generation, in `holes` the curve draws nothing in. A base result keeps every
+        detail piece (I-12), a detail keeps a finer one, and a gesture inside the last
+        detail asks nothing (_detail_covers): that data was never drawn, and once its
+        coverage closed the gap the line was drawn straight across it. The holes leave
+        the pieces (the base re-read draws them; around them the pieces keep what they
+        drew: a real gap draws nothing either way), and the detail is read again from
+        the wanted view — after its read in flight, if any (I-13 (1))."""
+        pk = (id(panel), key)
+        pieces = self._detail_span.get(pk)
+        if not pieces or not any(hb > pa and ha < pb for ha, hb in holes
+                                 for pa, pb, _r in pieces):
+            return
+        self._detail_span[pk] = [(lo, hi, r) for pa, pb, r in pieces
+                                 for lo, hi in _minus((pa, pb), holes)]
+        self._detail_req.pop(id(panel), None)        # a nudge asks again
+        self._reissue(panel, key, _DETAIL)
 
     # -- zoom re-query (Fix B) ---------------------------------------------------
     def on_chart_zoom(self, panel, t0, t1, linked: bool = True) -> None:

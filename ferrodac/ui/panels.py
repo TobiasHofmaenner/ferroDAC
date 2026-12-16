@@ -1709,15 +1709,17 @@ class ChartPanel(Panel):
         stored one for the parked window draw."""
         return list(self._curves)
 
-    def has_samples(self, key, a, b) -> bool:
-        """Whether the curve buffers a sample in [a, b] — ChartFeed.refresh asks it
-        whether a prefetch fill brought data the curve does not draw."""
+    def gaps(self, key, a, b, wider) -> list:
+        """The stretches of [a, b] wider than ``wider`` in which the curve buffers no
+        sample, [(lo, hi), ...] (``a`` and ``b`` count as samples) — ChartFeed.refresh
+        asks it where a prefetch fill brought data the curve does not draw."""
         buf = self._buf.get(key)
-        if buf is None or not len(buf):
-            return False
-        x = buf.x
-        i = int(np.searchsorted(x, a, side="left"))
-        return i < len(buf) and bool(x[i] <= b)
+        x = buf.x if buf is not None and len(buf) else np.empty(0)
+        i0 = int(np.searchsorted(x, a, side="right"))
+        i1 = int(np.searchsorted(x, b, side="left"))
+        pts = np.concatenate(([float(a)], np.asarray(x[i0:i1], dtype="f8"), [float(b)]))
+        return [(float(pts[i]), float(pts[i + 1]))
+                for i in np.flatnonzero(np.diff(pts) > wider)]
 
     def set_query_owned(self, keys) -> None:
         """Assign which curves the window QUERY owns — called ONLY by ChartFeed.reconcile

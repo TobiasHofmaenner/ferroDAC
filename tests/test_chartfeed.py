@@ -1456,6 +1456,122 @@ def test_data_the_hub_receives_after_the_base_read_is_drawn_on_the_next_fill(qap
     assert len(reads.pending) == n + 2
 
 
+def _late_rig(spans, rate=100.0, window=(50, 150)):
+    """A REAL ChartPanel over a store (the hub's copy) holding dev/a (y = 1) at `rate`
+    Hz over `spans` [(a, b), ...] (seconds after BASE), parked on `window` with the
+    window draw landed; hand-fired reads. upload(a, b) appends the late data."""
+    from ferrodac.ui.panels import ChartPanel
+    st = ZarrStore(os.path.join(tempfile.mkdtemp(), "s"))
+    st.add_source("dev/a", name="dev/a")
+    epochs = iter(range(100))
+
+    def upload(a, b):
+        t = BASE + np.arange(a, b, 1.0 / rate)
+        st.append("dev/a", t, np.ones_like(t), epoch=f"e{next(epochs)}")
+        st.finalize_rollups("dev/a")
+        return {"dev/a": [(float(t[0]), float(t[-1]))]}     # what the fill reports
+    for a, b in spans:
+        upload(a, b)
+    tc = TimeContext(width=100.0, now_fn=lambda: BASE + 300)
+    panel = ChartPanel()
+    panel.resize(900, 300)
+    panel.add_source("dev/a", types.SimpleNamespace(unit="", name="a", label="a"))
+    panel.apply_config({"logy": False})
+    reads = _FakeReads()
+    resolver = Resolver([st])
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: resolver,
+                   reads=lambda: reads, time_context=lambda: tc,
+                   replay=lambda: _FakeReplay())
+    tc.park_window(BASE + window[0], BASE + window[1])
+    panel.clear_history()
+    cf.reconcile(force=True)
+    _deliver_all(reads, resolver)
+    return panel, reads, resolver, cf, upload
+
+
+def _zoom(cf, panel, reads, resolver, lo, hi):
+    """A settled gesture onto [lo, hi], its reads served; returns their slot names."""
+    n = len(reads.pending)
+    cf.on_chart_zoom(panel, BASE + lo, BASE + hi)
+    _deliver_all(reads, resolver, since=n)
+    return [k[0] for k in reads.keys[n:]]
+
+
+def _widest_step(panel, key, a, b):
+    x = np.asarray(panel._buf[key].x)
+    x = x[(x >= BASE + a) & (x <= BASE + b)]
+    return float(np.max(np.diff(x))) if x.size > 1 else float("inf")
+
+
+@pytest.mark.ui
+def test_late_data_inside_a_zoomed_view_is_drawn_on_the_fill(qapp):
+    """Gate blocker (late round): the hub holds data up to 100 s, the user zooms onto
+    [100, 110] (the detail reads [90, 120]: drawn up to 100 s) and the rest uploads
+    late. The fill re-read the base, but a base keeps every detail piece (I-12) and
+    the piece held samples, so the late data inside it was dropped; a nudge inside
+    the last detail asked nothing (_detail_covers). The view stayed empty past 100 s
+    until a large gesture, and once the coverage had the data the line was drawn
+    straight across it. The fill now reads the detail again and the view shows it."""
+    panel, reads, resolver, cf, upload = _late_rig([(0, 100)])
+    _zoom(cf, panel, reads, resolver, 100, 110)
+    assert _in(panel, "dev/a", 100.5, 110) == 0
+    filled = upload(100, 140)
+    n = len(reads.pending)
+    cf.refresh(filled)
+    assert "chart-zoom" in [k[0] for k in reads.keys[n:]]
+    _deliver_all(reads, resolver, since=n)
+    assert _in(panel, "dev/a", 100.5, 110) > 900            # the view's detail
+    assert _widest_step(panel, "dev/a", 99, 111) < 0.1     # no stretch bridged
+    for lo in (101, 103, 97):                               # nudges inside the detail
+        _zoom(cf, panel, reads, resolver, lo, lo + 10)
+        assert _in(panel, "dev/a", max(lo, 100.5), lo + 10) > 0
+    n = len(reads.pending)
+    cf.refresh(filled)                                      # drawn now: nothing to read
+    assert len(reads.pending) == n
+
+
+@pytest.mark.ui
+def test_late_data_inside_a_finer_detail_piece_is_drawn_on_the_fill(qapp):
+    """Gate blocker, the same with a zoom-out between: the user zoomed deep into the
+    upload edge (a fine detail piece [98.5, 101.5]), then out; the coarser detail
+    keeps the finer piece (I-12), so a re-read of the current view alone left the
+    late data out of it — a 1.5 s hole bridged in the view."""
+    panel, reads, resolver, cf, upload = _late_rig([(0, 100)])
+    _zoom(cf, panel, reads, resolver, 99.5, 100.5)
+    _zoom(cf, panel, reads, resolver, 90, 120)
+    filled = upload(100, 140)
+    n = len(reads.pending)
+    cf.refresh(filled)
+    _deliver_all(reads, resolver, since=n)
+    assert _in(panel, "dev/a", 100.1, 101.4) > 50
+    assert _widest_step(panel, "dev/a", 90, 120) < 0.1
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("zoomed", [False, True])
+def test_a_backlog_inside_a_gap_the_chart_drew_is_drawn_on_the_fill(qapp, zoomed):
+    """Gate should (late round): an acquisition PC re-uploads the minute it was
+    offline. The fill's stretch [40, 60] has drawn samples next to both its ends,
+    and refresh() looked only at the ends: "drawn", never read again (zoomed, a
+    nudge inside the detail asked nothing either). A stretch the curve draws nothing
+    in is late data wherever it lies in the fill. Drawn, the same fill reads nothing."""
+    panel, reads, resolver, cf, upload = _late_rig([(0, 40), (60, 300)], rate=10.0,
+                                                   window=(0, 100))
+    if zoomed:
+        _zoom(cf, panel, reads, resolver, 30, 70)
+    assert _in(panel, "dev/a", 40.5, 59.5) == 0
+    filled = upload(40, 60)
+    n = len(reads.pending)
+    cf.refresh(filled)
+    asked = [k[0] for k in reads.keys[n:]]
+    assert "chart-win" in asked and ("chart-zoom" in asked) == zoomed
+    _deliver_all(reads, resolver, since=n)
+    assert _in(panel, "dev/a", 40.5, 59.5) > 150
+    n = len(reads.pending)
+    cf.refresh(filled)
+    assert len(reads.pending) == n
+
+
 def test_refresh_draws_a_hub_key_the_navigation_could_not_see():
     """A chart parked before the hub tier was attached left a hub-only curve un-owned
     and undrawn; the old fill redraw (reconcile(force=True)) happened to draw it.

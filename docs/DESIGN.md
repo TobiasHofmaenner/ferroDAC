@@ -2702,8 +2702,12 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   of the slot is in flight. A prefetch fill is NOT navigation: `ChartFeed.
   refresh(filled)` re-requests a base, spliced, only for a curve never drawn or
   failed, drawn empty when a fill brought its source data in its base span, or
-  drawn when a fill brought its source data there that the curve draws nothing
-  near (data the hub received after the base read); `filled` is where the fills
+  drawn when a fill brought its source data there in a stretch the curve draws
+  nothing in (data the hub received after the base read: past the drawn edge, or a
+  backlog inside a gap the chart drew). Such a stretch inside a detail piece leaves
+  the piece, and the detail is read again: a base keeps every detail piece and a
+  gesture inside the last detail asks nothing, so that data was never drawn and,
+  once its coverage closed the gap, the line crossed it straight. `filled` is where the fills
   brought data (`PlaybackPrefetcher.take_filled`: the sample extents of the
   chunks fetched with data). A drawn curve the fill holds nothing new for is left
   alone, and a re-read over a span its slot already served is not banded.
