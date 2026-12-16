@@ -272,6 +272,11 @@ class MainWindow(QMainWindow):
             replay=lambda: self.replay,
             # a failed chart read is retried with backoff on the GUI thread (§22 I-14)
             later=lambda ms, fn: QTimer.singleShot(ms, fn),
+            # a route backfill's dtype evidence while the hub catalog is not in yet
+            # (the source port: the live descriptor / historic catalog), and where a
+            # source is routed (recheck_dtypes backfills only routes still in place)
+            port_dtype=lambda k: getattr(self.dashboard.source_port(k), "dtype", None),
+            routed=lambda k: self.dashboard.routed(k),
         )
 
         # the dashboard renders through the replay playback bus when available,
@@ -367,6 +372,9 @@ class MainWindow(QMainWindow):
         # A bound method (not a lambda) gives the queued call an explicit
         # GUI-thread receiver, so showMessage's QTimer is never started off-thread.
         self.hub.status.connect(self._on_hub_status, Qt.QueuedConnection)
+        # the hub catalog landed: a waterfall restored before it gets its history,
+        # and a Timeline track drawn as a line before it is redrawn as a spectrum
+        self.hub.catalog_changed.connect(self._on_hub_catalog)
         # an edit the hub did not keep (superseded / collided / refused): emitted on
         # the GUI thread by the hub controller, held longer than a status line
         self.hub.records_refused.connect(self._on_records_refused)
@@ -477,7 +485,11 @@ class MainWindow(QMainWindow):
                                           on_curate=self._curate_sources,
                                           on_lens=self._set_source_lens_all,
                                           on_config=self._open_source_config,
-                                          on_settings=self._open_source_settings)
+                                          on_settings=self._open_source_settings,
+                                          hub_waiting=self.hub.catalog_pending)
+        # the hub's channel list asked for, in, or failed: the empty Sources panel
+        # says it waits for the hub's list (a hung hub left it saying "No sources")
+        self.hub.catalog_state.connect(self.sources_panel.refresh)
         self.sources_dock = QDockWidget("Sources", self)
         self.sources_dock.setObjectName("SourcesDock")
         self.sources_dock.setWidget(self.sources_panel)
@@ -845,6 +857,10 @@ class MainWindow(QMainWindow):
             win.destroyed.connect(lambda: setattr(self, "_timeline_win", None))
             win.on_add_tag = self._add_tag_at          # right-click ▸ Add tag at …
             win.on_add_recording = self._add_recording_at   # … ▸ Add recording at …
+            # a track's dtype evidence while the hub has not named the source (the
+            # source port: the live descriptor, the historic catalog)
+            win.port_dtype = lambda k: getattr(self.dashboard.source_port(k),
+                                               "dtype", None)
             self._timeline_win = win
         # scrub-to-preview backfill: a hub-only instant pulls its segment (§9.3 ph3)
         self._timeline_win.set_video_backfill(self.hub.video_backfill)
@@ -1244,6 +1260,16 @@ class MainWindow(QMainWindow):
     def _on_hub_status(self, msg: str) -> None:
         self.statusBar().showMessage(msg, 6000)
 
+    def _on_hub_catalog(self) -> None:
+        """The hub's source catalog landed (GUI thread): the routes and Timeline
+        tracks set up while it had not named a source's dtype are redone where it
+        names a spectrum (DESIGN §22.4)."""
+        if self.chart_feed is not None:
+            self.chart_feed.recheck_dtypes()
+        tl = getattr(self, "_timeline_win", None)
+        if tl is not None:
+            tl.recheck_dtypes()
+
     def _on_records_refused(self, msg: str) -> None:
         """An edit of ours the hub did not keep — say it where it is seen (the
         details are WARNINGs in the Log). The status line is soon replaced (e.g.
@@ -1325,14 +1351,21 @@ class MainWindow(QMainWindow):
             return pf.pin_sync(t0, t1, progress=ctx.progress,
                                should_stop=lambda: ctx.cancelled)
 
+        def pinned(n):
+            left = list(pf.pin_skipped)             # the hub had not named their dtype
+            msg = f"📌 Pinned {n} source(s) to the local store"
+            if left:
+                msg += (f"; {len(left)} not pinned: the hub has not listed "
+                        f"{'it' if len(left) == 1 else 'them'} yet, pin again later")
+            self.statusBar().showMessage(msg, 10000 if left else 6000)
+
         self._tasks.run(
             work, title="Pinning window to local store", cancellable=True,
             why=f"Promoting the hub's data over this window into the durable store "
                 f"({time.strftime('%H:%M', time.localtime(t0))}–"
                 f"{time.strftime('%H:%M', time.localtime(t1))})",
             exclusive="pin-window", on_busy="reject",
-            on_done=lambda n: self.statusBar().showMessage(
-                f"📌 Pinned {n} source(s) to the local store", 6000),
+            on_done=pinned,
             on_error=lambda m: self.statusBar().showMessage(
                 f"Pin failed: {m}", 8000))
 
@@ -5246,7 +5279,24 @@ class MainWindow(QMainWindow):
         if p is None:
             self.statusBar().showMessage("No active project.", 5000)
             return
-        dlg = BackupFolderDialog(client, p.id, p.name, self)
+        reads = getattr(self, "reads", None)
+        n = [0]
+
+        def run(fn, on_done, on_error, write=False):
+            # the Backup service's calls never run on this thread: a hung hub froze
+            # the window for each 10 s deadline (§21.4). Listing rides the read pool;
+            # setting the folder (a write the dialog waits for, not cancellable) is
+            # a task: it starts at once, not behind chart reads queued on a hung hub
+            if write or reads is None:                # (no read pool: the store did
+                self._tasks.run(lambda _ctx: fn(),   # not open)
+                                title=("Setting the hub backup folder" if write else
+                                       "Asking the hub for its backup folders"),
+                                on_done=on_done, on_error=on_error)
+                return
+            n[0] += 1                                 # every call its own key: none
+            reads.call(fn, key=("hub-backup", n[0]),       # supersedes another
+                       on_result=on_done, on_error=on_error)
+        dlg = BackupFolderDialog(client, p.id, p.name, self, run=run)
         if dlg.exec():
             self.statusBar().showMessage(dlg.result_detail or "Backup folder set.", 7000)
 

@@ -489,6 +489,16 @@ class Resolver:
                 return dt
         return "scalar"
 
+    def dtype_pending(self, series) -> bool:
+        """True while a tier may still name the source's dtype (the hub tier
+        before its catalog lists or settles the key): a "scalar" from
+        source_dtype is then a placeholder, not an answer. Cache only."""
+        for tier in list(self.tiers):
+            f = getattr(tier, "dtype_pending", None)
+            if f is not None and f(series):
+                return True
+        return False
+
     def _partition(self, series, t0, t1, local_only: bool = False,
                    strict: bool = False, problems: list = None, known: bool = False):
         """Tile [t0,t1] into (a, b, tier|None) segments — nearest covering tier
