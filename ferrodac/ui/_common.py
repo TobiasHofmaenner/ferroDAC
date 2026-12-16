@@ -34,9 +34,10 @@ FLAG_COLOR = "#f0b429"
 # The colour per channel key, so a card, a chart curve and an LCD all match. The
 # open project's colours (source_colors.json, core.channelcolors) come first: the
 # same on every bench of the project and across restarts. A channel the project
-# has no colour for gets one here, the first time this process meets it: the
-# palette colour the fewest keys use (palette order breaks ties), so with no project
-# colours this is the plain round robin every version up to 1.4.2 used.
+# has no colour for gets one here, the first time this process meets it: a palette
+# colour no project colour uses, the one the fewest keys use (palette order breaks
+# ties), so with no project colours this is the plain round robin every version up
+# to 1.4.2 used.
 _COLOR_MAP: dict[str, str] = {}          # this process's colours, first met first
 _PROJECT_COLORS: dict[str, str] = {}     # the open project's (set_project_colors)
 
@@ -51,11 +52,16 @@ def color_for(key: str) -> str:
     return color
 
 
-def _next_color() -> str:
+def _next_color(avoid=()) -> str:
+    """The palette colour to give a channel next: of the colours no project colour
+    (nor any of ``avoid``) uses, the one the fewest keys use, palette order breaking
+    ties; the least used of all when every palette colour is taken that way."""
     used: dict[str, int] = {}
     for c in {**_COLOR_MAP, **_PROJECT_COLORS}.values():
         used[c] = used.get(c, 0) + 1
-    return min(CHANNEL_COLORS, key=lambda c: (used.get(c, 0), CHANNEL_COLORS.index(c)))
+    taken = set(_PROJECT_COLORS.values()) | set(avoid)
+    free = [c for c in CHANNEL_COLORS if c not in taken] or CHANNEL_COLORS
+    return min(free, key=lambda c: (used.get(c, 0), CHANNEL_COLORS.index(c)))
 
 
 def project_colors() -> dict:
@@ -65,16 +71,40 @@ def project_colors() -> dict:
 
 def set_project_colors(colors) -> list:
     """Install the open project's channel colours (key -> ``#rrggbb``), replacing
-    the set in force. Returns the keys whose colour changed (their displays are to
-    be recoloured); a key that loses its project colour goes back to the colour
-    this process gave it."""
+    the set in force. A channel the project has no colour for keeps the colour this
+    process gave it, unless a project colour now uses that one: then it gets another
+    (``_next_color``), so a colleague's colours arriving never leave two channels in
+    one colour while the palette has a free one. Returns the keys whose colour
+    changed (their displays are to be recoloured)."""
     new = {str(k): str(v) for k, v in dict(colors or {}).items() if v}
-    old = dict(_PROJECT_COLORS)
-    changed = [k for k in sorted(set(old) | set(new))
-               if (old.get(k) or _COLOR_MAP.get(k)) != (new.get(k) or _COLOR_MAP.get(k))]
+    keys = set(_PROJECT_COLORS) | set(new) | set(_COLOR_MAP)
+    before = {k: _PROJECT_COLORS.get(k) or _COLOR_MAP.get(k) for k in keys}
     _PROJECT_COLORS.clear()
     _PROJECT_COLORS.update(new)
-    return changed
+    taken = set(new.values())
+    if any(c not in taken for c in CHANNEL_COLORS):
+        for k in [k for k, c in _COLOR_MAP.items() if k not in new and c in taken]:
+            del _COLOR_MAP[k]
+            _COLOR_MAP[k] = _next_color()
+    return [k for k in sorted(keys) if before[k] != (new.get(k) or _COLOR_MAP.get(k))]
+
+
+def colors_to_fix(keys) -> dict:
+    """The colour to fix in the project for each of ``keys`` it has no colour for
+    (in this order): the one it shows, unless a project colour or an earlier key of
+    ``keys`` uses it already; then a palette colour neither uses (``_next_color``),
+    as long as there is one. Changes nothing: installing the result
+    (``set_project_colors``) recolours the channels whose colour it changed."""
+    out: dict[str, str] = {}
+    for k in keys:
+        if k in _PROJECT_COLORS or k in out:
+            continue
+        c = color_for(k)
+        taken = set(_PROJECT_COLORS.values()) | set(out.values())
+        if c in taken and any(x not in taken for x in CHANNEL_COLORS):
+            c = _next_color(avoid=out.values())
+        out[k] = c
+    return out
 
 
 def fmt(value, unit: str = "") -> str:

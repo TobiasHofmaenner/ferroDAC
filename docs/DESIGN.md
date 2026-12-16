@@ -879,7 +879,8 @@ it); and so do the channel display names (`source_names.json`, the project's
 relabel of its channels — key → name, its own file so a hub echo of the record
 cannot wipe it; two users renaming the same project must not block the sync, a
 lost label is typed again) and, from 1.4.3, the channel colours
-(`source_colors.json`, below). Any other conflict undoes the
+(`source_colors.json`, below; merged key by key after the merge). Any other
+conflict undoes the
 merge (`merge --abort`) and is reported with the file names — the user's work is
 never auto-merged away. A push origin rejects because it moved meanwhile is
 retried once after another fetch+merge. Unrelated histories merge (every
@@ -903,41 +904,70 @@ display names: the project's own file `source_colors.json`
 record, so `apply_record` never writes it and a record echo cannot wipe it; it
 travels with the folder.
 - *Where a colour comes from.* `color_for(key)` takes the open project's colour
-  first. A channel without one gets the palette colour the fewest keys use
-  (project colours included; ties in palette order), which without project
-  colours is exactly the old round robin. When a chart, readout or other display
-  of the project first shows a device, hub or stored channel, the colour it has
-  on screen is written into the file a moment later (`_pin_channel_colours`,
-  2 s after the routes settle): nothing changes on screen, and from then on that
-  channel has that colour on every bench of the project and after every restart.
-  An automatic colour never replaces one the file holds; inputs and processor
-  outputs are not written.
-- *When a bench writes it unasked.* A hub project: only after its automatic sync
-  has succeeded in this session and while no sync of it runs, so the bench holds
-  its colleagues' file before adding to it (a bench that wrote first would put its
-  own colours over theirs at its next sync). A folder with a git remote of its own
-  (pulled by hand): never. Any other project: when a channel is first shown.
+  first. A channel without one gets, of the palette colours no project colour
+  uses, the one the fewest keys use (ties in palette order); without project
+  colours that is exactly the old round robin. When the project's colours are
+  installed (a project switch, a colleague's file arriving), a channel without a
+  project colour whose colour a project colour now uses moves to a free one and is
+  recoloured, so two channels never share a colour while the palette has a free
+  one (`set_project_colors`).
+- *Fixing it automatically.* When a chart, readout or other display of the
+  project shows a device, hub or stored channel the file has no entry for, its
+  colour is written into the file (`_pin_channel_colours`, 2 s after the first of
+  a burst of route or sync changes: a fixed delay, so a device flapping its ports
+  cannot put it off). Nothing changes on screen, except where the shown colour is
+  already a project colour's or another channel's of the same batch: then a free
+  colour is fixed and shown (`colors_to_fix`). From then on the channel has that
+  colour on every bench of the project and after every restart. An entry the file
+  holds, even one this version cannot draw, is never replaced; routes the layout
+  keeps for sources this bench does not have, inputs and processor outputs are
+  not written.
+- *When a bench writes it unasked.* A hub project (live, or listed from its cache
+  while offline): only while its automatic sync can run (hub link up, git, a
+  repo; `ProjectSyncService.eligible`), after it has succeeded in this session,
+  and while no sync of it runs, so the bench holds its colleagues' file before
+  adding to it; the addition is published at once (`sync`, no cooldown). A folder
+  with a git remote of its own (pulled by hand): never — there a colour is shared
+  by choosing it in ⚙. Any other project: when a channel is first shown. (14b's
+  `has_colleagues` predicate, §8.5.2, is to take over this test.)
 - *Changing it.* The channel's ⚙ on its Sources card (Channel settings) has a
-  **Colour** button: the ten palette colours by name, and *Other colour…*. The
-  choice is written at once, every display recolours in place (charts with their
-  σ band and legend, readouts, spectra; no re-route, history and legend order
-  stay), the Sources cards follow, and the sync is nudged. A plugin widget without
-  `recolor_source` drops and re-adds the channel, as a rename does. An open
-  Timeline takes the new colour at its next rebuild.
-- *A colleague's colours* arrive with the file sync: a pulled `source_colors.json`
-  is read and every display recolours in place.
-- *Conflicts.* Two benches that give colours at the same time conflict on the
-  file. The automatic sync keeps ours for it, as for the names, so the side that
-  merges last wins and the other fast-forwards to it; a first sync takes origin's
-  copy and saves ours beside it. This policy is passed by `ui/projectsync`
-  (`sync_keep_ours`); `core/projectgit.keep_ours`, which the hub imports, is
-  unchanged. 1.4.2's policy would stop the sync on such a conflict, but a 1.4.2
-  bench never edits the file, so it never meets one.
+  **Colour** button: the ten palette colours by name, and *Other colour…*. A pick
+  is stored unless the file holds that colour already (picking the colour a
+  channel shows fixes it where the app does not). Every display recolours in place
+  (charts with their σ band and legend, readouts, spectra; no re-route, history
+  and legend order stay), the Sources cards follow, and a hub project syncs at
+  once. A plugin widget without `recolor_source` drops and re-adds the channel, as
+  a rename does. An open Timeline takes the new colour at its next rebuild. An
+  entry of a later version (one this version cannot draw) is not replaced; the
+  status bar says the colour was not saved, as it does for an unreadable file.
+- *A colleague's colours* arrive with the file sync (the status line adds
+  "channel colours updated") or a History ▸ Pull: the file is read and every
+  display recolours in place.
+- *Conflicts.* Two benches that add or change colours between two syncs conflict
+  on the file (JSON's commas put neighbouring entries on touching lines). Git keeps
+  ours for it (`sync_keep_ours`, passed by `ui/projectsync`;
+  `core/projectgit.keep_ours`, which the hub imports, is unchanged), and the
+  automatic sync then merges it key by key (`sync_project`, `ColourConflicts`:
+  the base, ours and theirs git holds during the merge, `channelcolors.merge3`:
+  each key from the side that changed it, ours when both did), writes the result
+  and publishes it with a second sync at once. So a colour chosen by hand on one
+  bench and a colour fixed automatically on another both survive; only the same
+  channel coloured differently on two benches keeps the last merger's. A first
+  sync (no history in common with origin) takes origin's copy and saves ours
+  beside it, as for every file. The file is written with LF line ends on every
+  system, so Windows and Linux benches change only the lines they mean to.
+- *Older benches.* 1.4.2 and older ignore the file, and git carries it past them
+  untouched. 1.4.2's policy stops a sync on a conflict in it, and a 1.4.2 bench
+  never edits the file — except a bench rolled back from 1.4.3 with an edit of it
+  not yet published (written while offline, or the app closed within seconds of
+  a pick). That bench's sync of the project then stops at every try until the
+  conflict is resolved with git, so: *before going back to an older version, let
+  every hub project sync once (no ⚠ chip).* Automatic colours are written only
+  while the sync can run and are published at once, which keeps that window short.
 - *No-wipe.* A write is a read-modify-write that keeps every top-level key and
   every entry this version does not understand; a file that exists but is not
   readable as this format is never rewritten (the dialog says the colour was not
-  saved, and the log says why). 1.4.2 and older ignore the file and git carries it
-  past them untouched.
+  saved, and the log says why).
 - The colours in force are one map per process (like the old round robin), which
   is right for the one main window an app runs.
 

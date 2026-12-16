@@ -45,7 +45,8 @@ from ..core.projects import ProjectManager
 from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
-from ._common import app_settings, color_for, fmt, recording_refusal
+from ._common import (app_settings, color_for, colors_to_fix, fmt,
+                      recording_refusal)
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
@@ -2064,24 +2065,34 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Open a project to name its channels", 5000)
             return
         from .docks import SourceSettingsDialog
-        dlg = SourceSettingsDialog(port, self)
+        stored = channelcolors.read(p.path)
+        dlg = SourceSettingsDialog(port, self, stored=stored.colors.get(source_key, ""))
         if not dlg.exec():
             return
         color = dlg.color()
+        recoloured = False
         if color:
             done = channelcolors.write(p.path, {source_key: color})
-            if done is None:
+            if done is not None:
+                self.dashboard.set_channel_colors(done.colors)
+                recoloured = done.wrote
+            if done is None or done.colors.get(source_key) != color:
+                why = ("cannot be read or written (the log says why)" if done is None
+                       else "holds this channel's colour in a newer ferroDAC's form; "
+                            "change it there")
                 self.statusBar().showMessage(
                     f"The colour was not saved: {channelcolors.FILE_NAME} in the "
-                    "project folder cannot be read or written (the log says why)", 10000)
-            else:
-                self.dashboard.set_channel_colors(done.colors)
+                    f"project folder {why}", 10000)
         name = dlg.name()
         self.dashboard.set_display_name(source_key, name)
         p.set_source_name(source_key, name)
         self._refresh_explorer()                           # the Channels group shows it
         sync = getattr(self, "_project_sync", None)
-        if sync is not None:
+        if sync is None:
+            return
+        if recoloured:                                     # at once (see _pin_channel_colours)
+            sync.sync(p.id, "channel colours")
+        else:
             sync.touch(p.id, "channel names")
 
     # -- channel colours (the project's, source_colors.json) -----------------
@@ -2095,49 +2106,68 @@ class MainWindow(QMainWindow):
         self._schedule_colour_pins()
 
     def _schedule_colour_pins(self, *_args) -> None:
+        """Fix the shown channels' colours 2 s after the first of a burst of
+        changes (routes, a sync's state): a fixed delay, not a debounce, so a device
+        that flaps its ports every second cannot put it off for good."""
         timer = getattr(self, "_colour_pin_timer", None)
-        if timer is not None:
+        if timer is not None and not timer.isActive():
             timer.start()
 
     def _may_pin_colours(self, p) -> bool:
         """Whether this bench may write colours into project ``p`` unasked. A hub
-        project: only once its automatic sync has succeeded in this session and is
-        not running, so the bench holds its colleagues' file before adding to it (a
-        bench that wrote first would put its own colours over theirs at its next
-        sync). A folder with a git remote of its own: never (its pulls are made by
-        hand and would conflict). Any other project has nobody to share with."""
+        project (live or listed from its cache): only while its automatic sync can
+        run (hub link up, git, a repo), has succeeded in this session and is not
+        running, so the bench holds its colleagues' file before adding to it and
+        publishes the addition at once (a bench that wrote first would put its own
+        colours over theirs; one rolled back to 1.4.2 with the edit unpublished
+        would stop on it). A folder with a git remote of its own: never (its pulls
+        are made by hand and would conflict). Any other project has nobody to share
+        with."""
         sync = getattr(self, "_project_sync", None)
-        if self._project_mgr.is_on_hub(p.id):
-            return (sync is not None and bool(sync.remote_for(p.id))
+        mgr = self._project_mgr
+        if mgr.is_on_hub(p.id) or mgr.hub_copy(p.id) is not None:
+            return (sync is not None and bool(sync.eligible(p.id))
                     and sync.synced_this_session(p.id) and not sync.in_flight(p.id))
         return not channelcolors.has_git_remote(p.path)
 
     def _pin_channel_colours(self) -> None:
         """Fix the colour of each channel the dashboard shows that the project has
-        no colour for yet: the colour it has on screen now goes into the project's
+        no colour for yet: the colour it has on screen goes into the project's
         source_colors.json, so it stays the same across restarts and every bench of
-        the project shows it (DESIGN §8.5.13 Q-A5). A colour the file already
-        holds is never replaced here; only where ``_may_pin_colours`` allows it."""
+        the project shows it (DESIGN §8.5.13 Q-A5). Where that colour is taken by a
+        project colour or another channel of the batch, a free palette colour is
+        fixed instead and the channel recoloured (``colors_to_fix``), so no
+        duplicate goes into the project. An entry the file holds, even one this
+        version cannot draw, is never replaced; channels without a port (a layout's
+        route to a source this bench does not have), inputs and processor outputs
+        are left out; only where ``_may_pin_colours`` allows it. A hub project's
+        sync runs at once."""
         p = self._project_mgr.active
-        if p is None:
+        if p is None or not self._may_pin_colours(p):
             return
-        fixed = self.dashboard.channel_colors()
-        new = {}
+        keys = []
         for key in self.dashboard.display_source_keys():
             port = self.dashboard.source_port(key)
-            if key in fixed or (port is not None
-                                and port.kind not in ("device", "remote", "historic")):
-                continue                                   # inputs, processor outputs
-            new[key] = color_for(key)
-        if not new or not self._may_pin_colours(p):
+            if port is not None and port.kind in ("device", "remote", "historic"):
+                keys.append(key)
+        fixed = self.dashboard.channel_colors()
+        if all(k in fixed for k in keys):
+            return
+        cur = channelcolors.read(p.path)
+        if not cur.writable:                               # unreadable: logged, kept
+            return
+        self.dashboard.set_channel_colors(cur.colors)       # the file's, if it moved
+        held = cur.entries
+        new = colors_to_fix([k for k in keys if k not in held])
+        if not new:
             return
         done = channelcolors.write(p.path, new, keep_existing=True)
-        if done is None:                                   # unreadable or refused: logged
+        if done is None or not done.wrote:                 # refused (logged), or nothing
             return
         self.dashboard.set_channel_colors(done.colors)
         sync = getattr(self, "_project_sync", None)
         if sync is not None:
-            sync.touch(p.id, "channel colours")
+            sync.sync(p.id, "channel colours")
 
     def _on_device_tag(self, marker) -> None:
         """A device raised a tag (alarm/event) → merge it into the shared TagStore, from
@@ -6205,6 +6235,9 @@ class MainWindow(QMainWindow):
         def pulled():                               # a manual Pull: read what it changed
             self._project_mgr.reread_meta(pid)      # (project.json) like the auto sync
             self._refresh_explorer()
+            if self._active_project_id() == pid:    # …and the channel names and colours
+                self._apply_source_names()          # a colleague's commits may carry
+                self._apply_source_colours()
         self._history_dialog = HistoryDialog(
             repo, self._project_mgr.active.name, self,
             on_remote_changed=on_remote_changed, author=self._git_identity(),

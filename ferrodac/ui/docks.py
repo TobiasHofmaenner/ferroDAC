@@ -1634,6 +1634,7 @@ class SourcesPanel(QWidget):
 
     def _signature(self):
         """Structural identity of every card this panel would build — keys, labels,
+        colours (a colour picked in ⚙ or arriving with the project's file),
         routing, online state, and the sink set (with its names: a renamed procedure
         instance renames its sinks) that drives the route menu — but NOT
         live values (those update via update_live). A device flapping a sink-VALUE
@@ -1641,8 +1642,9 @@ class SourcesPanel(QWidget):
         signature stays identical, so the panel doesn't churn its cards."""
         d = self.dashboard
         return (self._hide_offline.isChecked(),
-                tuple((p.key, p.name, p.origin, p.online, p.dtype, p.unit, p.kind,
-                       getattr(p, "proc_id", ""), tuple(sorted(d.routed(p.key))))
+                tuple((p.key, p.name, color_for(p.key), p.origin, p.online, p.dtype,
+                       p.unit, p.kind, getattr(p, "proc_id", ""),
+                       tuple(sorted(d.routed(p.key))))
                       for p in d.visible_source_ports()),
                 tuple((s.key, s.name, s.unit, tuple(sorted(s.accepts)), s.online)
                       for s in d.sink_ports()),
@@ -1775,7 +1777,7 @@ class SourceSettingsDialog(QDialog):
     way (source_colors.json, core.channelcolors): the same on every bench of the
     project."""
 
-    def __init__(self, port, parent=None, color: str = ""):
+    def __init__(self, port, parent=None, color: str = "", stored: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Channel settings")
         self.setMinimumWidth(400)
@@ -1797,8 +1799,12 @@ class SourceSettingsDialog(QDialog):
         self._name.setPlaceholderText(given)
         self._name.setToolTip("Blank = the device's own name")
         form.addRow("Display name", self._name)
-        self._color0 = (color or color_for(port.key)).lower()
-        self._color = self._color0
+        # the colour the project's file holds for it ("" = none yet): a pick is
+        # stored unless it is that one — picking the colour a channel shows is how
+        # it is fixed where the app does not fix colours itself (a hand-made clone)
+        self._stored = stored.lower()
+        self._color = (color or color_for(port.key)).lower()
+        self._picked = False
         pick = QToolButton()
         pick.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         pick.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
@@ -1820,9 +1826,10 @@ class SourceSettingsDialog(QDialog):
         lay.addLayout(form)
         self._paint_color()
         hint = QLabel("The name and the colour belong to this project: the Sources "
-                      "panel, charts, readouts, the Timeline and exports show them, "
-                      "and everyone on the project sees the same. The device keeps "
-                      "its own name; recorded data and tags stay with the channel.")
+                      "panel, charts, readouts and the Timeline show them, exports "
+                      "carry the name, and everyone on the project sees the same. The "
+                      "device keeps its own name; recorded data and tags stay with "
+                      "the channel.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#8b95a4; font-size:11px;")
         lay.addWidget(hint)
@@ -1855,11 +1862,13 @@ class SourceSettingsDialog(QDialog):
     def set_color(self, color: str) -> None:
         """Choose the channel's colour (``#rrggbb``)."""
         self._color = color.lower()
+        self._picked = True
         self._paint_color()
 
     def color(self) -> str:
-        """The colour to store: "" when it is the one the channel had."""
-        return "" if self._color == self._color0 else self._color
+        """The colour to store: "" when none was picked, or the pick is the one
+        the project's file holds already."""
+        return self._color if self._picked and self._color != self._stored else ""
 
     def name(self) -> str:
         """The relabel to store: "" when the channel is to carry the device's name

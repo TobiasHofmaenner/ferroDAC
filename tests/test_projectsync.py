@@ -716,3 +716,32 @@ def test_the_first_sync_backup_keeps_the_stores_free_space_floor(
         "Not synced: the backup before this version's first sync failed: not enough "
         "free space"), r.svc.last_error("p1")
     assert _bundles(backup_dir) == []
+
+
+def test_the_automatic_sync_merges_the_channel_colours_key_by_key(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """Both benches add channel colours (here: the file appears on both sides): git
+    conflicts on the file and keeps ours, which would drop the colleague's colours
+    on every bench. The automatic sync merges it key by key, publishes the result at
+    once, and its status line says that the channel colours changed."""
+    import json
+
+    from ferrodac.core import channelcolors as cc
+    from ferrodac.ui.projectsync import sync_project
+    r = _rig(qapp, tmp_path, monkeypatch)
+    r.ProjectRepo.clone(str(r.bare), str(r.other), allow_local=True)
+    ro = r.ProjectRepo(str(r.other))
+    assert cc.write(str(r.other), {"dev/a": "#4fc3f7", "dev/b": "#ff8a65"}).wrote
+    assert sync_project(ro).ok
+    assert cc.write(str(r.folder), {"dev/c": "#81c784"}, keep_existing=True).wrote
+    assert r.svc.touch("p1", "activate")
+    r.runner.complete_all()
+    want = {"dev/a": "#4fc3f7", "dev/b": "#ff8a65", "dev/c": "#81c784"}
+    origin = subprocess.run(["git", "-C", str(r.bare), "show", "main:source_colors.json"],
+                            capture_output=True, text=True, check=True).stdout
+    assert json.loads(origin)["colors"] == want
+    assert cc.read(str(r.folder)).colors == want and not r.repo.is_dirty()
+    assert r.synced == [("p1", ["source_colors.json"])]
+    assert r.statuses[-1] == (
+        "Project One: synced with the hub (1 file arrived, channel colours updated, "
+        "changes published) — merged the channel colours key by key.")

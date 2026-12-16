@@ -2607,10 +2607,9 @@ class _Readout(QFrame):
 
     def set_color(self, color: str) -> None:
         """The channel's colour: its name and the LCD digits."""
-        from qtpy.QtGui import QColor
         self._name.setStyleSheet(f"color:{color}; font-weight:700;")
         pal = self.lcd.palette()
-        pal.setColor(QPalette.WindowText, QColor(color))
+        pal.setColor(QPalette.ColorRole.WindowText, QColor(color))
         self.lcd.setPalette(pal)
 
     def set_value(self, value, status):
