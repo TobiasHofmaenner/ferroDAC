@@ -108,10 +108,6 @@ def _extensions_root() -> str:
 # busy default falls back to an OS-assigned port at start (still discoverable via connector.json).
 DEFAULT_CONTROL_PORT = 8765
 
-# A chart gap-provider coverage refresh (MainWindow._chart_coverage) is asked once per
-# key at a time; one that never delivered (its read raised) is asked again after this.
-_COVERAGE_ASK_S = 30.0
-
 
 # --------------------------------------------------------------------------- #
 #  Main window — dockable shell
@@ -309,7 +305,6 @@ class MainWindow(QMainWindow):
         self._coverage_stale: dict = {}     # last-known coverage per key — served while a
         #                                     miss refreshes async (never cleared: stale
         #                                     gap-breaks beat a network stall on the draw)
-        self._coverage_asked: dict = {}     # key -> when its refresh was asked (one at a time)
         self._sigma_refresh = QTimer(self)
         self._sigma_refresh.setInterval(2000)
         # retry only keys with NO model yet (the "model logged at the opening
@@ -3390,12 +3385,7 @@ class MainWindow(QMainWindow):
         miss returns the LAST KNOWN intervals immediately and refreshes through
         ReadService (worker pool + its own TTL); gap breaks change on ≥30 s
         scales, so one draw of staleness is invisible. Headless (no ReadService):
-        LOCAL tiers synchronously — never the network.
-
-        One refresh per key at a time: every redraw and loading-band update asks,
-        and on a hung hub each refresh holds a read worker for the GetCoverage
-        deadline — a refresh asked while another was running took the second
-        worker for the same key, and the other UI reads waited behind them."""
+        LOCAL tiers synchronously — never the network."""
         resolver = getattr(self, "resolver", None)
         if resolver is None:
             return []
@@ -3410,24 +3400,12 @@ class MainWindow(QMainWindow):
                 cov = []
             self._coverage_cache[key] = cov
             return cov
-        asked = getattr(self, "_coverage_asked", None)
-        if asked is None:
-            asked = self._coverage_asked = {}
-        now, since = time.monotonic(), asked.get(key)
-        if since is not None and now - since < _COVERAGE_ASK_S:
-            return self._coverage_stale.get(key, [])   # its refresh is on its way
 
         def _store(res):
-            asked.pop(key, None)
             got = list(res.get(key, ()))
             self._coverage_cache[key] = got
             self._coverage_stale[key] = got
-        asked[key] = now
-        try:
-            reads.coverage_many([key], key=("chart-cov", key), on_result=_store)
-        except Exception:
-            asked.pop(key, None)
-            raise
+        reads.coverage_many([key], key=("chart-cov", key), on_result=_store)
         return self._coverage_stale.get(key, [])
 
     # -- device journal / notes editor ---------------------------------------

@@ -2767,8 +2767,7 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   flight, the view waits as the slot's next, its count kept (on a hung hub every
   gesture re-armed every failed curve, each holding a read worker for the deadline:
   the other UI reads waited 15-28 s, and a user who kept panning never saw "failed
-  to load"). The charts' gap provider asks one coverage refresh per key at a time
-  for the same reason.
+  to load").
   The coverage half applies only to a series no LOCAL base tier
   (RAM, the local store) holds — a locally recorded series is partitioned as
   `query()` does, so an acquisition PC with its hub down shows no failure — and a
