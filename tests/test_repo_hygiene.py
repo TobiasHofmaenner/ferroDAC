@@ -206,28 +206,123 @@ def test_build_workflow_needs_tests():
     assert publishers == ["release"], f"jobs that publish a Release: {publishers}"
 
 
-_PYTEST_RUN = re.compile(r"^\s*(?:-\s+)?run:\s*(?P<cmd>.*\bpytest\b.*)$")
+_RUN_KEY = re.compile(r"^\s*(?:-\s+)?run:[ \t]*(?P<value>.*)$")
+_BLOCK_SCALAR = re.compile(r"^(?P<style>[|>])[-+0-9]*$")
 
 
-def test_ci_test_jobs_run_in_parallel_and_measure_their_workers():
-    jobs = _jobs((WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))
+def _uncomment(line: str) -> str:
+    """A shell/YAML line without its comment (a full-line one, or a ` #` tail)."""
+    return "" if line.lstrip().startswith("#") else line.split(" #", 1)[0].rstrip()
+
+
+def _run_commands(block: str) -> list[str]:
+    """The shell commands a job block's steps run, one string per command: a
+    one-line `run:` value, or the commands of a `run: |` block (a line ending in a
+    backslash joined with the next) or a folded `run: >` block (all one command)."""
+    cmds: list[str] = []
+    lines = block.splitlines()
+    i = 0
+    while i < len(lines):
+        m = _RUN_KEY.match(lines[i])
+        i += 1
+        if not m:
+            continue
+        value = _uncomment(m.group("value")).strip()
+        scalar = _BLOCK_SCALAR.match(value)
+        if not scalar:
+            if value:
+                cmds.append(value)
+            continue
+        key_col = m.group(0).index("run:")          # the block is indented past it
+        body = []
+        while i < len(lines) and (not lines[i].strip()
+                                  or len(lines[i]) - len(lines[i].lstrip()) > key_col):
+            body.append(_uncomment(lines[i]).strip())
+            i += 1
+        if scalar.group("style") == ">":
+            cmds.append(" ".join(b for b in body if b))
+            continue
+        cmd = ""
+        for b in body:
+            cmd = f"{cmd} {b}".strip()
+            if cmd.endswith("\\"):
+                cmd = cmd[:-1].rstrip()
+            elif cmd:
+                cmds.append(cmd)
+                cmd = ""
+        if cmd:
+            cmds.append(cmd)
+    return cmds
+
+
+def _pytest_run_problems(workflow: str) -> tuple[int, list[str]]:
+    """(the number of pytest runs in the workflow's jobs, what is wrong with them):
+    a run without `-n`, under `coverage run`, or without `--cov` in a job that
+    uploads coverage data."""
     seen, bad = 0, []
-    for name, block in jobs.items():
+    for name, block in _jobs(workflow).items():
         uploads_coverage = re.search(r"^\s+name:\s*coverage-", block, re.M)
-        for line in block.splitlines():
-            m = _PYTEST_RUN.match(line.split(" #", 1)[0])
-            if not m:
+        for cmd in _run_commands(block):
+            if not re.search(r"\bpytest\b", cmd):
                 continue
             seen += 1
-            cmd = m.group("cmd")
             if not re.search(r"\s-n\s+(?:auto|logical|\d+)\b", cmd):
                 bad.append(f"{name}: not parallel (no -n): {cmd}")
             if re.search(r"\bcoverage\s+run\b", cmd):
                 bad.append(f"{name}: `coverage run` measures the controller only: {cmd}")
             if uploads_coverage and not re.search(r"\s--cov\b", cmd):
                 bad.append(f"{name}: uploads coverage but runs without --cov: {cmd}")
+    return seen, bad
+
+
+def test_ci_test_jobs_run_in_parallel_and_measure_their_workers():
+    seen, bad = _pytest_run_problems((WORKFLOWS / "tests.yml").read_text(encoding="utf-8"))
     assert seen >= 3, f"found {seen} pytest runs in tests.yml; the scan is broken"
     assert not bad, "\n".join(bad)
+
+
+def test_the_ci_pytest_scan_reads_every_way_a_step_can_run_a_command():
+    """A pytest run hidden in a multi-line step is still checked: the floor and
+    combine steps already use `run: |`, and a run moved into one must not slip past
+    the check above."""
+    workflow = "\n".join([
+        "name: T",
+        "jobs:",
+        "  literal:",
+        "    steps:",
+        "      - name: UI",
+        "        run: |",
+        "          echo start   # a comment",
+        "          uv run coverage run -m pytest -n 4 -m ui",
+        "      - uses: actions/upload-artifact@x  # v4",
+        "        with:",
+        "          name: coverage-ui",
+        "  continued:",
+        "    steps:",
+        "      - run: |",
+        "          uv run pytest \\",
+        "            -m 'not ui' -ra",
+        "  folded:",
+        "    steps:",
+        "      - name: Folded",
+        "        run: >-",
+        "          uv run pytest",
+        "          -n logical -m integration",
+        "      - name: Not pytest",
+        "        run: docker build -t x .",
+        "  fine:",
+        "    steps:",
+        "      - run: uv run pytest -n logical -m slow --cov",
+    ]) + "\n"
+    seen, bad = _pytest_run_problems(workflow)
+    assert seen == 4, bad
+    assert bad == [
+        "literal: `coverage run` measures the controller only: "
+        "uv run coverage run -m pytest -n 4 -m ui",
+        "literal: uploads coverage but runs without --cov: "
+        "uv run coverage run -m pytest -n 4 -m ui",
+        "continued: not parallel (no -n): uv run pytest -m 'not ui' -ra",
+    ], bad
 
 
 def test_web_lockfile_tracked():

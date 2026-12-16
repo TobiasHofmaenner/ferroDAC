@@ -117,10 +117,15 @@ markers = [
     "ui: needs PySide6 / offscreen Qt",
 ]
 # the in-process gRPC servers emit teardown noise at GC — not a test failure; an
-# exception escaping a background thread IS one (it would otherwise pass as a warning)
+# exception escaping a background thread IS one (it would otherwise pass as a warning).
+# pytest-benchmark switches itself off under xdist (`-n`) and warns about it in the
+# controller and in every worker; no test here benchmarks (`make bench` runs
+# serially), so that one message is dropped (matched by text: the filter must not
+# import pytest_benchmark).
 filterwarnings = [
     "ignore::RuntimeWarning:asyncio",
     "error::pytest.PytestUnhandledThreadExceptionWarning",
+    "ignore:Benchmarks are automatically disabled because xdist plugin is active:pytest.PytestWarning",
 ]
 
 [tool.ruff]
@@ -150,8 +155,11 @@ pythonVersion = "3.12"
 typeCheckingMode = "standard"
 
 [tool.coverage.run]
-# CI runs the data-plane (-m "not ui") and UI suites as separate `coverage run`
-# jobs and combines their data (parallel + relative paths make that portable).
+# CI measures the data-plane (-m "not ui") and UI suites in separate jobs with
+# pytest-cov (`pytest -n logical --cov`: every xdist worker measures itself and the
+# job's data ends up in the file COVERAGE_FILE names), and the coverage job combines
+# the two (parallel + relative paths make that portable). `coverage run -m pytest -n`
+# would measure only the controller, which runs no tests.
 source = ["ferrodac", "server/hub"]
 omit = [
     "*selftest.py",              # ad-hoc self-test scripts (store/*selftest.py)

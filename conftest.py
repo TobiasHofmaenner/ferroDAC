@@ -41,7 +41,9 @@ file itself, so each has its own XDG config dir, HOME, settings INI, basetemp an
 QApplication. `-n` without `--dist` schedules with worksteal. What one test leaves
 behind in its process meets the next test on that worker, in an order that changes
 from run to run: a test that changes garbage collection (on/off, or the GUI-thread
-collector) fails at its own teardown and the state is put back.
+collector) fails at its own teardown and the state is put back. worksteal ignores
+`xdist_group` marks (pytest_cmdline_main below). Memory, not only cores, limits the
+worker count: about 0.5 GiB per worker for the full suite.
 """
 
 import gc
@@ -349,7 +351,13 @@ def pytest_cmdline_main(config):
     52 s on. `worksteal` lets an idle worker take half of a busy one's queue: 69 s.
     An explicit --dist (load, loadfile, ...) is left alone. A wrapper, so this runs
     before xdist's own hook turns an unset --dist into `load` (a tryfirst hook in a
-    plugin registered before xdist, `-p conftest`, would run after it)."""
+    plugin registered before xdist, `-p conftest`, would run after it).
+
+    worksteal ignores `@pytest.mark.xdist_group` (only `--dist loadgroup` honours it,
+    and loadgroup is built on `load`), so the mark cannot keep tests together or off
+    other workers here; test_harness fails a test file that uses it. A test that must
+    not run beside others gets its own marker, deselected from the parallel run and
+    run in a second, serial pass."""
     opt = config.option
     if getattr(opt, "numprocesses", None) and getattr(opt, "dist", "no") == "no" \
             and not getattr(opt, "distload", False):

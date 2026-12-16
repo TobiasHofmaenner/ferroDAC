@@ -4,7 +4,10 @@
 QT := QT_QPA_PLATFORM=offscreen
 UV := uv run
 # pytest-xdist: one worker process per physical core (`make test PAR=` runs serially,
-# `PAR="-n 4"` picks the count); conftest.py schedules -n runs with worksteal
+# `PAR="-n 4"` picks the count); conftest.py schedules -n runs with worksteal.
+# Each worker needs about 0.5 GiB of RAM for the full suite (its own QApplication and
+# QtWebEngine helpers): on a box several people or agents test on at once, pick a
+# smaller count (`PAR="-n 8"`) so memory, and a RAM-backed /tmp, does not run out.
 PAR ?= -n auto
 
 .PHONY: help sync test test-core test-ui test-int lint lint-baseline bench run hub hub-lock codegen render

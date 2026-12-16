@@ -169,6 +169,13 @@ not leave process-wide state changed for the tests after it on the same worker:
 switching garbage collection on or off fails at its own teardown. Coverage of a
 parallel run comes from pytest-cov: `pytest -n auto --cov`.
 
+Each worker needs about 0.5 GiB of RAM for the full suite (its own QApplication
+and QtWebEngine helper processes). When several suites run on one machine at the
+same time, give each fewer workers (`make test PAR="-n 8"`); an oversubscribed
+box also turns the tests' timing budgets into failures. `@pytest.mark.xdist_group`
+has no effect under the worksteal scheduling: a test that must not run beside
+others needs its own marker and a second, serial pass.
+
 - **data plane** (`tests/test_dataplane.py`) — the Qt-free store / resolver /
   replay / sync / dataflow-graph self-tests, wrapped as real pass/fail.
 - **export** (`tests/test_export.py`) — the read-time CSV bundle: absolute time,

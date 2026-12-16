@@ -259,6 +259,42 @@ def test_a_parallel_run_schedules_with_worksteal(tmp_path, args, want):
     assert (tmp_path / "xdg.txt").read_text() == want, log
 
 
+def test_a_parallel_run_logs_no_benchmark_warning_per_worker(tmp_path):
+    """pytest-benchmark switches itself off under xdist and says so once in the
+    controller and once in every worker: N+1 copies of one warning at the top of
+    every parallel log (5 in CI, 15 with -n auto here). The repo's pytest config
+    (filterwarnings in pyproject.toml) drops that one message; no test benchmarks."""
+    pytest.importorskip("xdist")
+    pytest.importorskip("pytest_benchmark")
+    env = {k: v for k, v in os.environ.items()
+           if k != "PYTEST_ADDOPTS" and not k.startswith("PYTEST_XDIST_")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n", "2",
+         f"--basetemp={tmp_path / 'bt'}",
+         "tests/test_harness.py::test_mkdtemp_is_routed_under_basetemp"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.OK, log
+    assert "2 workers" in log, log
+    assert "Benchmarks are automatically disabled" not in log, log
+
+
+def test_no_test_counts_on_an_xdist_group():
+    """`-n` schedules with worksteal (conftest.pytest_cmdline_main), which ignores
+    `@pytest.mark.xdist_group`: such a mark would look like it keeps tests together
+    (or off other workers) and do nothing."""
+    mark = "xdist" + "_group"                    # this file names it, too
+    users = sorted(str(f.relative_to(ROOT))
+                   for d in (ROOT / "tests", ROOT / "server" / "tests") if d.is_dir()
+                   for f in d.rglob("*.py")
+                   if f.name != Path(__file__).name
+                   and mark in f.read_text(encoding="utf-8", errors="replace"))
+    assert not users, (
+        f"{users} use {mark}, which `pytest -n` (worksteal) ignores: give the tests "
+        "their own marker and run them in a second, serial pass, or switch the "
+        "scheduling to --dist loadgroup on purpose (and change this test)")
+
+
 # -- garbage collection is process-wide: a test leaves it as it found it ----------
 _PROBE_GC = textwrap.dedent('''
     import gc
@@ -283,6 +319,33 @@ def test_a_test_that_changes_garbage_collection_errors_and_it_is_put_back(tmp_pa
     assert "2 passed, 1 error" in log, log
     assert "ERROR at teardown of test_switches_collection_off" in log, log
     assert "automatic garbage collection was switched off" in log, log
+
+
+_PROBE_GUI_GC = textwrap.dedent('''
+    from ferrodac import diagnostics
+
+
+    def test_stops_the_collector(qapp):
+        diagnostics._gc_timer.stop()
+
+
+    def test_runs_next(qapp):
+        assert diagnostics._gc_timer is not None and diagnostics._gc_timer.isActive()
+''')
+
+
+@pytest.mark.ui
+def test_a_test_that_stops_the_gui_thread_collector_errors_and_it_is_restarted(tmp_path):
+    """The other half of conftest._gc_state_unchanged: with automatic collection off
+    (the qapp fixture), a test that stops the GUI-thread collector errors at its own
+    teardown, and the collector runs again for the next test. Left stopped, the rest
+    of that worker would collect nothing at all, and nothing would say so."""
+    proc = _run_pytest(tmp_path, {"test_probe_gui_gc.py": _PROBE_GUI_GC}, "-rE")
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
+    assert "2 passed, 1 error" in log, log
+    assert "ERROR at teardown of test_stops_the_collector" in log, log
+    assert "GUI-thread garbage collector" in log, log
 
 
 # -- isolation of settings and home (STQ-16) -------------------------------------
