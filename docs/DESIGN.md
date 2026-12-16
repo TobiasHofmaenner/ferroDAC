@@ -1444,6 +1444,30 @@ Panel types map to modalities: **chart · scope · image · video · markdown**.
 existing TPG-256A chart (scientific-notation axis, secondary axis, draggable note
 markers, settable title, dark theme) becomes the reusable **ChartPanel**.
 
+**Timeline ribbon (request #21, 1.4.2).** The ribbon (`ui/timeline.py` `Ribbon`)
+gives each row a fixed pitch, `Ribbon.row_px`: 22 px (`ROW_PX`), or a name's
+height plus 4 px with a larger font. Its y range is derived from the plot's pixel
+height, so rows never squeeze into each other however many channels there are.
+Rows sit at the top; when they overflow, `Ribbon.vbar` (laid out beside the plot
+in `scroll_column()`, level with the rows, not the time axis) and an up/down
+wheel over the names scroll the y range, while the wheel over the bars still
+zooms time and the time axis stays put. Camera lanes scroll with the rows. Names
+are drawn in a left column (`_RowGutter`, the plot's left axis), never over the
+bars; it is sized to the longest known name (capped; `_fit_name` cuts the
+" · device" part first, then the middle of the channel's name; full name and
+source id on hover) so filtering doesn't shift the time axis, and clicks on it
+read no time. The vertical splitter's children can't collapse. The **channel
+search** above the source list is a view filter: every word must occur,
+case-folded, in the display name (which carries the device) or the source id;
+it hides list rows and drops ribbon rows (bars come back from the window's
+coverage, no new read); names that resolve late re-run it. It never touches the
+project's curation (`lens_fn`), the "All" lens or the checked previews (a
+filtered-out checked row keeps its tick and chart; the default three ticks go to
+shown rows only). With no match the count and a note over the rows say so. The
+box starts empty on every open and is not stored: a kept search would hide
+channels in another project or from the next user of a shared PC. Camera lanes
+are not filtered.
+
 **Primary client: Qt (PySide6 + pyqtgraph).** One app is simultaneously bench
 tool ⊕ publishing agent ⊕ remote viewer (over the network) ⊕ analysis launcher.
 This is the right call for the fast/waveform plane (a browser can't do a MHz
@@ -2097,6 +2121,37 @@ runner, context); the app adapts it through an injected services object.
   ribbon and previews (ViewBox menu off) offer the same entry on a right-click,
   and an event card's menu offers it at that event's time (the dock's background:
   a tag stamped now).
+  Since 2026-12-16 (user request #17) each of those menus offers **Add recording
+  at <time>…** right after it (`Dashboard.set_recording_handler`,
+  `on_add_recording(t, visible)`): a recording made afterwards over time that has
+  already passed. It starts at the clicked time and ends a tenth of the time span
+  the view shows along its time axis later, clamped to now
+  (`core.recording.past_span`). An event card has no time axis: its recording
+  spans one minute (not a tenth of the time context's window, which in grow mode
+  is the time since the app started). The entry is disabled and names the reason
+  in brackets at a moment that is now or later, within the last instant before
+  now (less than a second left, or 1 % of a view under 100 s), or before 2000 (an
+  empty chart's axis shows 1970); the app re-checks on click and says so in the
+  status bar. The dialog is the tag dialog in recording mode (`_MarkerDialog(t,
+  t_end)`): the type fixed to recording, editable Start and End (stepping
+  seconds, nothing before 2000), OK refused for an end that is not after the
+  start or lies in the future. It opens in the Label like the tag dialog, so
+  "type a name, Enter" never lands in a date. A span over an hour shows what it
+  costs (every channel's data over it goes into the project's reports and its
+  history) and takes a second OK. OK makes the same closed REC marker ● Record /
+  ■ Stop leave (`RecordingController.add_closed`: filed under the active project,
+  stamped with the sample at its start, published like a Stop's), then finalises
+  it like a Stop: the run bundle export (into a folder of its own:
+  `run_<start>_2`… when two recordings start in the same second; its `run_dir`
+  update is published again, as after a Stop) and the camera clips, where ambient
+  video of that span exists. The export no longer replaces a comment the user
+  wrote with "N sources". The tag dialog in turn refuses a typed `recording` or
+  `media` type: it used to make an OPEN recording (no end), which the next start
+  closed at the last stored sample. The control surface has `record.add {t0, t1,
+  label?, comment?}` for the same (no second OK; refused before 2000), and
+  `tag.add` refuses kind `recording` without `t_end`. Under the dark theme a
+  disabled menu entry is drawn muted (a `QMenu` palette; the app palette gives
+  every colour group one text colour).
 - The navigator shows a *Procedures* section under the active project; opening a
   procedure uses the editor command, else a plain text editor (Notepad on Windows,
   `$VISUAL`/`$EDITOR`/`xdg-open`), else reveals its folder — a `.py` is never handed

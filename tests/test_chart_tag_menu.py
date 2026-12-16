@@ -59,8 +59,10 @@ def test_chart_entry_heads_the_menu_names_the_time_and_calls_back(qapp):
         entry = chart._tag_menu
         act, sep = entry.action, entry.sep
         texts = [a.text() for a in chart._pi.vb.menu.actions()]
-        assert texts[:2] == [act.text(), "Lock tags"]             # entry, the tag lock,
-        assert texts[3] == "View All"                               # separator, pyqtgraph's
+        assert texts[0] == act.text()                               # the entry heads the menu,
+        assert texts[1] == entry.rec_action.text()                  # Add recording at … next,
+        assert texts[2] == "Lock tags"                              # the tag lock,
+        assert texts[4] == "View All"                               # a separator, pyqtgraph's
         entry.refresh()
         assert not act.isVisible() and not sep.isVisible()         # hidden until the app wires it
         got = []
@@ -164,7 +166,8 @@ def test_event_card_offers_its_time_and_the_background_offers_now(qapp, make_win
     panel._on_add_tag = w._add_tag_at                               # (bound at construction)
     menu = panel._group_menu(mid)
     acts = menu.actions()
-    assert acts[0].text() == f"Add tag at {clock_text(t)}…" and acts[1].isSeparator()
+    assert acts[0].text() == f"Add tag at {clock_text(t)}…" and acts[2].isSeparator()
+    assert acts[1].text() == f"Add recording at {clock_text(t)}…"  # (request #17)
     assert any(a.text() == "Edit…" for a in acts)                 # the old entries follow
     acts[0].trigger()
     assert placed == [pytest.approx(t)]
@@ -188,7 +191,7 @@ def test_timeline_ribbon_and_previews_offer_the_entry(qapp, make_window, monkeyp
     tm = win._ribbon_tag_menu
     t = time.time() - 7200.0
     menu = tm.menu(t)
-    assert [a.text() for a in menu.actions()] == [f"Add tag at {clock_text(t)}…"]
+    assert [a.text() for a in menu.actions()][0] == f"Add tag at {clock_text(t)}…"
     menu.actions()[0].trigger()
     assert placed == [pytest.approx(t)]
     menu.deleteLater()
@@ -196,5 +199,6 @@ def test_timeline_ribbon_and_previews_offer_the_entry(qapp, make_window, monkeyp
     vb = win.ribbon.getPlotItem().getViewBox()
     assert tm.time_at(vb.mapViewToScene(QPointF(t, 0.5))) == pytest.approx(t, abs=1e-3)
     win.on_add_tag = None                                           # unwired: no menu at all
+    win.on_add_recording = None
     assert tm.menu(t) is None
     w.close()

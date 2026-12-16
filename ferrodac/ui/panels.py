@@ -56,7 +56,7 @@ from ..core.reading import status_text
 from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
-from ._common import FLAG_COLOR, clock_text, color_for, fmt
+from ._common import FLAG_COLOR, clock_text, color_for, fmt, recording_entry
 from .taglabels import (
     cluster_labels,
     cluster_suffix,
@@ -645,27 +645,36 @@ class _TagMenuEntry:
     assignment is enough — and an off-screen copy, which never is, shows
     pyqtgraph's menu unchanged.
 
-    *Lock tags* follows it (``lock``, checkable): the tag lock (ui/taglock.py),
-    shown once the panel draws tags (``owner.markers`` is set)."""
+    *Add recording at <time>…* follows it (user request #17), wired the same way
+    through ``owner.on_add_recording(t, visible)``: ``visible`` is the time span the
+    view shows along that axis, the recording's end a tenth of it later, never
+    past now. At a moment that is now or later the entry is disabled and says so
+    (``recording_entry``). *Lock tags* follows them (``lock``, checkable): the tag
+    lock (ui/taglock.py), shown once the panel draws tags (``owner.markers`` is set)."""
 
     def __init__(self, owner, vb, axis: int = 0):
         self.owner = owner
         self.axis = axis
         self.action = None
+        self.rec_action = None
         self.lock = None
         self.sep = None
+        self._vb = vb
         menu = getattr(vb, "menu", None)
         if vb is None or menu is None:
             return
+        menu.setToolTipsVisible(True)
         first = menu.actions()[0] if menu.actions() else None
         self.action = menu.addAction("Add tag here…")
         self.action.triggered.connect(self.trigger)
         menu.insertAction(first, self.action)        # moved before pyqtgraph's View All
+        self.rec_action = menu.addAction("Add recording here…")
+        self.rec_action.triggered.connect(self.trigger_recording)
+        menu.insertAction(first, self.rec_action)
         self.lock = menu.addAction(MENU_TEXT)
         self.lock.setCheckable(True)
         self.lock.triggered.connect(tag_lock().set_locked)
         menu.insertAction(first, self.lock)
-        menu.setToolTipsVisible(True)                # the lock's (only explicit tips show)
         self.sep = menu.insertSeparator(first)
         menu.aboutToShow.connect(self.refresh)
         self.refresh()
@@ -685,26 +694,47 @@ class _TagMenuEntry:
         t = getattr(self.owner, "_menu_t", None)
         return float(t) if t is not None else time.time()
 
+    def visible(self) -> "float | None":
+        """The time span the view shows along the time axis (None without one)."""
+        try:
+            lo, hi = self._vb.viewRange()[self.axis]
+        except (AttributeError, IndexError, TypeError, ValueError):
+            return None
+        span = float(hi) - float(lo)
+        return span if span > 0 else None
+
     def refresh(self) -> None:
-        act, sep = self.action, self.sep
-        if act is None or sep is None:
+        act, rec, sep = self.action, self.rec_action, self.sep
+        if act is None or rec is None or sep is None:
             return
         wired = getattr(self.owner, "on_add_tag", None) is not None
+        rec_wired = getattr(self.owner, "on_add_recording", None) is not None
         act.setVisible(wired)
+        rec.setVisible(rec_wired)
         tags = getattr(self.owner, "markers", None) is not None
         if self.lock is not None:
             locked = tag_lock().locked()
             self.lock.setVisible(tags)
             self.lock.setChecked(locked)
             self.lock.setToolTip(lock_tip(locked))
-        sep.setVisible(wired or tags)
+        sep.setVisible(wired or rec_wired or tags)
         if wired:
             act.setText(f"Add tag at {clock_text(self.time())}…")
+        if rec_wired:
+            text, enabled, tip = recording_entry(self.time(), self.visible())
+            rec.setText(text)
+            rec.setEnabled(enabled)
+            rec.setToolTip(tip)
 
     def trigger(self) -> None:
         cb = getattr(self.owner, "on_add_tag", None)
         if cb is not None:
             cb(self.time())
+
+    def trigger_recording(self) -> None:
+        cb = getattr(self.owner, "on_add_recording", None)
+        if cb is not None:
+            cb(self.time(), self.visible())
 
 
 class Panel(Widget):
@@ -1101,19 +1131,21 @@ class ChartPanel(Panel):
         self._pending_items: list = []        # the band's region items, reused
         self._init_procedure_menu()
 
-    # -- the chart's right-click menu: Add tag at …, Procedures ▸ (DESIGN §18.4) --
+    # -- the chart's right-click menu: Add tag/recording at …, Procedures ▸ (§18.4) --
     def _init_procedure_menu(self) -> None:
-        """Two entries added to the ViewBox's right-click menu, both acting at the
+        """Entries added to the ViewBox's right-click menu, all acting at the
         right-click's TIME (the x under the cursor, absolute epoch seconds on the
         DateAxis), recorded on ``_menu_t`` as the menu is raised: *Add tag at
-        <time>…* heads the menu (``_TagMenuEntry``: the app's tag dialog through
-        ``on_add_tag(t)``) and a *Procedures ▸* submenu is filled on open from the
+        <time>…* and *Add recording at <time>…* head the menu (``_TagMenuEntry``:
+        the app's dialogs through ``on_add_tag(t)`` and ``on_add_recording(t,
+        visible)``) and a *Procedures ▸* submenu is filled on open from the
         Dashboard-level provider. Each is hidden until the app wires it (off-screen
         copies never are)."""
         self._proc_menu_provider = None
         self._menu_t = None                   # data time of the last right-click
         self._proc_menu = None
         self.on_add_tag = None                # callback(t): the app's tag dialog at t
+        self.on_add_recording = None          # callback(t, visible): its recording dialog
         self._tag_menu = None
         vb = getattr(self._pi, "vb", None)
         menu = getattr(vb, "menu", None)
@@ -2735,6 +2767,7 @@ class WaterfallPanel(Panel):
         self._tag_labels = _TagLabels(self, self.plot.getViewBox(), axis=1,
                                       lines_fn=self._tag_line_items)
         self.on_add_tag = None                # callback(t): the app's tag dialog at t
+        self.on_add_recording = None          # callback(t, visible): its recording dialog
         self._menu_t = None                   # data time (y) of the last right-click
         self._tag_menu = _TagMenuEntry(self, self.plot.getViewBox(), axis=1)
         _hint_held_tag_drags(self.plot.getViewBox())   # a drag on a locked tag says why
@@ -3050,6 +3083,7 @@ class SpectrumWaterfallPanel(Panel):
         self._tag_labels = _TagLabels(self, self.p_wf.getViewBox(), axis=1,
                                       lines_fn=self._tag_line_items)
         self.on_add_tag = None                # callback(t): the app's tag dialog at t
+        self.on_add_recording = None          # callback(t, visible): its recording dialog
         self._menu_t = None                   # data time (y) of the last right-click
         self._tag_menu = _TagMenuEntry(self, self.p_wf.getViewBox(), axis=1)
         _hint_held_tag_drags(self.p_wf.getViewBox())   # a drag on a locked tag says why
