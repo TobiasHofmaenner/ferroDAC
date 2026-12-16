@@ -41,6 +41,8 @@ import time
 from collections.abc import Iterable
 from typing import Any
 
+from .errors import report
+
 log = logging.getLogger("ferrodac.arrangement")
 
 FORMAT = 1
@@ -990,10 +992,9 @@ class ArrangementStore:
                 raw = fh.read()
         except FileNotFoundError:
             return cls(path)
-        except OSError as exc:
-            log.warning("arrangement store %s could not be read (%s); it is left "
-                        "alone until it can be", path, exc)
-            store = cls(path, writable=False)
+        except OSError:                          # left alone until it can be read
+            report(log, "arrangement store read", key=path)   # (rate-limited: the
+            store = cls(path, writable=False)                  # app retries each write)
             store.read_failed = True
             return store
         try:
