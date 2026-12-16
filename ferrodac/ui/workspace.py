@@ -1382,6 +1382,7 @@ class Dashboard(QObject):
             else:
                 del self._sources[key]
                 self._routes.pop(key, None)
+        appeared_hist = []
         for key, (channel, device, unit, dtype) in hist.items():
             if key not in self._sources:
                 # origin = the device name from the store's provenance record, so the
@@ -1389,6 +1390,7 @@ class Dashboard(QObject):
                 self._sources[key] = self._named(SourcePort(
                     key, channel or key.rsplit("/", 1)[-1], dtype, unit,
                     device, "historic", online=False))
+                appeared_hist.append(key)
 
         # SINKS: same — a routed-into device sink that vanished stays as an
         # offline placeholder; a live port replaces it.
@@ -1423,6 +1425,19 @@ class Dashboard(QObject):
                 if sink_key in targets:
                     if self._apply_route(skey, sink_key) is False:
                         refused.append((skey, sink_key))
+        # a historic port that just appeared (the hub's catalog landed, or the store's
+        # source info) for a route restored before it existed: the route had no port
+        # to bind, so its display never added the source. Bind it now and backfill
+        # its history (#8) — on a slow hub a layout restore always comes first.
+        for skey in appeared_hist:
+            for sink_key in list(self._routes.get(skey, ())):
+                if self._apply_route(skey, sink_key) is False:
+                    refused.append((skey, sink_key))
+                    continue
+                sink = self._sinks.get(sink_key)
+                if (self._on_display is not None and sink is not None
+                        and sink.kind == "display" and sink.panel is not None):
+                    self._on_display(skey, sink.panel)
         for skey, sink_key in refused:
             self._routes.get(skey, set()).discard(sink_key)
             if self._on_route_refused is not None:

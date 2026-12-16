@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import logging
 import socket
-import threading
 
 from qtpy.QtCore import QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
@@ -47,8 +46,11 @@ class HubController(QObject):
     _doc_update = Signal(str, str)        # doc_id, update_b64 — an incoming Yjs update
     _doc_awareness = Signal(str, str)     # doc_id, state_b64 — an incoming awareness update
     _doc_presence = Signal(str, object)   # doc_id, actors list
-    _sources_loaded = Signal(object, object)  # (tier, [(key,name,unit,dtype)]) — the
-    #                                           off-thread ListSources landed
+    _sources_loaded = Signal(object, object)  # (tier, [(key,name,unit,dtype)] or None
+    #                                           when it failed) — an off-thread
+    #                                           ListSources landed
+    catalog_changed = Signal()            # the hub's source catalog landed (GUI thread):
+    #                                       dtypes may be known now (ChartFeed rechecks)
     status = Signal(str)                  # human status line
     notice = Signal(str)                  # a status line that must not be missed (a hub
     #                                       project's local work replaced, hidden or kept)
@@ -95,6 +97,7 @@ class HubController(QObject):
         self._gitcred_client = None      # hub git-credential client (transparent dial)
         self._hub_sources: list = []     # cached [(key,name,unit,dtype)] from the hub
         self._hub_sources_loading = False  # the connect-time ListSources is in flight
+        self._mgr_wired = False          # agent role: manager active/available → us
         self._agent = None
         self._viewer = None
         self._tagsync = None
@@ -156,6 +159,11 @@ class HubController(QObject):
         self._refusal_timer.setSingleShot(True)
         self._refusal_timer.setInterval(400)
         self._refusal_timer.timeout.connect(self._flush_refusals)
+        # the hub catalog's refresh: a cheap GUI-thread check every few seconds; the
+        # tier fetches (off this thread) only when one is due (HubReadTier.refresh_catalog)
+        self._catalog_timer = QTimer(self)
+        self._catalog_timer.setInterval(5000)
+        self._catalog_timer.timeout.connect(self._refresh_catalog)
 
     def set_projects(self, project_mgr, on_change, keep_offline=None) -> None:
         """Wire hub-project sync to the client ProjectManager (called by the app
@@ -272,8 +280,10 @@ class HubController(QObject):
             self._agent_unsub = self.engine.subscribe(
                 self._feed_agent, thread="worker", mode="conflate",
                 name="hub-agent")
-            self.manager.active_changed.connect(self._on_active_changed)
-            self.manager.available_changed.connect(self._on_available_changed)
+            if not self._mgr_wired:
+                self.manager.active_changed.connect(self._on_active_changed)
+                self.manager.available_changed.connect(self._on_available_changed)
+                self._mgr_wired = True
             # store-and-forward: upload the local durable store to the hub (live
             # tails + backfill of anything recorded while offline). Headless —
             # a background thread, never blocks acquisition (DESIGN §12.1).
@@ -327,9 +337,12 @@ class HubController(QObject):
             if self._resolver is not None:
                 from ..net.readtier import HubReadTier
                 tier = HubReadTier(self._read_chan, reads=self._reads)
+                tier.on_catalog = (lambda srcs, tier=tier:
+                                   self._sources_loaded.emit(tier, srcs))
                 self._resolver.set_remote(tier)
                 self._read_tier = tier                # exposed for the playback prefetcher
                 self._load_hub_sources(tier)          # one ListSources, off the GUI thread
+                self._catalog_timer.start()
             # video read side: an engine that pulls the hub's segment covering a
             # scrubbed instant the local store lacks (§9.3 phase 3 backfill).
             if self._video_store is not None:
@@ -396,42 +409,48 @@ class HubController(QObject):
     def _load_hub_sources(self, tier) -> None:
         """Fetch the hub's source catalog (one ListSources) for the historic
         catalog WITHOUT blocking the GUI thread: the RPC has a 4 s timeout and ran
-        inline on every connect, launch autoconnect included. Rides the ReadService
-        (§21.4; a reconnect supersedes an in-flight fetch by key); without one
-        (headless / tests) a daemon thread is the fallback. Either way the result
-        is marshalled to the GUI thread by the queued `_sources_loaded` signal, and
-        `_on_sources_gui` drops it if this tier was torn down meanwhile. The fetch
-        also warms the tier's dtype cache (source_dtype)."""
+        inline on every connect, launch autoconnect included. The tier fetches in
+        the background (HubReadTier.refresh_catalog: the ReadService, §21.4; a
+        daemon thread without one) and tells us through its on_catalog, marshalled
+        to the GUI thread by the queued `_sources_loaded` signal; `_on_sources_gui`
+        drops a result for a tier torn down meanwhile. The fetch also fills the
+        tier's dtype cache (source_dtype). The catalog timer refreshes it later."""
         self._hub_sources_loading = True
+        tier.refresh_catalog()
 
-        def landed(srcs):
-            self._sources_loaded.emit(tier, srcs)
-
-        def failed(exc):                    # sources() swallows RPC errors; belt+braces
-            log.debug("hub ListSources failed: %s", exc)
-            self._sources_loaded.emit(tier, [])
-
-        if self._reads is not None:
-            self._reads.call(tier.sources, key="hub-sources",
-                             on_result=landed, on_error=failed)
-        else:
-            threading.Thread(target=lambda: landed(tier.sources()),
-                             name="hub-sources", daemon=True).start()
+    def _refresh_catalog(self) -> None:
+        """The catalog timer (GUI thread): the tier fetches only when one is due
+        (a refresh, or the retry after a failure's backoff); never blocks."""
+        tier = self._read_tier
+        if tier is not None:
+            tier.refresh_catalog()
 
     def _on_sources_gui(self, tier, srcs) -> None:
-        """The hub's catalog landed (GUI thread). A result for a tier that was
-        disconnected or replaced meanwhile is stale → dropped."""
+        """A ListSources landed (GUI thread): ``srcs`` is the hub's catalog, None
+        when the hub did not answer (the last known list stays; the catalog timer
+        tries again after the backoff). A result for a tier that was disconnected
+        or replaced meanwhile is stale → dropped. The ports refresh when the list
+        changed; ChartFeed rechecks routes whose dtype was not known yet."""
         if tier is not self._read_tier:
             return
+        first = self._hub_sources_loading
         self._hub_sources_loading = False
-        self._hub_sources = list(srcs or [])
-        n = len(self._hub_sources)
-        if n:
+        if srcs is None:
+            if first:
+                self.status.emit("ferroDAC Cloud: the hub did not list its sources "
+                                 "(no answer); trying again in the background")
+            return
+        new = list(srcs)
+        changed = new != self._hub_sources
+        self._hub_sources = new
+        n = len(new)
+        if changed:
             self.dashboard.refresh_ports()  # surface the hub's historic catalog as ports
+        if n and (first or changed):
             self.status.emit(f"ferroDAC Cloud: {n} hub source{'s' if n != 1 else ''} loaded")
-        else:
-            self.status.emit("ferroDAC Cloud: no hub sources listed "
-                             "(none recorded, or the hub did not answer)")
+        elif first:
+            self.status.emit("ferroDAC Cloud: no hub sources listed (none recorded)")
+        self.catalog_changed.emit()
 
     @property
     def video_backfill(self):
@@ -449,10 +468,16 @@ class HubController(QObject):
         if self._agent_unsub is not None:
             self._agent_unsub()
             self._agent_unsub = None
-        try:
-            self.manager.active_changed.disconnect(self._on_active_changed)
-        except (TypeError, RuntimeError):
-            pass
+        if self._mgr_wired:                  # only what connect wired: a disconnect of
+            self._mgr_wired = False          # an unconnected slot warns (RuntimeWarning)
+            for sig, slot in ((self.manager.active_changed, self._on_active_changed),
+                              (self.manager.available_changed,
+                               self._on_available_changed)):
+                try:
+                    sig.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+        self._catalog_timer.stop()
         self._unwire_tags()
         self._unwire_samples()
         if self._resolver is not None:

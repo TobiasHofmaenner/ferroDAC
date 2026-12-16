@@ -270,6 +270,11 @@ class MainWindow(QMainWindow):
             replay=lambda: self.replay,
             # a failed chart read is retried with backoff on the GUI thread (§22 I-14)
             later=lambda ms, fn: QTimer.singleShot(ms, fn),
+            # a route backfill's dtype evidence while the hub catalog is not in yet
+            # (the source port: the live descriptor / historic catalog), and where a
+            # source is routed (recheck_dtypes backfills only routes still in place)
+            port_dtype=lambda k: getattr(self.dashboard.source_port(k), "dtype", None),
+            routed=lambda k: self.dashboard.routed(k),
         )
 
         # the dashboard renders through the replay playback bus when available,
@@ -364,6 +369,8 @@ class MainWindow(QMainWindow):
         # A bound method (not a lambda) gives the queued call an explicit
         # GUI-thread receiver, so showMessage's QTimer is never started off-thread.
         self.hub.status.connect(self._on_hub_status, Qt.QueuedConnection)
+        # the hub catalog landed: a waterfall restored before it gets its history
+        self.hub.catalog_changed.connect(self.chart_feed.recheck_dtypes)
         # an edit the hub did not keep (superseded / collided / refused): emitted on
         # the GUI thread by the hub controller, held longer than a status line
         self.hub.records_refused.connect(self._on_records_refused)
