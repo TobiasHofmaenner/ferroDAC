@@ -138,6 +138,21 @@ zoom the charts to it or **export it as CSV**: choose a folder and you get CSV
 files with the raw samples and their uncertainty columns, plus a manifest that
 names what was exported.
 
+The ribbon at the bottom of the Timeline has one row per channel, its name in
+the column on the left. Rows keep the same height however many channels there
+are; when they don't all fit, a scroll bar appears on the ribbon's right (or turn
+the mouse wheel over the names). Over the bars the wheel zooms time. Drag
+the divider above the ribbon to show more rows at once; the ribbon can't be
+dragged shut. Hover a name to read it in full.
+
+**Many channels?** Type in **Search channels** above the Timeline's channel list.
+The list and the ribbon then show only the channels whose name, device or ID
+contains every word you type, in any case (`tpg ch2`, `leak`); the line under the
+box counts them ("12 of 60 channels"), and the ✕ clears the box. The search only
+changes this window: the project's channel selection (**Sources ▸ ✔ Curate**) and
+the ticked charts stay as they are. The Timeline remembers the search on this
+computer for the next time you open it.
+
 **File → Export CSV…** does the same for whatever time window the charts show
 right now, recording or not.
 

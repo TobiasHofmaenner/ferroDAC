@@ -1422,6 +1422,24 @@ Panel types map to modalities: **chart · scope · image · video · markdown**.
 existing TPG-256A chart (scientific-notation axis, secondary axis, draggable note
 markers, settable title, dark theme) becomes the reusable **ChartPanel**.
 
+**Timeline ribbon (request #21, 1.4.2).** The ribbon (`ui/timeline.py` `Ribbon`)
+gives each row a fixed pitch, `Ribbon.ROW_PX` (22 px): its y range is derived from
+the plot's pixel height, so rows never squeeze into each other however many
+channels there are. Rows sit at the top; when they overflow, `Ribbon.vbar` (laid
+out beside the plot) and the wheel over the names scroll the y range, while the
+wheel over the bars still zooms time and the time axis stays put. Camera lanes
+scroll with the rows. Names are drawn in a left column (`_RowGutter`, the plot's
+left axis), never over the bars; it is sized to the longest known name (capped,
+cut with "…", full name and source id on hover) so filtering doesn't shift the
+time axis, and clicks on it read no time. The vertical splitter's children can't
+collapse. The **channel search** above the source list is a view filter: every
+word must occur, case-folded, in the display name (which carries the device) or
+the source id; it hides list rows and drops ribbon rows (bars come back from the
+window's coverage, no new read). It never touches the project's curation
+(`lens_fn`), the "All" lens or the checked previews (a filtered-out checked row
+keeps its tick and chart). The text is kept per machine in the `timeline/state`
+setting (`"search"`, ignored by older versions). Camera lanes are not filtered.
+
 **Primary client: Qt (PySide6 + pyqtgraph).** One app is simultaneously bench
 tool ⊕ publishing agent ⊕ remote viewer (over the network) ⊕ analysis launcher.
 This is the right call for the fast/waveform plane (a browser can't do a MHz
