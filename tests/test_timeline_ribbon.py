@@ -3,10 +3,13 @@
 The rows used to be sized to fit the ribbon's height, so 60 channels squeezed
 into ~2 px each and their names, drawn over the bars, piled onto each other.
 Now every row keeps a fixed height (Ribbon.ROW_PX) and the rows scroll when they
-do not fit; the names sit in a column left of the bars; and the splitter can no
-longer squeeze the ribbon to nothing.
+do not fit; the names sit in a column left of the bars; the splitter can no
+longer squeeze the ribbon to nothing; and a search box over the channel list
+narrows the list and the ribbon (a view filter: the project's curation, the
+lens and the checked previews stay as they are).
 """
 
+import json
 import time
 
 import numpy as np
@@ -69,7 +72,7 @@ class _Store:
 
 @pytest.fixture(autouse=True)
 def _fresh_timeline_state(qapp):
-    """The tests share one settings file: no saved Timeline state may leak in."""
+    """The tests share one settings file: no search text may leak in or out."""
     from ferrodac.ui._common import app_settings
     app_settings().remove("timeline/state")
     yield
@@ -113,6 +116,18 @@ def _pitch(ribbon) -> float:
     vb = ribbon.getPlotItem().getViewBox()
     lo, hi = vb.viewRange()[1]
     return vb.height() / (hi - lo)
+
+
+def _search(qapp, win, text):
+    win._search.setText(text)
+    _pump(qapp, lambda: not win._search_timer.isActive())   # typing settled
+    qapp.processEvents()
+
+
+def _list_shown(win):
+    lst = win._src_list
+    return [lst.item(i).data(QtCore.Qt.ItemDataRole.UserRole)
+            for i in range(lst.count()) if not lst.item(i).isHidden()]
 
 
 # -- fixed row height + scrolling ------------------------------------------------
@@ -303,5 +318,123 @@ def test_the_ribbon_cannot_be_dragged_to_nothing(qapp):
         split.setSizes([10_000] + [0] * (split.count() - 1))   # drag it shut
         _pump(qapp, timeout=0.1)
         assert win.ribbon.height() >= 130
+    finally:
+        win.close()
+
+
+# -- the search box ---------------------------------------------------------------
+
+@pytest.mark.ui
+def test_search_narrows_the_list_and_the_ribbon_and_counts(qapp):
+    win, keys, names, _r = _open(qapp, 60)
+    try:
+        assert win._search.isClearButtonEnabled()
+        assert win._search.toolTip() and win._count.toolTip()
+        assert win._count.text() == "60 of 60 channels"
+        width = win.ribbon._gutter.width()
+        _search(qapp, win, "tpg")                       # a device name, any case
+        tpg = [k for k in keys if k.startswith("tpg256a-1/")]
+        assert len(tpg) == 12
+        assert win.ribbon._rows == tpg and _list_shown(win) == tpg
+        assert win._count.text() == "12 of 60 channels"
+        assert win.ribbon._gutter.width() == width       # the time axis doesn't jump
+        _search(qapp, win, "TPG")
+        assert win.ribbon._rows == tpg
+        _search(qapp, win, "lsa31-24281/ch2")           # a source id
+        assert win.ribbon._rows == ["lsa31-24281/ch2"]
+        _search(qapp, win, "motor   5")                 # every word, any spacing
+        assert win.ribbon._rows == ["nxds-a/ch5"]
+        assert win._count.text() == "1 of 60 channels"
+        _search(qapp, win, "no such channel")
+        assert win.ribbon._rows == [] and _list_shown(win) == []
+        assert win._count.text() == "0 of 60 channels"
+        _search(qapp, win, "")                          # an empty box shows all
+        assert win.ribbon._rows == keys and _list_shown(win) == keys
+        assert win._count.text() == "60 of 60 channels"
+    finally:
+        win.close()
+
+
+@pytest.mark.ui
+def test_a_new_search_starts_at_the_first_row_and_rows_keep_their_bars(qapp):
+    win, keys, _names, resolver = _open(qapp, 60)
+    try:
+        r = win.ribbon
+        r.vbar.setValue(r.vbar.maximum())
+        calls = resolver.coverage_calls
+        _search(qapp, win, "temperature")
+        assert r.vbar.value() == 0
+        _search(qapp, win, "")
+        st = r._bar_state[keys[0]][1]
+        assert st == tuple(win._cover[keys[0]])          # back with its bars …
+        assert resolver.coverage_calls == calls           # … and no new read
+    finally:
+        win.close()
+
+
+@pytest.mark.ui
+def test_search_leaves_the_lens_and_the_checked_previews_alone(qapp):
+    """The search is a view filter: the project's curated set (the lens), the
+    "All" toggle and the checked preview charts are untouched, and the count's
+    total is the lens's channels."""
+    keys, _names, _cover = _channels(60)
+    lens = set(keys[:40])
+    before = set(lens)
+    win, _keys, _names, _r = _open(qapp, 60, lens=lens)
+    try:
+        assert set(win._sources) == before
+        checked = set(win._charts)
+        assert checked                                   # the default three
+        _search(qapp, win, "leak")
+        assert lens == before and set(win._sources) == before
+        assert not win._show_all and not win._all_chk.isChecked()
+        assert set(win._charts) == checked               # previews stay
+        lst = win._src_list
+        still = {lst.item(i).data(QtCore.Qt.ItemDataRole.UserRole) for i in range(lst.count())
+                 if lst.item(i).checkState() == QtCore.Qt.CheckState.Checked}
+        assert still == checked                          # hidden rows keep their tick
+        n = len([k for k in before if k.startswith("lsa31-24281/")])
+        assert win._count.text() == f"{n} of 40 channels"
+    finally:
+        win.close()
+
+
+@pytest.mark.ui
+def test_search_does_not_change_the_projects_curation(qapp, make_window):
+    from ferrodac.ui.workspace import SourcePort
+    w = make_window()
+    try:
+        for key in ("mg/ch1", "mg/ch2", "psu/v"):
+            w.dashboard._sources[key] = SourcePort(key, key.split("/")[-1],
+                                                    "float", "", "dev", "device")
+        project = w._project_mgr.active
+        project.set_sources([{"key": "mg/ch1"}, {"key": "psu/v"}])
+        curated = project.source_keys()
+        w._open_timeline()
+        qapp.processEvents()
+        tl = w._timeline_win
+        _search(qapp, tl, "psu")
+        assert tl.ribbon._rows == ["psu/v"]
+        assert w._project_mgr.active.source_keys() == curated
+        assert w._curated_source_keys() == curated
+        _search(qapp, tl, "")
+        assert set(tl.ribbon._rows) == curated
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_search_is_remembered_on_this_computer(qapp):
+    from ferrodac.ui._common import app_settings
+    win, keys, _names, _r = _open(qapp, 20)
+    _search(qapp, win, "lsa")
+    win.close()
+    saved = json.loads(app_settings().value("timeline/state", ""))
+    assert saved["search"] == "lsa" and "checked" in saved
+    win, keys, _names, _r = _open(qapp, 20)
+    try:
+        assert win._search.text() == "lsa"
+        assert win.ribbon._rows == [k for k in keys if k.startswith("lsa31-24281/")]
+        assert win._count.text() == "4 of 20 channels"
     finally:
         win.close()

@@ -1058,8 +1058,42 @@ class TimelineWindow(QtWidgets.QMainWindow):
                 w.setParent(None)             # reparented to None re-shows as a
                 w.deleteLater()               # transient top-level window (popup)
         self._cover = {k: self._cover.get(k, []) for k in keys}
-        self.ribbon.set_sources(self._sources, self._cover, self._names)
+        self._apply_search(rebuilt=True)      # the search box narrows list + ribbon
         self._refresh_coverage()
+
+    # -- the channel search (request #21) ---------------------------------------
+    def _search_words(self) -> list:
+        return self._search.text().casefold().split()
+
+    def _matches(self, key, words) -> bool:
+        """Every word occurs (any case) in the channel's display name (which
+        carries its device's name, "Pressure CH1 · TPG 256A") or its source id."""
+        hay = f"{self._name(key)} {key}".casefold()
+        return all(w in hay for w in words)
+
+    def _searched(self) -> list:
+        """The channels the list and the ribbon show: the lens's set narrowed by
+        the search box. A view filter only — the project's curation, the "All"
+        lens and the checked previews are never touched."""
+        words = self._search_words()
+        return [k for k in self._sources if not words or self._matches(k, words)]
+
+    def _apply_search(self, rebuilt: bool = False) -> None:
+        """Hide the list rows and drop the ribbon rows the search leaves out, and
+        update the count. A new search scrolls the ribbon to its first row; a
+        rebuild (`rebuilt`: sources joined, the lens changed) keeps the scroll and
+        always re-sends the rows (names may have changed)."""
+        shown = self._searched()
+        keep = set(shown)
+        for i in range(self._src_list.count()):
+            it = self._src_list.item(i)
+            it.setHidden(it.data(QtCore.Qt.ItemDataRole.UserRole) not in keep)
+        if rebuilt or shown != self.ribbon._rows:
+            self.ribbon.set_sources(shown, self._cover, self._names)
+            if not rebuilt:
+                self.ribbon.scroll_to_top()
+        m = len(self._sources)
+        self._count.setText(f"{len(shown)} of {m} channel{'' if m == 1 else 's'}")
 
     # -- layout --
     def _build_ui(self):
@@ -1084,6 +1118,32 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._all_chk.toggled.connect(self._toggle_show_all)
         head.addWidget(self._all_chk)
         lv.addLayout(head)
+        self._search = QtWidgets.QLineEdit()
+        self._search.setPlaceholderText("Search channels")
+        self._search.setClearButtonEnabled(True)
+        self._search.setToolTip(
+            "Show only the channels whose name, device or ID contains every word "
+            "you type, here and on the ribbon. It only changes this window: the "
+            "project's channel selection stays as it is.")
+        self._search.setStyleSheet(
+            f"QLineEdit{{background:{_PANEL};border:1px solid #2c2c3a;"
+            f"border-radius:6px;padding:3px 6px;}}")
+        self._search_timer = QtCore.QTimer(self)          # let typing settle
+        self._search_timer.setInterval(120)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self._apply_search)
+        self._search.textChanged.connect(lambda _t: self._search_timer.start())
+        sbox = QtWidgets.QVBoxLayout()
+        sbox.setContentsMargins(8, 0, 8, 4)
+        sbox.setSpacing(2)
+        sbox.addWidget(self._search)
+        self._count = QtWidgets.QLabel("")
+        self._count.setStyleSheet(f"color:{_MUTED}; font-size:11px;")
+        self._count.setToolTip("Channels shown in the list and on the ribbon, of "
+                               "those this project shows (tick All for every "
+                               "channel)")
+        sbox.addWidget(self._count)
+        lv.addLayout(sbox)
         left = QtWidgets.QListWidget()
         for k in self._sources:
             it = QtWidgets.QListWidgetItem(self._name(k))
@@ -1095,6 +1155,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
         left.itemChanged.connect(self._toggle)
         self._src_list = left
         lv.addWidget(left, 1)
+        m = len(self._sources)
+        self._count.setText(f"{m} of {m} channel{'' if m == 1 else 's'}")
         split.addWidget(leftcol)
 
         right = QtWidgets.QWidget()
@@ -1465,11 +1527,11 @@ class TimelineWindow(QtWidgets.QMainWindow):
 
     # -- persistence (reopen as left) ----------------------------------------
     def _restore_state(self) -> None:
-        """Reopen the Timeline the way it was left — the playback speed now, and
-        which sources are shown once the store's catalog is listed
-        (_restore_checks: a saved source may exist only in the store). (The data
-        window, slide/grow and head live on the shared TimeContext, so they
-        already persist across open/close.)"""
+        """Reopen the Timeline the way it was left — the playback speed and the
+        channel search now, and which sources are shown once the store's catalog
+        is listed (_restore_checks: a saved source may exist only in the store).
+        (The data window, slide/grow and head live on the shared TimeContext, so
+        they already persist across open/close.)"""
         import json
         raw = app_settings().value("timeline/state", "")
         st = {}
@@ -1482,6 +1544,11 @@ class TimelineWindow(QtWidgets.QMainWindow):
         sp = st.get("speed")
         if sp and self._speed.findText(f"{int(sp)}×") >= 0:
             self._speed.setCurrentText(f"{int(sp)}×")    # fires → sets tc.speed
+        text = st.get("search")
+        if isinstance(text, str) and text:               # this machine's last search
+            self._search.setText(text)
+            self._search_timer.stop()
+            self._apply_search()
 
     def _restore_checks(self) -> None:
         """Check the saved sources, else the first three — once, on the first
@@ -1507,7 +1574,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
             checked += [k for k in sorted(self._saved_checks)   # keep the saved set
                         if k not in checked]
         app_settings().setValue(
-            "timeline/state", json.dumps({"checked": checked, "speed": self.tc.speed}))
+            "timeline/state", json.dumps({"checked": checked, "speed": self.tc.speed,
+                                          "search": self._search.text()}))
 
     def set_pin_handler(self, fn) -> None:
         """Install `fn(t0,t1)` — pin the current window's hub data into the durable
@@ -1582,6 +1650,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._save_state()                     # remember checked sources + speed
         self._live_timer.stop(); self._preview_timer.stop()
         self._refresh_timer.stop(); self._cov_timer.stop()
+        self._search_timer.stop()
         if getattr(self, "video_preview", None) is not None:
             self.video_preview.stop()
         try:
