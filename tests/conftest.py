@@ -9,10 +9,31 @@ hand-rolled fake that could re-encode a contract wrongly (the class of bug this 
 was built to avoid).
 """
 
+import os
 import re
 import types
 
 import pytest
+
+
+# -- opt-in harnesses: the mixed fleet and the fidelity measurement (PR 16) --------
+# Each of their tests starts ferroDAC benches in processes of their own (released
+# versions among them, extracted from git), so they take minutes and need the
+# release tags: they run only when asked for, by naming the marker in -m (-m fleet,
+# -m "fleet or fidelity") or with FERRODAC_FLEET=1 / FERRODAC_FIDELITY=1. CI runs
+# both in their own job (.github/workflows/tests.yml); the other jobs skip them.
+_OPT_IN = {"fleet": "FERRODAC_FLEET", "fidelity": "FERRODAC_FIDELITY"}
+
+
+def pytest_collection_modifyitems(config, items):
+    expr = config.getoption("-m", default="") or ""
+    for marker, env in _OPT_IN.items():
+        if os.environ.get(env) == "1" or re.search(rf"\b{marker}\b", expr):
+            continue
+        skip = pytest.mark.skip(reason=f"opt-in: -m {marker} or {env}=1")
+        for item in items:
+            if item.get_closest_marker(marker) is not None:
+                item.add_marker(skip)
 
 
 @pytest.fixture(autouse=True)
