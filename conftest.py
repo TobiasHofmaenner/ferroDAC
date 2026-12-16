@@ -14,7 +14,7 @@ or writes the real settings (the Windows registry, the macOS plist,
 ~/.config/ferroDAC).
 
 Qt window lifetime: every MainWindow a test builds through `make_window` is
-deleted when that test ends, an autouse safety net deletes any other new
+closed (the app's shutdown, shown or not) and deleted when that test ends, an autouse safety net deletes any other new
 MainWindow/TimelineWindow, and the session `qapp` fixture sweeps what is left
 while the QApplication is still alive. Widgets that survive to interpreter exit
 are deleted by PySide's QCoreApplication teardown, where destroying a chart's
@@ -127,19 +127,32 @@ def _process_deferred_deletes() -> None:
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
-def _dispose_window(w) -> None:
-    """Delete one top-level window now, while the QApplication is alive: close it if
-    it is visible, deleteLater(), deliver the deferred delete, collect the Python
-    cycles that release, and deliver the deletes that collection queued."""
+def _dispose_window(w):
+    """Delete one top-level window now, while the QApplication is alive: close it
+    (the app's own shutdown), deleteLater(), deliver the deferred delete, collect the
+    Python cycles that release, and deliver the deletes that collection queued.
+    Returns the exception closeEvent raised, if any (the disposal completes anyway;
+    _dispose_windows raises it once every window is gone)."""
     import shiboken6
+    error = None
     if shiboken6.isValid(w):
-        if w.isVisible():
-            w.close()                    # the app's own shutdown (closeEvent)
+        # closeEvent is the app's shutdown, and close() delivers it to a window that
+        # was never shown too (most test windows); a window already closed is not
+        # closed again. Closed only when visible, as until 2026-12, every hidden
+        # window left six threads running for the rest of the session (the engine's
+        # three bus pumps, the store writer's flusher, the task pool's worker, the
+        # procedures dispatcher): over a thousand late in a full run, which slowed
+        # it, and a crash's faulthandler dump lists only the newest 100 threads, so
+        # it no longer showed the crashing one.
+        try:
+            w.close()
+        except Exception as e:           # noqa: BLE001 — raised by _dispose_windows
+            error = e
         mgr = getattr(w, "manager", None)
         if mgr is not None:
-            # closeEvent stops the device manager only for a SHOWN window; a hidden
-            # one (most tests) left its discovery QThread running, and a process
-            # that exited within a scan of its last window aborted in ~QThread
+            # A window that left its device manager running (closeEvent raised
+            # before stopping it) kept its discovery QThread, and a process that
+            # exited within a scan of its last window aborted in ~QThread
             # ("QThread: Destroyed while thread is still running"). stop() is
             # idempotent, wakes the scan loop at once and parks a thread still
             # probing for the exit reaper.
@@ -151,6 +164,16 @@ def _dispose_window(w) -> None:
     _process_deferred_deletes()
     gc.collect()
     _process_deferred_deletes()
+    return error
+
+
+def _dispose_windows(windows) -> None:
+    """Dispose every window in order, then raise the first exception a closeEvent
+    raised: a test whose window cannot shut down cleanly (e.g. a fake that the
+    shutdown calls into) errors at teardown, after all its windows are gone."""
+    errors = [e for e in (_dispose_window(w) for w in windows) if e is not None]
+    if errors:
+        raise errors[0]
 
 
 def _sweep_windows(app) -> None:
@@ -265,8 +288,7 @@ def make_window(qapp, tmp_path):
         return w
 
     yield make
-    for w in reversed(made):
-        _dispose_window(w)
+    _dispose_windows(reversed(made))
 
 
 @pytest.fixture(autouse=True)
@@ -288,8 +310,7 @@ def _dispose_leftover_windows():
     import shiboken6
     new = [w for w in app.topLevelWidgets()
            if _is_test_window(w) and shiboken6.getCppPointer(w)[0] not in before]
-    for w in new:
-        _dispose_window(w)
+    _dispose_windows(new)
 
 
 # -- selection: Qt-fixture tests are `ui` ------------------------------------------
