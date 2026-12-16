@@ -181,6 +181,7 @@ class _HubStub:
         self.store, self.keys = store, keys
         self.queries = 0
         self.raw_reads = 0
+        self.coverage_calls = 0
         self.fail_queries: set = set()
         self.failed = 0
         self.fail_coverage = 0
@@ -195,6 +196,7 @@ class _HubStub:
         self.fail_queries |= set(range(self.queries + 1, self.queries + 1 + n))
 
     def GetCoverage(self, req, timeout=None):        # noqa: N802 — gRPC stub API
+        self.coverage_calls += 1
         self._gone("GetCoverage")
         if self.fail_coverage > 0:
             self.fail_coverage -= 1
@@ -248,8 +250,9 @@ class _FrameReads:
     """ReadService's contract (asyncread.py): supersession by key (a newer same-key
     request cancels the older ticket, whose result is then never delivered), work
     run on a worker, the result marshalled to the GUI thread later. Here 'later' is
-    a fixed number of frames: HUB_LATENCY if the read reached the hub stub, else
-    LOCAL_LATENCY."""
+    a number of frames: HUB_LATENCY per hub round trip the work made (a Query or a
+    ReadRaw, or a GetCoverage: the completeness check's map job asks one per curve,
+    one after another), LOCAL_LATENCY if it reached no hub RPC."""
 
     def __init__(self, resolver, frames, stub):
         from ferrodac.store.asyncread import Ticket
@@ -268,9 +271,11 @@ class _FrameReads:
             old[0].cancel()
             self.superseded.append((self.frames.n, key, old[1]))
         self._pending[key] = (ticket, what)
-        q0 = self.stub.queries
+        st = self.stub
+        q0, r0, c0 = st.queries, st.raw_reads, st.coverage_calls
         box = _on_worker(fn)
-        lat = HUB_LATENCY if self.stub.queries != q0 else LOCAL_LATENCY
+        rpcs = max(st.queries - q0 + st.raw_reads - r0, st.coverage_calls - c0)
+        lat = HUB_LATENCY * rpcs if rpcs else LOCAL_LATENCY
         self.log.append((self.frames.n, what, key, lat))
 
         def deliver():
@@ -1307,14 +1312,24 @@ def test_a_drag_keeps_every_curve_in_the_y_view(rig):
 
 # -- completeness (DESIGN §22 I-16) -------------------------------------------------
 
+def _frame_clock(r):
+    """The rig's frame clock in seconds (60 frames a second): the clock ChartFeed
+    stamps a settled read by and ChartCompleteness times its re-asks, backoff and
+    lost jobs by (ChartFeed.clock) — the module's timers run on simulated time."""
+    return r.frames.n * FRAME_MS / 1000.0
+
+
 def _completeness(r, every=30):
     """The app's ChartCompleteness over the rig's feed (app.py builds it so), its
     periodic check() on the frame clock every `every` frames (the app's 500 ms live
-    tick). After every frame the rig records where a chart said Complete while one of
-    its reads was in flight, due or failed, or a stretch of its view that the hub
-    holds was not drawn (`r.false_complete`)."""
-    from ferrodac.store.intervals import intersect
-    from ferrodac.ui.chartcomplete import COMPLETE, ChartCompleteness, holes
+    tick), and the feed's clock the frame clock. After every frame the rig records
+    where a chart said Complete while it was not (`r.false_complete`), judged
+    INDEPENDENTLY of the module: a read of the chart in flight in the rig's read
+    pool, a retry due or a failed read (the feed's own word), or a stretch of the
+    view where the hub holds samples the chart does not draw, or a drawn extreme no
+    hub sample near it has (`_complete_problems`, from the hub's raw samples)."""
+    from ferrodac.ui.chartcomplete import COMPLETE, ChartCompleteness
+    r.feed.clock = lambda: _frame_clock(r)
     cc = ChartCompleteness(r.feed, resolver=lambda: r.resolver, reads=lambda: r.reads,
                            time_context=lambda: r.tc, panels=lambda: list(r.panels))
 
@@ -1331,22 +1346,119 @@ def _completeness(r, every=30):
             chk = cc.state(p)
             if chk is None or chk.state != COMPLETE:
                 continue
-            lo, hi = p.x_view()
-            hi = min(hi, r.feed.asked_until(p))
             for k in r.feed.owned_keys(p):
-                rs = r.feed.read_state(p, k)
                 bad = []
-                if rs["inflight"] or rs["due"]:
-                    bad.append("a read in flight or due")
+                if any(isinstance(key, tuple) and key[0] in ("chart-win", "chart-zoom")
+                       and key[1:] == (id(p), k) for key in r.reads._pending):
+                    bad.append("a read in flight")
+                rs = r.feed.read_state(p, k)
+                if rs["due"]:
+                    bad.append("a retry due")
                 if rs["failed"] or rs["retrying"]:
                     bad.append("a failed read")
-                held = intersect(r.stub.store.coverage(k), [(lo, hi)]) if hi > lo else []
-                if holes(p.drawn_x(k, lo, hi), held):
-                    bad.append("an undrawn stretch the hub holds")
+                bad += _complete_problems(r, p, k)
                 if bad:
                     r.false_complete.append((r.frames.n, k, bad))
     r.snapshot = snapshot
     return cc
+
+
+def _hub_raw(r, key):
+    """The hub's raw samples of `key` (t, v) and range-min/max tables over v, read
+    once per test (a test that changes the hub's data clears r._hub_raw)."""
+    cache = r.__dict__.setdefault("_hub_raw", {})
+    if key not in cache:
+        t, v = r.stub.store.read_raw(key, HUB_T0 - HOUR, HUB_T1 + HOUR)
+        t, v = np.asarray(t, dtype="f8"), np.asarray(v, dtype="f8")
+        mins, maxs, k = [v], [v], 1
+        while 2 * k <= v.size:                   # a sparse table: range min/max
+            mins.append(np.minimum(mins[-1][:-k], mins[-1][k:]))
+            maxs.append(np.maximum(maxs[-1][:-k], maxs[-1][k:]))
+            k *= 2
+        cache[key] = (t, v, mins, maxs)
+    return cache[key]
+
+
+def _range_minmax(tables, lo, hi):
+    """min and max of v[lo:hi] per pair (lo < hi), from _hub_raw's tables."""
+    mins, maxs = tables
+    n = hi - lo
+    lev = np.floor(np.log2(np.maximum(n, 1))).astype(int)
+    out_min = np.empty(lo.size)
+    out_max = np.empty(lo.size)
+    for L in np.unique(lev):
+        sel = lev == L
+        w = 1 << int(L)
+        out_min[sel] = np.minimum(mins[L][lo[sel]], mins[L][hi[sel] - w])
+        out_max[sel] = np.maximum(maxs[L][lo[sel]], maxs[L][hi[sel] - w])
+    return out_min, out_max
+
+
+def _complete_problems(r, panel, key) -> list:
+    """Is what the chart draws of `key` in its view the hub's data? Independent of
+    ui/chartcomplete.py (its hole rule, its read bookkeeping): from the hub's raw
+    samples and the curve buffer only. A stretch is UNDRAWN where a step between
+    two drawn points (or between the view's covered edge and the first / last drawn
+    point) holds hub samples and is wider than 60 s and 4x both neighbouring steps
+    (a decimation bucket is never that); a drawn value is INVENTED where it lies
+    outside the range of the hub's samples within 2.5 drawn steps of it plus a
+    second (a bucket's value at a density seam comes from a bucket next to it)."""
+    lo, hi = panel.x_view()
+    a, b = max(lo, HUB_T0), min(hi, HUB_T1, r.feed.asked_until(panel))
+    if not b > a:
+        return []
+    t, v, mins, maxs = _hub_raw(r, key)
+    i0, i1 = np.searchsorted(t, a), np.searchsorted(t, b, side="right")
+    if i1 <= i0:
+        return []
+    th = t[i0:i1]
+    buf = panel._buf[key]
+    x, y = np.asarray(buf.x, dtype="f8"), np.asarray(buf.y, dtype="f8")
+    ok = np.isfinite(x) & np.isfinite(y)
+    x, y = x[ok], y[ok]
+    if x.size == 0:
+        return [f"{key}: nothing drawn in a view the hub holds data in"]
+    ux, inv = np.unique(x, return_inverse=True)
+    umin = np.full(ux.size, np.inf)
+    umax = np.full(ux.size, -np.inf)
+    np.minimum.at(umin, inv, y)
+    np.maximum.at(umax, inv, y)
+    out = []
+    # undrawn: the step round each hub sample (the view's edges count as points
+    # only where the hub holds no sample beyond them)
+    pts = np.concatenate(([th[0]], ux, [th[-1]]))
+    pts = np.sort(pts)
+    steps = np.diff(pts)
+    j = np.clip(np.searchsorted(pts, th, side="right") - 1, 0, steps.size - 1)
+    st = steps[j]
+    nb = np.maximum(steps[np.clip(j - 1, 0, steps.size - 1)],
+                    steps[np.clip(j + 1, 0, steps.size - 1)])
+    wide = (st > 60.0) & (st > 4.0 * nb)
+    if wide.any():
+        k = int(np.flatnonzero(wide)[0])
+        out.append(f"{key}: hub samples undrawn in [{_hm(pts[j[k]])}, "
+                   f"{_hm(pts[j[k] + 1])}] ({int(wide.sum())} samples)")
+    # invented: each drawn point in the view against the hub's samples near it
+    jj = np.flatnonzero((ux >= a) & (ux <= b))
+    if jj.size:
+        dl = np.diff(ux, prepend=ux[0])[jj]
+        dr = np.diff(ux, append=ux[-1])[jj]
+        d = 2.5 * np.maximum(dl, dr) + 1.0
+        lo_i = np.searchsorted(t, ux[jj] - d)
+        hi_i = np.searchsorted(t, ux[jj] + d, side="right")
+        has = hi_i > lo_i
+        if not has.all():
+            k = int(jj[np.flatnonzero(~has)[0]])
+            out.append(f"{key}: a drawn point at {_hm(ux[k])} with no hub sample near")
+        jj, lo_i, hi_i = jj[has], lo_i[has], hi_i[has]
+        if jj.size:
+            wmin, wmax = _range_minmax((mins, maxs), lo_i, hi_i)
+            bad = (umin[jj] < wmin * (1 - 1e-9)) | (umax[jj] > wmax * (1 + 1e-9))
+            if bad.any():
+                k = int(jj[np.flatnonzero(bad)[0]])
+                out.append(f"{key}: drawn [{umin[k]:.6g}, {umax[k]:.6g}] at "
+                           f"{_hm(ux[k])} is outside the hub's samples near it")
+    return out
 
 
 def _second_chart(r, keys=(KEYS[1],)):
@@ -1480,7 +1592,7 @@ def test_every_chart_converges_to_complete_with_the_hub_s_data(rig, monkeypatch,
     r.dump(f"complete_{latency}")
     assert ok, f"the charts never reached Complete: {[cc.state(p) for p in r.panels]}"
     assert cc.summary() == (COMPLETE, 100, 0)
-    assert r.panel.completeness_text() == "✓"
+    assert r.panel.completeness_text() == "✓ Complete"
     problems = [x for p in r.panels for k in r.feed.owned_keys(p)
                 for x in _drawn_vs_hub(r, p, k)]
     assert not problems, "\n".join(problems)
@@ -1556,6 +1668,7 @@ def test_data_the_hub_receives_later_is_found_and_drawn(rig, monkeypatch):
     for k in KEYS:                               # the rest of the upload lands
         r.stub.store.append(k, t, _signal(k, t), epoch="e0")
         r.stub.store.finalize_rollups(k)
+    r.__dict__.pop("_hub_raw", None)             # the detector reads the hub anew
     f_upload = r.frames.n
     assert _until(r, lambda: cc.state(r.panel).state != COMPLETE, 120), (
         "the chart stayed Complete after the hub received data in its view")
@@ -1588,3 +1701,128 @@ def test_live_shows_no_completeness(rig):
     r.settle(40)
     assert cc.state(r.panel) is None and cc.summary() is None
     assert r.panel.completeness() is None and r.panel.completeness_text() == ""
+
+
+def _irregular_hub(r, bursts):
+    """Replace the rig's hub copy with an irregular source: one sample every 5 s
+    (the store splits its coverage only at 40 s steps), and at each of `bursts` four
+    minutes at 1 Hz with a 36 s pause inside — a real pause the coverage map does not
+    split (35 s < 40 s), which the drawing shows as a hole (> 8 x 1 s)."""
+    from ferrodac.store import ZarrStore
+    slow = HUB_T0 + np.arange(0, HUB_T1 - HUB_T0, 5.0)
+    for b in bursts:
+        slow = slow[(slow < b) | (slow > b + 240)]
+    parts = [slow]
+    for b in bursts:
+        burst = b + np.arange(0, 240.0)
+        parts.append(burst[(burst < b + 100) | (burst > b + 136)])
+    t = np.unique(np.concatenate(parts))
+    hub = ZarrStore(os.path.join(tempfile.mkdtemp(), "hub-irregular"))
+    for k in KEYS:
+        hub.add_source(k, name=k, unit="mbar")
+        hub.append(k, t, _signal(k, t), epoch="e0")
+        hub.finalize_rollups(k)
+    r.stub.store = hub
+    r.__dict__.pop("_hub_raw", None)
+
+
+@pytest.mark.ui
+def test_real_pauses_met_one_by_one_are_each_read_once_and_accepted(rig):
+    """A source whose real pauses the coverage map does not split (an irregular
+    cadence): each pause, met by a zoom, is read once more and then accepted as a
+    gap. The re-read budget used to count per curve and navigation, so the third
+    pause met after one Timeline load went straight to "Incomplete — retry" with
+    nothing missing (the hub holds nothing there): a false alarm a retry "fixed"."""
+    from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE
+    bursts = [W0 + h * HOUR for h in (1, 3, 5, 7)]
+    r = rig()
+    _irregular_hub(r, bursts)
+    cc = _completeness(r)
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 600), cc.state(r.panel)
+    seen = []
+    for b in bursts:
+        r.rubber_band(b - 300, b + 540)
+        f0 = r.frames.n
+        assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 900), (
+            f"zoomed onto the pause at {_hm(b)}: {cc.state(r.panel)}")
+        r.settle(120)                            # and it stays so
+        seen += [(f0, cc.state(r.panel).state)]
+        assert cc.state(r.panel).state == COMPLETE
+    assert INCOMPLETE not in {s for _, s in seen}
+    assert not r.false_complete, r.false_complete[:4]
+
+
+@pytest.mark.ui
+def test_a_backlog_arriving_in_steps_reads_each_step_and_never_says_incomplete(
+        rig, monkeypatch):
+    """After a hub outage a bench uploads its backlog into the chart's view in steps.
+    Each step grows the hub's coverage: the chart goes back to Loading, reads it and
+    is Complete again. The re-read budget used to run out at the third step: the
+    chart said "Incomplete — retry" (the hub answered every read) and drew nothing
+    more until a click."""
+    from ferrodac.ui import chartcomplete
+    from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE, LOADING
+    hole = (W0 + 3 * HOUR + 0.5, HUB_T1)
+    monkeypatch.setattr(chartcomplete, "_RECHECK_S", 0.0)   # ask the map every check
+    r = rig(hole=hole)
+    r.hub._cov_ttl = 0.0
+    cc = _completeness(r)
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 400)
+    start = W0 + 3 * HOUR + 1.0
+    states = []
+    for step in range(5):
+        t = np.arange(start, start + 900.0)          # 15 min of backlog per step
+        start += 900.0
+        for k in KEYS:
+            r.stub.store.append(k, t, _signal(k, t), epoch="e0")
+            r.stub.store.finalize_rollups(k)
+        r.__dict__.pop("_hub_raw", None)
+        f_up = r.frames.n
+        seen: list = []
+
+        def back(seen=seen):
+            seen.append(cc.state(r.panel).state)
+            return LOADING in seen and seen[-1] == COMPLETE
+        assert _until(r, back, 600), f"step {step}: {sorted(set(seen))}, {seen[-1]}"
+        states.append(seen)
+        # Complete right after the upload is honest until the map is asked again
+        # (here every check, 30 frames): it cannot know before
+        r.false_complete = [x for x in r.false_complete if not f_up < x[0] <= f_up + 40]
+        drawn = r.panel.drawn_x(KEYS[0], W0 + 3 * HOUR, start - 1.0)
+        assert drawn.size and drawn[-1] > start - 120.0, f"step {step} not drawn"
+    assert all(INCOMPLETE not in s for s in states), [sorted(set(s)) for s in states]
+    assert not r.false_complete, r.false_complete[:4]
+
+
+@pytest.mark.ui
+def test_the_status_bar_retry_reads_every_incomplete_chart_again(rig, qapp):
+    """Two charts incomplete with the hub down: the status bar says "2 charts
+    incomplete — click to retry"; the hub returns and ONE click there (not on each
+    badge) reads both again and the summary ends "All chart data loaded"."""
+    from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE
+    from ferrodac.ui.chartstatus import ChartDataStatus
+    r = rig()
+    second = _second_chart(r)
+    cc = _completeness(r)
+    bar = ChartDataStatus()
+    cc.on_summary = bar.set_summary
+    bar.on_retry = cc.retry                          # as app.py wires it
+    r.frame(5)
+    r.stub.down = True
+    r.timeline_load(prefetch=None)
+    assert _until(r, lambda: all(cc.state(p).state == INCOMPLETE for p in r.panels), 900)
+    assert cc.summary()[0] == INCOMPLETE and cc.summary()[2] == 2
+    assert bar.text() == "⚠ 2 charts incomplete — click to retry"
+    r.stub.down = False
+    r.settle(60)
+    assert all(cc.state(p).state == INCOMPLETE for p in r.panels)
+    bar.click()
+    assert _until(r, lambda: all(cc.state(p).state == COMPLETE for p in r.panels), 600), (
+        [cc.state(p) for p in r.panels])
+    assert bar.text() == "✓ All chart data loaded" and second.completeness_text() == \
+        "✓ Complete"
+    assert not r.false_complete, r.false_complete[:4]

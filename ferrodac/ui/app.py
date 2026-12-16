@@ -122,7 +122,21 @@ def _missing_text(missing) -> str:
             where += f" and {len(spans) - 3} more"
         label = name if name == key else f"{name} ({key})"
         parts.append(f"{label} for {where}")
-    return ("could not read " + "; ".join(parts) + " from the hub — no plot was "
+    return ("could not read " + "; ".join(parts) + " from the hub, so no plot was "
+            "written. Try again when the hub answers.")
+
+
+def _loading_text(names, computing: bool, timeout_s: float) -> str:
+    """The plot export's failure when its deadline passed with data still on its way
+    (DESIGN §22 I-16): the curves still loading ([(name, key)]), and the curves drawn
+    from the replay when `computing`; "" when nothing is."""
+    what = [name if name == key else f"{name} ({key})" for name, key in names]
+    if computing:
+        what.append("the curves drawn from the replayed data (processor outputs, "
+                    "spectra)")
+    if not what:
+        return ""
+    return (f"{', '.join(what)} still loading after {timeout_s:g} s, so no plot was "
             "written. Try again when the hub answers.")
 
 
@@ -2277,6 +2291,22 @@ class MainWindow(QMainWindow):
         self._samples_problem = msg
         QTimer.singleShot(0, self._show_samples_problem)
 
+    def _show_export_failure(self, msg: str) -> None:
+        """An explicit export (File ▸ Export, a recording card's export) that failed
+        — e.g. hub data it should hold could not be read (§22 I-16): the reason in a
+        non-modal box the user cannot miss, and in the status bar. Kept in
+        ``_export_failure_box`` (the last one shown)."""
+        text = f"Export failed: {msg}"
+        self.statusBar().showMessage(text, 30000)
+        box = QMessageBox(QMessageBox.Icon.Warning, "Export failed", text,
+                          QMessageBox.StandardButton.Ok, self)
+        box.setInformativeText("The recorded data is still in the store; export "
+                               "again once the cause is fixed.")
+        box.setModal(False)
+        box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        self._export_failure_box = box
+        box.show()
+
     def _show_samples_problem(self) -> None:
         box = QMessageBox(QMessageBox.Icon.Warning, "Sample catalog",
                           self._samples_problem or "",
@@ -3207,7 +3237,8 @@ class MainWindow(QMainWindow):
                 f"Exported {n} source(s) over {dur} s → {dest}", 8000)
 
         self.statusBar().showMessage("Exporting in the background…", 4000)
-        self._export_task(dest, sources, t0, t1, title="Exporting window", on_ok=ok)
+        self._export_task(dest, sources, t0, t1, title="Exporting window", on_ok=ok,
+                          on_fail=self._show_export_failure)
 
     # -- recording-region actions (from the Events dock) ---------------------
     def _jump_to_tag(self, mid):
@@ -3263,10 +3294,14 @@ class MainWindow(QMainWindow):
                     "This recording's window has no stored data.", 6000)
             else:
                 self.statusBar().showMessage(f"Exported {n} source(s) → {dest}", 8000)
+            from ..core.recording import EXPORT_FAILED_COMMENT
+            cur = self.dashboard.markers.get(mid)
+            if cur is not None and cur.comment == EXPORT_FAILED_COMMENT:
+                self.dashboard.markers.update(mid, comment=f"{n} sources")
 
         self.statusBar().showMessage("Exporting recording in the background…", 4000)
         self._export_task(dest, sources, m.t, m.t_end, title="Exporting recording",
-                          on_ok=ok)
+                          on_ok=ok, on_fail=self._show_export_failure)
 
     def _export_plots(self, mid=None):
         """The rec-card 🖼 Plots button: render THIS recording's charts (through the
@@ -3646,7 +3681,7 @@ class MainWindow(QMainWindow):
         return dest
 
     def _render_recording_plots(self, rec_id: str, dest_dir: str, spec=None,
-                                on_done=None, timeout_s: float = 60.0) -> None:
+                                on_done=None, timeout_s: float = 60.0):
         """Render a recording's plot panels to PNGs via the REAL pipeline, so the
         dataflow PROCESSORS apply (charts aren't raw Zarr), and call
         `on_done([{name, abspath, kind}])` when finished. Asynchronous.
@@ -3659,12 +3694,19 @@ class MainWindow(QMainWindow):
 
         It exports once the copies' window draws and the re-stream have landed
         (two polls in a row, 50 ms apart, so queued deliveries and autoranges
-        settle). After `timeout_s` it exports what it has, says the plots may be
-        incomplete, and logs a warning. A window read that could not serve a span
-        once its retries ran out (DESIGN §22 I-14/I-16: the hub did not answer)
-        writes NO plot: on_done([]) and the status bar names the curve and span. One render runs at a time: a render asked
-        for while another runs waits its turn in the render FIFO
-        (`_render_offscreen`, shared with procedure plots, DESIGN §18.4).
+        settle). A read that could not serve a span once its retries ran out — a
+        stored curve's window read, or the re-stream of a processor curve's input
+        (DESIGN §22 I-14/I-16: the hub did not answer) — writes NO plot: on_done([]),
+        the job's "error" and the status bar name the curve and span (as soon as
+        the window reads are done, without waiting for the re-stream). After
+        `timeout_s` with a stored curve's read still in flight it writes no plot
+        either; otherwise (the re-stream of a long recording still feeding the
+        processor curves and spectra) it exports what it has, says the plots may be
+        incomplete, and logs a warning — a procedure's plot (``partial_ok=False``)
+        fails then too.
+        One render runs at a time: a render asked for while another runs waits its
+        turn in the render FIFO (`_render_offscreen`, shared with procedure plots,
+        DESIGN §18.4). Returns the job (or None when it refused at once).
 
         When it refuses (no durable store) or cannot start, the reason is shown in
         the status bar AFTER on_done([]), so a caller's own "no files" message does
@@ -3673,23 +3715,23 @@ class MainWindow(QMainWindow):
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None:
             done([])
-            return
+            return None
         def charts() -> list:
             return [p for p in self.dashboard.panels()
                     if getattr(p, "export_item", None) and p.export_item() is not None]
         if not charts():
             done([])
-            return
+            return None
         # the charts are looked up when the job STARTS: it may wait in the FIFO
         # behind another render while a layout open or a project switch deletes
         # the panels that are on the dashboard now
-        self._render_offscreen(charts, m.t, m.t_end, dest_dir, spec, done,
-                               timeout_s=timeout_s, label="Recording plots")
+        return self._render_offscreen(charts, m.t, m.t_end, dest_dir, spec, done,
+                                      timeout_s=timeout_s, label="Recording plots")
 
     def _render_offscreen(self, panels, t0: float, t1: float, dest_dir: str, spec=None,
                           on_done=None, *, timeout_s: float = 60.0,
                           prebuilt: bool = False, sources=None,
-                          label: str = "Plots") -> dict:
+                          label: str = "Plots", partial_ok: bool = True) -> dict:
         """Queue an off-screen render of `panels` over [t0, t1] into `dest_dir`
         (`<panel_id>.png` each) behind ONE FIFO on the GUI thread: recording exports
         and procedure plots (DESIGN §18.4) share it, one render at a time.
@@ -3698,8 +3740,10 @@ class MainWindow(QMainWindow):
         caller built (see OffscreenPlotRender); they are deleted afterwards, also
         when the job never starts. `panels` may be a callable returning the panels,
         resolved when the job starts (live dashboard panels can be deleted while it
-        waits). Returns the job: set ``job["cancelled"] = True`` to drop it while it
-        still waits."""
+        waits). ``partial_ok=False`` (a procedure's plot) writes no plot either when
+        the deadline passes with processor curves still computing. Returns the job:
+        set ``job["cancelled"] = True`` to drop it while it still waits; a failure
+        leaves its reason in ``job["error"]``."""
         cb = on_done or (lambda files: None)
         called: list = []
 
@@ -3711,7 +3755,8 @@ class MainWindow(QMainWindow):
                "t0": float(t0), "t1": float(t1),
                "dest": dest_dir, "spec": spec, "done": done_once,
                "timeout_s": float(timeout_s), "prebuilt": bool(prebuilt),
-               "sources": sources, "label": label, "cancelled": False}
+               "sources": sources, "label": label, "cancelled": False,
+               "partial_ok": bool(partial_ok)}
         self._render_queue.append(job)
         if self._plot_render is not None:
             self.statusBar().showMessage(
@@ -3807,16 +3852,24 @@ class MainWindow(QMainWindow):
             self._plot_render = None
             out = []
             failed = ""
+            partial = False
             try:
                 # §22 I-16: hub data a read could not serve (its retries ran out)
-                # fails the export — never a plot that silently misses it
+                # fails the export — never a plot that silently misses it; so does
+                # a deadline passed with a stored curve still loading (or, for a
+                # procedure's plot, a computed one)
                 failed = _missing_text(render.missing())
+                if not failed and not complete:
+                    names, computing = render.still_loading()
+                    if names or (computing and not job.get("partial_ok", True)):
+                        failed = _loading_text(names, computing, timeout_s)
+                    partial = True             # else: what has landed, flagged
                 if failed:
                     logging.getLogger("ferrodac").warning(
                         "%s failed: %s", label, failed)
                     job["error"] = failed
                 else:
-                    if not complete:
+                    if partial:
                         logging.getLogger("ferrodac").warning(
                             "%s: data still loading after %g s — exporting what has "
                             "landed", label, timeout_s)
@@ -3830,11 +3883,11 @@ class MainWindow(QMainWindow):
             finally:
                 if failed:                     # shown last: the caller's message
                     self.statusBar().showMessage(   # must not hide it
-                        f"{label} failed: {failed}", 20000)
-                elif not complete:
+                        f"{label} failed: {failed}", 30000)
+                elif partial:
                     self.statusBar().showMessage(
                         f"{label}: data still loading after {timeout_s:g} s "
-                        "— the plots may be incomplete", 10000)
+                        "— the plots may be incomplete", 20000)
                 QTimer.singleShot(0, self._pump_render_queue)   # the next in line
 
         def poll() -> None:
@@ -3844,7 +3897,9 @@ class MainWindow(QMainWindow):
                     finish(True)
                 return
             state["ready"] = 0
-            if time.monotonic() >= state["deadline"]:
+            if render.feed.draws_pending() == 0 and render.missing():
+                finish(False)                  # failed: no need to wait for the rest
+            elif time.monotonic() >= state["deadline"]:
                 finish(False)
 
         timer.timeout.connect(poll)
@@ -3931,8 +3986,8 @@ class MainWindow(QMainWindow):
         does), and the plots render once it has finished.
 
         A failed CSV export is logged and shown in the status bar ('Export failed:
-        …', after on_done so the plot render does not clear it); the plots still
-        render and on_done gets them alone. A second Export now of the same
+        …', after on_done and after the render's own message, which it joins when the
+        plots failed too); the plots still render and on_done gets them alone. A second Export now of the same
         recording while one runs is refused: on_done([]) and a status message."""
         m = self.dashboard.markers.get(rec_id)
         if m is None or m.t_end is None or self.resolver is None:
@@ -3955,14 +4010,20 @@ class MainWindow(QMainWindow):
         def fail(msg):
             logging.getLogger("ferrodac").warning(
                 "recording export for document failed: %s", msg)
+            box: dict = {}
 
             def plotted(plots):
                 try:
                     on_done(plots)
-                finally:                       # shown last: the render clears the bar
-                    self.statusBar().showMessage(f"Export failed: {msg}", 10000)
+                finally:                       # shown last: after the render's own
+                    why = (box.get("job") or {}).get("error")   # message, joined
+                    text = f"Export failed: {msg}" + (
+                        f"  ·  Recording plots failed: {why}" if why else "")
+                    QTimer.singleShot(
+                        0, lambda: self.statusBar().showMessage(text, 30000))
 
-            self._render_recording_plots(rec_id, plots_dir, on_done=plotted)
+            box["job"] = self._render_recording_plots(rec_id, plots_dir,
+                                                      on_done=plotted)
 
         task = self._export_task(dest, self.dashboard.export_sources(), m.t, m.t_end,
                                  title="Exporting recording for document",
@@ -4277,7 +4338,6 @@ class MainWindow(QMainWindow):
         (rejected; neither callback runs)."""
         if self._tasks is None or self.resolver is None:
             return None
-        from ..store import export_window
         resolver = self.resolver
         # campaign events (a newer ferroDAC's, core.reserved) are never exported
         tags = self.dashboard.markers.to_list(include_unparsed=False,
@@ -4296,12 +4356,11 @@ class MainWindow(QMainWindow):
                     unflushed = ["(flush raised; see the log)"]
             # §22 I-16: a hub read that fails, or a hub coverage unknown for a
             # source this PC does not hold, stops the export with the channel and
-            # the span named — never a silently incomplete bundle
-            from ..store.exportcheck import CheckedExportReader
-            reader = CheckedExportReader(resolver, {k: (m or {}).get("name", "")
-                                                    for k, m in sources.items()})
-            man = export_window(dest, sources, reader, t0, t1, tags=tags,
-                                store=store, media_root=root)
+            # the span named — never a silently incomplete bundle (and what it
+            # wrote before it stopped is removed)
+            from ..store.exportcheck import export_checked
+            man = export_checked(dest, sources, resolver, t0, t1, tags=tags,
+                                 store=store, media_root=root)
             if unflushed and isinstance(man, dict):
                 man["flush_failed"] = True
                 man.setdefault("warnings", []).append(

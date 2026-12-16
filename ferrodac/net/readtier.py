@@ -159,10 +159,7 @@ class HubReadTier:
         (an empty `_Unknown` when nothing was known before)."""
         asked = time.monotonic()
         try:
-            resp = self.stub.GetCoverage(
-                pb.CoverageRequest(source=str(series), token=self.token),
-                timeout=self.timeout)
-            cov = [(iv.t0, iv.t1) for iv in resp.intervals]
+            cov = self._coverage_rpc(series)
         except Exception as exc:                     # noqa: BLE001 (hub down → last known)
             _warn_limited("coverage", "hub coverage(%s) failed, serving the last "
                           "known: %s", series, exc)
@@ -172,6 +169,13 @@ class HubReadTier:
                 cov = _Unknown(slow=time.monotonic() - asked >= _SLOW_RPC)
         self._cov_cache[series] = (time.monotonic(), cov)
         return cov
+
+    def _coverage_rpc(self, series) -> list:
+        """One GetCoverage at the display timeout → [(t0, t1)]; raises on failure."""
+        resp = self.stub.GetCoverage(
+            pb.CoverageRequest(source=str(series), token=self.token),
+            timeout=self.timeout)
+        return [(iv.t0, iv.t1) for iv in resp.intervals]
 
     def coverage_known(self, series) -> list:
         """coverage() for the chart DISPLAY read (Resolver.query_display, DESIGN
@@ -236,6 +240,40 @@ class HubReadTier:
         answer). Never calls the hub."""
         ent = self._cov_cache.get(series)
         return list(ent[1]) if ent is not None else []
+
+    # -- the chart completeness check (ui/chartcomplete.py, DESIGN §22 I-16) -----
+    def coverage_fresh(self, series):
+        """ONE GetCoverage now, past the TTL cache (worker thread; blocks up to the
+        RPC timeout): the completeness check compares a chart's drawing with what
+        the hub holds NOW, after the chart's read, so a cached answer from before
+        the read will not do. ``(intervals, seconds it took)`` on an answer (cached
+        for coverage() too), ``(None, seconds it took)`` when the hub did not answer
+        — the cache then reads as a failed coverage() fetch leaves it (the last
+        known, or the "not known" marker with its re-ask floor), so the display
+        reads hold back exactly as after their own failed ask. Never raises."""
+        asked = time.monotonic()
+        try:
+            cov = self._coverage_rpc(series)
+        except Exception as exc:                     # noqa: BLE001 — "no answer", told
+            took = time.monotonic() - asked
+            _warn_limited("coverage", "hub coverage(%s) failed, serving the last "
+                          "known: %s", series, exc)
+            ent = self._cov_cache.get(series)
+            last = ent[1] if ent is not None and not isinstance(ent[1], _Unknown) \
+                else _Unknown(slow=took >= _SLOW_RPC)
+            self._cov_cache[series] = (time.monotonic(), last)
+            return None, took
+        self._cov_cache[series] = (time.monotonic(), cov)
+        return list(cov), time.monotonic() - asked
+
+    def coverage_last(self, series):
+        """The coverage the hub last GAVE for ``series`` (a copy), or None when it
+        never has (nothing cached, or only the "not known" marker of a failed ask).
+        Never calls the hub."""
+        ent = self._cov_cache.get(series)
+        if ent is None or isinstance(ent[1], _Unknown):
+            return None
+        return list(ent[1])
 
     def _refresh_coverage_async(self, series) -> None:
         """Fetch coverage in the background + update the cache. Deduped per series

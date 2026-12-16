@@ -80,6 +80,34 @@ def test_start_stop_finalises_and_saves():
     assert commits and commits[0].startswith("Recorded run_")
 
 
+def test_a_failed_export_at_stop_says_so_on_the_recording_card():
+    """The export at Stop failed (the hub unreachable for a colleague's channel,
+    DESIGN §22 I-16): the card kept saying "recording…" and an 8 s status line was
+    the only word. The card's placeholder comment now says the export failed and how
+    to export again; the status line stays 30 s. A comment the user wrote stays."""
+    from ferrodac.core.recording import EXPORT_FAILED_COMMENT
+    markers = FakeMarkers()
+    exports, saved, commits, status = [], [], [], []
+    rc = _controller(markers, FakeResolver({}), exports, saved, commits)
+    rc._on_status = lambda msg, timeout=0: status.append((msg, timeout))
+    rc.toggle()
+    mid = rc.open_mid
+    assert markers.get(mid).comment == "recording…"
+    rc.toggle()
+    exports[0].on_fail("Foreline (hub/f) could not be read from the hub for …")
+    assert markers.get(mid).comment == EXPORT_FAILED_COMMENT
+    assert "⬇ CSV" in EXPORT_FAILED_COMMENT
+    assert status[-1] == ("Recording kept; export failed: Foreline (hub/f) could not "
+                          "be read from the hub for …", 30000)
+    assert markers.get(mid).run_dir is None and saved == [] and commits == []
+    rc.toggle()                                        # the user's own comment stays
+    mid2 = rc.open_mid
+    markers.update(mid2, comment="leak test 3")
+    rc.toggle()
+    exports[1].on_fail("disk full")
+    assert markers.get(mid2).comment == "leak test 3"
+
+
 def test_no_export_without_a_resolver():
     markers = FakeMarkers()
     exports = []

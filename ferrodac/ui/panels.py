@@ -921,11 +921,13 @@ class ChartPanel(Panel):
         self._load_lbl = None                 # the label, made on first use
         self._load_full = ""                  # its whole text (shown elided to the plot)
         self._load_short = ""                 # ...with counts for names, when it does not fit
-        # DESIGN §22 I-16: the completeness badge in the plot's bottom-right corner,
-        # set by ChartCompleteness only: a small check (complete), "Loading NN %", or
-        # "Incomplete — retry" (clicking it calls on_completeness_retry). Display only.
+        # DESIGN §22 I-16: the completeness badge in a strip under the time axis, at
+        # the right (never over the data), set by ChartCompleteness only: "✓
+        # Complete", "Loading NN %", or "⚠ Incomplete — retry" (clicking it calls
+        # on_completeness_retry). Display only.
         self._done_btn = None                 # the badge, made on first use
         self._done_state = None               # (state, percent) shown, or None
+        self._badge_room = 0                  # px the plot's bottom margin grew by for it
         self.on_completeness_retry = None     # callback() — set by ChartCompleteness
         self.on_view_moved = None             # callback() on any X range change — set
         #                                       by ChartCompleteness (the view it checks)
@@ -2076,9 +2078,11 @@ class ChartPanel(Panel):
         def count(n):
             return f"{n} curve" + ("s" if n != 1 else "")
         parts, short = [], []
+        # the completeness badge (I-16), when shown, carries the one retry action
+        hint = "" if self._done_state is not None else " — pan or zoom to retry"
         if failed:
-            parts.append("⚠ Failed to load " + ", ".join(failed) + " — pan or zoom to retry")
-            short.append(f"⚠ {count(len(failed))} failed to load — pan or zoom to retry")
+            parts.append("⚠ Failed to load " + ", ".join(failed) + hint)
+            short.append(f"⚠ {count(len(failed))} failed to load" + hint)
         if loading:
             parts.append("Loading " + ", ".join(loading) + " …")
             short.append(f"Loading {count(len(loading))} …")
@@ -2104,9 +2108,6 @@ class ChartPanel(Panel):
             return
         rect = vb.sceneBoundingRect()
         room = max(60, int(rect.width()) - 12 - 14)    # the margins, the label's padding
-        badge = self._done_btn
-        if badge is not None and self._done_state is not None:
-            room = max(60, room - badge.width() - 6)   # the completeness badge's corner
         fm = lbl.fontMetrics()
         text = self._load_full
         if fm.horizontalAdvance(text) > room:
@@ -2117,15 +2118,22 @@ class ChartPanel(Panel):
         lbl.move(int(corner.x()) + 6, max(0, int(corner.y()) - lbl.height() - 6))
 
     # -- completeness badge (DESIGN §22 I-16) ---------------------------------
+    _BADGE_LOOK = {
+        "complete": ("✓ Complete", "#3fb950"),
+        "incomplete": ("⚠ Incomplete — retry", FLAG_COLOR),
+    }
+
     def set_completeness(self, state, percent=None, tip: str = "") -> None:
         """ChartCompleteness's word on the chart (DESIGN §22 I-16), shown compactly in
-        the plot area's bottom-right corner: "complete" (a small check, unobtrusive),
-        "loading" ("Loading NN %", the share of the expected time that is drawn) or
-        "incomplete" ("Incomplete — retry": a read failed and its retries ran out, or
-        the hub did not say which data it holds; clicking it reads the missing data
-        again through on_completeness_retry). None hides it (LIVE, playing, a chart
-        with no stored curve). ``tip`` is its tooltip. Display only, never in an
-        export (a widget over the plot, not a scene item)."""
+        a strip under the time axis, at the right, so it never covers data:
+        "complete" ("✓ Complete"), "loading" ("Loading NN %", the share of the
+        expected time that is drawn) or "incomplete" ("⚠ Incomplete — retry": a read
+        failed and its retries ran out, or the hub did not answer; clicking it reads
+        the missing data again through on_completeness_retry). None hides it and
+        gives the strip back to the plot (LIVE, playing, a chart with no stored
+        curve). ``tip`` is its tooltip. Its look changes with the state only; a new
+        percent changes the text (a drag moves it every frame). Display only, never
+        in an export (a widget beside the plot, not a scene item)."""
         new = None if state is None else (str(state), None if percent is None
                                           else int(percent))
         btn = self._done_btn
@@ -2134,8 +2142,8 @@ class ChartPanel(Panel):
                 self._done_state = None
                 if btn is not None:
                     btn.hide()
-                if self._load_lbl is not None and not self._load_lbl.isHidden():
-                    self._place_load_label()           # its corner is free again
+                self._reserve_badge_room(0)
+                self._show_load_state()                # its retry hint is back
             return
         if btn is None:
             btn = self._done_btn = QPushButton(self.plot)
@@ -2144,29 +2152,31 @@ class ChartPanel(Panel):
             btn.clicked.connect(self._completeness_clicked)
             vb = getattr(self._pi, "vb", None)
             if vb is not None:
-                vb.sigResized.connect(self._place_done_badge)   # follow the plot area
-        if new != self._done_state:
-            self._done_state = new
-            st, pct = new
-            if st == "complete":
-                text, color = "✓", "#3fb950"
-            elif st == "incomplete":
-                text, color = "⚠ Incomplete — retry", FLAG_COLOR
-            else:
-                text, color = f"Loading {pct if pct is not None else 0} %", "#8b949e"
-            btn.setText(text)
+                vb.sigResized.connect(self._place_done_badge)   # follow the plot
+        old, self._done_state = self._done_state, new
+        st, pct = new
+        if old is None or old[0] != st:               # the state's look
+            color = self._BADGE_LOOK.get(st, ("", "#8b949e"))[1]
             btn.setCursor(Qt.CursorShape.PointingHandCursor if st == "incomplete"
                           else Qt.CursorShape.ArrowCursor)
             btn.setStyleSheet(
-                f"QPushButton {{ color: {color}; background-color: rgba(13, 17, 23, 200);"
-                " border: none; border-radius: 3px; padding: 1px 5px; }"
-                + (f" QPushButton:hover {{ border: 1px solid {color}; }}"
+                f"QPushButton {{ color: {color}; background: transparent;"
+                " border: 1px solid transparent; border-radius: 3px;"
+                " padding: 0px 4px; font-size: 11px; }"
+                + (f" QPushButton:hover {{ border-color: {color}; }}"
                    if st == "incomplete" else ""))
+            if old is None:
+                self._show_load_state()                # the badge carries the retry
+        text = self._BADGE_LOOK.get(st, (f"Loading {pct if pct is not None else 0} %",))[0]
+        if btn.text() != text:
+            btn.setText(text)
             btn.adjustSize()
-        btn.setToolTip(tip)
+        if btn.toolTip() != tip:
+            btn.setToolTip(tip)
         self._place_done_badge()
-        btn.show()
-        btn.raise_()
+        if btn.isHidden():
+            btn.show()
+            btn.raise_()
 
     def completeness(self):
         """The badge shown now: (state, percent), or None while it is hidden."""
@@ -2184,20 +2194,28 @@ class ChartPanel(Panel):
         if cb is not None:
             cb()
 
-    def _place_done_badge(self, *_a) -> None:
-        """Pin the badge inside the plot area's bottom-right corner (the load label
-        sits bottom-left, the legend top-right)."""
-        btn = self._done_btn
-        vb = getattr(self._pi, "vb", None)
-        if btn is None or vb is None:
+    def _reserve_badge_room(self, px: int) -> None:
+        """Grow the plot's bottom margin by `px` (0: give it back): the strip under
+        the time axis's labels the completeness badge sits in."""
+        px = max(0, int(px))
+        lay = getattr(self._pi, "layout", None)
+        if lay is None or px == self._badge_room:
             return
-        rect = vb.sceneBoundingRect()
-        corner = self.plot.mapFromScene(rect.bottomRight())
-        btn.adjustSize()
-        btn.move(max(0, int(corner.x()) - btn.width() - 6),
-                 max(0, int(corner.y()) - btn.height() - 6))
-        if self._load_lbl is not None and not self._load_lbl.isHidden():
-            self._place_load_label()                   # the label makes room for it
+        left, top, right, bottom = lay.getContentsMargins()
+        lay.setContentsMargins(left, top, right, max(0.0, bottom - self._badge_room) + px)
+        self._badge_room = px
+
+    def _place_done_badge(self, *_a) -> None:
+        """Pin the badge at the right of the strip under the time axis (the load
+        label sits inside the plot's bottom-left corner, the legend top-right)."""
+        btn = self._done_btn
+        pi = self._pi
+        if btn is None or self._done_state is None or pi is None:
+            return
+        self._reserve_badge_room(btn.height() + 2)
+        corner = self.plot.mapFromScene(pi.sceneBoundingRect().bottomRight())
+        btn.move(max(0, int(corner.x()) - btn.width() - 4),
+                 max(0, int(corner.y()) - btn.height() - 1))
 
     def clear_history(self):
         self._zoom_timer.stop()                   # cancel a pending zoom re-query for the OLD

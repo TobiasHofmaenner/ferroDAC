@@ -290,7 +290,7 @@ def test_export_verbs_fail_loudly_on_hub_data_they_could_not_read(control_surfac
         with pytest.raises(ControlError) as ei:
             s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read")
         assert "Foreline · Hub (hub/y)" in str(ei.value)
-        assert "did not say which data it holds" in str(ei.value)
+        assert "the hub could not be reached, so Foreline · Hub (hub/y)" in str(ei.value)
         from ferrodac.store.exportcheck import span_text
         hub.cov_down = False
         with pytest.raises(ControlError) as ei:
@@ -298,6 +298,20 @@ def test_export_verbs_fail_loudly_on_hub_data_they_could_not_read(control_surfac
                                          "dest": str(tmp_path / "b")}, scope="control")
         assert "Foreline · Hub (hub/y)" in str(ei.value)
         assert span_text(1002.0, 1008.0) in str(ei.value)
+        assert not (tmp_path / "b").exists()           # what it wrote is removed
+        # 'sources': an assistant exports this PC's own channels while the hub is
+        # unreachable (before: every export.csv errored until the hub was back)
+        w.dashboard._sources["dev/x"] = SourcePort(
+            "dev/x", "X", "float", "µV", "Dev", "device")
+        w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
+        hub.cov_down = True
+        out = s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0,
+                                        "sources": ["dev/x"]}, scope="read")
+        assert "[µV]" in out["csv"] and "Foreline" not in out["csv"]
+        with pytest.raises(ControlError, match="no such source to export: nope/z"):
+            s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0,
+                                      "sources": ["nope/z"]}, scope="read")
+        hub.cov_down = False
         del w.dashboard._sources["hub/y"]
         w.dashboard._sources["dev/x"] = SourcePort(
             "dev/x", "X", "float", "µV", "Dev", "device")

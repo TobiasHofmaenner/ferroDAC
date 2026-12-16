@@ -20,14 +20,20 @@ The live dashboard, the app's ChartFeed, the shared ReplayController and the sha
 TimeContext are never touched. `ready()` reports when the window's draws and the
 re-stream have landed; the caller then checks `missing()` (DESIGN §22 I-16: a
 stretch the hub holds that a read could not serve, after its retries, fails the
-export instead of writing an incomplete plot), calls `prepare_export()`, exports
-`copies`, and calls `close()`.
+export instead of writing an incomplete plot) and, past its deadline,
+`still_loading()`, calls `prepare_export()`, exports `copies`, and calls `close()`.
+
+The private re-stream reads STRICTLY (`_CheckedReplayReader`): a hub read that
+fails is recorded instead of being read as "no data", and `missing()` names the
+processor curves computed from it, so a computed curve with a hole fails the export
+as a stored one does.
 """
 
 from __future__ import annotations
 
 import logging
 
+import numpy as np
 from qtpy.QtCore import QCoreApplication, QEvent, QSize, Qt
 
 from ..core.reading import Reading
@@ -38,6 +44,50 @@ from .chartfeed import ChartFeed
 log = logging.getLogger("ferrodac")
 
 _FALLBACK_SIZE = QSize(800, 500)       # for a copy of a panel that was never laid out
+
+
+class _CheckedReplayReader:
+    """The private re-stream's reader (DESIGN §22 I-16): for a series only the hub
+    holds, the resolver's reads through a CheckedExportReader, so a hub read that
+    fails — or a hub coverage the hub did not give — is RECORDED (`failed`: [(key,
+    (t0, t1), message)]) and read as nothing, never silently as "no data". A series
+    this PC holds is read as before (its strict read would wait up to the bulk
+    timeout on a hung hub's coverage for every source); the per-tick local reads and
+    everything else are the resolver's own."""
+
+    def __init__(self, resolver):
+        from ..store.exportcheck import CheckedExportReader
+        self._r = resolver
+        self._checked = CheckedExportReader(resolver)
+        self.failed: list = []
+
+    def __getattr__(self, name):
+        return getattr(self._r, name)
+
+    def _local(self, sid) -> bool:
+        held = getattr(self._r, "holds_locally", None)
+        return held is None or bool(held(sid))
+
+    def read_raw(self, sid, t0, t1, local_only: bool = False):
+        if local_only or self._local(sid):
+            return self._r.read_raw(sid, t0, t1, local_only=local_only)
+        return self._read(self._checked.read_raw_strict, sid, t0, t1,
+                          (np.empty(0), np.empty(0)))
+
+    def read_raw_trace(self, sid, t0, t1, local_only: bool = False):
+        if local_only or self._local(sid):
+            return self._r.read_raw_trace(sid, t0, t1, local_only=local_only)
+        return self._read(self._checked.read_raw_trace_strict, sid, t0, t1, [])
+
+    def _read(self, read, sid, t0, t1, empty):
+        from ..store.exportcheck import ExportIncomplete
+        try:
+            return read(sid, t0, t1)
+        except ExportIncomplete as exc:              # recorded, then "nothing read"
+            span = getattr(exc.__cause__, "span", None) or (float(t0), float(t1))
+            self.failed.append((str(sid), (float(span[0]), float(span[1])), str(exc)))
+            log.warning("plot export: %s", exc)
+            return empty
 
 
 class OffscreenPlotRender:
@@ -75,11 +125,13 @@ class OffscreenPlotRender:
             cp.show()                            # lays the plot out; never on screen
             self.copies.append((p, cp))
         self.tc = TimeContext(width=max(1e-3, self.window[1] - self.window[0]))
+        # the re-stream reads strictly: a failed hub read is recorded (I-16)
+        self._restream = _CheckedReplayReader(resolver)
         self.replay = ReplayController(
             None, resolver, self.tc,
             sources=sources if sources is not None else dashboard.replay_source_keys,
-            on_reset=self._reset, reader=resolver, runner=runner, gui_pump=gui_pump,
-            exclusive="plot-render")
+            on_reset=self._reset, reader=self._restream, runner=runner,
+            gui_pump=gui_pump, exclusive="plot-render")
         # view_spec=False: the copies are framed by start() (zoom_time) and draw exactly
         # the recording's window — no margins, no bracketing (DESIGN §22 I-15 is the
         # interactive chart's)
@@ -145,15 +197,67 @@ class OffscreenPlotRender:
         return self.feed.draws_pending() == 0 and not self.replay.loading
 
     def missing(self) -> list:
-        """What the copies' window reads could not serve once their retries ran out
-        (ChartFeed.failed_reads, DESIGN §22 I-14/I-16): [(curve name, key, [(a, b),
-        ...])], in copy order. Not empty: the export must fail, naming them, rather
-        than write a plot that silently misses that data."""
+        """What the copies' reads could not serve (DESIGN §22 I-14/I-16): [(curve
+        name, key, [(a, b), ...])], in copy order — a stored curve's window reads
+        once their retries ran out (ChartFeed.failed_reads), and a processor
+        curve on a copy whose input the re-stream could not read from the hub
+        (named "<curve> (computed from <input>)"). Not empty: the export must fail,
+        naming them, rather than write a plot that silently misses that data."""
         out = []
         for panel, key, spans in self.feed.failed_reads():
             name = panel.curve_name(key) if hasattr(panel, "curve_name") else key
             out.append((name, key, spans))
+        failed: dict = {}
+        for key, span, _msg in self._restream.failed:
+            failed.setdefault(key, []).append(span)
+        if failed:
+            for cp in self._panels():
+                for k in self._curve_keys(cp):
+                    src = self._input_of(k)
+                    if src in failed:
+                        name = cp.curve_name(k) if hasattr(cp, "curve_name") else k
+                        label = f"{name} (computed from {src})"
+                        out.append((label, label, failed[src]))
         return out
+
+    def _input_of(self, key):
+        """The stored source a processor output `key` is computed from (following a
+        chain of processors), or None for a key no processor copy outputs."""
+        seen = set()
+        while key not in seen:
+            seen.add(key)
+            proc = next((p for p in self.procs.values()
+                         if any(port.key == key for port in p.outputs())), None)
+            if proc is None:
+                return None if len(seen) == 1 else key
+            key = proc.input_key
+        return None
+
+    def still_loading(self) -> tuple:
+        """What has not landed yet: ([(name, key)] of the stored curves whose window
+        reads are in flight or due, whether a copy still waits for the re-stream —
+        it runs and a copy draws from it: a processor output, a spectrum)."""
+        names = []
+        replayed = False
+        for cp in self._panels():
+            if not hasattr(cp, "set_window_curve"):
+                replayed = True                      # a spectrum / waterfall copy
+                continue
+            owned = self.feed.owned_keys(cp)
+            replayed = replayed or any(k not in owned for k in self._curve_keys(cp))
+            for k in owned:
+                st = self.feed.read_state(cp, k)
+                if st["inflight"] or st["due"]:
+                    names.append((cp.curve_name(k) if hasattr(cp, "curve_name") else k,
+                                  k))
+        return names, bool(self.replay.loading and replayed)
+
+    @staticmethod
+    def _curve_keys(cp) -> list:
+        try:
+            return list(cp.curve_keys())
+        except Exception:                            # noqa: BLE001 — a copy torn down
+            return []
 
     def prepare_export(self) -> None:
         """Draw what a throttle timer still holds, give spectrum copies the trend

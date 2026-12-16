@@ -103,7 +103,8 @@ on it instead of writing an incomplete plot).
 I-16 — completeness (ui/chartcomplete.py). `on_change(panel)` is told of every change
 of a chart's read state (a request sent or waiting, a read's outcome, a navigation);
 `read_state(panel, key)` hands out a curve's reads in flight, the spans its reads
-served and failed to serve and when its last read settled, `asked_until(panel)` the
+served and failed to serve and when its last read settled (by `clock`, the check's
+clock too), `asked_until(panel)` the
 "now" of the chart's last navigation or gesture. `reread()` reads a curve's missing
 stretches again and `retry()` gives a chart's failed reads a fresh retry chain (the
 badge's "Incomplete — retry").
@@ -254,6 +255,8 @@ class ChartFeed:
         # "now" at its last navigation or gesture (data stamped later is not expected
         # yet: a parked chart at the live edge is never "loading" what arrives after)
         self.on_change = None
+        self.clock = time.monotonic                  # the settle stamps' clock (a test's
+        #                                              frame clock replaces it)
         self._settled_at: dict[tuple[int, str], float] = {}
         self._detail_failed: dict[tuple[int, str, str], list] = {}   # the last detail's
         #   failed spans as it failed them: a detail reads the wanted view at its density,
@@ -1050,7 +1053,7 @@ class ChartFeed:
         parts an earlier read drew "missing")."""
         pk = (id(panel), key)
         tag = (*pk, slot)
-        self._settled_at[pk] = time.monotonic()      # I-16: the coverage map must be
+        self._settled_at[pk] = self.clock()          # I-16: the coverage map must be
         #                                              newer to call the curve complete
         if span is not None:
             got = _minus((float(span[0]), float(span[1])), failed)
@@ -1594,7 +1597,7 @@ class ChartFeed:
           the slots whose retries ran out (or that have none), merged;
           ``retrying``: the same of the slots whose retry is due or whose read is in
           flight;
-        - ``settled``: the monotonic time its last read settled (0.0: none yet)."""
+        - ``settled``: when its last read settled, by `clock` (0.0: none yet)."""
         pid = id(panel)
         inflight, served, failed, retrying = [], [], [], []
         due = (pid, key) in self._late_due

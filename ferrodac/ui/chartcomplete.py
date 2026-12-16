@@ -3,21 +3,26 @@ I-16, the user's ask of 2026-12-15: a visual aid that says the data is all in, o
 still loading and not complete yet, and the assurance that in the end it is all
 there).
 
-Each PARKED chart gets one of three states, shown as a badge in its plot's
-bottom-right corner (ChartPanel.set_completeness) and summed up in the status bar
-(`on_summary`):
+Each PARKED chart gets one of three states, shown as a badge in the margin under
+its time axis, at the right (ChartPanel.set_completeness), and summed up in the
+status bar (`on_summary`):
 
 - COMPLETE — only after the data the chart holds for its view was COMPARED with
   the coverage map (Resolver.coverage_display: the hub's GetCoverage for each
-  curve's source, the local base tiers' coverage for local data), the map fetched
-  after the curve's last read settled: every covered stretch of the view is drawn.
-  A recording gap (not in the map) is not "missing". Never while a covered stretch
-  is undrawn, failed or has a read in flight or a retry due.
-- LOADING NN % — reads in flight or due, or a stretch still missing that the check
-  is about to read again; NN is the share of the view's covered time that is drawn.
+  curve's source, asked after the curve's last read settled, and the local base
+  tiers' coverage): every covered stretch of the view is drawn. A recording gap
+  (not in the map) is not "missing". Never while a covered stretch is undrawn,
+  failed or has a read in flight or a retry due, and never when the hub was not
+  heard from after the read (with a hub attached).
+- LOADING NN % — reads in flight or due, the map not asked yet since the last read,
+  or a stretch still missing that the check is about to read again; NN is the
+  share of the view's covered time that is drawn.
 - INCOMPLETE — a read failed and its retries ran out (ChartFeed, I-14), the hub did
-  not say which data it holds for a curve only it holds, or a stretch stayed missing
-  after the re-reads. Clicking the badge (or the status bar) reads it again.
+  not answer when asked for its map after the read (for a curve this PC holds too:
+  only this PC's data could be checked), or a stretch stayed missing after its
+  re-reads. Clicking the badge (or the status bar) reads it again; a map the hub
+  did not give is asked again by itself, so the chart turns complete once the hub
+  answers and nothing is missing.
 
 How a stretch counts as drawn: the curve's reads (ChartFeed.read_state) SERVED it,
 and the curve's buffer has no hole there (`holes`): no step between two drawn
@@ -25,26 +30,36 @@ samples wider than both GAP_MIN_S and GAP_K times the local cadence — the rule
 store splits its coverage with (store.intervals.gap_threshold), so a covered
 stretch with such a hole holds data the chart does not show (a hub that received it
 after the read). A missing stretch is read again by `check()` (ChartFeed.reread),
-at most _REREADS times per curve and navigation; a hole that a successful re-read
-leaves is a real gap the map does not split (verified, not read again until the
-map changes there).
+at most _REREADS times PER STRETCH (a hole met later, elsewhere, has its own); a
+hole that a successful re-read leaves is a real gap the map does not split
+(verified, not read again until the map changes there). A map that changed for a
+curve (data arriving: a bench uploading its backlog) starts its re-read budget over.
+
+The map job (the hub's coverage per curve, one GetCoverage each) rides the
+ReadService: ONE job at a time, never a second while its worker still runs; it
+stops asking the hub after _JOB_BUDGET_S (the rest go in the next job) or after one
+ask that sat on its deadline (a hung hub), after which the hub is asked again only
+every _BACKOFF_S, one curve first — so a hung hub holds at most one read worker for
+one RPC timeout per minute (§21.4, I-14).
 
 "Expected" ends at "now" of the chart's last navigation or gesture
 (ChartFeed.asked_until): data stamped after it is new data, not missing data, so a
 parked chart at the live edge is not "loading" forever. LIVE and PLAYING show no
-badge: there is nothing to load.
+badge: there is nothing to load. Curves the window reads do not draw (processor
+outputs: the replay re-stream) are not counted; the badge's tooltip names them.
 
-Display only. Reads ride the ReadService (the coverage map: one job in flight, its
-result marshalled to the GUI thread); Qt-free (the panels are duck-typed).
+Display only. Times are the feed's clock (ChartFeed.clock: the monotonic time its
+reads settle by). Qt-free (the panels are duck-typed).
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import time
 import warnings
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -54,6 +69,7 @@ from ..store.intervals import intersect as _intersect
 from ..store.intervals import merge as _merge
 from ..store.intervals import subtract as _subtract
 from ..store.replay import Mode
+from ..store.resolver import HUB_ANSWERED, HUB_CACHED, HUB_NONE, HUB_SILENT
 
 __all__ = ["COMPLETE", "INCOMPLETE", "LOADING", "ChartCheck", "ChartCompleteness",
            "CurveCheck", "holes", "span_text"]
@@ -62,12 +78,16 @@ log = logging.getLogger("ferrodac")
 
 COMPLETE, LOADING, INCOMPLETE = "complete", "loading", "incomplete"
 _RECHECK_S = 10.0       # a complete chart's coverage map is asked again this often
-_SLOW_S = 2.0           # a coverage job this slow (a hung hub) ...
-_BACKOFF_S = 60.0       # ... holds the periodic re-ask back this long
-_REREADS = 2            # re-reads of a curve's missing stretches per navigation
+_SILENT_RECHECK_S = 10.0   # ... and one the hub did not answer for (it comes back)
+_BACKOFF_S = 60.0       # after an ask that sat on its deadline (a hung hub), the hub
+#                         is asked again only this often, one curve first
+_HUNG_RPC_S = 0.5       # an unanswered ask this slow sat on its deadline (readtier)
+_JOB_BUDGET_S = 2.0     # a map job stops asking the hub after this; the rest wait
+_COV_LOST_S = 30.0      # a job whose worker finished but whose answer never came
+_REREADS = 2            # re-reads of one missing stretch (per stretch, per map)
 _NEIGHBOURS = 8         # drawn steps each side of a hole that set its local cadence
-_COV_STUCK_S = 30.0     # a coverage job not answered after this is asked again
 _SETTLED = 0.01         # the view counts as settled within this share of its width
+_NEVER = -math.inf
 
 
 def holes(x, spans, floor: float = GAP_MIN_S, k: float = GAP_K,
@@ -130,18 +150,36 @@ class CurveCheck:
     failed: list = field(default_factory=list)
     why: str = ""
     idle: bool = False                 # no read in flight or due
-    fresh: bool = False                # the map was fetched after its last read
+    fresh: bool = False                # compared with a map asked after its last read
+    silent: bool = False               # the hub did not answer when asked after it
 
 
 @dataclass
 class ChartCheck:
     """A chart: the worst state of its curves and the drawn share (0-100; at most 99
-    while not complete)."""
+    while not complete). `unchecked`: the names of its curves the check does not
+    count (processor outputs, drawn from the replay re-stream)."""
     state: str
     percent: int
     expected: float
     drawn: float
     curves: list = field(default_factory=list)
+    unchecked: list = field(default_factory=list)
+
+
+@dataclass
+class _Map:
+    """A curve's coverage map as the check holds it: the merged intervals, whether a
+    local tier holds the series, whether the hub ever gave its part, and when (the
+    feed's clock, the job's ask) a map was last COMPARABLE (the hub answered, or
+    there is no hub) and the hub was last found not answering."""
+    intervals: list
+    local: bool = False
+    hub_known: bool = False
+    hub: str = HUB_NONE
+    fresh_at: float = _NEVER
+    silent_at: float = _NEVER
+    error: bool = False                # the last ask raised (a local tier's error)
 
 
 class ChartCompleteness:
@@ -155,20 +193,23 @@ class ChartCompleteness:
         self._reads = reads                # () -> ReadService | None
         self._tc = time_context            # () -> TimeContext | None
         self._panels = panels              # () -> iterable of dashboard panels
-        # the clock ChartFeed stamps a settled read with (read_state()["settled"])
-        self._clock = time.monotonic
         self.on_summary = None             # callback(summary | None), see summary()
-        self._cov: dict = {}               # key -> (asked_at, intervals, known)
+        self._cov: dict = {}               # key -> _Map
         self._cov_want: set = set()
-        self._cov_busy: float | None = None   # when the job in flight was asked
-        self._recheck_after = 0.0          # no periodic re-ask before (a slow hub)
+        self._job = None                   # the map job: {"asked", "running"} or None
+        self._quiet_until = _NEVER         # a hung hub: not asked before (feed clock)
         self._gen = None
         self._gap_ok: dict = {}            # (pid, key) -> holes a re-read left: gaps
         self._verify: dict = {}            # (pid, key) -> holes a re-read was asked for
-        self._tries: dict = {}             # (pid, key) -> re-reads in this generation
+        self._tries: dict = {}             # (pid, key) -> [(a, b, n)]: stretches re-read
         self._checks: dict = {}            # pid -> ChartCheck | None (shown)
         self._summary = None
         feed.on_change = self._changed
+
+    def _clock(self) -> float:
+        """The feed's clock (ChartFeed.clock): the one its reads settle by."""
+        clk = getattr(self._feed, "clock", None) or time.monotonic
+        return float(clk())
 
     # -- what the app and the tests read -----------------------------------------
     def state(self, panel):
@@ -179,6 +220,10 @@ class ChartCompleteness:
         """(state, percent, incomplete charts) over every chart with a badge, or
         None (no chart to check: LIVE, playing, no stored curve)."""
         return self._summary
+
+    def busy(self) -> bool:
+        """A map job is in flight (its worker runs, or its answer is on its way)."""
+        return self._job is not None
 
     # -- events ------------------------------------------------------------------
     def _changed(self, panel) -> None:
@@ -205,10 +250,14 @@ class ChartCompleteness:
                 continue
             settled = self._settled(panel)
             for c in chk.curves:
-                cov = self._cov.get(c.key)
-                if (c.state == COMPLETE and now >= self._recheck_after
-                        and (cov is None or now - cov[0] > _RECHECK_S)):
-                    self._cov_want.add(c.key)            # late data: ask the map again
+                m = self._cov.get(c.key)
+                last = _NEVER if m is None else max(m.fresh_at, m.silent_at)
+                if c.silent:                             # is the hub back?
+                    if now - last > _SILENT_RECHECK_S:
+                        self._cov_want.add(c.key)
+                elif (c.state == COMPLETE or (c.state == INCOMPLETE and not c.failed)) \
+                        and now - last > _RECHECK_S:     # late data: ask the map again
+                    self._cov_want.add(c.key)            #   (a change re-reads it)
                 if (c.state == LOADING and c.missing and c.idle and c.fresh
                         and settled):
                     self._reread(panel, c)
@@ -221,14 +270,13 @@ class ChartCompleteness:
         """"Incomplete — retry" (the badge, or the status bar for every incomplete
         chart): failed reads get a fresh retry chain (ChartFeed.retry), missing
         stretches are read again with their re-read count reset, and the coverage
-        map is asked again."""
+        map is asked again — the hub too, also while it is held back as hung."""
         tc = self._tc()
         if tc is None or tc.mode is not Mode.PARKED:
             return
         if panel is None:
             targets = [p for p in self._panels()
-                       if (self._checks.get(id(p)) or ChartCheck("", 0, 0, 0)).state
-                       == INCOMPLETE]
+                       if getattr(self._checks.get(id(p)), "state", None) == INCOMPLETE]
         else:
             targets = [panel]
         for p in targets:
@@ -237,16 +285,17 @@ class ChartCompleteness:
             for key in keys:
                 for d in (self._tries, self._gap_ok, self._verify):
                     d.pop((pid, key), None)
-                cov = self._cov.get(key)
-                if cov is not None:                  # stale: Loading until it is asked
-                    self._cov[key] = (float("-inf"), cov[1], cov[2])
+                m = self._cov.get(key)
+                if m is not None:                    # stale: Loading until it is asked
+                    self._cov[key] = replace(m, fresh_at=_NEVER, silent_at=_NEVER)
                 self._cov_want.add(key)
             self._feed.retry(p)
             chk = self._evaluate(p)
             for c in (chk.curves if chk is not None else ()):
                 if c.missing and c.idle:
                     self._reread(p, c)
-        self._recheck_after = 0.0
+        if targets:
+            self._quiet_until = _NEVER               # the user asks the hub now
         self._ask_coverage()
         for p in targets:
             self._show(p)
@@ -273,14 +322,22 @@ class ChartCompleteness:
         tol = _SETTLED * max(1e-9, want[1] - want[0])
         return abs(lo - want[0]) <= tol and abs(hi - want[1]) <= tol
 
+    def _tried(self, pk, span) -> int:
+        """How often a stretch overlapping `span` was read again (this map)."""
+        a, b = span
+        return max((n for x, y, n in self._tries.get(pk, ()) if x < b and y > a),
+                   default=0)
+
     def _reread(self, panel, c) -> None:
         pk = (id(panel), c.key)
-        n = self._tries.get(pk, 0)
-        if n >= _REREADS:
+        todo = [s for s in c.missing if self._tried(pk, s) < _REREADS]
+        if not todo:
             return
-        if self._feed.reread(panel, c.key, c.missing):
-            self._tries[pk] = n + 1
-            self._verify[pk] = _merge(self._verify.get(pk, []) + list(c.missing))
+        if self._feed.reread(panel, c.key, todo):
+            counts = [self._tried(pk, s) + 1 for s in todo]
+            self._tries.setdefault(pk, []).extend(
+                (float(a), float(b), n) for (a, b), n in zip(todo, counts, strict=True))
+            self._verify[pk] = _merge(self._verify.get(pk, []) + list(todo))
 
     def _evaluate(self, panel):
         """The chart's ChartCheck now, or None (no badge)."""
@@ -305,7 +362,14 @@ class ChartCompleteness:
         pct = 100 if expected <= 0 else int(100.0 * drawn / expected)
         if state != COMPLETE:
             pct = min(pct, 99)
-        return ChartCheck(state, max(0, pct), expected, drawn, curves)
+        owned = set(keys)
+        try:
+            other = [k for k in panel.curve_keys() if k not in owned]
+        except Exception:                            # noqa: BLE001 — a panel torn down
+            other = []
+        unchecked = [panel.curve_name(k) if hasattr(panel, "curve_name") else str(k)
+                     for k in other]
+        return ChartCheck(state, max(0, pct), expected, drawn, curves, unchecked)
 
     def _curve(self, panel, key, lo, hi) -> CurveCheck:
         pid = id(panel)
@@ -313,9 +377,14 @@ class ChartCompleteness:
         name = panel.curve_name(key) if hasattr(panel, "curve_name") else key
         view = [(lo, hi)] if hi > lo else []
         rs = self._feed.read_state(panel, key)
-        cov = self._cov.get(key)
-        known = cov is not None and bool(cov[2])
-        expected = _intersect(cov[1], view) if cov is not None and known else list(view)
+        m = self._cov.get(key) or _Map([])          # no map yet: asked, never answered
+        settled = rs["settled"]
+        fresh = m.fresh_at >= settled
+        silent = not fresh and m.silent_at >= settled
+        # where data is: the map, unless nothing says where (no map yet, or a hub
+        # that never answered for a series no local tier holds) — then the view
+        mapped = (m.local or m.hub_known or m.hub == HUB_NONE) and key in self._cov
+        expected = _intersect(m.intervals, view) if mapped else list(view)
         exp = _length(expected)
         pending = bool(rs["due"] or _intersect(_merge(rs["inflight"]), view))
         failed = _intersect(rs["failed"], expected)
@@ -326,9 +395,8 @@ class ChartCompleteness:
         except Exception:                            # noqa: BLE001 — a curve torn down
             drawn_x = np.empty(0)
         gaps = _subtract(_merge(holes(drawn_x, expected)), self._gap_ok.get(pk, []))
-        fresh = cov is not None and cov[0] >= rs["settled"]
         idle = not pending and not retrying
-        if idle and fresh and known and pk in self._verify:
+        if idle and fresh and pk in self._verify:
             # the re-read landed: a hole it left is a gap the map does not split
             # (every tier answered and holds nothing there, I-14) — not missing
             ok = _intersect(gaps, self._verify.pop(pk))
@@ -343,20 +411,30 @@ class ChartCompleteness:
             state = LOADING
         elif failed:
             state, why = INCOMPLETE, "the hub did not answer"
-        elif not fresh:
-            state = LOADING
-            self._cov_want.add(key)                  # compare with a newer map
-        elif not known:
-            state, why = INCOMPLETE, "the hub did not say which data it holds"
-        elif missing:
-            if self._tries.get(pk, 0) < _REREADS:
-                state = LOADING
+        elif fresh:
+            if not missing:
+                state = COMPLETE
+            elif any(self._tried(pk, s) < _REREADS for s in missing):
+                state = LOADING                      # read again by the next pass
             else:
                 state, why = INCOMPLETE, "data the hub holds is still not drawn"
+        elif silent:
+            state = INCOMPLETE
+            if m.error:
+                why = "its list of stretches could not be read (see the Log)"
+            elif m.local:
+                why = ("the hub did not answer, so only this PC's data could be "
+                       "checked (the hub may hold more)")
+            elif not m.hub_known:
+                why = "the hub did not say which data it holds"
+            else:
+                why = ("the hub did not answer, so the drawing could not be "
+                       "checked against what it holds now")
         else:
-            state = COMPLETE
+            state = LOADING
+            self._cov_want.add(key)                  # compare with a newer map
         return CurveCheck(key, name, state, exp, drawn, missing, failed, why,
-                          idle=idle, fresh=fresh)
+                          idle=idle, fresh=fresh, silent=silent)
 
     # -- showing it -----------------------------------------------------------------
     def _show(self, panel):
@@ -411,16 +489,19 @@ class ChartCompleteness:
 
     @staticmethod
     def _tooltip(chk) -> str:
-        if chk.state == COMPLETE:
-            return ("Complete: every stretch of this view that the hub and this PC "
-                    "hold data for is drawn (checked against their coverage).")
         lines = []
-        if chk.state == LOADING:
+        if chk.state == COMPLETE:
+            hub = any(c.state == COMPLETE for c in chk.curves)
+            lines.append("Complete: every stretch of this view that holds data is "
+                         "drawn — checked against the list of stretches the hub and "
+                         "this PC hold data for." if hub else "Complete.")
+        elif chk.state == LOADING:
             lines.append(f"Loading: {chk.percent} % of the time this view holds data "
                          "for is drawn.")
         else:
-            lines.append("Incomplete: some data the hub or this PC holds for this view "
-                         "is not drawn. Click to read it again.")
+            lines.append("Incomplete: some data the hub or this PC may hold for this "
+                         "view is not drawn, or could not be checked. Click to read "
+                         "it again.")
         for c in chk.curves:
             if c.state == COMPLETE:
                 continue
@@ -429,9 +510,14 @@ class ChartCompleteness:
                      + (" …" if len(spans) > 3 else "")) if spans else ""
             text = f"• {c.name}: " + (c.why or ("loading" if c.state == LOADING
                                                  else "not complete"))
-            if where:
+            if where and not c.silent:
                 text += f" — {where}"
             lines.append(text)
+        if chk.unchecked:
+            names = ", ".join(chk.unchecked[:4]) + (" …" if len(chk.unchecked) > 4
+                                                    else "")
+            lines.append(f"Not checked: {names} (computed from other channels while "
+                         "the window replays).")
         return "\n".join(lines)
 
     def _publish(self) -> None:
@@ -463,12 +549,16 @@ class ChartCompleteness:
 
     # -- the coverage map -------------------------------------------------------------
     def _ask_coverage(self) -> None:
-        """Fetch the coverage map of the wanted keys on the read pool: ONE job in
-        flight (a stuck one is given up after _COV_STUCK_S); keys wanted meanwhile
-        go in the next."""
+        """Fetch the coverage map of the wanted keys on the read pool (module
+        docstring): ONE job at a time — none while one's worker still runs; one
+        whose worker finished but whose answer never came is given up after
+        _COV_LOST_S. Keys wanted meanwhile go in the next."""
         now = self._clock()
-        if self._cov_busy is not None and now - self._cov_busy < _COV_STUCK_S:
-            return
+        job = self._job
+        if job is not None:
+            if job["running"] or now - job["asked"] < _COV_LOST_S:
+                return
+            self._job = None                         # finished, its answer lost
         if not self._cov_want:
             return
         reads, resolver = self._reads(), self._resolver()
@@ -477,44 +567,85 @@ class ChartCompleteness:
         fn = getattr(resolver, "coverage_display", None)
         if fn is None:
             return
-        keys = sorted(self._cov_want)
+        # the longest unasked first (never asked: first of all), so a job that stops
+        # at its budget never starves the keys after it behind the periodic re-asks
+        keys = sorted(self._cov_want, key=lambda k: (self._last_ask(k), k))
         self._cov_want.clear()
-        asked = now
+        quiet = now < self._quiet_until              # a hung hub: do not ask it
+        job = {"asked": now, "running": True, "quiet": quiet}
 
         def work():                                  # read pool: no panel access
-            return {k: fn(k) for k in keys}
+            out: dict = {}
+            hung = False
+            t0 = time.monotonic()
+            try:
+                for k in keys:
+                    ask = not (quiet or hung) and time.monotonic() - t0 < _JOB_BUDGET_S
+                    try:
+                        got = fn(k, ask_hub=ask)
+                    except Exception:                # noqa: BLE001 — that key only
+                        log.debug("coverage map of %s not read", k, exc_info=True)
+                        got = None
+                    out[k] = (got, ask)
+                    if (ask and got is not None and got.hub == HUB_SILENT
+                            and got.took >= _HUNG_RPC_S):
+                        hung = True                  # ask no more: a hung hub
+            finally:
+                job["running"] = False
+            return out, hung
 
-        self._cov_busy = asked
+        self._job = job
         try:
             reads.call(work, key="chart-coverage-map",
-                       on_result=lambda res: self._cov_done(asked, keys, res),
-                       on_error=lambda exc: self._cov_done(asked, keys, None))
+                       on_result=lambda res: self._cov_done(job, keys, res),
+                       on_error=lambda exc: self._cov_done(job, keys, None))
         except Exception:                            # noqa: BLE001 — the pool shut down
-            self._cov_busy = None
+            self._job = None
+            self._cov_want.update(keys)
             log.debug("chart coverage map not asked", exc_info=True)
 
-    def _cov_done(self, asked, keys, res) -> None:
-        """The coverage map landed (GUI thread): keep it, drop a verified gap where
-        it changed, and check every chart again."""
-        if self._cov_busy == asked:
-            self._cov_busy = None
-        if self._clock() - asked > _SLOW_S:          # a hung hub held a read worker:
-            self._recheck_after = self._clock() + _BACKOFF_S   # re-ask it seldom
+    def _last_ask(self, key) -> float:
+        """When the key's map was last asked (answered or not); never: -inf."""
+        m = self._cov.get(key)
+        return _NEVER if m is None else max(m.fresh_at, m.silent_at)
+
+    def _cov_done(self, job, keys, res) -> None:
+        """The coverage map landed (GUI thread): keep it, start the re-read budget
+        over and drop a verified gap where it changed, and check every chart again."""
+        if self._job is job:
+            self._job = None
+        out, hung = res if res is not None else ({}, False)
+        asked = job["asked"]
+        if hung:                                     # a hung hub held a read worker:
+            self._quiet_until = self._clock() + _BACKOFF_S   # ask it seldom
+        quiet = job["quiet"] or hung
         for key in keys:
-            got = (res or {}).get(key)
-            old = self._cov.get(key)
-            if got is None:                          # the job failed: not known
-                self._cov[key] = (asked, old[1] if old else [], False)
+            got, ask = out.get(key, (None, False))
+            old = self._cov.get(key) or _Map([])
+            if got is None:                          # the job (or this key) failed:
+                self._cov[key] = replace(old, silent_at=asked, error=True)
                 continue
-            ivs, known = got
-            ivs = [(float(a), float(b)) for a, b in ivs]
-            if old is not None and old[1] != ivs:
-                delta = _merge(_subtract(ivs, old[1]) + _subtract(old[1], ivs))
-                for pk in [pk for pk in self._gap_ok if pk[1] == key]:
-                    if _intersect(self._gap_ok[pk], delta):
+            ivs = [(float(a), float(b)) for a, b in got.intervals]
+            new = replace(old, intervals=ivs, local=bool(got.local),
+                          hub_known=bool(got.hub_known), hub=got.hub, error=False)
+            if got.hub in (HUB_ANSWERED, HUB_NONE):
+                new = replace(new, fresh_at=asked)
+            elif got.hub == HUB_SILENT or quiet:     # asked and not answered, or
+                new = replace(new, silent_at=asked)  #   held back from a hung hub
+            elif got.hub == HUB_CACHED:
+                self._cov_want.add(key)              # past the job's budget: next job
+            if ivs != old.intervals:
+                delta = _merge(_subtract(ivs, old.intervals) + _subtract(old.intervals, ivs))
+                for pk in [pk for pk in set(self._gap_ok) | set(self._verify)
+                           | set(self._tries) if pk[1] == key]:
+                    # the map changed (data arriving): what was re-read or verified
+                    # there counts for nothing, and the re-read budget starts over
+                    if pk in self._gap_ok:
                         self._gap_ok[pk] = _subtract(self._gap_ok[pk], delta)
-                        self._tries.pop(pk, None)    # new data there: read it again
-            self._cov[key] = (asked, ivs, bool(known))
+                    if pk in self._verify:
+                        self._verify[pk] = _subtract(self._verify[pk], delta)
+                    self._tries.pop(pk, None)
+            self._cov[key] = new
         for panel in list(self._panels()):
             self._show(panel)
         self._publish()

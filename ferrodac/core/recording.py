@@ -20,6 +20,10 @@ import time
 
 from .tag import RECORDING       # the Qt-free source (markers.py re-exports it but is Qt)
 
+# a recording card's comment when its export at Stop failed (the data stays in the
+# store; the card's Export writes it again)
+EXPORT_FAILED_COMMENT = "export failed — use ⬇ CSV on this card to export it again"
+
 
 class RecordingController:
     def __init__(self, *, markers, resolver, store_writer, run_export, runs_dir,
@@ -92,7 +96,12 @@ class RecordingController:
             self._commit(f"Recorded {os.path.basename(dest)}")
 
         def fail(msg):
-            self._on_status(f"Recording kept; export failed: {msg}", 8000)
+            # the card says so too (a status line is easy to miss): its placeholder
+            # comment becomes the failure — the data is kept in the store either way
+            m = self._markers.get(mid)
+            if m is not None and (m.comment or "") in ("recording…", ""):
+                self._markers.update(mid, comment=EXPORT_FAILED_COMMENT)
+            self._on_status(f"Recording kept; export failed: {msg}", 30000)
 
         self._on_status("■ Saving recording in the background…", 4000)
         self._run_export(dest, sources, t0, t1, flush=True,

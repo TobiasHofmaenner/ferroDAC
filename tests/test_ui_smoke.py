@@ -1918,6 +1918,180 @@ def test_recording_plot_export_fails_loudly_on_hub_data_it_could_not_read(
 
 
 @pytest.mark.ui
+def test_recording_plot_export_writes_no_plot_while_a_chart_read_never_landed(
+        qapp, make_window, monkeypatch, tmp_path):
+    """DESIGN §22 I-16: the deadline passed with a stored curve's window read still
+    in flight (a hub that neither answers nor fails): the plot used to be written
+    anyway, "may be incomplete" in the status bar for 10 s — for a procedure's
+    ctx.plot nothing at all. No plot now; the status bar names the curve."""
+    import time as _time
+    calls = _spy_exporter(monkeypatch)
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        held = []
+
+        def never(series, t0, t1, max_points=2000, *, key=None, on_result=None,
+                  on_error=None, bracket=False):
+            held.append(series)                    # the read never answers
+            return None
+        monkeypatch.setattr(w.reads, "query_display", never)
+        got = []
+        job = w._render_recording_plots(rid, str(tmp_path), on_done=got.append,
+                                        timeout_s=0.5)
+        assert _process_until(qapp, lambda: got, 10.0)
+        msg = w.statusBar().currentMessage()
+        assert held and got == [[]] and calls == []
+        assert "(dev/a) still loading after 0.5 s, so no plot was written" in msg, msg
+        assert job["error"] and "dev/a" in job["error"]
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_recording_plot_export_fails_on_a_processor_input_the_hub_did_not_deliver(
+        qapp, make_window, monkeypatch, tmp_path):
+    """A chart of a processor's output whose input only the hub holds: the export's
+    private re-stream read it with the non-strict read, which takes a failed hub
+    read for "no data" — the computed curve came out with a hole, the plot written,
+    the badge and the status bar silent. The re-stream now reads it strictly: the
+    export writes no plot and names the computed curve and its input."""
+    import time as _time
+    from ferrodac.analysis import PROCESSOR_TYPES
+    from ferrodac.analysis.processor import Port, Processor
+    from ferrodac.net.readtier import HubReadError
+    from ferrodac.ui.workspace import SourcePort
+
+    class _Double(Processor):
+        kind = "cc_double"
+        label = "Double"
+        accepts = "float"
+        id_prefix = "ccdbl"
+        requires_gui = True
+
+        def outputs(self):
+            return [Port(f"ccdbl/{self.id}", "doubled", "float", "")]
+
+        def process(self, value):
+            return {f"ccdbl/{self.id}": 2.0 * float(value)}
+
+    class Hub:                                        # holds hub/x; ReadRaw fails
+        def coverage(self, series):
+            return [(now - 4000.0, now - 3700.0)] if series == "hub/x" else []
+
+        def coverage_strict(self, series):
+            return self.coverage(series)
+
+        def cached_coverage(self, series):
+            return self.coverage(series)
+
+        def query(self, series, t0, t1, max_points=2000):
+            return np.array([]), np.array([])
+
+        def read_raw(self, series, t0, t1):
+            return np.array([]), np.array([])
+
+        def read_raw_bulk(self, series, t0, t1):
+            raise HubReadError(f"hub read of {series}: DEADLINE_EXCEEDED",
+                               series=series, span=(t0, t1))
+
+    monkeypatch.setitem(PROCESSOR_TYPES, _Double.kind, _Double)
+    calls = _spy_exporter(monkeypatch)
+    now = _time.time()
+    w = make_window()
+    try:
+        db = w.dashboard
+        _, rid = _recording_with_chart(w, now)
+        w.resolver.set_remote(Hub())
+        db._sources["hub/x"] = SourcePort("hub/x", "X", "float", "", "hub", "device")
+        proc = db.add_processor(_Double.kind, "hub/x")
+        derived = db.add_panel("chart")
+        db.set_route(f"ccdbl/{proc}", derived, True)
+        got = []
+        job = w._render_recording_plots(rid, str(tmp_path), on_done=got.append)
+        assert _process_until(qapp, lambda: got, 15.0)
+        msg = w.statusBar().currentMessage()
+        assert got == [[]] and calls == [], msg
+        assert "(computed from hub/x)" in msg and "no plot was written" in msg, msg
+        assert "computed from hub/x" in job["error"]
+    finally:
+        w.resolver.clear_remote()
+        w.close()
+
+
+@pytest.mark.ui
+def test_a_failed_file_export_is_shown_in_a_box_not_only_the_status_bar(
+        qapp, make_window, monkeypatch, tmp_path):
+    """File ▸ Export that stops (hub data it should hold not read, §22 I-16): the
+    reason went to an 8 s status line that a long message ran off the window's edge.
+    Now a box says it, the readable sentence first, and nothing is left behind."""
+    from qtpy.QtWidgets import QFileDialog
+    from ferrodac.store.exportcheck import ExportIncomplete
+    _fake_doc_export(monkeypatch, error=ExportIncomplete(
+        "Foreline (hub/f) could not be read from the hub for 2026-12-16 09:39:00 – "
+        "09:48:00, so nothing was written. Try again when the hub answers."))
+    folder = tmp_path / "exports"
+    folder.mkdir()
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: str(folder)))
+    import os
+    import time as _time
+    w = make_window()
+    try:
+        _recording_with_chart(w, _time.time())         # a source to export
+        w._on_export()
+        _wait_tasks(w, qapp)
+        assert _process_until(qapp, lambda: getattr(w, "_export_failure_box", None)
+                              is not None, 5.0)
+        box = w._export_failure_box
+        assert box.isVisible() and not box.isModal()
+        assert box.text().startswith("Export failed: Foreline (hub/f) could not be read")
+        assert w.statusBar().currentMessage() == box.text()
+        assert os.listdir(folder) == []            # no half-written bundle
+        box.close()
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
+def test_doc_export_shows_both_failures_when_csv_and_plots_fail(qapp, make_window,
+                                                                monkeypatch):
+    """doc /rec Export now with the hub down: the CSV export and the plot render both
+    fail. The render's message used to replace the CSV's at once (the CSV failure,
+    which names the channel and span, reached only the log). Both are shown now."""
+    import time as _time
+    from qtpy.QtCore import QTimer
+    from ferrodac.store.exportcheck import ExportIncomplete
+    _fake_doc_export(monkeypatch, error=ExportIncomplete(
+        "Foreline (hub/f) could not be read from the hub for 09:39 – 09:48"))
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+
+        def render(rec_id, dest_dir, spec=None, on_done=None, timeout_s=60.0):
+            job = {"error": "could not read A (dev/a) from the hub"}
+
+            def fire():                            # as _start_offscreen.finish does
+                try:
+                    on_done([])
+                finally:
+                    w.statusBar().showMessage(f"Recording plots failed: {job['error']}")
+            QTimer.singleShot(0, fire)
+            return job
+        monkeypatch.setattr(w, "_render_recording_plots", render)
+        got = []
+        w._export_recording_for_doc(rid, got.append)
+        _wait_tasks(w, qapp)
+        assert _process_until(qapp, lambda: got and "Export failed"
+                              in w.statusBar().currentMessage(), 5.0)
+        msg = w.statusBar().currentMessage()
+        assert "Foreline (hub/f) could not be read" in msg
+        assert "Recording plots failed: could not read A (dev/a)" in msg
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
 def test_recording_plot_export_answered_when_window_closes(qapp, make_window,
                                                             monkeypatch, tmp_path):
     """Closing the window while an export waits for its data stops it, deletes its
