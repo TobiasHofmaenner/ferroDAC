@@ -238,6 +238,17 @@ procedure outputs under `reports/` (the same run on two machines; both end with
 one copy), and reports anything else in the status bar — **Project ▸ History…** is the manual path
 (Push / Pull) for those.
 
+In a hub project your dashboard is always kept in one of the project's shared
+**layouts** (the one marked as open in the Workspace tree), so a chart name or a
+new panel reaches everyone: the others see it when they next open the project or
+start the app. Sharing a project that has no layout yet saves your dashboard as
+its **Default** layout. If a colleague changed the layout since you last had the
+project open, opening it shows their version; if your copy here also held
+changes, it is kept first, next to the project's folder (the status bar names the
+file; **File ▸ Open Layout…** opens it). A project shared with an older ferroDAC
+whose dashboard was kept only on this computer gets it back as a new layout
+named *Working layout* and your computer's name.
+
 ## If something is off
 
 - *A device shows NaN or an error badge*: open 🔌 Devices; the device's row

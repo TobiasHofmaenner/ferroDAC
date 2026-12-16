@@ -951,6 +951,55 @@ skipped): the next edit no longer writes the values loaded before over a colleag
 name or bookmarks and publishes them. The version and `git_remote` stay this
 machine's (the records own them).
 
+**The working layout is bound to a shared layout (1.4.2, bug #20 cause 1).** A
+hub project's dashboard lived only in this machine's `working.json` (per machine,
+ignored by git) whenever no named layout was bound to it, so its chart names
+reached nobody: sharing a local project left the binding on the folder left
+behind (or there was no named layout at all — the startup Default project has
+none), and a deleted or File ▸ Open'ed layout left it unbound. Now a hub copy's
+dashboard is always bound to one of its named layouts, which the record and git
+carry (`MainWindow._restore_working_session`, `_bind_shared_layout`):
+- *Sharing* binds the active project's dashboard first (the named layout with the
+  same content, else a new one, saved before the share commit so the record
+  carries it) and then moves the binding to the ☁ copy's file, with this
+  machine's working session written into the copy, bound; a project shared while
+  not open that has no named layout gets a "Default" made from its working
+  session. A restart after sharing your only local project lands on the ☁ copy
+  (the folder left behind is never re-adopted, `ensure_default`), bound.
+- *An unbound session* (what 1.4.1 left) is bound on the next open: to the named
+  layout holding the same content, else saved as a NEW layout — "Default" when
+  the project has none, else "Working layout <host>" (never over an existing
+  file) — and published at once. A hub project opened with no working session
+  here opens its first layout (also at startup).
+- *A reopen* (a project switch or a restart) finds two copies of the bound layout:
+  this machine's session and the shared file, which a colleague's record or a git
+  pull may have changed since. The working session carries a per-machine note,
+  `shared_layout_base` = `{"layout": <stem>, "shared": <sha256>, "here": <sha256
+  or null>}`: the `canonical_layout` of what the shared file held when this
+  machine last loaded or wrote it (`_layout_on_disk`), and of the dashboard then
+  (`_layout_baseline`). `core.layoutbase.reopen_choice` decides: the same content
+  → the session; the file unchanged since → the session, and a change made here
+  that never reached the file (a failed write) is written and published by the
+  next autosave; changed elsewhere only → the shared layout, shown inside this
+  machine's session (its devices, window and panel arrangement stay); changed on
+  both sides, or no note (a 1.4.1 session: 1.4.1 wrote the session and the file
+  together, so a difference is an arrival after it) → the shared layout, and the
+  session is first copied byte for byte to `hub_cache/<id>.working-<UTC>.json`
+  (beside the cache folder: per machine, never in the project's files or
+  history; File ▸ Open Layout opens it). The status bar says which and why. A
+  local project restores its session as before.
+- The autosave writes the named layout BEFORE the working session, so the note is
+  never ahead of the file it describes, and a project switch runs the autosave
+  (a rename inside its 1.5 s debounce reached only `working.json` before).
+
+The shared files keep their format (`version`, `devices`, `layout`, `dock`; the
+note lives only in `working.json`), so 1.4.0/1.4.1 benches read and write them as
+before; 1.4.1 rewrites `working.json` without the note, which then counts as
+absent. Not covered here: a colleague's version arriving while the project is
+OPEN is still shown only at the next reopen (live re-apply, 1.4.3), an edit made
+here on top of the stale view still wins (keep-ours, until 1.5.0 merges layouts),
+and a local clone of a hub project restores its session as a local project does.
+
 `Project.apply_record` (which the hub uses to write its project folders) is
 unchanged: the decisions are `ProjectManager.apply_hub_record`'s. Still open until R1
 merges layouts: a NEWER record that carries a layout unchanged since the last one
