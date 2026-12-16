@@ -693,25 +693,26 @@ def test_a_damaged_store_is_kept_aside_and_the_session_still_restores(
     assert any(n.startswith(f"{pid}.json.corrupt-") for n in os.listdir(store.parent))
 
 
-def test_a_fresh_open_keeps_a_group_split_and_places_the_rest_side_by_side(
-        qapp, make_window, tmp_path):
-    """A project opened with no session of its own (a fresh clone, a first switch):
-    its panels come side by side, as in 1.4.2 (the file's arrangement is PR 14b's),
-    but a group box's inner arrangement is decoded from the layout and applied with
-    the group at its final size — 1.4.2 applied it at 100x30 and a 25/75 split came
-    back even (bug a)."""
+@pytest.mark.parametrize("written_by", ["1.4.3", "1.4.2"])
+def test_a_fresh_open_shows_the_files_arrangement_with_its_group_split(
+        qapp, make_window, tmp_path, written_by):
+    """A project opened with no session of its own (a fresh clone, a first switch)
+    shows its layout file's arrangement (PR 14b, DESIGN §8.5.4: its key, or, in a
+    file 1.4.2 wrote, its blobs decoded) — 1.4.2 put every panel side by side — and
+    a group box's inner arrangement is applied with the group at its final size:
+    1.4.2 applied it at 100x30 and a 25/75 split came back even (bug a)."""
     w = _start(qapp, make_window, (780, 740), side=False)
     ids, intent = _build(qapp, w)
     gid = ids["Turbo"]
     other = w._project_mgr.track(str(tmp_path / "Other"), "Other")
-    w._write_session(other.layout_path("Bench"))
+    path = other.layout_path("Bench")
+    w._write_session(path)
+    if written_by == "1.4.2":                          # no key: the blobs are read
+        _hand_edit(path, lambda d: d.pop("arrangement"))
     w._switch_project(other.id)
     _pump(qapp, 300)
     tree = w._arranger.tree()
-    top = [pid for pid, kind, group in w._arranger.panel_rows() if not group]
-    assert A.leaves(tree["areas"]["top"]["node"]) == top
-    assert A.diff({"areas": intent["groups"][gid]["areas"]},
-                  {"areas": tree["groups"][gid]["areas"]}) == []
+    assert A.diff(intent, tree) == []
     errs = [e for e in _split_errors(w, tree) if e[0].startswith(gid)]
     assert errs and _off(errs) == [], errs
 
@@ -979,7 +980,8 @@ def test_a_store_that_cannot_be_written_never_fails_the_layout_save(
     os.rmdir(store.path + ".tmp")
     w._do_autosave()
     rec = json.loads(open(store.path, encoding="utf-8").read())
-    assert len(A.tree_leaves(rec["layouts"]["Main"]["local"])) == len(w.dashboard.panels())
+    # a solo project keeps its arrangement as the layout's own (Q-A6: no `local`)
+    assert len(A.tree_leaves(rec["layouts"]["Main"]["shared"])) == len(w.dashboard.panels())
 
 
 def test_a_store_that_could_not_be_read_is_read_again(qapp, make_window, tmp_path):
@@ -1030,6 +1032,7 @@ def test_a_group_that_does_not_restore_is_reported_with_the_open(
     ids, _intent = _build(qapp, w)
     path = str(tmp_path / "s.json")
     w._write_session(path)
+    _hand_edit(path, lambda d: d.pop("arrangement"))   # a file 1.4.2 wrote: no key
 
     def refuse(data):
         raise A.BlobError("a Qt state this build does not read")
@@ -1092,7 +1095,10 @@ def test_file_open_shows_a_layout_file_written_since_by_someone_else(
     w._arranger.apply(intent)
     w._arranger.first_pass()
     _pump(qapp, 100)
-    _hand_edit(path, lambda d: d["dock"].__setitem__("workspace", blob))
+    def theirs_by_142(d):                              # 1.4.2 drops the key it does not
+        d["dock"]["workspace"] = blob                  # know and writes its own blob
+        d.pop("arrangement", None)
+    _hand_edit(path, theirs_by_142)
     w._open_layout(path)
     _pump(qapp, 100)
     shown = w._arranger.tree()["areas"]["top"]["node"]["sizes"]

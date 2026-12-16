@@ -163,19 +163,48 @@ def test_a_bench_without_a_layout_change_does_not_republish_over_a_colleague(
 
 
 @pytest.mark.ui
-def test_a_local_project_layout_is_still_written_on_every_autosave(qapp, make_window):
-    """The gate is for SHARED (hub) layouts only: a local project's named layout
-    keeps being rewritten from the dashboard, as before."""
+def test_a_solo_project_layout_is_written_after_a_change_only(qapp, make_window):
+    """A solo project (no hub record, no git remote) has nobody to share with, so its
+    named layout keeps this bench's arrangement, window and devices (Q-A6) — but it
+    is written only after a content change or a change of the arrangement, no
+    longer on every autosave (1.4.2), and a missing file comes back at the next such
+    write, not at a bare autosave."""
     import os
+    import time as _time
+    from ferrodac.core import arrangement as A
     w = make_window()
+    w.show()
     p = w._project_mgr.active
+    assert not A.has_colleagues(p)
     path = p.layout_path("Overview")
     w._write_session(path)
     w._active_layout_path = path
     w._layout_baseline = w._layout_content_key()
+    w._autosave_on = True
+    before = os.stat(path).st_mtime_ns
+    _time.sleep(0.02)
+    w._do_autosave()                             # nothing changed: nothing written
+    assert os.stat(path).st_mtime_ns == before
     os.remove(path)
     w._do_autosave()
+    assert not os.path.exists(path)              # …not even a missing file
+    w.dashboard.add_panel("numeric", title="Added")     # a content change: written
+    w._autosave_timer.stop()
+    w._do_autosave()
     assert os.path.exists(path)
+    data = json.load(open(path, encoding="utf-8"))
+    assert "geometry" in data["dock"] and "window" in data["dock"]   # this bench's
+    assert A.diff(data["arrangement"], w._arranger.tree()) == []
+    os.remove(path)                              # an arrangement change: written
+    t = w._arranger.tree()
+    root = t["areas"]["top"]["node"]
+    root["sizes"] = [0.7, 0.3] if len(root["sizes"]) == 2 else root["sizes"]
+    w._arranger.apply(t)
+    w._arranger.first_pass()
+    w._do_autosave()
+    assert os.path.exists(path)
+    assert json.load(open(path, encoding="utf-8"))["arrangement"]["areas"]["top"][
+        "node"]["sizes"] == [0.7, 0.3]
 
 
 def test_canonical_layout_ignores_the_window_derived_dock_blob():
@@ -243,16 +272,14 @@ def _shared_project(w, layouts=None):
 
 
 @pytest.mark.ui
-def test_an_arrangement_change_is_kept_in_the_hub_layout_without_a_republish(
+def test_an_arrangement_change_stays_on_this_bench_without_a_write_or_a_republish(
         qapp, make_window):
-    """Tabbing two charts changes no layout CONTENT: nothing is republished, but the
-    named layout still keeps the arrangement (and the devices) — reopening it after
-    another layout shows the charts tabbed, as before the patch.
-
-    1.4.3 (DESIGN §8.5.3): only a user's gesture changes the arrangement, so the
-    tabbing is made in Edit layout (a programmatic tabifyDockWidget alone is undone
-    by the next open); leaving Edit layout takes the new structure. PR 14b rewrites
-    this test (the shared file's bytes then stay unchanged: bug b)."""
+    """Tabbing two charts (a gesture in Edit layout) changes no layout CONTENT and is
+    this bench's own until it is shared on purpose (DESIGN §8.5.3, §8.5.6): this
+    bench's arrangement store holds it as ``local``, the shared file's bytes stay as
+    they were (1.4.2 rewrote them with this bench's blob: bug b), nothing is
+    republished, and reopening the layout after another one shows it tabbed."""
+    from ferrodac.core import arrangement as A
     w = make_window()
     hub = _shared_project(w)
     c1 = w.dashboard.default_sink_id
@@ -260,40 +287,48 @@ def test_an_arrangement_change_is_kept_in_the_hub_layout_without_a_republish(
     w._do_autosave()                             # Default (two charts) goes up
     hub.deliver()
     sent = len(hub.published[w])
-    w._write_session(w._project_mgr.get(PID).layout_path("Other"))   # untabbed
-    before = _session_on_disk(w, "Default")["dock"]["workspace"]
+    p = w._project_mgr.get(PID)
+    w._write_session(p.layout_path("Other"))     # untabbed
+    raw = open(p.layout_path("Default"), "rb").read()
     w.edit_action.setChecked(True)               # Edit layout: the user tabs them
     w.workspace.tabifyDockWidget(_dock(w, c1), _dock(w, c2))
     _pump(qapp, lambda: False, 0.05)
     w.edit_action.setChecked(False)
     w._do_autosave()                             # what closeEvent runs
     assert len(hub.published[w]) == sent         # an arrangement is not republished…
-    assert _session_on_disk(w, "Default")["dock"]["workspace"] != before   # …but kept
-    p = w._project_mgr.get(PID)
+    assert open(p.layout_path("Default"), "rb").read() == raw   # …nor written there
+    mine = w._arrangement_store().local("Default")
+    assert mine is not None and any("tabs" in str(a) for a in mine["areas"].values())
+    assert A.diff(mine, w._arranger.tree()) == []
     w._open_layout(p.layout_path("Other"))
     assert _dock(w, c2) not in w.workspace.tabifiedDockWidgets(_dock(w, c1))
     w._open_layout(p.layout_path("Default"))
     assert _dock(w, c2) in w.workspace.tabifiedDockWidgets(_dock(w, c1))
     assert len(hub.published[w]) == sent
+    assert open(p.layout_path("Default"), "rb").read() == raw
 
 
 @pytest.mark.ui
-def test_an_older_hub_layout_file_is_kept_up_to_date_until_a_colleague_replaces_it(
+def test_an_older_hub_layout_file_is_not_rewritten_without_a_content_change(
         qapp, make_window):
     """A named layout an older version wrote loads into a dashboard whose layout
-    reads differently (the import fills in what the file lacked): it is still this
-    bench's file, so the autosave rewrites it (unpublished). Once a colleague's
-    layout has landed in it, it is theirs and is left alone."""
+    reads differently (the import fills in what the file lacked). 1.4.2 rewrote it
+    at the next autosave (unpublished, but git carried it, and a colleague whose
+    note held the file as it was then read "changed elsewhere"); since 1.4.3 a file
+    is written only after a content change (bug b, DESIGN §8.5.7): its bytes stay,
+    and nothing is published. A colleague's version that lands in it later is left
+    alone as well."""
     old = {"version": 1, "layout": {"panels": [{"id": "chart-1", "kind": "chart",
                                                 "title": "Old chart"}]}}
     w = make_window()
     hub = _shared_project(w, {"Default": json.dumps(old)})
-    assert w._active_layout_path == w._project_mgr.get(PID).layout_path("Default")
+    p = w._project_mgr.get(PID)
+    assert w._active_layout_path == p.layout_path("Default")
     assert w.dashboard.export_layout() != old["layout"]   # the import filled it in
+    raw = open(p.layout_path("Default"), "rb").read()
     w._do_autosave()
     assert hub.published[w] == []
-    on_disk = _session_on_disk(w, "Default")
-    assert on_disk["layout"] == w.dashboard.export_layout() and "dock" in on_disk
+    assert open(p.layout_path("Default"), "rb").read() == raw
     theirs = {"version": 1, "layout": {"panels": [{"id": "chart-1", "kind": "chart",
                                                    "title": "Their chart"}]}}
     hub.publish(None, {**hub.record, "version": 2,

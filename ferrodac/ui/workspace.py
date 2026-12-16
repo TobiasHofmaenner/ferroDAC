@@ -29,6 +29,7 @@ manual routes are not affected.
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import threading
 import time
@@ -415,6 +416,9 @@ class GroupPanel(Panel):
 # Built-in plot-export render settings (px + dpi). A project default and per-panel
 # overrides layer on top of this; height 0 = preserve the panel's on-screen aspect.
 EXPORT_DEFAULT = {"width": 1600, "height": 0, "dpi": 96}
+# the keys of a layout dict this build reads; any other (a later version's) is kept
+_LAYOUT_KEYS = frozenset({"panels", "detectors", "processors", "routes", "default_sink",
+                          "export_default", "cursors"})
 
 
 class Dashboard(QObject):
@@ -525,6 +529,11 @@ class Dashboard(QObject):
         self._foreign_panels: list = []
         self._foreign_processors: list = []
         self._foreign_detectors: list = []
+        # keys of the layout and of a known panel's state this build does not know
+        # (a later version's): kept and re-exported, so this version never strips
+        # them (DESIGN §8.4, §8.5.2)
+        self._foreign_layout: dict = {}
+        self._foreign_state: dict = {}           # panel id -> {key: value}
         self._restore_problems: list = []
         self._remote_names: dict = {}            # uuid -> name (hub-viewer devices)
         self._remote_sinks: dict = {}            # uuid -> [app Sink] (for the control dialog)
@@ -887,6 +896,7 @@ class Dashboard(QObject):
         panel = self._panels.get(pid)
         if panel is None:
             return
+        self._foreign_state.pop(pid, None)
         if isinstance(panel, GroupPanel):        # its children survive at the top level
             for child in [c for c, g in self._group_of.items() if g == pid]:
                 self.move_panel(child, None)
@@ -1181,6 +1191,9 @@ class Dashboard(QObject):
             if pid in self._group_of:
                 entry["group"] = self._group_of[pid]
             st = panel.state() if hasattr(panel, "state") else {}
+            extra = self._foreign_state.get(pid)
+            if extra:                                  # a later version's keys, kept
+                st = {**extra, **(st or {})}
             if st:
                 entry["state"] = st
             if getattr(panel, "export_spec", None):    # per-panel render override
@@ -1210,6 +1223,8 @@ class Dashboard(QObject):
                "routes": routes, "default_sink": self.default_sink_id}
         if self.export_default:
             out["export_default"] = self.export_default
+        for k, v in self._foreign_layout.items():      # a later version's keys, kept
+            out.setdefault(k, copy.deepcopy(v))
         return out
 
     def export_spec_for(self, panel) -> dict:
@@ -1300,6 +1315,9 @@ class Dashboard(QObject):
         self._foreign_panels = []
         self._foreign_processors = []
         self._foreign_detectors = []
+        self._foreign_layout = {k: copy.deepcopy(v) for k, v in data.items()
+                                if k not in _LAYOUT_KEYS}
+        self._foreign_state = {}
         self._restore_problems = []
         problem = self._restore_problems.append
         entries = data.get("panels", [])
@@ -1331,6 +1349,7 @@ class Dashboard(QObject):
                         deferred_groups.append((panel, p["state"]))
                     else:
                         panel.set_state(p["state"])
+                    self._keep_foreign_state(pid, panel, p["state"])
                 if panel is not None and p.get("export_spec"):
                     panel.export_spec = p["export_spec"]
             except Exception as exc:                     # noqa: BLE001 — per entry
@@ -1401,6 +1420,25 @@ class Dashboard(QObject):
                                 exc_info=True)
                     problem(f"route {src} -> {sink} could not be applied: {exc}")
         self._emit_ports()
+
+    def _keep_foreign_state(self, pid: str, panel, saved) -> None:
+        """Keep the keys of a panel's saved ``state`` that its ``state()`` does not
+        give back (a later version's), so export_layout writes them again. A group's
+        inner blob ("dock") is its own; its other keys are kept."""
+        if not isinstance(saved, dict):
+            return
+        if isinstance(panel, GroupPanel):
+            known = {"dock"}
+        else:
+            try:
+                known = set(panel.state() or {})
+            except Exception:                            # noqa: BLE001 — per entry
+                log.warning("panel %r: its state could not be read back", pid,
+                            exc_info=True)
+                return
+        extra = {k: copy.deepcopy(v) for k, v in saved.items() if k not in known}
+        if extra:
+            self._foreign_state[pid] = extra
 
     def restore_problems(self) -> list:
         """What the last import_layout could not restore, one human-readable line per

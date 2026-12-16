@@ -5,7 +5,10 @@ The guards pass: within one workspace area of a fixed size, a saveState/restoreS
 round trip is pixel-exact and keeps the tab order and the current tab; a group's inner
 split survives a layout round trip; a restart brings the arrangement back at the final
 window size, keeps a strip the user dragged taller, and keeps the ratios a save made
-while clamped; a drag is saved at once (PR 14a, DESIGN §8.5.3). Every other test is an
+while clamped; a drag is saved at once (PR 14a, DESIGN §8.5.3). A project without a
+working session shows its layout file's arrangement; opening a layout of a project with
+colleagues keeps this bench's window; neither a first open nor device activity
+rewrites an unedited layout (PR 14b, DESIGN §8.5.4-§8.5.7). Every other test is an
 xfail(strict=True) probe of a measured fidelity loss, with the PR that fixes it and the
 cause in its reason. When a fix lands its probe XPASSes, which strict turns into a
 failure: drop the marker then and keep the test as the regression guard.
@@ -132,6 +135,54 @@ def _restart(qapp, make_window, app_dir):
             break
     _pump(qapp, 200)
     return w
+
+
+def _with_remote(path):
+    """Give the project folder ``path`` a git remote: a project with colleagues
+    (DESIGN §8.5.2), like a local clone of a hub project."""
+    import subprocess
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    subprocess.run(["git", "-C", str(path), "remote", "add", "origin",
+                    "https://hub.invalid/project.git"], check=True)
+
+
+def _project(w, tmp_path, name, kind):
+    """A project to open: "solo" (a local folder), "git-remote" (one with a git
+    remote) or "hub" (a hub project's cache folder, from a record). Returns it; a hub
+    project's layouts are given with ``_put_layout``."""
+    if kind == "hub":
+        rec = {"id": f"hub-{name}", "name": name, "version": 1, "deleted": False,
+               "sources": [], "windows": [], "layouts": {}}
+        w.hub._on_project_gui(rec)
+        return w._project_mgr.get(rec["id"])
+    p = w._project_mgr.track(str(tmp_path / name), name)
+    if kind == "git-remote":
+        _with_remote(p.path)
+    return p
+
+
+def _put_layout(w, p, name, data):
+    """Layout ``name`` of project ``p`` holds ``data`` (as it arrives: a hub record
+    for a hub project, a git pull otherwise)."""
+    if getattr(p, "is_hub", False):
+        rec = {"id": p.id, "name": p.name, "version": 2, "deleted": False,
+               "sources": [], "windows": [],
+               "layouts": {name: json.dumps(data, indent=2)}}
+        w.hub._on_project_gui(rec)
+    else:
+        with open(p.layout_path(name), "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+    return p.layout_path(name)
+
+
+def _as_saved(w):
+    """This bench's session as a layout file a colleague saved it (1.4.2's form:
+    devices, window and blobs, plus 1.4.3's arrangement key)."""
+    data = w._session_data()
+    data["arrangement"] = {**__import__("ferrodac.core.arrangement", fromlist=["x"])
+                           .canonical(w._arranger.tree()),
+                           "shared_by": "LABOR-1", "shared_at": "2026-12-16T10:00:00Z"}
+    return data
 
 
 # -- guards: what already holds ----------------------------------------------------------
@@ -297,16 +348,15 @@ def test_restart_applies_the_workspace_arrangement_at_the_final_size(
     assert first[0][1] <= 1 and off_by_px(w2) <= 1
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PR 14b (DESIGN §8.5.4 rule 3): _switch_project into a project that has named "
-    "layouts but no working.json (a fresh clone, a hub project's first open, a project "
-    "whose layouts arrived by git) imports only data['layout'] (_open_first_layout) "
-    "and drops the file's arrangement: 14a places every panel side by side (place "
-    "extras), as 1.4.2 did (measured: a 2-column/3-row arrangement became 5 panels "
-    "124 px wide, full height). 14b shows the file's arrangement (its key, else its "
-    "blob decoded), to within 1 px."))
+@pytest.mark.parametrize("written_by", ["1.4.3", "1.4.2"])
 def test_switching_to_a_project_with_only_named_layouts_keeps_the_arrangement(
-        qapp, make_window, tmp_path):
+        qapp, make_window, tmp_path, written_by):
+    """A project with named layouts but no working.json (a fresh clone, a hub
+    project's first open, a project whose layouts arrived by git) shows its layout
+    file's arrangement, to within 1 px: its key, or the blob of a file 1.4.2 wrote,
+    decoded (DESIGN §8.5.4 rules 1 and 3). 1.4.2 imported only data['layout'] and
+    put every panel side by side (measured: a 2-column/3-row arrangement became 5
+    panels 124 px wide, full height)."""
     from qtpy.QtCore import Qt
     w = make_window(app_dir=tmp_path / "app")
     w.resize(780, 740)
@@ -325,7 +375,12 @@ def test_switching_to_a_project_with_only_named_layouts_keeps_the_arrangement(
     _drag(qapp, w, w.workspace, x, y, 0, h * 3 // 10 - y)
     rects = _rects(d)
     other = w._project_mgr.track(str(tmp_path / "Other"), "Other")
-    w._write_session(other.layout_path("Bench"))     # the named layout, as saved
+    path = other.layout_path("Bench")
+    w._write_session(path)                           # the named layout, as saved
+    if written_by == "1.4.2":
+        data = json.load(open(path, encoding="utf-8"))
+        data.pop("arrangement")
+        json.dump(data, open(path, "w", encoding="utf-8"))
     w._switch_project(other.id)
     _pump(qapp, 200)
     got = _rects(w.dashboard)
@@ -333,40 +388,77 @@ def test_switching_to_a_project_with_only_named_layouts_keeps_the_arrangement(
     assert all(abs(u - v) <= 1 for k in rects for u, v in zip(got[k], rects[k], strict=True))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PR 14b (Q-A3; moved to a hub project then, with a solo counterpart): "
-    "_open_layout calls open_session(path) with geometry=True (app.py:4548-4552 → "
-    "4482-4485): a named layout carries the saving machine's window geometry and "
-    "outer dock state, so opening a colleague's layout moves and resizes this window "
-    "and resets its side docks (measured 1400x900 at 42,32 → 917x640 at 502,302; "
-    "navigator 373 → 240 px). Window chrome is per-machine state."))
-def test_opening_a_named_layout_keeps_this_machines_window(qapp, make_window, tmp_path):
+@pytest.mark.parametrize("kind", ["hub", "git-remote"])
+def test_opening_a_named_layout_keeps_this_machines_window(
+        qapp, make_window, tmp_path, kind):
+    """File ▸ Open (and the navigator's Open) of a layout in a project with
+    colleagues keeps this bench's window and requests no devices (Q-A3): the file's
+    are whichever bench wrote it last. 1.4.2 restored them (measured 1400x900 at
+    42,32 → 917x640 at 502,302; navigator 373 → 240 px)."""
+    w = make_window(app_dir=tmp_path / "app")
+    w.resize(600, 500)
+    w.move(150, 120)
+    w.show()
+    _pump(qapp, 200)
+    theirs = _as_saved(w)                            # "their" window: 600x500 at 150,120
+    theirs["devices"] = [{"uuid": "u-1", "driver": "fake_psu", "name": "Theirs"}]
+    p = _project(w, tmp_path, "Shared", kind)
+    w._switch_project(p.id)
+    _pump(qapp, 100)
+    path = _put_layout(w, p, "Theirs", theirs)
+    w.resize(740, 680)
+    w.move(10, 30)
+    _pump(qapp, 200)
+    mine = w.geometry().getRect()
+    asked = []
+    w.manager.request_devices = lambda devs: asked.append(devs)
+    w._open_layout(path)
+    _pump(qapp, 200)
+    assert w.geometry().getRect() == mine and asked == []
+    assert w._active_layout_path == path
+
+
+def test_opening_a_solo_projects_layout_restores_its_window_and_devices(
+        qapp, make_window, tmp_path):
+    """The solo counterpart (Q-A3): a project with no hub record and no git remote
+    keeps 1.4.2's File ▸ Open, so a layout there can still be a device set (its
+    window and devices come with it)."""
     w = make_window(app_dir=tmp_path / "app")
     w.resize(600, 500)
     w.move(150, 120)
     w.show()
     _pump(qapp, 200)
     path = w._project_mgr.active.layout_path("Theirs")
-    w._write_session(path)                           # "their" window: 600x500 at 150,120
+    w._write_session(path)                           # its window: 600x500 at 150,120
+    saved = w.geometry().getRect()
     w.resize(740, 680)
     w.move(10, 30)
     _pump(qapp, 200)
-    mine = w.geometry().getRect()
+    asked = []
+    w.manager.request_devices = lambda devs: asked.append(devs)
     w._open_layout(path)
     _pump(qapp, 200)
-    assert w.geometry().getRect() == mine
+    assert w.geometry().getRect() == saved and len(asked) == 1
 
 
-def test_dragging_a_splitter_schedules_an_autosave(qapp, make_window, tmp_path):
+@pytest.mark.parametrize("kind", ["git-remote", "solo"])
+def test_dragging_a_splitter_schedules_an_autosave(qapp, make_window, tmp_path, kind):
     """A separator dragged with the mouse is saved at once (with the usual 1.5 s
-    debounce): this bench's arrangement record and its working.json are written, the
-    open named layout's file is not (a gesture never writes a shared file). 1.4.2
-    scheduled nothing, so a crash lost the drag (PR 14a, DESIGN §8.5.3)."""
+    debounce): this bench's arrangement record and its working.json are written. In
+    a project with colleagues the open named layout's file is not (a gesture never
+    writes a shared file: the drag is this bench's ``local``); a solo project's
+    layout keeps it (Q-A6). 1.4.2 scheduled nothing, so a crash lost the drag (PR
+    14a, DESIGN §8.5.3)."""
+    from ferrodac.core import arrangement as A
+    from ferrodac.core.arrangement import ArrangementStore
     w = make_window(app_dir=tmp_path / "app")
     w.resize(780, 700)
     w.show()
     _pump(qapp, 200)
     _hide_side_docks(w)
+    if kind == "git-remote":
+        w._switch_project(_project(w, tmp_path, "Clone", kind).id)
+        _pump(qapp, 100)
     d = w.dashboard
     d.import_layout({})
     a = d.add_panel("numeric", title="a")
@@ -382,20 +474,23 @@ def test_dragging_a_splitter_schedules_an_autosave(qapp, make_window, tmp_path):
     named = open(path, "rb").read()
     working = open(p.working_path, "rb").read()
     store = w._arrangement_store()
-    before = store.local("Bench")
+    before = store.shown("Bench")
     x, y = _gap_right_of(_dock(d, a))
     _drag(qapp, w, w.workspace, x, y, -120)
     assert w._arrangement_timer.isActive()           # the save is scheduled
     w._arrangement_timer.stop()
     w._save_arrangement()                            # what the debounce runs
-    from ferrodac.core import arrangement as A
-    from ferrodac.core.arrangement import ArrangementStore
-    on_disk = ArrangementStore.load(store.path).local("Bench")
-    assert before is not None and on_disk is not None
-    assert A.diff(before, on_disk)                   # the drag is in the record
-    assert A.diff(on_disk, w._arranger.tree()) == []
+    on_disk = ArrangementStore.load(store.path)
+    assert before is not None and A.diff(before, w._arranger.tree())
     assert open(p.working_path, "rb").read() != working
-    assert open(path, "rb").read() == named          # the layout file is untouched
+    if kind == "git-remote":
+        assert A.diff(on_disk.local("Bench"), w._arranger.tree()) == []
+        assert open(path, "rb").read() == named      # the layout file is untouched
+    else:
+        assert on_disk.local("Bench") is None
+        assert A.diff(on_disk.shared_info("Bench")["tree"], w._arranger.tree()) == []
+        kept = json.load(open(path, encoding="utf-8"))["arrangement"]
+        assert A.diff(kept, w._arranger.tree()) == []
     assert not w._autosave_timer.isActive()
 
 
@@ -471,19 +566,16 @@ def _shares(dash, pids, axis):
     return [round(100.0 * s / sum(sizes), 1) for s in sizes]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PR 14b (bug b; plus hub and git-remote variants): "
-    "The first switch into a project whose named layout arrived by git or the hub (no "
-    "per-machine working.json) imports only data['layout'] (app.py:2801-2811) yet binds "
-    "that file as the live autosave target (_active_layout_path = path, app.py:2812); "
-    "the next autosave (_do_autosave → _write_session(self._active_layout_path), "
-    "app.py:4394-4396) then rewrites the SHARED file's dock['workspace'] and "
-    "dock['window'] with the default arrangement, and a hub project republishes it "
-    "(_republish_active_if_hub, app.py:4400). Measured: a saved Readout|Gauge|Bars tab "
-    "stack came back as three side-by-side docks, and re-opening the rewritten file "
-    "gave the same."))
+@pytest.mark.parametrize("kind", ["solo", "hub", "git-remote"])
 def test_first_open_of_a_shared_layout_does_not_rewrite_its_arrangement(
-        qapp, make_window, tmp_path):
+        qapp, make_window, tmp_path, kind):
+    """The first open of a layout that arrived by git or the hub (no working.json on
+    this machine) shows its arrangement, and the autosave after it does not write
+    this bench's over it (bug b, DESIGN §8.5.7): 1.4.2 imported only the panels,
+    bound the file and rewrote its dock blobs with the side-by-side default (and a
+    hub project republished it; measured: a Readout|Gauge|Bars tab stack came back
+    as three side-by-side docks). In a project with colleagues the file's bytes do
+    not change at all and nothing is published."""
     w = make_window(app_dir=tmp_path / "app")
     w.resize(780, 700)
     w.show()
@@ -502,14 +594,21 @@ def test_first_open_of_a_shared_layout_does_not_rewrite_its_arrangement(
     _pump(qapp, 100)
     saved_tabs = _tabs(w.workspace)
     assert saved_tabs == [["Readout", "Gauge*", "Bars"]]
-    shared = w._project_mgr.track(str(tmp_path / "Shared"), "Shared")
-    path = shared.layout_path("Bench")
-    w._write_session(path)              # the colleague's layout, as it arrives by git/hub
+    theirs = _as_saved(w)                # the colleague's layout, as it arrives
+    shared = _project(w, tmp_path, "Shared", kind)
+    path = _put_layout(w, shared, "Bench", theirs)
+    raw = open(path, "rb").read()
+    published = []
+    w._republish_active_if_hub = lambda: published.append(1)
     w._autosave_on = True
     w._switch_project(shared.id)        # first open on this machine: no working.json
     _pump(qapp, 100)
     assert w._active_layout_path == path
+    assert _tabs(w.workspace) == saved_tabs
+    w._autosave_timer.stop()
     w._do_autosave()                    # what the 1.5 s debounce runs
+    if kind != "solo":
+        assert open(path, "rb").read() == raw and published == []
     w.open_session(path)                # read back what is now in the shared file
     _pump(qapp, 200)
     assert _tabs(w.workspace) == saved_tabs
@@ -626,8 +725,9 @@ def test_a_save_while_clamped_does_not_lose_the_ratios(qapp, make_window, tmp_pa
     "at a restart. It restores working.json and re-binds the named layout that was "
     "open at quit (_relink_active_layout) without reading that file, so a newer "
     "version of it that arrived by git while the app was closed is not shown, and the "
-    "next autosave rewrites it from the working copy (hub projects compare with "
-    "core.layoutbase.reopen_choice instead)."))
+    "next edit here rewrites it from the working copy (hub projects compare with "
+    "core.layoutbase.reopen_choice instead). Since 1.4.3 a bare autosave no longer "
+    "rewrites a solo layout (Q-A6); an edit still does."))
 def test_a_layout_that_arrived_while_closed_is_not_overwritten_at_restart(
         qapp, make_window, tmp_path):
     app_dir = tmp_path / "app"
@@ -649,6 +749,8 @@ def test_a_layout_that_arrived_while_closed_is_not_overwritten_at_restart(
     w2 = _restart(qapp, make_window, app_dir)
     assert w2._active_layout_path == path        # the named layout is live again
     shown = [pp.title for pp in w2.dashboard.panels()]
+    w2.dashboard.add_panel("numeric", title="an edit here")
+    w2._autosave_timer.stop()
     w2._do_autosave()
     with open(path, encoding="utf-8") as fh:
         on_disk = json.load(fh)["layout"]["panels"][0]["title"]
@@ -692,27 +794,27 @@ def test_chart_legend_order_survives_a_layout_round_trip(qapp):
         area.close()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PR 14b (bug b; plus hub and git-remote variants): "
-    "Every manager.active_changed (each non-silent device write, a connect, an option "
-    "change: manager.py:1317-1328) runs Dashboard._rebuild_device_ports, which always "
-    "ends in _emit_ports (workspace.py:1342) → ports_changed → _schedule_autosave "
-    "(app.py:388) → _do_autosave, which rewrites the OPEN named layout and, for a hub "
-    "project, bumps and republishes the whole record (app.py:4394-4400, 2438-2442) — "
-    "with no layout edit at all. On a bench with live devices the shared file is "
-    "rewritten (with this machine's pixels) every few seconds; the write guard of the "
-    "layout-fidelity plan (step 6) must hold against this path, not only against the "
-    "first open."))
+@pytest.mark.parametrize("kind", ["solo", "hub", "git-remote"])
 def test_device_activity_does_not_rewrite_an_unedited_named_layout(
-        qapp, make_window, tmp_path):
+        qapp, make_window, tmp_path, kind):
+    """Every manager.active_changed (each non-silent device write, a connect, an
+    option change) re-emits the dashboard's ports, which schedules an autosave. 1.4.2
+    then rewrote the OPEN named layout with this bench's pixels every few seconds
+    and a hub project bumped and republished it, with no layout edit at all (bug b).
+    Since 1.4.3 nothing is written or published without a change (DESIGN §8.5.7)."""
     w = make_window(app_dir=tmp_path / "app")
     w.show()
     _pump(qapp, 200)
+    if kind != "solo":
+        p = _project(w, tmp_path, "Shared", kind)
+        w._switch_project(p.id)
+        _pump(qapp, 100)
     w.dashboard.import_layout({})
     w.dashboard.add_panel("numeric", title="n")
     path = w._project_mgr.active.layout_path("Bench")
     w._write_session(path)
     w._active_layout_path = path
+    w._layout_on_disk = (path, w._layout_content_key())
     w._autosave_on = True
     w._do_autosave()                                 # saved: nothing is edited after this
     _pump(qapp, 100)

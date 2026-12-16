@@ -213,6 +213,12 @@ class ProjectSyncService(QObject):
         """A sync of ``pid`` is running or waiting for a free slot."""
         return pid in self._inflight or pid in self._waiting
 
+    def running(self, pid: str) -> bool:
+        """A sync of ``pid`` is running on its git worker now (not one waiting for
+        a slot): it may be between a merge's write and its commit, so a layout
+        write waits for it (DESIGN §8.5.4). ``changed(pid)`` follows its end."""
+        return pid in self._inflight
+
     # -- git -------------------------------------------------------------------
     def set_git(self, probe) -> None:
         """The startup probe's answer (core.gitbin.GitProbe). While git does not
