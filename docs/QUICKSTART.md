@@ -318,5 +318,12 @@ one copy), and reports anything else in the status bar — **Project ▸ History
 - *The first device scan on Windows is slow*: known, and being worked on.
   Cameras appear at once (and the simulated devices, with **Show simulated
   devices** ticked); serial instruments follow.
+- *The hub is slow or does not answer*: the app keeps working. The status bar
+  says when the hub did not list its sources and that the app tries again in the
+  background; until it does, the Sources panel says it is waiting for the hub's
+  list of sources. Charts, waterfalls and Timeline tracks of a layout opened
+  meantime fill in once the hub lists its sources; after that a chart labels what
+  the hub could not send ("Loading", "Failed to load"). A pin leaves out a source
+  the hub has not listed yet and says so: pin again once the hub answers.
 - *Something crashed*: the app writes a crash log next to its data in
   `Documents/ferroDAC`; attach it to your report.

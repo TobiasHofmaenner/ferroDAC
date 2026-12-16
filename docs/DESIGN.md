@@ -2655,7 +2655,12 @@ call site:
   worker skeleton (daemon thread + Event stop + bounded join), or a
   `ReconnectingClient`-style asyncio-loop-in-thread if it owns a network session
   (confined to `net/`);
-- **GUI-thread scheduling** → a parented QTimer.
+- **GUI-thread scheduling** → a parented QTimer;
+- **a hub RPC the GUI needs** → never on the GUI thread: hub metadata (the source
+  catalog and its dtypes, coverage) is a cache the GUI reads and a worker fills
+  (`HubReadTier.refresh_catalog`, the coverage refresh), and a dialog's hub call
+  rides the ReadService with its result marshalled back (§22.4;
+  `tests/hanging_hub.py` drives the real window against a hub that never answers).
 
 Every worker is Qt-free and crosses back to the GUI ONLY via an explicitly
 `Qt.QueuedConnection` signal or `GuiBridge.post/post_and_wait`
@@ -2855,7 +2860,7 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   `Resolver.query` and the display read without `bracket` answer exactly as
   before (pinned).
 
-Added 2026-12-16 (§22.4, the per-chart completeness indicator):
+Added 2026-12-16 (§22.5, the per-chart completeness indicator):
 
 - **I-16 Complete means compared.** Each PARKED chart says whether all its data is
   in (`ui/chartcomplete.py`, ChartCompleteness, fed by `ChartFeed.on_change` and the
@@ -3068,7 +3073,8 @@ behind the charts waited 16.7 s median, now 8.9 s (main 5.4 s). What remains is 
 hub's GetCoverage deadline on every read and gap-break refresh of a curve whose
 drawing is kept, where main had blanked it; bounding that belongs to
 `HubReadTier.coverage` (one blocking fetch per series at a time, a longer hold after
-one that sat on its deadline), not done in this fix. The startup landing on a
+one that sat on its deadline), not done in this fix (done in 1.4.2: the coverage
+hold, §22.4). The startup landing on a
 finished campaign frames the charts the session restore brings.
 
 Not done, on purpose: absolute-time bucket anchoring (I-10 bucket timing — the
@@ -3107,7 +3113,89 @@ window into its first rows (its scans come from the replay re-stream, which also
 drives processors, and `_time_binned` also draws the Timeline preview — a separate
 change).
 
-### 22.4 The completeness indicator (2026-12-16, user request of 2026-12-15)
+### 22.4 A slow or hung hub never blocks the GUI (1.4.2, field report 2026-12-16)
+
+helios answered nothing for minutes after a reboot (I/O pressure ~90 %) and the
+user's app stalled 12.3 s and 49.2 s on a project switch. The stack: the layout
+import's `set_route` → `ChartFeed.backfill_route` → `playback._is_trace` →
+`Resolver.source_dtype` → `HubReadTier.source_dtype` → a blocking ListSources on
+the GUI thread, and a failed one left the catalog unknown, so every hub route
+waited the whole deadline again (routes × 4 s). The same code is in 1.4.0.
+
+- **The catalog is a cache.** `HubReadTier.source_dtype` answers from the last
+  ListSources and never calls the hub on the GUI thread; the catalog is fetched in
+  the background (`refresh_catalog`, on the ReadService): at connect, when the
+  HubController's 5 s timer finds one due (every 600 s; 15 s after a key the
+  catalog does not list was looked up), one fetch at a time. A failed fetch holds
+  the next back (5 s, doubling to 60 s), never retried per call, but the first
+  answer the hub gives after a failure (a GetCoverage sent after it) asks again at
+  once, ONCE per failure streak: a recovered hub names its sources within moments,
+  and one that answers coverage but still not ListSources is asked at the
+  backoff's pace. A good answer is MERGED into the known dtypes (a source's dtype
+  is set once on the hub, so a short answer never turns a known trace back into a
+  placeholder). A worker waits only for the FIRST catalog. A key the hub has not
+  named reads "scalar" (the resolver asks the local store and the prefetch cache
+  first) and `dtype_pending` says it is a placeholder, which nothing acts on:
+  - the route backfill takes the source port's dtype (the live descriptor, the
+    historic catalog) as evidence, and a route it backfilled as a scalar is
+    backfilled again when the catalog calls the source a trace
+    (`ChartFeed.recheck_dtypes`, on the controller's `catalog_changed`), so a
+    waterfall still gets its history; the Timeline's tracks likewise (a line
+    track of a source the catalog now calls a trace is rebuilt in place);
+  - the prefetcher leaves a pending source for a later pass (read on a guessed
+    "scalar", a spectrum's ReadRaw answers nothing and the RAM cache marked the
+    span filled, which then won over the hub: the waterfall stayed empty there);
+  - the pin, which writes each source's dtype into the durable store once and for
+    good, asks the catalog itself first (one blocking ListSources on its task,
+    past the backoff, `settle_catalog`) and leaves out, and reports, a source the
+    hub still has not named ("N not pinned: the hub has not listed them yet").
+  The controller compares the hub's list by key: zarr lists groups in a different
+  order on almost every call, and a reorder rebuilt every port (and the docks, and
+  a layout autosave) on each refresh. While the hub has not listed its sources the
+  empty Sources panel says it waits for the hub's list (and how many routed
+  sources of the layout wait with it), not "No sources yet".
+- **A route binds when its historic port appears.** A layout restored before the
+  hub's catalog (or the store's source info) listed a routed source had no port to
+  bind: its display never added the source, and the port appearing later bound
+  nothing (the chart stayed empty until the next project switch). On a slow hub
+  the restore always comes first now, so `_rebuild_device_ports` binds and
+  backfills (#8) the routes of every historic port that just appeared.
+- **The coverage hold** (the follow-up §22.3 left). A GetCoverage that sat on its
+  deadline holds the hub as slow: for 1 s, doubling to 15 s while the probe sits on
+  its deadline too, every coverage read on any thread serves the last known answer
+  AT ONCE (an `_Unknown` where there is none, so I-14 still reads "not known"); once
+  the hold runs out ONE reader asks again (a worker waits for it, the GUI thread
+  asks in the background) and the first answer, a fast failure or a good catalog
+  ends the hold. A failure of a request sent before the hub's last answer does not
+  hold it again. Before, every chart read waited ~4 s per series and per read.
+  `coverage_strict` (exports, pin) is unchanged.
+- **The audit** (`tests/hanging_hub.py`: a real gRPC server speaking the contract
+  whose every RPC hangs until its deadline, a recorder of every synchronous RPC
+  started on the main thread, and a heartbeat stall probe;
+  `tests/test_hub_never_blocks_gui.py` drives the real MainWindow through connect,
+  a project switch with 13 hub routes, park and zoom, the Timeline, Sources,
+  Events, File ▸ Export, the curation and backup dialogs, local API reads and the
+  disconnect; a stall over 250 ms in which the GUI thread waited at all, or sat in
+  hub code, fails it, sampled every 10 ms through the stall). Found and fixed
+  besides the catalog: the hub backup folder dialog (ListBackupFolders and
+  SetProjectBackup ran on the GUI thread, 10 s deadline each; the listing rides
+  the ReadService now and the tree shows "Asking the hub…"; setting the folder is
+  an app task, which starts at once rather than behind chart reads queued on a hung
+  hub, and the dialog cannot be cancelled while the hub is asked, since the hub
+  applies the folder whatever the dialog does), and
+  the disconnect (`VideoSyncRunner.stop` joined a pass waiting on GetVideoState,
+  30 s deadline, for the whole 2 s join; it closes the channel first now, as
+  `SyncRunner.stop` does). Every other hub RPC already ran off the GUI thread:
+  sync and video sync (their own loops), the prefetcher, the chart/Timeline reads
+  (ReadService), git credentials (git queue, clone task), project download (task),
+  video scrub backfill (task), and the stream clients (asyncio loops in `net/`,
+  commands and prompt answers non-blocking).
+- Also from the same log: the Timeline's second close no longer disconnects the
+  markers again, and the hub controller unwires only what its connect wired (a
+  disconnect before an agent connect warned "Failed to disconnect", and
+  `available_changed` was never unwired, so each reconnect left one more handler).
+
+### 22.5 The completeness indicator (2026-12-16, user request of 2026-12-15)
 
 "The user needs a visual aid that tells them now all the data is in and it's
 correct, and data is still loading and not yet complete — and we need to be sure

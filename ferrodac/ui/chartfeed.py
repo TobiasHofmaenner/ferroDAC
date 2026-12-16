@@ -203,8 +203,19 @@ def _unpack(res, t1, bracket=False):
 
 class ChartFeed:
     def __init__(self, panels, resolver, reads, time_context, replay, later=None,
-                 view_spec: bool = True):
+                 view_spec: bool = True, port_dtype=None, routed=None):
         self._panels = panels           # () -> iterable of dashboard panels
+        # (key) -> the source port's dtype ('trace', 'float', …) or None: what the live
+        # descriptor or the historic catalog says, the route backfill's evidence while
+        # the hub's catalog has not named the source yet; (key) -> the sink keys the
+        # source is routed to (a display's is its panel id). Both None: no evidence,
+        # every route counts as still routed.
+        self._port_dtype = port_dtype
+        self._routed = routed
+        # source key -> {id(panel)}: routes backfilled as scalars while the hub could
+        # still name the source a trace (dtype_pending); recheck_dtypes() backfills
+        # them again once its catalog does
+        self._dtype_wait: dict[str, set[int]] = {}
         self._resolver = resolver       # () -> Resolver | None
         self._reads = reads             # () -> ReadService | None
         self._tc = time_context         # () -> TimeContext | None
@@ -511,8 +522,12 @@ class ChartFeed:
         restores and device rebinds, and the query is hub-capable: run inline it cost
         64-608 ms per route (a 4 s RPC timeout on a stalled hub). The one synchronous
         resolver touch left is the dtype lookup behind `playback._is_trace` (trace vs
-        scalar path): memoised per tier, but while the hub tier's catalog is unknown it
-        answers with a blocking ListSources RPC (retried after every failure). Until the
+        scalar path): cache only, never an RPC on this thread (the hub tier's catalog is
+        fetched in the background; a project switch on an overloaded hub stalled the GUI
+        49 s with one blocking ListSources per route). While the hub has not named the
+        source, the source port's dtype (the live descriptor, the historic catalog) is
+        the evidence, else it backfills as a scalar and is remembered: when the catalog
+        lands and calls it a TRACE, recheck_dtypes() backfills the route again. Until the
         result lands the chart shows its legend entry plus the live tail (LIVE) or nothing
         (PARKED); a value display keeps what it showed (a new readout: its placeholder).
 
@@ -535,7 +550,10 @@ class ChartFeed:
             return
         t0, t1 = tc.window
         try:
-            if replay.playback._is_trace(source_key):
+            if self._route_is_trace(source_key, panel, replay):
+                waits = self._dtype_wait.get(source_key)
+                if waits is not None:                # backfilled as a trace now:
+                    waits.discard(id(panel))         # recheck_dtypes has nothing to redo
                 # ASYNC (ReadService): the full trace read blocked the GUI for the
                 # whole zarr read during a project load (watchdog: 1.8 s locally,
                 # worse on the lab box). Off-thread it may also wait on the hub —
@@ -614,6 +632,56 @@ class ChartFeed:
                         on_result=_latest, on_error=_failed)
         except Exception as exc:                    # noqa: BLE001 — never break a route
             log.debug("route backfill failed for %s: %s", source_key, exc)
+
+    def _route_is_trace(self, key, panel, replay) -> bool:
+        """backfill_route's trace-or-scalar choice, from caches only: the reader's
+        dtype (local store, prefetch cache, the hub's catalog), else the source port's
+        (the live descriptor). A scalar answer the hub may still overturn
+        (Resolver.dtype_pending) is remembered for recheck_dtypes."""
+        if replay.playback._is_trace(key):
+            return True
+        port = self._port_dtype
+        try:
+            if port is not None and port(key) == "trace":
+                return True
+        except Exception:                            # noqa: BLE001 — no evidence
+            log.debug("port dtype of %s unavailable", key, exc_info=True)
+        pending = getattr(replay.playback, "dtype_pending", None)
+        if pending is not None and pending(key):
+            self._dtype_wait.setdefault(key, set()).add(id(panel))
+        return False
+
+    def recheck_dtypes(self) -> None:
+        """The hub's catalog landed (GUI thread): every route backfilled as a scalar
+        while the hub could still name its source a TRACE, and that the catalog now
+        does, is backfilled again, so a waterfall restored before the catalog gets
+        its history. A route the catalog settled otherwise is forgotten; one it still
+        does not name keeps waiting; a removed panel or route is dropped. No replay
+        (being rebuilt): every route keeps waiting for the next catalog."""
+        if not self._dtype_wait:
+            return
+        replay = self._replay()
+        if replay is None:
+            return
+        wait, self._dtype_wait = self._dtype_wait, {}
+        pending = getattr(replay.playback, "dtype_pending", None)
+        panels = {id(p): p for p in self._panels()}
+        for key, pids in wait.items():
+            live = [panels[i] for i in pids if i in panels]
+            routed = self._routed
+            if routed is not None:
+                try:
+                    sinks = set(routed(key))
+                except Exception:                    # noqa: BLE001 — treat as unrouted
+                    sinks = set()
+                live = [p for p in live if getattr(p, "panel_id", None) in sinks]
+            if not live:
+                continue
+            if replay.playback._is_trace(key):
+                for panel in live:
+                    self.backfill_route(key, panel)  # the trace path now
+            elif pending is not None and pending(key):
+                self._dtype_wait.setdefault(key, set()).update(id(p) for p in live)
 
     # -- reconcile: THE display-state entry point (DESIGN §22 I-8) ---------------
     def reconcile(self, force: bool = False) -> None:

@@ -379,6 +379,13 @@ class PlaybackSource:
         sd = getattr(self.store, "source_dtype", None)
         return sd(sid) == "trace" if sd else False
 
+    def dtype_pending(self, sid) -> bool:
+        """True while the reader's "not a trace" for ``sid`` is a placeholder: a
+        tier (the hub, before its catalog names the source) may still call it a
+        trace (Resolver.dtype_pending). False for a reader that cannot tell."""
+        f = getattr(self.store, "dtype_pending", None)
+        return bool(f(sid)) if f is not None else False
+
     def _emit(self, batch, pump=None) -> int:
         for r in batch:
             self.bus.publish(r)

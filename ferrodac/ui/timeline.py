@@ -10,6 +10,7 @@ Scalar sources for now; the prototype proved the rest of the modalities.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable
 
@@ -18,6 +19,8 @@ import pyqtgraph as pg
 from qtpy import QtCore, QtGui, QtWidgets
 
 from ._common import app_settings, clock_text, color_for, recording_entry
+
+log = logging.getLogger("ferrodac.timeline")
 
 _BG = "#161620"
 _PANEL = "#1e1e2a"
@@ -896,6 +899,9 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._charts: dict = {}
         self.on_add_tag: "Callable[[float], object] | None" = None   # set by the app
         self.on_add_recording: "Callable[[float, float | None], object] | None" = None
+        # (key) -> the source port's dtype or None (set by the app): a track's
+        # evidence while the hub has not named the source (its catalog not in yet)
+        self.port_dtype: "Callable[[str], object] | None" = None
         self._tag_menus: list = []           # one _TagMenu per preview plot
         self._syncing = False                           # guard tc⇄ribbon feedback
 
@@ -1381,34 +1387,66 @@ class TimelineWindow(QtWidgets.QMainWindow):
         key = it.data(QtCore.Qt.UserRole)
         on = it.checkState() == QtCore.Qt.Checked
         if on and key not in self._charts:
-            p = _PreviewPlot(axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})
-            p.setBackground(_PANEL)
-            p.setMinimumHeight(150)
-            p.showGrid(x=True, y=True, alpha=0.15)
-            p.setMouseEnabled(x=False, y=False)      # read-only; finder owns the window
-            p.setMenuEnabled(False)
-            p.hideButtons()
-            self._tag_menus.append(_TagMenu(p, self))
-            if self._charts:
-                p.setXLink(next(iter(self._charts.values())))   # shared time axis
-            if self.resolver.source_dtype(key) == "trace":      # spectrogram track
-                p.setLabel("left", "m/z")
-                img = pg.ImageItem()
-                img.setLookupTable(_wf_cmap().getLookupTable())
-                p.addItem(img)
-                p._img = img
-            else:
-                p.setLabel("left", self._name(key))
-                p._curve = p.plot(pen=pg.mkPen(color_for(key), width=2),
-                                  connect="finite")            # per-source colour
-            self._charts[key] = p
-            self._charts_box.addWidget(p)
-            self._refresh_one(key)
+            self._add_track(key)
         elif not on and key in self._charts:
             w = self._charts.pop(key)
             w.hide()                          # see _set_sources: hide before reparent
             w.setParent(None)
             w.deleteLater()
+
+    def _is_trace(self, key) -> bool:
+        """A spectrum source (a spectrogram track)? The resolver's dtype (cache only:
+        the local store, the hub's catalog), else the source port's (the live
+        descriptor) while the hub has not named the source."""
+        if self.resolver.source_dtype(key) == "trace":
+            return True
+        f = self.port_dtype
+        try:
+            return f is not None and f(key) == "trace"
+        except Exception:                             # noqa: BLE001 — no evidence
+            log.debug("port dtype of %s unavailable", key, exc_info=True)
+            return False
+
+    def _add_track(self, key, index: int = -1) -> None:
+        """Build ``key``'s preview track (a spectrogram for a trace source, else a
+        line) at ``index`` of the track column (-1: the end) and draw it."""
+        p = _PreviewPlot(axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})
+        p.setBackground(_PANEL)
+        p.setMinimumHeight(150)
+        p.showGrid(x=True, y=True, alpha=0.15)
+        p.setMouseEnabled(x=False, y=False)      # read-only; finder owns the window
+        p.setMenuEnabled(False)
+        p.hideButtons()
+        self._tag_menus.append(_TagMenu(p, self))
+        if self._charts:
+            p.setXLink(next(iter(self._charts.values())))   # shared time axis
+        if self._is_trace(key):                             # spectrogram track
+            p.setLabel("left", "m/z")
+            img = pg.ImageItem()
+            img.setLookupTable(_wf_cmap().getLookupTable())
+            p.addItem(img)
+            p._img = img
+        else:
+            p.setLabel("left", self._name(key))
+            p._curve = p.plot(pen=pg.mkPen(color_for(key), width=2),
+                              connect="finite")            # per-source colour
+        self._charts[key] = p
+        self._charts_box.insertWidget(index, p)
+        self._refresh_one(key)
+
+    def recheck_dtypes(self) -> None:
+        """The hub's catalog landed (the app calls this): a checked track drawn as a
+        line while the hub had not named its source, which the catalog calls a
+        spectrum now, is rebuilt in place as a spectrogram track."""
+        for key, old in list(self._charts.items()):
+            if hasattr(old, "_img") or not _alive(old) or not self._is_trace(key):
+                continue
+            index = self._charts_box.indexOf(old)
+            del self._charts[key]
+            old.hide()                        # see _set_sources: hide before reparent
+            old.setParent(None)
+            old.deleteLater()
+            self._add_track(key, index)
 
     def _on_preview(self, a, b):
         """While dragging the ribbon: update only this window's PREVIEW charts
@@ -1785,9 +1823,12 @@ class TimelineWindow(QtWidgets.QMainWindow):
             self._tc_unsub()
         except Exception:
             pass
-        if self._marker_unsub is not None:
+        # once: a second closeEvent (close() then the app's own close at quit) used to
+        # disconnect again and Qt warned "Failed to disconnect … _sync_media_marks"
+        unsub, self._marker_unsub = self._marker_unsub, None
+        if unsub is not None:
             try:
-                self._marker_unsub()
+                unsub()
             except Exception:
                 pass
         super().closeEvent(ev)
@@ -1808,8 +1849,9 @@ class TimelineWindow(QtWidgets.QMainWindow):
 
         def draw(res):
             p2 = self._charts.get(key)
-            if p2 is None or not _alive(p2) or (t0, t1) != (self.t0, self.t1):
-                return                               # stale result / dead widget → drop
+            if (p2 is None or p2 is not p or not _alive(p2)
+                    or (t0, t1) != (self.t0, self.t1)):
+                return                               # stale result / dead or rebuilt
             x, y = _envelope_midline(*res)           # clean line, not a zigzag band
             p2._curve.setData(x, y)
             p2.setXRange(t0, t1, padding=0)
