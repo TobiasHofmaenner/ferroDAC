@@ -15,7 +15,9 @@ failure off as "no data here"; every other caller keeps error→empty.
 The hub's source catalog (ListSources: each source's dtype) is fetched OFF the
 GUI thread only (`refresh_catalog`: at connect, on the controller's timer, and
 for a key the catalog does not list yet), one fetch at a time; a failed fetch
-holds the next one back (a growing backoff), never retried per call.
+holds the next one back (a growing backoff), never retried per call, except that
+the first answer the hub gives afterwards (a coverage read) asks again at once,
+once per failure streak. A good answer is merged into the known dtypes.
 `source_dtype` answers from that cache and never calls the hub on the GUI thread:
 a key it does not know yet reads "scalar" (the resolver asks the local tiers
 first) and `dtype_pending` says so, so a waterfall routed before the catalog
@@ -73,7 +75,9 @@ _SLOW_RPC = 0.5         # seconds: a failed GetCoverage this slow sat on its dea
 #                         (or 80 % of a shorter deadline)
 _SLOW_HOLD = 1.0        # seconds: after one, coverage serves the last known this long
 _SLOW_HOLD_MAX = 15.0   # ... doubling per probe that sits on its deadline too, to this
-_CATALOG_REFRESH = 120.0  # seconds: a loaded hub catalog is asked again this often
+_CATALOG_REFRESH = 600.0  # seconds: a loaded hub catalog is asked again this often (it
+#                           mainly finds channels other benches added; on the hub one
+#                           ListSources reads every source's attrs, ~2 reads per source)
 _CATALOG_MISS = 15.0    # seconds: a key the catalog does not list asks again this often
 _CATALOG_BACKOFF = 5.0  # seconds: after a failed ListSources, wait this long (doubling
 _CATALOG_BACKOFF_MAX = 60.0  # per failure, to this) before the next one
@@ -138,6 +142,9 @@ class HubReadTier:
     _cat_busy = None            # threading.Event of the ListSources in flight, else None
     _cat_missed = frozenset()   # keys looked up, not listed, since the last fetch began
     _cat_absent = frozenset()   # keys a good fetch was asked for and did not list
+    _cat_failed_at = 0.0        # monotonic time the last failed ListSources came back
+    _cat_early = False          # a failure streak's ONE early retry is still to use: the
+    #                             first answer the hub gives after it asks again at once
     on_catalog: Callable[[list | None], None] | None = None
     #                             (srcs, or None when it failed) after each ListSources,
     #                             on the thread that made it (HubController marshals)
@@ -232,32 +239,45 @@ class HubReadTier:
         reads that were already waiting when the hold began only extend it, and
         one sent before the hub's last answer says nothing new (it does not hold
         a hub that answers again). An answer, or a failure that came back at once
-        (nothing waits on it), ends the hold."""
+        (nothing waits on it), ends the hold.
+
+        An answer sent after a failed catalog fetch also ends that fetch's backoff,
+        ONCE per failure streak (_cat_early): the catalog is asked again at once, so
+        a hub that recovers names its sources' dtypes within moments, not after a
+        backoff of up to a minute; a hub that answers coverage but still not
+        ListSources is asked at the backoff's pace after that one retry."""
         now = time.monotonic()
+        news = ""                                    # "slow": the hold began; "ok": ended
+        retry_catalog = False
         with self._cov_lock:
             was = self._slow_hold
             if answered:
                 self._hub_ok_at = max(self._hub_ok_at, asked)
+                if self._cat_early and asked >= self._cat_failed_at:
+                    self._cat_early, self._cat_retry_at = False, 0.0
+                    retry_catalog = True
             if slow and asked < self._hub_ok_at:
-                return                               # stale: the hub answered since
-            if slow:
+                pass                                 # stale: the hub answered since
+            elif slow:
                 if probe and was:
                     hold = min(_SLOW_HOLD_MAX, 2.0 * was)
                 else:
                     hold = max(was, _SLOW_HOLD)
                 self._slow_hold = hold
                 self._slow_until = max(self._slow_until, now + hold)
+                news = "" if was else "slow"
             elif self._slow_hold:
                 self._slow_hold, self._slow_until = 0.0, 0.0
-            else:
-                return
-        if slow:
-            if not was:
-                _warn_limited("coverage-slow", "the hub sat on a coverage request for "
-                              "its whole deadline; coverage serves the last known "
-                              "answer until it answers again")
-        else:
+                news = "ok"
+        if news == "slow":
+            _warn_limited("coverage-slow", "the hub sat on a coverage request for "
+                          "its whole deadline; coverage serves the last known "
+                          "answer until it answers again")
+        elif news == "ok":
             log.info("the hub answers coverage requests again")
+        if retry_catalog:
+            log.info("the hub answers again: asking for its source catalog now")
+            self.refresh_catalog()
 
     def _slow_gate(self) -> str:
         """Is the hub held as slow? "" no (ask it as usual); "hold": serve the last
@@ -595,17 +615,25 @@ class HubReadTier:
             srcs = [(s.key, s.name, s.unit, s.dtype) for s in resp.sources]
         except Exception:
             with self._cov_lock:
+                if not self._cat_backoff:            # a new failure streak: the hub's
+                    self._cat_early = True           # next answer may retry at once
                 self._cat_backoff = (min(_CATALOG_BACKOFF_MAX, 2.0 * self._cat_backoff)
                                      if self._cat_backoff else _CATALOG_BACKOFF)
-                self._cat_retry_at = time.monotonic() + self._cat_backoff
+                self._cat_failed_at = time.monotonic()
+                self._cat_retry_at = self._cat_failed_at + self._cat_backoff
                 self._cat_missed = self._cat_missed | asked   # the next fetch settles them
             self._tell_catalog(None)
             raise
-        dts = {k: dt for k, _n, _u, dt in srcs}
         with self._cov_lock:
+            # MERGED into what was known: a source's dtype never changes on the hub
+            # (set once), so a short answer (a restarted hub whose store listing
+            # failed) does not turn a known trace back into a placeholder "scalar"
+            dts = dict(self._dtypes or {})
+            dts.update((k, dt) for k, _n, _u, dt in srcs)
             self._dtypes = dts
             self._cat_ok_at = time.monotonic()
             self._cat_backoff, self._cat_retry_at = 0.0, 0.0
+            self._cat_early = False
             self._cat_absent = frozenset((self._cat_absent | asked) - dts.keys())
             # the hub answers: a coverage hold ends, and the failures cached while
             # it did not are asked again by the next read (the route backfills the
@@ -665,6 +693,10 @@ class HubReadTier:
         never blocks, any thread. Rides the ReadService (§21.4); a daemon thread
         without one. True when a fetch was started."""
         with self._cov_lock:
+            # keys looked up and not listed wait for the (shorter) miss interval: the
+            # controller's timer calls without ``miss``, and a waterfall's route looks
+            # its key up only once
+            miss = miss or bool(self._cat_missed)
             if not self._catalog_due(time.monotonic(), miss):
                 return False
             ev, asked = self._catalog_begin()
@@ -699,6 +731,26 @@ class HubReadTier:
             self._catalog_run(*mine)
         elif ev is not None:
             ev.wait(self.timeout + 1.0)
+
+    def settle_catalog(self) -> bool:
+        """A WORKER about to act DURABLY on a dtype (the pin writes it into the local
+        store, once and for good): wait for the ListSources in flight, else make one
+        NOW, inside a failure's backoff too (a user-started task: one call, not one
+        per source). Returns at once on the GUI thread. True when a catalog is in."""
+        if threading.current_thread() is threading.main_thread():
+            return self._dtypes is not None
+        with self._cov_lock:
+            ev = self._cat_busy
+            mine = self._catalog_begin() if ev is None else None
+        if mine is not None:
+            self._catalog_run(*mine)
+        elif ev is not None:
+            ev.wait(self.timeout + 1.0)
+        return self._dtypes is not None
+
+    def has_catalog(self) -> bool:
+        """A ListSources has answered since connect (cache only)."""
+        return self._dtypes is not None
 
     def source_dtype(self, series) -> str:
         """The source's dtype from the hub's catalog. NEVER calls the hub on the

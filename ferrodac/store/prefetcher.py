@@ -84,6 +84,9 @@ class PlaybackPrefetcher:
         self._wm_nav = -1                 # the tc.nav the watermark was computed for
         self._pin_seq = 0                 # with the wall-clock ms: a unique epoch per pin
         self._pin_lock = threading.Lock()  # serialize pins (no two writers → no dup/tear)
+        self.pin_skipped: list = []       # the last pin's sources left out: the hub had
+        #                                   not named their dtype (read by the app's
+        #                                   pin result, on the GUI thread, after it)
         # the §21.4 shared loop skeleton: re-target on wake() (TimeContext
         # notifications), else a 0.25 s heartbeat; run_immediately stays False —
         # the first pass follows the first heartbeat/notify, as before.
@@ -241,10 +244,17 @@ class PlaybackPrefetcher:
     def _fill(self, src, hub_cov, head, target, nav, budget) -> bool:
         """Fetch the hub-covered-but-not-local chunks of `target` into the cache,
         NEAREST-HEAD first. `budget` (a 1-element list) caps the chunk count and is
-        decremented; None fills all of `target`. Returns whether anything was fetched."""
+        decremented; None fills all of `target`. Returns whether anything was fetched.
+
+        A source the hub has not named yet (its catalog did not answer: dtype_pending)
+        is LEFT for a later pass: read on a guessed "scalar", a spectrum's ReadRaw
+        answers nothing and the cache would mark the span filled with no scans, which
+        then wins over the hub for good (the waterfall stayed empty there)."""
+        dtype = self._dtype(src)
+        if dtype is None:
+            return False                              # not fetched, nothing marked
         local_cov = self.resolver.coverage(src, local_only=True)
         need = _subtract(_intersect(hub_cov, target), local_cov)
-        dtype = self._dtype(src)
         did = False
         for a, b in self._chunks_near(need, head):
             if self.tc.nav != nav or (budget is not None and budget[0] <= 0):
@@ -338,12 +348,23 @@ class PlaybackPrefetcher:
         f = getattr(self.hub, "read_raw_trace_bulk", None)
         return f(src, a, b) if f is not None else self._hub_read_trace(src, a, b)
 
-    def _dtype(self, src) -> str:
+    def _dtype(self, src) -> "str | None":
+        """The hub's dtype for ``src`` (picks the trace or the scalar read), or None
+        while it is a placeholder: the hub has not named the source yet
+        (HubReadTier.dtype_pending — its catalog did not answer). A worker waits for
+        the hub's FIRST catalog in source_dtype, never for a retry in its backoff."""
         f = getattr(self.hub, "source_dtype", None)
         try:
-            return f(src) if f is not None else "scalar"
+            dt = f(src) if f is not None else "scalar"
         except Exception:                             # noqa: BLE001
             return "scalar"
+        pending = getattr(self.hub, "dtype_pending", None)
+        try:
+            if pending is not None and pending(src):
+                return None
+        except Exception:                             # noqa: BLE001 — no evidence: the dtype
+            log.debug("prefetch: dtype_pending(%s) failed", src, exc_info=True)
+        return dt
 
     # -- Phase 3: pin a window into the DURABLE store ------------------------
     def pin_sync(self, t0, t1, sources=None, epoch=None, progress=None,
@@ -362,6 +383,19 @@ class PlaybackPrefetcher:
         if self.store is None or self.hub is None:
             return 0
         srcs = list(sources or self.sources_fn() or [])
+        self.pin_skipped = []
+        # the pin writes each source's dtype into the durable store ONCE and for good:
+        # if the hub has not named one yet, ask its catalog now (one blocking call on
+        # this task's thread, past a failure's backoff); what it still does not name
+        # is left out (_pin_source), never written as a guessed "scalar"
+        pending = getattr(self.hub, "dtype_pending", None)
+        settle = getattr(self.hub, "settle_catalog", None)
+        if pending is not None and settle is not None:
+            try:
+                if any(pending(s) for s in srcs):
+                    settle()
+            except Exception:                         # noqa: BLE001 — the sources stay pending
+                log.debug("pin: the hub catalog could not be settled", exc_info=True)
         self._pin_seq += 1
         # UNIQUE per pin: appends within one epoch stay monotonic, and a re-pin never
         # tail-appends into an older epoch's array (§7.4). The wall-clock ms keeps it
@@ -383,6 +417,8 @@ class PlaybackPrefetcher:
 
     def _pin_source(self, src, t0, t1, epoch) -> bool:
         store, dtype = self.store, self._dtype(src)
+        if store is None:
+            return False
         # only pin what the DURABLE store LACKS — idempotent (a re-pin finds it
         # already durable and fetches nothing) and never duplicates an overlapping
         # local epoch (ZarrStore.read_raw concatenates epochs with no dedup).
@@ -393,6 +429,16 @@ class PlaybackPrefetcher:
         need = _subtract([(float(t0), float(t1))], have)
         if not need:
             return False
+        if dtype is None:
+            # the hub has not named the source: add_source would set a GUESSED dtype
+            # once and for good (a spectrum kept as values: no waterfall offline, its
+            # port a plain value). A source the store already holds keeps its own.
+            if have:
+                dtype = store.source_dtype(src)
+            else:
+                log.warning("pin %s skipped: the hub has not listed it yet", src)
+                self.pin_skipped.append(src)
+                return False
 
         def _fresh(t):                                # samples NOT already in the store —
             keep = np.ones(len(t), dtype=bool)        # a gap endpoint IS a real sample the
