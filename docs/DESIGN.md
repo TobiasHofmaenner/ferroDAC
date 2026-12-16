@@ -2974,16 +2974,35 @@ waited the whole deadline again (routes × 4 s). The same code is in 1.4.0.
 - **The catalog is a cache.** `HubReadTier.source_dtype` answers from the last
   ListSources and never calls the hub on the GUI thread; the catalog is fetched in
   the background (`refresh_catalog`, on the ReadService): at connect, when the
-  HubController's 5 s timer finds one due (every 120 s; 15 s for a key the catalog
-  does not list), one fetch at a time. A failed fetch holds the next back (5 s,
-  doubling to 60 s), never retried per call; a worker waits only for the FIRST
-  catalog (the prefetcher picks its trace or scalar read by it). A key the hub has
-  not named reads "scalar" (the resolver asks the local store and the prefetch
-  cache first) and `dtype_pending` says it is a placeholder: the route backfill
-  takes the source port's dtype (the live descriptor, the historic catalog) as
-  evidence, and a route it backfilled as a scalar is backfilled again when the
-  catalog calls the source a trace (`ChartFeed.recheck_dtypes`, on the
-  controller's `catalog_changed`), so a waterfall still gets its history.
+  HubController's 5 s timer finds one due (every 600 s; 15 s after a key the
+  catalog does not list was looked up), one fetch at a time. A failed fetch holds
+  the next back (5 s, doubling to 60 s), never retried per call, but the first
+  answer the hub gives after a failure (a GetCoverage sent after it) asks again at
+  once, ONCE per failure streak: a recovered hub names its sources within moments,
+  and one that answers coverage but still not ListSources is asked at the
+  backoff's pace. A good answer is MERGED into the known dtypes (a source's dtype
+  is set once on the hub, so a short answer never turns a known trace back into a
+  placeholder). A worker waits only for the FIRST catalog. A key the hub has not
+  named reads "scalar" (the resolver asks the local store and the prefetch cache
+  first) and `dtype_pending` says it is a placeholder, which nothing acts on:
+  - the route backfill takes the source port's dtype (the live descriptor, the
+    historic catalog) as evidence, and a route it backfilled as a scalar is
+    backfilled again when the catalog calls the source a trace
+    (`ChartFeed.recheck_dtypes`, on the controller's `catalog_changed`), so a
+    waterfall still gets its history; the Timeline's tracks likewise (a line
+    track of a source the catalog now calls a trace is rebuilt in place);
+  - the prefetcher leaves a pending source for a later pass (read on a guessed
+    "scalar", a spectrum's ReadRaw answers nothing and the RAM cache marked the
+    span filled, which then won over the hub: the waterfall stayed empty there);
+  - the pin, which writes each source's dtype into the durable store once and for
+    good, asks the catalog itself first (one blocking ListSources on its task,
+    past the backoff, `settle_catalog`) and leaves out, and reports, a source the
+    hub still has not named ("N not pinned: the hub has not listed them yet").
+  The controller compares the hub's list by key: zarr lists groups in a different
+  order on almost every call, and a reorder rebuilt every port (and the docks, and
+  a layout autosave) on each refresh. While the hub has not listed its sources the
+  empty Sources panel says it waits for the hub's list (and how many routed
+  sources of the layout wait with it), not "No sources yet".
 - **A route binds when its historic port appears.** A layout restored before the
   hub's catalog (or the store's source info) listed a routed source had no port to
   bind: its display never added the source, and the port appearing later bound
@@ -3005,9 +3024,14 @@ waited the whole deadline again (routes × 4 s). The same code is in 1.4.0.
   `tests/test_hub_never_blocks_gui.py` drives the real MainWindow through connect,
   a project switch with 13 hub routes, park and zoom, the Timeline, Sources,
   Events, File ▸ Export, the curation and backup dialogs, local API reads and the
-  disconnect). Found and fixed besides the catalog: the hub backup folder dialog
-  (ListBackupFolders and SetProjectBackup ran on the GUI thread, 10 s deadline
-  each; they ride the ReadService now and the tree shows "Asking the hub…"), and
+  disconnect; a stall over 250 ms in which the GUI thread waited at all, or sat in
+  hub code, fails it, sampled every 10 ms through the stall). Found and fixed
+  besides the catalog: the hub backup folder dialog (ListBackupFolders and
+  SetProjectBackup ran on the GUI thread, 10 s deadline each; the listing rides
+  the ReadService now and the tree shows "Asking the hub…"; setting the folder is
+  an app task, which starts at once rather than behind chart reads queued on a hung
+  hub, and the dialog cannot be cancelled while the hub is asked, since the hub
+  applies the folder whatever the dialog does), and
   the disconnect (`VideoSyncRunner.stop` joined a pass waiting on GetVideoState,
   30 s deadline, for the whole 2 s join; it closes the channel first now, as
   `SyncRunner.stop` does). Every other hub RPC already ran off the GUI thread:
