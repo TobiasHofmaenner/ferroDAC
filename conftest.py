@@ -28,7 +28,8 @@ incl. Windows) never run it whatever its own marks say.
 
 Temp dirs: for the session, tempfile's default directory is under pytest's basetemp,
 so the ad-hoc tempfile.mkdtemp() dirs tests make are pruned with it (pytest keeps the
-3 most recent runs); the XDG config dir made at import is removed at unconfigure.
+3 most recent runs); the XDG config dir and the session tmp dir made at import are
+removed at unconfigure.
 
 Strict skips: with FERRODAC_STRICT_SKIPS=1 (set in CI) a test or module skipped
 because pytest.importorskip could not import a locked dependency fails the session —
@@ -72,7 +73,8 @@ os.environ["XDG_CONFIG_HOME"] = _XDG_DIR
 # POSIX and USERPROFILE on Windows, and the code under test writes below it (the
 # spectral-library cache ~/Documents/ferroDAC/library is created when
 # ferrodac.analysis.library is imported; the extensions root and the Documents
-# fallbacks resolve there). Set before any ferrodac import.
+# fallbacks resolve there). Set before any ferrodac import. Removed in
+# pytest_unconfigure.
 _SESSION_TMP = tempfile.mkdtemp(prefix="ferrodac-test-")
 _HOME = os.path.join(_SESSION_TMP, "home")
 os.makedirs(_HOME)
@@ -372,8 +374,13 @@ def _tempfile_under_basetemp(tmp_path_factory):
 
 
 def pytest_unconfigure(config):
-    """Remove the session's XDG config dir (made at import, above)."""
+    """Remove the dirs this process made at import (above): the XDG config dir and
+    the session tmp dir (HOME, the settings INI). Every pytest process makes its own,
+    and under -n that is the controller and every worker: left behind, each run added
+    one pair per process to the system temp dir. Session fixtures (the qapp sweep)
+    have ended by now; ignore_errors covers a file Windows still holds open."""
     shutil.rmtree(_XDG_DIR, ignore_errors=True)
+    shutil.rmtree(_SESSION_TMP, ignore_errors=True)
 
 
 # -- FERRODAC_STRICT_SKIPS: a skipped locked import fails the session -------------

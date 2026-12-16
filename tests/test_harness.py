@@ -4,7 +4,7 @@
   Qt-free gates (-m "not ui", incl. the Windows job) never build a QApplication.
 - tempfile's default directory points under pytest's basetemp, so ad-hoc
   mkdtemp() dirs are pruned with it instead of piling up in the system temp dir;
-  the import-time XDG config dir is removed at unconfigure.
+  the import-time XDG config dir and session tmp dir are removed at unconfigure.
 - FERRODAC_STRICT_SKIPS=1 fails the session when a locked dependency could not be
   imported (pytest.importorskip), so a broken install is not a run of silent skips.
 
@@ -118,7 +118,7 @@ _PROBE = textwrap.dedent('''
 
     def test_locked_dep_missing():
         with open(os.environ["PROBE_OUT"], "w") as f:
-            f.write(os.environ["XDG_CONFIG_HOME"])
+            f.write(os.environ["XDG_CONFIG_HOME"] + "\\n" + os.environ["HOME"])
         pytest.importorskip("ferrodac_probe_missing_dep")
 
 
@@ -165,12 +165,16 @@ def _run_pytest(tmp_path, files, *args, strict=False):
 
 def _run_probe(tmp_path, strict, *args):
     """The strict-skip probe (two files) under -m "not ui"; returns the process and
-    the XDG config dir the probe test saw."""
+    the two dirs the conftest made at import in the process that ran the probe test:
+    its XDG config dir and its session tmp dir (HOME's parent). Both are gone once
+    that process has ended, or every run (and under -n every worker) leaves them
+    behind in the system temp dir."""
     proc = _run_pytest(tmp_path, {"test_probe.py": _PROBE,
                                   "test_probe_module.py": _PROBE_MODULE_SKIP},
                        "-m", "not ui", "-rs", *args, strict=strict)
     out = tmp_path / "xdg.txt"
-    return proc, (out.read_text() if out.exists() else "")
+    xdg, _, home = (out.read_text() if out.exists() else "").partition("\n")
+    return proc, xdg, (os.path.dirname(home) if home else "")
 
 
 def _strict_section(log):
@@ -187,7 +191,7 @@ def _strict_section(log):
 
 
 def test_strict_skips_fail_the_session_on_a_locked_import(tmp_path):
-    proc, xdg = _run_probe(tmp_path, strict=True)
+    proc, xdg, session = _run_probe(tmp_path, strict=True)
     log = proc.stdout + proc.stderr
     assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
     assert "1 deselected" in log, log                     # the qapp test, ui-marked
@@ -196,13 +200,14 @@ def test_strict_skips_fail_the_session_on_a_locked_import(tmp_path):
     assert "ferrodac_probe_missing_module_level" in summary, log
     assert "xarray" not in summary and "POSIX only" not in summary, log
     assert xdg and not os.path.exists(xdg), log           # XDG dir removed at exit
+    assert session and not os.path.exists(session), log   # and the session tmp dir
 
 
 def test_strict_skips_fail_a_parallel_session_too(tmp_path):
     """CI runs every suite under pytest-xdist: the skips happen in the workers and
     reach the controller as reports, which must still fail the session."""
     pytest.importorskip("xdist")
-    proc, xdg = _run_probe(tmp_path, True, "-n", "2")
+    proc, xdg, session = _run_probe(tmp_path, True, "-n", "2")
     log = proc.stdout + proc.stderr
     assert "2 workers" in log, log
     assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
@@ -211,15 +216,17 @@ def test_strict_skips_fail_a_parallel_session_too(tmp_path):
     assert "ferrodac_probe_missing_module_level" in summary, log
     assert "xarray" not in summary and "POSIX only" not in summary, log
     assert xdg and not os.path.exists(xdg), log           # the worker's, removed
+    assert session and not os.path.exists(session), log
 
 
 def test_without_strict_skips_import_skips_stay_skips(tmp_path):
-    proc, xdg = _run_probe(tmp_path, strict=False)
+    proc, xdg, session = _run_probe(tmp_path, strict=False)
     log = proc.stdout + proc.stderr
     assert proc.returncode == pytest.ExitCode.OK, log
     assert _strict_section(log) == "", log
     assert "1 deselected" in log, log
     assert xdg and not os.path.exists(xdg), log
+    assert session and not os.path.exists(session), log
 
 
 # -- parallel runs: -n schedules with worksteal unless --dist says otherwise -------
