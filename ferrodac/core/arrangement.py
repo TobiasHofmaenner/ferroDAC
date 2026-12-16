@@ -391,6 +391,27 @@ def kinds_of(panels: Iterable[PanelRow]) -> dict[str, str]:
     return {pid: kind for pid, kind, _group in panels}
 
 
+def record_fits(rec: "dict | None", panels: Iterable[PanelRow]) -> bool:
+    """Rule 2's test (DESIGN §8.5.4): whether this machine's record of a layout
+    still fits it. At least half of the panels the record remembers — ``kinds``, the
+    layout's panels as this bench last saw them (refreshed at each open and each
+    write of working.json while the layout is open here, ``note_panels``) — are
+    still in it, each with the same kind. A layout this bench changed a lot itself,
+    panel by panel, keeps fitting; one deleted and re-created under the same name by
+    someone else does not. A record without kinds: its shared tree's leaves."""
+    if not isinstance(rec, dict):
+        return False
+    rows = list(panels)
+    kinds = rec.get("kinds")
+    if isinstance(kinds, dict) and kinds:
+        have = kinds_of(rows)
+        same = sum(1 for pid, kind in kinds.items()
+                   if pid in have and (kind is None or kind == have[pid]))
+        return 2 * same >= len(kinds)
+    shared = rec.get("shared")
+    return fits(shared if isinstance(shared, dict) else {}, None, rows)
+
+
 def fits(tree: Tree, kinds: "dict | None", panels: Iterable[PanelRow]) -> bool:
     """Whether a remembered tree still fits a layout: at least half of its leaves
     are still in it, each with the same kind (when the kinds were remembered). A
@@ -964,8 +985,13 @@ class ArrangementStore:
     wrote or loaded it: File ▸ Open uses ``local`` only while the file still holds
     those blobs. ``before`` keeps a ``local`` that such a newer arrangement replaced
     (``why``: "older version", "file changed"), so nothing is lost; 14c offers it
-    back. Unknown keys, in the file and in each record, are kept. A store of a later
-    format is read as empty and never written; one that is not JSON is kept aside as
+    back. Since 14b a record also holds the layout's ``shared`` arrangement as this
+    machine knows it (``from``, the stamp, ``blobs``; ``own`` for this bench's own,
+    pinned at the upgrade), ``local_base``, ``kinds`` (the layout's panels as this
+    bench last saw them: rule 2's fit test) and, in a solo project, ``written``
+    (the arrangement the file held when this bench last wrote or loaded it).
+    Unknown keys, in the file and in each record, are kept. A store of a later
+    format is read as empty and never written (``newer``); one that is not JSON is kept aside as
     ``<id>.json.corrupt-<UTC time>`` and started afresh; one that cannot be read (a
     lock) is not written while it cannot be (``read_failed``: the app loads it
     again at its next write)."""
@@ -978,6 +1004,7 @@ class ArrangementStore:
             self.data["layouts"] = {}
         self.writable = writable
         self.read_failed = False                 # could not be read (a lock): load again
+        self.newer = False                       # of a later format: never written
         self.dirty = False
         self.project_id: "str | None" = None     # set by the app: whose store it is,
         self.working_path = ""                   # that project's working.json, and
@@ -1015,7 +1042,9 @@ class ArrangementStore:
         if not isinstance(fmt, int) or isinstance(fmt, bool) or fmt > FORMAT:
             log.warning("arrangement store %s is of a newer format (%r); it is read as "
                         "empty and not written", path, fmt)
-            return cls(path, writable=False)
+            store = cls(path, writable=False)
+            store.newer = True
+            return store
         return cls(path, data)
 
     @staticmethod
@@ -1152,7 +1181,8 @@ class ArrangementStore:
     def pin(self, key: str, info: dict, kinds: dict) -> None:
         """``info`` (``effective_shared``'s) becomes the layout's shared arrangement
         on this machine: its tree (as received, for a key), source, stamp and blobs,
-        and the kinds of its panels."""
+        and the kinds of its panels. ``own`` (not from a key): it is this bench's own
+        arrangement, pinned at the upgrade, which a Share then does not discard."""
         rec = self._rec(key, create=True)
         assert rec is not None
         frm = info.get("from") if info.get("from") in ("key", "blob", "none") else "blob"
@@ -1162,6 +1192,8 @@ class ArrangementStore:
             new.update({"shared_by": info.get("shared_by"),
                         "shared_at": info.get("shared_at"),
                         "blobs": copy.deepcopy(info.get("blobs") or {})})
+        elif info.get("own") is True:            # this bench's own arrangement (the
+            new["own"] = True                    # upgrade): kept if a Share replaces it
         leaves_now = set(tree_leaves(info["tree"])) | set(tree_leaves(rec.get("local")
                                                                     or {}))
         had_kinds = rec.get("kinds")
@@ -1169,8 +1201,8 @@ class ArrangementStore:
         new["kinds"] = {pid: kinds.get(pid, old_kinds.get(pid)) for pid in sorted(leaves_now)
                         if kinds.get(pid, old_kinds.get(pid)) is not None}
         changed = any(rec.get(k) != v for k, v in new.items())
-        for k in ("shared_by", "shared_at", "blobs"):
-            if frm != "key" and k in rec:
+        for k in ("shared_by", "shared_at", "blobs", "own"):
+            if k not in new and k in rec:
                 rec.pop(k)
                 changed = True
         if "missing_since" in rec:
@@ -1197,6 +1229,31 @@ class ArrangementStore:
         merged = {**old, **{pid: kinds[pid] for pid in tree_leaves(new) if pid in kinds}}
         if merged != old:
             rec["kinds"] = merged
+            self.dirty = True
+
+    def note_panels(self, key: str, kinds: dict) -> None:
+        """The layout ``key`` holds these panels (``{id: kind}``) as this bench sees
+        it now: what rule 2 tests the record against (``record_fits``)."""
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        kinds = {pid: k for pid, k in kinds.items() if isinstance(pid, str)}
+        if kinds and rec.get("kinds") != kinds:
+            rec["kinds"] = dict(kinds)
+            self.dirty = True
+
+    def written(self, key: str) -> "Tree | None":
+        """A solo project's layout ``key``: the arrangement its file holds as this
+        bench last wrote or loaded it (None: not known yet)."""
+        rec = self._rec(key)
+        tree = rec.get("written") if rec else None
+        return canonical(tree) if isinstance(tree, dict) and valid(tree) else None
+
+    def note_written(self, key: str, tree: Tree) -> None:
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        new = canonical(tree)
+        if rec.get("written") != new:
+            rec["written"] = new
             self.dirty = True
 
     def clear_local(self, key: "str | None") -> None:
@@ -1476,9 +1533,11 @@ def effective_shared(data: Any, rec: "dict | None", rows: list, *,
        this machine's record ``rec`` holds one from a key with a later stamp (an
        older bench or a restored older copy put the earlier one there). A key
        stamped after ``not_after`` (the catch-up: later than the open) is passed
-       over: a later Share waits for the next open;
-    2. ``rec`` holds a shared arrangement that still fits the layout (half its
-       leaves, with their kinds): it is used, whatever its source — a file without
+       over: a later Share waits for the next open; ``not_after`` = -inf (the
+       catch-up after an arrangement gesture) passes over every key;
+    2. ``rec`` holds a shared arrangement that still fits the layout
+       (``record_fits``: half the panels this bench last saw in it, with their
+       kinds): it is used, whatever its source — a file without
        a key, or with one of a later format or an invalid one, changes nothing
        here (``trust_record`` False: a solo project whose file was written since
        by someone else, which shows its file's arrangement as 1.4.2 did);
@@ -1494,13 +1553,14 @@ def effective_shared(data: Any, rec: "dict | None", rows: list, *,
     if status == "valid":
         info = key_info(key, file_blobs(data))
         s = parse_stamp(info["shared_at"])
-        if not (not_after is not None and s is not None and s > not_after):
+        later = not_after is not None and (s > not_after if s is not None
+                                           else math.isinf(not_after))
+        if not later:
             if (have is not None and have["from"] == "key" and order(have) > order(info)
-                    and fits(have["tree"], rec.get("kinds") if rec else None, rows)):
+                    and record_fits(rec, rows)):
                 return {**have, "rule": "1r"}
             return {**info, "rule": 1}
-    if (have is not None and trust_record
-            and fits(have["tree"], rec.get("kinds") if rec else None, rows)):
+    if have is not None and trust_record and record_fits(rec, rows):
         return {**have, "rule": 2}
     src = data if isinstance(data, dict) else fallback
     tree, _floating = tree_from_session(src)
@@ -1518,9 +1578,11 @@ def info_of(rec: "dict | None") -> "dict | None":
         return None
     frm = rec.get("from")
     blobs = rec.get("blobs")
-    return {"tree": rec["shared"], "from": frm if frm in ("key", "blob", "none") else "blob",
+    frm = frm if frm in ("key", "blob", "none") else "blob"
+    return {"tree": rec["shared"], "from": frm,
             "shared_by": rec.get("shared_by"), "shared_at": rec.get("shared_at"),
-            "blobs": blobs if isinstance(blobs, dict) else {}}
+            "blobs": blobs if isinstance(blobs, dict) else {},
+            "own": frm != "key" and rec.get("own") is True}
 
 
 def restore_for(data: Any, rec: "dict | None") -> "dict | None":
@@ -1638,24 +1700,60 @@ def solo_write(data: Any, session: dict, key: "dict | None") -> dict:
     return _ordered(out)
 
 
+#: has_git_remote's last answer per project folder (kept while .git/config is locked)
+_REMOTE_SEEN: dict[str, bool] = {}
+
+
+def _git_config_path(path: str) -> "str | None":
+    """The config file of the git repository in the folder ``path`` (None: no
+    ``.git``). A ``.git`` file (a linked worktree, a submodule) points to its git
+    dir; a worktree's config is the main repository's (its ``commondir``). Raises
+    OSError when ``.git`` exists but cannot be read."""
+    gitdir = os.path.join(path, ".git")
+    if not os.path.lexists(gitdir):
+        return None
+    if not os.path.isdir(gitdir):                  # a worktree or submodule pointer
+        with open(gitdir, encoding="utf-8", errors="replace") as fh:
+            line = fh.read().strip()
+        if not line.startswith("gitdir:"):
+            return None                            # not a repository git can open
+        gitdir = os.path.normpath(os.path.join(path, line[len("gitdir:"):].strip()))
+        common = os.path.join(gitdir, "commondir")
+        if os.path.isfile(common):                 # a linked worktree: the main config
+            with open(common, encoding="utf-8", errors="replace") as fh:
+                gitdir = os.path.normpath(os.path.join(gitdir, fh.read().strip()))
+    return os.path.join(gitdir, "config")
+
+
 def has_git_remote(path: str) -> bool:
     """Whether the project folder ``path`` is a git repository with a remote (a
-    local clone of a hub project, a project pushed elsewhere): its ``.git/config``
-    names one. Read directly, so it costs no git process; never raises."""
-    gitdir = os.path.join(path, ".git")
+    local clone of a hub project, a project pushed elsewhere): its git config names
+    one. Read directly, so it costs no git process; a linked worktree's config is
+    its main repository's. Never raises.
+
+    When ``.git`` exists but its config cannot be read (a lock by an antivirus,
+    backup or sync tool on Windows), the last answer for the folder stands, and
+    True when there is none: "colleagues" is the side that never writes this
+    bench's window, devices or arrangement into a layout file."""
+    key = os.path.normcase(os.path.abspath(path))
     try:
-        if os.path.isfile(gitdir):                 # a worktree or submodule pointer
-            with open(gitdir, encoding="utf-8") as fh:
-                line = fh.read().strip()
-            if not line.startswith("gitdir:"):
-                return False
-            gitdir = os.path.normpath(os.path.join(path, line[len("gitdir:"):].strip()))
-        with open(os.path.join(gitdir, "config"), encoding="utf-8",
-                  errors="replace") as fh:
-            text = fh.read()
+        config = _git_config_path(path)
+        if config is None:
+            found = False
+        else:
+            try:
+                with open(config, encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+            except FileNotFoundError:              # no config (yet): no remote either
+                text = ""
+            found = re.search(r'^\s*\[remote\s+"[^"]*"\s*\]', text, re.M) is not None
     except OSError:
-        return False
-    return re.search(r'^\s*\[remote\s+"[^"]*"\s*\]', text, re.M) is not None
+        found = _REMOTE_SEEN.get(key, True)       # (rate-limited: read at each autosave)
+        report(log, "git settings of a project", key=key,
+               taken_as="shared" if found else "not shared")
+        return found
+    _REMOTE_SEEN[key] = found
+    return found
 
 
 def has_colleagues(project: Any) -> bool:

@@ -668,6 +668,100 @@ def test_a_git_remote_makes_a_project_one_with_colleagues(tmp_path):
     assert A.has_git_remote(str(wt))
 
 
+def test_a_git_config_that_cannot_be_read_keeps_the_projects_last_answer(
+        tmp_path, monkeypatch):
+    """A lock on .git/config (an antivirus, backup or sync tool on Windows) never
+    turns a project with colleagues into a solo one for a write: the folder's last
+    answer stands, and with none it counts as shared (the side that never writes
+    this bench's window, devices or arrangement into a layout file)."""
+    import builtins
+    real_open = builtins.open
+
+    def locked(file, *a, **k):
+        if os.path.basename(str(file)) == "config":
+            raise PermissionError(13, "The process cannot access the file", str(file))
+        return real_open(file, *a, **k)
+    shared, solo, fresh = tmp_path / "shared", tmp_path / "solo", tmp_path / "fresh"
+    for folder, text in ((shared, '[remote "origin"]\n\turl = https://x.invalid/p.git\n'),
+                         (solo, "[core]\n\tbare = false\n"),
+                         (fresh, "[core]\n\tbare = false\n")):
+        (folder / ".git").mkdir(parents=True)
+        (folder / ".git" / "config").write_text(text, encoding="utf-8")
+    assert A.has_git_remote(str(shared)) and not A.has_git_remote(str(solo))
+    monkeypatch.setattr(builtins, "open", locked)
+    assert A.has_git_remote(str(shared))
+    assert not A.has_git_remote(str(solo))
+    assert A.has_git_remote(str(fresh))           # (never read: taken as shared)
+    assert not A.has_git_remote(str(tmp_path / "no-git"))
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert not A.has_git_remote(str(fresh))
+
+
+def test_a_linked_git_worktree_with_a_remote_has_colleagues(tmp_path):
+    """A project folder that is a linked git worktree reads its remotes from the
+    main repository's config (its gitdir's ``commondir``)."""
+    import subprocess
+    repo, wt = tmp_path / "repo", tmp_path / "wt"
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@x.invalid"]
+    subprocess.run([*git, "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "-C", str(repo), "remote", "add", "origin",
+                    "https://hub.invalid/project.git"], check=True)
+    subprocess.run([*git, "-C", str(repo), "commit", "-q", "--allow-empty", "-m", "x"],
+                   check=True)
+    subprocess.run([*git, "-C", str(repo), "worktree", "add", "-q", str(wt)], check=True)
+    assert (wt / ".git").is_file()
+    assert A.has_git_remote(str(wt))
+    subprocess.run([*git, "-C", str(repo), "remote", "remove", "origin"], check=True)
+    assert not A.has_git_remote(str(wt))
+
+
+def test_a_record_fits_by_the_panels_this_bench_last_saw():
+    """Rule 2 tests the record against the layout's panels as this bench last saw
+    them (``note_panels``), not against its pinned tree: a layout this bench changed
+    panel by panel keeps its record; one with other panels does not."""
+    four = _tree(h([0.25] * 4, P("a"), P("b"), P("c"), P("d")))
+    store = A.ArrangementStore("unused")
+    store.pin("Main", {"tree": four, "from": "blob"}, A.kinds_of(rows("a", "b", "c", "d")))
+    now = rows("a", "e", "f", "g")
+    assert not A.record_fits(store.record("Main"), now)        # (by its tree: 1 of 4)
+    store.note_panels("Main", A.kinds_of(now))
+    assert A.record_fits(store.record("Main"), now)
+    got = A.effective_shared({"layout": {}}, store.record("Main"), now)
+    assert got["rule"] == 2 and A.diff(got["tree"], four) == []
+    assert not A.record_fits(store.record("Main"), rows("a", "e", "f", "g", kind="gauge"))
+    assert not A.record_fits(store.record("Main"), rows("x", "y"))
+    assert A.record_fits({"shared": A.canonical(four)}, rows("a", "b"))   # (no kinds)
+
+
+def test_after_a_gesture_the_catch_up_adopts_no_key():
+    """``not_after`` -inf (the catch-up after an arrangement gesture): no key the file
+    holds is adopted, not even one whose stamp cannot be read."""
+    rec = _rec(AB2, frm="blob")
+    for at in ("2025-01-01T00:00:00Z", "not a stamp"):
+        data = {"arrangement": _key(AB3, at=at)}
+        assert A.effective_shared(data, rec, ROWS)["rule"] == 1
+        assert A.effective_shared(data, rec, ROWS, not_after=-math.inf)["rule"] == 2
+
+
+def test_the_store_keeps_own_written_and_a_newer_format(tmp_path):
+    store = A.ArrangementStore(str(tmp_path / "s.json"))
+    store.pin("Main", {"tree": AB, "from": "blob", "own": True}, {})
+    assert store.shared_info("Main")["own"] is True
+    store.pin("Main", store.shared_info("Main"), {})          # (rule 2: kept)
+    assert store.record("Main")["own"] is True
+    store.pin("Main", A.key_info(_key(AB3)), {})               # a key: no longer own
+    assert "own" not in store.record("Main") and not store.shared_info("Main")["own"]
+    assert store.written("Main") is None
+    store.note_written("Main", _key(AB2))
+    assert store.written("Main") == A.canonical(AB2)
+    store.save()
+    assert A.ArrangementStore.load(store.path).written("Main") == A.canonical(AB2)
+    with open(store.path, "w", encoding="utf-8") as fh:
+        json.dump({"format": 99}, fh)
+    newer = A.ArrangementStore.load(store.path)
+    assert newer.newer and not newer.writable
+
+
 def test_panel_rows_of_a_layout_dict():
     layout = {"panels": [{"id": "g", "kind": "group"}, {"id": "c", "kind": "chart",
                                                          "group": "g"}, 5, {"kind": "x"}]}
