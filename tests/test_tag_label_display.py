@@ -473,7 +473,9 @@ def test_tag_lines_lie_behind_the_curves_and_their_labels_on_top(qapp, ramp_befo
     curve, whichever came first (pyqtgraph stacks equal z by insertion order, so
     a tag added after its curves lay on top of them): the chart's flat curve is
     added before the tags, the ramp before or after them. A line behind a curve
-    still drags to retime its tag, also where the curve crosses it."""
+    still drags to retime its tag, also where the curve crosses it, once the tag
+    lock is off (tests/test_tag_lock.py: locked, the same drag pans the view)."""
+    from ferrodac.ui.taglock import tag_lock
     p = _chart(qapp)                                      # a flat curve at y = 1
     try:
         p.plot.setXRange(T, T + 100, padding=0)
@@ -490,9 +492,11 @@ def test_tag_lines_lie_behind_the_curves_and_their_labels_on_top(qapp, ramp_befo
                 assert _drawn_above(curve, line), "a tag line over a curve"
                 assert _drawn_above(line.label, curve), "a curve over a tag label"
         p.plot.setYRange(0, 2, padding=0)
+        tag_lock().set_locked(False)
         _drag(qapp, p, T + 30, T + 40, 1.0)                # where dev/a crosses it
         assert _process_until(qapp, lambda: abs(mm.get(a).t - (T + 40)) < 0.5)
     finally:
+        tag_lock().set_locked(True)
         p.close()
 
 

@@ -47,6 +47,8 @@ from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
 from .panels import PANEL_TYPES
+from .taglock import MENU_TEXT as LOCK_TAGS_TEXT
+from .taglock import REFUSED_MS, lock_tip, tag_lock
 from .tasks import run_task
 from .workspace import (DOCK_EDITABLE, Dashboard, WorkspaceArea, mouse_is_up,
                         note_redocked, redock_batch, redock_floating)
@@ -632,6 +634,15 @@ class MainWindow(QMainWindow):
         if self._lab_notice:                    # queued AFTER the session restore, so
             QTimer.singleShot(0, self._show_lab_notice)   # its "Loaded …" is not last
 
+    def _show_tag_lock(self, locked: bool) -> None:
+        """View ▸ Lock tags shows the tag lock's state."""
+        self.lock_tags_action.setChecked(bool(locked))
+        self.lock_tags_action.setToolTip(lock_tip(locked))
+
+    def _tag_drag_refused(self, message: str) -> None:
+        """A drag on a tag the lock holds: one line in the status bar."""
+        self.statusBar().showMessage(message, REFUSED_MS)
+
     def _build_menus(self):
         filemenu = self.menuBar().addMenu("&File")
         filemenu.addAction("Export CSV…", self._on_export)
@@ -680,6 +691,17 @@ class MainWindow(QMainWindow):
             self.dashboard.x_link_enabled = on
             app_settings().setValue("view/xlink", "true" if on else "false")
         self.xlink_action.toggled.connect(_set_xlink)
+        # The tag lock (user request #18): on (the default), no tag or recording can be
+        # dragged in any view. Per machine (app settings), never synced; the Events dock
+        # and the charts' right-click menus switch the same lock.
+        lock = tag_lock()
+        self.lock_tags_action = view.addAction(LOCK_TAGS_TEXT)
+        self.lock_tags_action.setCheckable(True)
+        self.lock_tags_action.triggered.connect(lock.set_locked)
+        view.setToolTipsVisible(True)               # the lock's (only explicit tips show)
+        lock.changed.connect(self._show_tag_lock)
+        lock.refused.connect(self._tag_drag_refused)
+        self._show_tag_lock(lock.locked())
         view.addSeparator()
         self.edit_action = view.addAction("Edit layout")
         self.edit_action.setCheckable(True)

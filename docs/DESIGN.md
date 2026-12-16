@@ -527,6 +527,25 @@ out as tag-stream consumers with **no new plumbing** — the channel is already
 built. Seam is ready (`TagOrigin.DEVICE`/`PROCESSOR`, `origin_id`, `scope`,
 `severity`, open `payload`).
 
+**Tag lock (1.4.2, user request #18).** A tag's line and a recording's span
+were draggable in time on every chart and waterfall, and were moved by accident
+while panning. A per-machine lock (`ui/taglock.py`, one `TagLock` per app, app
+setting `tags/locked`, absent = locked) now decides whether a movable tag
+(`core.tag.is_movable`) can be dragged: locked (the default), no tag item is
+draggable or takes a hover highlight, the drag goes to the view (it pans), and a
+drag that starts on a tag line or a recording's edge puts "Tags are locked —
+unlock to move them" in the status bar (a drag on a recording's body pans
+silently: that is how the view is panned inside a long recording). Every panel
+that draws tags applies the lock as it syncs its markers and re-syncs when it
+changes; a finished drag the lock forbids is put back, never written. The lock
+governs the drag only: the tag dialog, the local API (`tag.add`, `tag.update`)
+and adding tags work either way, and fixed facts stay fixed either way. It is
+switched from View ▸ Lock tags, the Events dock header and the charts' and
+waterfalls' right-click menus. It is local: not in a project, layout or tag,
+never synced, and the hub is unchanged, so a colleague's bench (any version) can
+still move tags; a shared per-tag lock would need a hub change and is not
+proposed.
+
 ---
 
 ### 7.4 Storage backend: tiering, format & the config stream (decided 2026-06-17)

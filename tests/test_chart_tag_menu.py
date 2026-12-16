@@ -59,7 +59,8 @@ def test_chart_entry_heads_the_menu_names_the_time_and_calls_back(qapp):
         entry = chart._tag_menu
         act, sep = entry.action, entry.sep
         texts = [a.text() for a in chart._pi.vb.menu.actions()]
-        assert texts[0] == act.text() and texts[2] == "View All"   # entry, separator, pyqtgraph's
+        assert texts[:2] == [act.text(), "Lock tags"]             # entry, the tag lock,
+        assert texts[3] == "View All"                               # separator, pyqtgraph's
         entry.refresh()
         assert not act.isVisible() and not sep.isVisible()         # hidden until the app wires it
         got = []

@@ -848,7 +848,17 @@ def test_zoom_to_frames_a_chart_exactly_and_a_waterfall_by_its_time_axis(qapp):
 @pytest.mark.ui
 def test_waterfall_markers_draggable_and_levels_lock(qapp):
     """On a waterfall the time axis is Y: tag/recording markers are draggable there
-    (drag retimes them), and a user-set colour range isn't reset by every tick."""
+    once the tag lock is off (drag retimes them; tests/test_tag_lock.py covers the
+    lock), and a user-set colour range isn't reset by every tick."""
+    from ferrodac.ui.taglock import tag_lock
+    tag_lock().set_locked(False)
+    try:
+        _waterfall_markers_draggable_and_levels_lock()
+    finally:
+        tag_lock().set_locked(True)
+
+
+def _waterfall_markers_draggable_and_levels_lock():
     from ferrodac.ui.panels import WaterfallPanel
     from ferrodac.core.markers import MarkerModel
     from ferrodac.core.tag import RECORDING
