@@ -1422,6 +1422,30 @@ Panel types map to modalities: **chart · scope · image · video · markdown**.
 existing TPG-256A chart (scientific-notation axis, secondary axis, draggable note
 markers, settable title, dark theme) becomes the reusable **ChartPanel**.
 
+**Timeline ribbon (request #21, 1.4.2).** The ribbon (`ui/timeline.py` `Ribbon`)
+gives each row a fixed pitch, `Ribbon.row_px`: 22 px (`ROW_PX`), or a name's
+height plus 4 px with a larger font. Its y range is derived from the plot's pixel
+height, so rows never squeeze into each other however many channels there are.
+Rows sit at the top; when they overflow, `Ribbon.vbar` (laid out beside the plot
+in `scroll_column()`, level with the rows, not the time axis) and an up/down
+wheel over the names scroll the y range, while the wheel over the bars still
+zooms time and the time axis stays put. Camera lanes scroll with the rows. Names
+are drawn in a left column (`_RowGutter`, the plot's left axis), never over the
+bars; it is sized to the longest known name (capped; `_fit_name` cuts the
+" · device" part first, then the middle of the channel's name; full name and
+source id on hover) so filtering doesn't shift the time axis, and clicks on it
+read no time. The vertical splitter's children can't collapse. The **channel
+search** above the source list is a view filter: every word must occur,
+case-folded, in the display name (which carries the device) or the source id;
+it hides list rows and drops ribbon rows (bars come back from the window's
+coverage, no new read); names that resolve late re-run it. It never touches the
+project's curation (`lens_fn`), the "All" lens or the checked previews (a
+filtered-out checked row keeps its tick and chart; the default three ticks go to
+shown rows only). With no match the count and a note over the rows say so. The
+box starts empty on every open and is not stored: a kept search would hide
+channels in another project or from the next user of a shared PC. Camera lanes
+are not filtered.
+
 **Primary client: Qt (PySide6 + pyqtgraph).** One app is simultaneously bench
 tool ⊕ publishing agent ⊕ remote viewer (over the network) ⊕ analysis launcher.
 This is the right call for the fast/waveform plane (a browser can't do a MHz
