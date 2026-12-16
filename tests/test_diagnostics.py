@@ -6,6 +6,7 @@ process-global handlers + a deliberate SIGSEGV don't touch the test runner.
 import os
 import subprocess
 import sys
+import textwrap
 
 import pytest
 
@@ -49,6 +50,64 @@ def test_qt_thread_guard_flags_off_thread_timer():
             or "startTimer" in out)
     assert "off the GUI thread: True" in out
     assert "hub-projects" in out                          # the offending thread named
+
+
+
+# The GUI watchdog reads the main thread's stack from its own thread. It kept the
+# last stall's frame until the next stall and dropped it there: the frame's locals
+# (GUI objects) were freed on the watchdog thread, Qt warned "QObject::killTimer:
+# Timers cannot be stopped from another thread", and the main thread SIGSEGVed in
+# processEvents (2026-12-16, 6 of 6 runs; the warning was in a user's crash log).
+_WATCHDOG_PROG = textwrap.dedent("""
+    import gc, os, sys, threading, time
+    os.environ["QT_QPA_PLATFORM"] = "offscreen"; sys.path.insert(0, ".")
+    from qtpy.QtCore import QTimer
+    from qtpy.QtWidgets import QApplication
+    app = QApplication([])
+    gc.disable()                                  # as main() does
+    from ferrodac import diagnostics
+    diagnostics.install("")                       # flags a cross-thread timer stop
+    heartbeat = diagnostics.install_gui_watchdog(threshold_ms=300)
+    died = []
+
+    class Sentinel:
+        def __del__(self):
+            died.append(threading.current_thread().name)
+
+    def stall_holding_gui_objects():
+        sentinel = Sentinel()
+        timer = QTimer()
+        timer.start(1000)
+        time.sleep(1.0)               # the watchdog reads this frame while stalled
+
+    def pump(seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            app.processEvents()
+            time.sleep(0.01)
+
+    pump(0.5)
+    stall_holding_gui_objects()
+    pump(1.0)
+    time.sleep(1.0)                   # a second stall
+    pump(1.0)
+    print("SENTINEL-DIED-ON", died, flush=True)
+""")
+
+
+@pytest.mark.ui
+def test_gui_watchdog_never_frees_a_gui_frame_on_its_own_thread():
+    pytest.importorskip("qtpy")
+    r = _run(_WATCHDOG_PROG)
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, out                         # no SIGSEGV
+    assert "Timers cannot be stopped from another thread" not in out, out
+    # the stalled function's locals died on the GUI thread, once the stall was over
+    assert "SENTINEL-DIED-ON ['MainThread']" in r.stdout, out
+    # …and the stall log still names where the GUI thread was
+    assert "GUI thread stalled" in r.stderr, out
+    assert "in stall_holding_gui_objects" in r.stderr, out
+    assert "time.sleep(1.0)" in r.stderr, out             # with the source line
 
 
 # ── the log + crash dump survive a relaunch (quality-F25) ─────────────────────

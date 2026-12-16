@@ -23,7 +23,6 @@ Import with ``from hanging_hub import ...`` (pytest puts tests/ on sys.path).
 from __future__ import annotations
 
 import re
-import sys
 import threading
 import time
 import traceback
@@ -32,6 +31,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
 import grpc
+from ferrodac.diagnostics import main_thread_stack, release_frames
 from ferrodac_contract.v1 import data_plane_pb2 as pb
 from google.protobuf import message_factory
 
@@ -241,12 +241,11 @@ class Stall:
         return iter((self.seconds, self.stack))
 
 
-def _is_wait(frame) -> bool:
-    code = frame.f_code.co_filename.replace("\\", "/")
-    if code.endswith(_WAIT_FILES):
+def _is_wait(top) -> bool:
+    """Whether the innermost frame (a FrameSummary) is a blocking call."""
+    if top.filename.replace("\\", "/").endswith(_WAIT_FILES):
         return True
-    line = traceback.extract_stack(frame, limit=1)[-1].line or ""
-    return bool(_WAIT_LINE.search(line.strip()))
+    return bool(_WAIT_LINE.search((top.line or "").strip()))
 
 
 class StallProbe:
@@ -258,6 +257,7 @@ class StallProbe:
         from qtpy.QtCore import QTimer
         self.threshold = threshold
         self.stalls: list = []
+        self._release: list = []    # main-thread frames _watch read: dropped by _tick
         self._beat = time.monotonic()
         self._armed = False
         self._timer = QTimer()
@@ -269,6 +269,8 @@ class StallProbe:
 
     def _tick(self) -> None:
         self._beat = time.monotonic()
+        if self._release:
+            release_frames(self._release)   # on the GUI thread (main_thread_stack)
 
     def arm(self) -> None:
         self._beat = time.monotonic()
@@ -278,21 +280,22 @@ class StallProbe:
         self._armed = False
 
     def _watch(self) -> None:
-        main = threading.main_thread()
+        # never holds a main-thread frame itself: main_thread_stack hands them to
+        # _tick, so their locals (GUI objects) are never freed on this thread
         since, cur, prev = None, None, None
         while not self._quit.wait(0.01):
             gap = time.monotonic() - self._beat
             if self._armed and gap > self.threshold:
-                frame = sys._current_frames().get(main.ident)
-                stack = "".join(traceback.format_stack(frame)) if frame else "?"
+                summary = main_thread_stack(self._release)
+                stack = "".join(summary.format()) if summary else "?"
                 if since is None:
                     since = self._beat
                     cur, prev = Stall(0.0, stack), None
-                if frame is not None and cur is not None:
-                    top = traceback.extract_stack(frame, limit=1)[-1]
+                if summary and cur is not None:
+                    top = summary[-1]
                     here = f"{top.filename}:{top.lineno} {top.name}: {top.line}"
                     if here == prev:                 # held there: not passing through
-                        cur.waited |= _is_wait(frame)
+                        cur.waited |= _is_wait(top)
                         cur.hub |= any(f in stack for f in HUB_FRAMES)
                     prev = here
                     if not cur.where or cur.where[-1] != here:
@@ -306,6 +309,7 @@ class StallProbe:
         self._quit.set()
         self._timer.stop()
         self._th.join(1.0)
+        release_frames(self._release)       # (called on the GUI thread)
 
     def worst(self) -> float:
         return max((s.seconds for s in self.stalls), default=0.0)
