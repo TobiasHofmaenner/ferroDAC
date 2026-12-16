@@ -48,6 +48,7 @@ from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_re
 from ..core.tag import curated_device_ids
 from ._common import app_settings, color_for, fmt, recording_refusal
 from .arrangement import Arranger
+from .arrangement_actions import ArrangementActions
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
@@ -166,6 +167,22 @@ class MainWindow(QMainWindow):
     # a pairing request arrives on the API server thread → hop to the GUI to pop the
     # approval dialog (external control surface).
     _pairing_request = Signal(object)
+    _active_layout_v = None              # (backs _active_layout_path)
+
+    @property
+    def _active_layout_path(self):
+        """The open named layout's file, None when none is open: the autosave target
+        (a layout behaves like a live document). Setting it names the layout in the
+        window title and refreshes the arrangement chip (DESIGN §8.5.6, §8.5.10)."""
+        return self._active_layout_v
+
+    @_active_layout_path.setter
+    def _active_layout_path(self, path) -> None:
+        self._active_layout_v = path
+        self._update_window_title()
+        acts = getattr(self, "_arr_actions", None)
+        if acts is not None:
+            acts.refresh_soon()
 
     def __init__(self, manager: DeviceManager, engine: Engine, parent=None,
                  restore_last: bool = True, extensions=None, app_dir=None):
@@ -675,7 +692,8 @@ class MainWindow(QMainWindow):
             add_doc=self._add_doc, add_bookmark=self._add_bookmark,
             jump_window=self._jump_to_window, remove_bookmark=self._remove_bookmark,
             open_doc=self._open_doc, edit=self._navigator_edit,
-            label_for=self._source_label))
+            label_for=self._source_label,
+            arrangement_menu=lambda menu: self._arr_actions.populate(menu)))
         self.navigator_dock = QDockWidget("Workspace", self)
         self.navigator_dock.setObjectName("NavigatorDock")
         self.navigator_dock.setWidget(self.navigator)
@@ -767,22 +785,28 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(message, REFUSED_MS)
         if self._fullscreen is None:
             return
+        self._show_fs_note(message, REFUSED_MS)
+
+    def _show_fs_note(self, message: str, ms: int, *, color: str = "#ffa94d") -> None:
+        """A line in a pill over the panels for ``ms`` (full screen hides the
+        status bar): a tag drag the lock refused, or an arrangement that now differs
+        from the shared one (DESIGN §8.5.6). A new line restarts the clock."""
         note = self._fs_note
         if note is None:
             note = self._fs_note = QLabel(self.workspace)
-            note.setStyleSheet(
-                "background:#1f2733; color:#ffa94d; border:1px solid #3a4454;"
-                " border-radius:12px; padding:6px 14px; font-size:12px;")
             note.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
             self._fs_note_timer = QTimer(self)
             self._fs_note_timer.setSingleShot(True)
             self._fs_note_timer.timeout.connect(note.hide)
+        note.setStyleSheet(
+            f"background:#1f2733; color:{color}; border:1px solid #3a4454;"
+            " border-radius:12px; padding:6px 14px; font-size:12px;")
         note.setText(message)
         note.adjustSize()
         note.show()
         note.raise_()
         self._place_fullscreen_note()
-        self._fs_note_timer.start(REFUSED_MS)       # a new refusal restarts the clock
+        self._fs_note_timer.start(ms)
 
     def _place_fullscreen_note(self) -> None:
         """The full-screen refusal pill: centred, low over the panels (near where
@@ -857,6 +881,10 @@ class MainWindow(QMainWindow):
         # click on it locks again
         self.tag_lock_chip = UnlockedChip(self)
         self.statusBar().addPermanentWidget(self.tag_lock_chip)
+        # this bench's panel arrangement against the open layout's shared one: the
+        # chip, View ▸ Arrangement and the three actions (DESIGN §8.5.6)
+        self._arr_actions = ArrangementActions(self)
+        self.statusBar().addPermanentWidget(self._arr_actions.chip)
         view.addSeparator()
         self.edit_action = view.addAction("Edit layout")
         self.edit_action.setCheckable(True)
@@ -865,6 +893,11 @@ class MainWindow(QMainWindow):
         self.edit_action.toggled.connect(self._arranger.set_edit_mode)
         self.edit_action.toggled.connect(self._lock_chrome)
         self._lock_chrome(False)                    # Player/Log start locked too
+        self.arrangement_menu = view.addMenu("Arrangement")
+        self.arrangement_menu.setToolTipsVisible(True)
+        self.arrangement_menu.aboutToShow.connect(
+            lambda: self._arr_actions.populate(self.arrangement_menu))
+        self._arr_actions.populate(self.arrangement_menu)
         # every toggle also docks again a dock a lost drag left floating (next turn)
         self.edit_action.toggled.connect(
             lambda _on: QTimer.singleShot(0, self, self._redock_strays))
@@ -1180,6 +1213,9 @@ class MainWindow(QMainWindow):
         self._refresh_explorer()
         if mgr.active is None or mgr.active.id != pid:
             return
+        acts = getattr(self, "_arr_actions", None)
+        if acts is not None:                          # a Share that arrived by git:
+            acts.on_arrival(pid)                      # the chip (shown at the next open)
         if getattr(self, "_history_dialog", None) is not None:
             self._history_dialog.refresh()           # it shows the active project only
         for view in self._doc_views():
@@ -2727,17 +2763,27 @@ class MainWindow(QMainWindow):
                 pass
 
     def _update_project_title(self) -> None:
-        p = self._project_mgr.active
-        title = "ferroDAC"
-        if p is not None:
-            title += f" — {p.name}"
-            if p.span_text:                     # WHEN this project's data was taken (§8.3)
-                title += f"  ·  {p.span_text}"
-        self.setWindowTitle(title)
+        self._update_window_title()
         self._refresh_explorer()
         self._push_campaign()
         if getattr(self, "procedures", None) is not None:
             self.procedures.refresh_project()       # the span bounds the watch windows
+
+    def _update_window_title(self) -> None:
+        """"ferroDAC — <project> — <layout>", and the project's campaign span: the
+        open layout is always named, so a layout forked by Save arrangement as new
+        layout stays visible (DESIGN §8.5.10)."""
+        mgr = getattr(self, "_project_mgr", None)
+        p = mgr.active if mgr is not None else None
+        title = "ferroDAC"
+        if p is not None:
+            title += f" — {p.name}"
+            path = self._active_layout_path
+            if path:
+                title += f" — {os.path.splitext(os.path.basename(path))[0]}"
+            if p.span_text:                     # WHEN this project's data was taken (§8.3)
+                title += f"  ·  {p.span_text}"
+        self.setWindowTitle(title)
 
     # -- campaign span (DESIGN §8.3) ------------------------------------------
     def _campaign(self, p=None):
@@ -3166,6 +3212,9 @@ class MainWindow(QMainWindow):
                 sync.touch(active, "connect")
             elif pid in ("", active):
                 sync.touch(active, "records")
+        acts = getattr(self, "_arr_actions", None)
+        if acts is not None:                              # a Share that arrived (the
+            acts.on_arrival(pid)                          # chip), and the Share's retry
 
     def _land_elsewhere(self) -> None:
         """The active project left the workspace (deleted on the hub, or removed):
@@ -5731,7 +5780,8 @@ class MainWindow(QMainWindow):
             self._arr_notice = (
                 f"Opened “{stem}” with the arrangement "
                 f"{arr.stamp_text(now.get('shared_by'), now.get('shared_at'))}."
-                + (" Yours is kept on this bench." if replaced else ""))
+                + (" Yours is kept: View ▸ Arrangement ▸ Back to my arrangement."
+                   if replaced else ""))
         return store.shown(stem) or arr.fit(info["tree"], rows)
 
     def _arrangement_after_bind(self, path: str) -> None:
@@ -5767,6 +5817,9 @@ class MainWindow(QMainWindow):
         applied once the outer arrangement has its size (bug a), then captured, and
         pinned as the layout's shared arrangement here when it had none. Returns
         the restore problems (a group blob that did not restore). Never raises."""
+        acts = getattr(self, "_arr_actions", None)
+        if acts is not None:
+            acts.refresh_soon()                    # the chip, for what this open shows
         try:
             if tree is not None:
                 self._arranger.apply(tree)
@@ -5815,6 +5868,9 @@ class MainWindow(QMainWindow):
         self._gestures += 1                        # (the catch-up's guard)
         if getattr(self, "_autosave_on", False):
             self._arrangement_timer.start()
+        acts = getattr(self, "_arr_actions", None)
+        if acts is not None:                       # the chip; `before` until a gesture
+            acts.on_gesture()
 
     def _save_arrangement(self) -> None:
         """A gesture changed this bench's arrangement: save its record and this
@@ -6947,18 +7003,22 @@ class MainWindow(QMainWindow):
         s.setValue("git/email", email.strip())
         self.statusBar().showMessage("Git identity saved — used for project commits.", 5000)
 
-    def _commit_project(self, message: str) -> None:
+    def _commit_project(self, message: str, say: "str | None" = None) -> None:
         """Commit the active project's folder at a boundary (recording, layout,
         checkpoint). Best-effort — never blocks or raises into the UI: the commit
         is queued on the project's git queue and runs on a worker (merged with
-        other commits still waiting there); the status bar reports the outcome."""
+        other commits still waiting there); the status bar reports the outcome
+        (``say``: this line instead of the commit's message, so a line that says
+        whom an action reached stays readable)."""
         p = self._project_mgr.active             # the project active NOW, not when
         if p is None:                            # the queued commit gets to run
             return
 
         def done(sha, err):
             if sha:
-                self.statusBar().showMessage(f"✔ {message}  ({sha[:8]})", 4000)
+                self.statusBar().showMessage(
+                    f"{say}  ({sha[:8]})" if say else f"✔ {message}  ({sha[:8]})",
+                    10000 if say else 4000)
                 if getattr(self, "_history_dialog", None) is not None:
                     self._history_dialog.refresh()
                 self._project_sync.after_commit(p.id)   # a hub project publishes it
