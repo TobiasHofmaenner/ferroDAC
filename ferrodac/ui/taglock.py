@@ -18,7 +18,9 @@ move tags. Tags that are fixed facts (photos, emitted events:
 There is one lock per app (:func:`tag_lock`): the charts read it as they draw a
 tag and follow :attr:`TagLock.changed`; the View menu, the Events dock and the
 charts' right-click menus toggle it; the main window shows :attr:`TagLock.refused`
-in its status bar.
+in its status bar (in full screen, where that bar is hidden, over the panels),
+and while tags are UNLOCKED keeps :class:`UnlockedChip` in the status bar, so an
+unlock that outlives the edit it was made for stays in sight.
 """
 
 from __future__ import annotations
@@ -27,14 +29,16 @@ from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from qtpy.QtCore import QCoreApplication, QObject, Qt
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
+from qtpy.QtWidgets import QToolButton, QWidget
 
 from ..core.tag import is_movable
 from ._common import app_settings
 
 #: The app setting that remembers the lock on this machine (absent = locked).
 KEY = "tags/locked"
-#: The status-bar line for a drag the lock refused.
-REFUSED = "Tags are locked — unlock to move them"
+#: The status-bar line for a drag the lock refused. It names the one switch every
+#: view has, in full screen too (the Events dock and the View menu may be hidden).
+REFUSED = "Tags are locked — unlock to move them (right-click ▸ Lock tags)"
 #: How long that line stays, ms.
 REFUSED_MS = 4000
 
@@ -47,6 +51,13 @@ TIP_LOCKED = ("Tags and recordings are locked in place: a drag on a chart moves 
 TIP_UNLOCKED = ("Tags and recordings can be dragged in time on the charts and "
                 "waterfalls. Lock them so they are not moved by accident. "
                 "This setting is for this computer only.")
+
+
+#: The status-bar chip shown while tags are unlocked (:class:`UnlockedChip`).
+CHIP_TEXT = "🔓 Tags unlocked"
+CHIP_TIP = ("Tags and recordings can be dragged in time on the charts and waterfalls, "
+            "and may be moved by accident. Click to lock them again. "
+            "This setting is for this computer only.")
 
 
 def lock_tip(locked: bool) -> str:
@@ -106,3 +117,26 @@ def note_refused_drag(ev) -> None:
     unaccepted, so the drag goes on to the view (it pans)."""
     if ev.isStart() and ev.button() == Qt.MouseButton.LeftButton:
         tag_lock().refuse()
+
+
+class UnlockedChip(QToolButton):
+    """The status bar's "🔓 Tags unlocked" chip: shown only while the tag lock is
+    OFF, so an unlock (kept across restarts) never goes unnoticed; a click locks
+    the tags again. Amber, like the Events dock's button in the same state."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setText(CHIP_TEXT)
+        self.setToolTip(CHIP_TIP)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setStyleSheet(
+            "QToolButton { color:#ffa94d; font-size:11px; font-weight:bold;"
+            " border:none; padding:0 6px; background:transparent; }"
+            " QToolButton:hover { color:#ffc078; }")
+        lock = tag_lock()
+        self.clicked.connect(lambda _=False: tag_lock().set_locked(True))
+        lock.changed.connect(self._show)
+        self._show(lock.locked())
+
+    def _show(self, locked: bool) -> None:
+        self.setVisible(not locked)

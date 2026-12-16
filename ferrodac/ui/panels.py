@@ -426,14 +426,17 @@ def _hint_held_tag_drags(vb) -> None:
 def _apply_tag_lock(item, m) -> None:
     """Make a tag's line or a recording's span draggable exactly when the tag may
     be dragged now: a movable tag (core.tag.is_movable) while the tag lock is off.
-    A held item drops its hover highlight (it no longer takes hover events, so the
-    mouse leaving it would never clear it)."""
+    A held item drops its hover highlight, and so do a recording's edges, which
+    have their own (none takes hover events any more, so the mouse leaving it
+    would never clear it)."""
     lock = tag_lock()
     can = lock.can_drag(m)
     if bool(item.movable) != can:
         item.setMovable(can)
         if not can:
             item.setMouseHover(False)
+            for edge in getattr(item, "lines", ()):     # a recording's two edges
+                edge.setMouseHover(False)
     item.lock_held = lock.holds(m)
 
 

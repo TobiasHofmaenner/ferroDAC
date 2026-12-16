@@ -49,9 +49,11 @@ What works today:
   fingerprint resolver), so layouts are portable. A device that disappears keeps
   its routes as offline placeholders and **auto-rebinds** when it returns.
 - **Record & timeline.** Crash-safe **append-only** capture; each recording is a
-  draggable **region** you can zoom to / export to CSV / export plots from. Event
-  **tags** (timestamp + note) render **synced across every chart** on a shared
-  clock. Full-session **save / restore** (portable JSON) + autosave.
+  **region** you can zoom to / export to CSV / export plots from. Event **tags**
+  (timestamp + note) render **synced across every chart** on a shared clock;
+  tags and recordings are locked in place and can be dragged to a new time once
+  you unlock them (*Lock tags*). Full-session **save / restore**
+  (portable JSON) + autosave.
 - **Dockable IDE shell.** Add and tile panels; an *Edit layout* toggle locks them
   for clean interaction.
 

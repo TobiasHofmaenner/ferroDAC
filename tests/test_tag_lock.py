@@ -4,7 +4,9 @@ place by default, per machine.
 While locked, no tag line or recording span can be dragged or resized on a chart,
 a waterfall or a spectrum+waterfall: the drag moves the view instead, a locked
 line takes no hover highlight, and a drag that starts on a tag line or a
-recording's edge puts "Tags are locked — unlock to move them" in the status bar.
+recording's edge puts "Tags are locked — unlock to move them (right-click ▸ Lock
+tags)" in the status bar (in full screen over the panels), and while tags are
+unlocked a "🔓 Tags unlocked" chip stays in the status bar.
 The tag dialog, the local API and adding tags work either way; photos and emitted
 events stay fixed either way. The lock is an app setting of this machine
 (``tags/locked``), switched from View ▸ Lock tags, the Events dock's header and
@@ -14,6 +16,7 @@ The drags here are REAL mouse gestures (press, moves, release on the plot's
 viewport), dispatched by pyqtgraph's scene exactly as a user's are.
 """
 
+import gc
 import time
 import types
 
@@ -234,6 +237,15 @@ def test_locked_items_are_not_draggable_and_take_no_hover(qapp, lock, kind):
         lock.set_locked(True)
         assert not line.movable and not region.movable
         assert not line.mouseHovering                # the highlight does not stick
+        # ...nor on a recording's edge, which has a hover highlight of its own
+        lock.set_locked(False)
+        end = region.lines[1]
+        _hover(view, _at(vb, axis, T0 + 450))
+        assert end.mouseHovering and end.currentPen is end.hoverPen
+        lock.set_locked(True)
+        assert not end.movable and not end.acceptHoverEvents()
+        assert not end.mouseHovering and end.currentPen is end.pen
+        assert not region.mouseHovering
     finally:
         panel.deleteLater()
 
@@ -406,7 +418,9 @@ def test_window_view_menu_status_bar_and_edits_while_locked(qapp, lock, make_win
     # a refused drag: one line in the status bar
     w.statusBar().clearMessage()
     lock.refuse()
-    assert w.statusBar().currentMessage() == "Tags are locked — unlock to move them"
+    assert w.statusBar().currentMessage() == (      # names the switch every view has
+        "Tags are locked — unlock to move them (right-click ▸ Lock tags)")
+    assert not w.statusBar().isHidden() and w._fs_note is None    # no pill outside
     # locked: the tag dialog still edits, and new tags are still added
     markers = w.dashboard.markers
     mid = markers.add(time.time() - 60.0, label="before")
@@ -443,12 +457,20 @@ def test_a_closed_window_leaves_the_lock_working(qapp, lock, make_window):
 
     def receivers():
         return (lock.receivers("2refused(QString)"), lock.receivers("2changed(bool)"))
+
+    def flush():
+        """Delete what earlier tests left to deleteLater (processEvents never runs
+        deferred deletes), so the count is the same whatever ran before."""
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        gc.collect()
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    flush()
     before = receivers()
     w = make_window()
     assert receivers() > before                         # the window, its dock, its chart
     w.close()
     w.deleteLater()
-    QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    flush()
     assert receivers() == before                        # gone with the window
     lock.refuse()
     lock.set_locked(False)
@@ -475,3 +497,128 @@ def test_the_timeline_offers_no_tag_drag(qapp, lock, make_window):
     marks = win.ribbon._media_lines
     assert len(marks) == 1 and not marks[0].movable
     w.close()
+
+
+# -- review fixes: the unlocked chip, full screen, the Events header, the samples tip ---
+def test_status_bar_chip_shows_while_unlocked_and_a_click_locks(qapp, lock, make_window):
+    """An unlock is remembered across restarts; the status bar keeps it in sight
+    with an amber chip (none while locked), and a click on the chip locks again."""
+    from ferrodac.ui.taglock import CHIP_TEXT, CHIP_TIP
+    w = make_window()
+    w.resize(1000, 700)
+    w.show()
+    qapp.processEvents()
+    chip = w.tag_lock_chip
+    assert chip.parent() is not None and w.statusBar().isAncestorOf(chip)
+    assert not chip.isVisible()                                  # locked: no chip
+    w.lock_tags_action.trigger()                                 # View ▸ Lock tags off
+    qapp.processEvents()
+    assert chip.isVisible() and chip.text() == CHIP_TEXT == "🔓 Tags unlocked"
+    assert chip.toolTip() == CHIP_TIP and "Click to lock" in chip.toolTip()
+    chip.click()
+    assert lock.locked() and not chip.isVisible()
+    assert w.lock_tags_action.isChecked()
+    lock.set_locked(False)                                       # a restart, unlocked:
+    w2 = make_window()                                           # the chip from the start
+    w2.show()
+    qapp.processEvents()
+    assert w2.tag_lock_chip.isVisible() and chip.isVisible()
+
+
+def test_a_refused_drag_in_full_screen_shows_over_the_panels(qapp, lock, make_window):
+    """Full screen hides the status bar; a refused drag still says why, in a pill
+    over the panels that goes away by itself and when full screen ends."""
+    from ferrodac.ui.taglock import REFUSED_MS
+    w = make_window()
+    try:
+        w.resize(1000, 700)
+        w.show()
+        qapp.processEvents()
+        w._set_fullscreen(True)
+        qapp.processEvents()
+        assert not w.statusBar().isVisible()
+        lock.refuse()
+        note = w._fs_note
+        assert note is not None and note.isVisible() and note.text() == REFUSED
+        assert note.parent() is w.workspace
+        assert w.workspace.rect().contains(note.geometry())          # on screen
+        assert note.geometry().bottom() > w.workspace.height() // 2  # low, not over the hint
+        assert w._fs_note_timer.isActive() and w._fs_note_timer.interval() == REFUSED_MS
+        w._fs_note_timer.timeout.emit()                              # the time is up
+        assert not note.isVisible()
+        lock.refuse()
+        assert note.isVisible()
+        w._set_fullscreen(False)                                     # the bar is back
+        assert not note.isVisible() and w.statusBar().isVisible()
+        assert w.statusBar().currentMessage() == REFUSED
+    finally:
+        w.close()
+
+
+def _theme_qss() -> str:
+    """The app's dark-theme style sheet (app.apply_dark_theme), without applying it
+    to the test session's QApplication."""
+    from ferrodac.ui.app import apply_dark_theme
+    got: list = []
+    fake = types.SimpleNamespace(setStyle=lambda *_a: None,
+                                 styleHints=lambda: types.SimpleNamespace(),
+                                 setPalette=lambda *_a: None, setStyleSheet=got.append)
+    apply_dark_theme(fake)
+    return got[0]
+
+
+def test_events_lock_button_fits_beside_hidden_and_looks_like_a_button(qapp, lock):
+    """With "Hidden (N)" in the header the lock is the padlock alone, so the header
+    stays within the dock's 280 px minimum even with large counts; and locked or
+    not it is drawn as a button, like "Hidden (N)" beside it."""
+    from qtpy.QtWidgets import QVBoxLayout, QWidget
+    from ferrodac.ui.docks import EventsPanel
+    from ferrodac.ui.taglock import TIP_LOCKED, TIP_UNLOCKED
+    ms = MarkerModel()
+    mid = ms.add(T0 + 10, label="a")
+    ms.add(T0 + 20, label="b")
+    host = QWidget()
+    host.setStyleSheet(_theme_qss())                     # the app's look, on this host only
+    clock = types.SimpleNamespace(rel=lambda t: t - T0)
+    QVBoxLayout(host).addWidget(p := EventsPanel(ms, clock))
+    try:
+        host.resize(320, 500)
+        host.show()
+        qapp.processEvents()
+        b = p._lock_btn
+        assert p._hidden_btn.isHidden() and b.text() == "🔒 Tags locked"
+        ms.set_hidden(mid)
+        p._refresh()
+        qapp.processEvents()
+        assert not p._hidden_btn.isHidden()
+        assert b.text() == "🔒" and b.toolTip() == TIP_LOCKED       # the padlock alone
+        p._label.setText("Events  (1234/5678)")                       # a busy bench
+        p._hidden_btn.setText("Hidden (4444)")
+        assert p.minimumSizeHint().width() <= 280
+        lock.set_locked(False)
+        assert b.text() == "🔓" and b.toolTip() == TIP_UNLOCKED
+        assert p.minimumSizeHint().width() <= 280
+
+        def fill(btn):                                   # the box, left of the text
+            img = btn.grab().toImage()
+            return img.pixelColor(2, img.height() // 2).name()
+        qapp.processEvents()
+        box = fill(p._hidden_btn)
+        assert box == "#222b3a"                          # the theme's button box
+        assert fill(b) == box                            # unlocked: the same box
+        lock.set_locked(True)
+        qapp.processEvents()
+        assert b.isChecked() and fill(b) == box          # locked (checked): still it
+        ms.set_hidden(mid, False)
+        p._refresh()
+        assert p._hidden_btn.isHidden() and b.text() == "🔒 Tags locked"
+    finally:
+        host.deleteLater()
+
+
+def test_sample_chooser_tip_says_to_unlock_before_dragging_a_span(qapp, lock,
+                                                                 make_window):
+    """The Sample chooser's tip tells how to fix a switch made late; with tags
+    locked by default it says to unlock them first, and where."""
+    tip = make_window().sample_chooser.combo.toolTip()
+    assert "unlock tags" in tip and "Lock tags" in tip and "drag the span's edge" in tip

@@ -128,14 +128,16 @@ timeline on its data, however long ago that was.
   to the front.
 - Tags and recordings are **locked in place** by default, so a drag on a chart
   or a waterfall moves the view and never a tag by accident. To move a tag, or
-  stretch a recording by its edges, click **🔒 Tags locked** at the top of the
-  **Events** dock (it turns into an amber **🔓 Tags unlocked**), drag it, and
-  click again to lock. **View ▸ Lock tags** and the chart's right-click menu
-  ▸ **Lock tags** do the same. While locked, a drag that starts on a tag line
-  says *Tags are locked — unlock to move them* in the status bar. Editing a tag
-  (the pencil) and adding tags work either way; photos and device events never
-  move. The lock is a setting of this computer: colleagues on other computers
-  can still move tags.
+  stretch a recording by its edges, click **🔒 Tags locked** (just **🔒** while
+  **Hidden** shows beside it) at the top of the **Events** dock (it turns into
+  an amber **🔓 Tags unlocked**), drag it, and click again to lock. **View ▸ Lock
+  tags** and the chart's right-click menu ▸ **Lock tags** do the same. While
+  tags are unlocked, an amber **🔓 Tags unlocked** stays in the status bar at the
+  bottom; click it to lock them again. While locked, a drag that starts on a tag
+  line says *Tags are locked — unlock to move them (right-click ▸ Lock tags)* in
+  the status bar. Editing a tag (the pencil) and adding tags work either way;
+  photos and device events never move. The lock is a setting of this computer:
+  colleagues on other computers can still move tags.
 
 Data is written continuously whether you record or not; a recording marks the
 span that matters and keeps it from ever being pruned.

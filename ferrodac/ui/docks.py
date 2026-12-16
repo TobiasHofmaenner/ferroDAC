@@ -2055,14 +2055,22 @@ def _same_widgets(a, b) -> bool:
 
 _SMALL_BTN_QSS = ("QToolButton { color:#8b95a4; font-size:11px; border:none;"
                   " padding:3px 4px; } QToolButton:hover { color:#c7d0db; }")
-# the tag lock's button: grey while locked (the usual state, quiet), amber while
-# UNLOCKED (tags can be dragged); flat in either state, checked or not
+# the tag lock's button: a button like "Hidden (N)" beside it (_SMALL_BTN_QSS on the
+# theme's button box), grey text while locked (the usual state, quiet), amber text
+# and outline while UNLOCKED (tags can be dragged; the outline still tells the two
+# apart when the button is the padlock alone). It is checked while locked, and
+# checked it keeps that same box: the theme's bright checked fill would shout the
+# default state.
+_LOCK_BOX_QSS = (" QToolButton:checked { background:#222b3a; border:none; }"
+                 " QToolButton:checked:hover { background:#2b3850; }")
 _LOCKED_BTN_QSS = ("QToolButton { color:#8b95a4; font-size:11px; border:none;"
-                   " padding:3px 4px; background:transparent; }"
-                   " QToolButton:hover { color:#c7d0db; }")
-_UNLOCKED_BTN_QSS = ("QToolButton { color:#ffa94d; font-size:11px; border:none;"
-                     " padding:3px 4px; background:transparent; }"
-                     " QToolButton:hover { color:#ffc078; }")
+                   " padding:3px 4px; } QToolButton:hover { color:#c7d0db; }"
+                   + _LOCK_BOX_QSS + " QToolButton:checked { color:#8b95a4; }"
+                   " QToolButton:checked:hover { color:#c7d0db; }")
+_UNLOCKED_BTN_QSS = ("QToolButton { color:#ffa94d; font-size:11px;"
+                     " border:1px solid #b36b1e; padding:2px 3px; }"
+                     " QToolButton:hover { color:#ffc078; border-color:#ffa94d; }"
+                     + _LOCK_BOX_QSS)
 
 
 _clock_text = clock_text        # the Events list's stamp (shared with the chart menu)
@@ -2216,10 +2224,15 @@ class EventsPanel(QWidget):
 
     def _show_lock(self, locked: bool) -> None:
         """The lock button shows the tag lock's state: grey "🔒 Tags locked", or
-        amber "🔓 Tags unlocked" while tags can be dragged."""
+        amber "🔓 Tags unlocked" while tags can be dragged. Beside "Hidden (N)" it
+        is the padlock alone (its tooltip still says it all): the title, Hidden and
+        the full text in one row would be wider than the dock's minimum width."""
         b = self._lock_btn
         b.setChecked(bool(locked))
-        b.setText("🔒 Tags locked" if locked else "🔓 Tags unlocked")
+        text = "🔒 Tags locked" if locked else "🔓 Tags unlocked"
+        if not self._hidden_btn.isHidden():
+            text = text.split(" ", 1)[0]            # the padlock alone
+        b.setText(text)
         b.setToolTip(lock_tip(locked))
         b.setStyleSheet(_LOCKED_BTN_QSS if locked else _UNLOCKED_BTN_QSS)
 
@@ -2271,7 +2284,10 @@ class EventsPanel(QWidget):
             _dispose_widget(self._groups.pop(title))
         n_hidden = self.markers.hidden_count()
         self._hidden_btn.setText(f"Hidden ({n_hidden})")
-        self._hidden_btn.setVisible(n_hidden > 0 or show_hidden)
+        want_hidden_btn = n_hidden > 0 or show_hidden
+        if self._hidden_btn.isHidden() == want_hidden_btn:    # it comes or goes:
+            self._hidden_btn.setVisible(want_hidden_btn)
+            self._show_lock(tag_lock().locked())    # the lock's text follows (_show_lock)
         n_out = self._n_outside()
         self._sync_devices_tip(n_out)
         if not ms:
