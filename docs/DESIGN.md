@@ -2907,6 +2907,19 @@ labels against v1.4.0. Left as a follow-up: details accumulate in the buffer
 until the cap (a cost, ~4 ms per splice near it, not a leak); bringing the
 samples far outside the view back to base density would bound it lower.
 
+Merge gate (2026-12-16): data the hub received late inside a zoomed view, or a
+backlog filling a gap the chart drew, was never drawn and, once its coverage closed
+the gap, was crossed by a straight line; a fill now finds the stretches it brought
+that the curve draws nothing in and reads the detail there again (I-13). A failed
+display Query is logged and counted as `HubReadTier.query` logs it. On a hung hub
+the detail retries no longer multiply with the gestures (I-14): a probe read queued
+behind the charts waited 16.7 s median, now 8.9 s (main 5.4 s). What remains is the
+hub's GetCoverage deadline on every read and gap-break refresh of a curve whose
+drawing is kept, where main had blanked it; bounding that belongs to
+`HubReadTier.coverage` (one blocking fetch per series at a time, a longer hold after
+one that sat on its deadline), not done in this fix. The startup landing on a
+finished campaign frames the charts the session restore brings.
+
 Not done, on purpose: absolute-time bucket anchoring (I-10 bucket timing — the
 envelope texture changes on every pan because each read re-buckets from its own
 start). Every such grid sits in `ZarrStore.query`, which is also the hub's Query
