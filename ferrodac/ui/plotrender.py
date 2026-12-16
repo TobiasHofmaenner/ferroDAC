@@ -24,9 +24,11 @@ export instead of writing an incomplete plot) and, past its deadline,
 `still_loading()`, calls `prepare_export()`, exports `copies`, and calls `close()`.
 
 The private re-stream reads STRICTLY (`_CheckedReplayReader`): a hub read that
-fails is recorded instead of being read as "no data", and `missing()` names the
-processor curves computed from it, so a computed curve with a hole fails the export
-as a stored one does.
+fails is recorded instead of being read as "no data", and `missing()` names what
+draws from it — a processor curve computed from it, a spectrum or waterfall of it —
+so such a copy with a hole fails the export as a stored curve does. Past the
+deadline `still_loading()` names those whose hub-only source the re-stream has not
+read yet (a hung hub) as still loading.
 """
 
 from __future__ import annotations
@@ -60,6 +62,7 @@ class _CheckedReplayReader:
         self._r = resolver
         self._checked = CheckedExportReader(resolver)
         self.failed: list = []
+        self.done: set = set()        # hub-only series whose read returned or failed
 
     def __getattr__(self, name):
         return getattr(self._r, name)
@@ -67,6 +70,10 @@ class _CheckedReplayReader:
     def _local(self, sid) -> bool:
         held = getattr(self._r, "holds_locally", None)
         return held is None or bool(held(sid))
+
+    def local(self, sid) -> bool:
+        """This PC holds `sid` (its re-stream read does not wait on the hub)."""
+        return self._local(sid)
 
     def read_raw(self, sid, t0, t1, local_only: bool = False):
         if local_only or self._local(sid):
@@ -88,6 +95,8 @@ class _CheckedReplayReader:
             self.failed.append((str(sid), (float(span[0]), float(span[1])), str(exc)))
             log.warning("plot export: %s", exc)
             return empty
+        finally:
+            self.done.add(str(sid))
 
 
 class OffscreenPlotRender:
@@ -108,6 +117,7 @@ class OffscreenPlotRender:
         self.procs = {} if prebuilt else dashboard.processor_copies()
         self._failed: set = set()               # processor copies that raised (logged once)
         self.copies: list = []                  # [(original panel, off-screen copy)]
+        self._drawn: dict = {}                  # id(copy) -> the keys it draws
         for p in panels:
             try:
                 cp = p if prebuilt else dashboard.offscreen_copy(p, self.procs)
@@ -124,6 +134,12 @@ class OffscreenPlotRender:
             cp.resize(size if ok else _FALLBACK_SIZE)
             cp.show()                            # lays the plot out; never on screen
             self.copies.append((p, cp))
+            try:                                 # what it draws (missing(), I-16)
+                self._drawn[id(cp)] = (list(cp.curve_keys()) if prebuilt
+                                       else dashboard.panel_source_keys(p))
+            except Exception:                    # noqa: BLE001 — one panel
+                log.debug("plot export: keys of %s not known", p.panel_id,
+                          exc_info=True)
         self.tc = TimeContext(width=max(1e-3, self.window[1] - self.window[0]))
         # the re-stream reads strictly: a failed hub read is recorded (I-16)
         self._restream = _CheckedReplayReader(resolver)
@@ -199,10 +215,11 @@ class OffscreenPlotRender:
     def missing(self) -> list:
         """What the copies' reads could not serve (DESIGN §22 I-14/I-16): [(curve
         name, key, [(a, b), ...])], in copy order — a stored curve's window reads
-        once their retries ran out (ChartFeed.failed_reads), and a processor
-        curve on a copy whose input the re-stream could not read from the hub
-        (named "<curve> (computed from <input>)"). Not empty: the export must fail,
-        naming them, rather than write a plot that silently misses that data."""
+        once their retries ran out (ChartFeed.failed_reads), and what a copy draws
+        from the re-stream that could not read its source from the hub: a processor
+        curve (named "<curve> (computed from <input>)"), a spectrum's or a
+        waterfall's trace. Not empty: the export must fail, naming them, rather
+        than write a plot that silently misses that data."""
         out = []
         for panel, key, spans in self.feed.failed_reads():
             name = panel.curve_name(key) if hasattr(panel, "curve_name") else key
@@ -211,13 +228,37 @@ class OffscreenPlotRender:
         for key, span, _msg in self._restream.failed:
             failed.setdefault(key, []).append(span)
         if failed:
-            for cp in self._panels():
-                for k in self._curve_keys(cp):
-                    src = self._input_of(k)
-                    if src in failed:
-                        name = cp.curve_name(k) if hasattr(cp, "curve_name") else k
-                        label = f"{name} (computed from {src})"
-                        out.append((label, label, failed[src]))
+            for name, key, src in self._restreamed():
+                if src in failed:
+                    out.append((name, key, failed[src]))
+        return out
+
+    def _restreamed(self) -> list:
+        """[(name, key, source)] for each key a copy draws from the private
+        re-stream: a chart's processor curve (``source`` its stored input, followed
+        through a chain; named "<curve> (computed from <input>)", which is also its
+        key here) and a key a spectrum or waterfall copy draws itself (its own
+        source)."""
+        out = []
+        names = None
+        for cp in self._panels():
+            chart = hasattr(cp, "set_window_curve")
+            owned = set(self.feed.owned_keys(cp)) if chart else set()
+            for k in self._drawn.get(id(cp), ()):
+                if k in owned:
+                    continue                         # its window read: failed_reads()
+                src = self._input_of(k)
+                if src is not None:
+                    name = cp.curve_name(k) if hasattr(cp, "curve_name") else k
+                    label = f"{name} (computed from {src})"
+                    out.append((label, label, src))
+                elif not chart:                      # a trace it draws itself
+                    if names is None:
+                        try:
+                            names = self._dashboard.source_names()
+                        except Exception:            # noqa: BLE001 — keys then
+                            names = {}
+                    out.append((names.get(k, k), k, k))
         return out
 
     def _input_of(self, key):
@@ -235,10 +276,15 @@ class OffscreenPlotRender:
 
     def still_loading(self) -> tuple:
         """What has not landed yet: ([(name, key)] of the stored curves whose window
-        reads are in flight or due, whether a copy still waits for the re-stream —
-        it runs and a copy draws from it: a processor output, a spectrum)."""
+        reads are in flight or due and of what a copy draws from the re-stream of a
+        series only the hub holds that the re-stream has not read yet (a hung hub:
+        it reads one series after another), whether a copy still waits for the
+        re-stream — it runs and a copy draws from it: a processor output, a
+        spectrum —, and whether any of it waits on the hub)."""
         names = []
         replayed = False
+        hub = False
+        local = self._restream.local
         for cp in self._panels():
             if not hasattr(cp, "set_window_curve"):
                 replayed = True                      # a spectrum / waterfall copy
@@ -250,7 +296,14 @@ class OffscreenPlotRender:
                 if st["inflight"] or st["due"]:
                     names.append((cp.curve_name(k) if hasattr(cp, "curve_name") else k,
                                   k))
-        return names, bool(self.replay.loading and replayed)
+                    hub = hub or not local(k)
+        loading = bool(self.replay.loading)
+        if loading:
+            for name, key, src in self._restreamed():
+                if not local(src) and src not in self._restream.done:
+                    names.append((name, key))
+                    hub = True
+        return names, bool(loading and replayed), hub
 
     @staticmethod
     def _curve_keys(cp) -> list:

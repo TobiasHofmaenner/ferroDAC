@@ -17,6 +17,7 @@ import binascii
 import math
 import os
 import time
+import uuid
 
 from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import AnswerRefused
@@ -2036,7 +2037,15 @@ def build_control_surface(app) -> ControlSurface:
                 t0, t1 = time.time() - 3600.0, time.time()
             sw = getattr(app, "store_writer", None)
             root = app._project_root() if hasattr(app, "_project_root") else None
+            # §22 I-16: the sources a hub coverage never known stops the export for
+            # — the channels from elsewhere the charts show, and those asked for
+            want = p.get("sources")
+            want = [want] if isinstance(want, str) else list(want or [])
+            dash = app.dashboard
+            watched = set(dash.export_watched_keys()) | set(dash.export_watched_keys(want))
+            hub_on = app._hub_configured() if hasattr(app, "_hub_configured") else False
             return {"sources": app.dashboard.export_sources(),
+                    "watched": watched, "hub_on": bool(hub_on),
                     # campaign events (core.reserved) never reach tags.csv
                     "tags": app.dashboard.markers.to_list(include_unparsed=False,
                                                           include_reserved=False),
@@ -2073,15 +2082,16 @@ def build_control_surface(app) -> ControlSurface:
         import shutil
         import tempfile
 
-        # §22 I-16: a hub read that fails, or a hub coverage unknown for a source
-        # this PC does not hold, stops the export with the channel and the span
-        # named instead of leaving them out silently
+        # §22 I-16: a hub read that fails, or a hub coverage never known for a
+        # watched source this PC does not hold, stops the export with the channel
+        # and the span named instead of leaving them out silently
         from ..store.exportcheck import export_checked
         tmp = tempfile.mkdtemp()
         try:
             manifest = export_checked(tmp, d["sources"], d["resolver"], d["t0"], d["t1"],
                                       fill=bool(p.get("fill")), tags=d["tags"],
-                                      store=d["store"])
+                                      store=d["store"], watched=d["watched"],
+                                      hub_configured=d["hub_on"])
             path = os.path.join(tmp, "data.csv")
             text = ""
             if os.path.isfile(path):
@@ -2120,22 +2130,26 @@ def build_control_surface(app) -> ControlSurface:
         from ..store.exportcheck import export_checked
         dest = p.get("dest")
         if not dest:
+            # one folder per call: two exports of one window (this PC's channels,
+            # then the hub's — 'sources') must not overwrite each other
             stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(d["t1"]))
-            dest = os.path.join(tempfile.gettempdir(), f"ferrodac_export_{stamp}")
+            dest = os.path.join(tempfile.gettempdir(),
+                                f"ferrodac_export_{stamp}_{uuid.uuid4().hex[:8]}")
         dest = str(dest)
         manifest = export_checked(dest, d["sources"], d["resolver"], d["t0"], d["t1"],
                                   fill=bool(p.get("fill")), tags=d["tags"], store=d["store"],
-                                  media_root=d["root"])
+                                  media_root=d["root"], watched=d["watched"],
+                                  hub_configured=d["hub_on"])
         return {"dest": dest, "t0": d["t0"], "t1": d["t1"],
                 "sources": len(manifest.get("sources", [])), "manifest": manifest}
     s.register("export.window", _export_window_verb,
                description="Export a full self-contained bundle for a time window to disk: "
                            "data.csv (scalars) + trace_<n>.csv (spectra) + tags.csv + media + "
                            "manifest.json (reimportable). Read via the resolver. Defaults to the "
-                           "current replay window; 'dest' overrides the folder (default a temp "
-                           "dir); fill=true forward-fills. Returns the dest path + manifest. "
-                           "Errors, naming the channel and the span, when hub data it "
-                           "should hold could not be read (and removes what it wrote). "
+                           "current replay window; 'dest' overrides the folder (default a new "
+                           "temp dir per call); fill=true forward-fills. Returns the dest path "
+                           "+ manifest. Errors, naming the channel and the span, when hub data "
+                           "it should hold could not be read (the folder is left as it was). "
                            "'sources' (a list of keys) exports only those.",
                params={"t0": {"type": "number"}, "t1": {"type": "number"},
                        "fill": {"type": "boolean"}, "dest": {"type": "string"},

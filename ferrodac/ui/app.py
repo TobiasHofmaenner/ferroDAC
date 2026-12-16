@@ -126,18 +126,22 @@ def _missing_text(missing) -> str:
             "written. Try again when the hub answers.")
 
 
-def _loading_text(names, computing: bool, timeout_s: float) -> str:
+def _loading_text(names, computing: bool, timeout_s: float, hub: bool = True) -> str:
     """The plot export's failure when its deadline passed with data still on its way
     (DESIGN §22 I-16): the curves still loading ([(name, key)]), and the curves drawn
-    from the replay when `computing`; "" when nothing is."""
+    from the replay when `computing`; "" when nothing is. `hub`: some of it waits on
+    the hub (else the window is still being read or computed here)."""
     what = [name if name == key else f"{name} ({key})" for name, key in names]
     if computing:
         what.append("the curves drawn from the replayed data (processor outputs, "
                     "spectra)")
     if not what:
         return ""
+    advice = ("Try again when the hub answers." if hub else
+              "This PC was still reading or computing the window; try a shorter "
+              "window.")
     return (f"{', '.join(what)} still loading after {timeout_s:g} s, so no plot was "
-            "written. Try again when the hub answers.")
+            f"written. {advice}")
 
 
 # --------------------------------------------------------------------------- #
@@ -309,7 +313,8 @@ class MainWindow(QMainWindow):
         self.chart_complete = ChartCompleteness(
             self.chart_feed, resolver=lambda: self.resolver, reads=lambda: self.reads,
             time_context=lambda: self.time_context,
-            panels=lambda: self.dashboard.panels())
+            panels=lambda: self.dashboard.panels(),
+            hub_configured=self._hub_configured)
 
         # the dashboard renders through the replay playback bus when available,
         # else straight off the engine (data plane disabled) — identical live.
@@ -2291,6 +2296,14 @@ class MainWindow(QMainWindow):
         self._samples_problem = msg
         QTimer.singleShot(0, self._show_samples_problem)
 
+    def _hub_configured(self) -> bool:
+        """A hub is set up on this PC (connected now, or an address remembered from
+        a connect): with none attached, its data could not be checked (§22 I-16)."""
+        hub = getattr(self, "hub", None)
+        if getattr(hub, "addr", ""):
+            return True
+        return bool(app_settings().value("hub/addr", "", type=str))
+
     def _show_export_failure(self, msg: str) -> None:
         """An explicit export (File ▸ Export, a recording card's export) that failed
         — e.g. hub data it should hold could not be read (§22 I-16): the reason in a
@@ -3280,6 +3293,13 @@ class MainWindow(QMainWindow):
         if not sources:
             self.statusBar().showMessage("Nothing to export — no data sources.", 5000)
             return
+        from ..core.recording import EXPORT_FAILED_COMMENT
+        if m.comment == EXPORT_FAILED_COMMENT:
+            # §22 I-16: the export at Stop failed — the card says ⬇ CSV saves it to
+            # the project again: the run folder (and the card's run_dir, the /rec
+            # macro's and the collaborators' copy), as Stop would have
+            if self._recording.export_again(mid, on_fail=self._show_export_failure):
+                return
         folder = QFileDialog.getExistingDirectory(self, "Export recording to folder")
         if not folder:
             return
@@ -3294,10 +3314,6 @@ class MainWindow(QMainWindow):
                     "This recording's window has no stored data.", 6000)
             else:
                 self.statusBar().showMessage(f"Exported {n} source(s) → {dest}", 8000)
-            from ..core.recording import EXPORT_FAILED_COMMENT
-            cur = self.dashboard.markers.get(mid)
-            if cur is not None and cur.comment == EXPORT_FAILED_COMMENT:
-                self.dashboard.markers.update(mid, comment=f"{n} sources")
 
         self.statusBar().showMessage("Exporting recording in the background…", 4000)
         self._export_task(dest, sources, m.t, m.t_end, title="Exporting recording",
@@ -3699,11 +3715,12 @@ class MainWindow(QMainWindow):
         (DESIGN §22 I-14/I-16: the hub did not answer) — writes NO plot: on_done([]),
         the job's "error" and the status bar name the curve and span (as soon as
         the window reads are done, without waiting for the re-stream). After
-        `timeout_s` with a stored curve's read still in flight it writes no plot
-        either; otherwise (the re-stream of a long recording still feeding the
-        processor curves and spectra) it exports what it has, says the plots may be
-        incomplete, and logs a warning — a procedure's plot (``partial_ok=False``)
-        fails then too.
+        `timeout_s` with a stored curve's read still in flight, or a copy drawing
+        from a series only the hub holds that the re-stream has not read yet (a
+        hung hub), it writes no plot either; otherwise (the re-stream of a long
+        recording still feeding the processor curves and spectra) it exports what
+        it has, says the plots may be incomplete, and logs a warning — a
+        procedure's plot (``partial_ok=False``) fails then too.
         One render runs at a time: a render asked for while another runs waits its
         turn in the render FIFO (`_render_offscreen`, shared with procedure plots,
         DESIGN §18.4). Returns the job (or None when it refused at once).
@@ -3856,13 +3873,15 @@ class MainWindow(QMainWindow):
             try:
                 # §22 I-16: hub data a read could not serve (its retries ran out)
                 # fails the export — never a plot that silently misses it; so does
-                # a deadline passed with a stored curve still loading (or, for a
-                # procedure's plot, a computed one)
+                # a deadline passed with a stored curve still loading, or a curve
+                # drawn from a hub-only series the re-stream has not read yet (and,
+                # for a procedure's plot, any computed one)
                 failed = _missing_text(render.missing())
                 if not failed and not complete:
-                    names, computing = render.still_loading()
-                    if names or (computing and not job.get("partial_ok", True)):
-                        failed = _loading_text(names, computing, timeout_s)
+                    names, computing, hub = render.still_loading()
+                    computing = computing and not job.get("partial_ok", True)
+                    if names or computing:
+                        failed = _loading_text(names, computing, timeout_s, hub)
                     partial = True             # else: what has landed, flagged
                 if failed:
                     logging.getLogger("ferrodac").warning(
@@ -3999,7 +4018,14 @@ class MainWindow(QMainWindow):
             return
         plots_dir = os.path.join(dest, "plots")
 
-        def ok(_man):
+        def ok(man):
+            from ..core.recording import EXPORT_FAILED_COMMENT
+            cur = self.dashboard.markers.get(rec_id)
+            if cur is not None and cur.comment == EXPORT_FAILED_COMMENT:
+                # the bundle is in the project's run folder now: the card's
+                # "export failed" (from Stop) no longer holds
+                n = len(man.get("sources", [])) if isinstance(man, dict) else 0
+                self.dashboard.markers.update(rec_id, comment=f"{n} sources")
             files = []
             csv = os.path.join(dest, "data.csv")
             if os.path.exists(csv):
@@ -4330,8 +4356,9 @@ class MainWindow(QMainWindow):
         returned manifest carries ``flush_failed: True`` and a warning. `on_ok(man)`
         / `on_fail(msg)` run on the GUI thread. A failed hub read fails the export
         (on_fail), naming the channel and the span (store.exportcheck, §22 I-16), and
-        so does a hub coverage it could not fetch for a source this PC does not
-        hold; an export that finished with manifest warnings (a hub coverage
+        so does a hub coverage the hub never gave for a channel from elsewhere the
+        charts or processors show (Workspace.export_watched_keys) that this PC
+        does not hold; an export that finished with manifest warnings (a hub coverage
         it could not fetch, a failed flush) shows them in the status bar after
         on_ok. Returns the Task, or None when there is no runner
         or resolver or an export with the same `exclusive` key is still running
@@ -4339,6 +4366,11 @@ class MainWindow(QMainWindow):
         if self._tasks is None or self.resolver is None:
             return None
         resolver = self.resolver
+        # §22 I-16: the channels from elsewhere the charts and processors show — a
+        # hub coverage never known stops the export only for those (not for this
+        # PC's own data, a processor output or a catalog channel nothing shows)
+        watched = self.dashboard.export_watched_keys()
+        hub_on = self._hub_configured()
         # campaign events (a newer ferroDAC's, core.reserved) are never exported
         tags = self.dashboard.markers.to_list(include_unparsed=False,
                                               include_reserved=False)
@@ -4354,13 +4386,14 @@ class MainWindow(QMainWindow):
                 except Exception:                    # noqa: BLE001 — export anyway, flagged
                     report(logging.getLogger("ferrodac"), "export pre-flush", path=dest)
                     unflushed = ["(flush raised; see the log)"]
-            # §22 I-16: a hub read that fails, or a hub coverage unknown for a
-            # source this PC does not hold, stops the export with the channel and
-            # the span named — never a silently incomplete bundle (and what it
-            # wrote before it stopped is removed)
+            # §22 I-16: a hub read that fails, or a hub coverage never known for a
+            # watched source this PC does not hold, stops the export with the
+            # channel and the span named — never a silently incomplete bundle (and
+            # nothing in `dest` is touched: it writes in a staging folder first)
             from ..store.exportcheck import export_checked
             man = export_checked(dest, sources, resolver, t0, t1, tags=tags,
-                                 store=store, media_root=root)
+                                 store=store, media_root=root, watched=watched,
+                                 hub_configured=hub_on)
             if unflushed and isinstance(man, dict):
                 man["flush_failed"] = True
                 man.setdefault("warnings", []).append(

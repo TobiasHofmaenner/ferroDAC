@@ -1,9 +1,12 @@
 """The status-bar summary of the charts' completeness (DESIGN §22 I-16).
 
 One flat button in the status bar, fed by ChartCompleteness.on_summary: "✓ All chart
-data loaded", "Loading chart data 73 %" or "⚠ 2 charts incomplete — click to retry"
-(clicking reads the missing data of every incomplete chart again). Hidden while
-there is nothing to load: LIVE, playing, no chart with a stored curve.
+curves loaded" ("✓ Stored chart curves loaded · 2 not checked" when charts hold
+curves the check does not count: processor outputs), "Loading chart data 73 %" or
+"⚠ 2 charts incomplete — click to retry" (clicking reads the missing data of every
+incomplete chart again). Hidden while there is nothing to load: LIVE, playing, no
+chart with a stored curve. Waterfalls and spectra are not checked (it says "chart
+curves").
 """
 
 from __future__ import annotations
@@ -16,8 +19,11 @@ from ._common import FLAG_COLOR
 from .chartcomplete import COMPLETE, INCOMPLETE
 
 _TIPS = {
-    COMPLETE: "Every chart shows all the data the hub and this PC hold for its view "
-              "(checked against the list of stretches they hold data for).",
+    COMPLETE: "Every chart curve drawn from stored data shows all the data this PC "
+              "(and the hub, when one is connected) holds for its view, checked "
+              "against the list of stretches they hold data for. Not checked: "
+              "curves a processor computes while the window replays (each chart's "
+              "badge names them), waterfalls and spectra.",
     INCOMPLETE: "Some charts miss data, or could not check it: a read failed and its "
                 "retries ran out, or the hub did not answer. Click to read the "
                 "missing data again; each chart's badge under its time axis says "
@@ -51,15 +57,19 @@ class ChartDataStatus(QPushButton):
         self.hide()
 
     def set_summary(self, summary) -> None:
-        """ChartCompleteness.on_summary: (state, percent, incomplete charts) or None.
-        The look changes with the state only; a new percent changes the text."""
+        """ChartCompleteness.on_summary: (state, percent, incomplete charts[, curves
+        not checked]) or None. The look changes with the state only; a new percent
+        changes the text."""
         self._summary = summary
         if summary is None:
             self.hide()
             return
-        state, pct, bad = summary
-        if state == COMPLETE:
-            text = "✓ All chart data loaded"
+        state, pct, bad = summary[:3]
+        unchecked = int(summary[3]) if len(summary) > 3 else 0
+        if state == COMPLETE and unchecked:
+            text = f"✓ Stored chart curves loaded · {unchecked} not checked"
+        elif state == COMPLETE:
+            text = "✓ All chart curves loaded"
         elif state == INCOMPLETE:
             text = f"⚠ {bad} chart{'s' if bad != 1 else ''} incomplete — click to retry"
         else:

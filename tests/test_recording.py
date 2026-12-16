@@ -108,6 +108,33 @@ def test_a_failed_export_at_stop_says_so_on_the_recording_card():
     assert markers.get(mid2).comment == "leak test 3"
 
 
+def test_export_again_redoes_the_export_at_stop_into_the_project():
+    """The card's ⬇ CSV after a failed export at Stop (§22 I-16): the same export
+    into the project's run folder — run_dir, the comment and the boundary commit as
+    at Stop — and a failure is told to the caller too (a box) and keeps the mark."""
+    from ferrodac.core.recording import EXPORT_FAILED_COMMENT
+    markers = FakeMarkers()
+    exports, saved, commits = [], [], []
+    rc = _controller(markers, FakeResolver({}), exports, saved, commits)
+    rc.toggle()
+    mid = rc.open_mid
+    assert rc.export_again(mid) is False               # still recording: nothing
+    rc.toggle()
+    exports[0].on_fail("the hub could not be reached")
+    told = []
+    assert rc.export_again(mid, on_fail=told.append) is True
+    again = exports[1]
+    assert (again.dest, again.t0, again.t1) == (exports[0].dest, 1000.0, 1000.0)
+    again.on_fail("still down")
+    assert told == ["still down"] and markers.get(mid).comment == EXPORT_FAILED_COMMENT
+    assert rc.export_again(mid) is True
+    exports[2].on_ok({"sources": ["dev/ch"]})
+    m = markers.get(mid)
+    assert (m.run_dir, m.comment) == (exports[2].dest, "1 sources")
+    assert saved == [(mid, exports[2].dest, 1)] and commits[-1].startswith("Recorded run_")
+    assert rc.export_again("nope") is False
+
+
 def test_no_export_without_a_resolver():
     markers = FakeMarkers()
     exports = []

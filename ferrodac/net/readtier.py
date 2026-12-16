@@ -250,7 +250,14 @@ class HubReadTier:
         for coverage() too), ``(None, seconds it took)`` when the hub did not answer
         — the cache then reads as a failed coverage() fetch leaves it (the last
         known, or the "not known" marker with its re-ask floor), so the display
-        reads hold back exactly as after their own failed ask. Never raises."""
+        reads hold back exactly as after their own failed ask. ``(None, None)``:
+        not asked — another ask of the series is in flight (`_cov_inflight`, as
+        coverage_known's re-ask: a hung hub holds one read worker per series, not
+        two). Never raises."""
+        with self._cov_lock:
+            if series in self._cov_inflight:
+                return None, None                    # being asked right now
+            self._cov_inflight.add(series)
         asked = time.monotonic()
         try:
             cov = self._coverage_rpc(series)
@@ -263,6 +270,9 @@ class HubReadTier:
                 else _Unknown(slow=took >= _SLOW_RPC)
             self._cov_cache[series] = (time.monotonic(), last)
             return None, took
+        finally:
+            with self._cov_lock:
+                self._cov_inflight.discard(series)
         self._cov_cache[series] = (time.monotonic(), cov)
         return list(cov), time.monotonic() - asked
 

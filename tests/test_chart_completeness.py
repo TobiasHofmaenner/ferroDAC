@@ -255,8 +255,8 @@ def test_the_status_bar_summary_says_loaded_loading_or_incomplete(qapp):
     asked = []
     w.on_retry = lambda: asked.append(1)
     assert w.isHidden()
-    w.set_summary(("complete", 100, 0))
-    assert w.text() == "✓ All chart data loaded" and not w.isHidden()
+    w.set_summary(("complete", 100, 0, 0))
+    assert w.text() == "✓ All chart curves loaded" and not w.isHidden()
     w.click()
     w.set_summary(("loading", 73, 0))
     assert w.text() == "Loading chart data 73 %"
@@ -610,10 +610,10 @@ class _SyncReads:
             on_result(res)
 
 
-def _sync_check(resolver, keys, now):
+def _sync_check(resolver, keys, now, **kw):
     """ChartCompleteness over fakes: one chart of `keys`, each read and drawn over
     [BASE, BASE + 99] (1 Hz), its last read settled at 1.0; the feed's clock is
-    `now[0]`."""
+    `now[0]`; `kw` goes to ChartCompleteness."""
     from ferrodac.store.replay import Mode
     from ferrodac.ui.chartcomplete import ChartCompleteness
 
@@ -659,13 +659,13 @@ def _sync_check(resolver, keys, now):
         def curve_name(self, k):
             return k
 
-        def set_completeness(self, state, pct=None, tip=""):
-            self.badge, self.tip = state, tip
+        def set_completeness(self, state, pct=None, tip="", label=None):
+            self.badge, self.tip, self.label = state, tip, label
 
     panel = Panel()
     tc = types.SimpleNamespace(mode=Mode.PARKED)
     cc = ChartCompleteness(Feed(), resolver=lambda: resolver, reads=lambda: _SyncReads(),
-                           time_context=lambda: tc, panels=lambda: [panel])
+                           time_context=lambda: tc, panels=lambda: [panel], **kw)
     return cc, panel
 
 
@@ -778,3 +778,417 @@ def test_a_stopped_export_removes_only_what_it_wrote(tmp_path):
     man = export_checked(str(tmp_path / "ok"), {"lab/a": {"name": "Chamber"}}, res,
                          BASE, BASE + 100.0)
     assert man["sources"][0]["samples"] == 100 and (tmp_path / "ok" / "data.csv").exists()
+
+
+# -- the merge gate's second round (2026-12-16) -------------------------------------------
+
+class _LastHub(_DeadHub):
+    """_DeadHub with the hub tier's coverage_last: `last` per series, None (absent):
+    the hub never said what it holds for it."""
+
+    def __init__(self, cov, last, cov_down=True):
+        super().__init__(cov, cov_down=cov_down)
+        self.last = last
+
+    def coverage_last(self, series):
+        v = self.last.get(series)
+        return None if v is None else list(v)
+
+    def cached_coverage(self, series):
+        return list(self.last.get(series) or [])
+
+
+def test_a_hub_coverage_never_known_stops_only_a_watched_export_source(tmp_path):
+    """The stop rule (a hub coverage that could not be fetched, for a source no local
+    tier holds) fired for every such key: a trend cursor's output (stored nowhere —
+    no tier and no hub ever holds it) and every channel of the cached hub catalog
+    (every bench's, years old). During any hub outage every export on every bench
+    stopped, the one at Stop too, blaming the hub. Now it stops only for a source
+    the caller watches (the app: the channels from elsewhere its charts show) whose
+    coverage the hub never gave; anything else is a manifest warning, as before."""
+    pytest.importorskip("grpc")
+    from ferrodac.store.exportcheck import export_checked
+    st = _store_with("lab/a", BASE + np.arange(0, 100.0))
+    res = Resolver([st])
+    res.set_remote(_LastHub({}, {"hub/old": [(BASE - 9000.0, BASE - 8000.0)]}))
+    sources = {"lab/a": {"name": "Chamber"}, "cur/cur1": {"name": "m/z 28"},
+               "bench3/tc": {"name": "TC 3"}, "hub/old": {"name": "Old gauge"}}
+    # watched, but the hub said what it holds (nothing in this window): a warning
+    man = export_checked(str(tmp_path / "x"), sources, res, BASE, BASE + 100.0,
+                         watched={"hub/old"})
+    assert [s["key"] for s in man["sources"]] == ["lab/a"]
+    assert (tmp_path / "x" / "data.csv").exists()
+    warned = {w.split(":")[0] for w in man["warnings"]}
+    assert warned == {"lab/a", "cur/cur1", "bench3/tc", "hub/old"}, man["warnings"]
+    # watched, and the hub never said: only the hub may hold it — it stops
+    with pytest.raises(ExportIncomplete, match=r"so TC 3 \(bench3/tc\) for"):
+        export_checked(str(tmp_path / "y"), sources, res, BASE, BASE + 100.0,
+                       watched={"bench3/tc", "hub/old"})
+    assert not (tmp_path / "y").exists()
+
+
+def test_with_the_hub_detached_a_watched_channel_this_pc_lacks_is_a_warning(tmp_path):
+    """A bench that pressed Disconnect (helios hung) exported a colleague's channel
+    from its charts as nothing at all, without a word. Now the manifest says so."""
+    from ferrodac.store.exportcheck import export_checked
+    st = _store_with("lab/a", BASE + np.arange(0, 100.0))
+    res = Resolver([st])                               # no hub tier attached
+    sources = {"lab/a": {"name": "Chamber"}, "hub/b": {"name": "Foreline"}}
+    man = export_checked(str(tmp_path / "x"), sources, res, BASE, BASE + 100.0,
+                         watched={"hub/b"}, hub_configured=True)
+    assert man["warnings"] == ["hub/b: the hub is not connected, so only this PC's "
+                               "data was exported (it holds none for this channel)"]
+    man = export_checked(str(tmp_path / "y"), sources, res, BASE, BASE + 100.0,
+                         watched={"hub/b"})            # no hub set up: nothing to say
+    assert "warnings" not in man
+
+
+class _WriterMidExport:
+    """A resolver whose read of `dev/a` (this PC's) lets ANOTHER writer put files in
+    `dest` (the project sync, a colleague's plots, another export finishing), then
+    whose hub read of `hub/b` fails."""
+
+    def __init__(self, dest):
+        self.dest = dest
+
+    def holds_locally(self, key):
+        return True
+
+    def read_raw_strict(self, key, t0, t1, problems=None):
+        from ferrodac.net.readtier import HubReadError
+        if key == "dev/a":
+            os.makedirs(os.path.join(self.dest, "LabNotes"), exist_ok=True)
+            with open(os.path.join(self.dest, "LabNotes", "run.md"), "w") as fh:
+                fh.write("typed meanwhile")
+            for name in ("colleague_photo.jpg", "data.csv", "manifest.json"):
+                with open(os.path.join(self.dest, name), "w") as fh:
+                    fh.write("another writer's")
+            return np.arange(5.0), np.arange(5.0)
+        raise HubReadError("hub read of hub/b: DEADLINE_EXCEEDED", series=key,
+                           span=(t0, t1))
+
+    def read_raw_trace_strict(self, key, t0, t1, problems=None):
+        if key == "rga/s":                             # written before the failure
+            return [(np.array([1.0, 2.0]), np.ones((2, 3)), np.arange(3.0))]
+        return []
+
+
+@pytest.mark.parametrize("existed", [True, False])
+def test_a_stopped_export_never_removes_what_another_writer_put_in_the_folder(
+        tmp_path, existed):
+    """The cleanup of a stopped export removed every entry that appeared in the
+    folder while it ran (rmtree for a folder; the whole folder when it made it): a
+    colleague's file the project sync pulled into reports/<run>/, the bundle of
+    another export that finished meanwhile — committed and pushed as deleted. Now
+    the export writes in a staging folder and removes only that."""
+    from ferrodac.store.exportcheck import export_checked
+    dest = tmp_path / "run"
+    if existed:
+        dest.mkdir()
+        (dest / "notes_before.txt").write_text("mine, before")
+    sources = {"rga/s": {"name": "RGA", "dtype": "trace"}, "dev/a": {"name": "A"},
+               "hub/b": {"name": "B"}}
+    with pytest.raises(ExportIncomplete, match=r"B \(hub/b\) could not be read"):
+        export_checked(str(dest), sources, _WriterMidExport(str(dest)), 0.0, 10.0)
+    left = sorted(os.listdir(dest))
+    want = ["LabNotes", "colleague_photo.jpg", "data.csv", "manifest.json"]
+    assert left == sorted(want + (["notes_before.txt"] if existed else [])), left
+    assert (dest / "LabNotes" / "run.md").read_text() == "typed meanwhile"
+    assert (dest / "data.csv").read_text() == "another writer's"   # not the export's
+
+
+def test_an_export_that_fails_writing_leaves_no_half_written_bundle(tmp_path,
+                                                                     monkeypatch):
+    """A failure other than a hub read (a full disk while data.csv is written) left a
+    truncated data.csv and the trace files in reports/run_… — the next boundary
+    commit pushed them to every collaborator. Now nothing of it reaches the folder."""
+    import errno
+    from ferrodac.store import export as export_mod
+    from ferrodac.store.exportcheck import export_checked
+    st = _store_with("lab/a", BASE + np.arange(0, 100.0))
+    res = Resolver([st])
+
+    def full(path, *a, **k):
+        with open(path, "w") as fh:
+            fh.write("time_iso,")
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(export_mod, "_write_scalars", full)
+    run = tmp_path / "run"
+    run.mkdir()
+    with pytest.raises(OSError, match="No space left"):
+        export_checked(str(run), {"lab/a": {"name": "Chamber"}}, res, BASE, BASE + 100.0)
+    assert os.listdir(run) == []
+    with pytest.raises(OSError, match="No space left"):
+        export_checked(str(tmp_path / "new"), {"lab/a": {"name": "Chamber"}}, res, BASE,
+                       BASE + 100.0)
+    assert not (tmp_path / "new").exists()
+
+
+def test_with_no_hub_attached_complete_says_what_it_was_checked_against():
+    """A PC with a hub set up but not attached (Disconnect pressed while helios hung,
+    which also turns autoconnect off) said "✓ Complete — checked against the list of
+    stretches the hub and this PC hold data for" over a chart missing the hub's
+    data, while the same PC with the hub attached but down said Incomplete. Now it
+    says Incomplete — only this PC's data could be checked — as with the hub down;
+    a PC with no hub set up is Complete, checked against this PC's list only."""
+    from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE
+    st = _store_with("lab/a", BASE + np.arange(0, 100.0))
+    res = Resolver([st])                               # no hub tier
+    cc, panel = _sync_check(res, ["lab/a"], [5.0])     # no hub set up (the default)
+    cc.check()
+    cc.check()
+    assert panel.badge == COMPLETE
+    assert "checked against the list of stretches this PC holds data for" in panel.tip
+    assert "the hub" not in panel.tip
+    cc2, panel2 = _sync_check(res, ["lab/a"], [5.0], hub_configured=lambda: True)
+    cc2.check()
+    cc2.check()
+    assert panel2.badge == INCOMPLETE
+    assert "the hub is not connected, so only this PC's data could be checked" \
+        in panel2.tip
+
+
+@pytest.mark.ui
+def test_a_complete_chart_with_curves_it_does_not_check_shows_no_bare_tick(qapp):
+    """A chart whose computed curve had nothing drawn at all said "✓ Complete" and the
+    status bar "✓ All chart data loaded" (waterfalls and spectra not counted either):
+    the very claim the check exists to make true. Now the badge says "✓ Stored data
+    complete", the status bar counts the curves not checked and says chart curves."""
+    from ferrodac.ui.chartcomplete import COMPLETE
+    from ferrodac.ui.chartstatus import ChartDataStatus
+    from ferrodac.ui.panels import ChartPanel
+    st = _store_with("lab/a", BASE + np.arange(0, 100.0))
+    cc, panel = _sync_check(Resolver([st]), ["lab/a"], [5.0])
+    panel.curve_keys = lambda: ["lab/a", "calc/leak"]
+    panel.curve_name = lambda k: {"calc/leak": "Leak rate"}.get(k, k)
+    bar = ChartDataStatus()
+    cc.on_summary = bar.set_summary
+    cc.check()
+    cc.check()
+    assert panel.badge == COMPLETE and panel.label == "✓ Stored data complete"
+    assert "drawn for each stored curve" in panel.tip
+    assert cc.summary() == (COMPLETE, 100, 0, 1)
+    assert bar.text() == "✓ Stored chart curves loaded · 1 not checked"
+    real = ChartPanel()
+    real.set_completeness(COMPLETE, 100, "tip", label="✓ Stored data complete")
+    assert real.completeness_text() == "✓ Stored data complete"
+    real.set_completeness(COMPLETE, 100, "tip")
+    assert real.completeness_text() == "✓ Complete"
+    real.deleteLater()
+
+
+class _QueuedReads:
+    """ReadService.call whose job runs (and lands) only when the test says so."""
+
+    def __init__(self):
+        self.pending = []
+
+    def call(self, fn, *, key, on_result=None, on_error=None):
+        self.pending.append((fn, on_result))
+
+    def land(self):
+        while self.pending:
+            fn, cb = self.pending.pop(0)
+            cb(fn())
+
+
+def _queued_check(keys, now, took=0.0):
+    """ChartCompleteness over fakes (one chart of hub-only `keys`, drawn over [0, 1000],
+    read settled at 0), the map jobs queued (_QueuedReads); every ask of the hub is
+    logged in `asks` [(now, key)] and takes `took` seconds of the worker."""
+    import time as _t
+    from ferrodac.store.replay import Mode
+    from ferrodac.store.resolver import HUB_ANSWERED, HUB_CACHED, CoverageMap
+    from ferrodac.ui.chartcomplete import ChartCompleteness
+    asks = []
+
+    class Res:
+        def coverage_display(self, k, ask_hub=True):
+            if not ask_hub:                            # its last answer, not asked
+                return CoverageMap([(0.0, 1000.0)], False, HUB_CACHED, True, 0.0)
+            asks.append((now[0], k))
+            if took:
+                _t.sleep(took)
+            return CoverageMap([(0.0, 1000.0)], False, HUB_ANSWERED, True, took)
+
+    class Feed:
+        on_change = None
+        generation = 0
+        clock = staticmethod(lambda: now[0])
+
+        def owned_keys(self, p):
+            return list(keys)
+
+        def asked_until(self, p):
+            return float("inf")
+
+        def wanted_view(self, p):
+            return None
+
+        def read_state(self, p, k):
+            return {"inflight": [], "due": False, "served": [(0.0, 1000.0)],
+                    "failed": [], "retrying": [], "settled": 0.0}
+
+        def reread(self, *a):
+            return False
+
+        def retry(self, *a):
+            return 0
+
+    class Panel:
+        badge = None
+
+        def set_window_curve(self, *a, **k):
+            pass
+
+        def x_view(self):
+            return 0.0, 1000.0
+
+        def drawn_x(self, k, a, b):
+            return np.arange(0.0, 1001.0)
+
+        def curve_keys(self):
+            return list(keys)
+
+        def curve_name(self, k):
+            return k
+
+        def set_completeness(self, s, pct=None, tip="", label=None):
+            self.badge = s
+
+    reads, panel = _QueuedReads(), Panel()
+    cc = ChartCompleteness(Feed(), resolver=lambda: Res(), reads=lambda: reads,
+                           time_context=lambda: types.SimpleNamespace(mode=Mode.PARKED),
+                           panels=lambda: [panel])
+    return cc, panel, reads, asks
+
+
+def test_a_tick_during_a_running_map_job_does_not_ask_its_keys_twice():
+    """The 500 ms tick that ran while a periodic re-ask was on the worker found the
+    keys' stamps still old and wanted them again; when the job landed the next one
+    went out at once for the same keys: every re-ask asked the hub twice."""
+    from ferrodac.ui.chartcomplete import _RECHECK_S, COMPLETE
+    now = [0.5]
+    cc, panel, reads, asks = _queued_check(["hub/a", "hub/b"], now)
+    cc.check()
+    reads.land()                                       # the first map: complete
+    assert panel.badge == COMPLETE
+    asks.clear()
+    now[0] = 0.5 + _RECHECK_S + 0.5
+    cc.check()                                         # the periodic re-ask goes out
+    now[0] += 0.5
+    cc.check()                                         # a tick while it runs
+    now[0] += 0.1
+    reads.land()                                       # it lands ...
+    reads.land()                                       # ... and nothing more is asked
+    assert sorted(k for _, k in asks) == ["hub/a", "hub/b"], asks
+    assert panel.badge == COMPLETE
+
+
+def test_periodic_re_asks_pause_after_a_slow_map_job(monkeypatch):
+    """On a slow hub that still answers, the jobs ran back to back: each stopped at
+    its budget, the keys past it went into the next job at once — one read worker
+    busy with GetCoverage all the time, and a local read waiting up to a hub latency
+    whenever the other one served a hub chart read. A job of re-asks now waits
+    _DUTY_K times the last job's length; a curve not compared yet is asked at once."""
+    from ferrodac.ui import chartcomplete as cc_mod
+    monkeypatch.setattr(cc_mod, "_JOB_BUDGET_S", 0.001)   # one ask per job
+    now = [0.5]
+    keys = ["hub/a", "hub/b", "hub/c", "hub/d"]
+    cc, panel, reads, asks = _queued_check(keys, now, took=0.02)
+    for _ in range(len(keys) + 1):                     # first maps: at once, no pause
+        cc.check()
+        reads.land()
+    assert len(asks) == len(keys) and panel.badge == cc_mod.COMPLETE
+    asks.clear()
+    now[0] += cc_mod._RECHECK_S + 1.0                  # every map due again
+    cc.check()
+    reads.land()                                       # one job: one ask ...
+    assert len(asks) == 1, asks
+    for _ in range(3):                                 # ... and no next one before
+        cc.check()                                     #   its pause (feed clock)
+        reads.land()
+    assert len(asks) == 1, asks
+    now[0] += cc_mod._DUTY_K * 0.5                     # past the pause (0.02 s x K)
+    cc.check()
+    reads.land()
+    assert len(asks) == 2, asks
+
+
+def test_the_map_job_does_not_ask_a_series_a_display_read_is_asking():
+    """coverage_fresh skipped the tier's per-series in-flight guard that the display
+    read's re-ask respects: on a hung hub the map job and a chart read could both
+    sit on the same series' deadline, holding both read workers. Now it does not
+    ask (None, None) and the map says the hub was not asked (HUB_CACHED)."""
+    pytest.importorskip("grpc")
+    import threading
+    from ferrodac.core.history import HistoryBuffer
+    from ferrodac.net.readtier import HubReadTier
+    from ferrodac.store.resolver import HUB_CACHED
+
+    class Stub:
+        calls = 0
+
+        def GetCoverage(self, req, timeout=None):  # noqa: N802 — gRPC stub API
+            Stub.calls += 1
+            return types.SimpleNamespace(
+                intervals=[types.SimpleNamespace(t0=1.0, t1=2.0)])
+
+    t = HubReadTier.__new__(HubReadTier)
+    t.stub, t.token, t.timeout = Stub(), "", 4.0
+    t._cov_ttl, t._cov_cache, t._cov_inflight = 3.0, {}, {"k"}
+    t._cov_lock, t._reads = threading.Lock(), None
+    assert t.coverage_fresh("k") == (None, None) and Stub.calls == 0
+    res = Resolver([RamTier(HistoryBuffer())])
+    res.set_remote(t)
+    assert res.coverage_display("k").hub == HUB_CACHED and Stub.calls == 0
+    t._cov_inflight.clear()
+    assert t.coverage_fresh("k")[0] == [(1.0, 2.0)] and Stub.calls == 1
+    assert t._cov_inflight == set()                    # released after the ask
+
+
+def test_the_plot_export_blames_the_hub_only_when_it_waits_on_the_hub():
+    """A procedure's plot of a long LOCAL window that outlasted the deadline said "Try
+    again when the hub answers" on a PC with no hub at all."""
+    from ferrodac.ui.app import _loading_text
+    text = _loading_text([], True, 60.0, hub=False)
+    assert "still loading after 60 s" in text and "hub" not in text
+    assert "Try again when the hub answers." in _loading_text([("A", "dev/a")], False,
+                                                              60.0, hub=True)
+
+
+@pytest.mark.ui
+def test_the_plot_does_not_jump_at_play_and_pause(qapp):
+    """The badge's strip was given back whenever the badge hid — at every play and
+    pause too: the data area jumped ~19 px and an autoranged Y axis rescaled each
+    time. While playing the strip stays (the badge is back at the pause); LIVE
+    gives it back."""
+    from ferrodac.store.replay import Mode
+    from ferrodac.ui.chartcomplete import ChartCompleteness
+    from ferrodac.ui.panels import ChartPanel
+    p = ChartPanel()
+    p.add_source("lab/p1", types.SimpleNamespace(unit="", name="p1", label="p1"))
+    p.resize(640, 300)
+    p.show()
+
+    def height():
+        qapp.processEvents()
+        return p._pi.vb.sceneBoundingRect().height()
+    live = height()
+    p.set_completeness("complete", 100, "")
+    parked = height()
+    assert parked < live
+    tc = types.SimpleNamespace(mode=Mode.PLAYING)
+    cc = ChartCompleteness(types.SimpleNamespace(on_change=None), resolver=lambda: None,
+                           reads=lambda: object(), time_context=lambda: tc,
+                           panels=lambda: [p])
+    cc._checks[id(p)] = object()                       # its badge is shown
+    cc.check()                                         # play
+    assert p.completeness() is None and height() == parked
+    p.set_completeness("loading", 40, "")              # pause
+    assert height() == parked
+    tc.mode = Mode.LIVE
+    cc._checks[id(p)] = object()
+    cc.check()
+    assert p.completeness() is None and height() == live
+    p.close()

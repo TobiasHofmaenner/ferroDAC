@@ -2123,7 +2123,8 @@ class ChartPanel(Panel):
         "incomplete": ("⚠ Incomplete — retry", FLAG_COLOR),
     }
 
-    def set_completeness(self, state, percent=None, tip: str = "") -> None:
+    def set_completeness(self, state, percent=None, tip: str = "",
+                         label: str | None = None, keep_room: bool = False) -> None:
         """ChartCompleteness's word on the chart (DESIGN §22 I-16), shown compactly in
         a strip under the time axis, at the right, so it never covers data:
         "complete" ("✓ Complete"), "loading" ("Loading NN %", the share of the
@@ -2131,8 +2132,11 @@ class ChartPanel(Panel):
         failed and its retries ran out, or the hub did not answer; clicking it reads
         the missing data again through on_completeness_retry). None hides it and
         gives the strip back to the plot (LIVE, playing, a chart with no stored
-        curve). ``tip`` is its tooltip. Its look changes with the state only; a new
-        percent changes the text (a drag moves it every frame). Display only, never
+        curve). ``tip`` is its tooltip; ``label`` replaces the state's text ("✓
+        Stored data complete": complete, with curves the check does not count). Its
+        look changes with the state only; a new percent changes the text (a drag
+        moves it every frame). ``keep_room`` (with None: playing, the badge back at
+        the pause) keeps the strip, so the plot does not jump. Display only, never
         in an export (a widget beside the plot, not a scene item)."""
         new = None if state is None else (str(state), None if percent is None
                                           else int(percent))
@@ -2142,7 +2146,8 @@ class ChartPanel(Panel):
                 self._done_state = None
                 if btn is not None:
                     btn.hide()
-                self._reserve_badge_room(0)
+                if not keep_room:
+                    self._reserve_badge_room(0)
                 self._show_load_state()                # its retry hint is back
             return
         if btn is None:
@@ -2167,7 +2172,8 @@ class ChartPanel(Panel):
                    if st == "incomplete" else ""))
             if old is None:
                 self._show_load_state()                # the badge carries the retry
-        text = self._BADGE_LOOK.get(st, (f"Loading {pct if pct is not None else 0} %",))[0]
+        text = label or self._BADGE_LOOK.get(
+            st, (f"Loading {pct if pct is not None else 0} %",))[0]
         if btn.text() != text:
             btn.setText(text)
             btn.adjustSize()

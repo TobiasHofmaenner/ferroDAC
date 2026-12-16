@@ -432,15 +432,16 @@ class Resolver:
         took = 0.0
         got = None
         if ask_hub:
-            got, took = fresh(series)
-        if got is not None:
+            got, took = fresh(series)                # took None: not asked (another
+        if got is not None:                          #   ask of it is in flight)
             return CoverageMap(_merge(ivs + list(got)), local, HUB_ANSWERED, True,
                                float(took))
         prev = last(series)                          # its last answer, if any
         if prev is not None:
             ivs += prev
-        return CoverageMap(_merge(ivs), local, HUB_SILENT if ask_hub else HUB_CACHED,
-                           prev is not None, float(took))
+        asked = ask_hub and took is not None
+        return CoverageMap(_merge(ivs), local, HUB_SILENT if asked else HUB_CACHED,
+                           prev is not None, float(took or 0.0))
 
     @staticmethod
     def _raw_reader(tier, name: str, strict: bool):

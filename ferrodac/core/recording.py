@@ -21,8 +21,11 @@ import time
 from .tag import RECORDING       # the Qt-free source (markers.py re-exports it but is Qt)
 
 # a recording card's comment when its export at Stop failed (the data stays in the
-# store; the card's Export writes it again)
-EXPORT_FAILED_COMMENT = "export failed — use ⬇ CSV on this card to export it again"
+# store): the card's ⬇ CSV then writes the bundle into the project again
+# (RecordingController.export_again), as Stop would have; any export into the
+# project's run folder clears it
+EXPORT_FAILED_COMMENT = ("export failed — use ⬇ CSV on this card to save it to the "
+                         "project again")
 
 
 class RecordingController:
@@ -78,10 +81,22 @@ class RecordingController:
             self._markers.update(mid, t_end=self._now())
         return mid
 
-    def finalize(self, mid, t0, t1) -> None:
+    def export_again(self, mid, on_fail=None) -> bool:
+        """Redo the export Stop made, into the project's reports (its card's ⬇ CSV
+        after that export failed): the run folder, the card's run_dir and comment
+        and the boundary commit, as at Stop. `on_fail(msg)` is told a failure too.
+        False when the recording is not closed (or unknown)."""
+        m = self._markers.get(mid)
+        if m is None or m.t_end is None or self._resolver is None:
+            return False
+        self.finalize(mid, m.t, m.t_end, on_fail=on_fail)
+        return True
+
+    def finalize(self, mid, t0, t1, on_fail=None) -> None:
         """Materialise the span [t0,t1] as a bundle via the export runner (off the
         GUI thread). The durable Zarr store IS the crash-safe data, so a failed
-        export never risks loss — the recording marker is kept either way."""
+        export never risks loss — the recording marker is kept either way.
+        `on_fail(msg)` (optional) is told a failure besides the status line."""
         if self._resolver is None:
             return
         sources = self._export_sources()
@@ -102,6 +117,8 @@ class RecordingController:
             if m is not None and (m.comment or "") in ("recording…", ""):
                 self._markers.update(mid, comment=EXPORT_FAILED_COMMENT)
             self._on_status(f"Recording kept; export failed: {msg}", 30000)
+            if on_fail is not None:
+                on_fail(msg)
 
         self._on_status("■ Saving recording in the background…", 4000)
         self._run_export(dest, sources, t0, t1, flush=True,

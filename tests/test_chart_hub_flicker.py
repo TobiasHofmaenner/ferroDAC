@@ -1591,7 +1591,7 @@ def test_every_chart_converges_to_complete_with_the_hub_s_data(rig, monkeypatch,
                                for p in r.panels), 30 * latency + 400)
     r.dump(f"complete_{latency}")
     assert ok, f"the charts never reached Complete: {[cc.state(p) for p in r.panels]}"
-    assert cc.summary() == (COMPLETE, 100, 0)
+    assert cc.summary() == (COMPLETE, 100, 0, 0)
     assert r.panel.completeness_text() == "✓ Complete"
     problems = [x for p in r.panels for k in r.feed.owned_keys(p)
                 for x in _drawn_vs_hub(r, p, k)]
@@ -1638,7 +1638,7 @@ def test_a_failing_hub_ends_incomplete_and_a_retry_click_completes_it(rig, down_
     assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 400), (
         f"after the hub came back and a retry click: {cc.state(r.panel)}")
     r.dump(f"incomplete_retry_{down_at}")
-    assert cc.summary() == (COMPLETE, 100, 0)
+    assert cc.summary() == (COMPLETE, 100, 0, 0)
     problems = [x for k in KEYS for x in _drawn_vs_hub(r, r.panel, k)]
     assert not problems, "\n".join(problems)
     assert not r.false_complete, r.false_complete[:4]
@@ -1802,7 +1802,7 @@ def test_a_backlog_arriving_in_steps_reads_each_step_and_never_says_incomplete(
 def test_the_status_bar_retry_reads_every_incomplete_chart_again(rig, qapp):
     """Two charts incomplete with the hub down: the status bar says "2 charts
     incomplete — click to retry"; the hub returns and ONE click there (not on each
-    badge) reads both again and the summary ends "All chart data loaded"."""
+    badge) reads both again and the summary ends "All chart curves loaded"."""
     from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE
     from ferrodac.ui.chartstatus import ChartDataStatus
     r = rig()
@@ -1823,6 +1823,6 @@ def test_the_status_bar_retry_reads_every_incomplete_chart_again(rig, qapp):
     bar.click()
     assert _until(r, lambda: all(cc.state(p).state == COMPLETE for p in r.panels), 600), (
         [cc.state(p) for p in r.panels])
-    assert bar.text() == "✓ All chart data loaded" and second.completeness_text() == \
+    assert bar.text() == "✓ All chart curves loaded" and second.completeness_text() == \
         "✓ Complete"
     assert not r.false_complete, r.false_complete[:4]

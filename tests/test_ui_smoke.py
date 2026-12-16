@@ -2091,6 +2091,290 @@ def test_doc_export_shows_both_failures_when_csv_and_plots_fail(qapp, make_windo
         w.close()
 
 
+class _HubDown:
+    """A hub tier that is attached but unreachable (helios rebooting): GetCoverage
+    fails (coverage_strict raises), nothing cached; `down = False`: it answers, holding
+    nothing."""
+
+    down = True
+
+    def coverage(self, series):
+        return []
+
+    def coverage_strict(self, series):
+        from ferrodac.net.readtier import HubReadError
+        if self.down:
+            raise HubReadError(f"hub coverage of {series}: UNAVAILABLE")
+        return []
+
+    def cached_coverage(self, series):
+        return []
+
+    def query(self, *a, **k):
+        return np.array([]), np.array([])
+
+    def read_raw(self, *a, **k):
+        return np.array([]), np.array([])
+
+
+def _bench_with_own_data(w, now):
+    """This PC's own Chamber gauge (dev/x) and RGA (rga/spec) stored over the last
+    30 s, on the dashboard as its devices."""
+    from ferrodac.ui.workspace import SourcePort
+    db = w.dashboard
+    st = w.store_writer.store
+    st.add_source("dev/x", name="Chamber", unit="mbar")
+    t = now - 30.0 + np.arange(30.0)
+    st.append("dev/x", t, np.ones_like(t), epoch="e0")
+    st.finalize_rollups("dev/x")
+    db._sources["dev/x"] = SourcePort("dev/x", "Chamber", "float", "mbar", "Bench 1",
+                                      "device")
+    st.add_source("rga/spec", name="RGA", unit="A", dtype="trace")
+    st.append_traces("rga/spec", [now - 20.0, now - 10.0], np.arange(1.0, 51.0),
+                     np.ones((2, 50)), epoch="e0")
+    db._sources["rga/spec"] = SourcePort("rga/spec", "RGA", "trace", "A", "Bench 1",
+                                         "device")
+
+
+def _record(w, qapp, t0, t1):
+    """Record → Stop over [t0, t1] and wait for the export at Stop; the card."""
+    rec = w._recording
+    rec._now = lambda: t0
+    assert rec.toggle() == "started"
+    rec._now = lambda: t1
+    assert rec.toggle() == "stopped"
+    _wait_tasks(w, qapp)
+    for _ in range(20):
+        qapp.processEvents()
+    return w.dashboard.markers.get(rec.last_closed_mid)
+
+
+@pytest.mark.ui
+def test_stop_saves_a_bench_s_own_channels_while_the_hub_is_down(qapp, make_window):
+    """Record → Stop on a bench whose own channels are all stored here, the hub
+    attached but unreachable (helios rebooting, 2026-12-08): the export at Stop
+    stopped ("only the hub holds it") for a trend cursor's output on a chart —
+    stored nowhere, no hub ever holds it — and for each channel of the cached hub
+    catalog (other benches', nothing here shows them): no bundle, "export failed" on
+    the card, ⬇ CSV and File ▸ Export failing too until the hub was back. The
+    bundle is written now; what could not be checked is listed as warnings."""
+    import json
+    import os
+    import time as _time
+    w = make_window()
+    try:
+        db = w.dashboard
+        now = _time.time()
+        w.hub._hub_sources = [("bench2/foreline", "Foreline", "mbar", "scalar")]
+        db.refresh_ports()                           # the connect-time catalog landed
+        _bench_with_own_data(w, now)
+        db.add_processor("cursor", "rga/spec", mz=28.0)
+        cur = next(k for k in db.export_sources() if k.startswith("cur/"))
+        db.set_route(cur, db.add_panel("chart"), True)   # the trend, on a chart
+        assert "bench2/foreline" in db.export_sources()
+        w.resolver.set_remote(_HubDown())
+        m = _record(w, qapp, now - 30.0, now)
+        assert m.run_dir and os.path.isfile(os.path.join(m.run_dir, "data.csv")), \
+            m.comment
+        assert m.comment.endswith(" sources"), m.comment
+        with open(os.path.join(m.run_dir, "manifest.json"), encoding="utf-8") as fh:
+            man = json.load(fh)
+        assert {s["key"] for s in man["sources"]} >= {"dev/x", "rga/spec"}
+        warned = {x.split(":")[0] for x in man["warnings"]}
+        assert {cur, "bench2/foreline"} <= warned, man["warnings"]
+    finally:
+        w.resolver.clear_remote()
+        w.close()
+
+
+@pytest.mark.ui
+def test_a_card_whose_export_at_stop_failed_saves_it_to_the_project_again(
+        qapp, make_window, monkeypatch):
+    """The export at Stop failed (a colleague's channel on a chart, the hub down):
+    the card said to use ⬇ CSV, which wrote to a folder the user picks — never the
+    project's run folder (no run_dir: the /rec macro and the collaborators got
+    nothing) — and then reset the comment as if Stop had saved it; the doc Export
+    now, which does write the run folder, left "export failed" standing. Now ⬇ CSV
+    saves it into the project as Stop would have, and either export clears it."""
+    import os
+    import time as _time
+    from qtpy.QtWidgets import QFileDialog
+    from ferrodac.core.recording import EXPORT_FAILED_COMMENT
+    from ferrodac.ui.workspace import SourcePort
+    picked = []
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory",
+                        staticmethod(lambda *a, **k: picked.append(1) or ""))
+    w = make_window()
+    try:
+        db = w.dashboard
+        now = _time.time()
+        _bench_with_own_data(w, now)
+        db._sources["hub/f"] = SourcePort("hub/f", "Foreline", "float", "mbar",
+                                          "Bench 2", "remote")
+        db.set_route("hub/f", db.add_panel("chart"), True)   # a colleague's gauge
+        hub = _HubDown()
+        w.resolver.set_remote(hub)
+        m = _record(w, qapp, now - 30.0, now)
+        assert m.comment == EXPORT_FAILED_COMMENT and not m.run_dir
+        hub.down = False                             # the hub is back
+        w._export_recording_csv(m.id)
+        _wait_tasks(w, qapp)
+        for _ in range(20):
+            qapp.processEvents()
+        m = db.markers.get(m.id)
+        assert picked == []                          # no folder asked for
+        assert m.run_dir and os.path.dirname(m.run_dir) == os.path.normpath(
+            w._runs_dir()), m.run_dir
+        assert os.path.isfile(os.path.join(m.run_dir, "data.csv"))
+        assert m.comment == "2 sources", m.comment
+        # the doc /rec Export now writes the run folder too: it clears it as well
+        db.markers.update(m.id, comment=EXPORT_FAILED_COMMENT)
+        monkeypatch.setattr(w, "_render_recording_plots",
+                            lambda rid, d, spec=None, on_done=None, timeout_s=60.0:
+                            on_done([]))
+        got = []
+        w._export_recording_for_doc(m.id, got.append)
+        _wait_tasks(w, qapp)
+        assert _process_until(qapp, lambda: got, 5.0)
+        assert db.markers.get(m.id).comment == "2 sources"
+    finally:
+        w.resolver.clear_remote()
+        w.close()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("kind", ["waterfall", "specwf", "spectrum"])
+def test_recording_plot_export_fails_on_a_hub_trace_it_could_not_read(
+        qapp, make_window, monkeypatch, tmp_path, kind):
+    """A waterfall or spectrum of a colleague's RGA (a trace only the hub holds): the
+    private re-stream recorded the failed hub read, but only processor curves were
+    checked against it — the waterfall PNG was written empty, a specwf left out, no
+    error, no word. Now no plot is written and the message names the RGA."""
+    import time as _time
+    from ferrodac.net.readtier import HubReadError
+    from ferrodac.ui.workspace import SourcePort
+    now = _time.time()
+
+    class Hub:
+        def coverage(self, series):
+            return [(now - 4000.0, now - 3700.0)] if series == "hub/spec" else []
+        coverage_strict = coverage
+        cached_coverage = coverage
+
+        def source_dtype(self, series):
+            return "trace" if series == "hub/spec" else "scalar"
+
+        def query(self, series, t0, t1, max_points=2000):
+            return np.array([]), np.array([])
+
+        def read_raw(self, series, t0, t1):
+            return np.array([]), np.array([])
+
+        def read_raw_trace(self, series, t0, t1):
+            return []
+
+        def read_raw_trace_bulk(self, series, t0, t1):
+            raise HubReadError(f"hub trace read of {series}: DEADLINE_EXCEEDED",
+                               series=series, span=(t0, t1))
+
+    calls = _spy_exporter(monkeypatch)
+    w = make_window()
+    try:
+        db = w.dashboard
+        _, rid = _recording_with_chart(w, now)
+        w.resolver.set_remote(Hub())
+        db._sources["hub/spec"] = SourcePort("hub/spec", "RGA", "trace", "A", "Bench 2",
+                                             "remote")
+        db.set_route("hub/spec", db.add_panel(kind), True)
+        got = []
+        job = w._render_recording_plots(rid, str(tmp_path), on_done=got.append)
+        assert _process_until(qapp, lambda: got, 20.0)
+        msg = w.statusBar().currentMessage()
+        assert got == [[]] and calls == [], (got, msg)
+        assert "RGA · Bench 2 (hub/spec)" in job["error"], job["error"]
+        assert "no plot was written" in msg, msg
+    finally:
+        w.resolver.clear_remote()
+        w.close()
+
+
+@pytest.mark.ui
+def test_recording_plot_export_fails_on_a_processor_input_a_hung_hub_still_reads(
+        qapp, make_window, monkeypatch, tmp_path):
+    """The processor-input check on a HUNG hub: the strict re-stream read of the
+    input sat on its (bulk) deadlines past the plot export's, and at the deadline
+    only the stored curves counted as loading — the plot was written with the
+    computed curve empty and a "may be incomplete" line (helios froze, 2026-12-08).
+    A curve whose hub-only input the re-stream has not read yet is still loading
+    now: no plot, and the message names it and the hub."""
+    import time as _time
+    from ferrodac.analysis import PROCESSOR_TYPES
+    from ferrodac.analysis.processor import Port, Processor
+    from ferrodac.net.readtier import HubReadError
+    from ferrodac.ui.workspace import SourcePort
+    hang = 1.5
+
+    class _Double(Processor):
+        kind = "cc_hung_double"
+        label = "Double"
+        accepts = "float"
+        id_prefix = "cchd"
+        requires_gui = True
+
+        def outputs(self):
+            return [Port(f"cchd/{self.id}", "doubled", "float", "")]
+
+        def process(self, value):
+            return {f"cchd/{self.id}": 2.0 * float(value)}
+
+    class Hub:                                        # holds hub/x; every RPC hangs
+        def coverage(self, series):
+            return [(now - 4000.0, now - 3700.0)] if series == "hub/x" else []
+
+        def coverage_strict(self, series):
+            _time.sleep(hang)
+            raise HubReadError(f"hub coverage of {series}: DEADLINE_EXCEEDED",
+                               series=series)
+
+        def cached_coverage(self, series):
+            return self.coverage(series)
+
+        def query(self, series, t0, t1, max_points=2000):
+            return np.array([]), np.array([])
+
+        def read_raw(self, series, t0, t1):
+            return np.array([]), np.array([])
+
+        def read_raw_bulk(self, series, t0, t1):
+            _time.sleep(hang)
+            raise HubReadError(f"hub read of {series}: DEADLINE_EXCEEDED",
+                               series=series, span=(t0, t1))
+
+    monkeypatch.setitem(PROCESSOR_TYPES, _Double.kind, _Double)
+    calls = _spy_exporter(monkeypatch)
+    now = _time.time()
+    w = make_window()
+    try:
+        db = w.dashboard
+        _, rid = _recording_with_chart(w, now)
+        w.resolver.set_remote(Hub())
+        db._sources["hub/x"] = SourcePort("hub/x", "X", "float", "", "hub", "remote")
+        proc = db.add_processor(_Double.kind, "hub/x")
+        db.set_route(f"cchd/{proc}", db.add_panel("chart"), True)
+        got = []
+        job = w._render_recording_plots(rid, str(tmp_path), on_done=got.append,
+                                        timeout_s=0.5)
+        assert _process_until(qapp, lambda: got, 10.0)
+        msg = w.statusBar().currentMessage()
+        assert got == [[]] and calls == [], (got, msg)
+        assert "doubled (computed from hub/x) still loading after 0.5 s" in job["error"]
+        assert "Try again when the hub answers" in job["error"]
+    finally:
+        w.resolver.clear_remote()
+        _process_until(qapp, lambda: False, 2 * hang + 0.5)   # the hung worker ends
+        w.close()
+
+
 @pytest.mark.ui
 def test_recording_plot_export_answered_when_window_closes(qapp, make_window,
                                                             monkeypatch, tmp_path):
