@@ -4820,6 +4820,7 @@ class MainWindow(QMainWindow):
             self._relink_active_layout(self._project_mgr.active,
                                        self._read_session_data(self._working_path()))
             self._refresh_explorer()            # mark it (● … · autosaving)
+            self._frame_restored_landing()
         except Exception as exc:                # a bad layout must never freeze the window
             logging.getLogger("ferrodac").warning("session restore failed: %s", exc)
         finally:
@@ -4828,6 +4829,16 @@ class MainWindow(QMainWindow):
         self._recover_open_recordings()         # finalise any crash-interrupted REC
         self._slim_bottom_dock()                # keep the transport/log strip modest even
         #                                         over a saved-tall layout (restore ran above)
+
+    def _frame_restored_landing(self) -> None:
+        """The startup landing on a finished campaign (_land_on_campaign, in __init__)
+        framed the panels __init__ built; this deferred restore replaced them, and the
+        restored charts autoranged with padding, the line short of both edges. While
+        the clock is still on that landing, frame the restored panels as well."""
+        tc, land = self.time_context, getattr(self, "_landing", None)
+        if tc is None or not land or tc.following or tc.nav != land.get("nav"):
+            return
+        self.dashboard.zoom_to(*tc.window)
 
     def _slim_bottom_dock(self):
         """The Player is a one-row transport bar, so the bottom dock it shares (tabbed)

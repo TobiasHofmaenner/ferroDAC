@@ -105,6 +105,36 @@ def test_startup_lands_on_a_finished_campaign(qapp, make_window, tmp_path):
         w2.close()
 
 
+@pytest.mark.ui
+def test_the_restored_charts_of_a_startup_landing_are_framed(qapp, make_window, tmp_path):
+    """Merge-gate (integration): the startup landing framed the chart __init__ built,
+    but the deferred session restore replaced it, and the restored chart autoranged
+    with padding — the line short of both edges, as after an in-session switch it
+    is not (Dashboard.zoom_to frames exactly, DESIGN §22 I-15)."""
+    import time
+
+    from qtpy.QtWidgets import QApplication
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    p = w._project_mgr.track(tempfile.mkdtemp(), "Done")
+    assert p.set_span(T0, T1)
+    w._switch_project(p.id)
+    w.close()
+    w2 = make_window(app_dir=app_dir)
+    try:
+        end = time.monotonic() + 1.0
+        while time.monotonic() < end:
+            QApplication.processEvents()          # the deferred session restore
+            time.sleep(0.01)
+        charts = [q for q in w2.dashboard.panels() if q.kind == "chart"]
+        assert charts and not w2.time_context.following
+        for c in charts:
+            (a, b), _ = c.plot.getViewBox().viewRange()
+            assert (a, b) == pytest.approx((T0, T1), abs=1e-6)
+    finally:
+        w2.close()
+
+
 def test_control_surface_edits_the_span(control_surface):
     w, s = control_surface
     active = s.dispatch("project.active")
