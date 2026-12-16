@@ -527,15 +527,20 @@ def test_an_upgraded_bench_keeps_its_arrangement_when_a_142_bench_rewrites_the_b
         qapp, make_window, tmp_path):
     """The review's rule-3 probe, inverted: once this bench has a record of the
     layout, a 1.4.2 bench's rewrite of the file's blob (bug b on that bench) changes
-    nothing on this screen at the next open."""
+    nothing on this screen at the next open — a reopen, or File ▸ Open of the layout
+    (14a showed the file's blob there, as 1.4.2's File ▸ Open did)."""
     pair = _two_bench()["A"]
     w, hub, p = _hub_bench(qapp, make_window, tmp_path, {"Default": pair["layout"]})
     shown = _shown(w)
     other = _two_bench()["Bfresh_1600x1000"]["layout"]   # a fresh bench's default
+    rows = w._arranger.panel_rows()
+    assert A.diff(A.fit(A.tree_from_session(other)[0], rows), shown)
     hub.put({"Default": other})
     home = [q.id for q in w._project_mgr.projects() if q.id != PID][0]
     w._switch_project(home)
     w._switch_project(PID)
+    assert _same(_shown(w), shown)
+    w._open_layout(p.layout_path("Default"))
     assert _same(_shown(w), shown)
 
 
