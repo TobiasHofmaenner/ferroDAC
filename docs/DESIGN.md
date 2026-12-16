@@ -960,17 +960,28 @@ none), and a deleted or File ▸ Open'ed layout left it unbound. Now a hub copy'
 dashboard is always bound to one of its named layouts, which the record and git
 carry (`MainWindow._restore_working_session`, `_bind_shared_layout`):
 - *Sharing* binds the active project's dashboard first (the named layout with the
-  same content, else a new one, saved before the share commit so the record
-  carries it) and then moves the binding to the ☁ copy's file, with this
-  machine's working session written into the copy, bound; a project shared while
-  not open that has no named layout gets a "Default" made from its working
-  session. A restart after sharing your only local project lands on the ☁ copy
-  (the folder left behind is never re-adopted, `ensure_default`), bound.
+  same content, else a new one — "Default" when the project has none: nobody else
+  has the project yet — saved before the share commit so the record carries it)
+  and then moves the binding to the ☁ copy's file, with this machine's working
+  session written into the copy, bound; a project shared while not open that has
+  no named layout gets a "Default" made from its working session. A restart
+  after sharing your only local project lands on the ☁ copy (the folder left
+  behind is never re-adopted, `ensure_default`), bound.
 - *An unbound session* (what 1.4.1 left) is bound on the next open: to the named
-  layout holding the same content, else saved as a NEW layout — "Default" when
-  the project has none, else "Working layout <host>" (never over an existing
-  file) — and published at once. A hub project opened with no working session
+  layout holding the same content, else saved as a NEW layout named after this
+  bench, "Working layout <host>" (shown as `Working_layout_<host>`; never
+  "Default", which a colleague's bench may have published where this cache has
+  not seen it yet — the bind can run offline, before the hub link is up; never
+  over an existing file), published at once. The status bar names it and says
+  colleagues open it under Layouts. A file opened with File ▸ Open Layout from
+  outside the project's `layouts/` (a kept copy, see below) is bound the same
+  way and never autosaved into. A hub project opened with no working session
   here opens its first layout (also at startup).
+- *The bound layout is gone* (deleted here, or by a colleague's record or a git
+  pull, or renamed): it is never brought back under another name. The session is
+  bound to the layout holding its content (a colleague's rename), else kept
+  aside and the project's first layout is shown inside it (a new blank "Default"
+  when none is left). Deleting the open layout here does that at once.
 - *A reopen* (a project switch or a restart) finds two copies of the bound layout:
   this machine's session and the shared file, which a colleague's record or a git
   pull may have changed since. The working session carries a per-machine note,
@@ -980,25 +991,48 @@ carry (`MainWindow._restore_working_session`, `_bind_shared_layout`):
   (`_layout_baseline`). `core.layoutbase.reopen_choice` decides: the same content
   → the session; the file unchanged since → the session, and a change made here
   that never reached the file (a failed write) is written and published by the
-  next autosave; changed elsewhere only → the shared layout, shown inside this
-  machine's session (its devices, window and panel arrangement stay); changed on
-  both sides, or no note (a 1.4.1 session: 1.4.1 wrote the session and the file
-  together, so a difference is an arrival after it) → the shared layout, and the
-  session is first copied byte for byte to `hub_cache/<id>.working-<UTC>.json`
-  (beside the cache folder: per machine, never in the project's files or
-  history; File ▸ Open Layout opens it). The status bar says which and why. A
-  local project restores its session as before.
+  next autosave (armed by the restore itself, also at startup); changed
+  elsewhere only → the shared layout, shown inside this machine's session (its
+  devices, window and panel arrangement stay); changed on both sides, or no note
+  (a 1.4.1 session: 1.4.1 wrote the session and the file together, so a
+  difference is an arrival after it) → the shared layout, and the session is
+  FIRST copied byte for byte to `hub_cache/<id>.working-<UTC>.json` (beside the
+  cache folder: per machine, never in the project's files or history; File ▸
+  Open Layout opens it; a copy already kept with the same layout is reused). The
+  status bar says which and why, naming the copy and its folder. A local project
+  restores its session as before.
+- *Error paths keep the session.* Every content key on this path is
+  `layoutbase.safe_canonical` (a file `canonical_layout` cannot read, `"panels":
+  5`, counts as unreadable instead of raising), and anything unexpected falls
+  back to showing the session, as 1.4.1 did. A shared file that cannot be read,
+  a shared layout that does not import, or a session that cannot be kept aside:
+  the session stays on screen, bound to the file but not written to it or
+  published (`_named_layout_is_ours`: the dashboard did not load it), and the
+  status bar says so.
+- *A restart restores before the hub link is up* (the restore runs on the first
+  event-loop turn, `maybe_autoconnect` after `show()`), so a colleague's version
+  made while this app was closed reaches the disk only after the open. The open
+  of a hub project the hub has not delivered in this session is noted
+  (`_await_hub_delivery`); when its first record changed the bound file and the
+  dashboard is unchanged since the open, the project is opened again as a
+  reopen would (`_finish_open_on_delivery`, once). A change made here first is
+  left to the next reopen.
 - The autosave writes the named layout BEFORE the working session, so the note is
-  never ahead of the file it describes, and a project switch runs the autosave
-  (a rename inside its 1.5 s debounce reached only `working.json` before).
+  never ahead of the file it describes, and publishes right after the named
+  write (a `working.json` that cannot be written must not hold back a publish
+  the named file's baseline already moved past). A project switch runs the
+  autosave (a rename inside its 1.5 s debounce reached only `working.json`
+  before), and the local API's `layout.rename_panel` renames the way the
+  panel's ⚙ dialog does (port label, `ports_changed`, so the autosave follows).
 
 The shared files keep their format (`version`, `devices`, `layout`, `dock`; the
 note lives only in `working.json`), so 1.4.0/1.4.1 benches read and write them as
 before; 1.4.1 rewrites `working.json` without the note, which then counts as
 absent. Not covered here: a colleague's version arriving while the project is
-OPEN is still shown only at the next reopen (live re-apply, 1.4.3), an edit made
-here on top of the stale view still wins (keep-ours, until 1.5.0 merges layouts),
-and a local clone of a hub project restores its session as a local project does.
+OPEN (after the first record) is still shown only at the next reopen (live
+re-apply, 1.4.3), an edit made here on top of the stale view still wins
+(keep-ours, until 1.5.0 merges layouts), and a local clone of a hub project
+restores its session as a local project does.
 
 `Project.apply_record` (which the hub uses to write its project folders) is
 unchanged: the decisions are `ProjectManager.apply_hub_record`'s. Still open until R1

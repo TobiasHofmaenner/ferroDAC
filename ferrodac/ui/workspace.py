@@ -785,7 +785,19 @@ class Dashboard(QObject):
         pid = panel.panel_id
         if target is not None:
             self.move_panel(pid, target or None)
-        # the display name doubles as the dock title and the port label
+        self._propagate_title(panel)
+
+    def retitle_panel(self, panel: Panel, title: str) -> None:
+        """Rename ``panel`` the way its ⚙ dialog does (the local API's
+        layout.rename_panel): its title, the dock / tab title and the patch-bay
+        port label, then ports_changed — which the app's autosave follows, so the
+        new name is saved and, in a hub project, shared."""
+        panel.set_display_name(title)              # sets panel.title (persisted) + plot title
+        self._propagate_title(panel)
+
+    def _propagate_title(self, panel: Panel) -> None:
+        """The display name doubles as the dock title and the port label."""
+        pid = panel.panel_id
         self._area_for(pid).set_panel_title(panel, panel.title)
         if getattr(panel, "is_input", False):
             port = self._sources.get(f"ui/{pid}")

@@ -3,7 +3,8 @@ the reopen decision it drives (bug #20, cause 1). Qt-free; the app side is
 tests/test_shared_layout_binding.py."""
 
 from ferrodac.core.layoutbase import (BASE_KEY, Reopen, base_note, read_base,
-                                      reopen_choice, signature, unique_layout_name)
+                                      reopen_choice, safe_canonical, signature,
+                                      unique_layout_name)
 from ferrodac.core.projects import canonical_layout
 
 
@@ -33,6 +34,24 @@ def test_reopen_choice_tells_a_change_here_from_one_elsewhere():
     # an unknown "here" counts as changed here
     assert reopen_choice(base_l, base_l, (b[0], None)).why == "same"
     assert reopen_choice(mine, base_l, (b[0], None)).publish
+
+
+def test_a_layout_the_content_check_cannot_read_never_raises():
+    """``"panels": 5`` or ``true`` (a hand edit, a foreign tool's file): the shared
+    canonical_layout raises TypeError there; the reopen must not (one bad file in a
+    project must not stop it opening). An unreadable shared file leaves the
+    session on screen; an unreadable session gives way to the shared layout and
+    is kept aside first."""
+    base_l, mine, theirs = _layout("base"), _layout("mine"), _layout("theirs")
+    b = (signature(canonical_layout(base_l)), signature(canonical_layout(base_l)))
+    for bad in ({"panels": 5}, {"panels": True}, None, "x", []):
+        assert safe_canonical(bad) is None
+        for base in (b, None):
+            assert reopen_choice(mine, bad, base) == Reopen("working",
+                                                            why="shared unreadable")
+            assert reopen_choice(bad, theirs, base) == Reopen(
+                "shared", keep_aside=True, why="working unreadable")
+    assert safe_canonical(mine) == canonical_layout(mine)
 
 
 def test_the_note_names_its_layout_and_a_malformed_one_counts_as_absent():

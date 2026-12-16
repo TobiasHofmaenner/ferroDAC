@@ -240,14 +240,20 @@ one copy), and reports anything else in the status bar — **Project ▸ History
 
 In a hub project your dashboard is always kept in one of the project's shared
 **layouts** (the one marked as open in the Workspace tree), so a chart name or a
-new panel reaches everyone: the others see it when they next open the project or
-start the app. Sharing a project that has no layout yet saves your dashboard as
-its **Default** layout. If a colleague changed the layout since you last had the
-project open, opening it shows their version; if your copy here also held
-changes, it is kept first, next to the project's folder (the status bar names the
-file; **File ▸ Open Layout…** opens it). A project shared with an older ferroDAC
-whose dashboard was kept only on this computer gets it back as a new layout
-named *Working layout* and your computer's name.
+new panel reaches everyone who has the same layout open: the others see it when
+they next open the project, or start the app (once it has connected to the hub).
+To share chart names, open the same layout on every bench. Sharing a project
+that has no layout yet saves your dashboard as its **Default** layout. If a
+colleague changed the layout since you last had the project open, opening it
+shows their version; if your copy here also held changes, it is saved first in
+the `hub_cache` folder of your data folder as `<project id>.working-<date and
+time>.json` (the status bar names the file; **File ▸ Open Layout…** opens it and
+saves it as a shared layout of the project — the copy itself is never changed;
+you can delete these copies once you have checked them). A project shared with an older ferroDAC
+whose dashboard was kept only on this computer gets it back as a new shared
+layout named after your computer, for example `Working_layout_LABOR_1`; open it
+on the other benches to see its chart names there. Deleting the layout you have
+open switches to the project's next layout.
 
 ## If something is off
 

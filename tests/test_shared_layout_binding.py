@@ -236,8 +236,9 @@ def test_a_chart_name_reaches_the_colleague_and_survives_restarts(
     b._shared_id = pid
     assert _shown(b) == ["Pressure (B)"] and _bound(b) == "Default"
 
-    # an edit after a restart still goes out; one that arrives while B is closed
-    # is shown when B starts again
+    # an edit after a restart still goes out; one that reached B's disk while B
+    # was open is shown when B starts again (one made while B is CLOSED:
+    # test_a_rename_made_while_the_app_was_closed_shows_once_the_hub_delivers_it)
     _rename_chart(a, "Pressure (A3)")
     _autosave(a)
     assert hub.titles() == ["Pressure (A3)"]
@@ -368,15 +369,20 @@ def _on_disk(p, name):
 
 
 @pytest.mark.ui
-def test_an_unbound_session_of_a_project_without_layouts_becomes_its_default(
+def test_an_unbound_session_of_a_project_without_layouts_becomes_a_shared_layout(
         qapp, make_window, tmp_path):
     """1.4.1 shared a project without a named layout: the hub copy has only this
-    machine's working.json. Opening it makes that the shared "Default", at once."""
+    machine's working.json. Opening it makes that a shared layout at once, named
+    after this bench (never "Default": a colleague's bench may have published one
+    this cache has not seen yet), and the status bar says how colleagues get it."""
     w, hub, p = _hub_project(qapp, make_window, tmp_path, {})
     _put_working(p, _layout("Mine"))
     w._switch_project(PID)
-    assert _shown(w) == ["Mine"] and _bound(w) == "Default"
-    assert hub.titles() == ["Mine"]
+    name = _bound(w)
+    assert _shown(w) == ["Mine"] and name and name.startswith("Working_layout")
+    assert hub.titles(name) == ["Mine"] and p.layouts() == [name]
+    msg = w.statusBar().currentMessage()
+    assert f"“{name}”" in msg and "colleagues open it under Layouts" in msg
 
 
 @pytest.mark.ui
@@ -479,6 +485,10 @@ def test_a_session_that_cannot_be_dated_is_kept_aside(qapp, make_window, tmp_pat
     with open(kept[0], "rb") as fh:
         assert fh.read() == before
     assert not kept[0].startswith(p.path + os.sep)
+    # the status bar names the copy and its folder (a full path is cut off there)
+    msg = w.statusBar().currentMessage()
+    assert f"hub_cache/{os.path.basename(kept[0])}" in msg
+    assert os.path.dirname(kept[0]) not in msg
     _autosave(w)
     assert hub.published[w] == [] and _on_disk(p, "Main") == ["Theirs"]
 
@@ -511,3 +521,341 @@ def test_a_rename_just_before_a_project_switch_goes_out(qapp, make_window, tmp_p
     assert _pump(qapp, w._autosave_timer.isActive)   # the autosave is debouncing
     w._switch_project(_home(w))
     assert hub.titles("Main") == ["Renamed"] and _on_disk(p, "Main") == ["Renamed"]
+
+
+# -- a colleague's rename made while this app was closed ------------------------------
+def _share_and_open_on_b(qapp, make_window, tmp_path, hub, title):
+    """A shares its startup project with the chart named ``title``; B opens it."""
+    a = _start(qapp, make_window, tmp_path / "A", hub)
+    local = a._project_mgr.active
+    _rename_chart(a, title)
+    a._share_project(local.id)
+    _wait_tasks(a, qapp)
+    a._shared_id = pid = local.id
+    hub.deliver()
+    b = _start(qapp, make_window, tmp_path / "B", hub)
+    b._shared_id = pid
+    hub.snapshot(b)
+    b._switch_project(pid)
+    assert _shown(b) == [title]
+    return a, b
+
+
+def _quit(qapp, w, hub):
+    hub.benches.remove(w)
+    w.close()
+    _pump(qapp)
+
+
+@pytest.mark.ui
+def test_a_rename_made_while_the_app_was_closed_shows_once_the_hub_delivers_it(
+        qapp, make_window, tmp_path):
+    """B is closed while A renames the chart. B starts: its session is restored
+    from the cache BEFORE the hub link is up (as in the app), then the hub's
+    record brings A's name — B shows it at once, and B's next edit keeps it."""
+    hub = _ProjectsHub()
+    a, b = _share_and_open_on_b(qapp, make_window, tmp_path, hub, "Pressure")
+    _quit(qapp, b, hub)
+    _rename_chart(a, "Pressure NEW")
+    _autosave(a)
+    hub.deliver()
+    b = _start(qapp, make_window, tmp_path / "B", hub)      # restored from the cache
+    b._shared_id = a._shared_id
+    assert _shown(b) == ["Pressure"]
+    hub.snapshot(b)                                         # …then the hub connects
+    _pump(qapp)
+    assert _shown(b) == ["Pressure NEW"]
+    assert "changed on another bench" in b.statusBar().currentMessage()
+    b.dashboard.add_panel("chart")                          # B's next edit
+    _autosave(b)
+    assert hub.titles() == ["Pressure NEW", "Chart 2"]
+    hub.deliver()
+    _reopen(a)
+    assert _shown(a) == ["Pressure NEW", "Chart 2"]
+
+
+@pytest.mark.ui
+def test_an_edit_made_before_the_hub_delivers_is_not_replaced(
+        qapp, make_window, tmp_path):
+    """The catch-up is once, and only for an unchanged dashboard: a chart renamed
+    here before the hub's record arrived stays on screen (the colleague's version
+    shows at the next reopen — 1.4.3 brings it live)."""
+    hub = _ProjectsHub()
+    a, b = _share_and_open_on_b(qapp, make_window, tmp_path, hub, "Pressure")
+    _quit(qapp, b, hub)
+    _rename_chart(a, "Pressure NEW")
+    _autosave(a)
+    hub.deliver()
+    b = _start(qapp, make_window, tmp_path / "B", hub)
+    _rename_chart(b, "Mine")
+    hub.snapshot(b)
+    _pump(qapp)
+    assert _shown(b) == ["Mine"]
+
+
+# -- a layout file that cannot be read or imported ------------------------------------
+@pytest.mark.ui
+@pytest.mark.parametrize("case", ["bound", "sibling"])
+def test_a_bad_layout_file_never_stops_a_hub_project_opening(
+        qapp, make_window, tmp_path, case):
+    """A layout file the content check cannot read ("panels": 5 or true — a hand
+    edit, a foreign tool) — the bound one, or any other in the project when an
+    unbound session is bound: the project opens, this bench's session is shown and
+    kept, and the bad file is neither written over nor published."""
+    if case == "bound":
+        base_l = _layout("Base")
+        w, hub, p = _hub_project(qapp, make_window, tmp_path, {"Main": {"panels": 5}})
+        _put_working(p, _layout("Mine"), "Main", _note("Main", base_l, base_l))
+    else:
+        w, hub, p = _hub_project(qapp, make_window, tmp_path,
+                                 {"Bad": {"panels": True}, "Main": _layout("X")})
+        _put_working(p, _layout("Mine"))
+    w._switch_project(PID)
+    assert w._project_mgr.active.id == PID and _shown(w) == ["Mine"]
+    _autosave(w)
+    assert w.statusBar().currentMessage() != "Layout NOT autosaved — see the log"
+    with open(p.working_path, encoding="utf-8") as fh:
+        assert _titles(json.load(fh)["layout"]) == ["Mine"]
+    if case == "bound":
+        assert _bound(w) == "Main" and hub.published[w] == []
+        with open(p.layout_path("Main"), encoding="utf-8") as fh:
+            assert json.load(fh)["layout"] == {"panels": 5}
+    else:
+        assert _bound(w).startswith("Working_layout") and _on_disk(p, "Main") == ["X"]
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("note", [True, False], ids=["both-changed", "no-note"])
+def test_a_shared_layout_that_does_not_import_leaves_the_session(
+        qapp, make_window, tmp_path, note):
+    """The shared version should be shown, but its layout does not import (panels
+    as an object — a newer format): this bench's session stays on screen, kept
+    aside once (not at every reopen), and nothing is written over the shared file
+    or published — before, an empty dashboard went out over it."""
+    w, hub, p = _hub_project(qapp, make_window, tmp_path,
+                             {"Main": {"panels": {"chart-1": {"kind": "chart"}}}})
+    base_l = _layout("Base")
+    _rename_chart(w, "Mine")                       # the session as the app writes it
+    _put_working(p, w.dashboard.export_layout(), "Main",
+                 _note("Main", base_l, base_l) if note else None)
+    with open(p.layout_path("Main"), "rb") as fh:
+        shared = fh.read()
+    w._switch_project(PID)
+    assert _shown(w) == ["Mine"] and _bound(w) == "Main"
+    assert "could not be shown" in w.statusBar().currentMessage()
+    _autosave(w)
+    _reopen(w)
+    assert _shown(w) == ["Mine"]
+    _autosave(w)
+    with open(p.working_path, encoding="utf-8") as fh:
+        assert _titles(json.load(fh)["layout"]) == ["Mine"]
+    with open(p.layout_path("Main"), "rb") as fh:
+        assert fh.read() == shared
+    assert hub.published[w] == [] and len(_kept_aside(p)) == 1
+    # the shared file is tried again at each reopen, but kept aside only once
+    assert len(glob.glob(p.layout_path("Main") + ".restore-failed-*")) == 1
+
+
+@pytest.mark.ui
+def test_a_session_that_cannot_be_kept_aside_stays_on_screen(
+        qapp, make_window, tmp_path, monkeypatch):
+    """The shared version would replace a session nobody else has, and the copy
+    of it cannot be written (a full disk, a permissions problem): the session
+    stays on screen and in working.json, the shared file is left alone, nothing
+    goes out, and the status bar says so."""
+    import builtins
+    w, hub, p = _hub_project(qapp, make_window, tmp_path, {"Main": _layout("Theirs")})
+    _put_working(p, _layout("Mine"), "Main", None)           # a 1.4.1 session
+    real_open = builtins.open
+
+    def no_copies(file, mode="r", *a, **k):
+        if "x" in mode and ".working-" in os.path.basename(str(file)):
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, mode, *a, **k)
+    monkeypatch.setattr(builtins, "open", no_copies)
+    w._switch_project(PID)
+    monkeypatch.setattr(builtins, "open", real_open)
+    assert _shown(w) == ["Mine"] and _kept_aside(p) == []
+    assert "could not be saved aside" in w.statusBar().currentMessage()
+    _autosave(w)
+    with open(p.working_path, encoding="utf-8") as fh:
+        assert _titles(json.load(fh)["layout"]) == ["Mine"]
+    assert _on_disk(p, "Main") == ["Theirs"] and hub.published[w] == []
+
+
+# -- the autosave ------------------------------------------------------------------
+@pytest.mark.ui
+def test_a_working_session_that_cannot_be_written_does_not_hold_back_the_publish(
+        qapp, make_window, tmp_path, monkeypatch):
+    """working.json cannot be written once (an antivirus or sync lock on Windows)
+    right after a rename: the named layout was written, so the rename still goes
+    out — before, the publish was skipped and never made up for."""
+    w, hub, p = _hub_project(qapp, make_window, tmp_path, {"Main": _layout("Theirs")})
+    w._switch_project(PID)
+    _autosave(w)
+    real = type(w)._write_session
+    locked = []
+
+    def flaky(self, path, *, working=False):
+        if working and not locked:
+            locked.append(path)
+            raise PermissionError(13, "locked", path)
+        return real(self, path, working=working)
+    monkeypatch.setattr(type(w), "_write_session", flaky)
+    _rename_chart(w, "Renamed")
+    _autosave(w)
+    assert locked == [p.working_path]
+    _autosave(w)
+    assert hub.titles("Main") == ["Renamed"]
+
+
+@pytest.mark.ui
+def test_a_change_found_at_the_startup_restore_is_published_by_itself(
+        qapp, make_window, tmp_path):
+    """The restart finds a change made here that the shared file never got
+    ("changed here"): the restore itself arms the autosave that publishes it —
+    not some later, unrelated autosave trigger."""
+    base_l = _layout("Base")
+    w, hub, p = _hub_project(qapp, make_window, tmp_path, {"Main": base_l})
+    w._project_mgr.set_active(PID)
+    _quit(qapp, w, hub)
+    _put_working(p, _layout("Mine"), "Main", _note("Main", base_l, base_l))
+    w2 = make_window(app_dir=tmp_path / "A")                 # its restore is queued
+    w2.dashboard.ports_changed.disconnect(w2._schedule_autosave)   # (the import's)
+    assert _pump(qapp, lambda: w2._autosave_on, timeout=5.0)
+    assert _shown(w2) == ["Mine"] and w2._autosave_timer.isActive()
+
+
+@pytest.mark.ui
+def test_a_rename_through_the_local_api_is_saved_and_shared(qapp, make_window, tmp_path):
+    """layout.rename_panel (the local API an assistant uses) renames a chart the
+    way its ⚙ dialog does: the port label follows, and the autosave that saves
+    the name — and shares it, in a hub project — is armed."""
+    from ferrodac.ui.appcontrol import build_control_surface
+    w, hub, p = _hub_project(qapp, make_window, tmp_path, {"Main": _layout("Theirs")})
+    w._switch_project(PID)
+    _autosave(w)
+    real = w._gui_bridge
+    w._gui_bridge = types.SimpleNamespace(post_and_wait=lambda fn, **kw: fn())
+    surface = build_control_surface(w)
+    w._gui_bridge = real
+    pid = next(q.panel_id for q in w.dashboard.panels() if q.kind == "chart")
+    surface.dispatch("layout.rename_panel", {"panel_id": pid, "title": "Chamber pressure"},
+                     scope="control")
+    assert _pump(qapp, w._autosave_timer.isActive, timeout=2.0)
+    _autosave(w)
+    assert hub.titles("Main") == ["Chamber pressure"]
+    port = w.dashboard._sinks.get(pid)
+    assert port is not None and port.name == "Chamber pressure"
+
+
+# -- a deleted layout is not brought back ----------------------------------------------
+def _colleague_record(hub, p, layouts):
+    """A colleague's bench publishes this project with ``layouts`` (name -> the
+    file's text), at the next version; delivered."""
+    rec = dict(hub.record)
+    rec["version"] = rec["version"] + 1
+    rec["layouts"] = dict(layouts)
+    hub.record = rec
+    hub._outbox.append(rec)
+    hub.deliver()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("how", ["here", "colleague", "colleague-renamed"])
+def test_a_deleted_layout_is_not_brought_back(qapp, make_window, tmp_path, monkeypatch,
+                                              how):
+    """The open layout of a hub project is deleted — here, or by a colleague while
+    this bench had it open. It does not come back under another name for
+    everyone: the next layout is shown (at once after a delete here), and a
+    colleague's rename is followed to the renamed layout."""
+    w, hub, p = _hub_project(qapp, make_window, tmp_path,
+                             {"Main": _layout("Theirs"), "Other": _layout("O")})
+    w._switch_project(PID)
+    assert _bound(w) == "Main"
+    _autosave(w)
+    if how == "here":
+        monkeypatch.setattr(w, "_confirm", lambda *a, **k: True)
+        w._navigator_edit("delete_layout", {"path": p.layout_path("Main")})
+        assert _bound(w) == "Other" and _shown(w) == ["O"]      # at once
+        _autosave(w)
+        hub.deliver()
+    else:
+        # the colleague's bench republishes (same files), then deletes or renames Main
+        blobs = {}
+        for n in p.layouts():
+            with open(p.layout_path(n), encoding="utf-8") as fh:
+                blobs[n] = fh.read()
+        _colleague_record(hub, p, blobs)
+        after = {"Other": blobs["Other"]}
+        if how == "colleague-renamed":
+            after["Chamber"] = blobs["Main"]
+        _colleague_record(hub, p, after)
+        assert "Main" not in p.layouts()
+    _reopen(w)
+    _autosave(w)
+    want = ["Chamber", "Other"] if how == "colleague-renamed" else ["Other"]
+    assert sorted(hub.record["layouts"]) == want and sorted(p.layouts()) == want
+    if how == "colleague-renamed":
+        assert _bound(w) == "Chamber" and _shown(w) == ["Theirs"]
+        assert _kept_aside(p) == []
+    else:
+        assert _bound(w) == "Other" and _shown(w) == ["O"]
+
+
+# -- the kept copy -------------------------------------------------------------------
+@pytest.mark.ui
+def test_opening_a_kept_copy_shares_it_and_never_writes_into_it(
+        qapp, make_window, tmp_path):
+    """File ▸ Open Layout on a copy kept aside at a reopen: it is shown and saved
+    as a shared layout of the project (named after this bench); the copy itself
+    is never autosaved into, also after edits."""
+    w, hub, p = _hub_project(qapp, make_window, tmp_path, {"Main": _layout("Theirs")})
+    _put_working(p, _layout("Mine"), "Main", None)           # a 1.4.1 session
+    w._switch_project(PID)
+    [kept] = _kept_aside(p)
+    with open(kept, "rb") as fh:
+        before = fh.read()
+    w._open_layout(kept)
+    name = _bound(w)
+    assert _shown(w) == ["Mine"] and name and name.startswith("Working_layout")
+    assert hub.titles(name) == ["Mine"] and hub.titles("Main") == ["Theirs"]
+    _rename_chart(w, "Mine, edited")
+    _autosave(w)
+    assert hub.titles(name) == ["Mine, edited"]
+    with open(kept, "rb") as fh:
+        assert fh.read() == before
+
+
+# -- binding offline never collides with a colleague's layout ----------------------------
+@pytest.mark.ui
+def test_an_unbound_session_bound_offline_survives_a_colleagues_default(
+        qapp, make_window, tmp_path):
+    """Bench C starts with a 1.4.1 unbound session of a project whose cache has no
+    layouts; meanwhile bench B published its own "Default". C binds its session
+    before the hub connects — under C's own name, so B's record replaces nothing
+    of C's: no 'replaced changes made here offline' notice, C keeps its dashboard
+    across a reopen, and the hub ends up with both layouts."""
+    w, hub, p = _hub_project(qapp, make_window, tmp_path, {})
+    w._project_mgr.set_active(PID)
+    _quit(qapp, w, hub)
+    _put_working(p, _layout("C's work"))                     # 1.4.1: unbound
+    rec = dict(hub.record)
+    rec["version"] = 2
+    rec["layouts"] = {"Default": json.dumps({"version": 1, "devices": [], "dock": {},
+                                             "layout": _layout("B's chart")})}
+    hub.record = rec
+    c = _start(qapp, make_window, tmp_path / "A", hub)
+    c._shared_id = PID
+    name = _bound(c)
+    assert name and name.startswith("Working_layout") and _shown(c) == ["C's work"]
+    notices = []
+    c.hub.notice.connect(notices.append)
+    hub.snapshot(c)
+    _pump(qapp, timeout=1.0)
+    hub.deliver()
+    assert notices == [] and _shown(c) == ["C's work"]
+    _reopen(c)
+    assert _shown(c) == ["C's work"] and _bound(c) == name
+    assert sorted(hub.record["layouts"]) == sorted(["Default", name])
+    assert hub.titles("Default") == ["B's chart"]

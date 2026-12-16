@@ -38,6 +38,19 @@ BASE_KEY = "shared_layout_base"
 _SIG = re.compile(r"[0-9a-f]{64}")
 
 
+def safe_canonical(layout) -> "str | None":
+    """``canonical_layout`` that never raises: None for a layout it cannot read —
+    ``"panels": 5`` or ``true`` (a hand edit, a foreign tool's file), nesting too
+    deep — as for one that is not a dict. Every key the reopen and the binding
+    compare goes through it: one bad layout file in a project must not stop the
+    project from opening (the shared ``canonical_layout`` raises TypeError there;
+    it is the hub's and stays as it is)."""
+    try:
+        return canonical_layout(layout)
+    except (TypeError, ValueError, AttributeError, RecursionError):
+        return None
+
+
 def signature(canonical: "str | None") -> "str | None":
     """The SHA-256 (hex) of a ``canonical_layout`` string; None for None."""
     if not isinstance(canonical, str):
@@ -89,9 +102,13 @@ class Reopen:
 def reopen_choice(working, shared, base) -> Reopen:
     """Which layout a reopen shows, from the working session's layout
     (``working``), the bound shared file's (``shared``) and the session's note
-    (``base``, ``read_base``):
+    (``base``, ``read_base``). Never raises (``safe_canonical``):
 
-    - the shared file unreadable, or both the same → the session ("same");
+    - the shared file unreadable → the session ("shared unreadable"; the caller
+      leaves that file alone);
+    - both the same → the session ("same");
+    - the session's layout unreadable → the shared one, and the session is kept
+      aside first ("working unreadable");
     - no note (a session older than 1.4.2): 1.4.1 wrote the session and the
       bound file together, so a difference is a colleague's layout that arrived
       after (or a git pull) → the shared one; a copy of the session is kept, as
@@ -102,10 +119,14 @@ def reopen_choice(working, shared, base) -> Reopen:
     - changed elsewhere and not here → the shared one ("changed elsewhere");
     - changed on both sides → the shared one (the newer publish, as the hub's
       record order has it), and the session is kept aside ("both changed")."""
-    s = canonical_layout(shared)
-    w = canonical_layout(working)
-    if s is None or w == s:
+    s = safe_canonical(shared)
+    w = safe_canonical(working)
+    if s is None:
+        return Reopen("working", why="shared unreadable")
+    if w == s:
         return Reopen("working", why="same")
+    if w is None:
+        return Reopen("shared", keep_aside=True, why="working unreadable")
     if base is None:
         return Reopen("shared", keep_aside=True, why="no base")
     shared_sig, here_sig = base
