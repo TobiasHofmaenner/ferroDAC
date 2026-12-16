@@ -1319,14 +1319,17 @@ class ChartFeed:
         left a zoom into an old stretch of a long grow window magnifying the route-time
         envelope: minutes per point (2026-12-02).
 
-        A gesture re-arms a failed detail's retries (a new view, a new spec) — not
-        while its retry is due: that retry reads the wanted view, this one, when it is
-        due (one retry read in flight per feed). On a hung hub every gesture re-armed
-        every failed curve, one read worker each for the RPC deadline, all the time:
-        the other UI reads (the Timeline, value displays, local charts) waited 15-28 s
-        instead of 5-12 s. A curve whose BASE retries ran out ("failed to load") gets
-        one more base attempt from the window, its count kept (see refresh()): without
-        it the label outlived a hub that answers again until the next navigation."""
+        A gesture re-arms a failed detail's retries once they ran out (a new view, a
+        new spec). While its retry is due it asks nothing: that retry reads the wanted
+        view, this one, when it is due (one retry read in flight per feed); while a
+        read of it is in flight the view waits as the slot's next, its count kept. On
+        a hung hub every gesture re-armed every failed curve, one read worker each for
+        the RPC deadline, all the time: the other UI reads (the Timeline, value
+        displays, local charts) waited 15-28 s instead of 5-12 s, and a curve never
+        reached "failed to load" while the user kept gesturing. A curve whose BASE
+        retries ran out ("failed to load") gets one more base attempt from the window,
+        its count kept (see refresh()): without it the label outlived a hub that
+        answers again until the next navigation."""
         tc, reads, resolver = self._tc(), self._reads(), self._resolver()
         if tc is None or reads is None or resolver is None:
             return
@@ -1361,7 +1364,8 @@ class ChartFeed:
             for key in keys:
                 tag = (id(p), key, _DETAIL)
                 if ask and tag not in self._retry_due:       # due: the retry reads it
-                    self._fails.pop(tag, None)               # a gesture re-arms
+                    if self._terminal(tag):
+                        self._fails.pop(tag, None)           # a gesture re-arms
                     self._query_zoom_curve(p, key, a, b, mp, owned=not live)
                 base = (id(p), key, _BASE)
                 if leading and self._terminal(base) and self._idle(base):

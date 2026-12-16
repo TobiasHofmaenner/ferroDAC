@@ -1888,6 +1888,33 @@ def test_a_gesture_leaves_a_failed_detail_to_its_due_retry(qapp):
 
 
 @pytest.mark.ui
+def test_gestures_on_a_hung_hub_do_not_restart_a_failed_detail_s_retries(qapp):
+    """Merge-gate nit (soak): a gesture while a failed detail's retry read was in
+    flight re-armed its chain (the count back to 0), so on a hung hub a user who kept
+    panning never saw "failed to load". Mid-chain the gesture's view waits as the
+    slot's next, its count kept; the chain runs out, then a gesture re-arms it."""
+    later = _Later()
+    st, tc, panel, reads, resolver, cf = _flicker_rig(later=later)
+    cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
+    reads.errors[-1](RuntimeError("hub timeout"))       # the read fails: retry due
+    for i in range(3):
+        later.fire()                                    # the retry read is sent...
+        n = len(reads.pending)
+        cf.on_chart_zoom(panel, BASE + 91 + i, BASE + 101 + i)   # ...a gesture meanwhile
+        assert len(reads.pending) == n                  # waits as the slot's next
+        reads.errors[-1](RuntimeError("hub timeout"))   # the retry read fails: the
+        assert len(reads.pending) == n + 1              #   gesture's view is sent
+        assert reads.pending[-1][1:3] == (BASE + 81 + i, BASE + 111 + i)
+        reads.errors[-1](RuntimeError("hub timeout"))   # and fails as well
+    assert panel.load_state("dev/a") == "failed" and later.due == []
+    n = len(reads.pending)
+    cf.on_chart_zoom(panel, BASE + 95, BASE + 105)      # retries ran out: a gesture
+    assert len(reads.pending) == n + 1                  #   re-arms it
+    _deliver_all(reads, resolver, since=n)
+    assert panel.load_state("dev/a") is None
+
+
+@pytest.mark.ui
 def test_a_throttle_tick_gives_a_failed_base_no_extra_attempt(qapp):
     """Review of the fix: a "failed to load" base got one more attempt on every 150 ms
     throttle tick of a drag (each, on a hung hub, holding a read worker for the RPC

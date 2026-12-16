@@ -2762,11 +2762,13 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   a hung hub). A slot so marked gets one more attempt per prefetch fill (the base
   also on a gesture's first step, never on its 150 ms throttle ticks), its count
   kept: a success clears the label, a failure keeps it without a new retry chain.
-  A gesture re-arms a failed detail, but not while its retry is due: the retry
-  reads the wanted view, the gesture's (on a hung hub every gesture re-armed every
-  failed curve, each holding a read worker for the deadline, and the other UI reads
-  waited 15-28 s). The charts' gap provider asks one coverage refresh per key at a
-  time for the same reason.
+  A gesture re-arms a failed detail only once its retries ran out: while its retry
+  is due, the retry reads the wanted view (the gesture's); while a read of it is in
+  flight, the view waits as the slot's next, its count kept (on a hung hub every
+  gesture re-armed every failed curve, each holding a read worker for the deadline:
+  the other UI reads waited 15-28 s, and a user who kept panning never saw "failed
+  to load"). The charts' gap provider asks one coverage refresh per key at a time
+  for the same reason.
   The coverage half applies only to a series no LOCAL base tier
   (RAM, the local store) holds — a locally recorded series is partitioned as
   `query()` does, so an acquisition PC with its hub down shows no failure — and a
