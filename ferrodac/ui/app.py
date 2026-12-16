@@ -5084,6 +5084,7 @@ class MainWindow(QMainWindow):
         if not working:                            # a layout file: what it now holds
             self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
             self._layout_wrote = True
+            self._note_layout_file(path, data)     # …and the blobs this bench wrote
 
     def _session_data(self) -> dict:
         """The current session as ``_write_session`` writes it (devices, layout,
@@ -5103,38 +5104,78 @@ class MainWindow(QMainWindow):
     # -- this bench's arrangement (DESIGN §8.5.3, §8.5.4) ----------------------
     def _arrangement_store(self) -> "arr.ArrangementStore | None":
         """The active project's per-machine arrangement store (loaded once per
-        project): ``<app data dir>/arrangements/<project id>.json``."""
+        project): ``<app data dir>/arrangements/<project id>.json``. It follows the
+        project to another folder under the same id (Share project's ☁ copy), and a
+        store that could not be read (a lock) is read again until it can be."""
         p = self._project_mgr.active if getattr(self, "_project_mgr", None) else None
         if p is None:
             return None
         store = self._arr_store
-        if store is None or getattr(store, "project_id", None) != p.id:
+        if (store is None or getattr(store, "project_id", None) != p.id
+                or store.read_failed):
             store = arr.ArrangementStore.load(
                 arr.ArrangementStore.path_for(self._app_dir(), p.id))
             store.project_id = p.id
             store.working_path = p.working_path
             self._arr_store = store
+        elif self._norm_dir(store.working_path) != self._norm_dir(p.working_path):
+            store.working_path = p.working_path  # the same project, moved (☁ copy)
         return store
+
+    def _save_arrangement_store(self, store) -> None:
+        """Write the store when it changed. It is secondary to the session it
+        describes, so a failure (a lock by an antivirus or backup tool) is logged,
+        rate-limited, and never fails the save of working.json or a layout: the
+        store stays dirty and the next write tries again."""
+        try:
+            store.save()
+        except OSError:
+            report(logging.getLogger("ferrodac"), "arrangement store save",
+                   key=store.path)
 
     def _note_arrangement(self, path: str, data: dict) -> None:
         """``path`` (a project's working.json) now holds ``data``: record the
         intended arrangement on screen as this bench's ``local`` of the open layout,
         with the SHA-256 of the blob written beside it (``working_sig``), and save the
-        store. Raises what the write raises (OSError)."""
+        store. Never raises: working.json is written by now (see
+        _save_arrangement_store)."""
         if not self._arranger.ready:
             return
-        store = self._arrangement_store()
-        if store is None or self._norm_dir(store.working_path) != self._norm_dir(path):
-            store = self._arr_store                # the project being left (a switch)
+        try:
+            store = self._arrangement_store()
             if store is None or self._norm_dir(store.working_path) != self._norm_dir(path):
+                store = self._arr_store            # the project being left (a switch)
+                if (store is None
+                        or self._norm_dir(store.working_path) != self._norm_dir(path)):
+                    return
+            key = self._active_layout_stem()
+            tree = self._arranger.tree()
+            kinds = self._arranger.kinds()
+            store.set_local(key, tree, {pid: kinds[pid] for pid in arr.tree_leaves(tree)
+                                        if pid in kinds})
+            dock = data.get("dock")
+            store.note_working(key, arr.blob_signature(
+                dock.get("workspace") if isinstance(dock, dict) else None))
+        except Exception:                          # noqa: BLE001 — reported; secondary
+            report(logging.getLogger("ferrodac"), "arrangement record", key=path)
+            return
+        self._save_arrangement_store(store)
+
+    def _note_layout_file(self, path: str, data: dict) -> None:
+        """This bench just wrote the layout file ``path`` with ``data``: when it is a
+        layout of the active project, its record remembers the file's blobs
+        (``file_sig``), so File ▸ Open tells this bench's own file from one written
+        since by someone else. Never raises."""
+        try:
+            stem = self._layout_stem_of(path)
+            store = self._arrangement_store() if stem is not None else None
+            if store is None or stem is None:
                 return
-        key = self._active_layout_stem()
-        tree = self._arranger.tree()
-        kinds = self._arranger.kinds()
-        store.set_local(key, tree, {pid: kinds[pid] for pid in arr.tree_leaves(tree)
-                                    if pid in kinds})
-        store.note_working(key, arr.blob_signature((data.get("dock") or {}).get("workspace")))
-        store.save()
+            store.note_file(stem, arr.file_signature(data))
+        except Exception:                          # noqa: BLE001 — reported; secondary
+            report(logging.getLogger("ferrodac"), "arrangement record", key=path)
+            return
+        self._save_arrangement_store(store)
 
     def _layout_stem_of(self, path) -> "str | None":
         """The stem of ``path`` when it is a layout in the active project's layouts/
@@ -5149,75 +5190,143 @@ class MainWindow(QMainWindow):
     def _arrangement_for_open(self, data: dict, path: str,
                               layout_from: "str | None") -> "dict | None":
         """The arrangement an open of the session ``data`` (read from ``path``; its
-        layout from ``layout_from``) shows, once its layout is imported: this bench's
-        own record when it still fits the panels — for this machine's working
-        session, the record written with the blob it holds (an older version that
-        rearranged it since wins, ``working_sig``); for a layout, that layout's —
-        else the arrangement the file's blobs hold (decoded; a file written before
-        1.4.3), else an empty tree (place extras). None when a blob cannot be
-        decoded: the caller restores it the 1.4.2 way and captures the result."""
+        layout from ``layout_from``) shows, once its layout is imported:
+
+        - this machine's working session: the record written with the blob it
+          holds, when it still fits the panels (``working_sig``). When the blob is
+          another (an older version wrote working.json since: a rollback), the
+          arrangement it holds is shown, and the records the next write replaces are
+          kept as ``before`` ("older version");
+        - a layout of the project's layouts/ folder (File ▸ Open): this bench's
+          record of it while the file still holds the blobs this bench last wrote
+          or loaded there (``file_sig``) and the record fits the panels; a file
+          written since by someone else shows its own arrangement, as 1.4.2 did, and
+          this bench's is kept as ``before`` ("file changed");
+        - else the arrangement the file's blobs hold (decoded; a file written before
+          1.4.3), else an empty tree (place extras).
+
+        None when a blob cannot be decoded, or anything unexpected happens (logged):
+        the caller restores the blob the 1.4.2 way and captures the result. Never
+        raises."""
+        name = os.path.basename(layout_from or path)
+        try:
+            return self._arrangement_for_open_inner(data, path, layout_from)
+        except arr.BlobError as exc:
+            logging.getLogger("ferrodac").warning(
+                "the panel arrangement of %s could not be read (%s); restoring it as "
+                "saved", name, exc)
+        except Exception:                          # noqa: BLE001 — reported; as saved
+            report(logging.getLogger("ferrodac"), "panel arrangement of an open",
+                   key=name)
+        return None
+
+    def _arrangement_for_open_inner(self, data: dict, path: str,
+                                    layout_from: "str | None") -> "dict | None":
         p = self._project_mgr.active
         store = self._arrangement_store()
         rows = self._arranger.panel_rows()
         rec, kinds = None, {}
+        replaced: set = set()                      # records the open does not show
+        why, stem, fsig = "", None, ""
         if store is not None and p is not None:
             if self._norm_dir(path) == self._norm_dir(p.working_path):
-                blob = (data.get("dock") or {}).get("workspace")
+                dock = data.get("dock")
+                blob = dock.get("workspace") if isinstance(dock, dict) else None
                 if store.working_sig and store.working_sig == arr.blob_signature(blob):
                     rec, kinds = store.local(store.working_key), store.kinds(store.working_key)
+                else:
+                    linked = self._linked_layout(p, data)
+                    replaced = {store.working_key,
+                                os.path.splitext(os.path.basename(linked))[0]
+                                if linked else arr.UNBOUND}
+                    why = "older version"
             else:
                 stem = self._layout_stem_of(layout_from or path)
                 if stem is not None:
-                    rec, kinds = store.local(stem), store.kinds(stem)
+                    fsig = arr.file_signature(data)
+                    if store.file_sig(stem) == fsig:
+                        rec, kinds = store.local(stem), store.kinds(stem)
+                    else:
+                        replaced, why = {stem}, "file changed"
         if rec is not None and arr.fits(rec, kinds, rows):
             return rec
         try:
             tree, floating = arr.tree_from_session(data)
-        except arr.BlobError as exc:
-            logging.getLogger("ferrodac").warning(
-                "the panel arrangement of %s could not be read (%s); restoring it as "
-                "saved", os.path.basename(layout_from or path), exc)
-            return None
+        except arr.BlobError:
+            if store is not None:                  # 1.4.2's restore shows the file's
+                for key in replaced:
+                    store.keep_before(key, why)
+            raise
+        if store is not None:
+            shown = arr.fit(tree, rows)
+            for key in replaced:
+                mine = store.local(key)
+                if mine is not None and arr.diff(mine, shown):
+                    store.keep_before(key, why)
+            if stem is not None:                   # the layout's record is the file's
+                kinds_now = arr.kinds_of(rows)     # now, with the blobs it came from
+                store.set_local(stem, shown, {pid: kinds_now[pid]
+                                              for pid in arr.tree_leaves(shown)
+                                              if pid in kinds_now})
+                store.note_file(stem, fsig)
         if floating:                               # saved floating: docked again
             titles = {pp.panel_id: pp.title for pp in self.dashboard.panels()}
             note_redocked([titles.get(pid, pid) for pid in floating], "on restore")
         return tree
 
-    def _arrange_open(self, tree: "dict | None", held: list) -> None:
+    def _arrange_open(self, tree: "dict | None", held: list) -> list:
         """Show the arrangement of an open, in its first synchronous pass (before
         the window paints): ``tree``, fitted to the panels; or, when the blob could
         not be decoded (None), what 1.4.2's restore of it gave — the group blobs
-        applied once the outer arrangement has its size (bug a), then captured."""
-        if tree is not None:
-            self._arranger.apply(tree)
-            self._arranger.first_pass()
-            return
-        for lay in (self.layout(), self.workspace.layout()):
-            if lay is not None:
-                lay.activate()
-        self.dashboard.apply_group_states(held)
-        self._arranger.adopt()
+        applied once the outer arrangement has its size (bug a), then captured.
+        Returns the restore problems (a group blob that did not restore). Never
+        raises."""
+        try:
+            if tree is not None:
+                self._arranger.apply(tree)
+                self._arranger.first_pass()
+                return []
+            for lay in (self.layout(), self.workspace.layout()):
+                if lay is not None:
+                    lay.activate()
+            problems = self.dashboard.apply_group_states(held)
+            self._arranger.adopt()
+            return problems
+        except Exception as exc:                   # noqa: BLE001 — reported + returned
+            report(logging.getLogger("ferrodac"), "panel arrangement")
+            return [f"panel arrangement could not be applied: {exc}"]
 
-    def _arrange_fresh(self, path, layout: "dict | None" = None) -> None:
+    def _arrange_fresh(self, path, layout: "dict | None" = None) -> list:
         """A layout's panels imported without a session (a fresh open): this bench's
         arrangement of it when it has one that fits, else every panel side by side
         (place extras) with each group box's inner arrangement decoded from the
         layout (bug a: no longer applied at 100x30), applied before the window
-        paints. 14b adds the file's own workspace arrangement (§8.5.4 rule 3)."""
-        self.dashboard.take_pending_group_states()      # the tree holds the groups
-        stem = self._layout_stem_of(path)
-        store = self._arrangement_store()
-        tree = store.local(stem) if (store is not None and stem is not None) else None
-        if tree is not None and not arr.fits(tree, store.kinds(stem) if store else {},
-                                             self._arranger.panel_rows()):
+        paints. A group blob the decoder cannot read is restored the 1.4.2 way at
+        the group's final size, and the result captured. 14b adds the file's own
+        workspace arrangement (§8.5.4 rule 3). Returns the restore problems; never
+        raises."""
+        held = self.dashboard.take_pending_group_states()
+        try:
+            stem = self._layout_stem_of(path)
+            store = self._arrangement_store()
+            tree = store.local(stem) if (store is not None and stem is not None) else None
+            if tree is not None and not arr.fits(tree, store.kinds(stem) if store else {},
+                                                 self._arranger.panel_rows()):
+                tree = None
+            if tree is None and layout:
+                try:
+                    tree, _floating = arr.tree_from_session({"layout": layout})
+                except arr.BlobError as exc:
+                    logging.getLogger("ferrodac").warning(
+                        "a group box's arrangement in %s could not be read (%s); "
+                        "restoring it as saved", os.path.basename(path or "the layout"),
+                        exc)
+                    return self._arrange_open(None, held)
+        except Exception:                          # noqa: BLE001 — reported; side by side
+            report(logging.getLogger("ferrodac"), "panel arrangement of a fresh open",
+                   key=os.path.basename(path or ""))
             tree = None
-        if tree is None and layout:
-            try:
-                tree, _floating = arr.tree_from_session({"layout": layout})
-            except arr.BlobError:
-                tree = None                              # side by side in the group too
-        self._arranger.apply(tree)
-        self._arranger.first_pass()
+        return self._arrange_open(tree or arr.empty_tree(), [])
 
     def _schedule_arrangement_save(self) -> None:
         if getattr(self, "_autosave_on", False):
@@ -5332,7 +5441,7 @@ class MainWindow(QMainWindow):
                 # contained and reported exactly like open_session: never raises (a failed
                 # import quarantines the file first)
                 got = self._import_layout_contained(layout, path)
-                self._arrange_fresh(path, layout)
+                got += self._arrange_fresh(path, layout)
                 self._report_restore_problems(path, got)
             else:
                 got = self._open_session_data({**session, "layout": layout}, wpath,
@@ -5363,7 +5472,7 @@ class MainWindow(QMainWindow):
         if not self.dashboard.panels():
             self.dashboard.add_panel("chart")      # a default chart to start from
         if session is None:
-            self._arrange_fresh(None)
+            problems += self._arrange_fresh(None)
         path = p.layout_path("Default")
         try:
             self._write_session(path)              # persist it as the project's first layout
@@ -6081,7 +6190,7 @@ class MainWindow(QMainWindow):
             except Exception as exc:                # noqa: BLE001
                 log.error("window arrangement could not be restored", exc_info=True)
                 problems.append(f"window arrangement could not be restored: {exc}")
-            self._arrange_open(tree, held)
+            problems += self._arrange_open(tree, held)
         self._remember(path)
         if problems:
             self._report_restore_problems(src, problems)

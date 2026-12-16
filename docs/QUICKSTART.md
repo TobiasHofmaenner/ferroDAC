@@ -79,11 +79,19 @@ computer saves it within a couple of seconds, so a crash no longer loses it. Aft
 a restart, or in a bigger or smaller window, every panel takes the same share of
 the space as before, and the first picture you see is already right. A window too
 small for a panel's minimum size squeezes that panel for now; your proportions come
-back once there is room again. Only your own drags, tab clicks and Edit layout
-moves change the arrangement, never a resize or full screen. A Player/Log strip you
-dragged taller stays that tall. This computer keeps its arrangements in the
-`arrangements` folder of your data folder (`Documents/ferroDAC`), outside every
-project, so no project history sees them.
+back once there is room again. Only your own drags, tab clicks (or the mouse wheel
+over the tabs) and Edit layout moves change the proportions, never a resize or full
+screen. A panel you add goes to the right of the top row (in a group box, the
+group's top row) and takes at most a quarter of its width; the others shrink to
+make room. A panel you remove leaves its
+space to its neighbours. A Player/Log strip you dragged taller stays that tall.
+
+**File ▸ Open Layout** shows this computer's own arrangement of that layout while
+the file is as this computer last saved or opened it. When someone else saved it
+since (a colleague, an older ferroDAC, a copy from a shared folder), it shows the
+arrangement in the file, as before, and this computer keeps its own as well. This
+computer keeps its arrangements in the `arrangements` folder of your data folder
+(`Documents/ferroDAC`), outside every project, so no project history sees them.
 
 **Zooming a chart.** The mouse wheel over a chart zooms its time axis around the
 cursor, and dragging the plot moves along the time axis; the Y axis keeps fitting

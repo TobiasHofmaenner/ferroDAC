@@ -651,7 +651,7 @@ def fronts(tree: Tree) -> dict[str, str]:
 def with_fronts(tree: Tree, front: "dict | None") -> Tree:
     """``tree`` with the remembered front tab of each stack (keyed by the stack's
     first panel, as ``fronts`` gives) where it still names a tab of that stack."""
-    if not front:
+    if not front or not isinstance(front, dict):
         return tree
     out = copy.deepcopy(tree)
 
@@ -870,30 +870,60 @@ def decode_state(b64: str) -> tuple[dict, list[str]]:
     return {"areas": areas}, floating
 
 
-def tree_from_session(data: dict) -> tuple[Tree, list[str]]:
-    """The arrangement a session or layout file written before 1.4.3 holds: its
-    ``dock.workspace`` blob and each group panel's ``state.dock``, as a tree (not yet
-    fitted: a 1.4.2 blob keeps a placeholder for every panel ever removed from its
-    area, which ``fit`` prunes). Also the ids of docks saved floating. Raises
-    BlobError when a blob cannot be decoded."""
-    tree = empty_tree()
-    floating: list[str] = []
-    blob = (data.get("dock") or {}).get("workspace") if isinstance(data, dict) else None
-    if blob:
-        scope, fl = decode_state(blob)
-        tree["areas"] = scope["areas"]
-        floating += fl
-    layout = data.get("layout") if isinstance(data, dict) else None
-    for p in (layout or {}).get("panels") or []:
+def _session_blobs(data: Any) -> tuple["str | None", dict]:
+    """The arrangement blobs a session or layout file holds: its ``dock.workspace``
+    and ``{group id: state.dock}`` of each group panel. Anything of another type
+    than the app writes (a hand edit, a foreign tool: ``"dock": "x"``,
+    ``"layout": {"panels": 5}``) counts as no blob; never raises."""
+    if not isinstance(data, dict):
+        return None, {}
+    dock = data.get("dock")
+    blob = dock.get("workspace") if isinstance(dock, dict) else None
+    groups: dict = {}
+    layout = data.get("layout")
+    panels = layout.get("panels") if isinstance(layout, dict) else None
+    for p in panels if isinstance(panels, list) else ():
         if not isinstance(p, dict) or p.get("kind") != "group":
             continue
         st = p.get("state")
         gblob = st.get("dock") if isinstance(st, dict) else None
         if gblob and isinstance(p.get("id"), str):
-            scope, fl = decode_state(gblob)
-            tree["groups"][p["id"]] = scope
-            floating += fl
+            groups[p["id"]] = gblob
+    return (blob or None), groups
+
+
+def tree_from_session(data: Any) -> tuple[Tree, list[str]]:
+    """The arrangement a session or layout file written before 1.4.3 holds: its
+    ``dock.workspace`` blob and each group panel's ``state.dock``, as a tree (not yet
+    fitted: a 1.4.2 blob keeps a placeholder for every panel ever removed from its
+    area, which ``fit`` prunes). Also the ids of docks saved floating. A value of
+    the wrong type counts as no blob (``_session_blobs``). Raises BlobError when a
+    blob cannot be decoded."""
+    tree = empty_tree()
+    floating: list[str] = []
+    blob, groups = _session_blobs(data)
+    if blob:
+        scope, fl = decode_state(blob)
+        tree["areas"] = scope["areas"]
+        floating += fl
+    for gid, gblob in groups.items():
+        scope, fl = decode_state(gblob)
+        tree["groups"][gid] = scope
+        floating += fl
     return tree, floating
+
+
+def file_signature(data: Any) -> str:
+    """SHA-256 of the arrangement blobs of a layout file (``dock.workspace`` and each
+    group's ``state.dock``, as written): what tells a file this bench last wrote or
+    loaded from one written since by someone else (another bench, 1.4.2, a copy).
+    Device lists, the window and the layout's content are not part of it."""
+    blob, groups = _session_blobs(data)
+    raw = json.dumps({"workspace": blob if isinstance(blob, str) else repr(blob),
+                      "groups": {g: b if isinstance(b, str) else repr(b)
+                                 for g, b in groups.items()}},
+                     sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def blob_signature(blob: "str | None") -> "str | None":
@@ -916,7 +946,9 @@ class ArrangementStore:
     so no git sees it and no older version writes it.
 
     ``{"format": 1, "working_sig": ..., "working_key": ...,
-       "layouts": {"<layout stem>": {"local": tree, "kinds": {...}, "front": {...}}},
+       "layouts": {"<layout stem>": {"local": tree, "kinds": {...}, "front": {...},
+                                     "file_sig": ..., "before": {"tree": tree,
+                                                                 "why": ...}}},
        "unbound": {"local": tree, "kinds": {...}}}``
 
     ``local`` is this bench's own arrangement of the layout. ``working_sig`` is the
@@ -924,10 +956,15 @@ class ArrangementStore:
     ``working.json`` together with the record ``working_key`` (a layout stem, or
     None for ``unbound``): a restore uses that record only while the blob still is
     the one written with it, so an older version's rearrangement (a rollback) wins.
-    Unknown keys, in the file and in each record, are kept. A store of a later
+    ``file_sig`` is the ``file_signature`` of the layout file as this bench last
+    wrote or loaded it: File ▸ Open uses ``local`` only while the file still holds
+    those blobs. ``before`` keeps a ``local`` that such a newer arrangement replaced
+    (``why``: "older version", "file changed"), so nothing is lost; 14c offers it
+    back. Unknown keys, in the file and in each record, are kept. A store of a later
     format is read as empty and never written; one that is not JSON is kept aside as
     ``<id>.json.corrupt-<UTC time>`` and started afresh; one that cannot be read (a
-    lock) is not written during this open."""
+    lock) is not written while it cannot be (``read_failed``: the app loads it
+    again at its next write)."""
 
     def __init__(self, path: str, data: "dict | None" = None, *, writable: bool = True):
         self.path = path
@@ -936,6 +973,7 @@ class ArrangementStore:
         if not isinstance(self.data.get("layouts"), dict):
             self.data["layouts"] = {}
         self.writable = writable
+        self.read_failed = False                 # could not be read (a lock): load again
         self.dirty = False
         self.project_id: "str | None" = None     # set by the app: whose store it is,
         self.working_path = ""                   # and that project's working.json
@@ -954,8 +992,10 @@ class ArrangementStore:
             return cls(path)
         except OSError as exc:
             log.warning("arrangement store %s could not be read (%s); it is left "
-                        "alone during this open", path, exc)
-            return cls(path, writable=False)
+                        "alone until it can be", path, exc)
+            store = cls(path, writable=False)
+            store.read_failed = True
+            return store
         try:
             data = json.loads(raw.decode("utf-8"))
             if not isinstance(data, dict):
@@ -1019,6 +1059,39 @@ class ArrangementStore:
         rec = self._rec(key)
         kinds = rec.get("kinds") if rec else None
         return dict(kinds) if isinstance(kinds, dict) else {}
+
+    def before(self, key: "str | None") -> "dict | None":
+        """``{"tree": ..., "why": ...}`` a newer arrangement replaced, or None."""
+        rec = self._rec(key)
+        b = rec.get("before") if rec else None
+        return b if isinstance(b, dict) and valid(b.get("tree")) else None
+
+    def keep_before(self, key: "str | None", why: str) -> bool:
+        """``local`` is about to be replaced by an arrangement this bench did not make
+        (``why``): keep it as ``before`` (the previous ``before`` gives way). True
+        when there was one to keep."""
+        tree = self.local(key)
+        if tree is None:
+            return False
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        rec["before"] = {"tree": canonical(tree), "why": why}
+        self.dirty = True
+        return True
+
+    def file_sig(self, key: "str | None") -> "str | None":
+        rec = self._rec(key)
+        sig = rec.get("file_sig") if rec else None
+        return sig if isinstance(sig, str) else None
+
+    def note_file(self, key: "str | None", sig: str) -> None:
+        """The layout file of ``key`` holds the blobs of ``file_signature`` ``sig``,
+        as this bench wrote or loaded it."""
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        if rec.get("file_sig") != sig:
+            rec["file_sig"] = sig
+            self.dirty = True
 
     def set_local(self, key: "str | None", tree: Tree, kinds: dict) -> None:
         rec = self._rec(key, create=True)

@@ -643,7 +643,10 @@ def test_an_older_version_rearranging_working_json_wins_over_the_record(
         qapp, make_window, tmp_path):
     """Rolled back to 1.4.2 and upgraded again: the blob in working.json is no longer
     the one written with the record (working_sig), so the arrangement 1.4.2 left is
-    shown, not the older record."""
+    shown, not the older record. The record is not lost: it is kept as ``before``
+    ("older version") through the next save and the next restart — 1.4.2 rewrites
+    the blob at every start (its restore drifts the splits and evens a group's),
+    so even a start with no change of the user's counts as one."""
     app_dir = tmp_path / "app"
     w = _start(qapp, make_window, (780, 740), app_dir, side=False)
     ids, intent = _build(qapp, w)
@@ -665,6 +668,13 @@ def test_an_older_version_rearranging_working_json_wins_over_the_record(
     w2.close()
     rec = json.loads((app_dir / "arrangements" / f"{p.id}.json").read_text("utf-8"))
     assert abs(rec["unbound"]["local"]["areas"]["top"]["node"]["sizes"][0] - 0.6) < 0.01
+    assert rec["unbound"]["before"]["why"] == "older version"
+    assert A.diff(intent, rec["unbound"]["before"]["tree"]) == []
+    w3 = _restart(qapp, make_window, app_dir)          # the record matches again
+    assert abs(w3._arranger.tree()["areas"]["top"]["node"]["sizes"][0] - 0.6) < 0.01
+    w3.close()
+    kept = A.ArrangementStore.load(str(app_dir / "arrangements" / f"{p.id}.json"))
+    assert A.diff(intent, kept.before(A.UNBOUND)["tree"]) == []
 
 
 def test_a_damaged_store_is_kept_aside_and_the_session_still_restores(
@@ -772,3 +782,334 @@ def test_the_decoder_equals_qts_own_restore_of_each_golden_blob(qapp, name):
             assert A.diff({"areas": scope["areas"]}, measured, 0.05) == [], (name, sid)
     finally:
         area.close()
+
+
+# -- a hand-edited file never stops an open ------------------------------------------
+
+def _hand_edit(path, edit):
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    edit(data)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+
+
+@pytest.mark.parametrize("dock", ["oops", [1, 2], 5])
+def test_a_session_whose_dock_is_not_an_object_opens_with_a_problem(
+        qapp, make_window, tmp_path, dock):
+    """open_session never raises: a file whose "dock" is not an object (a hand edit,
+    a foreign tool) opens its panels and reports that the window arrangement could
+    not be restored, as 1.4.2 did."""
+    w = _start(qapp, make_window, (780, 740), side=False)
+    ids, _intent = _build(qapp, w)
+    path = str(tmp_path / "hand-edited.json")
+    w._write_session(path)
+    _hand_edit(path, lambda d: d.__setitem__("dock", dock))
+    problems = w.open_session(path)
+    assert any("arrangement" in p for p in problems), problems
+    assert set(ids.values()) <= {p.panel_id for p in w.dashboard.panels()}
+
+
+def test_a_layout_whose_panels_are_not_a_list_opens_with_a_problem(
+        qapp, make_window, tmp_path):
+    w = _start(qapp, make_window, (780, 740), side=False)
+    _build(qapp, w)
+    path = str(tmp_path / "hand-edited.json")
+    w._write_session(path)
+    _hand_edit(path, lambda d: d.__setitem__("layout", {"panels": 5}))
+    problems = w.open_session(path)
+    assert problems and any("import" in p for p in problems), problems
+
+
+def test_switching_to_a_project_whose_only_layout_is_hand_edited_completes(
+        qapp, make_window, tmp_path):
+    """A local project whose one layout has "panels": 5: the switch finishes (the
+    layout's problem is reported), it is not left half done."""
+    w = _start(qapp, make_window, (780, 740), side=False)
+    _build(qapp, w)
+    other = w._project_mgr.track(str(tmp_path / "Other"), "Other")
+    path = other.layout_path("Bench")
+    w._write_session(path)
+    _hand_edit(path, lambda d: d.__setitem__("layout", {"panels": 5}))
+    w._switch_project(other.id)
+    _pump(qapp, 100)
+    assert w._project_mgr.active.id == other.id
+    assert "Project: Other" in w.statusBar().currentMessage()
+
+
+def test_the_window_comes_up_on_a_hub_project_whose_shared_layout_is_hand_edited(
+        qapp, make_window, tmp_path):
+    """A fresh bench (no working.json) of a hub project whose shared layout a foreign
+    tool or a hand edit made "panels": 5: the window is built and opens the project,
+    as 1.4.2's did (the file is kept aside and reported)."""
+    from tests.test_hub_offline import _rec
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.hub._on_project_gui(_rec("hubX", "Shared X"))
+    w._switch_project("hubX")
+    p = w._project_mgr.active
+    assert p.is_hub and p.layouts()
+    w.close()
+    if os.path.exists(p.working_path):
+        os.remove(p.working_path)
+    for name in p.layouts():
+        _hand_edit(p.layout_path(name), lambda d: d.__setitem__("layout", {"panels": 5}))
+    w2 = make_window(app_dir=app_dir)             # the constructor opens it
+    assert w2._project_mgr.active.id == "hubX"
+
+
+# -- the front tab follows a wheel or a key on the tab bar ---------------------------
+
+def test_a_wheel_over_a_tab_bar_changes_the_front_tab_for_good(
+        qapp, make_window, tmp_path):
+    """The mouse wheel over a tab bar brings another tab to the front (Linux and
+    Windows) without a press: it is this bench's front tab from then on, through a
+    panel added and through a restart (1.4.2 saved the visible tab)."""
+    from qtpy.QtCore import QPoint, QPointF, Qt
+    from qtpy.QtGui import QWheelEvent
+    from qtpy.QtWidgets import QApplication, QTabBar
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w)
+    bar = [b for b in w.workspace.findChildren(QTabBar)
+           if b.isVisible() and b.count() == 3][0]
+    before = bar.tabText(bar.currentIndex())
+    pos = bar.tabRect(bar.currentIndex()).center()
+    ev = QWheelEvent(QPointF(pos), QPointF(bar.mapToGlobal(pos)), QPoint(0, 0),
+                     QPoint(0, -120), Qt.MouseButton.NoButton,
+                     Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False)
+    QApplication.sendEvent(bar, ev)
+    _pump(qapp, 3000, lambda: not w._arranger.busy)
+    _pump(qapp, 50)
+    shown = bar.tabText(bar.currentIndex())
+    assert shown != before
+    titles = {v: k for k, v in ids.items()}
+    assert titles[A.fronts(w._arranger.tree())[ids["N1"]]] == shown
+    assert w._arrangement_timer.isActive()
+    w.dashboard.add_panel("numeric", title="Added")
+    _pump(qapp, 150)
+    assert _fronts(w) == [shown]
+    w.close()
+    w2 = _restart(qapp, make_window, app_dir)
+    assert _fronts(w2) == [shown]
+
+
+# -- a drag between two dock areas sets those two only -------------------------------
+
+def test_dragging_between_two_dock_areas_sets_only_those_two(qapp, make_window):
+    """The separator between the top area and the middle row takes the measured ratio
+    of those two; the left/right split of the middle row, held at a panel's minimum
+    width, keeps its intended shares (a clamp is never written into the intent), and
+    a drag between left and right leaves the top area's share alone."""
+    three = {"areas": {
+        "top": {"size": 0.4, "node": {"panel": "T"}},
+        "left": {"size": 0.97, "node": {"panel": "L"}},
+        "right": {"size": 0.03, "node": {"panel": "R"}}}, "groups": {}}
+    panels = [("chart", t, None) for t in ("T", "L", "R")]
+    w = _start(qapp, make_window, (1200, 900))
+    ids, intent = _build(qapp, w, three, panels)
+    ws = w.workspace
+    t = ws.panel_docks()[ids["T"]].geometry()
+    _drag(qapp, w, ws, t.x() + t.width() // 3, t.y() + t.height() + 2, 0, 80)
+    after = w._arranger.tree()
+    assert after["areas"]["top"]["size"] > intent["areas"]["top"]["size"] + 0.05
+    for side in ("left", "right"):
+        assert after["areas"][side]["size"] == intent["areas"][side]["size"], side
+    left = ws.panel_docks()[ids["L"]].geometry()
+    _drag(qapp, w, ws, left.x() + left.width() + 2, left.y() + left.height() // 2, -200)
+    last = w._arranger.tree()
+    assert last["areas"]["top"]["size"] == after["areas"]["top"]["size"]
+    assert last["areas"]["right"]["size"] > after["areas"]["right"]["size"]
+
+
+# -- the per-machine store: a moved project, a lock ----------------------------------
+
+def test_the_store_follows_the_project_to_its_hub_copy(qapp, make_window, tmp_path):
+    """Share project keeps the project's id and works on in the ☁ copy's folder: the
+    store follows it, so every change after the share is still recorded."""
+    from ferrodac.core.projects import Project
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    _build(qapp, w)
+    mgr = w._project_mgr
+    p = mgr.active
+    w._do_autosave()
+    store_path = app_dir / "arrangements" / f"{p.id}.json"
+    hp = Project.create(str(tmp_path / "hubcopy"), "copy")
+    hp.meta["id"] = p.id
+    mgr._by_id[p.id] = hp                          # what share + untrack leave active
+    assert mgr.active is hp
+    t = w._arranger.tree()
+    t["areas"]["top"]["node"]["sizes"] = [0.7, 0.3]
+    w._arranger.apply(t)
+    w._arranger.first_pass()
+    _pump(qapp, 100)
+    w._write_session(hp.working_path, working=True)     # _move_binding_to_hub_copy
+    with open(hp.working_path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    rec = json.loads(store_path.read_text(encoding="utf-8"))
+    assert rec["working_sig"] == A.blob_signature(data["dock"]["workspace"])
+    assert rec["unbound"]["local"]["areas"]["top"]["node"]["sizes"] == [0.7, 0.3]
+
+
+def test_a_store_that_cannot_be_written_never_fails_the_layout_save(
+        qapp, make_window, tmp_path):
+    """The store locked (an antivirus or backup tool on Windows): working.json and the
+    named layout are still saved, the status bar does not say the layout was NOT
+    autosaved, and the store is written at the next save once it can be."""
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    _build(qapp, w)
+    p = w._project_mgr.active
+    w._write_session(p.layout_path("Main"))
+    w._active_layout_path = p.layout_path("Main")
+    w._do_autosave()
+    store = w._arrangement_store()
+    os.makedirs(store.path + ".tmp")                     # its next write fails
+    w.dashboard.add_panel("numeric", title="Added")      # a change to record
+    _pump(qapp, 100)
+    w._autosave_timer.stop()
+    w.statusBar().clearMessage()
+    mtime = os.stat(p.working_path).st_mtime_ns
+    time.sleep(0.02)
+    w._do_autosave()
+    assert os.stat(p.working_path).st_mtime_ns != mtime
+    assert "NOT autosaved" not in w.statusBar().currentMessage()
+    assert store.dirty
+    os.rmdir(store.path + ".tmp")
+    w._do_autosave()
+    rec = json.loads(open(store.path, encoding="utf-8").read())
+    assert len(A.tree_leaves(rec["layouts"]["Main"]["local"])) == len(w.dashboard.panels())
+
+
+def test_a_store_that_could_not_be_read_is_read_again(qapp, make_window, tmp_path):
+    """A store that could not be read at the open (a passing lock) is not written
+    over while it cannot be read, and is read and written again once it can."""
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    _build(qapp, w)
+    p = w._project_mgr.active
+    path = A.ArrangementStore.path_for(str(app_dir), p.id)
+    if os.path.exists(path):
+        os.remove(path)
+    os.makedirs(path)                                    # unreadable now
+    w._arr_store = None
+    w._do_autosave()
+    assert os.path.isdir(path)                           # left alone
+    os.rmdir(path)
+    w._do_autosave()
+    assert os.path.isfile(path), "the store was never read again"
+    rec = json.loads(open(path, encoding="utf-8").read())
+    assert rec["working_sig"] and rec["unbound"]["local"]
+
+
+def test_a_locked_store_does_not_stop_the_hub_catch_up(qapp, make_window, tmp_path):
+    """The hub's first record brings a colleague's newer layout after a restart: the
+    working session written before the reopen is saved even with the store locked,
+    so the catch-up still shows the colleague's version."""
+    from tests.test_shared_layout_binding import (
+        _closed_while_a_renames, _ProjectsHub, _shown)
+    hub = _ProjectsHub()
+    _a, b = _closed_while_a_renames(qapp, make_window, tmp_path, hub)
+    store = b._arrangement_store()
+    os.makedirs(store.path + ".tmp")
+    store.dirty = True                                   # a change not saved yet
+    hub.snapshot(b)
+    _pump(qapp, 300)
+    assert _shown(b) == ["Pressure NEW"]
+
+
+# -- the open reports a group that did not restore; an import not yet arranged -------
+
+def test_a_group_that_does_not_restore_is_reported_with_the_open(
+        qapp, make_window, tmp_path, monkeypatch):
+    """The decoder's fallback restores a group box's blob the 1.4.2 way; when that
+    raises, the open's problems (and the status bar) name it, as in 1.4.2."""
+    from ferrodac.ui.workspace import GroupPanel
+    w = _start(qapp, make_window, (780, 740), side=False)
+    ids, _intent = _build(qapp, w)
+    path = str(tmp_path / "s.json")
+    w._write_session(path)
+
+    def refuse(data):
+        raise A.BlobError("a Qt state this build does not read")
+
+    def broken(self, state):
+        raise RuntimeError("a damaged group blob")
+    monkeypatch.setattr(A, "tree_from_session", refuse)
+    monkeypatch.setattr(GroupPanel, "set_state", broken)
+    problems = w.open_session(path)
+    assert any(ids["Turbo"] in p and "not restored" in p for p in problems), problems
+    assert "not restored" in w.statusBar().currentMessage()
+
+
+def test_an_import_nobody_arranged_yet_is_not_recorded(qapp, make_window, tmp_path):
+    """Between an import no open arranged and the next turn (which adopts what Qt
+    shows) the intent is still the previous layout's: a working.json written then
+    does not record it under the new layout."""
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w)
+    p = w._project_mgr.active
+    w._do_autosave()
+    w.dashboard.import_layout({"panels": [{"id": "chart-x", "kind": "chart",
+                                           "title": "X", "state": {}}]})
+    assert not w._arranger.ready
+    w._write_session(p.working_path, working=True)
+    rec = json.loads(open(A.ArrangementStore.path_for(str(app_dir), p.id),
+                          encoding="utf-8").read())
+    assert A.diff(intent, rec["unbound"]["local"]) == []
+    _pump(qapp, 100)
+    assert w._arranger.ready and A.tree_leaves(w._arranger.tree()) == ["chart-x"]
+
+
+# -- File ▸ Open of a layout someone else wrote since ---------------------------------
+
+def test_file_open_shows_a_layout_file_written_since_by_someone_else(
+        qapp, make_window, tmp_path):
+    """File ▸ Open of a layout shows this bench's own arrangement of it while the file
+    still holds the blobs this bench last wrote or loaded there; once someone else
+    wrote it (a colleague, 1.4.2, a copy from a synced folder) it shows the file's
+    arrangement, as 1.4.2 did, and this bench's is kept in its record (before)."""
+    app_dir = tmp_path / "app"
+    w = _start(qapp, make_window, (780, 740), app_dir, side=False)
+    ids, intent = _build(qapp, w)
+    p = w._project_mgr.active
+    path = p.layout_path("Main")
+    w._write_session(path)
+    w._active_layout_path = path
+    w._do_autosave()
+    w._autosave_timer.stop()
+    w._open_layout(path)                               # unchanged: this bench's own
+    _pump(qapp, 100)
+    assert w._arranger.tree() == intent
+    theirs = w._arranger.tree()
+    theirs["areas"]["top"]["node"]["sizes"] = [0.6, 0.4]
+    w._arranger.apply(theirs)
+    w._arranger.first_pass()
+    _pump(qapp, 100)
+    blob = w._b64(w.workspace.saveState())             # their arrangement's blob
+    w._arranger.apply(intent)
+    w._arranger.first_pass()
+    _pump(qapp, 100)
+    _hand_edit(path, lambda d: d["dock"].__setitem__("workspace", blob))
+    w._open_layout(path)
+    _pump(qapp, 100)
+    shown = w._arranger.tree()["areas"]["top"]["node"]["sizes"]
+    assert abs(shown[0] - 0.6) < 0.01, shown
+    store = w._arrangement_store()
+    kept = store.before("Main")
+    assert kept is not None and kept["why"] == "file changed"
+    assert A.diff(intent, kept["tree"]) == []
+    other = p.layout_path("Other")                     # another layout, then back,
+    w._write_session(other)                            # before any autosave: the
+    w._open_layout(other)                              # record is the file's already
+    w._autosave_timer.stop()
+    w._open_layout(path)
+    _pump(qapp, 100)
+    assert abs(w._arranger.tree()["areas"]["top"]["node"]["sizes"][0] - 0.6) < 0.01
+    w._do_autosave()                                   # theirs is this bench's now
+    w._open_layout(path)
+    _pump(qapp, 100)
+    assert abs(w._arranger.tree()["areas"]["top"]["node"]["sizes"][0] - 0.6) < 0.01
+    assert store.before("Main")["why"] == "file changed"

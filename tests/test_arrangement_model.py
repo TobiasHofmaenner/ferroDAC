@@ -387,3 +387,65 @@ def test_the_decoder_refuses_what_it_does_not_understand():
     assert A.tree_from_session({"layout": {}})[0] == A.empty_tree()
     assert A.blob_signature(blob) == A.blob_signature(str(blob))
     assert A.blob_signature(None) is None and A.blob_signature("") is None
+
+
+@pytest.mark.parametrize("session", [
+    {"dock": "x"}, {"dock": [1, 2]}, {"dock": 5}, {"dock": None},
+    {"layout": {"panels": 5}}, {"layout": [1]}, {"layout": "x"},
+    {"layout": {"panels": [5, "x", {"kind": "group", "id": "g", "state": "x"},
+                           {"kind": "group", "id": 7, "state": {"dock": "AAAA"}}]}},
+    "not an object", None, [1, 2]])
+def test_a_hand_edited_file_of_the_wrong_types_holds_no_arrangement(session):
+    """Valid JSON with a value of the wrong type (a hand edit, a foreign tool; the
+    layout's own import reports it) is no blob, never a TypeError or an
+    AttributeError out of an open: 1.4.2 contained both."""
+    assert A.tree_from_session(session) == (A.empty_tree(), [])
+    assert isinstance(A.file_signature(session), str)
+
+
+def test_the_file_signature_follows_the_blobs_only():
+    blob = _golden()["generated: nested splits, a tab stack, a group"]["session"]
+    sig = A.file_signature(blob)
+    other = json.loads(json.dumps(blob))
+    other["devices"] = [{"driver": "sim"}]
+    other["dock"]["geometry"] = "AAAA"
+    other["layout"]["panels"][0]["title"] = "renamed"
+    assert A.file_signature(other) == sig                 # not devices, window, content
+    other["dock"]["workspace"] = other["dock"]["workspace"][:-4] + "AAAA"
+    assert A.file_signature(other) != sig
+    group = json.loads(json.dumps(blob))
+    g = next(p for p in group["layout"]["panels"] if p["kind"] == "group")
+    g["state"]["dock"] = "AAAA"
+    assert A.file_signature(group) != sig                 # a group's blob is part of it
+
+
+def test_store_keeps_a_replaced_arrangement_and_the_files_blobs(tmp_path):
+    """`before` keeps the arrangement a newer one replaced (nothing is lost; 14c offers
+    it back); `file_sig` remembers a layout file's blobs. Both survive set_local and a
+    reload. A `front` that is not an object is ignored."""
+    path = str(tmp_path / "s.json")
+    s = A.ArrangementStore(path)
+    mine = _tree(h([0.3, 0.7], P("a"), P("b")))
+    assert not s.keep_before("Main", "file changed")       # nothing to keep
+    s.set_local("Main", mine, {"a": "chart", "b": "chart"})
+    s.note_file("Main", "f1")
+    assert s.keep_before("Main", "file changed")
+    s.set_local("Main", _tree(h([0.6, 0.4], P("a"), P("b"))), {})
+    assert s.save()
+    s2 = A.ArrangementStore.load(path)
+    assert s2.before("Main") == {"tree": A.canonical(mine), "why": "file changed"}
+    assert s2.file_sig("Main") == "f1" and s2.file_sig("Other") is None
+    s2.data["layouts"]["Main"]["front"] = ["not", "an", "object"]
+    assert s2.local("Main") is not None
+    s2.data["layouts"]["Main"]["before"] = {"tree": "?", "why": "x"}
+    assert s2.before("Main") is None
+
+
+def test_a_store_that_could_not_be_read_says_so(tmp_path):
+    path = str(tmp_path / "p.json")
+    os.makedirs(path)                                     # unreadable (a lock)
+    s = A.ArrangementStore.load(path)
+    assert s.read_failed and not s.writable
+    os.rmdir(path)
+    s = A.ArrangementStore.load(path)
+    assert not s.read_failed and s.writable

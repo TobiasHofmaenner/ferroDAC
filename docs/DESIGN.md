@@ -2594,7 +2594,10 @@ PR 45 (the fraction tree, planned after 1.8.0) forward:
 | 15 | Order rider and view state (`feat/layout-panel-state`) | Bar, readout and legend order survive a restart and reach colleagues on 1.4.3; Y zoom is remembered on this bench; legend position joins the arrangement (Q-A4, Q-A8) | 14b | ~2 d |
 | 16 | Mixed-fleet harness (`test/mixed-fleet-harness`), plus a v1.4.2 fixture, the arrangement alternation and the fidelity harness | Nothing visible | – | ~3.5 d |
 
-- **14a** adds nothing to shared files: until 14b it writes them as 1.4.2 does. It
+- **14a** adds nothing to shared files: until 14b it writes them as 1.4.2 does.
+  **It is not released on its own** (merged together with 14b): until 14b, the
+  next content autosave still writes this bench's arrangement into shared files
+  (bug b), and nothing offers back an arrangement kept as `before` (14c). It
   holds:
   - `core/arrangement.py` (model, validation, canonical form, signature, prune,
     place extras, cells, `diff`, the blob decoder with its golden blobs, the store
@@ -2766,7 +2769,23 @@ differs from the text above, and why:
   such an entry into `shared` with `local` null, which changes nothing on screen. A
   dashboard bound to no layout of the project's `layouts/` folder keeps its record
   under a top-level `unbound` key. `front` is supported by the store but not used
-  yet, because every 14a record has a `local`.
+  yet, because every 14a record has a `local`. Two more per-record keys:
+  - **`file_sig`**: the SHA-256 of the layout file's arrangement blobs
+    (`dock.workspace` and each group's `state["dock"]`, `file_signature`) as this
+    bench last wrote or loaded the file. It is noted at every write of a layout of
+    the active project's `layouts/` folder and at every File ▸ Open of one.
+  - **`before`** (`{"tree", "why"}`, §8.5.4's key): a `local` that an arrangement
+    this bench did not make replaced at an open, kept so nothing is lost. 14a uses
+    two new reasons, `older version` (a rollback, below) and `file changed`
+    (File ▸ Open, below). 14a never drops it; §8.5.4's "until the next gesture or
+    Reset" starts with 14c, which offers it back.
+- **The store is secondary.** A failed write of it (an antivirus or backup lock)
+  never fails the save of `working.json` or a layout: it is logged, rate-limited
+  (`report`), the store stays dirty and the next write tries again, so the status
+  bar does not say "Layout NOT autosaved" and the hub catch-up still reopens. A
+  store that could not be read at its load is not written while it cannot be read,
+  and is read again at the next write. The store follows its project id to another
+  folder (Share project's ☁ copy keeps the id).
 - **`working_sig` is pulled forward from 14b, with `working_key`.** The store notes
   the SHA-256 of the `dock.workspace` blob written into `working.json` and the record
   written with it. A restore from `working.json` uses that record only while the
@@ -2775,9 +2794,21 @@ differs from the text above, and why:
   would have shown the older record over 1.4.2's rearrangement.
 - **Which tree an open shows in 14a.** From `working.json`: the record above if it
   still fits the panels (§8.5.4 rule 2's half-the-leaves test), else the tree decoded
-  from the session's blobs. File ▸ Open of a layout in `layouts/`: this bench's
-  record of that layout if it fits, else its blobs decoded; the window and devices
-  still come from the file (Q-A3 is 14b). A fresh open (no session): this bench's
+  from the session's blobs. When `working_sig` no longer matches (an older version
+  wrote `working.json` since), the decoded tree is shown and each record the next
+  write replaces (`working_key`'s and the bound layout's) moves to `before` (`older
+  version`) when it differs by more than the chip's tolerance. A 1.4.2 start alone
+  counts as such a rearrangement: its restore drifts the splits and evens a group's
+  (bug a), and its close autosave writes the result. File ▸ Open of a layout in
+  `layouts/`: this bench's record of that layout while the file still holds the
+  blobs of `file_sig` and the record fits, else the file's blobs decoded, as 1.4.2's
+  File ▸ Open showed them; this bench's record then moves to `before` (`file
+  changed`) and the record holds the file's arrangement with its `file_sig` at
+  once, so opening another layout and coming back shows it again. Without that
+  check a colleague's (or a rollback's) newer arrangement in the file was not shown
+  and the next autosave wrote this bench's over it. 14b replaces the check with
+  `effective_shared` in projects with colleagues. The window and devices still come
+  from the file (Q-A3 is 14b). A fresh open (no session): this bench's
   record if it fits, else every panel side by side (place extras), as in 1.4.2, with
   each group box's inner arrangement decoded from the layout and applied at the
   group's final size (bug a fixed there too); 14b adds the file's workspace
@@ -2792,8 +2823,25 @@ differs from the text above, and why:
   and are taken when the mouse is up, so the guard needs no settle turn (in an early
   build it muted presses for two turns after every size pass, which swallowed a real
   drag that followed a resize). Leaving Edit layout's structure check is not muted.
+  A wheel over a tab bar (Qt switches tabs on wheel on Linux and Windows) and a key
+  on a focused one start a tab gesture too, so the front tab they bring up is the
+  intent's. A drag between two dock areas sets only those two: they take the
+  measured ratio between them within the share they had together (the middle row,
+  left and right side by side, is what top and bottom leave), and every other
+  area keeps its intended share, so a clamped area elsewhere is never written in.
+- **Gestures wait for an arranged import.** Between an import that no open arranged
+  and the next turn, which adopts what Qt shows, `Arranger.ready` is false: no
+  gesture is taken and a `working.json` written then records nothing.
+- **A hand-edited file never stops an open.** A value of the wrong type in a session
+  or layout file (`"dock": "x"`, `"layout": {"panels": 5}`) counts as no blob, and
+  anything unexpected on the arrangement's path is logged and falls back to 1.4.2's
+  restore (or, in a fresh open, to place extras), so `open_session`,
+  `_open_first_layout` and `_switch_project` keep their never-raise contracts and
+  the window still comes up. A group blob that the fallback cannot restore is
+  reported with the open's problems, as in 1.4.2.
 - **The decoder's fallback** restores the window first, then the workspace blob,
-  then the group blobs, then captures (§8.5.7).
+  then the group blobs, then captures (§8.5.7). A fresh open whose group blob the
+  decoder cannot read restores that blob the same way.
 - **`_open_layout`** first saves an arrangement change still in its 1.5 s debounce,
   so a drag reaches the record of the layout it was made in. Running the pending
   content autosave there stays 14b's.
@@ -2808,6 +2856,11 @@ differs from the text above, and why:
   geometry is fitted to it, so the restart tests run a 780x740 window (or maximised)
   with the side docks hidden, and their tolerance is one pixel where 0.1 point is
   less than a pixel. The measurement harness on a large virtual screen stays PR 16's.
+- **Place extras as specified.** Each added panel takes `min(1/(n+1), 25 %)`, so the
+  second panel of a fresh dashboard gets a quarter of the row (1.4.2's Qt split gave
+  it about 44 %), and on a narrow window it can stop at its minimum width. An even
+  share for a row that is still a plain side-by-side row would match 1.4.2 more
+  closely and stay deterministic; left for the user to decide.
 
 ---
 

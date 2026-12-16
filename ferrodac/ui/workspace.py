@@ -1264,10 +1264,12 @@ class Dashboard(QObject):
         held, self._pending_group_states = self._pending_group_states, []
         return held
 
-    def apply_group_states(self, held: list) -> None:
+    def apply_group_states(self, held: list) -> list:
         """Restore each group's inner blob [(group panel, state)] — the 1.4.2 way,
-        once the outer arrangement has its final size. A failure is recorded as a
-        restore problem."""
+        once the outer arrangement has its final size. Returns a restore problem
+        for each group that did not restore (each also logged); the caller reports
+        them with the import's (restore_problems() was read before this runs)."""
+        problems = []
         for panel, st in held:
             if self._panels.get(panel.panel_id) is not panel:
                 continue                         # cleared or replaced since
@@ -1276,11 +1278,11 @@ class Dashboard(QObject):
             except Exception as exc:                     # noqa: BLE001 — per entry
                 log.warning("group %r arrangement not restored", panel.panel_id,
                             exc_info=True)
-                self._restore_problems.append(
-                    f"group {panel.panel_id!r}: arrangement not restored: {exc}")
+                problems.append(f"group {panel.panel_id!r}: arrangement not restored: {exc}")
+        return problems
 
     def _apply_pending_group_states(self) -> None:
-        self.apply_group_states(self.take_pending_group_states())
+        self.apply_group_states(self.take_pending_group_states())   # (logged)
 
     def _import_layout_inner(self, data: dict) -> None:
         """Rebuild the dashboard from a layout. Each entry is restored on its own: an

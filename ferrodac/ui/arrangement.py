@@ -13,11 +13,12 @@ The intended arrangement of the dashboard is a tree of fractions
   done its own fit by then (the widget's layout sees the event before its filters).
 - **Gestures** are the only thing that changes the intent, and only the part they
   touched: a separator drag takes the measured fractions of the one split it
-  dragged; a tab clicked or moved updates that stack; a dock moved in Edit layout
-  replaces the smallest subtree whose structure changed. A resize, full screen, a
-  clamp or a restore never changes it. Every gesture starts with a user's press;
-  programmatic dock changes (build, restore, adding or moving a panel) raise a
-  guard, and a press under it is ignored.
+  dragged (between two dock areas: the shares of those two); a tab clicked, wheeled
+  to or moved updates that stack; a dock moved in Edit layout replaces the smallest
+  subtree whose structure changed. A resize, full screen, a clamp or a restore never
+  changes it. Every gesture starts with a user's press (or a wheel or a key on a tab
+  bar); programmatic dock changes (build, restore, adding or moving a panel) raise
+  a guard, and a press under it is ignored.
 """
 
 from __future__ import annotations
@@ -47,6 +48,8 @@ AREA_ENUM = {
     "right": Qt.DockWidgetArea.RightDockWidgetArea,
 }
 _HOOKED = "_fd_arrangement_hook"
+#: the events on a dock or a tab bar that may start a gesture
+_GESTURE_EVENTS = (QEvent.Type.MouseButtonPress, QEvent.Type.Wheel, QEvent.Type.KeyPress)
 #: a separator that moved less than this (pixels, against the intent) was clicked
 CLICK_PX = 1.5
 
@@ -366,7 +369,6 @@ class Arranger(QObject):
         self._tree: dict = A.empty_tree()
         self._keepers: dict[str, AreaKeeper] = {"": AreaKeeper(workspace, "", self)}
         self._edit = False
-        self._ready = True                       # the intent fits these panels
         self._stale = False                      # an import nobody has arranged yet
         self._gesture: dict[str, Any] = {}
         self._mouse = QTimer(self)
@@ -377,7 +379,10 @@ class Arranger(QObject):
     # -- the intent ----------------------------------------------------------
     @property
     def ready(self) -> bool:
-        return self._ready
+        """The intent fits the panels on screen: no import is waiting to be
+        arranged (``_stale``, until the open arranges it or the next turn adopts
+        it)."""
+        return not self._stale
 
     @property
     def busy(self) -> bool:
@@ -423,7 +428,7 @@ class Arranger(QObject):
         build every area: the workspace first, then each group. Sizes follow in
         ``first_pass`` (and in every Keeper's resize)."""
         self._tree = A.fit(tree, self.panel_rows())
-        self._ready, self._stale = True, False
+        self._stale = False
         self._sync_keepers()
         self._keepers[""].build()
         for sid, k in self._keepers.items():
@@ -443,7 +448,7 @@ class Arranger(QObject):
             if p.kind == "group" and isinstance(area, QMainWindow):
                 tree["groups"][p.panel_id] = capture(area) or {"areas": {}}
         self._tree = A.fit(tree, self.panel_rows())
-        self._ready, self._stale = True, False
+        self._stale = False
         self._sync_keepers()
         self.first_pass()
 
@@ -489,7 +494,7 @@ class Arranger(QObject):
     def rebuild(self) -> None:
         """Put every dock back where the intent has it (after _redock_strays docked
         a panel a lost drag had stranded) — a rebuild, not a capture."""
-        if not self._ready:
+        if not self.ready:
             return
         self._sync_keepers()
         for k in self._ordered_keepers():
@@ -507,7 +512,7 @@ class Arranger(QObject):
             self._stale = True
             QTimer.singleShot(0, self, self._settle_import)
             return
-        if not self._ready or self._stale:
+        if self._stale:
             return
         self._tree = A.fit(self._tree, self.panel_rows())
         self._sync_keepers()
@@ -529,7 +534,7 @@ class Arranger(QObject):
         intended structure on screen."""
         on = bool(on)
         was, self._edit = self._edit, on
-        if was and not on and self._ready:
+        if was and not on and self.ready:
             changed = False
             for sid, k in self._keepers.items():
                 changed |= self._merge_measured(sid, k)
@@ -557,9 +562,10 @@ class Arranger(QObject):
         return None
 
     def eventFilter(self, obj, ev):  # noqa: N802
-        if (ev.type() == QEvent.Type.MouseButtonPress
-                and ev.button() == Qt.MouseButton.LeftButton
-                and self._ready and not in_programmatic()):
+        t = ev.type()
+        if t not in _GESTURE_EVENTS or not self.ready or in_programmatic():
+            return False
+        if t == QEvent.Type.MouseButtonPress and ev.button() == Qt.MouseButton.LeftButton:
             k = self._scope_for(obj)
             if k is not None:
                 if isinstance(obj, QTabBar):
@@ -567,13 +573,20 @@ class Arranger(QObject):
                                  **({"structure": k.scope_id} if self._edit else {})})
                 elif isinstance(obj, QDockWidget) and self._edit:
                     self._begin({"structure": k.scope_id})
+        elif t in (QEvent.Type.Wheel, QEvent.Type.KeyPress) and isinstance(obj, QTabBar):
+            # the wheel over a tab bar (Linux, Windows) and the arrow keys on a focused
+            # one switch the front tab without a press: the user's act all the same,
+            # taken (like a click) once the tab bar has handled it
+            k = self._scope_for(obj)
+            if k is not None:
+                self._begin({"tabs": k.scope_id})
         return False
 
     def _area_pressed(self, keeper: AreaKeeper, pos: QPoint) -> None:
         """A press on the area itself (on no child widget): on a separator when it
         lies in the gap between two children of a split (the innermost one at a
         junction), or between two dock areas."""
-        if not self._ready or in_programmatic() or keeper.area.childAt(pos) is not None:
+        if not self.ready or in_programmatic() or keeper.area.childAt(pos) is not None:
             return
         hit = self._hit(keeper, pos)
         if hit is not None:
@@ -611,13 +624,22 @@ class Arranger(QObject):
             return hits[-1]                      # as Qt's own findSeparator decides
         found = {n: rects.get(id(a["node"])) for n, a in areas.items()}
         boxes: dict[str, QRect] = {n: r for n, r in found.items() if r is not None}
-        if len(areas) > 1 and len(boxes) == len(areas):
-            full = self._union(list(boxes.values()))
-            for n1, n2, axis in (("top", "left", "v"), ("top", "right", "v"),
-                                 ("left", "bottom", "v"), ("right", "bottom", "v"),
-                                 ("top", "bottom", "v"), ("left", "right", "h")):
-                if n1 in boxes and n2 in boxes and gap(boxes[n1], boxes[n2], axis, full):
-                    return ("areas",)
+        if len(areas) < 2 or len(boxes) != len(areas):
+            return None
+        # the rows top, middle (left and right side by side) and bottom, stacked:
+        # a gap between two rows, or between left and right inside the middle row
+        mid = [boxes[n] for n in ("left", "right") if n in boxes]
+        rows = [(n, r) for n, r in (("top", boxes.get("top")),
+                                    ("mid", self._union(mid) if mid else None),
+                                    ("bottom", boxes.get("bottom"))) if r is not None]
+        full = self._union(list(boxes.values()))
+        for (n1, r1), (n2, r2) in pairwise(rows):
+            if gap(r1, r2, "v", full):
+                return ("areas", n1, n2)
+        if "left" in boxes and "right" in boxes:
+            box = boxes["left"].united(boxes["right"])
+            if gap(boxes["left"], boxes["right"], "h", box):
+                return ("areas", "left", "right")
         return None
 
     @staticmethod
@@ -645,7 +667,7 @@ class Arranger(QObject):
     def _finish(self) -> None:
         """The mouse is up: take what the gesture changed, and only that."""
         g, self._gesture = self._gesture, {}
-        if not self._ready or not g:
+        if not self.ready or not g:
             return
         changed = False
         sep = g.get("separator")
@@ -672,11 +694,12 @@ class Arranger(QObject):
             return False
         measured = measure(k.area, k.scope)
         if hit[0] == "areas":
-            sizes = {n: a["size"] for n, a in (measured.get("areas") or {}).items()}
+            sizes = _area_pair_sizes(k.scope, measured, hit[1], hit[2])
+            if sizes is None:
+                return False
             now = {n: a["size"] for n, a in (k.scope.get("areas") or {}).items()}
-            extent = max(1, min(k.area.width(), k.area.height()))
-            if not sizes or all(abs(sizes[n] - now.get(n, 0)) * extent < CLICK_PX
-                                for n in sizes):
+            extent = max(1, k.area.width() if hit[1] == "left" else k.area.height())
+            if all(abs(sizes[n] - now.get(n, 0)) * extent < CLICK_PX for n in sizes):
                 return False                     # a click, not a drag
             return A.set_area_sizes(self._tree, sid, sizes)
         _kind, direction, children = hit
@@ -730,6 +753,36 @@ class Arranger(QObject):
             return A.merge_structure(self._tree, whole, sid)
         self._tree.setdefault("groups", {})[sid] = measured
         return True
+
+
+def _area_pair_sizes(scope: dict, measured: dict, a: str, b: str) -> "dict | None":
+    """The area sizes after a drag of the separator between ``a`` and ``b`` (two
+    rows: "top", "mid", "bottom"; or "left" and "right"): the two take the measured
+    ratio between them within the share they had together, and every other area
+    keeps its intended size, so a clamp elsewhere is never written into the intent
+    (DESIGN §8.5.3). None when the measure has no extent for the two."""
+    want = {n: x["size"] for n, x in (scope.get("areas") or {}).items()}
+    got = {n: x["size"] for n, x in (measured.get("areas") or {}).items()}
+    if set(want) != set(got):
+        return None
+
+    def share(sizes, row):                       # a row's share of the height
+        if row == "mid":
+            return max(0.0, 1.0 - sum(sizes.get(n, 0.0) for n in ("top", "bottom")))
+        return sizes.get(row, 0.0)
+    if (a, b) == ("left", "right"):
+        joint, ma, mb = want["left"] + want["right"], got["left"], got["right"]
+    else:
+        joint = share(want, a) + share(want, b)
+        ma, mb = share(got, a), share(got, b)
+    if ma + mb <= 0:
+        return None
+    new_a = joint * ma / (ma + mb)
+    out = dict(want)
+    for row, val in ((a, new_a), (b, joint - new_a)):
+        if row != "mid":                         # the middle row is what is left
+            out[row] = max(0.0, val)
+    return out
 
 
 def json_of(tree: dict) -> str:
