@@ -1226,8 +1226,9 @@ def build_control_surface(app) -> ControlSurface:
         panel = app.dashboard.panel(pid)
         if panel is None:
             raise ControlError(f"unknown panel: {pid}")
-        panel.set_display_name(title)                # sets panel.title (persisted) + plot title
-        app.dashboard.area.set_panel_title(panel, title)   # the dock / tab title
+        # title, dock / tab title and port label, then ports_changed: the autosave
+        # saves it (and shares it in a hub project), as the panel's ⚙ dialog does
+        app.dashboard.retitle_panel(panel, title)
         return {"ok": True, "panel_id": pid, "title": title}
     s.register("layout.rename_panel", gui(_rename_panel),
                description="Rename a panel's display title (the chart/dock/tab name shown "
