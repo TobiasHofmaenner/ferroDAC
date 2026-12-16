@@ -2693,7 +2693,8 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   ReadService keys, so a request supersedes only its own slot — a coarse base can
   never cancel or overwrite a finer detail. In the DETAIL slot ONE read is in
   flight per curve: a newer request does not cancel it, it waits as the slot's next
-  (a newer one replacing it) and is sent when the read in flight lands or fails;
+  (a newer one replacing it) and is sent when the read in flight lands or fails
+  (not when it came back failed with a retry due: the retry reads the wanted view);
   the read that lands is drawn, spliced over its own span (newest-cancels left a
   drag on a hub slower than the 150 ms throttle with no detail landing at all). In
   the BASE slot the newest request wins (a navigation's window replaces the old).
@@ -2764,7 +2765,8 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   kept: a success clears the label, a failure keeps it without a new retry chain.
   A gesture re-arms a failed detail only once its retries ran out: while its retry
   is due, the retry reads the wanted view (the gesture's); while a read of it is in
-  flight, the view waits as the slot's next, its count kept (on a hung hub every
+  flight, the view waits as the slot's next, its count kept, and is left to the
+  retry if that read fails too (on a hung hub every
   gesture re-armed every failed curve, each holding a read worker for the deadline:
   the other UI reads waited 15-28 s, and a user who kept panning never saw "failed
   to load").

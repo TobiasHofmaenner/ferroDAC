@@ -25,8 +25,9 @@ applied only if:
    affects only its own slot (the ReadService key is per slot too), so a coarse base
    never cancels a finer detail. In the BASE slot the newest request wins. In the
    DETAIL slot one read is in flight per curve: a newer request waits as the slot's
-   next (a newer one replaces it) and is sent when the one in flight lands or fails,
-   so a drag on a slow hub still lands its reads (spliced over their own spans). A
+   next (a newer one replaces it) and is sent when the one in flight lands or fails
+   (unless it came back failed with a retry due: the retry reads the wanted view,
+   I-14), so a drag on a slow hub still lands its reads (spliced over their own spans). A
    navigation (a reconcile that is forced or changes the mode) starts a new
    generation and drops every detail in flight or waiting;
 2. an UN-OWNED result (LIVE reset, PLAYING backdrop, LIVE/PLAYING route backfill,
@@ -1405,7 +1406,10 @@ class ChartFeed:
 
         ONE detail read per curve is in flight (I-13 (1)): a request made while one is
         on its way does not cancel it; it waits as the slot's next (a newer one
-        replaces it) and is sent when the one in flight lands or fails. A late detail
+        replaces it) and is sent when the one in flight lands or fails — but not when
+        that read came back with a span failed and its retry is due: the retry reads
+        the wanted view, one retry read in flight per feed (I-14; sending the waiting
+        view at once kept a read worker per hub curve busy on a hung hub). A late detail
         is harmless — spliced over its own span, never over a finer one (I-12). When
         the newest request cancelled the older, a drag on a hub slower than the 150 ms
         zoom throttle had no detail land until the user paused longer than the hub's
@@ -1427,6 +1431,8 @@ class ChartFeed:
             try:
                 land(res)
             finally:
+                if tag in self._retry_due:           # it failed: the retry reads the
+                    self._next_detail.pop(tag, None) #   wanted view, one at a time (I-14)
                 self._send_next(tag)                 # the slot's next request, if any
 
         def land(res):

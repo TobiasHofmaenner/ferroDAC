@@ -1889,23 +1889,34 @@ def test_a_gesture_leaves_a_failed_detail_to_its_due_retry(qapp):
 
 @pytest.mark.ui
 def test_gestures_on_a_hung_hub_do_not_restart_a_failed_detail_s_retries(qapp):
-    """Merge-gate nit (soak): a gesture while a failed detail's retry read was in
-    flight re-armed its chain (the count back to 0), so on a hung hub a user who kept
-    panning never saw "failed to load". Mid-chain the gesture's view waits as the
-    slot's next, its count kept; the chain runs out, then a gesture re-arms it."""
+    """Merge-gate (soak): on a hung hub a curve's detail read comes back with its span
+    failed (I-14), and a gesture made while it was on its way was sent at once — one
+    read worker per hub curve for the RPC deadline, all the time — and a gesture
+    mid-chain re-armed it (the count back to 0), so a user who kept panning never saw
+    "failed to load". Mid-chain the gesture's view is left to the retry (one retry
+    read in flight per feed), its count kept; once the chain ran out, the view that
+    waited gets one more attempt, and a later gesture re-arms the chain."""
     later = _Later()
     st, tc, panel, reads, resolver, cf = _flicker_rig(later=later)
+
+    def hub_fails():                                    # the display read's answer
+        s, q0, q1, mp, deliver = reads.pending[-1]
+        deliver((np.array([]), np.array([]), [(q0, q1)]))
     cf.on_chart_zoom(panel, BASE + 90, BASE + 100)
-    reads.errors[-1](RuntimeError("hub timeout"))       # the read fails: retry due
+    hub_fails()                                         # retry due
     for i in range(3):
-        later.fire()                                    # the retry read is sent...
         n = len(reads.pending)
-        cf.on_chart_zoom(panel, BASE + 91 + i, BASE + 101 + i)   # ...a gesture meanwhile
-        assert len(reads.pending) == n                  # waits as the slot's next
-        reads.errors[-1](RuntimeError("hub timeout"))   # the retry read fails: the
-        assert len(reads.pending) == n + 1              #   gesture's view is sent
+        cf.on_chart_zoom(panel, BASE + 91 + i, BASE + 101 + i)   # while it is due:
+        assert len(reads.pending) == n                  #   nothing sent
+        later.fire()                                    # the retry reads the view
+        assert len(reads.pending) == n + 1
         assert reads.pending[-1][1:3] == (BASE + 81 + i, BASE + 111 + i)
-        reads.errors[-1](RuntimeError("hub timeout"))   # and fails as well
+        cf.on_chart_zoom(panel, BASE + 92 + i, BASE + 102 + i)   # while it is read:
+        assert len(reads.pending) == n + 1              #   waits as the slot's next
+        hub_fails()                                     # it fails: that view is left
+        assert len(reads.pending) == n + 1 + (i == 2)   #   to the next retry, or, the
+    assert reads.pending[-1][1:3] == (BASE + 84, BASE + 114)     # chain run out, sent
+    hub_fails()                                         #   once, its count kept
     assert panel.load_state("dev/a") == "failed" and later.due == []
     n = len(reads.pending)
     cf.on_chart_zoom(panel, BASE + 95, BASE + 105)      # retries ran out: a gesture
