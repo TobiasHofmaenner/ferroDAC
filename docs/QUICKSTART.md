@@ -141,6 +141,32 @@ names what was exported.
 **File → Export CSV…** does the same for whatever time window the charts show
 right now, recording or not.
 
+**Is all the data in?** While the charts show a past window (not live, not
+playing), the lower-right corner of each chart says how far it is:
+
+- **✓**: everything the hub and this PC hold for the time the chart shows is
+  drawn. The chart has compared its curves with the list of stretches the hub
+  and the local store hold data for; a stretch where nothing was recorded does
+  not count as missing.
+- **Loading 73 %**: data is still on its way; the number is the share of the
+  time shown (where data exists) that is drawn so far.
+- **⚠ Incomplete — retry**: the hub did not answer, even after a few tries, so
+  part of the data is not drawn (the hatched stretch, and the line at the
+  chart's lower left names the curves). Click it when the hub is back to read
+  the missing data again; hover it to see which curves and times are missing.
+
+The status bar sums this up for all charts: *All chart data loaded*, *Loading
+chart data 73 %*, or *2 charts incomplete — click to retry*. It is hidden while
+the charts are live, where there is nothing to load. If the hub receives data
+later (a bench still uploading), the chart notices within a few seconds, goes
+back to *Loading* and draws it.
+
+An export never comes out quietly incomplete: when the hub does not deliver data
+it holds for the export's time window, the CSV export stops before it writes
+`data.csv` and the manifest, and the recording plot export writes no plot. Both
+say which channel and which time span could not be read. Try again when the hub
+answers.
+
 **Too many tags on the charts?** The **Events** dock (next to Sources) is the
 place to thin them out. The eye on a card hides that one tag from the list and
 every chart; right-click a card to hide everything with the same label, from the

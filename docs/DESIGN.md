@@ -2800,6 +2800,43 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   `Resolver.query` and the display read without `bracket` answer exactly as
   before (pinned).
 
+Added 2026-12-16 (§22.4, the per-chart completeness indicator):
+
+- **I-16 Complete means compared.** Each PARKED chart says whether all its data is
+  in (`ui/chartcomplete.py`, ChartCompleteness, fed by `ChartFeed.on_change` and the
+  app's 500 ms tick): a badge in the plot area's bottom-right corner (✓, "Loading
+  NN %", "⚠ Incomplete — retry"; `ChartPanel.set_completeness`) and one status-bar
+  summary for all charts (`ui/chartstatus.py`), hidden in LIVE and PLAYING. A chart
+  is COMPLETE only after the data it holds for its view (the X range on screen,
+  up to "now" of its last navigation or gesture: `ChartFeed.asked_until`) was
+  compared with the COVERAGE MAP — `Resolver.coverage_display`: the local base
+  tiers' coverage and the hub's GetCoverage, never the prefetch cache (its
+  coverage is what it fetched, empty or not) — fetched after the curve's last read
+  settled: every covered stretch was served by a read of this generation
+  (`ChartFeed.read_state`) and the curve buffer has no hole there wider than both
+  GAP_MIN_S and GAP_K times the local drawn cadence (the store's own coverage split
+  rule, measured on the drawing). Never while a read is in flight, waiting or due,
+  or a read failed over a covered stretch; a DETAIL's failure counts against the
+  view even where a coarser drawing exists (the user zoomed in; the hub did not
+  answer at that density). A recording gap (not in the map) is never "missing".
+  INCOMPLETE: a read failed and its retries ran out, the hub did not say which data
+  it holds for a series only it holds (`known` False), or a stretch stayed missing
+  after `_REREADS` re-reads; the badge's click (and the status bar's) gives the
+  chart's failed reads a fresh retry chain (`ChartFeed.retry`) and reads the
+  missing stretches again. A missing stretch is read again by the periodic pass
+  once the curve is idle and its view settled (`ChartFeed.reread`: the stretch
+  leaves the detail pieces, the detail is read from the wanted view); a hole such a
+  successful re-read leaves is a gap the map does not split and is accepted until
+  the map changes there. A complete chart's map is asked again every 10 s (data a
+  hub receives late), held back to once a minute after a coverage job that sat on
+  a hung hub. The plot export (`view_spec=False`) gets the chart's retries and
+  then FAILS, naming each curve and span, when a window read could not serve a
+  span (`ChartFeed.failed_reads`, `OffscreenPlotRender.missing`); the data exports
+  read through `store.exportcheck.CheckedExportReader`: a failed hub read, and a
+  hub coverage unknown for a source no local tier holds, stop the export with the
+  channel and the span named (`ExportIncomplete`). `Resolver.query`, `coverage`,
+  `read_raw(_strict)` keep their contracts for every other caller.
+
 ### 22.2 Migration (strangler order; each step ships green)
 
 1. DONE 2026-07-09 — Extract the single writer (ChartFeed): mechanical move of the
@@ -2955,3 +2992,39 @@ Still open (a strict xfail marks it): the waterfall holding the scan before the
 window into its first rows (its scans come from the replay re-stream, which also
 drives processors, and `_time_binned` also draws the Timeline preview — a separate
 change).
+
+### 22.4 The completeness indicator (2026-12-16, user request of 2026-12-15)
+
+"The user needs a visual aid that tells them now all the data is in and it's
+correct, and data is still loading and not yet complete — and we need to be sure
+that in the end the user actually has all the data." Built on phase A/B's read
+bookkeeping (I-16). Why a coverage COMPARISON and not "no read pending": a read
+succeeds over a stretch the hub has not received yet (an acquisition PC still
+uploading) and draws nothing there; counting reads would call the chart complete
+for good. The map is the only statement of what exists, so the chart compares its
+drawing with it, asks it again periodically, and reads what it lacks. Why the
+drawn-cadence hole rule: the hub's coverage says where data exists, not how dense
+it is; a step in the drawing wider than the store's own split threshold inside a
+covered stretch cannot be a recording gap, a narrower one cannot be told from the
+cadence and is left to the read bookkeeping. Why "now" of the last gesture: a
+parked chart at the live edge would otherwise be "loading" forever.
+
+The e2e rig (tests/test_chart_hub_flicker.py) pins the convergence: after a
+Timeline load and wheel zooms and drags on a hub answering in 200 ms and in 1 s,
+every chart reaches Complete and draws the hub's data (each drawn value a hub
+sample of its bucket, every hub sample inside the drawn envelope round it, the
+line at both edges); it never claims Complete while a read is in flight, due or
+failed, or a covered stretch is undrawn; with the hub down it ends "Incomplete —
+retry" and the click after the hub returns completes it; data the hub receives
+late takes it back to Loading and is drawn. Unit tests: tests/test_chart_completeness.py.
+
+Not done, on purpose: derived (processor) curves and traces are not counted (they
+come from the replay re-stream, whose hub reads still read a failure as no data);
+found on the way, not changed: a pyramid-level read pads one bucket past each edge
+and clips its time to the edge (`ZarrStore._query_epoch`), and the resolver ends a
+segment at a recording gap, so the last point drawn before a gap inside an epoch
+can carry the extremes of the first bucket after it (the hub's Query servicer,
+frozen in Release 1: a value drawn at the wrong time at the gap edge, no data lost); a hub coverage that
+could not be fetched for a source this PC holds stays a manifest warning in a data
+export (the local data is complete; the hub stretches its last-known map lists are
+still read strictly).
