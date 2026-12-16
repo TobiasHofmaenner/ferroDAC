@@ -1579,6 +1579,29 @@ box starts empty on every open and is not stored: a kept search would hide
 channels in another project or from the next user of a shared PC. Camera lanes
 are not filtered.
 
+**Timeline window memory (1.4.3, PR 14d; "Mine" in §8.5.2).** `TimelineWindow` is
+WA_DeleteOnClose and rebuilt on every open; up to 1.4.2 it came back at 1100 × 720
+with the default split every time. It now keeps, per machine in `app_settings()`:
+- `timeline/geometry`: `saveGeometry()` as base64, written at every close of a
+  shown window (the app's quit closes it too), applied in `__init__` with
+  `restoreGeometry()`. Qt fits a saved window that no longer fits on the screen
+  onto it. Nothing saved, or unreadable: 1100 × 720 as before.
+- `timeline/split`: the vertical split (charts, video preview, ribbon) as each
+  shown pane's share, rounded to 1 ppm, under the set of shown panes
+  (`{"charts+ribbon": [0.62, 0.38], "charts+video+ribbon": [...]}`), because the
+  video preview hides itself without a camera. Written only after a drag of a
+  divider (`splitterMoved`, 400 ms after the last move, or at close if the drag
+  has not settled), so an undragged split keeps following the number of rows.
+  Applied once at the first show, when the splitter has its real height and
+  before the first paint: whole pixels by largest remainder, so a split comes back
+  to the pixel at the same height and in proportion at any other. Nothing saved
+  for the panes shown, or unreadable: the default (the ribbon sized to its rows).
+
+Both keys are new and separate from `timeline/state` (ticked channels, speed),
+which 1.4.2 and older rewrite whole at every close: older versions neither read
+nor drop them, so a downgrade and an upgrade keep them. Nothing in a project or a
+layout file changes.
+
 **Primary client: Qt (PySide6 + pyqtgraph).** One app is simultaneously bench
 tool ⊕ publishing agent ⊕ remote viewer (over the network) ⊕ analysis launcher.
 This is the right call for the fast/waveform plane (a browser can't do a MHz

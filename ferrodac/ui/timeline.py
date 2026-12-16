@@ -10,7 +10,9 @@ Scalar sources for now; the prototype proved the rest of the modalities.
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import time
 from collections.abc import Callable
 
@@ -849,6 +851,57 @@ class _PreviewPlot(pg.PlotWidget):
         ev.ignore()                          # don't consume → QScrollArea scrolls
 
 
+# -- the window's own size, place and split, per computer (DESIGN §8.5.2 "Mine") --
+#: Kept apart from "timeline/state" (the ticked channels and the speed), which 1.4.2
+#: and older rewrite whole at every close: they never touch these two keys, so a
+#: downgrade and a later upgrade keep them.
+GEOMETRY_KEY = "timeline/geometry"     # base64 of QWidget.saveGeometry()
+SPLIT_KEY = "timeline/split"           # JSON {"charts+ribbon": [0.7, 0.3], ...}
+_SPLIT_DIGITS = 6                      # a share to 1 ppm: whole pixels round-trip
+_SPLIT_SCALE = 1_000_000               # setSizes() units before the first layout
+
+
+def _saved_splits() -> dict:
+    """Every saved split, ``{"charts+ribbon": [shares], ...}`` (one per set of
+    shown panes); {} when none is saved or the value is unreadable."""
+    raw = str(app_settings().value(SPLIT_KEY, "", type=str) or "")
+    try:
+        saved = json.loads(raw) if raw else {}
+    except ValueError:                         # not JSON
+        return {}
+    return saved if isinstance(saved, dict) else {}
+
+
+def load_split_shares(panes) -> "list | None":
+    """The saved shares of the Timeline's vertical split for this set of shown panes
+    (their names, top first: ``("charts", "ribbon")`` or ``("charts", "video",
+    "ribbon")``), as positive fractions summing to 1; None when none is saved for
+    these panes or the value is unreadable."""
+    vals = _saved_splits().get("+".join(panes))
+    if not isinstance(vals, list) or len(vals) != len(panes):
+        return None
+    try:
+        vals = [float(v) for v in vals]
+    except (TypeError, ValueError):            # not a list of numbers
+        return None
+    if not all(math.isfinite(v) and v > 0 for v in vals):
+        return None
+    total = sum(vals)
+    return [v / total for v in vals]
+
+
+def _apportion(shares, total: int) -> list:
+    """Split `total` pixels by `shares` (summing to 1) into whole pixels that add up
+    to `total`: the floors, plus one pixel each for the largest remainders. Shares
+    taken from whole pixels give the same pixels back at the same total."""
+    raw = [s * total for s in shares]
+    px = [int(math.floor(r)) for r in raw]
+    order = sorted(range(len(raw)), key=lambda i: raw[i] - px[i], reverse=True)
+    for i in order[:max(0, total - sum(px))]:
+        px[i] += 1
+    return px
+
+
 class TimelineWindow(QtWidgets.QMainWindow):
     """The video-editor scrubber. Its playhead **is** the app's head: it drives
     the shared `TimeContext`, so parking it here re-streams the historic slice
@@ -881,7 +934,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
         #                                      the Sources panel's "All" toggle)
         self.setWindowTitle("ferroDAC — Timeline")
         self.setAttribute(QtCore.Qt.WA_DeleteOnClose, True)   # fresh tc link per open
-        self.resize(1100, 720)
+        self.resize(1100, 720)               # the first open on this computer
+        self._restore_geometry()             # … then as it was last closed here
         self.setStyleSheet(
             f"QMainWindow,QWidget{{background:{_BG};color:{_FG};}}"
             f"QListWidget{{background:{_PANEL};border:none;outline:0;}}"
@@ -1333,8 +1387,19 @@ class TimelineWindow(QtWidgets.QMainWindow):
         # the ribbon opens tall enough for its rows (fixed pitch), within bounds
         rows = len(self._sources) + len(self._video_cover)
         rib = int(min(300, max(150, rows * self.ribbon.row_px + 40)))
-        vsplit.setSizes([570 - rib, 200, rib] if self.video_preview is not None
-                        else [630 - rib, rib])
+        self._split_default = ([570 - rib, 200, rib] if self.video_preview is not None
+                               else [630 - rib, rib])
+        vsplit.setSizes(self._split_default)
+        # … until the user drags a divider on this computer: then that split, kept
+        # per set of panes shown, applied at the first show (_restore_split)
+        self._pane_names = (["charts", "video", "ribbon"]
+                            if self.video_preview is not None else ["charts", "ribbon"])
+        self._split_restored = False
+        self._split_save = QtCore.QTimer(self)
+        self._split_save.setSingleShot(True)
+        self._split_save.setInterval(400)    # a drag's last move → save the shares
+        self._split_save.timeout.connect(self.save_split)
+        vsplit.splitterMoved.connect(self._split_moved)
         rv.addWidget(vsplit, 1)
         rv.addLayout(self._transport())
         self.perf = PerfStrip()                              # always-on resource HUD
@@ -1810,10 +1875,87 @@ class TimelineWindow(QtWidgets.QMainWindow):
             # refresh (_video_cover keys) — reuse that, don't os.listdir on the tick.
             vp.refresh_cameras(list(self._video_cover))
 
+    # -- the window's size, place and split (this computer only) ---------------
+    def _restore_geometry(self) -> None:
+        """Open at the size and place (and maximised or not) the Timeline had when it
+        was last closed on this computer; the default size when nothing readable
+        is saved. Qt moves a place that is off every screen now back onto one."""
+        raw = str(app_settings().value(GEOMETRY_KEY, "", type=str) or "")
+        if not raw:
+            return
+        try:
+            blob = QtCore.QByteArray.fromBase64(raw.encode("ascii"))
+        except UnicodeError:                   # not base64 text
+            return
+        if not self.restoreGeometry(blob):
+            log.info("timeline: the saved window size is unreadable; using the default")
+
+    def save_geometry(self) -> None:
+        """Remember the window's size and place on this computer. Only for a window
+        that is up: one closed before it was shown has no place of its own."""
+        if self.isVisible():
+            app_settings().setValue(
+                GEOMETRY_KEY, bytes(self.saveGeometry().toBase64().data()).decode("ascii"))
+
+    def _shown_panes(self) -> list:
+        """(name, splitter index) of the vertical split's shown panes, top first
+        (the video preview hides itself when there is no camera)."""
+        return [(name, i) for i, name in enumerate(self._pane_names)
+                if not self._vsplit.widget(i).isHidden()]
+
+    def _restore_split(self) -> None:
+        """Apply the split saved on this computer for the panes shown, once, when
+        the splitter has its real height (the first show, before the first paint):
+        whole pixels from the saved shares, so a split comes back to the pixel at
+        the same window size and in proportion at any other. Nothing saved for
+        these panes → the default (the ribbon tall enough for its rows)."""
+        self._split_restored = True
+        panes = self._shown_panes()
+        shares = load_split_shares([name for name, _ in panes])
+        if shares is None:
+            return
+        sizes = self._vsplit.sizes()
+        total = sum(sizes[i] for _, i in panes)
+        new = list(self._split_default)        # a hidden pane keeps its default
+        if total > 0:
+            px = _apportion(shares, total)
+        else:                                  # not laid out: Qt scales at layout
+            px = [round(sh * _SPLIT_SCALE) for sh in shares]
+        for (_, i), p in zip(panes, px, strict=True):
+            new[i] = p
+        self._vsplit.setSizes(new)
+
+    def _split_moved(self, _pos: int, _index: int) -> None:
+        self._split_save.start()               # (re)armed by every move of a drag
+
+    def save_split(self) -> None:
+        """Remember the split the user dragged, as each shown pane's share (not
+        pixels, so it holds at any window height), for this set of panes. Only a
+        drag saves it: the default split follows the number of channels."""
+        self._split_save.stop()
+        panes = self._shown_panes()
+        sizes = self._vsplit.sizes()
+        px = [sizes[i] for _, i in panes]
+        if not px or any(p <= 0 for p in px):
+            return                             # not laid out: nothing to keep
+        total = sum(px)
+        saved = _saved_splits()
+        saved["+".join(name for name, _ in panes)] = [
+            round(p / total, _SPLIT_DIGITS) for p in px]
+        app_settings().setValue(SPLIT_KEY, json.dumps(saved, sort_keys=True))
+
+    def showEvent(self, ev):
+        super().showEvent(ev)
+        if not self._split_restored:
+            self._restore_split()
+
     def closeEvent(self, ev):
         # leave the head/view exactly as-is — the dockable Player controls the
         # head independently, so closing the scrubber changes nothing.
         self._save_state()                     # remember checked sources + speed
+        if self._split_save.isActive():        # closed right after a drag
+            self.save_split()
+        self.save_geometry()                   # … and this window's size and place
         self._live_timer.stop(); self._preview_timer.stop()
         self._refresh_timer.stop(); self._cov_timer.stop()
         self._search_timer.stop()
