@@ -62,9 +62,13 @@ def test_signature_ignores_who_shared_and_unknown_keys_but_not_sizes():
     t = _tree(h([0.3, 0.7], P("a"), P("b")))
     sig = A.signature(t)
     assert A.signature({**t, "shared_by": "LABOR-1", "shared_at": "2026-12-16T14:03:12Z",
-                        "legends": {"a": [0.1, 0.2]}}) == sig
+                        "from_a_later_version": {"a": [0.1, 0.2]}}) == sig
     assert A.signature(_tree(h([0.31, 0.69], P("a"), P("b")))) != sig
     assert len(sig) == 64 and A.signature(json.loads(json.dumps(t))) == sig
+    # a legend dragged aside is part of the arrangement (PR 15): it signs; a tree
+    # without one keeps the signature it had before legends existed
+    assert A.signature({**t, "legends": {"a": [0.1, 0.2]}}) != sig
+    assert A.signature({**t, "legends": {}}) == sig
 
 
 # -- validation ------------------------------------------------------------------------
@@ -767,3 +771,100 @@ def test_panel_rows_of_a_layout_dict():
                                                          "group": "g"}, 5, {"kind": "x"}]}
     assert A.panel_rows_of(layout) == [("g", "group", None), ("c", "chart", "g")]
     assert A.panel_rows_of({"panels": 5}) == [] and A.panel_rows_of(None) == []
+
+
+# -- legends (PR 15, Q-A4: a dragged legend is part of the arrangement) ----------------
+
+def _with_legends(t, **legends):
+    return {**t, "legends": dict(legends)}
+
+
+def test_a_legends_place_is_canonical_clamped_and_rounded():
+    t = _tree(h([0.5, 0.5], P("c1"), P("c2")))
+    raw = _with_legends(t, c2=[0.123456, 1.2], c1=(-0.5, 0.5),
+                        bad=["x", 0.1], nan=[float("nan"), 0.1], short=[0.1])
+    assert A.canonical(raw)["legends"] == {"c1": [0.0, 0.5], "c2": [0.1235, 1.0]}
+    assert list(A.canonical(raw)["legends"]) == ["c1", "c2"]          # sorted by id
+    assert "legends" not in A.canonical(_with_legends(t))             # none: no key
+    assert A.valid(_with_legends(t, c1="not a place"))                # never invalid
+    assert A.valid({**t, "legends": "not an object"})
+    assert "legends" not in A.canonical({**t, "legends": "not an object"})
+
+
+def test_fit_keeps_the_legends_of_panels_that_have_one():
+    t = _with_legends(_tree(h([0.5, 0.25, 0.25], P("c1"), P("n2"), P("c3"))),
+                      c1=[0.1, 0.9], n2=[0.5, 0.5], c3=[0.2, 0.2], gone=[0.3, 0.3])
+    rs = [("c1", "chart", None), ("n2", "numeric", None), ("c3", "specwf", None)]
+    assert A.fit(t, rs)["legends"] == {"c1": [0.1, 0.9], "c3": [0.2, 0.2]}
+    assert "legends" not in A.fit(t, [("n2", "numeric", None)])
+
+
+def test_the_diff_takes_a_legend_more_than_half_a_point_away_or_dragged_in_one_only():
+    t = _tree(h([0.5, 0.5], P("c1"), P("c2")))
+    a = _with_legends(t, c1=[0.2, 0.3])
+    assert A.diff(a, _with_legends(t, c1=[0.2049, 0.3])) == []          # 0.49 point
+    assert [k for _w, k, _p in A.diff(a, _with_legends(t, c1=[0.2, 0.3051]))] == ["legend"]
+    assert [k for _w, k, _p in A.diff(a, t)] == ["legend"]              # default place
+    assert [k for _w, k, _p in A.diff(t, a)] == ["legend"]
+    assert A.diff(a, a) == [] and A.max_error(a, t) == 0.0              # (measures splits)
+
+
+def test_set_legend_moves_one_legend_and_none_puts_it_back():
+    t = _tree(h([0.5, 0.5], P("c1"), P("c2")))
+    assert A.set_legend(t, "c1", [0.25, 0.75]) and t["legends"] == {"c1": [0.25, 0.75]}
+    assert not A.set_legend(t, "c1", [0.25, 0.75])                     # unchanged
+    assert A.set_legend(t, "c2", (0.9, 0.1)) and list(t["legends"]) == ["c1", "c2"]
+    assert A.set_legend(t, "c1", None) and A.set_legend(t, "c2", None)
+    assert "legends" not in t
+
+
+def test_a_key_with_legends_survives_the_shared_arrangement_paths():
+    t = _with_legends(_tree(h([0.5, 0.5], P("c1"), P("c2"))), c1=[0.1, 0.8])
+    rs = [("c1", "chart", None), ("c2", "chart", None)]
+    key = A.new_key(t, "LABOR-1", "2026-12-16T14:03:12Z")
+    assert key["legends"] == {"c1": [0.1, 0.8]} and A.valid(key)
+    info = A.effective_shared({"layout": {}, "arrangement": key}, None, rs)
+    assert info["rule"] == 1 and A.fit(info["tree"], rs)["legends"] == {"c1": [0.1, 0.8]}
+    assert A.key_of(info)["legends"] == {"c1": [0.1, 0.8]}               # written back
+    rec = {"shared": info["tree"], "from": "key", "shared_by": "LABOR-1",
+           "shared_at": "2026-12-16T14:03:12Z", "kinds": {"c1": "chart", "c2": "chart"}}
+    dropped = A.content_write({"layout": {}}, {"panels": []}, A.restore_for({}, rec))
+    assert dropped["arrangement"]["legends"] == {"c1": [0.1, 0.8]}       # restored
+
+
+def test_a_layout_write_puts_the_panel_order_before_the_arrangement():
+    key = A.new_key(_tree(P("c1")), "LABOR-1", "2026-12-16T14:03:12Z")
+    order = {"bars-1": ["ui/s2", "ui/s1"]}
+    old = {"version": 1, "layout": {}, "arrangement": key, "panel_order": {"x": ["a"]},
+           "later": 1}
+    out = A.content_write(old, {"panels": []}, None, order=order)
+    assert out["panel_order"] == order and list(out)[-1] == "arrangement"
+    assert out["later"] == 1
+    fresh = A.content_write({"version": 1, "layout": {}, "arrangement": key},
+                            {"panels": []}, None, order=order)
+    assert list(fresh)[-2:] == ["panel_order", "arrangement"]
+    assert "panel_order" not in A.content_write(old, {"panels": []}, None, order={})
+    assert A.content_write(old, {"panels": []}, None)["panel_order"] == {"x": ["a"]}
+    new = A.new_layout_write(None, {"panels": []}, None, key, order=order)
+    assert new["panel_order"] == order and list(new)[-1] == "arrangement"
+    solo = A.solo_write(None, {"layout": {}, "dock": {}}, key, order=order)
+    assert solo["panel_order"] == order and list(solo)[-1] == "arrangement"
+
+
+def test_the_store_keeps_this_benchs_order_and_view_per_layout(tmp_path):
+    path = str(tmp_path / "arrangements" / "p.json")
+    store = A.ArrangementStore(path)
+    store.note_order("Main", {"bars-1": ("bars", ["ui/s2", "ui/s1"]), "empty": ("chart", [])})
+    store.note_view("Main", {"chart-3": ("chart", {"y": [1.0, 2.0], "logy": False})})
+    store.note_view(A.UNBOUND, {"wf-4": ("waterfall", {"levels": [0.5, 3.0]})})
+    assert store.dirty and store.save()
+    again = A.ArrangementStore.load(path)
+    assert again.order("Main") == {"bars-1": ("bars", ["ui/s2", "ui/s1"])}
+    assert again.view("Main") == {"chart-3": ("chart", {"y": [1.0, 2.0], "logy": False})}
+    assert again.view(A.UNBOUND) == {"wf-4": ("waterfall", {"levels": [0.5, 3.0]})}
+    assert again.order("Other") == {} and again.view("Other") == {}
+    again.note_view("Main", {})                    # every view fits itself again
+    assert again.view("Main") == {} and "view" not in again.record("Main")
+    assert again.move("Main", "Renamed") and again.order("Renamed")   # follows a rename
+    again.data["layouts"]["Renamed"]["order"]["junk"] = ["not", 1]    # a hand edit
+    assert "junk" not in again.order("Renamed")
