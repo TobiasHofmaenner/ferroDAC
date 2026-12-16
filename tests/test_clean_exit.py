@@ -132,3 +132,26 @@ def test_coverage_data_is_written(tmp_path):
     # parallel = true in [tool.coverage.run] suffixes the name (.coverage.<host>.<pid>…)
     written = [p for p in data_dir.glob(".coverage*") if p.stat().st_size > 0]
     assert written, f"no coverage data written:\n{out}"
+
+
+def test_a_failing_shutdown_step_still_stops_what_aborts_the_exit(qapp, make_window):
+    """MainWindow.closeEvent stops the device manager, the engine and the store
+    writer even when an earlier shutdown step raises. When a raise skipped them,
+    the manager's discovery QThread kept running, and Qt aborted the process at
+    exit ("QThread: Destroyed while thread '' is still running", SIGABRT). The
+    writer's final flush never ran either."""
+    w = make_window()
+    assert w.manager._scan.isRunning()                    # discovery is scanning
+
+    def failing_disconnect():
+        raise RuntimeError("a shutdown step failed")
+
+    w.hub.disconnect = failing_disconnect
+    try:
+        with pytest.raises(RuntimeError, match="a shutdown step failed"):
+            w.close()                                     # the error still surfaces
+    finally:
+        del w.hub.disconnect                              # (the disposal closes again)
+    assert not w.manager._scan.isRunning()                # …the scan thread is done
+    assert w.engine._closed                               # the engine shut down
+    assert w.store_writer is None or w.store_writer._flusher is None   # flushed

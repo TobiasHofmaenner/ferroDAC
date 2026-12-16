@@ -6428,6 +6428,33 @@ class MainWindow(QMainWindow):
             self._place_fullscreen_note()         # …and the refusal pill
 
     def closeEvent(self, event):  # noqa: N802
+        try:
+            self._shutdown_before_producers()
+        finally:
+            # Producers stop BEFORE the durable writer: devices stop streaming, the
+            # engine does its final drain (delivering the tail into the writer's
+            # pump), and only THEN the writer flushes + builds final rollups. The old
+            # order (writer first) silently dropped everything sampled after its last
+            # flush on every orderly exit — against the writer's own lossless
+            # guarantee.
+            # In a `finally`: a step above that raises must not skip these. It left
+            # the device manager's discovery QThread running, so Qt aborted the
+            # process at exit ("QThread: Destroyed while thread '' is still
+            # running", SIGABRT), and the writer's final flush never ran.
+            self.manager.stop()
+            self.engine.shutdown()
+            if self.store_writer is not None:
+                self.store_writer.stop()    # deliver the backlog, flush, final rollups
+            super().closeEvent(event)
+            # closing the MAIN window quits the app — otherwise a still-open
+            # Timeline or config dialog (a top-level window) keeps the Qt event loop
+            # alive and the process never exits. (quitOnLastWindowClosed only fires
+            # if nothing lingers.)
+            QApplication.quit()
+
+    def _shutdown_before_producers(self) -> None:
+        """closeEvent's first part: everything that stops before the device manager,
+        the engine and the store writer."""
         if getattr(self, "procedures", None) is not None:
             self.procedures.shutdown()      # cancel runs (bounded join) before the
             #                                 render FIFO, the tags save and git stop
@@ -6467,20 +6494,6 @@ class MainWindow(QMainWindow):
         if getattr(self, "_prefetcher", None) is not None:
             self._prefetcher.stop()         # stop the playback prefetch worker
         self.dashboard.shutdown()
-        # Producers stop BEFORE the durable writer: devices stop streaming, the
-        # engine does its final drain (delivering the tail into the writer's pump),
-        # and only THEN the writer flushes + builds final rollups. The old order
-        # (writer first) silently dropped everything sampled after its last flush
-        # on every orderly exit — against the writer's own lossless guarantee.
-        self.manager.stop()
-        self.engine.shutdown()
-        if self.store_writer is not None:
-            self.store_writer.stop()        # deliver the backlog, flush, final rollups
-        super().closeEvent(event)
-        # closing the MAIN window quits the app — otherwise a still-open Timeline or
-        # config dialog (a top-level window) keeps the Qt event loop alive and the
-        # process never exits. (quitOnLastWindowClosed only fires if nothing lingers.)
-        QApplication.quit()
 
 
 # --------------------------------------------------------------------------- #
