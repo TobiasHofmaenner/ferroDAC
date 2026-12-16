@@ -1245,7 +1245,9 @@ class ProcedureHost(QObject):
                 ev.set()
                 return
             if not files:
-                box["error"] = "the plot could not be rendered (see the log)"
+                why = (box.get("job") or {}).get("error")   # §22 I-16: hub data missing
+                box["error"] = (f"the plot could not be rendered: {why}" if why
+                                else "the plot could not be rendered (see the log)")
             else:
                 src = files[0]["abspath"]
                 try:

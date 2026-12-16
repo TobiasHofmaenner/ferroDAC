@@ -2050,6 +2050,15 @@ def build_control_surface(app) -> ControlSurface:
             raise ControlError("nothing to export — no data sources")
         return d
 
+    def _checked(d):
+        """The export's reader (DESIGN §22 I-16): a hub read that fails, or a hub
+        coverage unknown for a source this PC does not hold, stops the export with
+        the channel and the span named instead of leaving them out silently."""
+        from ..store.exportcheck import CheckedExportReader
+        return CheckedExportReader(d["resolver"],
+                                   {k: (m or {}).get("name", "")
+                                    for k, m in d["sources"].items()})
+
     def _export_csv(p):
         d = _export_inputs(p)
         import shutil
@@ -2057,8 +2066,9 @@ def build_control_surface(app) -> ControlSurface:
         from ..store import export_window
         tmp = tempfile.mkdtemp()
         try:
-            export_window(tmp, d["sources"], d["resolver"], d["t0"], d["t1"],
-                          fill=bool(p.get("fill")), tags=d["tags"], store=d["store"])
+            manifest = export_window(tmp, d["sources"], _checked(d), d["t0"], d["t1"],
+                                     fill=bool(p.get("fill")), tags=d["tags"],
+                                     store=d["store"])
             path = os.path.join(tmp, "data.csv")
             text = ""
             if os.path.isfile(path):
@@ -2073,16 +2083,19 @@ def build_control_surface(app) -> ControlSurface:
                 f"CSV is {len(text)} bytes (>2 MB) — narrow t0/t1, or use export.window "
                 "to write the bundle to disk")
         return {"t0": d["t0"], "t1": d["t1"], "bytes": len(text),
-                "rows": max(0, text.count("\n") - 1), "csv": text}
+                "rows": max(0, text.count("\n") - 1), "csv": text,
+                "warnings": list(manifest.get("warnings", []))}
     s.query("export.csv", _export_csv,
             description="Export the scalar data.csv for a time window and RETURN it as text "
                         "(time_iso + time_epoch_s + one column per scalar source, read via the "
                         "resolver = RAM+store+hub). Defaults to the current replay window + all "
                         "curated sources; pass t0/t1 (unix s) + fill=true for forward-fill. "
-                        "Errors over ~2 MB — use export.window for large spans / traces.",
+                        "Errors over ~2 MB — use export.window for large spans / traces. "
+                        "Errors, naming the channel and the span, when hub data it should "
+                        "hold could not be read; 'warnings' lists what it could not check.",
             params={"t0": {"type": "number"}, "t1": {"type": "number"},
                     "fill": {"type": "boolean"}},
-            returns="{t0, t1, bytes, rows, csv}")
+            returns="{t0, t1, bytes, rows, csv, warnings}")
 
     def _export_window_verb(p):
         d = _export_inputs(p)
@@ -2093,7 +2106,7 @@ def build_control_surface(app) -> ControlSurface:
             stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(d["t1"]))
             dest = os.path.join(tempfile.gettempdir(), f"ferrodac_export_{stamp}")
         dest = str(dest)
-        manifest = export_window(dest, d["sources"], d["resolver"], d["t0"], d["t1"],
+        manifest = export_window(dest, d["sources"], _checked(d), d["t0"], d["t1"],
                                  fill=bool(p.get("fill")), tags=d["tags"], store=d["store"],
                                  media_root=d["root"])
         return {"dest": dest, "t0": d["t0"], "t1": d["t1"],
@@ -2103,7 +2116,9 @@ def build_control_surface(app) -> ControlSurface:
                            "data.csv (scalars) + trace_<n>.csv (spectra) + tags.csv + media + "
                            "manifest.json (reimportable). Read via the resolver. Defaults to the "
                            "current replay window; 'dest' overrides the folder (default a temp "
-                           "dir); fill=true forward-fills. Returns the dest path + manifest.",
+                           "dir); fill=true forward-fills. Returns the dest path + manifest. "
+                           "Errors, naming the channel and the span, when hub data it "
+                           "should hold could not be read.",
                params={"t0": {"type": "number"}, "t1": {"type": "number"},
                        "fill": {"type": "boolean"}, "dest": {"type": "string"}},
                returns="{dest, t0, t1, sources, manifest}")

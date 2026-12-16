@@ -55,7 +55,14 @@ _SLOW_RPC = 0.5         # seconds: a failed GetCoverage this slow sat on its dea
 class HubReadError(RuntimeError):
     """A hub read failed: the RPC errored or the hub refused the window. Raised
     by the strict reads, never by the display paths, so a caller can tell a
-    failure from a window that holds no data."""
+    failure from a window that holds no data. ``series`` and ``span`` (t0, t1)
+    name what could not be read when the read knows it (the export check names
+    them to the user, store.exportcheck); None otherwise."""
+
+    def __init__(self, msg: str = "", *, series=None, span=None):
+        super().__init__(msg)
+        self.series = None if series is None else str(series)
+        self.span = None if span is None else (float(span[0]), float(span[1]))
 
 
 class _Unknown(list):
@@ -86,16 +93,18 @@ def _warn_limited(kind: str, msg: str, *args) -> None:
     log.warning(msg, *args)
 
 
-def _rpc_error(what: str, exc: Exception) -> HubReadError:
-    """A HubReadError naming the read and the RPC status (when it has one)."""
+def _rpc_error(what: str, exc: Exception, series=None, span=None) -> HubReadError:
+    """A HubReadError naming the read and the RPC status (when it has one), with the
+    series and span it failed on (HubReadError.series / .span) when given."""
     code = getattr(exc, "code", None)
     details = getattr(exc, "details", None)
     if callable(code) and callable(details):
         try:
-            return HubReadError(f"{what}: {code().name}: {details()}")
+            return HubReadError(f"{what}: {code().name}: {details()}",
+                                series=series, span=span)
         except Exception:                            # noqa: BLE001 — a bare RpcError
             pass
-    return HubReadError(f"{what}: {exc}")
+    return HubReadError(f"{what}: {exc}", series=series, span=span)
 
 
 class HubReadTier:
@@ -184,7 +193,7 @@ class HubReadTier:
         else:
             cov = self.coverage(series)
         if isinstance(cov, _Unknown):
-            raise HubReadError(f"hub coverage of {series} is not known")
+            raise HubReadError(f"hub coverage of {series} is not known", series=series)
         return cov
 
     def _recheck_unknown(self, series, ent) -> list:
@@ -217,7 +226,7 @@ class HubReadTier:
                 pb.CoverageRequest(source=str(series), token=self.token),
                 timeout=self.bulk_timeout)
         except Exception as exc:                     # noqa: BLE001 — named, then raised
-            raise _rpc_error(f"hub coverage of {series}", exc) from exc
+            raise _rpc_error(f"hub coverage of {series}", exc, series=series) from exc
         cov = [(iv.t0, iv.t1) for iv in resp.intervals]
         self._cov_cache[series] = (time.monotonic(), cov)
         return cov
@@ -317,7 +326,8 @@ class HubReadTier:
         try:
             return self.stub.ReadRaw(req, timeout=timeout)
         except Exception as exc:                     # noqa: BLE001 — named, then raised
-            raise _rpc_error(f"hub read of {series} [{a!r}, {b!r}]", exc) from exc
+            raise _rpc_error(f"hub read of {series} [{a!r}, {b!r}]", exc,
+                             series=series, span=(a, b)) from exc
 
     def _split(self, a, b, total) -> list:
         """The edges of the k equal-time sub-windows a refused [a, b] (holding
@@ -348,7 +358,8 @@ class HubReadTier:
             resp = self._raw_rpc(series, a, b, timeout, 0)
             if resp.total_values > 0 and len(resp.t) == 0:
                 raise HubReadError(f"hub refused {series} [{a!r}, {b!r}] "
-                                   f"({resp.total_values} samples) even unpaged")
+                                   f"({resp.total_values} samples) even unpaged",
+                                   series=series, span=(a, b))
             return np.asarray(resp.t, dtype="f8"), np.asarray(resp.v, dtype="f8")
         edges = self._split(a, b, resp.total_values)
         ts, vs = [], []
@@ -392,7 +403,7 @@ class HubReadTier:
             return self.stub.ReadRawTrace(req, timeout=timeout)
         except Exception as exc:                     # noqa: BLE001 — named, then raised
             raise _rpc_error(f"hub trace read of {series} [{a!r}, {b!r}]",
-                             exc) from exc
+                             exc, series=series, span=(a, b)) from exc
 
     @staticmethod
     def _trace_blocks(resp) -> list:
@@ -416,7 +427,8 @@ class HubReadTier:
             resp = self._trace_rpc(series, a, b, timeout, 0)
             if resp.total_values > 0 and len(resp.blocks) == 0:
                 raise HubReadError(f"hub refused {series} [{a!r}, {b!r}] "
-                                   f"({resp.total_values} values) even unpaged")
+                                   f"({resp.total_values} values) even unpaged",
+                                   series=series, span=(a, b))
             return self._trace_blocks(resp)
         edges = self._split(a, b, resp.total_values)
         out = []

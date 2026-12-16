@@ -109,6 +109,23 @@ def _extensions_root() -> str:
 DEFAULT_CONTROL_PORT = 8765
 
 
+def _missing_text(missing) -> str:
+    """The plot export's failure (DESIGN §22 I-16), naming each curve and the spans
+    the hub did not deliver; "" when nothing is missing."""
+    if not missing:
+        return ""
+    from .chartcomplete import span_text
+    parts = []
+    for name, key, spans in missing:
+        where = ", ".join(span_text(a, b) for a, b in spans[:3])
+        if len(spans) > 3:
+            where += f" and {len(spans) - 3} more"
+        label = name if name == key else f"{name} ({key})"
+        parts.append(f"{label} for {where}")
+    return ("could not read " + "; ".join(parts) + " from the hub — no plot was "
+            "written. Try again when the hub answers.")
+
+
 # --------------------------------------------------------------------------- #
 #  Main window — dockable shell
 # --------------------------------------------------------------------------- #
@@ -271,6 +288,14 @@ class MainWindow(QMainWindow):
             # a failed chart read is retried with backoff on the GUI thread (§22 I-14)
             later=lambda ms, fn: QTimer.singleShot(ms, fn),
         )
+        # §22 I-16: each parked chart says whether all its data is in (a corner badge
+        # and the status-bar summary), checked against the hub's and the local store's
+        # coverage; the 500 ms live tick drives its periodic pass
+        from .chartcomplete import ChartCompleteness
+        self.chart_complete = ChartCompleteness(
+            self.chart_feed, resolver=lambda: self.resolver, reads=lambda: self.reads,
+            time_context=lambda: self.time_context,
+            panels=lambda: self.dashboard.panels())
 
         # the dashboard renders through the replay playback bus when available,
         # else straight off the engine (data plane disabled) — identical live.
@@ -595,6 +620,13 @@ class MainWindow(QMainWindow):
             self._load_bar.setFormat("loading %p%")
             self._load_bar.setVisible(False)
             self.statusBar().addPermanentWidget(self._load_bar)
+            # §22 I-16: "All chart data loaded" / "Loading chart data NN %" /
+            # "N charts incomplete — click to retry"; hidden while live
+            from .chartstatus import ChartDataStatus
+            self._chart_data_status = ChartDataStatus()
+            self._chart_data_status.on_retry = lambda: self.chart_complete.retry()
+            self.chart_complete.on_summary = self._chart_data_status.set_summary
+            self.statusBar().addPermanentWidget(self._chart_data_status)
         # the what/why/ETA/cancel readout for every background Task (§21.3)
         from .tasks import TaskStatusWidget
         self.statusBar().addPermanentWidget(TaskStatusWidget(self._tasks, self))
@@ -3628,7 +3660,9 @@ class MainWindow(QMainWindow):
         It exports once the copies' window draws and the re-stream have landed
         (two polls in a row, 50 ms apart, so queued deliveries and autoranges
         settle). After `timeout_s` it exports what it has, says the plots may be
-        incomplete, and logs a warning. One render runs at a time: a render asked
+        incomplete, and logs a warning. A window read that could not serve a span
+        once its retries ran out (DESIGN §22 I-14/I-16: the hub did not answer)
+        writes NO plot: on_done([]) and the status bar names the curve and span. One render runs at a time: a render asked
         for while another runs waits its turn in the render FIFO
         (`_render_offscreen`, shared with procedure plots, DESIGN §18.4).
 
@@ -3750,7 +3784,9 @@ class MainWindow(QMainWindow):
                                          reads=self.reads, runner=self._tasks,
                                          gui_pump=self._gui_bridge.post_and_wait,
                                          parent=self, prebuilt=job["prebuilt"],
-                                         sources=job["sources"])
+                                         sources=job["sources"],
+                                         # a failed hub read is retried (§22 I-14)
+                                         later=lambda ms, fn: QTimer.singleShot(ms, fn))
             render.start()                     # private park: query draws + re-stream
         except Exception:                      # noqa: BLE001 — report, never wedge
             logging.getLogger("ferrodac").warning(
@@ -3770,21 +3806,33 @@ class MainWindow(QMainWindow):
             timer.deleteLater()
             self._plot_render = None
             out = []
+            failed = ""
             try:
-                if not complete:
+                # §22 I-16: hub data a read could not serve (its retries ran out)
+                # fails the export — never a plot that silently misses it
+                failed = _missing_text(render.missing())
+                if failed:
                     logging.getLogger("ferrodac").warning(
-                        "%s: data still loading after %g s — exporting what has "
-                        "landed", label, timeout_s)
-                out = self._export_offscreen_plots(render, dest_dir, spec)
+                        "%s failed: %s", label, failed)
+                    job["error"] = failed
+                else:
+                    if not complete:
+                        logging.getLogger("ferrodac").warning(
+                            "%s: data still loading after %g s — exporting what has "
+                            "landed", label, timeout_s)
+                    out = self._export_offscreen_plots(render, dest_dir, spec)
             finally:
                 render.close()
-            if complete:
+            if complete and not failed:
                 self.statusBar().clearMessage()
             try:
                 done(out)
             finally:
-                if not complete:               # shown last: the caller's message
+                if failed:                     # shown last: the caller's message
                     self.statusBar().showMessage(   # must not hide it
+                        f"{label} failed: {failed}", 20000)
+                elif not complete:
+                    self.statusBar().showMessage(
                         f"{label}: data still loading after {timeout_s:g} s "
                         "— the plots may be incomplete", 10000)
                 QTimer.singleShot(0, self._pump_render_queue)   # the next in line
@@ -4220,7 +4268,9 @@ class MainWindow(QMainWindow):
         the export still runs, the failure is reported to the log, and the
         returned manifest carries ``flush_failed: True`` and a warning. `on_ok(man)`
         / `on_fail(msg)` run on the GUI thread. A failed hub read fails the export
-        (on_fail); an export that finished with manifest warnings (a hub coverage
+        (on_fail), naming the channel and the span (store.exportcheck, §22 I-16), and
+        so does a hub coverage it could not fetch for a source this PC does not
+        hold; an export that finished with manifest warnings (a hub coverage
         it could not fetch, a failed flush) shows them in the status bar after
         on_ok. Returns the Task, or None when there is no runner
         or resolver or an export with the same `exclusive` key is still running
@@ -4244,7 +4294,13 @@ class MainWindow(QMainWindow):
                 except Exception:                    # noqa: BLE001 — export anyway, flagged
                     report(logging.getLogger("ferrodac"), "export pre-flush", path=dest)
                     unflushed = ["(flush raised; see the log)"]
-            man = export_window(dest, sources, resolver, t0, t1, tags=tags,
+            # §22 I-16: a hub read that fails, or a hub coverage unknown for a
+            # source this PC does not hold, stops the export with the channel and
+            # the span named — never a silently incomplete bundle
+            from ..store.exportcheck import CheckedExportReader
+            reader = CheckedExportReader(resolver, {k: (m or {}).get("name", "")
+                                                    for k, m in sources.items()})
+            man = export_window(dest, sources, reader, t0, t1, tags=tags,
                                 store=store, media_root=root)
             if unflushed and isinstance(man, dict):
                 man["flush_failed"] = True
@@ -5271,6 +5327,9 @@ class MainWindow(QMainWindow):
         if tc.following:
             self.chart_feed.trim_live(tc.window[0])
         self.dashboard.set_time_window(*tc.window)   # waterfalls track the window
+        complete = getattr(self, "chart_complete", None)
+        if complete is not None:
+            complete.check()                         # §22 I-16: is the data all in?
 
     def _tc_play_tick(self) -> None:
         """Walk the parked head forward while playing — a FIXED sim-step per frame

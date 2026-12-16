@@ -247,6 +247,68 @@ def test_export_csv_and_window(control_surface, tmp_path):
 
 
 @pytest.mark.ui
+def test_export_verbs_fail_loudly_on_hub_data_they_could_not_read(control_surface,
+                                                                   tmp_path):
+    """DESIGN §22 I-16: export.csv / export.window name the channel and the span a hub
+    read failed on, and stop on a hub coverage they could not fetch for a source only
+    the hub holds — before, export.csv returned a CSV without that source's data (the
+    manifest warning it wrote was dropped). export.csv now also returns the warnings."""
+    from ferrodac.net.readtier import HubReadError
+    w, s = control_surface
+    if getattr(w, "resolver", None) is None:
+        pytest.skip("no resolver/durable store in this build")
+
+    class Hub:                                         # GetCoverage / ReadRaw fail
+        cov_down = True
+
+        def coverage(self, series):
+            return [(1002.0, 1008.0)] if series == "hub/y" else []
+
+        def coverage_strict(self, series):
+            if self.cov_down:
+                raise HubReadError(f"hub coverage of {series}: UNAVAILABLE")
+            return self.coverage(series)
+
+        def cached_coverage(self, series):
+            return []
+
+        def query(self, series, t0, t1, max_points=2000):
+            return [], []
+
+        def read_raw(self, series, t0, t1):
+            return [], []
+
+        def read_raw_bulk(self, series, t0, t1):
+            raise HubReadError(f"hub read of {series}: DEADLINE_EXCEEDED",
+                               series=series, span=(t0, t1))
+
+    hub = Hub()
+    w.resolver.set_remote(hub)
+    try:
+        w.dashboard._sources["hub/y"] = SourcePort(
+            "hub/y", "Foreline", "float", "mbar", "Hub", "device")
+        with pytest.raises(ControlError) as ei:
+            s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read")
+        assert "Foreline · Hub (hub/y)" in str(ei.value)
+        assert "did not say which data it holds" in str(ei.value)
+        from ferrodac.store.exportcheck import span_text
+        hub.cov_down = False
+        with pytest.raises(ControlError) as ei:
+            s.dispatch("export.window", {"t0": 1000.0, "t1": 1010.0,
+                                         "dest": str(tmp_path / "b")}, scope="control")
+        assert "Foreline · Hub (hub/y)" in str(ei.value)
+        assert span_text(1002.0, 1008.0) in str(ei.value)
+        del w.dashboard._sources["hub/y"]
+        w.dashboard._sources["dev/x"] = SourcePort(
+            "dev/x", "X", "float", "µV", "Dev", "device")
+        w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
+        out = s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read")
+        assert out["warnings"] == [] and "[µV]" in out["csv"]
+    finally:
+        w.resolver.clear_remote()
+
+
+@pytest.mark.ui
 def test_record_start_stop_status(control_surface):
     w, s = control_surface
     if getattr(w, "_recording", None) is None:

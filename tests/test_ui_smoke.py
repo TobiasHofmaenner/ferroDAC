@@ -1878,6 +1878,46 @@ def test_recording_plot_export_times_out_but_exports(qapp, make_window, monkeypa
 
 
 @pytest.mark.ui
+def test_recording_plot_export_fails_loudly_on_hub_data_it_could_not_read(
+        qapp, make_window, monkeypatch, tmp_path):
+    """DESIGN §22 I-16: a window read that could not serve a span (a hub Query that
+    failed, a hub coverage not known) still failed after its retries — the plot
+    export writes NO plot and says which curve and which span it could not read,
+    instead of writing a plot that silently misses that data (before: the PNG was
+    written, the failure shown nowhere). A read that heals on a retry exports."""
+    import time as _time
+    import ferrodac.ui.chartfeed as chartfeed
+    calls = _spy_exporter(monkeypatch)
+    monkeypatch.setattr(chartfeed, "_RETRY_MS", (10, 10, 10))
+    w = make_window()
+    try:
+        _, rid = _recording_with_chart(w, _time.time())
+        real = w.resolver.query_display
+        flaky = {"left": 10**6}
+
+        def hub_gone(series, t0, t1, max_points=2000, local_only=False, bracket=False):
+            x, y, failed = real(series, t0, t1, max_points, local_only, bracket)
+            if flaky["left"] > 0:
+                flaky["left"] -= 1
+                return x[:0], y[:0], [(float(t0), float(t1))]
+            return x, y, failed
+        monkeypatch.setattr(w.resolver, "query_display", hub_gone)
+        got = []
+        w._render_recording_plots(rid, str(tmp_path), on_done=got.append)
+        assert _process_until(qapp, lambda: got, 15.0)
+        msg = w.statusBar().currentMessage()
+        assert got == [[]] and calls == []             # no plot written
+        assert "could not read" in msg and "dev/a" in msg and "no plot was written" in msg
+        flaky["left"] = 1                              # one failure, healed on retry #1
+        again = []
+        w._render_recording_plots(rid, str(tmp_path), on_done=again.append)
+        assert _process_until(qapp, lambda: again, 15.0)
+        assert len(again[0]) == 1 and calls and calls[0] > 100
+    finally:
+        w.close()
+
+
+@pytest.mark.ui
 def test_recording_plot_export_answered_when_window_closes(qapp, make_window,
                                                             monkeypatch, tmp_path):
     """Closing the window while an export waits for its data stops it, deletes its

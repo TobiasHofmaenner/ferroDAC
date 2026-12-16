@@ -174,7 +174,8 @@ class _HubStub:
     """The hub's Store service over a real ZarrStore (the hub's Query servicer is
     ``store.query`` — server/hub/service.py). ``fail_next(n)`` makes the next n
     Query RPCs time out (a 4 s deadline under load); ``fail_coverage`` = n makes
-    the next n GetCoverage RPCs time out."""
+    the next n GetCoverage RPCs time out; ``down`` = True makes every RPC time out
+    (a hub gone, until it is set False)."""
 
     def __init__(self, store, keys):
         self.store, self.keys = store, keys
@@ -184,11 +185,17 @@ class _HubStub:
         self.failed = 0
         self.fail_coverage = 0
         self.coverage_failed = 0
+        self.down = False
+
+    def _gone(self, what):
+        if self.down:
+            raise _HubTimeout(f"DEADLINE_EXCEEDED ({what}: the hub is down)")
 
     def fail_next(self, n) -> None:
         self.fail_queries |= set(range(self.queries + 1, self.queries + 1 + n))
 
     def GetCoverage(self, req, timeout=None):        # noqa: N802 — gRPC stub API
+        self._gone("GetCoverage")
         if self.fail_coverage > 0:
             self.fail_coverage -= 1
             self.coverage_failed += 1
@@ -199,6 +206,7 @@ class _HubStub:
 
     def Query(self, req, timeout=None):              # noqa: N802
         self.queries += 1
+        self._gone("Query")
         if self.queries in self.fail_queries:
             self.failed += 1
             raise _HubTimeout(f"DEADLINE_EXCEEDED (query #{self.queries})")
@@ -207,6 +215,7 @@ class _HubStub:
 
     def ReadRaw(self, req, timeout=None):            # noqa: N802
         self.raw_reads += 1
+        self._gone("ReadRaw")
         t, v = self.store.read_raw(req.source, req.t0, req.t1)
         return types.SimpleNamespace(t=t, v=v, total_values=len(t))
 
@@ -312,7 +321,7 @@ class _FrameReads:
 class _Rig:
     """The viewer app's chart data plane, wired as app.py wires it."""
 
-    def __init__(self, monkeypatch, *, pass_every=PASS_EVERY, signal=None):
+    def __init__(self, monkeypatch, *, pass_every=PASS_EVERY, signal=None, hole=None):
         from ferrodac.core.history import HistoryBuffer
         from ferrodac.store import (PlaybackPrefetcher, PrefetchCache, RamTier,
                                     Resolver, TimeContext, ZarrStore)
@@ -334,6 +343,8 @@ class _Rig:
         # the hub's complete copy (1 Hz, 12 h, two sources)
         hub_store = ZarrStore(os.path.join(tempfile.mkdtemp(), "hub"))
         t = HUB_T0 + np.arange(int(HUB_T1 - HUB_T0) + 1, dtype="f8")
+        if hole is not None:                           # the hub has not received it yet
+            t = t[(t < hole[0]) | (t > hole[1])]
         for k in KEYS:
             hub_store.add_source(k, name=k, unit="mbar")
             hub_store.append(k, t, (signal or _signal)(k, t), epoch="e0")
@@ -1292,3 +1303,288 @@ def test_a_drag_keeps_every_curve_in_the_y_view(rig):
                        f"({gone[0]}..{gone[-1]}), {rows[-1]['n_view']} points in the X "
                        f"view at rest, Y autorange {vb.autoRangeEnabled()[1]}")
     assert not bad, "\n".join(bad)
+
+
+# -- completeness (DESIGN §22 I-16) -------------------------------------------------
+
+def _completeness(r, every=30):
+    """The app's ChartCompleteness over the rig's feed (app.py builds it so), its
+    periodic check() on the frame clock every `every` frames (the app's 500 ms live
+    tick). After every frame the rig records where a chart said Complete while one of
+    its reads was in flight, due or failed, or a stretch of its view that the hub
+    holds was not drawn (`r.false_complete`)."""
+    from ferrodac.store.intervals import intersect
+    from ferrodac.ui.chartcomplete import COMPLETE, ChartCompleteness, holes
+    cc = ChartCompleteness(r.feed, resolver=lambda: r.resolver, reads=lambda: r.reads,
+                           time_context=lambda: r.tc, panels=lambda: list(r.panels))
+
+    def tick():
+        cc.check()
+        r.frames.after(every, tick)
+    r.frames.after(every, tick)
+    r.false_complete = []
+    snap = r.snapshot
+
+    def snapshot():
+        snap()
+        for p in r.panels:
+            chk = cc.state(p)
+            if chk is None or chk.state != COMPLETE:
+                continue
+            lo, hi = p.x_view()
+            hi = min(hi, r.feed.asked_until(p))
+            for k in r.feed.owned_keys(p):
+                rs = r.feed.read_state(p, k)
+                bad = []
+                if rs["inflight"] or rs["due"]:
+                    bad.append("a read in flight or due")
+                if rs["failed"] or rs["retrying"]:
+                    bad.append("a failed read")
+                held = intersect(r.stub.store.coverage(k), [(lo, hi)]) if hi > lo else []
+                if holes(p.drawn_x(k, lo, hi), held):
+                    bad.append("an undrawn stretch the hub holds")
+                if bad:
+                    r.false_complete.append((r.frames.n, k, bad))
+    r.snapshot = snapshot
+    return cc
+
+
+def _second_chart(r, keys=(KEYS[1],)):
+    """A second chart on the rig's dashboard (here only p2), wired as the first."""
+    from ferrodac.ui.panels import ChartPanel
+    p = ChartPanel()
+    for k in keys:
+        p.add_source(k, types.SimpleNamespace(unit="mbar", name=k, label=k))
+    p.resize(640, 300)
+    p.show()
+    p._zoom_timer = _FrameTimer(r.frames, 150, p._zoom_tick)
+    p._marker_win_timer = _FrameTimer(r.frames, 150, p._sync_markers)
+    p.set_gap_provider(r.app._chart_coverage)
+    p.on_zoom = lambda a, b, p=p: r.feed.on_chart_zoom(p, a, b, linked=False)
+    # the rig has no X link (Dashboard): a gesture moves only its own chart
+    r.panel.on_zoom = lambda a, b, p=r.panel: r.feed.on_chart_zoom(p, a, b, linked=False)
+    r.panels.append(p)
+    r.qapp.processEvents()
+    return p
+
+
+def _until(r, cond, frames):
+    """Step the frame clock until cond() holds (at most `frames` frames)."""
+    for _ in range(frames):
+        if cond():
+            return True
+        r.frame()
+    return cond()
+
+
+def _drawn_vs_hub(r, panel, key) -> list:
+    """What the chart draws of `key` in its view, against the hub's full-resolution
+    data read through the same envelope: every drawn value is a hub sample's value
+    from its own bucket (no invented point), every hub sample lies inside the drawn
+    min/max envelope of the buckets round it (no lost peak or stretch: within the
+    pixel-budget decimation), and the drawing reaches both edges of the view the hub
+    covers. Returns the problems found ([] = the drawing IS the hub's data)."""
+    lo, hi = panel.x_view()
+    a, b = max(lo, HUB_T0), min(hi, HUB_T1, r.feed.asked_until(panel))
+    if not b > a:
+        return []
+    buf = panel._buf[key]
+    x, y = np.asarray(buf.x, dtype="f8"), np.asarray(buf.y, dtype="f8")
+    t, v = r.stub.store.read_raw(key, a - HOUR, b + HOUR)
+    t, v = np.asarray(t, dtype="f8"), np.asarray(v, dtype="f8")
+    ux, inv = np.unique(x, return_inverse=True)       # an envelope repeats each time
+    umin = np.full(ux.size, np.inf)
+    umax = np.full(ux.size, -np.inf)
+    np.minimum.at(umin, inv, y)
+    np.maximum.at(umax, inv, y)
+    out = []
+    j0, j1 = np.searchsorted(ux, a), np.searchsorted(ux, b, side="right")
+    if j1 - j0 < 2:
+        return [f"{key}: {j1 - j0} drawn points in the view"]
+    # the line reaches both edges: the drawn sample nearest inside each edge is within
+    # a step of it (the local step: a view may hold pieces of two densities)
+    d_lo = float(ux[min(j0 + 1, ux.size - 1)] - ux[j0])
+    d_hi = float(ux[j1 - 1] - ux[max(j1 - 2, 0)])
+    if ux[j0] > a + 1.5 * d_lo + 1.0 or ux[j1 - 1] < b - 1.5 * d_hi - 1.0:
+        out.append(f"{key}: drawn [{_hm(ux[j0])}, {_hm(ux[j1 - 1])}] does not reach "
+                   f"the view the hub covers [{_hm(a)}, {_hm(b)}]")
+    # every drawn value is the value of a hub sample of its bucket (within two bucket
+    # times each side: a store bucket's time is its members' mean, and one that
+    # straddles an epoch's gap sits between its members)
+    for j in range(max(2, j0), min(ux.size - 2, j1)):
+        m = (t >= ux[j - 2]) & (t <= ux[j + 2])
+        if not m.any():
+            out.append(f"{key}: a drawn point at {_hm(ux[j])} with no hub sample near")
+            break
+        vals = v[m]
+        for val in (umin[j], umax[j]):
+            if not np.isclose(vals, val, rtol=1e-9, atol=0.0).any():
+                out.append(f"{key}: drawn value {val:.6g} at {_hm(ux[j])} is no hub "
+                           "sample of its bucket")
+                break
+        if len(out) > 3:
+            break
+    # every hub sample in the view lies inside the envelope of the buckets round it
+    inside = (t >= ux[max(0, j0 - 1)]) & (t <= ux[min(ux.size - 1, j1)])
+    ts, vs = t[inside], v[inside]
+    i = np.clip(np.searchsorted(ux, ts), 1, ux.size - 1)
+    lo_env = np.minimum.reduce([umin[np.clip(i + d, 0, ux.size - 1)] for d in (-2, -1, 0, 1)])
+    hi_env = np.maximum.reduce([umax[np.clip(i + d, 0, ux.size - 1)] for d in (-2, -1, 0, 1)])
+    bad = (vs < lo_env * (1 - 1e-9)) | (vs > hi_env * (1 + 1e-9))
+    if bad.any():
+        k = int(np.flatnonzero(bad)[0])
+        out.append(f"{key}: {int(bad.sum())} of {bad.size} hub samples lie outside the "
+                   f"drawn envelope (first at {_hm(ts[k])}: {vs[k]:.6g} not in "
+                   f"[{lo_env[k]:.6g}, {hi_env[k]:.6g}])")
+    return out
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("latency", [12, 60], ids=["hub-200ms", "hub-1s"])
+def test_every_chart_converges_to_complete_with_the_hub_s_data(rig, monkeypatch,
+                                                                 latency):
+    """The user's ask (2026-12-15): a chart must say when all its data is in, and in
+    the end it must actually hold it. A Timeline load of an 8 h hub window with the
+    prefetcher filling, then wheel zooms and drags (across the window edge) on a hub
+    answering in 200 ms and in 1 s: every chart reaches Complete, the status-bar
+    summary says so, and what each chart draws in its view IS the hub's data (checked
+    against a full-resolution read through the same envelope). It never said Complete
+    while a read was in flight, due or failed, or a stretch of its view that the hub
+    holds was undrawn."""
+    from ferrodac.ui.chartcomplete import COMPLETE
+    monkeypatch.setitem(globals(), "HUB_LATENCY", latency)
+    r = rig(pass_every=60)
+    second = _second_chart(r)
+    cc = _completeness(r)
+    r.frame(5)
+    r.timeline_load(prefetch="auto")
+    r.frame(1)
+    _require(cc.state(r.panel) is not None
+             and cc.state(r.panel).state != COMPLETE,
+             f"right after the load the chart says {cc.state(r.panel)}")
+    assert _until(r, lambda: all(cc.state(p) and cc.state(p).state == COMPLETE
+                                 for p in r.panels), 20 * latency + 200), (
+        f"after the load: {[cc.state(p) for p in r.panels]}")
+    r.wheel(+8)
+    r.settle(4 * latency)
+    r.drag(-0.03, 30)
+    r.settle(4 * latency)
+    r.wheel(-6)
+    r.settle(4 * latency)
+    r.drag(-0.02, 30)                            # across W0 into the earlier hub data
+    vb2 = second._pi.vb                          # the second chart: its own zoom
+    vb2.setXRange(W0 + HOUR, W0 + 2 * HOUR, padding=0)
+    vb2.sigRangeChangedManually.emit(vb2.state["mouseEnabled"])
+    ok = _until(r, lambda: all(cc.state(p) and cc.state(p).state == COMPLETE
+                               for p in r.panels), 30 * latency + 400)
+    r.dump(f"complete_{latency}")
+    assert ok, f"the charts never reached Complete: {[cc.state(p) for p in r.panels]}"
+    assert cc.summary() == (COMPLETE, 100, 0)
+    assert r.panel.completeness_text() == "✓"
+    problems = [x for p in r.panels for k in r.feed.owned_keys(p)
+                for x in _drawn_vs_hub(r, p, k)]
+    assert not problems, "\n".join(problems)
+    assert not r.false_complete, (
+        f"Complete claimed in {len(r.false_complete)} frames while not complete: "
+        f"{r.false_complete[:4]}")
+    r.settle(120)                                # and it stays complete
+    assert all(cc.state(p).state == COMPLETE for p in r.panels)
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("down_at", ["load", "zoom"])
+def test_a_failing_hub_ends_incomplete_and_a_retry_click_completes_it(rig, down_at):
+    """The hub stops answering (at the Timeline load, or before a zoom): once the
+    chart's retries ran out (I-14) it says "Incomplete — retry", and so does the
+    status bar — never Complete, never Loading forever. The hub comes back: a click on
+    the badge reads the missing data again and the chart ends Complete, drawing the
+    hub's data."""
+    from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE
+    r = rig()
+    cc = _completeness(r)
+    r.frame(5)
+    if down_at == "load":
+        r.stub.down = True
+        r.timeline_load(prefetch=None)
+    else:
+        r.timeline_load(prefetch=None)
+        assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 400)
+        r.stub.down = True
+        r.wheel(+8)
+    # the retries: 0.25 s + 1 s + 4 s plus the reads, then the check's tick
+    assert _until(r, lambda: cc.state(r.panel).state == INCOMPLETE, 600), (
+        f"with the hub down the chart says {cc.state(r.panel)}")
+    r.settle(60)
+    assert cc.state(r.panel).state == INCOMPLETE         # it stays incomplete
+    assert r.panel.completeness_text() == "⚠ Incomplete — retry"
+    assert cc.summary()[0] == INCOMPLETE and cc.summary()[2] == 1
+    assert "did not answer" in r.panel._done_btn.toolTip()
+    r.stub.down = False
+    r.settle(60)                                 # nothing reads by itself...
+    assert cc.state(r.panel).state == INCOMPLETE
+    r.panel._done_btn.click()                    # ...the user clicks the badge
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 400), (
+        f"after the hub came back and a retry click: {cc.state(r.panel)}")
+    r.dump(f"incomplete_retry_{down_at}")
+    assert cc.summary() == (COMPLETE, 100, 0)
+    problems = [x for k in KEYS for x in _drawn_vs_hub(r, r.panel, k)]
+    assert not problems, "\n".join(problems)
+    assert not r.false_complete, r.false_complete[:4]
+
+
+@pytest.mark.ui
+def test_data_the_hub_receives_later_is_found_and_drawn(rig, monkeypatch):
+    """Complete is a comparison with the coverage map, not a read count: a chart that
+    was complete while the hub held only the first 3 h of its window (an acquisition
+    PC still uploading: the rest is no data yet, not "missing") goes back to Loading
+    once the hub's coverage holds the rest, reads it, and is Complete again with the
+    data drawn."""
+    from ferrodac.ui import chartcomplete
+    from ferrodac.ui.chartcomplete import COMPLETE
+    hole = (W0 + 3 * HOUR + 0.5, HUB_T1)
+    monkeypatch.setattr(chartcomplete, "_RECHECK_S", 0.0)   # ask the map every check
+    r = rig(hole=hole)
+    r.hub._cov_ttl = 0.0                         # the hub tier asks the hub every time
+    cc = _completeness(r)
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 400), \
+        cc.state(r.panel)                        # the gap the hub has is no "missing"
+    for k in KEYS:
+        _require(len(r.panel.drawn_x(k, *hole)) == 0, "the hole was drawn")
+    t = np.arange(W0 + 3 * HOUR + 1.0, HUB_T1 + 1.0)
+    for k in KEYS:                               # the rest of the upload lands
+        r.stub.store.append(k, t, _signal(k, t), epoch="e0")
+        r.stub.store.finalize_rollups(k)
+    f_upload = r.frames.n
+    assert _until(r, lambda: cc.state(r.panel).state != COMPLETE, 120), (
+        "the chart stayed Complete after the hub received data in its view")
+    f_seen = r.frames.n                          # it cannot know before it asks the map
+    assert f_seen - f_upload <= 40               # (here every check: 30 frames)
+    r.false_complete = [x for x in r.false_complete
+                        if not f_upload < x[0] <= f_seen]
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 600), cc.state(r.panel)
+    r.dump("late_data")
+    for k in KEYS:
+        assert len(r.panel.drawn_x(k, hole[0], W1)) > 100, \
+            f"{k}: the late data was not drawn"
+    problems = [x for k in KEYS for x in _drawn_vs_hub(r, r.panel, k)]
+    assert not problems, "\n".join(problems)
+    assert not r.false_complete, r.false_complete[:4]
+
+
+@pytest.mark.ui
+def test_live_shows_no_completeness(rig):
+    """LIVE (and playing) there is nothing to load: no badge, no status summary."""
+    from ferrodac.ui.chartcomplete import COMPLETE
+    r = rig()
+    cc = _completeness(r)
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 400)
+    assert r.panel.completeness() == ("complete", 100) and cc.summary()[0] == COMPLETE
+    r.tc.follow_now()
+    r.app._replay_reset()
+    r.settle(40)
+    assert cc.state(r.panel) is None and cc.summary() is None
+    assert r.panel.completeness() is None and r.panel.completeness_text() == ""

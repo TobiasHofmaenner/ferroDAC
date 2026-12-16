@@ -18,8 +18,10 @@ long as it waited for its data. This renders from a PRIVATE TimeContext instead:
 
 The live dashboard, the app's ChartFeed, the shared ReplayController and the shared
 TimeContext are never touched. `ready()` reports when the window's draws and the
-re-stream have landed; the caller then calls `prepare_export()`, exports `copies`,
-and calls `close()`.
+re-stream have landed; the caller then checks `missing()` (DESIGN §22 I-16: a
+stretch the hub holds that a read could not serve, after its retries, fails the
+export instead of writing an incomplete plot), calls `prepare_export()`, exports
+`copies`, and calls `close()`.
 """
 
 from __future__ import annotations
@@ -43,12 +45,14 @@ class OffscreenPlotRender:
 
     def __init__(self, dashboard, panels, t0: float, t1: float, *, resolver, reads,
                  runner=None, gui_pump=None, parent=None, prebuilt: bool = False,
-                 sources=None):
+                 sources=None, later=None):
         """``prebuilt=True``: ``panels`` are bare charts the caller built on the GUI
         thread for this render (a procedure's ``ctx.plot``, DESIGN §18.4) — they are
         rendered as they are (no copy, no processors) and deleted by ``close()``.
         ``sources`` (``() -> [keys]``) limits the private re-stream; the default is
-        the dashboard's own replay sources."""
+        the dashboard's own replay sources. ``later`` (``(ms, fn)``, the app's
+        QTimer.singleShot) retries a failed window read with the chart's backoff
+        (DESIGN §22 I-14) before `missing()` reports it; None: no retry."""
         self._dashboard = dashboard
         self.window = (float(t0), float(t1))
         self.procs = {} if prebuilt else dashboard.processor_copies()
@@ -81,7 +85,7 @@ class OffscreenPlotRender:
         # interactive chart's)
         self.feed = ChartFeed(panels=self._panels, resolver=lambda: resolver,
                               reads=lambda: reads, time_context=lambda: self.tc,
-                              replay=lambda: self.replay, view_spec=False)
+                              replay=lambda: self.replay, view_spec=False, later=later)
         # processors first: their outputs join the bus in the same drain loop
         self.replay.bus.subscribe(self._run_processors)
         self.feed.attach(None, self.replay.bus, is_derived=dashboard.is_derived_key)
@@ -139,6 +143,17 @@ class OffscreenPlotRender:
     def ready(self) -> bool:
         """Every window draw has landed (or failed) and the re-stream has finished."""
         return self.feed.draws_pending() == 0 and not self.replay.loading
+
+    def missing(self) -> list:
+        """What the copies' window reads could not serve once their retries ran out
+        (ChartFeed.failed_reads, DESIGN §22 I-14/I-16): [(curve name, key, [(a, b),
+        ...])], in copy order. Not empty: the export must fail, naming them, rather
+        than write a plot that silently misses that data."""
+        out = []
+        for panel, key, spans in self.feed.failed_reads():
+            name = panel.curve_name(key) if hasattr(panel, "curve_name") else key
+            out.append((name, key, spans))
+        return out
 
     def prepare_export(self) -> None:
         """Draw what a throttle timer still holds, give spectrum copies the trend

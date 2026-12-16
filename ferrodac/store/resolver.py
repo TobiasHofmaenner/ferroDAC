@@ -373,6 +373,41 @@ class Resolver:
                 return True
         return False
 
+    def holds_locally(self, series) -> bool:
+        """Public _held_locally: does RAM or the local store hold the series (the
+        prefetch cache, a copy of the hub's data, does not count)? The export check
+        (store.exportcheck) asks it."""
+        return self._held_locally(series)
+
+    def coverage_display(self, series):
+        """The COVERAGE MAP the chart completeness check compares a chart's drawing
+        with (ui.chartcomplete, DESIGN §22 I-16) → ``(intervals, known)``: where the
+        local base tiers (RAM, the local store) and the hub (GetCoverage) say the
+        series holds data, merged. Not the prefetch cache: its coverage is the ranges
+        it FETCHED, empty or not, so it would call a recording gap "data".
+
+        ``known`` follows query_display: for a series no local base tier holds, a hub
+        coverage that is not known (``coverage_known`` raises) makes it False — the
+        chart is then never called complete; for a locally held series the hub's
+        unknown coverage reads as none, as the display read takes it. Blocking on a
+        worker thread (the hub's coverage, TTL-cached); coverage() and query() are
+        unchanged."""
+        ivs: list = []
+        for tier in list(self._base):
+            ivs += list(tier.coverage(series))
+        known = True
+        remote = self._remote
+        if remote is not None:
+            ck = getattr(remote, "coverage_known", None)
+            if ck is None or self._held_locally(series):
+                ivs += list(remote.coverage(series))
+            else:
+                try:
+                    ivs += list(ck(series))
+                except Exception:  # noqa: BLE001  # silent-ok: returned as not known
+                    known = False
+        return _merge(ivs), known
+
     @staticmethod
     def _raw_reader(tier, name: str, strict: bool):
         """The tier's read for ``name`` ('read_raw' / 'read_raw_trace'), or None.
