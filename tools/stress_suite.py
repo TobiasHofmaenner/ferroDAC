@@ -39,6 +39,10 @@ the Qt tests that crashed most often after it. With the defaults, before the
 fix 6 of 6 runs SIGSEGVed within 5 s (in test_samples_ui, the main thread in
 processEvents); after it 6 of 6 ran through (139 passed each).
 
+On Ctrl+C or SIGTERM it kills the running pytest processes and the CPU burners,
+starts no further run and exits 130 (SIGINT) or 143 (SIGTERM). A burner also
+stops by itself once this process is gone (e.g. after a SIGKILL).
+
 Exit status: 0 when every run completed (pytest exit 0 or 1), 1 when a run was
 killed by a signal, timed out or could not run (a pytest usage error).
 """
@@ -51,6 +55,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -97,12 +102,15 @@ import pytest
 sys.exit(pytest.main(sys.argv[1:]))
 """
 
+# argv[1]: the stress loop's pid. A burner whose parent is gone stops by itself.
 _BURN = """\
-import os
+import os, sys
+parent = int(sys.argv[1])
 if hasattr(os, "nice"):
     os.nice(19)
-while True:
-    pass
+while os.getppid() == parent:
+    for _ in range(1_000_000):
+        pass
 """
 
 _NODE = re.compile(r"^(\S+\.py::\S+)", re.MULTILINE)
@@ -124,19 +132,61 @@ def _last_test(log_path: str) -> str:
     return found[-1] if found else "?"
 
 
-def _run_once(i: int, args, pytest_args: list, env: dict) -> dict:
+class _Terminated(BaseException):
+    """SIGTERM, raised in the main thread like KeyboardInterrupt for SIGINT."""
+
+
+def _on_sigterm(_signum, _frame):
+    raise _Terminated
+
+
+class _Runs:
+    """The pytest processes running now. Once stop() was called, no new one
+    starts."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._procs: set = set()
+        self._stopped = False
+
+    def start(self, cmd, **kwargs):
+        with self._lock:
+            if self._stopped:
+                return None
+            proc = subprocess.Popen(cmd, **kwargs)
+            self._procs.add(proc)
+            return proc
+
+    def finished(self, proc) -> None:
+        with self._lock:
+            self._procs.discard(proc)
+
+    def stop(self) -> None:
+        with self._lock:
+            self._stopped = True
+            procs = list(self._procs)
+        for proc in procs:
+            proc.kill()
+
+
+def _run_once(i: int, args, pytest_args: list, env: dict, runs: _Runs) -> dict:
     log_path = os.path.join(args.log_dir, f"run_{i:02d}.log")
     cmd = [sys.executable, "-X", "faulthandler", "-c", _BOOT, *pytest_args]
     t0 = time.monotonic()
     with open(log_path, "w", encoding="utf-8") as log:
-        proc = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log,
-                                stderr=subprocess.STDOUT)
+        proc = runs.start(cmd, cwd=ROOT, env=env, stdout=log,
+                          stderr=subprocess.STDOUT)
+        if proc is None:                       # interrupted before it started
+            return {"run": i, "code": None, "secs": 0.0, "log": log_path,
+                    "status": "NOT RUN"}
         try:
             code = proc.wait(timeout=args.timeout)
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
             code = None
+        finally:
+            runs.finished(proc)
     res = {"run": i, "code": code, "secs": time.monotonic() - t0, "log": log_path}
     if code is None:
         res["status"] = "TIMEOUT"
@@ -188,23 +238,43 @@ def main(argv=None) -> int:
           f"{f'every {args.worker_gc_ms:g} ms' if args.worker_gc_ms > 0 else 'off'}; "
           f"logs in {args.log_dir}",
           flush=True)
-    burners = [subprocess.Popen([sys.executable, "-c", _BURN])
+    in_main = threading.current_thread() is threading.main_thread()
+    prev_term = signal.signal(signal.SIGTERM, _on_sigterm) if in_main else None
+    burners = [subprocess.Popen([sys.executable, "-c", _BURN, str(os.getpid())])
                for _ in range(max(0, args.burners))]
+    runs = _Runs()
+    pool = ThreadPoolExecutor(max_workers=max(1, args.jobs))
     results = []
+    interrupted = 0
     try:
-        with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
-            futs = [pool.submit(_run_once, i + 1, args, pytest_args, env)
-                    for i in range(args.runs)]
-            for fut in futs:
-                r = fut.result()
-                results.append(r)
-                where = f" in {r['test']}" if "test" in r else ""
-                print(f"run {r['run']:2d}: {r['status']}{where} after "
-                      f"{r['secs']:.0f} s ({r['log']})", flush=True)
+        futs = [pool.submit(_run_once, i + 1, args, pytest_args, env, runs)
+                for i in range(args.runs)]
+        for fut in futs:
+            r = fut.result()
+            results.append(r)
+            where = f" in {r['test']}" if "test" in r else ""
+            print(f"run {r['run']:2d}: {r['status']}{where} after "
+                  f"{r['secs']:.0f} s ({r['log']})", flush=True)
+    except KeyboardInterrupt:
+        interrupted = signal.SIGINT
+    except _Terminated:
+        interrupted = signal.SIGTERM
     finally:
+        if in_main:                            # a second SIGTERM must not cut this short
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        if interrupted:
+            print("stress: interrupted: stopping the runs and the CPU burners",
+                  flush=True)
+        runs.stop()                            # kill the running pytest processes
+        pool.shutdown(wait=True, cancel_futures=True)
         for b in burners:
             b.kill()
             b.wait()
+        if in_main:
+            signal.signal(signal.SIGTERM,
+                          signal.SIG_DFL if prev_term is None else prev_term)
+    if interrupted:
+        return 128 + interrupted
 
     bad = [r for r in results if r["code"] not in (0, 1)]
     print(f"stress: {len(results) - len(bad)}/{len(results)} completed, "
