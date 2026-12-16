@@ -1635,12 +1635,13 @@ class SourcesPanel(QWidget):
         readback fires the global active_changed → ports_changed every ~2 s; this
         signature stays identical, so the panel doesn't churn its cards."""
         d = self.dashboard
-        return (self._hide_offline.isChecked(), self._waiting(),
+        return (self._hide_offline.isChecked(),
                 tuple((p.key, p.name, p.origin, p.online, p.dtype, p.unit, p.kind,
                        getattr(p, "proc_id", ""), tuple(sorted(d.routed(p.key))))
                       for p in d.visible_source_ports()),
                 tuple((s.key, s.name, s.unit, tuple(sorted(s.accepts)), s.online)
-                      for s in d.sink_ports()))
+                      for s in d.sink_ports()),
+                self._waiting())          # the empty-state's hub hint
 
     def refresh(self) -> None:
         """Rebuild if anything it shows changed (the hub's list of sources asked

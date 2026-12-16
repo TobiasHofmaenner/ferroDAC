@@ -373,6 +373,30 @@ def test_the_timer_refresh_asks_for_a_missed_key_after_the_miss_interval():
     assert _until(lambda: stub.n("ListSources") == 2)
 
 
+def test_keys_looked_up_during_the_first_fetch_ask_no_second_one():
+    """A layout restored at connect looks every route's key up while the first
+    ListSources is in flight; the answer lists them, so the timer's miss refresh
+    must not ask again 15 s later."""
+    stub = _Stub()
+    stub.hung = False
+    gate = threading.Event()
+    real = stub.ListSources
+
+    def slow(req, timeout=None):
+        gate.wait(5.0)
+        return real(req, timeout)
+    stub.ListSources = slow
+    t = _tier(stub)
+    assert t.refresh_catalog()
+    assert t.source_dtype("hub/spec") == "scalar"              # in flight: placeholder
+    gate.set()
+    assert _until(lambda: t._cat_busy is None and t._dtypes is not None)
+    assert t.source_dtype("hub/spec") == "trace"
+    t._cat_ok_at -= readtier._CATALOG_MISS + 1                 # 15 s later, the timer:
+    assert not t.refresh_catalog()
+    assert stub.n("ListSources") == 1
+
+
 def test_a_short_catalog_answer_keeps_the_known_dtypes():
     """A source's dtype never changes on the hub. A short answer (a restarted hub
     whose store listing failed) turned a known trace back into a "scalar"."""

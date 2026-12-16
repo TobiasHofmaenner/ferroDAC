@@ -635,6 +635,9 @@ class HubReadTier:
             self._cat_backoff, self._cat_retry_at = 0.0, 0.0
             self._cat_early = False
             self._cat_absent = frozenset((self._cat_absent | asked) - dts.keys())
+            # keys looked up while it was in flight and listed by it are settled:
+            # no miss fetch for them (a layout restored at connect looked up each)
+            self._cat_missed = frozenset(self._cat_missed - dts.keys())
             # the hub answers: a coverage hold ends, and the failures cached while
             # it did not are asked again by the next read (the route backfills the
             # catalog triggers, ChartFeed.recheck_dtypes, read right after this)
