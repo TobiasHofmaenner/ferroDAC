@@ -1643,7 +1643,9 @@ def test_the_load_label_fits_the_plot_and_lists_the_curves_in_legend_order(qapp)
     """Review nits: on a dashboard tile with real curve names the label ran past the
     plot's right edge, cut mid-word; its names came in the order the curves failed
     (and could change between renders); "failed to load" gave no hint how to retry.
-    The label is elided to the plot area, names in curve order, with the hint."""
+    The label is elided to the plot area, names in curve order, with the hint. Gate
+    nit: elided at the right edge, the names pushed the hint out of a tile; a text
+    that does not fit counts the curves, the hint kept."""
     from qtpy.QtWidgets import QApplication
     from ferrodac.ui.panels import ChartPanel
     names = ["Chamber pressure (PKR 251)", "Foreline pressure (TPR 280)",
@@ -1661,7 +1663,12 @@ def test_the_load_label_fits_the_plot_and_lists_the_curves_in_legend_order(qapp)
     assert full == ("⚠ Failed to load " + ", ".join(names) + " — pan or zoom to retry")
     vb = p._pi.vb.sceneBoundingRect()
     lbl = p._load_lbl
-    assert lbl.width() <= vb.width() and lbl.text().endswith("…")
+    assert lbl.width() <= vb.width()
+    assert lbl.text() == "⚠ 4 curves failed to load — pan or zoom to retry"
+    p.set_load_state("lab/p1", "loading")
+    QApplication.processEvents()
+    assert lbl.width() <= vb.width() and "pan or zoom to retry" in lbl.text()
+    p.set_load_state("lab/p1", "failed")
     p.resize(1600, 300)                                     # room enough: the whole text
     QApplication.processEvents()
     assert lbl.text() == full

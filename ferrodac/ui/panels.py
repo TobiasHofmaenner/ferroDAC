@@ -920,6 +920,7 @@ class ChartPanel(Panel):
         self._load_state: dict = {}           # key -> "loading" | "failed"
         self._load_lbl = None                 # the label, made on first use
         self._load_full = ""                  # its whole text (shown elided to the plot)
+        self._load_short = ""                 # ...with counts for names, when it does not fit
         self._bands: dict = {}                # key -> (lo, hi, fill)
         self._bands_on = False
         self._k = 1.0
@@ -2034,16 +2035,21 @@ class ChartPanel(Panel):
             vb = getattr(self._pi, "vb", None)
             if vb is not None:
                 vb.sigResized.connect(self._place_load_label)   # follow the plot area
-        parts = []
+        def count(n):
+            return f"{n} curve" + ("s" if n != 1 else "")
+        parts, short = [], []
         if failed:
             parts.append("⚠ Failed to load " + ", ".join(failed) + " — pan or zoom to retry")
+            short.append(f"⚠ {count(len(failed))} failed to load — pan or zoom to retry")
         if loading:
             parts.append("Loading " + ", ".join(loading) + " …")
+            short.append(f"Loading {count(len(loading))} …")
         lbl.setStyleSheet(
             f"color: {FLAG_COLOR if failed else '#8b949e'};"
             " background-color: rgba(13, 17, 23, 200); padding: 1px 5px;"
             " border-radius: 3px;")
         self._load_full = "   ".join(parts)
+        self._load_short = "   ".join(short)
         self._place_load_label()
         lbl.show()
         lbl.raise_()
@@ -2051,15 +2057,20 @@ class ChartPanel(Panel):
     def _place_load_label(self, *_a) -> None:
         """Pin the load label inside the plot area's bottom-left corner, its text elided
         to the plot area's width (a dashboard tile with real curve names cut it
-        mid-word at the plot's right edge)."""
+        mid-word at the plot's right edge). A text that does not fit counts the curves
+        instead of naming them, so the state and the retry hint stay readable (the
+        label takes no mouse: no tooltip could show the rest)."""
         lbl = self._load_lbl
         vb = getattr(self._pi, "vb", None)
         if lbl is None or vb is None:
             return
         rect = vb.sceneBoundingRect()
         room = max(60, int(rect.width()) - 12 - 14)    # the margins, the label's padding
-        lbl.setText(lbl.fontMetrics().elidedText(self._load_full,
-                                                 Qt.TextElideMode.ElideRight, room))
+        fm = lbl.fontMetrics()
+        text = self._load_full
+        if fm.horizontalAdvance(text) > room:
+            text = self._load_short
+        lbl.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, room))
         lbl.adjustSize()
         corner = self.plot.mapFromScene(rect.bottomLeft())
         lbl.move(int(corner.x()) + 6, max(0, int(corner.y()) - lbl.height() - 6))
