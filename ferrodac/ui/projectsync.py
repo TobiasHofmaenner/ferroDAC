@@ -73,11 +73,27 @@ from qtpy.QtCore import QObject, QTimer
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
 from qtpy.QtWidgets import QLabel
 
+from ..core.channelcolors import FILE_NAME as COLOURS_FILE
 from ..core.gitbin import GIT_MISSING
-from ..core.projectgit import SyncResult
+from ..core.projectgit import SyncResult, keep_ours
 from ..core.reserved import is_reserved_project_id, lab_refusal
 
 log = logging.getLogger("ferrodac.projectsync")
+
+
+def sync_keep_ours(relpath: str) -> bool:
+    """The automatic sync's conflict policy: ``projectgit.keep_ours`` plus the
+    channel colours (``source_colors.json``, core.channelcolors), kept like the
+    channel names: two benches that gave channels colours at the same time must not
+    block the sync; the side that merges last wins and the other fast-forwards to
+    it. In a folder's first sync origin's copy wins and this bench's is saved beside
+    it (``ProjectRepo.sync``). It lives here and not in projectgit, which the hub
+    imports and which stays as it was."""
+    rel = relpath.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return keep_ours(relpath) or rel == COLOURS_FILE
+
 
 NO_CREDENTIAL = ("Not synced: the hub did not hand out the git credential for this "
                  "project's repo, so nothing was sent without it")
@@ -212,6 +228,11 @@ class ProjectSyncService(QObject):
     def in_flight(self, pid: str) -> bool:
         """A sync of ``pid`` is running or waiting for a free slot."""
         return pid in self._inflight or pid in self._waiting
+
+    def synced_this_session(self, pid: str) -> bool:
+        """A sync of ``pid`` succeeded since the app started: the folder holds what
+        its colleagues had published by then (the channel colours wait for it)."""
+        return pid in self._ok_at
 
     # -- git -------------------------------------------------------------------
     def set_git(self, probe) -> None:
@@ -427,8 +448,8 @@ class ProjectSyncService(QObject):
             if not cred and needs_hub_credential(url, pid):
                 return SyncResult(False, NO_CREDENTIAL)
             return repo.sync(hub_credential_for(url, pid, cred), author=author,
-                             backup_dir=backup_dir, backup_name=pid,
-                             backup_keep_free=keep_free)
+                             keep_ours=sync_keep_ours, backup_dir=backup_dir,
+                             backup_name=pid, backup_keep_free=keep_free)
 
         self._ops.run(p.path, work, title="Syncing project with the hub",
                       why="Publishing this project's files and fetching the others' "

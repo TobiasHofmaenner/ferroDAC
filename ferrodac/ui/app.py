@@ -32,6 +32,7 @@ from qtpy.QtWidgets import (
     QProgressBar,
 )
 
+from ..core import channelcolors
 from ..core.engine import Engine
 from ..core.errors import report
 from ..core.history import HistoryBuffer
@@ -487,6 +488,13 @@ class MainWindow(QMainWindow):
         self._autosave_timer.setInterval(1500)
         self._autosave_timer.timeout.connect(self._do_autosave)
         self.dashboard.ports_changed.connect(self._schedule_autosave)
+        # the channels a dashboard shows get their colour fixed in the project
+        # (_pin_channel_colours), a moment after the routes settle
+        self._colour_pin_timer = QTimer(self)
+        self._colour_pin_timer.setSingleShot(True)
+        self._colour_pin_timer.setInterval(2000)
+        self._colour_pin_timer.timeout.connect(self._pin_channel_colours)
+        self.dashboard.ports_changed.connect(self._schedule_colour_pins)
         # a device the USER adds → its channels join the active project's curated lens
         # (so a curated project doesn't silently hide a device you just plugged in)
         self.manager.device_added.connect(self._curate_new_device)
@@ -1157,6 +1165,8 @@ class MainWindow(QMainWindow):
             view.assets_changed()
         if "source_names.json" in files:              # a collaborator renamed channels
             self._apply_source_names()
+        if channelcolors.FILE_NAME in files:          # …or recoloured them
+            self._apply_source_colours()
         if "sources.json" in files:                   # …or curated: Sources + Events
             self._follow_curation()                   # follow it
         if (any(f.startswith("procedures/") for f in files)
@@ -1883,6 +1893,7 @@ class MainWindow(QMainWindow):
         if bar is not None:
             bar.addPermanentWidget(self._sync_chip)
         self._project_sync.changed.connect(self._on_project_sync_changed)
+        self._project_sync.changed.connect(self._schedule_colour_pins)
         self._probe_git()
         self._migrate_legacy_session()
         # new tags file under the active project; tags themselves stay GLOBAL
@@ -1890,6 +1901,7 @@ class MainWindow(QMainWindow):
         self._apply_tag_lens()
         self._apply_source_lens()                         # the project's channel lens
         self._apply_source_names()                        # …and its channel names
+        self._apply_source_colours()                      # …and colours
         self._load_global_tags()
         self._setup_samples()
         self._load_tag_view()
@@ -2042,9 +2054,10 @@ class MainWindow(QMainWindow):
         self.dashboard.set_display_names(p.source_names() if p is not None else {})
 
     def _open_source_settings(self, source_key: str) -> None:
-        """A source card's ⚙ → the channel's settings: the display name this project
-        gives it. Stored in the project folder, applied at once, and nudged to the
-        hub project's collaborators through the file sync (DESIGN §8.2)."""
+        """A source card's ⚙ → the channel's settings: the display name and the
+        colour this project gives it. Stored in the project folder, applied at once,
+        and nudged to the hub project's collaborators through the file sync
+        (DESIGN §8.2)."""
         p = self._project_mgr.active
         port = self.dashboard.source_port(source_key)
         if p is None or port is None:
@@ -2054,6 +2067,15 @@ class MainWindow(QMainWindow):
         dlg = SourceSettingsDialog(port, self)
         if not dlg.exec():
             return
+        color = dlg.color()
+        if color:
+            done = channelcolors.write(p.path, {source_key: color})
+            if done is None:
+                self.statusBar().showMessage(
+                    f"The colour was not saved: {channelcolors.FILE_NAME} in the "
+                    "project folder cannot be read or written (the log says why)", 10000)
+            else:
+                self.dashboard.set_channel_colors(done.colors)
         name = dlg.name()
         self.dashboard.set_display_name(source_key, name)
         p.set_source_name(source_key, name)
@@ -2061,6 +2083,61 @@ class MainWindow(QMainWindow):
         sync = getattr(self, "_project_sync", None)
         if sync is not None:
             sync.touch(p.id, "channel names")
+
+    # -- channel colours (the project's, source_colors.json) -----------------
+    def _apply_source_colours(self) -> None:
+        """Install the active project's channel colours (source_colors.json,
+        core.channelcolors) in every display, then fix the colours of the channels
+        on its dashboards that have none yet (``_pin_channel_colours``)."""
+        p = self._project_mgr.active
+        self.dashboard.set_channel_colors(
+            channelcolors.read(p.path).colors if p is not None else {})
+        self._schedule_colour_pins()
+
+    def _schedule_colour_pins(self, *_args) -> None:
+        timer = getattr(self, "_colour_pin_timer", None)
+        if timer is not None:
+            timer.start()
+
+    def _may_pin_colours(self, p) -> bool:
+        """Whether this bench may write colours into project ``p`` unasked. A hub
+        project: only once its automatic sync has succeeded in this session and is
+        not running, so the bench holds its colleagues' file before adding to it (a
+        bench that wrote first would put its own colours over theirs at its next
+        sync). A folder with a git remote of its own: never (its pulls are made by
+        hand and would conflict). Any other project has nobody to share with."""
+        sync = getattr(self, "_project_sync", None)
+        if self._project_mgr.is_on_hub(p.id):
+            return (sync is not None and bool(sync.remote_for(p.id))
+                    and sync.synced_this_session(p.id) and not sync.in_flight(p.id))
+        return not channelcolors.has_git_remote(p.path)
+
+    def _pin_channel_colours(self) -> None:
+        """Fix the colour of each channel the dashboard shows that the project has
+        no colour for yet: the colour it has on screen now goes into the project's
+        source_colors.json, so it stays the same across restarts and every bench of
+        the project shows it (DESIGN §8.5.13 Q-A5). A colour the file already
+        holds is never replaced here; only where ``_may_pin_colours`` allows it."""
+        p = self._project_mgr.active
+        if p is None:
+            return
+        fixed = self.dashboard.channel_colors()
+        new = {}
+        for key in self.dashboard.display_source_keys():
+            port = self.dashboard.source_port(key)
+            if key in fixed or (port is not None
+                                and port.kind not in ("device", "remote", "historic")):
+                continue                                   # inputs, processor outputs
+            new[key] = color_for(key)
+        if not new or not self._may_pin_colours(p):
+            return
+        done = channelcolors.write(p.path, new, keep_existing=True)
+        if done is None:                                   # unreadable or refused: logged
+            return
+        self.dashboard.set_channel_colors(done.colors)
+        sync = getattr(self, "_project_sync", None)
+        if sync is not None:
+            sync.touch(p.id, "channel colours")
 
     def _on_device_tag(self, marker) -> None:
         """A device raised a tag (alarm/event) → merge it into the shared TagStore, from
@@ -3458,6 +3535,7 @@ class MainWindow(QMainWindow):
         self._apply_source_lens()                         # follow the channel lens too
         self._apply_source_names()                        # …and the channel names (before
         #                                                   the import: legends read them)
+        self._apply_source_colours()                      # …and colours (curves read them)
         if getattr(self, "procedures", None) is not None:  # §18.4: its instances +
             self.procedures.set_project(mgr.active)       # ports, before the import
         p = mgr.active

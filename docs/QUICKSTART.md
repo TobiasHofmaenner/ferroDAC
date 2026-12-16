@@ -90,12 +90,16 @@ the reason instead: *Underrange*, *Overrange*, *Sensor off*, *Sensor error*,
 *No sensor* or *Ident error*. A chart shows a gap either way, and nothing is
 recorded for that moment.
 
-**Naming channels.** A device names its channels the way its driver does
-(*Pirani*, *ch1*). To show your own name, click the **⚙** on the channel's card in
-**Sources** and type it. The name belongs to the project (everyone on the project
-sees it) and is used on charts, in the Timeline and in exports; the device keeps
-its own name, and recorded data and tags stay with the channel. The **⚙** on the
-device's header opens the device's configuration and controls.
+**Naming and colouring channels.** A device names its channels the way its
+driver does (*Pirani*, *ch1*). To show your own name, click the **⚙** on the
+channel's card in **Sources** and type it. The same dialog sets the channel's
+**Colour**: pick one of the ten colours, or *Other colour…*. The name and the
+colour belong to the project (everyone on the project sees them) and are used on
+charts, readouts, in the Timeline and in exports; the device keeps its own name,
+and recorded data and tags stay with the channel. A channel keeps the colour it
+had when a chart or readout of the project first showed it, so it looks the same
+after a restart and on every computer of the project. The **⚙** on the device's
+header opens the device's configuration and controls.
 
 ## 4. Create a project
 

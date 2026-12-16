@@ -878,7 +878,8 @@ not block every later sync (the last merger wins, the other side fast-forwards t
 it); and so do the channel display names (`source_names.json`, the project's
 relabel of its channels — key → name, its own file so a hub echo of the record
 cannot wipe it; two users renaming the same project must not block the sync, a
-lost label is typed again). Any other conflict undoes the
+lost label is typed again) and, from 1.4.3, the channel colours
+(`source_colors.json`, below). Any other conflict undoes the
 merge (`merge --abort`) and is reported with the file names — the user's work is
 never auto-merged away. A push origin rejects because it moved meanwhile is
 retried once after another fetch+merge. Unrelated histories merge (every
@@ -892,6 +893,53 @@ copy is taken and the folder's own is saved beside it as `<name> (copy from <hos
 README is not kept). A failing project backs off five minutes
 and is reported once per reason. No hub change: the hub already provisions the
 repo and hands out the credential (`Projects.GetGitCredential`).
+
+**Channel colours (1.4.3, §8.5.13 Q-A5).** Up to 1.4.2 every bench coloured a
+channel in the order its process first met it (`ui/_common.color_for`, a round
+robin over ten colours), so "Pressure is blue" differed between benches and
+between restarts. The colours are now content of the project, kept like the
+display names: the project's own file `source_colors.json`
+(`{"colors": {key: "#rrggbb"}}`, `core/channelcolors.py`), not part of the hub
+record, so `apply_record` never writes it and a record echo cannot wipe it; it
+travels with the folder.
+- *Where a colour comes from.* `color_for(key)` takes the open project's colour
+  first. A channel without one gets the palette colour the fewest keys use
+  (project colours included; ties in palette order), which without project
+  colours is exactly the old round robin. When a chart, readout or other display
+  of the project first shows a device, hub or stored channel, the colour it has
+  on screen is written into the file a moment later (`_pin_channel_colours`,
+  2 s after the routes settle): nothing changes on screen, and from then on that
+  channel has that colour on every bench of the project and after every restart.
+  An automatic colour never replaces one the file holds; inputs and processor
+  outputs are not written.
+- *When a bench writes it unasked.* A hub project: only after its automatic sync
+  has succeeded in this session and while no sync of it runs, so the bench holds
+  its colleagues' file before adding to it (a bench that wrote first would put its
+  own colours over theirs at its next sync). A folder with a git remote of its own
+  (pulled by hand): never. Any other project: when a channel is first shown.
+- *Changing it.* The channel's ⚙ on its Sources card (Channel settings) has a
+  **Colour** button: the ten palette colours by name, and *Other colour…*. The
+  choice is written at once, every display recolours in place (charts with their
+  σ band and legend, readouts, spectra; no re-route, history and legend order
+  stay), the Sources cards follow, and the sync is nudged. A plugin widget without
+  `recolor_source` drops and re-adds the channel, as a rename does. An open
+  Timeline takes the new colour at its next rebuild.
+- *A colleague's colours* arrive with the file sync: a pulled `source_colors.json`
+  is read and every display recolours in place.
+- *Conflicts.* Two benches that give colours at the same time conflict on the
+  file. The automatic sync keeps ours for it, as for the names, so the side that
+  merges last wins and the other fast-forwards to it; a first sync takes origin's
+  copy and saves ours beside it. This policy is passed by `ui/projectsync`
+  (`sync_keep_ours`); `core/projectgit.keep_ours`, which the hub imports, is
+  unchanged. 1.4.2's policy would stop the sync on such a conflict, but a 1.4.2
+  bench never edits the file, so it never meets one.
+- *No-wipe.* A write is a read-modify-write that keeps every top-level key and
+  every entry this version does not understand; a file that exists but is not
+  readable as this format is never rewritten (the dialog says the colour was not
+  saved, and the log says why). 1.4.2 and older ignore the file and git carries it
+  past them untouched.
+- The colours in force are one map per process (like the old round robin), which
+  is right for the one main window an app runs.
 
 **Never silent (1.4.x).** A lab PC without git logged `[WinError 2]` for weeks and
 nobody saw it. Now: the Windows release bundles the official MinGit (pinned version

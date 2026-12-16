@@ -11,6 +11,12 @@ CHANNEL_COLORS = [
     "#4fc3f7", "#ff8a65", "#81c784", "#ba68c8", "#ffd54f", "#e57373",
     "#64b5f6", "#a1887f", "#4db6ac", "#f06292",
 ]
+# what the channel settings dialog calls them
+CHANNEL_COLOR_NAMES = {
+    "#4fc3f7": "Sky blue", "#ff8a65": "Orange", "#81c784": "Green",
+    "#ba68c8": "Purple", "#ffd54f": "Yellow", "#e57373": "Red", "#64b5f6": "Blue",
+    "#a1887f": "Brown", "#4db6ac": "Teal", "#f06292": "Pink",
+}
 
 STATUS_COLORS = {
     Status.DISCOVERED: "#7f8a99",
@@ -25,14 +31,50 @@ STATUS_COLORS = {
 # gauge, bar or Sources card: a state of the gauge, not a number.
 FLAG_COLOR = "#f0b429"
 
-# Stable colour per channel key so a card, a chart curve and an LCD all match.
-_COLOR_MAP: dict[str, str] = {}
+# The colour per channel key, so a card, a chart curve and an LCD all match. The
+# open project's colours (source_colors.json, core.channelcolors) come first: the
+# same on every bench of the project and across restarts. A channel the project
+# has no colour for gets one here, the first time this process meets it: the
+# palette colour the fewest keys use (palette order breaks ties), so with no project
+# colours this is the plain round robin every version up to 1.4.2 used.
+_COLOR_MAP: dict[str, str] = {}          # this process's colours, first met first
+_PROJECT_COLORS: dict[str, str] = {}     # the open project's (set_project_colors)
 
 
 def color_for(key: str) -> str:
-    if key not in _COLOR_MAP:
-        _COLOR_MAP[key] = CHANNEL_COLORS[len(_COLOR_MAP) % len(CHANNEL_COLORS)]
-    return _COLOR_MAP[key]
+    fixed = _PROJECT_COLORS.get(key)
+    if fixed:
+        return fixed
+    color = _COLOR_MAP.get(key)
+    if color is None:
+        color = _COLOR_MAP[key] = _next_color()
+    return color
+
+
+def _next_color() -> str:
+    used: dict[str, int] = {}
+    for c in {**_COLOR_MAP, **_PROJECT_COLORS}.values():
+        used[c] = used.get(c, 0) + 1
+    return min(CHANNEL_COLORS, key=lambda c: (used.get(c, 0), CHANNEL_COLORS.index(c)))
+
+
+def project_colors() -> dict:
+    """The open project's channel colours in force (a copy)."""
+    return dict(_PROJECT_COLORS)
+
+
+def set_project_colors(colors) -> list:
+    """Install the open project's channel colours (key -> ``#rrggbb``), replacing
+    the set in force. Returns the keys whose colour changed (their displays are to
+    be recoloured); a key that loses its project colour goes back to the colour
+    this process gave it."""
+    new = {str(k): str(v) for k, v in dict(colors or {}).items() if v}
+    old = dict(_PROJECT_COLORS)
+    changed = [k for k in sorted(set(old) | set(new))
+               if (old.get(k) or _COLOR_MAP.get(k)) != (new.get(k) or _COLOR_MAP.get(k))]
+    _PROJECT_COLORS.clear()
+    _PROJECT_COLORS.update(new)
+    return changed
 
 
 def fmt(value, unit: str = "") -> str:
