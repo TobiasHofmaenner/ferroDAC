@@ -168,9 +168,19 @@ def test_save_fsyncs_and_reports_failures(tmp_path, monkeypatch):
     assert errors == [str(tmp_path / "x.json")]
 
 
-def test_aside_path_never_reuses_a_name(tmp_path):
+def test_aside_path_never_reuses_a_name(tmp_path, monkeypatch):
+    # both calls in the same second (pinned: across a second boundary the stamps
+    # differ and the suffix path is not exercised; that flaked on Windows CI)
+    import types
+
+    import ferrodac.core.recordkind as rk
+    monkeypatch.setattr(rk, "time", types.SimpleNamespace(
+        strftime=lambda _fmt: "20261216T122750"))
     p = str(tmp_path / "x.json")
     a = DurableJson.aside_path(p, "corrupt")
     _write(a, "")
     b = DurableJson.aside_path(p, "corrupt")
-    assert a != b and b.startswith(a)
+    _write(b, "")
+    c = DurableJson.aside_path(p, "corrupt")
+    assert a == p + ".corrupt-20261216T122750"
+    assert (b, c) == (a + "-1", a + "-2")

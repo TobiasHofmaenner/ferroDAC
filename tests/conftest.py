@@ -1,5 +1,6 @@
 """Shared fixtures for control-surface verb tests, plus an autouse reset of the
-``errors.report`` counters and an autouse zero of the serial arbiter's close settle.
+``errors.report`` counters, an autouse zero of the serial arbiter's close settle,
+and an autouse guard that keeps every test off the real serial instrument ports.
 
 `control_surface` builds ferrodac.ui.appcontrol.build_control_surface against a REAL
 offscreen MainWindow (built by the root conftest's make_window factory), so a
@@ -8,6 +9,7 @@ hand-rolled fake that could re-encode a contract wrongly (the class of bug this 
 was built to avoid).
 """
 
+import re
 import types
 
 import pytest
@@ -33,6 +35,41 @@ def _no_serial_close_settle(monkeypatch):
     monkeypatch.setattr(serial_arbiter, "CLOSE_SETTLE_S", 0.0)
     yield
 
+
+
+# Real instrument ports: never touched by a test. The machines tests run on have real
+# instruments plugged in (2026-12-16: test runs probed a Keithley 6221 and an LSA3.1
+# on the dev box during a calibration, flooding the 6221 with -101/803 errors, and
+# held their ports so other tools could not open them). Device discovery enumerates
+# ports through serial.tools.list_ports.comports() (serial_arbiter, tpg256a, qms200,
+# modbus_temp, lsc): it sees none here. A test that needs ports patches comports
+# itself (its monkeypatch runs after this one) or opens a pty / loop:// / socket://.
+_REAL_PORT = re.compile(r"^(/dev/tty(USB|ACM|S|AMA|XRUSB)\d+|/dev/serial/|/dev/cu\.|COM\d+$)",
+                        re.IGNORECASE)
+
+
+@pytest.fixture(autouse=True)
+def _no_real_serial_ports(monkeypatch):
+    """No test enumerates or opens a real serial instrument port (see above)."""
+    try:
+        import serial
+        import serial.tools.list_ports as list_ports
+    except ImportError:                          # no pyserial: nothing to guard
+        yield
+        return
+    monkeypatch.setattr(list_ports, "comports", lambda *a, **k: [])
+    real_open = serial.Serial.open
+
+    def guarded_open(self, *a, **k):
+        port = str(getattr(self, "port", "") or "")
+        if _REAL_PORT.match(port):
+            raise serial.SerialException(
+                f"tests never open a real instrument port ({port}); use a pty, "
+                "loop:// or a fake")
+        return real_open(self, *a, **k)
+
+    monkeypatch.setattr(serial.Serial, "open", guarded_open)
+    yield
 
 @pytest.fixture
 def control_surface(make_window):
