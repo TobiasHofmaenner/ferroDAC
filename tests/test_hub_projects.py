@@ -342,13 +342,18 @@ def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, mon
 
     # the stall check is about PublishProject blocking the loop, not a garbage
     # collection pause landing in its window (0.13-0.27 s on Windows CI late in
-    # the suite): collect first, then keep the collector off while it runs
+    # the suite): collect first, then keep the collector off while it runs. Put
+    # back what was there: after a Qt test (the qapp fixture) automatic collection
+    # is OFF for the process, and switching it on here let it free QObjects on
+    # worker threads and crash a later test (conftest._gc_state_unchanged)
+    was_enabled = gc.isenabled()
     gc.collect()
     gc.disable()
     try:
         asyncio.run(run())
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
     assert gitea.calls == ["P1"]
     assert hub._projects["P1"].git_remote == "https://git/P1.git"
     assert Project(str(tmp_path / "p" / "P1")).git_remote == "https://git/P1.git"

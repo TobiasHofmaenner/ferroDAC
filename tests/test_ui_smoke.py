@@ -1039,13 +1039,19 @@ def test_open_doc_external_uses_configured_command(qapp, monkeypatch, make_windo
 
 
 @pytest.mark.ui
-def test_gui_thread_gc(qapp):
+def test_gui_thread_gc(qapp, monkeypatch):
     """The segfault fix: automatic GC is disabled (so it never runs on a worker
     thread and frees a QObject-with-timer cross-thread), and collection is drained
     from a GUI-thread timer instead."""
     import gc
+
+    from ferrodac import diagnostics
     from ferrodac.diagnostics import install_gui_thread_gc
     was = gc.isenabled()
+    # The install below replaces the module's timer: keep the qapp fixture's
+    # collector referenced (so it is not deleted) and put back afterwards, or the
+    # rest of this process would collect nothing (conftest._gc_state_unchanged)
+    monkeypatch.setattr(diagnostics, "_gc_timer", diagnostics._gc_timer)
     timer = None
     try:
         timer = install_gui_thread_gc(500)

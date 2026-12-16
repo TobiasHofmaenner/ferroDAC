@@ -141,23 +141,35 @@ _PROBE_MODULE_SKIP = textwrap.dedent('''
 ''')
 
 
-def _run_probe(tmp_path, strict):
-    """Run pytest in a subprocess over two probe files, with the root conftest
-    loaded as a plugin (-p conftest)."""
-    (tmp_path / "probe").mkdir()
-    (tmp_path / "probe" / "test_probe.py").write_text(_PROBE)
-    (tmp_path / "probe" / "test_probe_module.py").write_text(_PROBE_MODULE_SKIP)
-    out = tmp_path / "xdg.txt"
+def _run_pytest(tmp_path, files, *args, strict=False):
+    """Run pytest in a subprocess over probe files ({name: source}) in a fresh dir,
+    with the root conftest loaded as a plugin (-p conftest); extra pytest args
+    first. The repo root leads PYTHONPATH (whatever was there stays after it)."""
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    for name, source in files.items():
+        (probe / name).write_text(source)
     env = {k: v for k, v in os.environ.items()
            if k not in ("FERRODAC_STRICT_SKIPS", "PYTEST_ADDOPTS")}
-    env.update(PYTHONPATH=str(ROOT), PROBE_OUT=str(out))
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(ROOT), os.environ.get("PYTHONPATH", "")) if p)
+    env["PROBE_OUT"] = str(tmp_path / "xdg.txt")          # what a probe test records
     if strict:
         env["FERRODAC_STRICT_SKIPS"] = "1"
-    proc = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "conftest", "-p", "no:cacheprovider",
-         "-W", "ignore::pytest.PytestUnknownMarkWarning", "-m", "not ui", "-rs",
-         f"--basetemp={tmp_path / 'bt'}", str(tmp_path / "probe")],
+         "-W", "ignore::pytest.PytestUnknownMarkWarning", *args,
+         f"--basetemp={tmp_path / 'bt'}", str(probe)],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+
+
+def _run_probe(tmp_path, strict, *args):
+    """The strict-skip probe (two files) under -m "not ui"; returns the process and
+    the XDG config dir the probe test saw."""
+    proc = _run_pytest(tmp_path, {"test_probe.py": _PROBE,
+                                  "test_probe_module.py": _PROBE_MODULE_SKIP},
+                       "-m", "not ui", "-rs", *args, strict=strict)
+    out = tmp_path / "xdg.txt"
     return proc, (out.read_text() if out.exists() else "")
 
 
@@ -193,6 +205,32 @@ def test_without_strict_skips_import_skips_stay_skips(tmp_path):
     assert _strict_section(log) == "", log
     assert "1 deselected" in log, log
     assert xdg and not os.path.exists(xdg), log
+
+
+# -- garbage collection is process-wide: a test leaves it as it found it ----------
+_PROBE_GC = textwrap.dedent('''
+    import gc
+
+
+    def test_switches_collection_off():
+        gc.disable()
+
+
+    def test_runs_next():
+        assert gc.isenabled()
+''')
+
+
+def test_a_test_that_changes_garbage_collection_errors_and_it_is_put_back(tmp_path):
+    """conftest._gc_state_unchanged: a test that leaves automatic garbage collection
+    switched differently errors at its own teardown (not a later test crashing on
+    it), and the next test starts with the state put back."""
+    proc = _run_pytest(tmp_path, {"test_probe_gc.py": _PROBE_GC}, "-rE")
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
+    assert "2 passed, 1 error" in log, log
+    assert "ERROR at teardown of test_switches_collection_off" in log, log
+    assert "automatic garbage collection was switched off" in log, log
 
 
 # -- isolation of settings and home (STQ-16) -------------------------------------

@@ -33,6 +33,10 @@ so the ad-hoc tempfile.mkdtemp() dirs tests make are pruned with it (pytest keep
 Strict skips: with FERRODAC_STRICT_SKIPS=1 (set in CI) a test or module skipped
 because pytest.importorskip could not import a locked dependency fails the session —
 in a `uv sync`-ed environment that is a broken install, not an optional feature.
+
+Process-wide state: what one test leaves behind in its process meets the next test.
+A test that changes garbage collection (on/off, or the GUI-thread collector) fails
+at its own teardown and the state is put back.
 """
 
 import gc
@@ -236,6 +240,58 @@ def make_window(qapp, tmp_path):
     yield make
     for w in reversed(made):
         _dispose_window(w)
+
+
+def _gui_gc_collector_running() -> bool:
+    """Whether the GUI-thread garbage collector the qapp fixture installed
+    (ferrodac.diagnostics.install_gui_thread_gc) is running. Never imports Qt or
+    the app into a run that has not loaded them."""
+    diag = sys.modules.get("ferrodac.diagnostics")
+    timer = getattr(diag, "_gc_timer", None)
+    if timer is None:
+        return False
+    import shiboken6
+    return shiboken6.isValid(timer) and timer.isActive()
+
+
+@pytest.fixture(autouse=True)
+def _gc_state_unchanged():
+    """A test leaves garbage collection as it found it: automatic collection on or
+    off, and the GUI-thread collector running.
+
+    The qapp fixture switches automatic collection off for the rest of the process
+    and collects on the GUI thread instead (install_gui_thread_gc). A test that
+    switched it back on let the collector run on worker threads from then on, and
+    a QObject that owns a timer freed there crashed a LATER test with a segfault
+    in QTimerInfoList::activateTimers (2026-12-16: a full serial run died in
+    test_samples_ui after test_hub_projects re-enabled it; under pytest-xdist the
+    crash moved to whichever test that worker ran next). A test that stopped the
+    collector left the process collecting nothing. Either fails here, at the test
+    that did it, and the state is put back for the next test."""
+    enabled = gc.isenabled()
+    collector = _gui_gc_collector_running()
+    yield
+    changed = []
+    if gc.isenabled() != enabled:
+        changed.append("automatic garbage collection was "
+                       + ("switched off" if enabled else "switched back on"))
+        if enabled:
+            gc.enable()
+        else:
+            gc.disable()
+    if collector and not _gui_gc_collector_running():
+        changed.append("the GUI-thread garbage collector (install_gui_thread_gc) "
+                       "was stopped")
+        _restart_gui_gc_collector()
+    if changed:
+        pytest.fail("the test changed process-wide garbage collection: "
+                    + "; ".join(changed) + " — restore the previous state",
+                    pytrace=False)
+
+
+def _restart_gui_gc_collector() -> None:
+    from ferrodac.diagnostics import install_gui_thread_gc
+    install_gui_thread_gc()
 
 
 @pytest.fixture(autouse=True)
