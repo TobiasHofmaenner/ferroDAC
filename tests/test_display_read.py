@@ -19,6 +19,7 @@ query_display) returns ``(x, y, failed)``, using the hub tier's checked twins
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 import threading
@@ -302,6 +303,24 @@ def test_display_read_lists_a_failed_hub_query_span_and_serves_the_rest():
     assert kind == "ok"
     assert failed == [(BASE + 1200, BASE + 3600)]       # the hub's span: not "no data"
     assert len(x) and np.nanmax(x) <= BASE + 1200       # the local span is served
+
+
+def test_a_failed_display_query_is_logged_and_counted_as_query_logs_it(caplog):
+    """Merge-gate should: the display read keeps a failed hub Query as a failed span
+    (retried, then labelled), so the WARNING HubReadTier.query logs never ran on the
+    chart path — a recording's plot export missing a curve left nothing in the Log,
+    and the field check's count of hub Query timeouts (DESIGN §22.3) read zero.
+    query_strict reports it as query() does, the same rate-limited counter."""
+    from ferrodac.core import errors
+    r, hub = _resolver(local_span=(0, 1200))
+    hub.stub.fail_query = True
+    with caplog.at_level(logging.WARNING, logger="ferrodac.readtier"):
+        kind, (x, y, failed) = _on_worker(
+            lambda: r.query_display(KEY, BASE, BASE + 3600, 1200))
+    assert kind == "ok" and failed == [(BASE + 1200, BASE + 3600)]
+    assert errors.counts().get(f"hub query|{KEY}") == 1
+    assert [rec.levelno for rec in caplog.records
+            if rec.getMessage().startswith(f"hub query failed [{KEY}]")] == [logging.WARNING]
 
 
 def _viewer(cached_span, hub_span=(0, 3600)):

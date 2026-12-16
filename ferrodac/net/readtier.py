@@ -275,10 +275,14 @@ class HubReadTier:
         """query() that RAISES HubReadError on a failed or timed-out Query instead
         of returning empty: the chart display read (Resolver.query_display) keeps
         what it drew and retries, where an empty answer would erase it (DESIGN §22
-        I-14; the hub aborts INTERNAL for exactly this reason, service.py)."""
+        I-14; the hub aborts INTERNAL for exactly this reason, service.py). The
+        failure is reported as query() reports it (the same rate-limited WARNING and
+        count): the display read keeps it as a failed span without a word, and a
+        plot export missing a curve left nothing in the Log."""
         try:
             return self._query_rpc(series, t0, t1, max_points)
-        except Exception as exc:                     # noqa: BLE001 — named, then raised
+        except Exception as exc:                     # noqa: BLE001 — reported, then raised
+            report(log, "hub query", key=str(series))
             raise _rpc_error(f"hub query of {series} [{t0!r}, {t1!r}]", exc) from exc
 
     # -- extras the resolver/replay can use ----------------------------------
