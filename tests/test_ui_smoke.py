@@ -950,7 +950,11 @@ def test_hub_layout_live_sync(qapp, make_window):
         w._active_layout_path = None
         w._do_autosave()
         assert pushed == []
-        # a named layout open → autosave writes it AND pushes a version-bumped record
+        # a named layout open (made as Add layout makes one: written from the
+        # dashboard, then bound — an autosave never writes a content change over a
+        # shared layout the dashboard did not load) → autosave writes it AND pushes a
+        # version-bumped record
+        w._write_session(hp.layout_path("shared"))
         w._active_layout_path = hp.layout_path("shared")
         v = hp.version
         w._do_autosave()

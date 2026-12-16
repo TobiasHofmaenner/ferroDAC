@@ -245,7 +245,8 @@ they next open the project, or start the app (once it has connected to the hub).
 To share chart names, open the same layout on every bench. Sharing a project
 that has no layout yet saves your dashboard as its **Default** layout. If a
 colleague changed the layout since you last had the project open, opening it
-shows their version; if your copy here also held changes, it is saved first in
+shows their version; if your copy here held changes they may not have (made
+since, or your own change that their version replaced), it is saved first in
 the `hub_cache` folder of your data folder as `<project id>.working-<date and
 time>.json` (the status bar names the file; **File ▸ Open Layout…** opens it and
 saves it as a shared layout of the project — the copy itself is never changed;
