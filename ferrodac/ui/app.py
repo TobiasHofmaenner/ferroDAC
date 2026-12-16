@@ -5139,7 +5139,17 @@ class MainWindow(QMainWindow):
         if p is None:
             self.statusBar().showMessage("No active project.", 5000)
             return
-        dlg = BackupFolderDialog(client, p.id, p.name, self)
+        reads = getattr(self, "reads", None)
+        n = [0]
+
+        def run(fn, on_done, on_error):
+            # the Backup service's calls ride the read pool, never this thread: a
+            # hung hub froze the window for each 10 s deadline (§21.4)
+            n[0] += 1                                 # every call its own key: none
+            reads.call(fn, key=("hub-backup", n[0]),       # supersedes another
+                       on_result=on_done, on_error=on_error)
+        dlg = BackupFolderDialog(client, p.id, p.name, self,
+                                 run=run if reads is not None else None)
         if dlg.exec():
             self.statusBar().showMessage(dlg.result_detail or "Backup folder set.", 7000)
 

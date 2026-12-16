@@ -156,6 +156,16 @@ class VideoSyncRunner:
         return self._worker.start()
 
     def stop(self) -> None:
+        """Stop the loop, cancelling an RPC in flight first (as SyncRunner.stop): a
+        pass waiting on a hung hub (GetVideoState may wait 30 s) held the caller,
+        the GUI thread's disconnect, for the whole 2 s join."""
+        self._worker.request_stop()
+        ch = self._channel
+        if ch is not None:
+            try:
+                ch.close()
+            except Exception:                            # noqa: BLE001 — best-effort
+                log.debug("video sync channel close failed", exc_info=True)
         self._worker.stop(timeout=2.0)
 
     # -- worker thread ---------------------------------------------------------
@@ -176,6 +186,8 @@ class VideoSyncRunner:
                 self._report("idle", "video up to date")
             self._storeless_logged = False
         except Exception as exc:                         # noqa: BLE001 (reconnect next tick)
+            if self._worker.stop_requested():
+                return                                   # stop() cancelled the RPC
             if _hub_has_no_video_store(exc):
                 if not self._storeless_logged:
                     self._storeless_logged = True
@@ -190,9 +202,12 @@ class VideoSyncRunner:
             self._report("error", str(exc).splitlines()[0][:80])
 
     def _close(self) -> None:
-        if self._channel is not None:
-            self._channel.close()
-            self._channel = None
+        ch, self._channel = self._channel, None
+        if ch is not None:
+            try:
+                ch.close()                               # stop() may have closed it
+            except Exception:                            # noqa: BLE001 — best-effort
+                log.debug("video sync channel close failed", exc_info=True)
         self._engine = None
         log.info("video sync stopped")
         self._report("offline", "")
