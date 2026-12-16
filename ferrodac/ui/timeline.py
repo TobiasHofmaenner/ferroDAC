@@ -1399,9 +1399,12 @@ class TimelineWindow(QtWidgets.QMainWindow):
             self._tc_unsub()
         except Exception:
             pass
-        if self._marker_unsub is not None:
+        # once: a second closeEvent (close() then the app's own close at quit) used to
+        # disconnect again and Qt warned "Failed to disconnect … _sync_media_marks"
+        unsub, self._marker_unsub = self._marker_unsub, None
+        if unsub is not None:
             try:
-                self._marker_unsub()
+                unsub()
             except Exception:
                 pass
         super().closeEvent(ev)
