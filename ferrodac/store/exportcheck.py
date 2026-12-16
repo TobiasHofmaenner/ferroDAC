@@ -63,7 +63,7 @@ def _is_hub_error(exc) -> bool:
     """A failed hub read (net.readtier.HubReadError), not a local store's error."""
     try:
         from ..net.readtier import HubReadError
-    except Exception:                                # noqa: BLE001 — no net package
+    except ImportError:                              # no net package: no hub read
         return False
     return isinstance(exc, HubReadError)
 
