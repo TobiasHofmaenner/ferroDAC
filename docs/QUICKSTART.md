@@ -179,6 +179,52 @@ open the Timeline.
 **File → Export CSV…** does the same for whatever time window the charts show
 right now, recording or not.
 
+**Is all the data in?** While the charts show a past window (not live, not
+playing), a small badge under each chart's time axis, at the right, says how far
+it is:
+
+- **✓ Complete**: everything the hub and this PC hold for the time the chart
+  shows is drawn. The chart has compared its curves with the list of stretches
+  the hub and the local store hold data for, asked after it read them; a stretch
+  where nothing was recorded does not count as missing. A chart that also shows
+  curves computed by a processor says **✓ Stored data complete**: those are not
+  checked.
+- **Loading 73 %**: data is still on its way; the number is the share of the
+  time shown (where data exists) that is drawn so far.
+- **⚠ Incomplete — retry**: part of the data is not drawn, or could not be
+  checked: the hub did not answer, even after a few tries (the hatched stretch,
+  and the line at the chart's lower left names the curves). Click the badge when
+  the hub is back to read the missing data again; hover it to see which curves
+  and times. If the hub only failed to say which data it holds, the chart checks
+  again by itself and turns *Complete* once the hub answers. On a PC that records
+  its own data, its charts also say *Incomplete* while the hub cannot be reached,
+  or while it is disconnected (ferroDAC Cloud… ▸ Disconnect): only this PC's data
+  could be checked, and the hub may hold more.
+
+Curves computed by a processor are not counted; the badge's tooltip names them.
+Waterfalls and spectra are not checked either.
+
+The status bar sums this up for all charts: *All chart curves loaded* (*Stored
+chart curves loaded · 2 not checked* when charts show computed curves), *Loading
+chart data 73 %*, or *2 charts incomplete — click to retry* (one click reads every
+incomplete chart again). It is hidden while the charts are live, where there is
+nothing to load. If the hub receives data later (a bench still uploading, or
+catching up after an outage), the chart notices within about ten seconds, goes
+back to *Loading* and draws it.
+
+An export never comes out quietly incomplete: when the hub does not deliver data
+it holds for the export's time window, the CSV export stops before anything
+reaches the export folder (files already there, or put there meanwhile, are left
+alone), and the recording plot export writes no plot. Both say which channel and
+which time span could not be read. While the hub cannot be reached, an export
+that includes a colleague's channel shown on your charts stops — the hub never
+said what it holds for it; a channel this PC records, a curve computed by a
+processor or a hub channel no chart shows does not stop it (the export lists
+them as warnings). File ▸ Export and a recording card's ⬇ CSV show the reason in a
+box, and the automatic export when you stop a recording marks the recording's
+card "export failed" — the data stays in the store: once the hub answers, ⬇ CSV
+on that card saves the recording to the project again, as Stop would have.
+
 **Too many tags on the charts?** The **Events** dock (next to Sources) is the
 place to thin them out. The eye on a card hides that one tag from the list and
 every chart; right-click a card to hide everything with the same label, from the

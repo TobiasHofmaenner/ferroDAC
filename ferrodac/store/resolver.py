@@ -14,6 +14,8 @@ RAM + local. Qt-free.
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import numpy as np
 
 from .decimate import downsample as _downsample
@@ -140,6 +142,26 @@ def _trim_to_edges(x, y, a, b):
     if after.any():
         keep |= fin & (x == x[after].min())
     return x[keep], y[keep]
+
+
+HUB_NONE = "none"            # no hub tier: the local tiers are the whole map
+HUB_ANSWERED = "answered"    # the hub answered just now
+HUB_SILENT = "silent"        # the hub was asked just now and did not answer
+HUB_CACHED = "cached"        # not asked: its last answer (if any) is in the map
+
+
+class CoverageMap(NamedTuple):
+    """Resolver.coverage_display's answer (DESIGN §22 I-16): ``intervals`` — where
+    the local base tiers and the hub (its answer now, or its last one) say the
+    series holds data, merged; ``local`` — a local base tier holds the series;
+    ``hub`` — HUB_NONE / HUB_ANSWERED / HUB_SILENT / HUB_CACHED; ``hub_known`` — the
+    hub's part of ``intervals`` is an answer it gave (now or before), False when it
+    never answered; ``took`` — seconds the ask took (0.0: not asked)."""
+    intervals: list
+    local: bool
+    hub: str
+    hub_known: bool
+    took: float
 
 
 class Resolver:
@@ -372,6 +394,54 @@ class Resolver:
             if has is not None and has(series):
                 return True
         return False
+
+    def holds_locally(self, series) -> bool:
+        """Public _held_locally: does RAM or the local store hold the series (the
+        prefetch cache, a copy of the hub's data, does not count)? The export check
+        (store.exportcheck) asks it."""
+        return self._held_locally(series)
+
+    def coverage_display(self, series, ask_hub: bool = True) -> "CoverageMap":
+        """The COVERAGE MAP the chart completeness check compares a chart's drawing
+        with (ui.chartcomplete, DESIGN §22 I-16): where the local base tiers (RAM, the
+        local store) and the hub say the series holds data, merged, and what the
+        hub's part is (CoverageMap). Not the prefetch cache: its coverage is the
+        ranges it FETCHED, empty or not, so it would call a recording gap "data".
+
+        ``ask_hub``: ask the hub NOW, past its TTL cache (HubReadTier.
+        coverage_fresh, a worker thread: blocks up to the RPC timeout); False takes
+        its last answer without calling it (the check holds back from a hub that
+        sat on its deadline). New: query(), coverage() and the display read are
+        unchanged."""
+        ivs: list = []
+        for tier in list(self._base):
+            ivs += list(tier.coverage(series))
+        local = self._held_locally(series)
+        remote = self._remote
+        if remote is None:
+            return CoverageMap(_merge(ivs), local, HUB_NONE, False, 0.0)
+        fresh = getattr(remote, "coverage_fresh", None)
+        last = getattr(remote, "coverage_last", None)
+        if fresh is None or last is None:            # a hub tier without them
+            try:                                     #   (older fakes): the checked read
+                ck = getattr(remote, "coverage_known", None) or remote.coverage
+                ivs += list(ck(series))
+                return CoverageMap(_merge(ivs), local, HUB_ANSWERED, True, 0.0)
+            except Exception:  # noqa: BLE001  # silent-ok: returned as not answered
+                return CoverageMap(_merge(ivs), local, HUB_SILENT, False, 0.0)
+        took = 0.0
+        got = None
+        if ask_hub:
+            got, took = fresh(series)                # took None: not asked (another
+        if got is not None:                          #   ask of it is in flight)
+            return CoverageMap(_merge(ivs + list(got)), local, HUB_ANSWERED, True,
+                               float(took))
+        prev = last(series)                          # its last answer, if any
+        if prev is not None:
+            ivs += prev
+        asked = ask_hub and took is not None
+        return CoverageMap(_merge(ivs), local, HUB_SILENT if asked else HUB_CACHED,
+                           prev is not None, float(took or 0.0))
 
     @staticmethod
     def _raw_reader(tier, name: str, strict: bool):

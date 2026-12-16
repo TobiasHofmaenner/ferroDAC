@@ -1245,7 +1245,9 @@ class ProcedureHost(QObject):
                 ev.set()
                 return
             if not files:
-                box["error"] = "the plot could not be rendered (see the log)"
+                why = (box.get("job") or {}).get("error")   # §22 I-16: hub data missing
+                box["error"] = (f"the plot could not be rendered: {why}" if why
+                                else "the plot could not be rendered (see the log)")
             else:
                 src = files[0]["abspath"]
                 try:
@@ -1263,15 +1265,17 @@ class ProcedureHost(QObject):
             dest_dir = os.path.dirname(job.dest_path)
             if job.panel:
                 panel = self._find_panel(job.panel)
+                # §22 I-16: a plot that could be incomplete fails ctx.plot (no
+                # report embeds it silently), also past the deadline
                 box["job"] = self.app._render_offscreen(
                     [panel], job.t0, job.t1, dest_dir, None, done,
-                    label="Procedure plot")
+                    label="Procedure plot", partial_ok=False)
             else:
                 panel = self._build_plot_panel(job)
                 keys = list(job.keys)
                 box["job"] = self.app._render_offscreen(
                     [panel], job.t0, job.t1, dest_dir, None, done, prebuilt=True,
-                    sources=lambda: keys, label="Procedure plot")
+                    sources=lambda: keys, label="Procedure plot", partial_ok=False)
         except Exception as exc:  # noqa: BLE001 — handed to the run, which reports it
             box["error"] = exc if isinstance(exc, ProcedureError) else \
                 ProcedureError(f"{type(exc).__name__}: {exc}")

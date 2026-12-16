@@ -919,3 +919,39 @@ def test_a_procedure_file_is_never_handed_to_the_os_open_verb(qapp, make_window,
     assert started and all(a[-1] == path for a in started)
     assert revealed == [os.path.dirname(path)]       # the folder, never the .py
     assert "editor command" in w.statusBar().currentMessage()
+
+
+def test_a_procedure_plot_the_hub_could_not_deliver_fails_with_the_reason(
+        qapp, make_window, monkeypatch, tmp_path):
+    """ctx.plot over data whose hub read failed (its retries ran out, §22 I-16): no
+    plot, and the run's error names the curve and the span — the render job's error
+    reaches the procedure (box["job"]["error"]), not just "see the log". A
+    procedure's plot is strict past its deadline too (partial_ok=False)."""
+    import threading
+    import ferrodac.ui.chartfeed as chartfeed
+    from ferrodac.procedures.services import PlotJob
+    monkeypatch.setattr(chartfeed, "_RETRY_MS", (10, 10, 10))
+    w = make_window()
+    now = time.time()
+    _store_curve(w, now - 3000.0)
+    _gauge(w)
+    real = w.resolver.query_display
+
+    def hub_gone(series, t0, t1, max_points=2000, local_only=False, bracket=False):
+        x, y, _failed = real(series, t0, t1, max_points, local_only, bracket)
+        return x[:0], y[:0], [(float(t0), float(t1))]
+    monkeypatch.setattr(w.resolver, "query_display", hub_gone)
+    dest = str(tmp_path / "run" / "plot.png")
+    os.makedirs(os.path.dirname(dest))
+    job = PlotJob(keys=(KEY,), names=("Chamber",), units=("mbar",), t0=now - 3000.0,
+                  t1=now - 2200.0, title=None, log_y=None, hlines=(), marks=(),
+                  dest_path=dest)
+    box: dict = {}
+    ev = threading.Event()
+    w.procedures._start_plot(job, box, ev)
+    assert _pump(qapp, ev.is_set, 15.0)
+    assert box["job"]["partial_ok"] is False
+    err = str(box.get("error"))
+    assert err.startswith("the plot could not be rendered: could not read "), err
+    assert KEY in err and "no plot was written" in err
+    assert "value" not in box and not os.path.exists(dest)

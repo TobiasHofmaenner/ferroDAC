@@ -247,6 +247,164 @@ def test_export_csv_and_window(control_surface, tmp_path):
 
 
 @pytest.mark.ui
+def test_export_verbs_fail_loudly_on_hub_data_they_could_not_read(control_surface,
+                                                                   tmp_path):
+    """DESIGN §22 I-16: export.csv / export.window name the channel and the span a hub
+    read failed on, and stop on a hub coverage they could not fetch for a source only
+    the hub holds — before, export.csv returned a CSV without that source's data (the
+    manifest warning it wrote was dropped). export.csv now also returns the warnings."""
+    from ferrodac.net.readtier import HubReadError
+    w, s = control_surface
+    if getattr(w, "resolver", None) is None:
+        pytest.skip("no resolver/durable store in this build")
+
+    class Hub:                                         # GetCoverage / ReadRaw fail
+        cov_down = True
+
+        def coverage(self, series):
+            return [(1002.0, 1008.0)] if series == "hub/y" else []
+
+        def coverage_strict(self, series):
+            if self.cov_down:
+                raise HubReadError(f"hub coverage of {series}: UNAVAILABLE")
+            return self.coverage(series)
+
+        def cached_coverage(self, series):
+            return []
+
+        def query(self, series, t0, t1, max_points=2000):
+            return [], []
+
+        def read_raw(self, series, t0, t1):
+            return [], []
+
+        def read_raw_bulk(self, series, t0, t1):
+            raise HubReadError(f"hub read of {series}: DEADLINE_EXCEEDED",
+                               series=series, span=(t0, t1))
+
+    hub = Hub()
+    w.resolver.set_remote(hub)
+    try:
+        # a colleague's channel (announced on the hub) on a chart here: watched
+        w.dashboard._sources["hub/y"] = SourcePort(
+            "hub/y", "Foreline", "float", "mbar", "Hub", "remote")
+        w.dashboard.set_route("hub/y", w.dashboard.add_panel("chart"), True)
+        with pytest.raises(ControlError) as ei:
+            s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read")
+        assert "Foreline · Hub (hub/y)" in str(ei.value)
+        assert "the hub could not be reached, so Foreline · Hub (hub/y)" in str(ei.value)
+        from ferrodac.store.exportcheck import span_text
+        hub.cov_down = False
+        with pytest.raises(ControlError) as ei:
+            s.dispatch("export.window", {"t0": 1000.0, "t1": 1010.0,
+                                         "dest": str(tmp_path / "b")}, scope="control")
+        assert "Foreline · Hub (hub/y)" in str(ei.value)
+        assert span_text(1002.0, 1008.0) in str(ei.value)
+        assert not (tmp_path / "b").exists()           # what it wrote is removed
+        # 'sources': an assistant exports this PC's own channels while the hub is
+        # unreachable (before: every export.csv errored until the hub was back)
+        w.dashboard._sources["dev/x"] = SourcePort(
+            "dev/x", "X", "float", "µV", "Dev", "device")
+        w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
+        hub.cov_down = True
+        out = s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0,
+                                        "sources": ["dev/x"]}, scope="read")
+        assert "[µV]" in out["csv"] and "Foreline" not in out["csv"]
+        with pytest.raises(ControlError, match="no such source to export: nope/z"):
+            s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0,
+                                      "sources": ["nope/z"]}, scope="read")
+        hub.cov_down = False
+        del w.dashboard._sources["hub/y"]
+        w.dashboard._sources["dev/x"] = SourcePort(
+            "dev/x", "X", "float", "µV", "Dev", "device")
+        w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
+        out = s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read")
+        assert out["warnings"] == [] and "[µV]" in out["csv"]
+    finally:
+        w.resolver.clear_remote()
+
+
+@pytest.mark.ui
+def test_export_window_without_a_dest_never_overwrites_an_earlier_call(control_surface):
+    """export.window's default folder was ferrodac_export_<stamp of t1>: two exports of
+    one window — this PC's channels, then the hub's, as its 'sources' invites — went
+    into one folder, the second's data.csv and manifest.json over the first's, both
+    calls returning that folder. Each call has a folder of its own now."""
+    import shutil
+    w, s = control_surface
+    if getattr(w, "resolver", None) is None:
+        pytest.skip("no resolver/durable store in this build")
+    db = w.dashboard
+    db._sources["dev/x"] = SourcePort("dev/x", "Chamber", "float", "mbar", "Bench", "device")
+    db._sources["dev/y"] = SourcePort("dev/y", "Foreline", "float", "mbar", "Bench",
+                                      "device")
+    w.history.feed([Reading("dev", "x", 1005.0, 3.5), Reading("dev", "y", 1005.0, 7.5)])
+    a = s.dispatch("export.window", {"t0": 1000.0, "t1": 1010.0, "sources": ["dev/x"]},
+                   scope="control")
+    b = s.dispatch("export.window", {"t0": 1000.0, "t1": 1010.0, "sources": ["dev/y"]},
+                   scope="control")
+    try:
+        assert a["dest"] != b["dest"]
+        with open(os.path.join(a["dest"], "data.csv"), encoding="utf-8-sig") as fh:
+            head = fh.readline()
+        assert "Chamber" in head and "Foreline" not in head, head
+        with open(os.path.join(a["dest"], "manifest.json"), encoding="utf-8") as fh:
+            assert [x["key"] for x in json.load(fh)["sources"]] == ["dev/x"]
+    finally:
+        for d in (a["dest"], b["dest"]):
+            shutil.rmtree(d, ignore_errors=True)
+
+
+@pytest.mark.ui
+def test_export_verbs_stop_only_for_the_hub_channels_shown_or_asked_for(control_surface):
+    """A trend cursor's output (stored nowhere) and a hub-catalog channel nothing
+    shows stopped export.csv while the hub was unreachable ("only the hub holds
+    it"); they are warnings now. A catalog channel the assistant asks for by name
+    still stops it: only the hub may hold it."""
+    from ferrodac.net.readtier import HubReadError
+    w, s = control_surface
+    if getattr(w, "resolver", None) is None:
+        pytest.skip("no resolver/durable store in this build")
+    db = w.dashboard
+
+    class Hub:                                         # attached, unreachable
+        def coverage(self, series):
+            return []
+
+        def coverage_strict(self, series):
+            raise HubReadError(f"hub coverage of {series}: UNAVAILABLE")
+
+        def cached_coverage(self, series):
+            return []
+
+        def query(self, *a, **k):
+            return [], []
+
+        def read_raw(self, *a, **k):
+            return [], []
+
+    db._sources["dev/x"] = SourcePort("dev/x", "Chamber", "float", "mbar", "Bench 1",
+                                      "device")
+    db._sources["bench3/tc"] = SourcePort("bench3/tc", "TC 3", "float", "K", "",
+                                          "historic", online=False)
+    cur = SourcePort("cur/cur9", "m/z 28", "float", "A", "Cursor", "virtual")
+    cur.proc_id = "cur9"
+    db._sources["cur/cur9"] = cur
+    db.set_route("cur/cur9", db.add_panel("chart"), True)   # the trend on a chart
+    w.history.feed([Reading("dev", "x", 1005.0, 3.5)])
+    w.resolver.set_remote(Hub())
+    try:
+        out = s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0}, scope="read")
+        assert "[mbar]" in out["csv"]
+        assert {x.split(":")[0] for x in out["warnings"]} >= {"cur/cur9", "bench3/tc"}
+        with pytest.raises(ControlError, match=r"TC 3 \(bench3/tc\)"):
+            s.dispatch("export.csv", {"t0": 1000.0, "t1": 1010.0,
+                                      "sources": ["dev/x", "bench3/tc"]}, scope="read")
+    finally:
+        w.resolver.clear_remote()
+
+
+@pytest.mark.ui
 def test_record_start_stop_status(control_surface):
     w, s = control_surface
     if getattr(w, "_recording", None) is None:

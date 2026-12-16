@@ -82,6 +82,14 @@ def past_span(t, visible, now) -> tuple:
     return t0, t1, ""
 
 
+# a recording card's comment when its export at Stop failed (the data stays in the
+# store): the card's ⬇ CSV then writes the bundle into the project again
+# (RecordingController.export_again), as Stop would have; any export into the
+# project's run folder clears it
+EXPORT_FAILED_COMMENT = ("export failed — use ⬇ CSV on this card to save it to the "
+                         "project again")
+
+
 class RecordingController:
     def __init__(self, *, markers, resolver, store_writer, run_export, runs_dir,
                  export_sources, on_status=None, on_saved=None, commit=None,
@@ -173,13 +181,26 @@ class RecordingController:
         self._claimed.add(dest)
         return dest
 
-    def finalize(self, mid, t0, t1) -> None:
+    def export_again(self, mid, on_fail=None) -> bool:
+        """Redo the export Stop made, into the project's reports (its card's ⬇ CSV
+        after that export failed): the run folder, the card's run_dir and comment
+        and the boundary commit, as at Stop. `on_fail(msg)` is told a failure too.
+        False when the recording is not closed (or unknown)."""
+        m = self._markers.get(mid)
+        if m is None or m.t_end is None or self._resolver is None:
+            return False
+        self.finalize(mid, m.t, m.t_end, on_fail=on_fail)
+        return True
+
+    def finalize(self, mid, t0, t1, on_fail=None) -> None:
         """Materialise the span [t0,t1] as a bundle via the export runner (off the
         GUI thread), into a run folder of its own (``_run_dest``). The durable Zarr
         store IS the crash-safe data, so a failed export never risks loss — the
         recording marker is kept either way. When the export lands the marker gets
         its ``run_dir``, and "N sources" as its comment unless it carries one the
-        user wrote."""
+        user wrote. `on_fail(msg)` (optional) is told a failure besides the status
+        line; a failed export that left no folder frees its name, so the card's
+        export_again writes the run folder Stop would have."""
         if self._resolver is None:
             return
         sources = self._export_sources()
@@ -189,14 +210,26 @@ class RecordingController:
             n = len(man.get("sources", []))
             m = self._markers.get(mid)
             fields = {"run_dir": dest}
-            if m is None or (getattr(m, "comment", "") or "") in ("", OPEN_COMMENT):
+            # a placeholder (none, "recording…", or the failed export's mark, which
+            # export_again redoes) becomes the count; a comment the user wrote stays
+            if m is None or (getattr(m, "comment", "") or "") in (
+                    "", OPEN_COMMENT, EXPORT_FAILED_COMMENT):
                 fields["comment"] = f"{n} sources"
             self._markers.update(mid, **fields)
             self._on_saved(mid, dest, n)
             self._commit(f"Recorded {os.path.basename(dest)}")
 
         def fail(msg):
-            self._on_status(f"Recording kept; export failed: {msg}", 8000)
+            # the card says so too (a status line is easy to miss): its placeholder
+            # comment becomes the failure — the data is kept in the store either way
+            m = self._markers.get(mid)
+            if m is not None and (m.comment or "") in ("recording…", ""):
+                self._markers.update(mid, comment=EXPORT_FAILED_COMMENT)
+            if not os.path.exists(dest):          # it left nothing: free the name
+                self._claimed.discard(dest)
+            self._on_status(f"Recording kept; export failed: {msg}", 30000)
+            if on_fail is not None:
+                on_fail(msg)
 
         self._on_status("■ Saving recording in the background…", 4000)
         self._run_export(dest, sources, t0, t1, flush=True,

@@ -97,12 +97,23 @@ before delivery is simply not drawn.
 `draws_pending()` counts the window/zoom draws still in flight (one per (panel, key,
 slot), closed by the current result or by a failed read) and the retries scheduled,
 so a caller that must see the charts complete — the recording plot export — can wait
-for them.
+for them; `failed_reads()` then names what a read could not serve (the export fails
+on it instead of writing an incomplete plot).
+
+I-16 — completeness (ui/chartcomplete.py). `on_change(panel)` is told of every change
+of a chart's read state (a request sent or waiting, a read's outcome, a navigation);
+`read_state(panel, key)` hands out a curve's reads in flight, the spans its reads
+served and failed to serve and when its last read settled (by `clock`, the check's
+clock too), `asked_until(panel)` the
+"now" of the chart's last navigation or gesture. `reread()` reads a curve's missing
+stretches again and `retry()` gives a chart's failed reads a fresh retry chain (the
+badge's "Incomplete — retry").
 """
 
 from __future__ import annotations
 
 import logging
+import time
 import weakref
 
 import numpy as np
@@ -110,6 +121,7 @@ import numpy as np
 from ..core.reading import Reading
 from ..core.trace import Trace
 from ..store.intervals import merge as _merge
+from ..store.intervals import subtract as _subtract
 from ..store.replay import Mode
 
 _BACKFILL_POINTS = 4000
@@ -249,6 +261,18 @@ class ChartFeed:
         self._served: dict[tuple[int, str, str], list] = {}
         self.prefetch_spans: tuple = ()
         self.prefetch_keys: frozenset = frozenset()
+        # I-16 (ui/chartcomplete.py): `on_change(panel)` is told whenever a chart's read
+        # state changed; per curve the monotonic time its last read settled, per chart
+        # "now" at its last navigation or gesture (data stamped later is not expected
+        # yet: a parked chart at the live edge is never "loading" what arrives after)
+        self.on_change = None
+        self.clock = time.monotonic                  # the settle stamps' clock (a test's
+        #                                              frame clock replaces it)
+        self._settled_at: dict[tuple[int, str], float] = {}
+        self._detail_failed: dict[tuple[int, str, str], list] = {}   # the last detail's
+        #   failed spans as it failed them: a detail reads the wanted view at its density,
+        #   so what an earlier (coarser) read drew there does not make its failure good
+        self._spec_now: dict[int, float] = {}
         # advance() pump (PLAYING slices, off the GUI thread): one read in flight
         # per generation; `_adv_range` accumulates what the playhead walked
         # meanwhile; `_adv_trace` caches _is_trace per play session. _adv_reset()
@@ -741,6 +765,8 @@ class ChartFeed:
                 # envelope lands async: what was appended meanwhile past its last
                 # sample survives the draw (I-13 (2)).
                 self._draw_windows(tc, owned=False)
+        for panel in self._panels():                 # I-16: a mode or navigation
+            self._notify(panel)                      #   change re-checks every chart
 
     def _new_generation(self) -> None:
         """Navigation (a reconcile that is forced or changes the mode): the details in
@@ -762,12 +788,15 @@ class ChartFeed:
         self._base_req.clear()
         self._pf_req.clear()
         self._served.clear()
+        self._settled_at.clear()
+        self._spec_now.clear()
         self.prefetch_spans = ()
         self.prefetch_keys = frozenset()
         marked = {(t[0], t[1]) for t in self._fails}
         marked |= {(t[0], t[1]) for t in self._failed_spans}
         self._fails.clear()
         self._failed_spans.clear()
+        self._detail_failed.clear()
         if not marked and not dropped:
             return
         for panel in self._panels():
@@ -793,11 +822,13 @@ class ChartFeed:
         self._detail_span.pop(pk, None)
         self._base_ok.discard(pk)
         self._late_due.discard(pk)
+        self._settled_at.pop(pk, None)
         self._detail_req.pop(id(panel), None)        # the new curve has no detail yet
         for slot in (_BASE, _DETAIL):
             self._fails.pop((*pk, slot), None)
             self._failed_spans.pop((*pk, slot), None)
             self._served.pop((*pk, slot), None)
+        self._detail_failed.pop((*pk, _DETAIL), None)
 
     def _stored_keys(self, panel, resolver, replay) -> list:
         """The chart's STORED SCALAR curves, the ones the window/zoom queries draw:
@@ -843,6 +874,8 @@ class ChartFeed:
             if not hasattr(panel, "set_window_curve"):
                 continue                             # not a chart
             self._hook_frame(panel)
+            if owned:
+                self._spec_now[id(panel)] = self._now(tc)    # I-16: expected until now
             if owned and self._view_spec:
                 try:
                     if frame:
@@ -902,6 +935,7 @@ class ChartFeed:
         if not t1 > t0:
             return None
         self._view[id(panel)] = (t0, t1)
+        self._spec_now[id(panel)] = self._now(tc)
         return t0, t1
 
     @staticmethod
@@ -1087,10 +1121,17 @@ class ChartFeed:
         parts an earlier read drew "missing")."""
         pk = (id(panel), key)
         tag = (*pk, slot)
+        self._settled_at[pk] = self.clock()          # I-16: the coverage map must be
+        #                                              newer to call the curve complete
         if span is not None:
             got = _minus((float(span[0]), float(span[1])), failed)
             if got:
                 self._served[tag] = _merge(self._served.get(tag, []) + got)
+        if slot == _DETAIL:
+            if failed:
+                self._detail_failed[tag] = _merge([(float(a), float(b)) for a, b in failed])
+            else:
+                self._detail_failed.pop(tag, None)
         if not failed:
             self._fails.pop(tag, None)
             self._failed_spans.pop(tag, None)
@@ -1126,6 +1167,7 @@ class ChartFeed:
         "failed" over the spans whose retries ran out. Not for a feed with
         view_spec=False (the recording plot export): the band is a scene item and
         would land in the exported image."""
+        self._notify(panel)                          # I-16: its read state changed
         fn = getattr(panel, "set_pending", None)
         if fn is None or not self._view_spec:
             return
@@ -1218,6 +1260,7 @@ class ChartFeed:
         if tc.mode is Mode.PLAYING:                  # advance() draws while playing:
             self._fails.pop((id(panel), key, slot), None)   # no retry, no stale label
             self._failed_spans.pop((id(panel), key, slot), None)
+            self._detail_failed.pop((id(panel), key, slot), None)
             self._mark(panel, key)
             self._show_pending(panel, key)
             return
@@ -1297,6 +1340,7 @@ class ChartFeed:
                         todo.append(k)
                     elif (pid, k) in self._base_ok:
                         self._late_due.add((pid, k))   # read once more after this one
+                        self._notify(panel)            # I-16: a read is due
                 if todo:
                     if owned:
                         panel.set_query_owned(set(panel._query_owned) | set(todo))
@@ -1426,6 +1470,8 @@ class ChartFeed:
             if not keys:
                 continue                             # nothing stored on this chart
             self._view[id(p)] = (lo, hi)             # the wanted view (I-13)
+            if not live:
+                self._spec_now[id(p)] = self._now(tc)    # I-16: expected until now
             a, b, mp = self._detail_spec(p, tc, lo, hi, not live)
             ask = not self._detail_covers(p, keys, lo, hi)
             if ask:
@@ -1443,6 +1489,7 @@ class ChartFeed:
                 if id(p) in self._pf_req:
                     self._publish_prefetch(p)        # the backfill follows the view
                 self._grow_base(p, tc, keys)         # the margin follows the view
+            self._notify(p)                          # I-16: the view moved
 
     def _detail_covers(self, panel, keys, lo, hi) -> bool:
         """Whether the chart's last detail request (in flight, waiting or drawn, in this
@@ -1564,3 +1611,145 @@ class ChartFeed:
             self._query_zoom_curve(panel, tag[1], t0, t1, mp, owned)
         except Exception:                            # noqa: BLE001 — a delivery callback
             log.debug("chart detail read not sent", exc_info=True)
+
+    # -- completeness (I-16, ui/chartcomplete.py) ---------------------------------
+    def _notify(self, panel) -> None:
+        """Tell the completeness check (on_change) that `panel`'s read state changed."""
+        cb = self.on_change
+        if cb is None:
+            return
+        try:
+            cb(panel)
+        except Exception:                            # noqa: BLE001 — display-only
+            log.debug("chart completeness not updated", exc_info=True)
+
+    @property
+    def generation(self) -> int:
+        """The navigation generation (I-13): a new one starts the read state over."""
+        return self._gen
+
+    @staticmethod
+    def _curve_keys(panel) -> list:
+        """panel.curve_keys(), [] for a panel being torn down."""
+        try:
+            return list(panel.curve_keys())
+        except Exception:                            # noqa: BLE001 — a panel torn down
+            return []
+
+    def owned_keys(self, panel) -> list:
+        """The curves of `panel` the window/zoom reads draw (query-owned), in curve
+        order: the ones a completeness check counts."""
+        owned = getattr(panel, "_query_owned", ())
+        return [k for k in self._curve_keys(panel) if k in owned]
+
+    def asked_until(self, panel) -> float:
+        """"now" at the chart's last navigation, pause, 'A' or gesture (+inf when not
+        known): data stamped later than that is not expected in the chart yet."""
+        return self._spec_now.get(id(panel), float("inf"))
+
+    def wanted_view(self, panel):
+        """The chart's wanted view (the last settled pan/zoom, I-13), or None."""
+        return self._view.get(id(panel))
+
+    def read_state(self, panel, key) -> dict:
+        """`key`'s reads on `panel` in this generation, for the completeness check:
+
+        - ``inflight``: the spans its reads in flight (or waiting, the next detail) ask
+          for, [(a, b)];
+        - ``due``: a retry of one of its reads is scheduled, or a read once more after
+          the one in flight (a fill's late data);
+        - ``served``: what its reads (both slots) served, merged;
+        - ``failed``: what the last detail read failed to serve (it reads the wanted
+          view at its density: an earlier, coarser drawing there does not make it
+          good) and what a base read failed to serve that no read served since, of
+          the slots whose retries ran out (or that have none), merged;
+          ``retrying``: the same of the slots whose retry is due or whose read is in
+          flight;
+        - ``settled``: when its last read settled, by `clock` (0.0: none yet)."""
+        pid = id(panel)
+        inflight, served, failed, retrying = [], [], [], []
+        due = (pid, key) in self._late_due
+        for slot in (_BASE, _DETAIL):
+            tag = (pid, key, slot)
+            span = self._inflight.get(tag)
+            if span is not None:
+                inflight.append(span)
+            nxt = self._next_detail.get(tag)
+            if nxt is not None:
+                inflight.append((float(nxt[1]), float(nxt[2])))
+            due = due or tag in self._retry_due
+            served += self._served.get(tag, [])
+        served = _merge(served)
+        for slot in (_BASE, _DETAIL):
+            tag = (pid, key, slot)
+            if slot == _BASE:                        # a base failure a read drew since
+                spans = _subtract(self._failed_spans.get(tag, []), served)   # is good
+            else:                                    # the view's own read failed there
+                spans = self._detail_failed.get(tag, [])
+            if spans:
+                (failed if self._terminal(tag) and self._idle(tag)
+                 else retrying).extend(spans)
+        return {"inflight": inflight, "due": due, "served": served,
+                "failed": _merge(failed), "retrying": _merge(retrying),
+                "settled": self._settled_at.get((pid, key), 0.0)}
+
+    def failed_reads(self) -> list:
+        """[(panel, key, [(a, b), ...])]: the spans each curve's reads failed to serve
+        and no read served since (I-14), once its retries ran out — for the recording
+        plot export, which fails instead of writing a plot that misses them."""
+        out = []
+        for panel in self._panels():
+            if not hasattr(panel, "set_window_curve"):
+                continue
+            for key in self._curve_keys(panel):
+                st = self.read_state(panel, key)
+                lost = _merge(st["failed"] + st["retrying"])
+                if lost:
+                    out.append((panel, key, lost))
+        return out
+
+    def reread(self, panel, key, spans) -> bool:
+        """Read `key`'s data in `spans` again (ChartCompleteness: stretches its
+        coverage map holds and the chart does not draw — data a hub received after the
+        read, a read that never reached them). PARKED only. The spans leave the curve's
+        detail pieces (a base keeps every piece and a gesture inside the last detail
+        asks nothing, I-12/I-13, so data there would never be drawn) and the detail is
+        read again from the wanted view, spliced; without a wanted view the base is.
+        Returns whether a read was asked."""
+        tc = self._tc()
+        if tc is None or tc.mode is not Mode.PARKED or self._reads() is None:
+            return False
+        if key not in getattr(panel, "_query_owned", ()):
+            return False
+        pid = id(panel)
+        spans = [(float(a), float(b)) for a, b in spans if b > a]
+        pieces = self._detail_span.get((pid, key))
+        if pieces and spans:
+            self._detail_span[(pid, key)] = [(lo, hi, r) for pa, pb, r in pieces
+                                             for lo, hi in _minus((pa, pb), spans)]
+        self._detail_req.pop(pid, None)              # a nudge asks again
+        slot = _DETAIL if self._view.get(pid) is not None else _BASE
+        self._reissue(panel, key, slot)
+        return (pid, key, slot) in self._win_req
+
+    def retry(self, panel) -> int:
+        """The completeness badge's "Incomplete — retry" (ChartCompleteness.retry):
+        each curve of `panel` whose read failed gets a fresh retry chain (its count
+        reset, so the backoff runs again) and is read again from the current spec —
+        the base span, the wanted view. PARKED only. Returns the reads asked."""
+        tc = self._tc()
+        if tc is None or tc.mode is not Mode.PARKED or self._reads() is None:
+            return 0
+        pid, n = id(panel), 0
+        for key in self.owned_keys(panel):
+            for slot in (_BASE, _DETAIL):
+                tag = (pid, key, slot)
+                if not self._fails.get(tag) or not self._idle(tag):
+                    continue
+                self._fails.pop(tag, None)           # a fresh chain: the backoff again
+                if slot == _DETAIL:
+                    self._detail_req.pop(pid, None)
+                self._reissue(panel, key, slot)
+                n += tag in self._win_req
+            self._mark(panel, key)
+        return n

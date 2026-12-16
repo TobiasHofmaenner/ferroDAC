@@ -17,6 +17,7 @@ import binascii
 import math
 import os
 import time
+import uuid
 
 from ..core.control import ControlError, ControlSurface, ControlTimeout
 from ..core.interaction import AnswerRefused
@@ -2042,7 +2043,15 @@ def build_control_surface(app) -> ControlSurface:
                 t0, t1 = time.time() - 3600.0, time.time()
             sw = getattr(app, "store_writer", None)
             root = app._project_root() if hasattr(app, "_project_root") else None
+            # §22 I-16: the sources a hub coverage never known stops the export for
+            # — the channels from elsewhere the charts show, and those asked for
+            want = p.get("sources")
+            want = [want] if isinstance(want, str) else list(want or [])
+            dash = app.dashboard
+            watched = set(dash.export_watched_keys()) | set(dash.export_watched_keys(want))
+            hub_on = app._hub_configured() if hasattr(app, "_hub_configured") else False
             return {"sources": app.dashboard.export_sources(),
+                    "watched": watched, "hub_on": bool(hub_on),
                     # campaign events (core.reserved) never reach tags.csv
                     "tags": app.dashboard.markers.to_list(include_unparsed=False,
                                                           include_reserved=False),
@@ -2056,15 +2065,39 @@ def build_control_surface(app) -> ControlSurface:
             raise ControlError("nothing to export — no data sources")
         return d
 
+    def _only(d, p):
+        """``sources`` (a list of keys): export only those (an assistant exporting
+        this PC's own channels while the hub is unreachable); an unknown key is an
+        error naming it."""
+        want = p.get("sources")
+        if want is None:
+            return d
+        if isinstance(want, str):
+            want = [want]
+        unknown = [k for k in want if k not in d["sources"]]
+        if unknown:
+            raise ControlError("no such source to export: " + ", ".join(map(str, unknown)))
+        d = dict(d)
+        d["sources"] = {k: v for k, v in d["sources"].items() if k in set(want)}
+        if not d["sources"]:
+            raise ControlError("nothing to export — 'sources' is empty")
+        return d
+
     def _export_csv(p):
-        d = _export_inputs(p)
+        d = _only(_export_inputs(p), p)
         import shutil
         import tempfile
-        from ..store import export_window
+
+        # §22 I-16: a hub read that fails, or a hub coverage never known for a
+        # watched source this PC does not hold, stops the export with the channel
+        # and the span named instead of leaving them out silently
+        from ..store.exportcheck import export_checked
         tmp = tempfile.mkdtemp()
         try:
-            export_window(tmp, d["sources"], d["resolver"], d["t0"], d["t1"],
-                          fill=bool(p.get("fill")), tags=d["tags"], store=d["store"])
+            manifest = export_checked(tmp, d["sources"], d["resolver"], d["t0"], d["t1"],
+                                      fill=bool(p.get("fill")), tags=d["tags"],
+                                      store=d["store"], watched=d["watched"],
+                                      hub_configured=d["hub_on"])
             path = os.path.join(tmp, "data.csv")
             text = ""
             if os.path.isfile(path):
@@ -2079,39 +2112,54 @@ def build_control_surface(app) -> ControlSurface:
                 f"CSV is {len(text)} bytes (>2 MB) — narrow t0/t1, or use export.window "
                 "to write the bundle to disk")
         return {"t0": d["t0"], "t1": d["t1"], "bytes": len(text),
-                "rows": max(0, text.count("\n") - 1), "csv": text}
+                "rows": max(0, text.count("\n") - 1), "csv": text,
+                "warnings": list(manifest.get("warnings", []))}
     s.query("export.csv", _export_csv,
             description="Export the scalar data.csv for a time window and RETURN it as text "
                         "(time_iso + time_epoch_s + one column per scalar source, read via the "
                         "resolver = RAM+store+hub). Defaults to the current replay window + all "
                         "curated sources; pass t0/t1 (unix s) + fill=true for forward-fill. "
-                        "Errors over ~2 MB — use export.window for large spans / traces.",
+                        "Errors over ~2 MB — use export.window for large spans / traces. "
+                        "Errors, naming the channel and the span, when hub data it should "
+                        "hold could not be read (nothing is returned then); 'warnings' "
+                        "lists what it could not check. 'sources' (a list of keys) "
+                        "exports only those, e.g. this PC's own while the hub is down.",
             params={"t0": {"type": "number"}, "t1": {"type": "number"},
-                    "fill": {"type": "boolean"}},
-            returns="{t0, t1, bytes, rows, csv}")
+                    "fill": {"type": "boolean"},
+                    "sources": {"type": "array", "items": {"type": "string"}}},
+            returns="{t0, t1, bytes, rows, csv, warnings}")
 
     def _export_window_verb(p):
-        d = _export_inputs(p)
+        d = _only(_export_inputs(p), p)
         import tempfile
-        from ..store import export_window
+
+        from ..store.exportcheck import export_checked
         dest = p.get("dest")
         if not dest:
+            # one folder per call: two exports of one window (this PC's channels,
+            # then the hub's — 'sources') must not overwrite each other
             stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(d["t1"]))
-            dest = os.path.join(tempfile.gettempdir(), f"ferrodac_export_{stamp}")
+            dest = os.path.join(tempfile.gettempdir(),
+                                f"ferrodac_export_{stamp}_{uuid.uuid4().hex[:8]}")
         dest = str(dest)
-        manifest = export_window(dest, d["sources"], d["resolver"], d["t0"], d["t1"],
-                                 fill=bool(p.get("fill")), tags=d["tags"], store=d["store"],
-                                 media_root=d["root"])
+        manifest = export_checked(dest, d["sources"], d["resolver"], d["t0"], d["t1"],
+                                  fill=bool(p.get("fill")), tags=d["tags"], store=d["store"],
+                                  media_root=d["root"], watched=d["watched"],
+                                  hub_configured=d["hub_on"])
         return {"dest": dest, "t0": d["t0"], "t1": d["t1"],
                 "sources": len(manifest.get("sources", [])), "manifest": manifest}
     s.register("export.window", _export_window_verb,
                description="Export a full self-contained bundle for a time window to disk: "
                            "data.csv (scalars) + trace_<n>.csv (spectra) + tags.csv + media + "
                            "manifest.json (reimportable). Read via the resolver. Defaults to the "
-                           "current replay window; 'dest' overrides the folder (default a temp "
-                           "dir); fill=true forward-fills. Returns the dest path + manifest.",
+                           "current replay window; 'dest' overrides the folder (default a new "
+                           "temp dir per call); fill=true forward-fills. Returns the dest path "
+                           "+ manifest. Errors, naming the channel and the span, when hub data "
+                           "it should hold could not be read (the folder is left as it was). "
+                           "'sources' (a list of keys) exports only those.",
                params={"t0": {"type": "number"}, "t1": {"type": "number"},
-                       "fill": {"type": "boolean"}, "dest": {"type": "string"}},
+                       "fill": {"type": "boolean"}, "dest": {"type": "string"},
+                       "sources": {"type": "array", "items": {"type": "string"}}},
                returns="{dest, t0, t1, sources, manifest}")
 
     # -- record (start/stop a recording span → auto-export a run bundle) -----

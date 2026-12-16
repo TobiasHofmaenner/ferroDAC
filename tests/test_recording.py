@@ -80,6 +80,61 @@ def test_start_stop_finalises_and_saves():
     assert commits and commits[0].startswith("Recorded run_")
 
 
+def test_a_failed_export_at_stop_says_so_on_the_recording_card():
+    """The export at Stop failed (the hub unreachable for a colleague's channel,
+    DESIGN §22 I-16): the card kept saying "recording…" and an 8 s status line was
+    the only word. The card's placeholder comment now says the export failed and how
+    to export again; the status line stays 30 s. A comment the user wrote stays."""
+    from ferrodac.core.recording import EXPORT_FAILED_COMMENT
+    markers = FakeMarkers()
+    exports, saved, commits, status = [], [], [], []
+    rc = _controller(markers, FakeResolver({}), exports, saved, commits)
+    rc._on_status = lambda msg, timeout=0: status.append((msg, timeout))
+    rc.toggle()
+    mid = rc.open_mid
+    assert markers.get(mid).comment == "recording…"
+    rc.toggle()
+    exports[0].on_fail("Foreline (hub/f) could not be read from the hub for …")
+    assert markers.get(mid).comment == EXPORT_FAILED_COMMENT
+    assert "⬇ CSV" in EXPORT_FAILED_COMMENT
+    assert status[-1] == ("Recording kept; export failed: Foreline (hub/f) could not "
+                          "be read from the hub for …", 30000)
+    assert markers.get(mid).run_dir is None and saved == [] and commits == []
+    rc.toggle()                                        # the user's own comment stays
+    mid2 = rc.open_mid
+    markers.update(mid2, comment="leak test 3")
+    rc.toggle()
+    exports[1].on_fail("disk full")
+    assert markers.get(mid2).comment == "leak test 3"
+
+
+def test_export_again_redoes_the_export_at_stop_into_the_project():
+    """The card's ⬇ CSV after a failed export at Stop (§22 I-16): the same export
+    into the project's run folder — run_dir, the comment and the boundary commit as
+    at Stop — and a failure is told to the caller too (a box) and keeps the mark."""
+    from ferrodac.core.recording import EXPORT_FAILED_COMMENT
+    markers = FakeMarkers()
+    exports, saved, commits = [], [], []
+    rc = _controller(markers, FakeResolver({}), exports, saved, commits)
+    rc.toggle()
+    mid = rc.open_mid
+    assert rc.export_again(mid) is False               # still recording: nothing
+    rc.toggle()
+    exports[0].on_fail("the hub could not be reached")
+    told = []
+    assert rc.export_again(mid, on_fail=told.append) is True
+    again = exports[1]
+    assert (again.dest, again.t0, again.t1) == (exports[0].dest, 1000.0, 1000.0)
+    again.on_fail("still down")
+    assert told == ["still down"] and markers.get(mid).comment == EXPORT_FAILED_COMMENT
+    assert rc.export_again(mid) is True
+    exports[2].on_ok({"sources": ["dev/ch"]})
+    m = markers.get(mid)
+    assert (m.run_dir, m.comment) == (exports[2].dest, "1 sources")
+    assert saved == [(mid, exports[2].dest, 1)] and commits[-1].startswith("Recorded run_")
+    assert rc.export_again("nope") is False
+
+
 def test_no_export_without_a_resolver():
     markers = FakeMarkers()
     exports = []

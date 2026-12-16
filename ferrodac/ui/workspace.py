@@ -893,9 +893,7 @@ class Dashboard(QObject):
         cp.set_gap_provider(getattr(self, "_gap_provider", None))
         cp.set_media_provider(getattr(self, "_media_provider", None))
         cp.attach_session(self.clock, self.markers)
-        keys = (panel.curve_keys() if hasattr(panel, "curve_keys")
-                else [k for k, tg in self._routes.items() if panel.panel_id in tg])
-        for key in keys:
+        for key in self.panel_source_keys(panel):
             src = self._sources.get(key)
             if src is not None:
                 cp.add_source(key, src)
@@ -983,6 +981,32 @@ class Dashboard(QObject):
             if sp.dtype in ("float", "bool", "trace"):
                 out[key] = {"name": sp.label, "unit": sp.unit, "dtype": sp.dtype}
         return out
+
+    def export_watched_keys(self, keys=None) -> set:
+        """The export sources an export must not silently miss while the hub cannot
+        say what it holds (store.exportcheck ``watched``, DESIGN §22 I-16): of the
+        sources routed onto a display or into a processor (or of `keys`, an explicit
+        choice), those whose data comes from elsewhere — a hub-announced device of
+        another bench, a recorded channel (the store's or the hub catalog's). Not
+        this PC's own devices (their data is here), not an input or a CV detector
+        (recorded here) and never a processor output (stored nowhere: no tier and no
+        hub holds it). A catalog channel nothing shows is not watched either: the
+        catalog lists every channel the hub ever stored, every bench's."""
+        pool = self.routed_source_keys() if keys is None else list(keys)
+        out = set()
+        for k in pool:
+            p = self._sources.get(k)
+            if (p is not None and p.kind in ("remote", "historic")
+                    and not getattr(p, "proc_id", "")):
+                out.add(k)
+        return out
+
+    def panel_source_keys(self, panel) -> list:
+        """The source keys a display panel draws: a chart's curves (in its order),
+        else the sources routed into it."""
+        if hasattr(panel, "curve_keys"):
+            return list(panel.curve_keys())
+        return [k for k, tg in list(self._routes.items()) if panel.panel_id in tg]
 
     def detectors_for(self, sink_key: str) -> list:
         with self._det_lock:
