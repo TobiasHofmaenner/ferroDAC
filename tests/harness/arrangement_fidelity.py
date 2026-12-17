@@ -1,8 +1,8 @@
 """The arrangement fidelity measurement (DESIGN §8.5.3, §8.5.11; PR 16).
 
-Captures a dashboard's arrangement at one window size and applies it at others,
-then reports how far every split lands from the captured fractions, in points
-(hundredths of the split's extent). It runs the real MainWindow in a process of its
+Arranges a dashboard at one window size and shows it at others, then reports how
+far every split lands from the arrangement's fractions (the intent the app keeps
+and restores), in points (hundredths of the split's extent). It runs the real MainWindow in a process of its
 own, on one large virtual offscreen screen (``screens/3840x2160.json``), optionally
 with ``QT_SCALE_FACTOR`` (fractional scaling: the logical workspace shrinks, so
 clamping starts earlier).
@@ -13,8 +13,12 @@ Two scenarios, from the design's prototype:
   inner split is 25/75 (the split 1.4.2 lost at every restart);
 - ``four-areas``: top, left, right and bottom dock areas with inner splits.
 
-Each is built at the capture size (1600x1000), its arrangement captured from the
-widgets, and then applied at every size of ``SIZES``:
+Each is built at the capture size (1600x1000) and its arrangement applied there
+as an intent (``_arranger.apply``, as a restore does). Every split is measured
+against that intent: first at the capture size (``capture_error``; what the
+widgets show there is reported as ``measured``, and a split off there that is
+not clamped is a failure, so widgets and intent agree within the tolerance at
+the start), then at every size of ``SIZES``:
 
 - **live**: the window resized while the arrangement is on screen (the Keeper's size
   pass), with the error at the first frame painted after the resize;
@@ -33,8 +37,9 @@ not clamped.
 
 Run it as ``python tests/harness/arrangement_fidelity.py --out report.json [--scale
 1.25]``, or through ``measure()`` (``tests/test_arrangement_fidelity.py``). The
-report is JSON: ``{"screen", "scale", "capture", "scenarios": {name: {"captured",
-"capture_error", "sizes": {"WxH": {"live": {...}, "restart": {...}}}}}}``, each
+report is JSON: ``{"screen", "scale", "capture", "scenarios": {name: {"intent",
+"measured", "capture_error", "capture_ok", "sizes": {"WxH": {"live": {...},
+"restart": {...}}}}}}``, each
 ``{"window", "workspace", "splits": [{"where", "points", "extent", "clamped",
 "ok"}], "worst", "worst_unclamped", "first_frame"}``.
 """
@@ -134,7 +139,7 @@ def failures(report: dict) -> list:
 
 def table(report: dict) -> str:
     """The report as a plain-text table (worst unclamped error per run)."""
-    lines = [f"screen {report['screen']}, scale {report['scale']}, captured at "
+    lines = [f"screen {report['screen']}, scale {report['scale']}, arranged at "
              f"{report['capture']}"]
     for name, sc in report["scenarios"].items():
         lines.append(f"{name}: capture {sc['capture_error']:.2f}")
@@ -332,8 +337,9 @@ def _scenario(app, work, name, intent_by_title, panels) -> dict:
     w._arranger.apply(tree)
     w._arranger.first_pass()
     _pump(app, 0.3)
-    # the capture: what the widgets show at the capture size, as fractions; a split
-    # clamped there is reported as clamped, like at any other size
+    # the reference is the intent (what the app keeps and restores); what the widgets
+    # show at the capture size is measured against it too and reported as
+    # `measured` (a split clamped there is reported as clamped, as at any size)
     want = A.canonical(w._arranger.tree())
     captured = A.empty_tree()
     captured["areas"] = UA.measure(w.workspace, want)["areas"]
@@ -341,7 +347,7 @@ def _scenario(app, work, name, intent_by_title, panels) -> dict:
         captured["groups"][gid] = {"areas": UA.measure(d.panel(gid).area, scope)["areas"]}
     at_capture = _summary(w, want, None)
     spy = _FirstPaint(app, want)
-    out = {"captured": want, "measured": A.canonical(captured),
+    out = {"intent": want, "measured": A.canonical(captured),
            "capture_error": round(at_capture["worst_unclamped"], 3),
            "capture_ok": all(x["ok"] for x in at_capture["splits"]),
            "capture_run": at_capture, "sizes": {}}

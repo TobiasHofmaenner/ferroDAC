@@ -1,11 +1,13 @@
 """The arrangement fidelity measurement (DESIGN §8.5.11; PR 16).
 
-A dashboard arranged and captured at 1600x1000 is applied at six window sizes from
-1024x640 to 3200x1800, live (a resize) and through a restart, on one 3840x2160
-virtual screen, once at scale 1 and once with QT_SCALE_FACTOR=1.25 (fractional
-scaling: the same window sizes in device pixels hold a smaller logical workspace). Every split must land within 0.1 point of the captured fractions (or one
-pixel, where 0.1 point is less than a pixel) wherever no dock is clamped at its
-minimum size, at the first frame painted after the resize or the restart as well.
+A dashboard arranged at 1600x1000 is shown at six window sizes from 1024x640 to
+3200x1800, live (a resize) and through a restart, on one 3840x2160 virtual screen,
+once at scale 1 and once with QT_SCALE_FACTOR=1.25 (fractional scaling: the same
+window sizes in device pixels hold a smaller logical workspace). Every split must
+land within 0.1 point of the arrangement's fractions (its intent, which the widgets
+match at 1600x1000 too), or one pixel where 0.1 point is less than a pixel,
+wherever no dock is clamped at its minimum size, at the first frame painted after
+the resize or the restart as well.
 Two scenarios: one dock area with a tab stack and a group box, and four dock areas.
 The report (per split, per size, live and restart, with the first frames) is JSON:
 ``tests/harness/arrangement_fidelity.py``; with FERRODAC_FIDELITY_OUT=<folder> a
