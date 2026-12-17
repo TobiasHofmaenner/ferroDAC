@@ -1469,7 +1469,7 @@ is asked in §8.5.13.
 | channel and curve colours | not saved: the order in which each process first meets a channel | Content per project, like display names (Q-A5; a separate PR) |
 | time window, live width, live/parked, slide/grow, Spectrum X zoom | in memory | Mine |
 | folded groups in Sources and Events, navigator folds, Events search, Edit layout, full screen | in memory; Edit layout and full screen always start off | Mine |
-| Timeline: checked channels and speed (QSettings `timeline/state`, global); its window size and split (lost today) | QSettings / not saved | Mine (size and split: PR 14d) |
+| Timeline: checked channels and speed (QSettings `timeline/state`, global); its window size and split | QSettings | Mine: `timeline/geometry` (saveGeometry, at close), `timeline/split` (shares per set of shown panes, after a drag), PR 14d |
 | Link time axes, tag lock, tag view (`tag_view.json`), editor command, hub address, `lastSession`, Devices window split (`devices/splitter`, already proportional) | QSettings / files | Mine (unchanged) |
 | display names (`source_names.json`), channel lens (`sources.json`), bookmarks, campaign span | project files and record | Content (unchanged) |
 
@@ -2571,7 +2571,7 @@ review moved a separator by 120 px exactly like a real click).
 | a save while clamped does not lose the ratios | 14a, rewritten: a real drag, a shrink, an app-level save and restart |
 | restart keeps the bottom strip and the workspace size | 14a (slim only on a fresh start) |
 | dragging a splitter schedules an autosave | 14a, rewritten with a real drag: the store and `working.json` are written, the shared file is not |
-| Timeline reopens with its size and split | 14d |
+| Timeline reopens with its size and split | 14d, rewritten with a real drag, plus a 1920 × 1080 subprocess rerun (moved to `tests/test_timeline_window_memory.py`) |
 | switching to a project with only named layouts keeps the arrangement | 14b (to within 1 px; rule 3 on a fresh open) |
 | opening a named layout keeps this machine's window | 14b, moved to a hub project (Q-A3); a solo counterpart asserts 1.4.2's behaviour |
 | first open of a shared layout does not rewrite its arrangement | 14b (solo rule as written; plus hub and git-remote variants) |

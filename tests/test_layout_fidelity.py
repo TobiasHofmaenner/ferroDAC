@@ -528,39 +528,6 @@ def test_an_arriving_version_of_the_open_layout_is_not_overwritten(
     assert on_disk == "THEIRS" or "THEIRS" in shown
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PR 14d: "
-    "TimelineWindow is WA_DeleteOnClose and rebuilt on every open with resize(1100, 720) "
-    "(timeline.py:602-603) and fixed splitter sizes (vsplit.setSizes, timeline.py:951-952); "
-    "_save_state (timeline.py:1312-1321) keeps only the checked sources and the speed, "
-    "so its size, position and the chart/video/ribbon split are lost on every reopen."))
-def test_timeline_reopens_with_its_size_and_split(qapp, make_window, tmp_path):
-    from qtpy.QtCore import Qt
-    from qtpy.QtWidgets import QSplitter
-    w = make_window(app_dir=tmp_path / "app")
-    w._open_timeline()
-    tl = w._timeline_win
-    if tl is None:
-        pytest.skip("timeline unavailable (no durable store)")
-    _pump(qapp, 100)
-    tl.resize(760, 560)
-    vsplit = [s for s in tl.findChildren(QSplitter) if s.orientation() == Qt.Orientation.Vertical][0]
-    total = sum(vsplit.sizes())
-    want = [total - total // 3] + [0] * (vsplit.count() - 2) + [total // 3]
-    vsplit.setSizes(want)
-    _pump(qapp, 50)
-    saved = (tl.size().toTuple(), vsplit.sizes())
-    tl.close()
-    _pump(qapp, 100)
-    w._open_timeline()
-    tl2 = w._timeline_win
-    _pump(qapp, 100)
-    vsplit2 = [s for s in tl2.findChildren(QSplitter)
-               if s.orientation() == Qt.Orientation.Vertical][0]
-    assert (tl2.size().toTuple(), vsplit2.sizes()) == saved
-    tl2.close()
-
-
 # -- probes: shared-layout rewrite, order, view state, clamped saves ------------------
 
 def _shares(dash, pids, axis):
