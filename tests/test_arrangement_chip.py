@@ -1218,3 +1218,44 @@ def test_the_navigator_context_menu_of_the_open_layout_has_the_arrangement_entri
     assert [t for t, enabled, _tip in sub if enabled] == [
         "Share arrangement", "Save arrangement as new layout…",
         "Reset to the shared arrangement"]
+
+
+# -- Q-A4 across 14c and 15: a dragged legend is part of the arrangement ---------------
+
+def test_a_dragged_legend_lights_the_chip_resets_and_is_shared(qapp, make_window, tmp_path):
+    """Q-A4 (DESIGN §8.5.13) on 14c's chip and actions with 15's legends: dragging a
+    chart's legend is a change of this bench's arrangement (the chip lights), Reset
+    puts the shared place back and Undo reset brings the drag back, Share writes the
+    place into the layout's key, and a colleague's fresh bench shows it."""
+    import json
+
+    from tests import test_arrangement_shared as T
+    from tests.test_layout_fidelity import _drag_legend
+    w, hub, p = T._hub_bench(qapp, make_window, tmp_path,
+                             {"Main": T._file(key=T._key(T.K0))})
+    acts = w._arr_actions
+
+    def state():
+        return acts.refresh()["state"]
+
+    ch = w.dashboard.panel("chart-1")
+    assert state() == "" and ch.legend_place() is None
+    _drag_legend(qapp, w, ch, -150, 120)
+    T._pump(qapp, timeout=0.3)
+    place = ch.legend_place()
+    assert place is not None
+    assert state() == "changed"
+    assert "Undo reset" in acts.reset()
+    assert ch.legend_place() is None and state() == ""
+    acts.restore_before()
+    assert ch.legend_place() == place and state() == "changed"
+    assert "shared" in acts.share(ask=False)
+    key = T._read(p.layout_path("Main")).get("arrangement", {})
+    assert key.get("legends") == {"chart-1": place}
+    assert state() == ""
+    w2 = T._bench(qapp, make_window, tmp_path / "B", hub)
+    hub.deliver()
+    hub.put({"Main": json.loads(hub.record["layouts"]["Main"])})
+    w2._switch_project(T.PID)
+    T._pump(qapp, timeout=0.3)
+    assert w2.dashboard.panel("chart-1").legend_place() == place

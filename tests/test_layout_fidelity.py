@@ -428,11 +428,11 @@ def test_opening_a_solo_projects_layout_restores_its_window_and_devices(
     window and devices come with it)."""
     w = make_window(app_dir=tmp_path / "app")
     w.resize(600, 500)
-    w.move(150, 120)
-    w.show()
-    _pump(qapp, 200)
+    w.move(50, 120)          # in view on the 800 px screen at any font's minimum width
+    w.show()                 # (DejaVu Sans, GitHub's runners: 667 px; a window that
+    _pump(qapp, 200)         # does not fit is moved into view by its restore)
     path = w._project_mgr.active.layout_path("Theirs")
-    w._write_session(path)                           # its window: 600x500 at 150,120
+    w._write_session(path)                           # its window: 600x500 at 50,120
     saved = w.geometry().getRect()
     w.resize(740, 680)
     w.move(10, 30)
