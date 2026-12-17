@@ -9,7 +9,8 @@ fixture ends, so these pin:
     with no 'Fatal Python error';
   * ferrodac.ui.app.main() with an immediately scripted quit returns 0 and the
     process exits 0;
-  * `coverage run` over a qapp test writes a non-empty data file.
+  * `coverage run` over a qapp test writes a non-empty data file, and so does a
+    parallel run under pytest-cov (pytest-xdist workers; what CI runs).
 Each runs in a subprocess: the exit is what is under test. The tests after them
 pin the shutdown itself (MainWindow.closeEvent) and the fixtures that dispose of
 test windows (the root conftest).
@@ -364,3 +365,30 @@ def test_the_gc_check_fails_a_test_that_stops_or_replaces_the_collector(
     finally:
         diagnostics._gc_timer = session
         session.start()
+
+
+def test_parallel_run_writes_the_workers_coverage_data(tmp_path):
+    """What the CI test jobs run: pytest-xdist workers under pytest-cov exit cleanly
+    and their data is combined into the one file COVERAGE_FILE names, holding lines
+    only the workers ran (the controller never imports the app)."""
+    pytest.importorskip("xdist")
+    pytest.importorskip("pytest_cov")
+    coverage = pytest.importorskip("coverage")
+    data = tmp_path / ".coverage.ui"
+    args = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-n", "2",
+            "--cov", "--cov-report=", f"--basetemp={tmp_path / 'bt'}", *_WINDOW_TESTS[:2]]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, cwd=_ROOT,
+                           env=_env(COVERAGE_FILE=str(data)), timeout=180)
+    except subprocess.TimeoutExpired as exc:
+        pytest.fail(f"the parallel run did not exit within 180 s: {exc.stderr!r}")
+    out = r.stdout + r.stderr
+    assert r.returncode == 0, (r.returncode, out)
+    assert "2 passed" in out, out
+    assert "Fatal Python error" not in out and "node down" not in out, out
+    assert data.is_file() and data.stat().st_size > 0, f"no combined data:\n{out}"
+    cov = coverage.Coverage(data_file=str(data))
+    cov.load()
+    measured = {os.path.normcase(f).replace(os.sep, "/")
+                for f in cov.get_data().measured_files()}
+    assert any(f.endswith("ferrodac/ui/app.py") for f in measured), sorted(measured)

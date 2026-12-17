@@ -466,7 +466,9 @@ class ProjectSyncService(QObject):
             self._asset_until[pid] = time.monotonic() + self.ASSET_IDLE_COOLDOWN_S
         if pid in self._again:
             self._again.discard(pid)
-            QTimer.singleShot(0, lambda pid=pid: self.sync(pid, "again"))
+            # bound to this service: a follow-up left queued when it is deleted
+            # (its window closed) is dropped, not run on the deleted object
+            QTimer.singleShot(0, self, lambda pid=pid: self.sync(pid, "again"))
         self._next_later()
         self.changed.emit(pid)
 
@@ -489,9 +491,10 @@ class ProjectSyncService(QObject):
 
     def _next_later(self) -> None:
         """A slot came free: start the syncs waiting for one (next event-loop turn,
-        after a follow-up sync of the project that just finished)."""
+        after a follow-up sync of the project that just finished). Bound to this
+        service like that follow-up: deleted first, nothing starts."""
         if self._waiting:
-            QTimer.singleShot(0, self._start_waiting)
+            QTimer.singleShot(0, self, self._start_waiting)
 
     def _start_waiting(self) -> None:
         while self._waiting and len(self._inflight) < self.MAX_PARALLEL:
