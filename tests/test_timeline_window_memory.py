@@ -120,7 +120,10 @@ def test_timeline_reopens_with_its_size_and_split(qapp, make_window, tmp_path):
     tl = _open(qapp, w)
     _pump(qapp, 100)
     default = (tl.size().toTuple(), tl._vsplit.sizes())
-    tl.resize(1040, 560)
+    # wider than the window's minimum with any font: the minimum grows with the
+    # font (GitHub's runners draw with DejaVu Sans: about 1060 px once the reopened
+    # window is filled, so a 1040 px window came back wider)
+    tl.resize(1240, 600)
     tl.move(40, 30)
     _pump(qapp, 50)
     _drag_ribbon_divider(qapp, tl, -90)          # the ribbon 90 px taller
