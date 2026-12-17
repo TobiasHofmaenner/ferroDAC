@@ -6428,59 +6428,109 @@ class MainWindow(QMainWindow):
             self._place_fullscreen_note()         # …and the refusal pill
 
     def closeEvent(self, event):  # noqa: N802
-        if getattr(self, "procedures", None) is not None:
-            self.procedures.shutdown()      # cancel runs (bounded join) before the
-            #                                 render FIFO, the tags save and git stop
-        if getattr(self, "_localapi", None) is not None:
-            self._localapi.stop()                 # close the control-API port cleanly
-        if getattr(self, "_companion", None) is not None:
-            self._companion.stop()                # close the phone-companion LAN port
-        if getattr(self, "_video_capture", None) is not None:
-            self._video_capture.stop()            # close + commit open segments
-        if getattr(self, "_recording", None) is not None:
-            self._recording.close_open_marker()   # store_writer.stop() below flushes it
-        if self._autosave_on:
-            self._do_autosave()
-            self._save_global_tags()        # flush the global tag catalog
-            self._save_samples()            # …and the sample catalog
-        if self._tag_view_timer.isActive():  # a view change still in its debounce
-            self._tag_view_timer.stop()      # (a lens toggle, a hide) → write it now,
-            self._save_tag_view()            # or a quick quit forgets it
-        self.hub.disconnect()
-        if (getattr(self, "_plot_render", None) is not None
-                or getattr(self, "_render_queue", None)):
-            self._cancel_plot_render()      # its off-screen copies + private re-stream
-        if self.replay is not None:
-            self.replay.stop()              # unsubscribe the playback bus (+ cancel
-            #                                 any in-flight re-stream via generation)
-        if getattr(self, "_git_ops", None) is not None:
-            self._git_ops.shutdown()        # drop unstarted git ops (the next commit's
-            #                                 add -A records their changes)
-        if getattr(self, "_tasks", None) is not None:
-            from .tasks import set_default_runner
-            self._tasks.shutdown()          # cancel background exports/loads
-            set_default_runner(None)        # don't leave a shut-down runner as default
-        if getattr(self, "_bench_dlg", None) is not None:
-            self._bench_dlg.close()         # stop the benchmark worker thread cleanly
-        if getattr(self, "reads", None) is not None:
-            self.reads.shutdown()           # cancel in-flight timeline reads
-        if getattr(self, "_prefetcher", None) is not None:
-            self._prefetcher.stop()         # stop the playback prefetch worker
-        self.dashboard.shutdown()
-        # Producers stop BEFORE the durable writer: devices stop streaming, the
-        # engine does its final drain (delivering the tail into the writer's pump),
-        # and only THEN the writer flushes + builds final rollups. The old order
-        # (writer first) silently dropped everything sampled after its last flush
-        # on every orderly exit — against the writer's own lossless guarantee.
-        self.manager.stop()
-        self.engine.shutdown()
-        if self.store_writer is not None:
-            self.store_writer.stop()        # deliver the backlog, flush, final rollups
+        """The app's shutdown: runs once (a second close only closes the window;
+        Qt delivers closeEvent on every close() of a window that was never shown).
+
+        Every step runs even when an earlier one raised: a raise that skipped the
+        rest left QThreads running (the device manager's discovery scan, the CV
+        runner, the benchmark worker), and Qt aborted the process at exit
+        ("QThread: Destroyed while thread '' is still running", SIGABRT); the
+        writer's final flush never ran either. Each failure is logged with its
+        traceback; once every step ran, one failure is re-raised as is, several as
+        an ExceptionGroup."""
+        if getattr(self, "_shut_down", False):
+            super().closeEvent(event)
+            return
+        self._shut_down = True
+        errors = []
+        for what, step in self._shutdown_steps():
+            try:
+                step()
+            except Exception as exc:              # noqa: BLE001 — raised below
+                errors.append(exc)
+                logging.getLogger("ferrodac").error("shutdown: %s failed", what,
+                                                    exc_info=True)
         super().closeEvent(event)
         # closing the MAIN window quits the app — otherwise a still-open Timeline or
         # config dialog (a top-level window) keeps the Qt event loop alive and the
         # process never exits. (quitOnLastWindowClosed only fires if nothing lingers.)
         QApplication.quit()
+        if len(errors) == 1:
+            raise errors[0]
+        if errors:
+            raise ExceptionGroup(f"{len(errors)} shutdown steps failed", errors)
+
+    def _shutdown_steps(self) -> list:
+        """closeEvent's steps in order, as (what, callable). Each checks at call
+        time whether its service exists.
+
+        Producers stop BEFORE the durable writer: devices stop streaming, the engine
+        does its final drain (delivering the tail into the writer's pump), and only
+        THEN the writer flushes + builds final rollups. The old order (writer first)
+        silently dropped everything sampled after its last flush on every orderly
+        exit — against the writer's own lossless guarantee."""
+        def optional(attr: str, method: str):
+            def step() -> None:
+                obj = getattr(self, attr, None)
+                if obj is not None:
+                    getattr(obj, method)()
+            return step
+
+        def when_autosaving(fn):
+            def step() -> None:
+                if self._autosave_on:
+                    fn()
+            return step
+
+        def tag_view() -> None:
+            if self._tag_view_timer.isActive():  # a view change still in its debounce
+                self._tag_view_timer.stop()      # (a lens toggle, a hide) → write it
+                self._save_tag_view()            # now, or a quick quit forgets it
+
+        def plot_render() -> None:
+            if (getattr(self, "_plot_render", None) is not None
+                    or getattr(self, "_render_queue", None)):
+                self._cancel_plot_render()  # its off-screen copies + private re-stream
+
+        def default_runner() -> None:
+            if getattr(self, "_tasks", None) is not None:
+                from .tasks import set_default_runner
+                set_default_runner(None)    # don't leave a shut-down runner as default
+
+        def store_writer() -> None:
+            if self.store_writer is not None:
+                self.store_writer.stop()    # deliver the backlog, flush, final rollups
+
+        return [
+            # cancel runs (bounded join) before the render FIFO, the tags save and
+            # git stop
+            ("procedures", optional("procedures", "shutdown")),
+            ("control API", optional("_localapi", "stop")),    # close its port
+            ("phone companion", optional("_companion", "stop")),   # its LAN port
+            ("video capture", optional("_video_capture", "stop")),  # commit segments
+            # the writer's stop below flushes it
+            ("recording marker", optional("_recording", "close_open_marker")),
+            ("session autosave", when_autosaving(lambda: self._do_autosave())),
+            ("tag catalog", when_autosaving(lambda: self._save_global_tags())),
+            ("sample catalog", when_autosaving(lambda: self._save_samples())),
+            ("tag view", tag_view),
+            ("hub", lambda: self.hub.disconnect()),
+            ("plot render", plot_render),
+            # unsubscribe the playback bus (+ cancel any in-flight re-stream)
+            ("replay", optional("replay", "stop")),
+            # drop unstarted git ops (the next commit's add -A records their changes)
+            ("git", optional("_git_ops", "shutdown")),
+            ("background tasks", optional("_tasks", "shutdown")),  # exports/loads
+            ("default task runner", default_runner),
+            # stop the benchmark worker QThread cleanly
+            ("benchmark", optional("_bench_dlg", "close")),
+            ("timeline reads", optional("reads", "shutdown")),    # in-flight reads
+            ("prefetcher", optional("_prefetcher", "stop")),      # playback prefetch
+            ("dashboard", lambda: self.dashboard.shutdown()),     # the CV runner QThread
+            ("device manager", lambda: self.manager.stop()),      # its discovery QThread
+            ("engine", lambda: self.engine.shutdown()),           # its final drain
+            ("store writer", store_writer),
+        ]
 
 
 # --------------------------------------------------------------------------- #
