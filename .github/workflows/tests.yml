@@ -72,7 +72,7 @@ jobs:
         run: uv run pytest -n logical -m "not ui" -ra --cov --cov-report=
       - name: Upload data-plane coverage data
         # before the floor step: combine (and report) consume the per-process files
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-dataplane
           path: .coverage.*
@@ -127,7 +127,7 @@ jobs:
           COVERAGE_FILE: .coverage.ui           # the combined data of all workers
         run: uv run pytest -n logical -m ui -ra --cov --cov-report=
       - name: Upload UI coverage data
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: coverage-ui
           path: .coverage.*
@@ -176,7 +176,7 @@ jobs:
         run: uv run pytest -n 0 -m "fleet or fidelity" -ra
       - name: Upload the fidelity report
         if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: fidelity-report
           path: fidelity-report/
