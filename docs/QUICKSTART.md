@@ -167,6 +167,24 @@ auto-fit; on a past window it frames the window the Timeline selected. With
 **View ▸ Link time axes** on (the default), the other charts follow a time zoom or
 pan.
 
+**What a layout remembers about each panel.** Bars, the readouts of a 7-seg display
+and the lines of a chart (and of its legend) keep the order in which you routed
+their channels: after a restart, on another computer, and when a channel's device
+or recording turns up later. To change the order, unroute a channel and route it
+again: it goes to the end, and your computer keeps the new order at once (also when
+you open another layout and come back). Colleagues on ferroDAC 1.4.3 or newer get
+the order with your next change to the layout's panels or settings; older versions
+show the routing order, and your computer puts its order back into the layout with
+its next change. You can drag a chart's or spectrum's legend aside with the mouse;
+it keeps its place at any panel size, as part of the panel arrangement (it stays on
+this computer in a shared project, and goes into a layout you add). A Y range you
+zoom a chart to and the colour range you drag a waterfall's colour bar to are this
+computer's own: each layout keeps them, and they come back when you open that
+layout again; the status bar then names each chart that shows
+a Y range you set, and the **A** in its lower-left corner fits Y to the data again.
+Moving to another time window yourself (parking, scrubbing, back to live) fits them
+again, as before; opening a project whose campaign is finished does not.
+
 A channel without a value right now shows *----* on a 7-seg display. When the
 instrument says why (a TPG 256 A gauge below or above its measuring range, or
 switched off), the display, gauge, bars and the channel's card in **Sources** show

@@ -49,7 +49,7 @@ from collections.abc import Callable
 import numpy as np
 import pyqtgraph as pg
 
-from ..core import units
+from ..core import panelorder, units
 from ..core.markers import MEDIA, RECORDING
 from ..core.plotbuffer import CurveBuffer
 from ..core.reading import status_text
@@ -775,6 +775,127 @@ class Panel(Widget):
         if sync is not None:
             sync()
 
+    #: callback() when the user changed what this panel's view keeps on this bench
+    #: (a chart's Y zoom, a waterfall's colour range) — set by the Dashboard
+    on_view_changed: Callable[[], None] | None = None
+
+    def view_state(self) -> "dict | None":
+        """What this panel's view keeps on this bench only, per layout (DESIGN
+        §8.5.2, Q-A4): a chart's Y zoom, a waterfall's colour range. None: nothing
+        (the view fits itself). Default: nothing."""
+        return None
+
+    def set_view_state(self, state) -> None:
+        """Bring back a ``view_state()`` this bench kept. Default: ignore."""
+
+    def _view_may_have_changed(self) -> None:
+        """A user's act on the view: tell the Dashboard when what view_state() keeps
+        changed (so the app saves it with this bench's session)."""
+        now = self.view_state()
+        if now != getattr(self, "_view_told", None):
+            self._view_told = now
+            if self.on_view_changed is not None:
+                self.on_view_changed()
+
+
+# -- a legend whose place is part of the arrangement (DESIGN §8.5.3, PR 15) --------
+#: where a plot's legend sits until the user drags it: 10 px in from the top-right
+#: corner of the plot area (pyqtgraph's offset; a negative x counts from the right)
+LEGEND_OFFSET = (-10, 10)
+
+
+class _Legend(pg.LegendItem):
+    """A plot's legend. The user can drag it aside (pyqtgraph anchors it then to the
+    nearest corner, at a fraction of the plot area); a finished drag calls
+    ``on_moved`` so the arrangement takes it, and ``placed`` is that fraction (None:
+    the default place, LEGEND_OFFSET). A legend let go partly outside the plot
+    area is put back inside it, at its edge, so it is never lost from sight."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.on_moved: Callable[[], None] | None = None
+        self.placed: "list | None" = None
+
+    def mouseDragEvent(self, ev):  # noqa: N802 — pyqtgraph override
+        super().mouseDragEvent(ev)
+        if ev.button() == Qt.MouseButton.LeftButton and ev.isFinish():
+            frac = legend_fraction(self)
+            if frac is not None:
+                place_legend(self, frac)          # (inside the plot area)
+                if self.on_moved is not None:
+                    self.on_moved()
+
+
+def add_legend(plot) -> _Legend:
+    """The legend of a PlotWidget or PlotItem, made as a ``_Legend`` (pyqtgraph's
+    addLegend makes a plain one) in its default place."""
+    pi = plot if isinstance(plot, pg.PlotItem) else plot.getPlotItem()
+    if not isinstance(pi.legend, _Legend):
+        pi.legend = _Legend(offset=LEGEND_OFFSET)
+        pi.legend.setParentItem(pi.vb)
+    return pi.legend
+
+
+def legend_fraction(legend) -> "list | None":
+    """Where ``legend`` sits, as pyqtgraph anchors a dragged one: the position of its
+    corner nearest to the plot area's edges, as fractions [x, y] of the plot area
+    (a value below 0.5 means its left or top edge is the anchored one). None while
+    the plot area has no size."""
+    parent = legend.parentItem()
+    if parent is None:
+        return None
+    br = legend.mapRectToParent(legend.boundingRect())
+    pbr = parent.boundingRect()
+    if pbr.width() <= 0 or pbr.height() <= 0:
+        return None
+    if abs(br.left() - pbr.left()) < abs(br.right() - pbr.right()):
+        x = br.left()
+    else:
+        x = br.right()
+    if abs(br.top() - pbr.top()) < abs(br.bottom() - pbr.bottom()):
+        y = br.top()
+    else:
+        y = br.bottom()
+    fx = min(1.0, max(0.0, (x - pbr.left()) / pbr.width()))
+    fy = min(1.0, max(0.0, (y - pbr.top()) / pbr.height()))
+    return [round(fx, 4), round(fy, 4)]
+
+
+def place_legend(legend, frac) -> None:
+    """Put ``legend`` at ``frac`` (legend_fraction's [x, y]), anchored as a drag
+    leaves it, so it keeps that place at any plot size; None: its default place."""
+    if legend.parentItem() is None:
+        return
+    if frac is None:
+        legend.setOffset(LEGEND_OFFSET)
+        legend.placed = None
+        return
+    fx, fy = float(frac[0]), float(frac[1])
+    legend.anchor(itemPos=(0 if fx < 0.5 else 1, 0 if fy < 0.5 else 1),
+                  parentPos=(fx, fy))
+    legend.placed = [round(fx, 4), round(fy, 4)]
+
+
+class _LegendPanel:
+    """Mixin of the panels with a legend (chart, spectrum, spectrum + waterfall):
+    its place on this bench is part of the arrangement (``legend_place`` /
+    ``place_legend``)."""
+
+    _legend: "_Legend | None" = None
+
+    def legend_item(self) -> "_Legend | None":
+        return self._legend
+
+    def legend_place(self) -> "list | None":
+        """The legend's place as fractions of the plot area, None at its default."""
+        legend = self._legend
+        return list(legend.placed) if legend is not None and legend.placed else None
+
+    def place_legend(self, frac) -> None:
+        if self._legend is not None:
+            place_legend(self._legend, frac)
+
+
 
 class PanelConfigDialog(QDialog):
     """A generic settings dialog built from a panel's config_fields()."""
@@ -1035,7 +1156,7 @@ class _TimeViewBox(pg.ViewBox):
         super().mouseDragEvent(ev, axis=axis)
 
 
-class ChartPanel(Panel):
+class ChartPanel(Panel, _LegendPanel):
     kind = "chart"
     accepts = frozenset({"float", "bool"})
 
@@ -1053,7 +1174,7 @@ class ChartPanel(Panel):
         # relayout → view-width → re-downsample loop; moot on a log axis anyway.
         self.plot.getAxis("left").enableAutoSIPrefix(False)
         self.plot.setLogMode(x=False, y=True)
-        self._legend = self.plot.addLegend(offset=(-10, 10))
+        self._legend = add_legend(self.plot)  # its place: the arrangement (§8.5.3)
         item = self.plot.getPlotItem()
         # Full-res data is kept; pyqtgraph only downsamples for DISPLAY (zoom in →
         # full detail returns). 'peak' (min/max per pixel column) — NOT 'mean' — because
@@ -1065,7 +1186,11 @@ class ChartPanel(Panel):
         item.setClipToView(True)
         lay.addWidget(self.plot)
         self._pi = item
-        self._curves: dict = {}
+        self._curves: dict = {}               # key -> curve, in the legend's order
+        self._source_pref: list = []          # the channels' order (core.panelorder)
+        # a Y zoom this bench kept (view_state), waiting until the Y axis is in the log
+        # mode it was made in (a channel's unit decides that when it arrives)
+        self._view_pending: "dict | None" = None
         self._buf: dict = {}
         self._conv_of: dict = {}              # key -> conv callable|None (source unit → display)
         self._unit_of: dict = {}              # key -> raw source unit (for dim bookkeeping)
@@ -1143,6 +1268,11 @@ class ChartPanel(Panel):
         self.on_x_range = None                # callback(t0, t1) — set by the Dashboard
         self._last_x_broadcast = None         # last X range sent or adopted from a sibling
         self._pi.vb.sigRangeChangedManually.connect(self._emit_manual_x_range)
+        # a Y zoom is kept on this bench (view_state): a user's zoom, pan, 'A' or a Y
+        # range set in the right-click menu tells the Dashboard when it changed it
+        if vb is not None:
+            vb.sigRangeChangedManually.connect(self._on_user_view)
+            self._watch_y_menu(vb)
         # The 'A' (auto-range) button re-links: the Dashboard puts the linked siblings'
         # X back on autorange too, so 'A' undoes a linked pan the way the pan spread.
         self.on_x_autorange = None            # callback() — set by the Dashboard
@@ -1151,6 +1281,9 @@ class ChartPanel(Panel):
         self.frame_target: Callable[[], tuple | None] | None = None   # set by ChartFeed
         self._held_x = None                   # the X range frame_window last held
         self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
+        auto_btn = getattr(self._pi, "autoBtn", None)
+        if auto_btn is not None:
+            auto_btn.clicked.connect(self._on_user_y)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the
         # tag SET changes (markers.changed, coalesced), on a mode flip (ChartFeed.
         # reconcile), after a USER pan/zoom settles, or when a PARKED/PLAYING view
@@ -1330,6 +1463,7 @@ class ChartPanel(Panel):
             self._logy = bool(values["logy"])
             self._logy_explicit = True                           # user chose → keep it
             self.plot.setLogMode(x=False, y=self._logy)          # the single Y axis + curves
+            self._apply_view_pending()        # a kept Y zoom made in this log mode
         if "show_sigma" in values:
             self._bands_on = bool(values["show_sigma"])
         if "sigma_2" in values:
@@ -1356,6 +1490,95 @@ class ChartPanel(Panel):
             cfg["logy"] = bool(st["logy"])
         self.apply_config(cfg)
         self.set_display_name(self.title)    # apply the restored name as plot title
+
+    # -- this bench's view: the Y zoom (DESIGN §8.5.2, Q-A4; PR 15) ---------------
+    def view_state(self):
+        """``{"y": [lo, hi], "logy": bool}`` while the user holds the Y axis at a range
+        of their own (Y autorange off; in log10 units on a log axis), else None. A Y
+        zoom kept on this bench that is still waiting for its log mode counts."""
+        if self._view_pending is not None:
+            return dict(self._view_pending)
+        vb = self.plot.getViewBox()
+        if vb.autoRangeEnabled()[1]:
+            return None
+        lo, hi = vb.viewRange()[1]
+        if not (math.isfinite(lo) and math.isfinite(hi)) or hi <= lo:
+            return None
+        return {"y": [float(lo), float(hi)], "logy": bool(self._logy)}
+
+    def set_view_state(self, state) -> None:
+        """Bring back a Y zoom this bench kept: at once when the Y axis is in the log
+        mode it was made in, else as soon as a channel's unit puts it there."""
+        y = state.get("y") if isinstance(state, dict) else None
+        if (not isinstance(y, list) or len(y) != 2
+                or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                           and math.isfinite(v) for v in y) or y[1] <= y[0]):
+            return
+        self._view_pending = {"y": [float(y[0]), float(y[1])],
+                              "logy": bool(state.get("logy", self._logy))}
+        self._apply_view_pending()
+
+    def _apply_view_pending(self) -> None:
+        want = self._view_pending
+        if want is None or bool(want["logy"]) != bool(self._logy):
+            return
+        self._view_pending = None
+        self.plot.getViewBox().setYRange(want["y"][0], want["y"][1], padding=0)
+        self._view_told = self.view_state()
+
+    def _on_user_view(self, *_a) -> None:
+        """A user's zoom or pan on this chart (sigRangeChangedManually). A kept Y
+        zoom still waiting for its log mode gives way to one that set Y (Y autorange
+        is off after it); a pan or wheel along time leaves it waiting."""
+        if not self.plot.getViewBox().autoRangeEnabled()[1]:
+            self._view_pending = None
+        self._view_may_have_changed()
+
+    def _on_user_y(self, *_a) -> None:
+        """The user set Y themselves: 'A', or the right-click menu's Y axis entries
+        (a range typed in, Manual, Auto) or View All, which pyqtgraph does not
+        report as a manual range change. A kept Y zoom still waiting gives way."""
+        self._view_pending = None
+        self._view_may_have_changed()
+
+    def _watch_y_menu(self, vb) -> None:
+        """Connect the view box menu's Y axis entries and View All to _on_user_y
+        (after pyqtgraph's own handlers, connected when the menu was made)."""
+        menu = getattr(vb, "menu", None)
+        ctrl = getattr(menu, "ctrl", None)
+        if menu is None or not ctrl or len(ctrl) < 2:
+            return
+        y = ctrl[1]
+        for sig in (y.manualRadio.clicked, y.autoRadio.clicked,
+                    y.minText.editingFinished, y.maxText.editingFinished,
+                    menu.viewAll.triggered):
+            sig.connect(self._on_user_y)
+
+    # -- the order of the curves and the legend (core.panelorder; PR 15) ------------
+    def source_order(self) -> list:
+        """The keys of the curves, in the legend's order (bottom curve first)."""
+        return list(self._curves)
+
+    def set_source_order(self, keys) -> None:
+        """The channels' order: the curves shown take it at once, and a channel that
+        arrives later goes to its place in it."""
+        self._source_pref = list(keys)
+        if panelorder.arranged(self._curves, self._source_pref) != list(self._curves):
+            self._place_curves()
+
+    def _place_curves(self) -> None:
+        """Order the curves as ``_source_pref`` says: the legend lists them in that
+        order, and each is drawn under the next (as routing order did)."""
+        order = panelorder.arranged(self._curves, self._source_pref)
+        self._curves = {k: self._curves[k] for k in order}
+        if self._legend is not None:
+            self._legend.clear()
+            for k in order:
+                curve = self._curves[k]
+                self._legend.addItem(curve, curve.name() or k)
+        curves = [self._curves[k] for k in order]
+        for i in range(len(curves) - 2, -1, -1):
+            curves[i].stackBefore(curves[i + 1])
 
     # -- shared session time base + markers ----------------------------------
     def attach_session(self, clock, markers):
@@ -1608,6 +1831,7 @@ class ChartPanel(Panel):
             if want != self._logy:
                 self._logy = want
                 self.plot.setLogMode(x=False, y=self._logy)
+        self._apply_view_pending()            # a kept Y zoom made in this log mode
         self._apply_primary_label()
         if self.on_dim_changed is not None:
             self.on_dim_changed(self._display_unit)
@@ -1831,7 +2055,10 @@ class ChartPanel(Panel):
         # every y-autorange move (i.e. every live tick) — pointless for log-mapped lab
         # data (the Qt zoom bug it guards needs millions-fold magnification).
         curve.setDynamicRangeLimit(None)
+        at = panelorder.insert_at(list(self._curves), key, self._source_pref)
         self._curves[key] = curve
+        if at < len(self._curves) - 1:        # not last in the channels' order
+            self._place_curves()
         self._buf[key] = CurveBuffer()
         self._unit_of[key] = unit
         self._conv_of[key] = self._conv(unit, self._display_unit)
@@ -2460,6 +2687,7 @@ class ChartPanel(Panel):
         #                                       drawn as a horizontal span (the re-stream
         #                                       only repaints bands for sources it feeds)
         self._sync_markers()                  # reposition tags at the new time base
+        self._view_pending = None             # (a kept Y zoom too: the new slice fits)
         self.plot.enableAutoRange()           # a freshly-loaded slice auto-fits once;
         #                                       then the user's zoom/pan is respected
 
@@ -2697,7 +2925,8 @@ class NumericPanel(Panel):
         self._outer = QVBoxLayout(self)
         self._outer.setContentsMargins(6, 6, 6, 6)
         self._outer.setSpacing(6)
-        self._readouts: dict = {}
+        self._readouts: dict = {}        # key -> readout, top to bottom
+        self._source_pref: list = []     # the channels' order (core.panelorder)
         self._last_t: dict = {}          # key -> t of the sample shown (time guard)
         self._placeholder = QLabel("Route sources here.")
         self._placeholder.setStyleSheet("color:#7f8a99;")
@@ -2708,14 +2937,35 @@ class NumericPanel(Panel):
         if key in self._readouts:
             return
         ro = _Readout(source, color_for(key))
+        keys = list(self._readouts)
+        at = panelorder.insert_at(keys, key, self._source_pref)
+        keys.insert(at, key)
         self._readouts[key] = ro
-        self._outer.insertWidget(self._outer.count() - 1, ro)
+        self._readouts = {k: self._readouts[k] for k in keys}
+        self._outer.insertWidget(1 + at, ro)   # (below the placeholder)
         self._placeholder.setVisible(False)
 
     def recolor_source(self, key):
         ro = self._readouts.get(key)
         if ro is not None:
             ro.set_color(color_for(key))
+
+    def source_order(self) -> list:
+        """The keys of the readouts, top to bottom."""
+        return list(self._readouts)
+
+    def set_source_order(self, keys) -> None:
+        """The channels' order: the readouts shown take it at once, and a channel
+        that arrives later goes to its place in it."""
+        self._source_pref = list(keys)
+        order = panelorder.arranged(self._readouts, self._source_pref)
+        if order == list(self._readouts):
+            return
+        self._readouts = {k: self._readouts[k] for k in order}
+        for ro in self._readouts.values():
+            self._outer.removeWidget(ro)
+        for i, ro in enumerate(self._readouts.values()):
+            self._outer.insertWidget(1 + i, ro)
 
     def remove_source(self, key):
         self._last_t.pop(key, None)
@@ -2758,7 +3008,7 @@ def _trace_colormap():
     return None
 
 
-class SpectrumPanel(Panel):
+class SpectrumPanel(Panel, _LegendPanel):
     """A trace as a line — intensity vs its swept axis. Unlike a chart, each scan
     *replaces* the curve rather than scrolling. Log-y (values span decades)."""
 
@@ -2779,7 +3029,7 @@ class SpectrumPanel(Panel):
         # so we don't do manual log math) to the data visible within that X.
         self.plot.enableAutoRange(x=False, y=True)
         self.plot.getViewBox().setAutoVisible(y=True)
-        self._legend = self.plot.addLegend(offset=(-10, 10))
+        self._legend = add_legend(self.plot)   # its place: the arrangement (§8.5.3)
         self.plot.getPlotItem().setClipToView(True)
         lay.addWidget(self.plot)
         self._curves: dict = {}            # current run (bright)
@@ -2965,6 +3215,36 @@ def _time_binned(scans, t0, t1, rows, hold=True):
     return img, m
 
 
+def _levels_state(panel) -> "dict | None":
+    """A waterfall's view_state: ``{"levels": [lo, hi]}`` while the user holds the
+    colour range they dragged the colour bar to (log10 intensity), else None."""
+    lv = panel._levels_user if panel._levels_locked else None
+    if lv is None or len(lv) != 2:
+        return None
+    lo, hi = float(lv[0]), float(lv[1])
+    if not (math.isfinite(lo) and math.isfinite(hi)) or hi <= lo:
+        return None
+    return {"levels": [lo, hi]}
+
+
+def _set_levels_state(panel, state) -> None:
+    """Bring back a waterfall's colour range this bench kept (view_state): held as
+    if the user had dragged the colour bar there, until a new slice fits it again."""
+    lv = state.get("levels") if isinstance(state, dict) else None
+    if (not isinstance(lv, list) or len(lv) != 2
+            or not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                       and math.isfinite(v) for v in lv) or lv[1] <= lv[0]):
+        return
+    panel._levels_user = (float(lv[0]), float(lv[1]))
+    panel._levels_locked = True
+    bar = panel._bar
+    if bar is not None:
+        bar.blockSignals(True)               # not a user's drag
+        bar.setLevels(panel._levels_user)
+        bar.blockSignals(False)
+    panel._view_told = panel.view_state()
+
+
 class WaterfallPanel(Panel):
     """A trace over time as a heatmap (spectrogram): x = swept axis, **y = time**,
     colour = log intensity. The Y range follows the shared timeline window, so
@@ -3071,6 +3351,13 @@ class WaterfallPanel(Panel):
         if self._bar is not None:
             self._levels_user = tuple(self._bar.levels())
             self._levels_locked = True
+            self._view_may_have_changed()
+
+    def view_state(self):
+        return _levels_state(self)
+
+    def set_view_state(self, state) -> None:
+        _set_levels_state(self, state)
 
     def clear_history(self):
         self._scans = []                  # a fresh slice re-bins from scratch
@@ -3249,7 +3536,7 @@ class WaterfallPanel(Panel):
         self.markers.update(mid, t=min(a, b), t_end=max(a, b))
 
 
-class SpectrumWaterfallPanel(Panel):
+class SpectrumWaterfallPanel(Panel, _LegendPanel):
     """Spectrum stacked over a waterfall, **sharing one m/z axis**. The live
     line and the spectrogram of past scans line up column-for-column, so a peak
     in the spectrum sits directly above its streak in the waterfall. Single-bind
@@ -3289,7 +3576,7 @@ class SpectrumWaterfallPanel(Panel):
         self.p_spec.enableAutoRange(x=False, y=True)
         self.p_spec.getViewBox().setAutoVisible(y=True)
         self.p_spec.setClipToView(True)
-        self.p_spec.addLegend(offset=(-10, 10))
+        self._legend = add_legend(self.p_spec)  # its place: the arrangement (§8.5.3)
 
         # -- waterfall (bottom) — Y = time -----------------------------------
         self.p_wf = self.glw.addPlot(
@@ -3438,6 +3725,13 @@ class SpectrumWaterfallPanel(Panel):
         if self._bar is not None:
             self._levels_user = tuple(self._bar.levels())
             self._levels_locked = True
+            self._view_may_have_changed()
+
+    def view_state(self):
+        return _levels_state(self)
+
+    def set_view_state(self, state) -> None:
+        _set_levels_state(self, state)
 
     def clear_history(self):
         self._scans = []                  # a fresh slice re-bins from scratch
@@ -4392,11 +4686,26 @@ class BarsPanel(Panel):
         self._vals: dict = {}                # key -> latest value
         self._flags: dict = {}               # key -> the condition its gauge reports
         self._last_t: dict = {}              # key -> t of that value (time guard)
-        self._order: list = []               # routed keys, in routing order
+        self._order: list = []               # routed keys, left to right
+        self._source_pref: list = []         # the channels' order (core.panelorder)
+
+    def source_order(self) -> list:
+        """The keys of the bars, left to right."""
+        return list(self._order)
+
+    def set_source_order(self, keys) -> None:
+        """The channels' order: the bars shown take it at once, and a channel that
+        arrives later goes to its place in it."""
+        self._source_pref = list(keys)
+        order = panelorder.arranged(self._order, self._source_pref)
+        if order != self._order:
+            self._order = order
+            self._redraw()
 
     def add_source(self, key, source):
         if key not in self._labels:
-            self._order.append(key)
+            self._order.insert(panelorder.insert_at(self._order, key, self._source_pref),
+                               key)
         self._labels[key] = (getattr(source, "label", None)
                              or getattr(source, "name", None) or key)
         self._vals.setdefault(key, 0.0)

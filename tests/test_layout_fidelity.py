@@ -8,7 +8,10 @@ window size, keeps a strip the user dragged taller, and keeps the ratios a save 
 while clamped; a drag is saved at once (PR 14a, DESIGN §8.5.3). A project without a
 working session shows its layout file's arrangement; opening a layout of a project with
 colleagues keeps this bench's window; neither a first open nor device activity
-rewrites an unedited layout (PR 14b, DESIGN §8.5.4-§8.5.7). Every other test is an
+rewrites an unedited layout (PR 14b, DESIGN §8.5.4-§8.5.7). Bars, readouts and a
+chart's legend keep their channels' order through the file (``panel_order``), a
+chart's Y zoom comes back on this bench and a dragged legend with the arrangement
+(PR 15, §8.5.17). Every other test is an
 xfail(strict=True) probe of a measured fidelity loss, with the PR that fixes it and the
 cause in its reason. When a fix lands its probe XPASSes, which strict turns into a
 failure: drop the marker then and keep the test as the regression guard.
@@ -614,16 +617,20 @@ def test_first_open_of_a_shared_layout_does_not_rewrite_its_arrangement(
     assert _tabs(w.workspace) == saved_tabs
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PR 15 (the panel_order rider, round-tripped through the file): "
-    "A Bars panel draws its bars and a 7-seg display stacks its readouts in ROUTING "
-    "order (BarsPanel._order panels.py:3493-3497, NumericPanel._readouts panels.py:1871), "
-    "but export_layout saves routes as {source: sorted(sinks)} keyed by the source's "
-    "first-ever route (workspace.py:1038-1040) and _import_layout_inner replays them in "
-    "that key order (workspace.py:1199-1204): routing S2 then S1 into a Bars panel (S1 "
-    "already feeding a chart) comes back S1, S2. Neither panel's state() records an "
-    "order."))
+def _through_the_file(dash):
+    """The dashboard as a layout file holds it: ``layout`` and, beside it, the
+    channels' order in each panel (``panel_order``, DESIGN §8.5.9: outside
+    ``layout``, where no content comparison looks)."""
+    return json.loads(json.dumps({"layout": dash.export_layout(),
+                                  "panel_order": dash.export_panel_order()}))
+
+
 def test_bar_and_readout_order_survive_a_layout_round_trip(qapp):
+    """A Bars panel draws its bars and a 7-seg display stacks its readouts in the
+    order their channels were routed to it. A layout keeps its routes as {source:
+    [sinks]}, and an import replays them source by source: routing S2 then S1 into
+    a Bars panel (S1 already feeding a chart) came back S1, S2 (1.4.2). Since PR 15
+    the file carries each panel's order beside ``layout`` (``panel_order``)."""
     dash, area = _area(qapp)
     try:
         chart, bars, num = (dash.add_panel(k) for k in ("chart", "bars", "numeric"))
@@ -635,50 +642,106 @@ def test_bar_and_readout_order_survive_a_layout_round_trip(qapp):
             dash.set_route(k1, sink, True, push=False)   # then S1
         order = (list(dash.panel(bars)._order), list(dash.panel(num)._readouts))
         assert order == ([k2, k1], [k2, k1])
-        layout = json.loads(json.dumps(dash.export_layout()))   # through the file format
+        saved = _through_the_file(dash)
+        assert saved["panel_order"] == {bars: [k2, k1], num: [k2, k1]}
+        assert "panel_order" not in json.dumps(saved["layout"])
         dash2, area2 = _area(qapp)
         try:
-            dash2.import_layout(layout)
+            dash2.import_layout(saved["layout"], order=saved["panel_order"])
             assert (list(dash2.panel(bars)._order),
                     list(dash2.panel(num)._readouts)) == order
+            ro = dash2.panel(num)._readouts                 # top to bottom on screen
+            assert ([dash2.panel(num)._outer.indexOf(ro[k]) for k in order[1]]
+                    == sorted(dash2.panel(num)._outer.indexOf(ro[k]) for k in order[1]))
         finally:
             area2.close()
     finally:
         area.close()
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PR 15 (split by Q-A4: the Y range per machine, the legend in the arrangement): "
-    "ChartPanel.state() (panels.py:1063-1068) saves only ylabel, the σ band and an "
-    "explicit log choice: a Y range the user zoomed to, the Y autorange-off that goes "
-    "with it, and a legend the user dragged aside are not in the layout, so a reopened "
-    "chart autoranges Y and puts the legend back at its default offset (measured: Y "
-    "10..20 manual → autorange on; legend (40, 60) → (-10, 10))."))
-def test_chart_view_state_survives_a_layout_round_trip(qapp):
-    dash, area = _area(qapp)
-    try:
-        pid = dash.add_panel("chart", title="P")
-        ch = dash.panel(pid)
-        ch.apply_config({"logy": False})
-        ch.plot.setYRange(10, 20, padding=0)             # the user's Y zoom
-        ch._legend.setOffset((40, 60))                   # legend dragged aside
-        _pump(qapp)
-        vb = ch.plot.getViewBox()
-        want = ([round(v, 3) for v in vb.viewRange()[1]], vb.autoRangeEnabled()[1],
-                tuple(ch._legend.opts["offset"]))
-        assert want == ([10.0, 20.0], False, (40, 60))
-        dash2, area2 = _area(qapp)
-        try:
-            dash2.import_layout(json.loads(json.dumps(dash.export_layout())))
-            _pump(qapp)
-            ch2 = dash2.panel(pid)
-            vb2 = ch2.plot.getViewBox()
-            assert ([round(v, 3) for v in vb2.viewRange()[1]], vb2.autoRangeEnabled()[1],
-                    tuple(ch2._legend.opts["offset"])) == want
-        finally:
-            area2.close()
-    finally:
-        area.close()
+def _drag_legend(qapp, w, chart, dx, dy):
+    """Drag the chart's legend by (dx, dy) pixels with the mouse, as a user does
+    (pressed on the legend, sent through the window)."""
+    from qtpy.QtCore import QPoint, Qt
+    from qtpy.QtTest import QTest
+    view = chart.plot
+    legend = chart.legend_item()
+    centre = legend.mapToScene(legend.boundingRect().center())
+    p = view.viewport().mapTo(w, view.mapFromScene(centre))
+    win = w.windowHandle()
+    QTest.mousePress(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, p)
+    for i in range(1, 9):
+        QTest.mouseMove(win, QPoint(p.x() + dx * i // 8, p.y() + dy * i // 8))
+        _pump(qapp, 15)
+    QTest.mouseRelease(win, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+                       QPoint(p.x() + dx, p.y() + dy))
+    _pump(qapp, 60)
+
+
+def _zoom_y(chart, lo, hi):
+    """A Y zoom as the mouse wheel over the Y axis makes it: the range, then
+    pyqtgraph's signal of a user's range change."""
+    vb = chart.plot.getViewBox()
+    vb.setYRange(lo, hi, padding=0)
+    vb.sigRangeChangedManually.emit([False, True])
+
+
+@pytest.mark.parametrize("kind", ["solo", "hub"])
+def test_chart_view_state_survives_a_layout_round_trip(
+        qapp, make_window, tmp_path, kind):
+    """1.4.2 kept neither a chart's Y zoom nor a legend dragged aside: a reopened
+    chart autoranged Y and put its legend back in the corner (measured: Y 10..20
+    manual → autorange on; legend (40, 60) → (-10, 10)). Split by Q-A4 (PR 15): the
+    Y zoom belongs to this bench (its arrangement store, per layout; never in a
+    layout file) and the legend's place to the arrangement (a fraction of the plot,
+    so it holds at any size)."""
+    app_dir = tmp_path / "app"
+    w = make_window(app_dir=app_dir)
+    w.resize(780, 700)
+    w.move(10, 30)
+    w.show()
+    _pump(qapp, 200)
+    _hide_side_docks(w)
+    p = _project(w, tmp_path, "P", kind)
+    d = w.dashboard
+    if kind == "hub":
+        w._switch_project(p.id)
+        _pump(qapp, 100)
+        d.clear_layout()
+        pid = d.add_panel("chart", title="P")
+        w._autosave_timer.stop()
+        w._do_autosave()                          # a content change: written there
+    else:
+        w._switch_project(p.id)
+        _pump(qapp, 100)
+        pid = d.panels()[0].panel_id
+    _pump(qapp, 100)
+    ch = d.panel(pid)
+    ch.apply_config({"logy": False})
+    _zoom_y(ch, 10, 20)                           # the user's Y zoom
+    legend = ch.legend_item()
+    before = legend.mapRectToParent(legend.boundingRect()).topLeft()
+    _drag_legend(qapp, w, ch, -150, 120)          # …and the legend dragged aside
+    after = legend.mapRectToParent(legend.boundingRect()).topLeft()
+    assert after.x() < before.x() - 100 and after.y() > before.y() + 80
+    place = ch.legend_place()
+    assert place is not None and w._arranger.tree()["legends"] == {pid: place}
+    vb = ch.plot.getViewBox()
+    want = ([round(v, 3) for v in vb.viewRange()[1]], vb.autoRangeEnabled()[1])
+    assert want == ([10.0, 20.0], False)
+    w._do_autosave()
+    layout_file = w._active_layout_path
+    assert layout_file and "10.0" not in open(layout_file, encoding="utf-8").read()
+    w.close()
+    w2 = _restart(qapp, make_window, app_dir)
+    ch2 = w2.dashboard.panel(pid)
+    vb2 = ch2.plot.getViewBox()
+    assert ([round(v, 3) for v in vb2.viewRange()[1]], vb2.autoRangeEnabled()[1]) == want
+    assert ch2.legend_place() == place
+    assert w2._arranger.tree()["legends"] == {pid: place}
+    leg2 = ch2.legend_item()
+    got = leg2.mapRectToParent(leg2.boundingRect()).topLeft()
+    assert abs(got.x() - after.x()) <= 2 and abs(got.y() - after.y()) <= 2
 
 
 def test_a_save_while_clamped_does_not_lose_the_ratios(qapp, make_window, tmp_path):
@@ -759,17 +822,12 @@ def test_a_layout_that_arrived_while_closed_is_not_overwritten_at_restart(
 
 # -- probes added by the skeptic pass: chart order, unedited rewrites, switch guard ----
 
-@pytest.mark.xfail(strict=True, reason=(
-    "PR 15 (the panel_order rider, round-tripped through the file): "
-    "A chart's curves and legend are built in ROUTING order (ChartPanel adds a curve per "
-    "route), but export_layout saves routes as {source: sorted(sinks)} keyed by the "
-    "source's first-ever route (workspace.py:1038-1040) and _import_layout_inner replays "
-    "them in that key order (workspace.py:1199-1204); ChartPanel.state() "
-    "(panels.py:1063-1068) records no order. Routing S2 then S1 into a chart (S1 already "
-    "feeding another chart) comes back with the legend S1, S2 (measured ['S2', 'S1'] → "
-    "['S1', 'S2']); colours are per key (color_for), so only the legend and draw order "
-    "change."))
 def test_chart_legend_order_survives_a_layout_round_trip(qapp):
+    """A chart's curves and legend lines come in the order their channels were
+    routed to it (colours are per channel, so only the legend and the drawing order
+    change). Routing S2 then S1 into a chart (S1 already feeding another chart) came
+    back with the legend S1, S2 (1.4.2); the file's ``panel_order`` keeps it (PR 15),
+    with the curves drawn bottom to top in that order."""
     dash, area = _area(qapp)
     try:
         first, chart = dash.add_panel("chart"), dash.add_panel("chart")
@@ -781,13 +839,20 @@ def test_chart_legend_order_survives_a_layout_round_trip(qapp):
 
         def legend(d):
             return [label.text for _, label in d.panel(chart)._legend.items]
+
+        def stacked(d):                                  # bottom to top on screen
+            curves = d.panel(chart)._curves
+            kids = curves[k1].parentItem().childItems()
+            return sorted(curves, key=lambda k: kids.index(curves[k]))
         want = legend(dash)
-        assert want == ["S2", "S1"]
+        assert want == ["S2", "S1"] and stacked(dash) == [k2, k1]
         dash2, area2 = _area(qapp)
         try:
-            dash2.import_layout(json.loads(json.dumps(dash.export_layout())))
+            saved = _through_the_file(dash)
+            dash2.import_layout(saved["layout"], order=saved["panel_order"])
             _pump(qapp)
             assert legend(dash2) == want
+            assert stacked(dash2) == [k2, k1]
         finally:
             area2.close()
     finally:
