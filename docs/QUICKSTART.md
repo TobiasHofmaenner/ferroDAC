@@ -298,9 +298,12 @@ open the Timeline.
 **File → Export CSV…** does the same for whatever time window the charts show
 right now, recording or not.
 
-**Is all the data in?** While the charts show a past window (not live, not
-playing), a small badge under each chart's time axis, at the right, says how far
-it is:
+**Is all the data in?** While the charts show a past window (not playing), a
+small badge under each chart's time axis, at the right, says how far it is. Live,
+the badge also appears on a chart you zoomed or panned (so it shows a stretch of
+history while the newest data keeps arriving): it covers the time the chart shows
+up to the moment of your zoom — data arriving after it is new and does not count —
+and hides again when you press **A** and the chart follows the newest data again.
 
 - **✓ Complete**: everything the hub and this PC hold for the time the chart
   shows is drawn. The chart has compared its curves with the list of stretches
@@ -326,8 +329,9 @@ Waterfalls and spectra are not checked either.
 The status bar sums this up for all charts: *All chart curves loaded* (*Stored
 chart curves loaded · 2 not checked* when charts show computed curves), *Loading
 chart data 73 %*, or *2 charts incomplete — click to retry* (one click reads every
-incomplete chart again). It is hidden while the charts are live, where there is
-nothing to load. If the hub receives data later (a bench still uploading, or
+incomplete chart again). It is hidden while the charts are live and follow the
+newest data, where there is nothing to load (a live chart you zoomed or panned
+counts). If the hub receives data later (a bench still uploading, or
 catching up after an outage), the chart notices within about ten seconds, goes
 back to *Loading* and draws it.
 

@@ -3,9 +3,12 @@ I-16, the user's ask of 2026-12-15: a visual aid that says the data is all in, o
 still loading and not complete yet, and the assurance that in the end it is all
 there).
 
-Each PARKED chart gets one of three states, shown as a badge in the margin under
-its time axis, at the right (ChartPanel.set_completeness), and summed up in the
-status bar (`on_summary`):
+Each PARKED chart, and each LIVE chart whose X the user holds — a zoom or pan, or a
+linked sibling's under View ▸ Link time axes (ChartFeed.live_held): it shows a
+stretch of history its gesture re-queried, drawn under the live tail (I-13 (2)) —
+gets one of three states, shown as a badge in the margin under its time axis, at
+the right (ChartPanel.set_completeness), and summed up in the status bar
+(`on_summary`):
 
 - COMPLETE — only after the data the chart holds for its view was COMPARED with
   the coverage map (Resolver.coverage_display: the hub's GetCoverage for each
@@ -51,11 +54,19 @@ a tick wanted it while the job ran.
 
 "Expected" ends at "now" of the chart's last navigation or gesture
 (ChartFeed.asked_until): data stamped after it is new data, not missing data, so a
-parked chart at the live edge is not "loading" forever. LIVE and PLAYING show no
-badge: there is nothing to load. Curves the window reads do not draw (processor
-outputs: the replay re-stream) are not counted: the badge's tooltip names them, a
-complete chart with such curves reads "✓ Stored data complete" (not a bare ✓) and
-the status-bar summary counts them; waterfalls and spectra are not checked.
+parked chart at the live edge is not "loading" forever. For a held LIVE chart that
+"now" is the live edge its gesture's reads stopped at: the samples the tail appends
+after it never count, so the chart neither waits for them nor turns incomplete as
+the tail moves on; its missing stretches and its retry are read through the LIVE
+reads (ChartFeed.reread / retry: un-owned, under the tail). A LIVE chart following
+the live edge (X on autorange) and a PLAYING one show no badge: there is nothing to
+load. When a held LIVE chart goes back on autorange ('A', a navigation, going live)
+its badge hides and the strip is given back — LIVE no badge comes back soon; only
+PLAYING keeps the strip, for the pause. Curves the window reads do not draw
+(processor outputs: the replay re-stream) are not counted: the badge's tooltip
+names them, a complete chart with such curves reads "✓ Stored data complete" (not
+a bare ✓) and the status-bar summary counts them; waterfalls and spectra are not
+checked.
 
 Display only. Times are the feed's clock (ChartFeed.clock: the monotonic time its
 reads settle by). Qt-free (the panels are duck-typed).
@@ -235,7 +246,8 @@ class ChartCompleteness:
 
     def summary(self):
         """(state, percent, incomplete charts, curves not checked) over every chart
-        with a badge, or None (no chart to check: LIVE, playing, no stored curve)."""
+        with a badge, or None (no chart to check: LIVE with no chart held, playing,
+        no stored curve)."""
         return self._summary
 
     def busy(self) -> bool:
@@ -253,11 +265,14 @@ class ChartCompleteness:
         curve's missing stretches again once it is idle and its view settled, and
         ask the coverage map again where it is stale."""
         tc = self._tc()
-        if tc is None or tc.mode is not Mode.PARKED or self._reads() is None:
+        mode = None if tc is None else tc.mode
+        if mode not in (Mode.PARKED, Mode.LIVE) or self._reads() is None:
             # playing: the badge comes back at the pause — its strip stays, so the
             # plot does not jump at every play / pause
-            self._hide_all(keep_room=tc is not None and tc.mode is Mode.PLAYING)
+            self._hide_all(keep_room=mode is Mode.PLAYING)
             return
+        # LIVE: a chart following the live edge shows none (_evaluate) and gets its
+        # strip back; one whose X the user holds is checked as a parked one is
         now = self._clock()
         live = set()
         for panel in list(self._panels()):
@@ -291,7 +306,7 @@ class ChartCompleteness:
         stretches are read again with their re-read count reset, and the coverage
         map is asked again — the hub too, also while it is held back as hung."""
         tc = self._tc()
-        if tc is None or tc.mode is not Mode.PARKED:
+        if tc is None or tc.mode not in (Mode.PARKED, Mode.LIVE):
             return
         if panel is None:
             targets = [p for p in self._panels()
@@ -300,7 +315,7 @@ class ChartCompleteness:
             targets = [panel]
         for p in targets:
             pid = id(p)
-            keys = self._feed.owned_keys(p)
+            keys = self._feed.checked_keys(p)       # LIVE: a held chart's, else none
             for key in keys:
                 for d in (self._tries, self._gap_ok, self._verify):
                     d.pop((pid, key), None)
@@ -361,12 +376,18 @@ class ChartCompleteness:
             self._verify[pk] = _merge(self._verify.get(pk, []) + list(todo))
 
     def _evaluate(self, panel):
-        """The chart's ChartCheck now, or None (no badge)."""
+        """The chart's ChartCheck now, or None (no badge): PARKED, or LIVE while the
+        user holds its X (ChartFeed.checked_keys names the curves either way)."""
         tc = self._tc()
-        if tc is None or tc.mode is not Mode.PARKED or self._reads() is None:
+        if tc is None or self._reads() is None:
             return None
+        if tc.mode is Mode.LIVE:
+            if not self._held(panel):
+                return None                          # following the live edge
+        elif tc.mode is not Mode.PARKED:
+            return None                              # playing: advance() draws
         self._new_generation()
-        keys = self._feed.owned_keys(panel)
+        keys = self._feed.checked_keys(panel)
         if not keys:
             return None
         try:
@@ -391,6 +412,16 @@ class ChartCompleteness:
         unchecked = [panel.curve_name(k) if hasattr(panel, "curve_name") else str(k)
                      for k in other]
         return ChartCheck(state, max(0, pct), expected, drawn, curves, unchecked)
+
+    @staticmethod
+    def _held(panel) -> bool:
+        """LIVE: the chart's X is held (ChartPanel.held_x_range) — the cheap test of
+        every chart on every tick before the feed is asked (ChartFeed.live_held)."""
+        fn = getattr(panel, "held_x_range", None)
+        try:
+            return fn is not None and fn() is not None
+        except Exception:                            # noqa: BLE001 — a panel torn down
+            return False
 
     def _curve(self, panel, key, lo, hi) -> CurveCheck:
         pid = id(panel)

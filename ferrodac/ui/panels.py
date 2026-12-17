@@ -2576,13 +2576,16 @@ class ChartPanel(Panel, _LegendPanel):
         expected time that is drawn) or "incomplete" ("⚠ Incomplete — retry": a read
         failed and its retries ran out, or the hub did not answer; clicking it reads
         the missing data again through on_completeness_retry). None hides it and
-        gives the strip back to the plot (LIVE, playing, a chart with no stored
-        curve). ``tip`` is its tooltip; ``label`` replaces the state's text ("✓
-        Stored data complete": complete, with curves the check does not count). Its
-        look changes with the state only; a new percent changes the text (a drag
-        moves it every frame). ``keep_room`` (with None: playing, the badge back at
-        the pause) keeps the strip, so the plot does not jump. Display only, never
-        in an export (a widget beside the plot, not a scene item)."""
+        gives the strip back to the plot (LIVE following the live edge, a held X
+        put back on autorange included; playing; a chart with no stored curve).
+        ``tip`` is its tooltip; ``label`` replaces the state's text ("✓ Stored data
+        complete": complete, with curves the check does not count). Its look changes
+        with the state only; a new percent changes the text (a drag moves it every
+        frame). ``keep_room`` (with None: playing, the badge back at the pause) keeps
+        the strip, so the plot does not jump; a later None without it gives a strip
+        so kept back (a play that ran into the live edge: LIVE, no badge comes back).
+        Display only, never in an export (a widget beside the plot, not a scene
+        item)."""
         new = None if state is None else (str(state), None if percent is None
                                           else int(percent))
         btn = self._done_btn
@@ -2594,6 +2597,8 @@ class ChartPanel(Panel, _LegendPanel):
                 if not keep_room:
                     self._reserve_badge_room(0)
                 self._show_load_state()                # its retry hint is back
+            elif not keep_room:
+                self._reserve_badge_room(0)            # a strip kept while playing
             return
         if btn is None:
             btn = self._done_btn = QPushButton(self.plot)

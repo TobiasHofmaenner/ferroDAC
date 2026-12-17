@@ -463,6 +463,8 @@ def _check_rig(monkeypatch, n_keys=12, deadline=0.2):
         def owned_keys(self, p):
             return list(p.keys)
 
+        checked_keys = owned_keys                      # PARKED: the owned curves
+
         def asked_until(self, p):
             return float("inf")
 
@@ -626,6 +628,8 @@ def _sync_check(resolver, keys, now, **kw):
 
         def owned_keys(self, p):
             return list(keys)
+
+        checked_keys = owned_keys                      # PARKED: the owned curves
 
         def asked_until(self, p):
             return float("inf")
@@ -1019,6 +1023,8 @@ def _queued_check(keys, now, took=0.0):
         def owned_keys(self, p):
             return list(keys)
 
+        checked_keys = owned_keys                      # PARKED: the owned curves
+
         def asked_until(self, p):
             return float("inf")
 
@@ -1192,3 +1198,409 @@ def test_the_plot_does_not_jump_at_play_and_pause(qapp):
     cc.check()
     assert p.completeness() is None and height() == live
     p.close()
+
+
+# -- a LIVE chart whose X the user holds (1.4.3 user report, 2026-12-17) ------------------
+
+def _live_check(keys, now):
+    """ChartCompleteness over fakes in LIVE: one chart of `keys` (this PC's), drawn
+    over [BASE, BASE + 99] (1 Hz) but for a hole in [BASE + 40, BASE + 80] while
+    `panel.hole`; the feed counts its curves only while the chart's X is held
+    (ChartFeed.checked_keys) and records the re-reads and retries asked of it."""
+    from ferrodac.store.replay import Mode
+    from ferrodac.ui.chartcomplete import ChartCompleteness
+
+    class Feed:
+        on_change = None
+        generation = 0
+
+        def __init__(self):
+            self.rereads, self.retries = [], []
+
+        def clock(self):
+            return now[0]
+
+        def checked_keys(self, p):                     # LIVE: only a held chart's
+            return list(keys) if p.held is not None else []
+
+        def asked_until(self, p):
+            return BASE + 99.0                         # the live edge at the gesture
+
+        def wanted_view(self, p):
+            return p.held
+
+        def read_state(self, p, k):
+            return {"inflight": [], "due": False, "served": [(BASE, BASE + 99.0)],
+                    "failed": [], "retrying": [], "settled": 1.0}
+
+        def reread(self, p, k, spans):
+            self.rereads.append((k, list(spans)))
+            p.hole = False                             # the re-read draws it
+            return True
+
+        def retry(self, p):
+            self.retries.append(p)
+            return 0
+
+    class Panel:
+        def __init__(self):
+            self.held, self.hole = None, False         # X on autorange: following
+            self.badge, self.calls = None, []
+
+        def set_window_curve(self, *a, **k):
+            pass
+
+        def held_x_range(self):
+            return self.held
+
+        def x_view(self):
+            return self.held or (BASE + 99.0 - 600.0, BASE + 99.0)
+
+        def drawn_x(self, k, a, b):
+            x = BASE + np.arange(0.0, 200.0)           # the tail past the edge too
+            if self.hole:
+                x = x[(x < BASE + 40.0) | (x > BASE + 80.0)]
+            return x[(x >= a) & (x <= b)]
+
+        def curve_keys(self):
+            return list(keys)
+
+        def curve_name(self, k):
+            return k
+
+        def set_completeness(self, state, pct=None, tip="", label=None,
+                             keep_room=False):
+            self.badge = state
+            self.calls.append((state, keep_room))
+
+    feed, panel = Feed(), Panel()
+    st = _store_with(keys[0], BASE + np.arange(0, 100.0))
+    tc = types.SimpleNamespace(mode=Mode.LIVE)
+    cc = ChartCompleteness(feed, resolver=lambda: Resolver([st]),
+                           reads=lambda: _SyncReads(), time_context=lambda: tc,
+                           panels=lambda: [panel])
+    return cc, feed, panel, tc
+
+
+def test_a_live_chart_is_checked_while_the_user_holds_its_x_and_only_then():
+    """LIVE used to hide every badge (nothing to load): a chart zoomed or panned into
+    its history — its reads re-queried under the live tail — said nothing. Now a
+    held LIVE chart is checked as a parked one: Complete, the summary counts it; a
+    missing stretch is read again through the feed (ChartFeed.reread: the LIVE
+    detail); the retry asks the feed. A chart following the live edge shows none,
+    and once X follows again the badge hides AND gives the strip back (LIVE no
+    badge comes back soon; only playing keeps it, for the pause)."""
+    from ferrodac.store.replay import Mode
+    from ferrodac.ui.chartcomplete import COMPLETE
+    now = [5.0]
+    cc, feed, panel, tc = _live_check(["lab/a"], now)
+    cc.check()
+    assert panel.badge is None and cc.state(panel) is None and cc.summary() is None
+    panel.held = (BASE, BASE + 120.0)                  # a zoom out: X held
+    panel.hole = True                                  # a stretch not drawn yet
+    cc.check()                                         # the map is asked ...
+    cc.check()                                         # ... the hole re-read (LIVE)
+    assert feed.rereads == [("lab/a", [(BASE + 39.0, BASE + 81.0)])]
+    cc.check()
+    assert panel.badge == COMPLETE, cc.state(panel)
+    assert cc.summary() == (COMPLETE, 100, 0, 0)
+    chk = cc.state(panel)
+    assert chk.expected == 99.0                        # ends at the gesture's edge:
+    #                                                    the tail past it is new data
+    cc.retry(panel)                                    # the badge's retry: the feed's
+    assert feed.retries == [panel]
+    tc.mode = Mode.PLAYING                             # (playing keeps the strip)
+    cc.check()
+    assert panel.calls[-1] == (None, True)
+    tc.mode = Mode.LIVE
+    cc.check()
+    assert panel.badge == COMPLETE
+    panel.held = None                                  # 'A': X follows the edge again
+    cc.check()
+    assert panel.calls[-1] == (None, False)            # hidden, the strip given back
+    assert cc.state(panel) is None and cc.summary() is None
+    n = len(feed.retries)
+    cc.retry()                                         # nothing incomplete to retry
+    assert len(feed.retries) == n
+
+
+class _LivePanel:
+    """A chart for ChartFeed in LIVE (Qt-free): curves `dev/a` (stored) and
+    `derived/x` (a processor's), its X held at `held` (None: on autorange)."""
+
+    def __init__(self):
+        self._query_owned = set()
+        self.plot = types.SimpleNamespace(width=lambda: 800)
+        self.held = None
+        self.drawn = []                                # (key, n, keep_newer, span)
+
+    def curve_keys(self):
+        return ["dev/a", "derived/x"]
+
+    def held_x_range(self):
+        return self.held
+
+    def set_query_owned(self, keys):
+        self._query_owned = {k for k in keys if k in self.curve_keys()}
+
+    def set_window_curve(self, key, x, y, keep_newer=False, span=None, keep=()):
+        self.drawn.append((key, len(x), keep_newer, span))
+
+
+class _DisplayReads:
+    """ReadService.query_display / call, queued: the test lands them by hand."""
+
+    def __init__(self):
+        self.asked = []                                # (series, t0, t1, key, kw)
+        self._cbs = []
+
+    def query_display(self, series, t0, t1, mp, *, key=None, on_result=None,
+                      on_error=None, **kw):
+        self.asked.append((series, t0, t1, key, kw))
+        self._cbs.append((series, t0, t1, mp, on_result, on_error))
+
+    def call(self, fn, *, key, on_result=None, on_error=None):
+        pass
+
+    def land(self, resolver, fail=False):
+        cbs, self._cbs = self._cbs, []
+        for series, t0, t1, mp, ok, err in cbs:
+            if fail:
+                err(OSError("a damaged chunk"))
+            else:
+                ok(resolver.query(series, t0, t1, mp))
+
+
+def test_the_feed_counts_a_held_live_chart_and_reads_it_again_the_live_way():
+    """ChartFeed's side (I-16): LIVE, the curves a held chart's check counts are the
+    stored ones its gesture re-queried (none while it follows the live edge, none
+    playing; PARKED the owned ones, as before); its wanted view is the view it
+    shows (the reads stop at the live edge, the view does not — the check compares
+    them), its "now" the live edge at the gesture. A re-read of a missing stretch
+    and the retry of a failed read go through the LIVE detail: un-owned, under the
+    tail (keep_newer), clipped to the live edge, no parked bracket — never the
+    owned window."""
+    from ferrodac.store import TimeContext
+    from ferrodac.store.replay import Mode
+    from ferrodac.ui.chartfeed import ChartFeed
+    st = _store_with("dev/a", BASE + np.arange(0, 300.0))
+    res = Resolver([st])
+    clock = [BASE + 300.0]
+    tc = TimeContext(width=100.0, now_fn=lambda: clock[0])
+    panel, reads = _LivePanel(), _DisplayReads()
+    replay = types.SimpleNamespace(playback=types.SimpleNamespace(
+        _is_trace=lambda k: False))
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: res, reads=lambda: reads,
+                   time_context=lambda: tc, replay=lambda: replay)
+    cf._is_derived = lambda k: k.startswith("derived/")
+    assert tc.mode is Mode.LIVE
+    assert cf.checked_keys(panel) == [] and not cf.live_held(panel)   # following
+    panel.held = (BASE + 120.0, BASE + 400.0)        # a zoom across the live edge
+    assert cf.checked_keys(panel) == []              # no gesture's reads yet
+    cf.on_chart_zoom(panel, BASE + 120.0, BASE + 400.0)
+    assert cf.live_held(panel) and cf.checked_keys(panel) == ["dev/a"]
+    assert cf.wanted_view(panel) == (BASE + 120.0, BASE + 400.0)
+    assert cf.asked_until(panel) == BASE + 300.0     # the live edge at the gesture
+    assert [a[:3] for a in reads.asked] == [("dev/a", BASE + 120.0, BASE + 300.0)]
+    reads.land(res)
+    assert panel.drawn[-1][2] is True and panel._query_owned == set()   # under the tail
+    # a re-read of a missing stretch: the LIVE detail, the live edge where it is now
+    clock[0] = BASE + 330.0
+    tc.tick_live()
+    reads.asked.clear()
+    assert cf.reread(panel, "dev/a", [(BASE + 150.0, BASE + 160.0)])
+    (series, t0, t1, key, kw), = reads.asked
+    assert (series, t0, t1) == ("dev/a", BASE + 120.0, BASE + 330.0)
+    assert key == ("chart-zoom", id(panel), "dev/a") and "bracket" not in kw
+    assert not cf.reread(panel, "derived/x", [(BASE + 150.0, BASE + 160.0)])
+    # a failed read (no retry timer here: failed at once), retried through the same
+    reads.land(res, fail=True)
+    assert cf.read_state(panel, "dev/a")["failed"]
+    reads.asked.clear()
+    assert cf.retry(panel) == 1
+    (series, t0, t1, key, kw), = reads.asked
+    assert key[0] == "chart-zoom" and (t0, t1) == (BASE + 120.0, BASE + 330.0)
+    reads.land(res)
+    assert not cf.read_state(panel, "dev/a")["failed"]
+    assert panel.drawn[-1][2] is True and panel._query_owned == set()
+    assert cf.asked_until(panel) == BASE + 300.0     # a re-read moves no edge
+    # X back on autorange: nothing counted, nothing read again
+    panel.held = None
+    assert cf.checked_keys(panel) == [] and cf.retry(panel) == 0
+    assert not cf.reread(panel, "dev/a", [(BASE + 150.0, BASE + 160.0)])
+    # playing: nothing; parked: the owned curves, as before
+    panel.held = (BASE + 120.0, BASE + 200.0)
+    tc.park(BASE + 250.0)
+    cf.reconcile(force=True)
+    assert tc.mode is Mode.PARKED and cf.checked_keys(panel) == cf.owned_keys(panel)
+    assert cf.checked_keys(panel) == ["dev/a"]
+    tc.play()
+    assert tc.mode is Mode.PLAYING and cf.checked_keys(panel) == []
+    assert cf.retry(panel) == 0
+    assert not cf.reread(panel, "dev/a", [(BASE + 150.0, BASE + 160.0)])
+
+
+@pytest.mark.ui
+def test_a_play_that_runs_into_the_live_edge_gives_the_strip_back(qapp):
+    """Playing keeps the badge's strip (the badge is back at the pause, the plot does
+    not jump). A play that ran into the live edge went LIVE with the strip still
+    reserved under every chart that had a badge: the hide had been done, a later
+    plain hide did nothing. Now the LIVE pass gives it back."""
+    from ferrodac.store.replay import Mode
+    from ferrodac.ui.chartcomplete import ChartCompleteness
+    from ferrodac.ui.panels import ChartPanel
+    p = ChartPanel()
+    p.add_source("lab/p1", types.SimpleNamespace(unit="", name="p1", label="p1"))
+    p.resize(640, 300)
+    p.show()
+
+    def height():
+        qapp.processEvents()
+        return p._pi.vb.sceneBoundingRect().height()
+    live = height()
+    tc = types.SimpleNamespace(mode=Mode.PLAYING)
+    cc = ChartCompleteness(types.SimpleNamespace(on_change=None), resolver=lambda: None,
+                           reads=lambda: object(), time_context=lambda: tc,
+                           panels=lambda: [p])
+    p.set_completeness("complete", 100, "")           # shown while parked
+    cc._checks[id(p)] = object()
+    parked = height()
+    assert parked < live
+    cc.check()                                         # play: the strip stays
+    assert p.completeness() is None and height() == parked
+    tc.mode = Mode.LIVE                                # the play reached now
+    cc.check()                                         # X follows: no badge, no strip
+    assert p.completeness() is None and height() == live
+    p.close()
+
+
+def _pump(qapp, cond, secs=10.0):
+    """Run the Qt event loop (the app's timers, the read pool's deliveries) until
+    cond() holds, at most `secs`."""
+    import time as _t
+    end = _t.monotonic() + secs
+    while _t.monotonic() < end:
+        qapp.processEvents()
+        if cond():
+            return True
+        _t.sleep(0.005)
+    qapp.processEvents()
+    return cond()
+
+
+@pytest.mark.ui
+def test_a_live_chart_zoomed_out_over_stored_data_is_checked_on_the_main_window(
+        qapp, make_window, tmp_path, monkeypatch):
+    """The user's report (1.4.3): LIVE, a chart zoomed out over this PC's stored
+    history re-queried it under the live tail (I-13 (2)) but showed no badge — only
+    the hatched loading bands, no "Loading NN %", no "✓ Complete" — because the
+    check ran only PARKED. Now on the real MainWindow: the zoom holds X, the badge
+    says Loading and then ✓ Complete, as does the status bar; the tail keeps
+    appending (the engine records it) and it stays Complete; 'A' puts X back on
+    autorange, the badge hides and the strip is given back. A read that fails its
+    retries says "⚠ Incomplete — retry" in LIVE, and the click reads it again
+    through the LIVE path (un-owned, under the tail), never the parked window."""
+    import time as _t
+    from ferrodac.core.reading import Reading
+    from ferrodac.store.replay import Mode
+    from ferrodac.ui import chartfeed as cf_mod
+    from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE, LOADING
+    monkeypatch.setattr(cf_mod, "_RETRY_MS", (20, 40, 80))   # the backoff, quick
+    key = "lab/p1"
+    app_dir = tmp_path / "app"
+    now = _t.time()
+    hist = now - 7200.0 + np.arange(0.0, 7000.0)       # 2 h at 1 Hz, until 200 s ago
+    st = ZarrStore(str(app_dir / "store.zarr"))
+    st.add_source(key, name="p1", unit="mbar")
+    st.append(key, hist, 1e-6 * (2.0 + np.sin(hist / 300.0)), epoch="e0")
+    st.finalize_rollups(key)
+    del st
+    w = make_window(app_dir=app_dir)
+    try:
+        tc, feed, cc = w.time_context, w.chart_feed, w.chart_complete
+        assert tc.mode is Mode.LIVE
+        w.dashboard.import_layout({"panels": [{"id": "c1", "kind": "chart",
+                                               "title": "C"}],
+                                   "routes": {key: ["c1"]}})
+        w.dashboard.refresh_ports()                    # the store's port: warmed
+        c1 = w.dashboard.panel("c1")
+        assert _pump(qapp, lambda: list(c1.curve_keys()) == [key]), c1.curve_keys()
+        c1.resize(800, 300)
+        c1.show()
+        _pump(qapp, lambda: False, 0.7)                # a live tick or two
+        assert cc.state(c1) is None and c1.completeness() is None   # following
+        assert w._chart_data_status.isHidden()
+        vb = c1._pi.vb
+        h_live = vb.sceneBoundingRect().height()
+        # zoom out over the stored history (a rubber band: setRange, then the
+        # manual-range signal, as ViewBox.showAxRect does) — X held
+        lo, hi = now - 7500.0, now + 60.0
+        vb.setXRange(lo, hi, padding=0)
+        vb.sigRangeChangedManually.emit(vb.state["mouseEnabled"])
+        assert c1.held_x_range() is not None and feed.wanted_view(c1) == (lo, hi)
+        seen = []
+        assert _pump(qapp, lambda: (seen.append(c1.completeness()) or True)
+                     and cc.state(c1) is not None and cc.state(c1).state == COMPLETE,
+                     15.0), cc.state(c1)
+        assert any(s and s[0] == LOADING for s in seen), seen   # Loading first
+        assert c1.completeness_text() == "✓ Complete"
+        assert cc.summary() == (COMPLETE, 100, 0, 0)
+        assert not w._chart_data_status.isHidden()
+        assert w._chart_data_status.text() == "✓ All chart curves loaded"
+        assert c1._query_owned == set()                # LIVE: under the tail
+        assert feed.asked_until(c1) <= tc.head and feed.asked_until(c1) > now - 5.0
+        assert len(c1.drawn_x(key, hist[0], hist[-1])) > 200   # the history drawn
+        # the tail keeps appending (the engine records it too): it stays complete
+        t_end = _t.time() + 2.0
+        while _t.time() < t_end:
+            w.engine.publish(Reading("lab", "p1", _t.time(), 3e-6))
+            _pump(qapp, lambda: False, 0.05)
+            assert cc.state(c1).state == COMPLETE, cc.state(c1)
+        assert len(c1.drawn_x(key, feed.asked_until(c1), _t.time())) > 10
+        assert c1.held_x_range() == (lo, hi)
+        # 'A': X back on autorange — the badge hides and the strip is given back
+        c1._pi.autoBtn.clicked.emit(c1._pi.autoBtn)    # the user clicks it
+        assert _pump(qapp, lambda: c1.completeness() is None, 2.0)
+        assert cc.state(c1) is None and cc.summary() is None
+        assert w._chart_data_status.isHidden()
+        assert _pump(qapp, lambda: vb.sceneBoundingRect().height() == h_live, 2.0)
+        # a read that fails its retries: "⚠ Incomplete — retry" in LIVE ...
+        real = w.resolver.query_display
+        down = [True]
+        asked = []
+
+        def query_display(series, t0, t1, *a, **kw):
+            asked.append((series, t0, t1))
+            if down[0]:
+                raise OSError("a damaged chunk")
+            return real(series, t0, t1, *a, **kw)
+        monkeypatch.setattr(w.resolver, "query_display", query_display)
+        lo2, hi2 = now - 6000.0, now - 3000.0          # into the past, held
+        vb.setXRange(lo2, hi2, padding=0)
+        vb.sigRangeChangedManually.emit(vb.state["mouseEnabled"])
+        assert _pump(qapp, lambda: cc.state(c1) is not None
+                     and cc.state(c1).state == INCOMPLETE, 15.0), cc.state(c1)
+        assert c1.completeness_text() == "⚠ Incomplete — retry"
+        assert cc.summary()[0] == INCOMPLETE and cc.summary()[2] == 1
+        assert w._chart_data_status.text() == "⚠ 1 chart incomplete — click to retry"
+        # ... and the click reads it again through the LIVE path
+        down[0] = False
+        asked.clear()
+        windows = []
+        orig_win = feed._query_window_curve
+        monkeypatch.setattr(feed, "_query_window_curve",
+                            lambda *a, **k: (windows.append((a, k)), orig_win(*a, **k)))
+        zooms = []
+        orig_zoom = feed._query_zoom_curve
+        monkeypatch.setattr(feed, "_query_zoom_curve",
+                            lambda *a, **k: (zooms.append((a, k)), orig_zoom(*a, **k)))
+        c1._done_btn.click()
+        assert _pump(qapp, lambda: cc.state(c1).state == COMPLETE, 15.0), cc.state(c1)
+        assert zooms and all(k.get("owned") is False for _a, k in zooms)
+        assert all(a[2] == lo2 and a[3] == hi2 for a, _k in zooms)   # the held view
+        assert all(not (a[5] if len(a) > 5 else k.get("owned")) for a, k in windows)
+        assert c1._query_owned == set() and tc.mode is Mode.LIVE
+        assert (key, lo2, hi2) in asked
+        assert w._chart_data_status.text() == "✓ All chart curves loaded"
+    finally:
+        w.close()

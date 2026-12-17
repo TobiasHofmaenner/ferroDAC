@@ -360,8 +360,9 @@ class MainWindow(QMainWindow):
             port_dtype=lambda k: getattr(self.dashboard.source_port(k), "dtype", None),
             routed=lambda k: self.dashboard.routed(k),
         )
-        # §22 I-16: each parked chart says whether all its data is in (a corner badge
-        # and the status-bar summary), checked against the hub's and the local store's
+        # §22 I-16: each parked chart — and a live one whose X the user holds (a zoom
+        # or pan) — says whether all its data is in (a badge under its time axis and
+        # the status-bar summary), checked against the hub's and the local store's
         # coverage; the 500 ms live tick drives its periodic pass
         from .chartcomplete import ChartCompleteness
         self.chart_complete = ChartCompleteness(
@@ -760,7 +761,8 @@ class MainWindow(QMainWindow):
             self._load_bar.setVisible(False)
             self.statusBar().addPermanentWidget(self._load_bar)
             # §22 I-16: "All chart data loaded" / "Loading chart data NN %" /
-            # "N charts incomplete — click to retry"; hidden while live
+            # "N charts incomplete — click to retry"; hidden while live (unless a
+            # chart's X is held: a zoom or pan into the history under the tail)
             from .chartstatus import ChartDataStatus
             self._chart_data_status = ChartDataStatus()
             self._chart_data_status.on_retry = lambda: self.chart_complete.retry()

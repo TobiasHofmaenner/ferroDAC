@@ -5487,15 +5487,26 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
 
 Added 2026-12-16 (§22.5, the per-chart completeness indicator):
 
-- **I-16 Complete means compared.** Each PARKED chart says whether all its data is
+- **I-16 Complete means compared.** Each PARKED chart — and each LIVE chart whose
+  X the user holds: a zoom or pan, or a linked sibling's under View ▸ Link time
+  axes (`ChartFeed.live_held`: X autorange off, `ChartPanel.held_x_range`, and a
+  wanted view from that gesture), which shows history its gesture re-queried under
+  the live tail (I-13 (2)) — says whether all its data is
   in (`ui/chartcomplete.py`, ChartCompleteness, fed by `ChartFeed.on_change` and the
   app's 500 ms tick): a badge in a strip under the time axis, at the right — the
   plot's bottom margin grows for it, so it never covers data or a tick label ("✓
   Complete", "Loading NN %", "⚠ Incomplete — retry"; `ChartPanel.set_completeness`)
-  — and one status-bar summary for all charts (`ui/chartstatus.py`), hidden in LIVE
-  and PLAYING. A chart is COMPLETE only after the data it holds for its view (the X
-  range on screen, up to "now" of its last navigation or gesture:
-  `ChartFeed.asked_until`) was compared with the COVERAGE MAP —
+  — and one status-bar summary for all charts (`ui/chartstatus.py`), hidden in
+  PLAYING and in LIVE while no chart is held. The curves counted:
+  `ChartFeed.checked_keys` — PARKED the query-owned ones, LIVE (held) the stored
+  scalar curves the gesture re-queried (`_stored_keys`, the parked draw's rule),
+  none on a chart following the live edge. A chart is COMPLETE only after the data
+  it holds for its view (the X range on screen, up to "now" of its last navigation
+  or gesture: `ChartFeed.asked_until`; LIVE the live edge, `tc.head`, its gesture's
+  reads stopped at, so what the tail appends after it is new data — a held LIVE
+  chart neither waits for it nor turns incomplete as the tail moves on; the LIVE
+  wanted view is the view on screen, the reads clip it to the live edge) was
+  compared with the COVERAGE MAP —
   `Resolver.coverage_display` → `CoverageMap`: the local base tiers' coverage and
   the hub's GetCoverage asked NOW, past the tier's TTL cache
   (`HubReadTier.coverage_fresh`), never the prefetch cache (its coverage is what it
@@ -5524,6 +5535,10 @@ Added 2026-12-16 (§22.5, the per-chart completeness indicator):
   turns complete once the hub answers. A missing stretch is read again by the
   periodic pass once the curve is idle and its view settled (`ChartFeed.reread`:
   the stretch leaves the detail pieces, the detail is read from the wanted view);
+  for a held LIVE chart both go through the LIVE reads (`_reissue`: the wanted
+  view clipped to the live edge, un-owned under the tail; never the parked owned
+  window), within the same limits (one detail read per curve in flight, one retry
+  read per feed, the map job's);
   a hole such a successful re-read leaves is a gap the map does not split and is
   accepted until the map changes there. A complete chart's map is asked again
   every 10 s (data a hub receives late). The MAP JOB rides the ReadService: one at
@@ -5543,7 +5558,11 @@ Added 2026-12-16 (§22.5, the per-chart completeness indicator):
   chart with such curves reads "✓ Stored data complete", and the status bar ("✓
   All chart curves loaded" / "✓ Stored chart curves loaded · N not checked") counts
   them; waterfalls and spectra are not checked. While playing the badge's strip
-  stays (the plot does not jump at play / pause); LIVE gives it back. The plot
+  stays (the plot does not jump at play / pause); LIVE gives it back — when a held
+  chart's X goes back on autorange ('A', a navigation, going live) its badge hides
+  at once (`on_view_moved`) and the strip is given back, and a strip a play kept
+  is given back when it runs into the live edge; a held LIVE chart paused keeps its
+  badge (it is checked PARKED from then on), so the plot does not jump. The plot
   export (`view_spec=False`) gets the chart's retries and then FAILS, naming each
   curve and span, when a window read could not serve a span
   (`ChartFeed.failed_reads`, `OffscreenPlotRender.missing`) or the private
@@ -5836,7 +5855,9 @@ hole rule: the hub's coverage says where data exists, not how dense it is; a ste
 in the drawing wider than the store's own split threshold inside a covered stretch
 cannot be a recording gap, a narrower one cannot be told from the cadence and is
 left to the read bookkeeping. Why "now" of the last gesture: a parked chart at the
-live edge would otherwise be "loading" forever. Why a silent hub is INCOMPLETE even
+live edge would otherwise be "loading" forever — and a held LIVE chart's "now" is
+the live edge its gesture's reads stopped at for the same reason: the tail appends
+after it. Why a silent hub is INCOMPLETE even
 for this PC's own data: a pruned or reinstalled local store would otherwise show ✓
 over a month only the hub holds; an acquisition PC's charts say so during a hub
 outage and turn complete by themselves when it answers. Why the job is bounded:
@@ -5861,6 +5882,30 @@ are each read once and accepted. tests/test_chart_completeness.py pins the map
 job on a hung and a slow hub with the real ReadService and HubReadTier (one ask at
 a time, a local read never waits, one deadline per backoff; short jobs, every
 chart completes) and the states.
+
+Held LIVE charts (2026-12-17, user report on 1.4.3): the check ran only PARKED, so
+a LIVE chart the user zoomed out or panned — whose view ChartFeed re-queries from
+the store and the hub and draws under the live tail, trim_live keeping one view
+width left of it — showed the hatched loading bands but never "Loading NN %" or
+"✓ Complete". It is checked now as a parked one (I-16 above): its curves are the
+stored ones its gesture re-queried, its "now" the live edge at the gesture, its
+re-reads and retry the LIVE reads; a chart following the live edge shows nothing,
+as before, and PARKED and PLAYING are unchanged. The LIVE wanted view became the
+view on screen (it was the view clipped to the live edge, which never matched the
+X range of a view reaching past now, so the check's "view settled" test never
+held and a missing stretch would never have been read again). The rig
+(tests/test_chart_hub_flicker.py) pins it LIVE: zoomed out across the live edge
+over the hub's history, Loading then Complete with the hub's data drawn, late hub
+data inside the view read through the LIVE detail, the tail appending and the hub
+receiving data after the gesture never taking it off Complete (asked at every
+check), 'A' hiding it and giving the strip back; zoomed into the past with the hub
+down, Incomplete, and the click reading the view again as a LIVE detail (no
+parked margins, un-owned) to Complete. Its independent detector counts the last
+hub sample checked in the step that ends at it (a LIVE detail reads exactly the
+view, so the next drawn point past it may be the tail, an hour on).
+tests/test_chart_completeness.py runs it on the real MainWindow (the local store,
+a rubber-band zoom out, the engine's tail, 'A', a read failing its retries and the
+click) and pins both sides with fakes.
 
 The merge gate's second round (2026-12-16) narrowed the export's stop rule. As
 first built it stopped for every source no local tier holds whose hub coverage

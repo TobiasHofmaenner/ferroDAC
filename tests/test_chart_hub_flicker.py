@@ -1346,7 +1346,7 @@ def _completeness(r, every=30):
             chk = cc.state(p)
             if chk is None or chk.state != COMPLETE:
                 continue
-            for k in r.feed.owned_keys(p):
+            for k in r.feed.checked_keys(p):         # PARKED: the owned curves
                 bad = []
                 if any(isinstance(key, tuple) and key[0] in ("chart-win", "chart-zoom")
                        and key[1:] == (id(p), k) for key in r.reads._pending):
@@ -1430,6 +1430,12 @@ def _complete_problems(r, panel, key) -> list:
     pts = np.sort(pts)
     steps = np.diff(pts)
     j = np.clip(np.searchsorted(pts, th, side="right") - 1, 0, steps.size - 1)
+    # the last hub sample checked belongs to the step that ENDS at it, not to the
+    # one from it to the next drawn point past the checked stretch: a LIVE detail
+    # reads exactly the view (nothing past its right edge) and the hub's data may
+    # end before the live tail — that next point is the tail, an hour on
+    j[th == th[-1]] = max(0, min(steps.size - 1,
+                                 int(np.searchsorted(pts, th[-1], side="left")) - 1))
     st = steps[j]
     nb = np.maximum(steps[np.clip(j - 1, 0, steps.size - 1)],
                     steps[np.clip(j + 1, 0, steps.size - 1)])
@@ -1489,13 +1495,16 @@ def _until(r, cond, frames):
     return cond()
 
 
-def _drawn_vs_hub(r, panel, key) -> list:
+def _drawn_vs_hub(r, panel, key, view_only=False) -> list:
     """What the chart draws of `key` in its view, against the hub's full-resolution
     data read through the same envelope: every drawn value is a hub sample's value
     from its own bucket (no invented point), every hub sample lies inside the drawn
     min/max envelope of the buckets round it (no lost peak or stretch: within the
     pixel-budget decimation), and the drawing reaches both edges of the view the hub
-    covers. Returns the problems found ([] = the drawing IS the hub's data)."""
+    covers. `view_only`: hub samples outside the view are not compared (a LIVE
+    detail reads exactly the view, no margin past its edges: the line past them
+    runs to whatever is drawn there, the live tail). Returns the problems found ([] =
+    the drawing IS the hub's data)."""
     lo, hi = panel.x_view()
     a, b = max(lo, HUB_T0), min(hi, HUB_T1, r.feed.asked_until(panel))
     if not b > a:
@@ -1538,6 +1547,8 @@ def _drawn_vs_hub(r, panel, key) -> list:
             break
     # every hub sample in the view lies inside the envelope of the buckets round it
     inside = (t >= ux[max(0, j0 - 1)]) & (t <= ux[min(ux.size - 1, j1)])
+    if view_only:
+        inside &= (t >= a) & (t <= b)
     ts, vs = t[inside], v[inside]
     i = np.clip(np.searchsorted(ux, ts), 1, ux.size - 1)
     lo_env = np.minimum.reduce([umin[np.clip(i + d, 0, ux.size - 1)] for d in (-2, -1, 0, 1)])
@@ -1825,4 +1836,164 @@ def test_the_status_bar_retry_reads_every_incomplete_chart_again(rig, qapp):
         [cc.state(p) for p in r.panels])
     assert bar.text() == "✓ All chart curves loaded" and second.completeness_text() == \
         "✓ Complete"
+    assert not r.false_complete, r.false_complete[:4]
+
+
+def _go_live(r, clock):
+    """The rig LIVE, as the app goes live (TimeContext.follow_now →
+    MainWindow._replay_reset): a 10 min sliding window ending at the clock
+    `clock[0]`, which the test moves (the hub holds data until an hour before)."""
+    r.tc.grow = False
+    r.tc.width = 600.0
+    r.tc._now = lambda: clock[0]
+    r.tc.follow_now()
+    r.app._replay_reset()
+    r.event("go live")
+
+
+def _live_tail(r, clock, frames, each=None):
+    """LIVE for `frames` frames: the clock moves with the frames, the tail appends
+    one sample of each curve a frame (the engine's feed reaches the panel), and the
+    app's 500 ms live tick moves the head and trims (MainWindow._tc_live_tick:
+    TimeContext.tick_live, ChartFeed.trim_live). `each()` runs after every frame."""
+    from ferrodac.core.reading import Reading
+    for i in range(frames):
+        clock[0] += FRAME_MS / 1000.0
+        t = clock[0]
+        r.panel.feed([Reading(*k.split("/"), t, float(_signal(k, np.float64(t))))
+                      for k in KEYS])
+        if i % 30 == 0:
+            r.tc.tick_live()
+            r.feed.trim_live(r.tc.window[0])
+        r.frame()
+        if each is not None:
+            each()
+
+
+@pytest.mark.ui
+def test_a_live_chart_zoomed_out_into_the_hub_s_history_says_loading_then_complete(
+        rig, monkeypatch):
+    """The user's report (1.4.3, 2026-12-17): LIVE, a chart zoomed out (its X held)
+    re-queries the hub's history for its view and draws it under the live tail
+    (I-13 (2)), but said nothing — no "Loading NN %", no "✓ Complete" — because the
+    check ran only PARKED. Now the held chart is checked as a parked one: Loading,
+    then Complete with the hub's data drawn (never Complete while it was not:
+    `_complete_problems` at every frame); the tail keeps appending, the hub
+    receiving data past the gesture (its map asked at every check) is new data —
+    it stays Complete; 'A' puts X back on autorange: no badge, the strip given back,
+    no status-bar summary."""
+    from ferrodac.ui import chartcomplete
+    from ferrodac.ui.chartcomplete import COMPLETE, LOADING
+    monkeypatch.setattr(chartcomplete, "_RECHECK_S", 0.0)   # ask the map every check
+    r = rig()
+    r.hub._cov_ttl = 0.0
+    cc = _completeness(r)
+    clock = [NOW]
+    r.frame(5)
+    _go_live(r, clock)
+    _live_tail(r, clock, 60)
+    vb = r.panel._pi.vb
+    h_live = vb.sceneBoundingRect().height()
+    assert cc.state(r.panel) is None and cc.summary() is None   # following
+    r.rubber_band(NOW - 4 * HOUR, NOW + 0.1 * HOUR)  # zoomed out across the edge
+    assert r.panel.held_x_range() is not None
+    seen: list = []
+
+    def note():
+        chk = cc.state(r.panel)
+        seen.append(None if chk is None else chk.state)
+    _live_tail(r, clock, 1, note)
+    assert _until(r, lambda: (note() or True) and seen[-1] == COMPLETE, 600), seen[-1:]
+    assert LOADING in seen and None not in seen[1:], sorted(set(map(str, seen)))
+    assert r.panel.completeness_text() == "✓ Complete"
+    assert cc.summary() == (COMPLETE, 100, 0, 0)
+    assert r.panel._query_owned == set()             # drawn under the tail
+    until = r.feed.asked_until(r.panel)
+    assert NOW <= until <= clock[0]                  # the live edge at the gesture
+    problems = [x for k in KEYS for x in _drawn_vs_hub(r, r.panel, k)]
+    assert not problems, "\n".join(problems)
+    # the hub receives late data inside the view, before the gesture's edge (a
+    # bench catching up): Loading, read through the LIVE detail, Complete again
+    t = np.arange(HUB_T1 + 1.0, until)
+    for k in KEYS:
+        r.stub.store.append(k, t, _signal(k, t), epoch="e0")
+        r.stub.store.finalize_rollups(k)
+    r.__dict__.pop("_hub_raw", None)
+    f_up = r.frames.n
+    seen.clear()
+    assert _until(r, lambda: (note() or True) and LOADING in seen
+                  and seen[-1] == COMPLETE, 600), sorted(set(map(str, seen)))
+    r.false_complete = [x for x in r.false_complete if not f_up < x[0] <= f_up + 40]
+    assert len(r.panel.drawn_x(KEYS[0], HUB_T1 + 60.0, until - 60.0)) > 50
+    assert r.panel._query_owned == set() and r.tc.following
+    # the tail moves on and the hub receives what it appends after the gesture: new
+    # data, never missing — it stays Complete at every frame
+    t = np.arange(until + 1.0, clock[0] + 30.0)
+    for k in KEYS:
+        r.stub.store.append(k, t, _signal(k, t), epoch="e0")
+        r.stub.store.finalize_rollups(k)
+    r.__dict__.pop("_hub_raw", None)
+    states: list = []
+    _live_tail(r, clock, 600, lambda: states.append(cc.state(r.panel).state))
+    assert set(states) == {COMPLETE}, sorted(set(states))
+    assert r.feed.asked_until(r.panel) == until
+    assert r.panel.held_x_range() is not None        # the view stays where it is
+    assert len(r.panel.drawn_x(KEYS[0], NOW - 4 * HOUR, HUB_T1)) > 400
+    r.dump("live_zoom_complete")
+    assert not r.false_complete, r.false_complete[:4]
+    # 'A': X follows the live edge again — no badge, the strip given back
+    r.panel._pi.autoBtn.clicked.emit(None)
+    _live_tail(r, clock, 3)
+    assert r.panel.held_x_range() is None
+    assert cc.state(r.panel) is None and r.panel.completeness() is None
+    assert cc.summary() is None
+    assert vb.sceneBoundingRect().height() == h_live
+    _live_tail(r, clock, 60)                         # and it stays so on the ticks
+    assert cc.state(r.panel) is None and r.panel.completeness() is None
+
+
+@pytest.mark.ui
+def test_a_live_zoom_the_hub_fails_ends_incomplete_and_the_click_reads_it_live(rig):
+    """LIVE, a chart zoomed into the hub's history while the hub does not answer:
+    once its retries ran out (I-14) it says "⚠ Incomplete — retry", as does the
+    summary — not Loading forever, not Complete. The hub comes back: nothing reads
+    by itself; the click reads the view again through the LIVE reads (the detail,
+    un-owned under the tail, the view clipped to the live edge — never the parked
+    window) and the chart ends Complete, drawing the hub's data."""
+    from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE
+    r = rig()
+    cc = _completeness(r)
+    clock = [NOW]
+    r.frame(5)
+    _go_live(r, clock)
+    _live_tail(r, clock, 30)
+    r.stub.down = True
+    lo, hi = W0, W0 + 2 * HOUR                       # the past only: X held
+    r.rubber_band(lo, hi)
+    assert _until(r, lambda: cc.state(r.panel) is not None
+                  and cc.state(r.panel).state == INCOMPLETE, 600), cc.state(r.panel)
+    _live_tail(r, clock, 60)
+    assert cc.state(r.panel).state == INCOMPLETE     # it stays incomplete
+    assert r.panel.completeness_text() == "⚠ Incomplete — retry"
+    assert cc.summary()[0] == INCOMPLETE and cc.summary()[2] == 1
+    assert "did not answer" in r.panel._done_btn.toolTip()
+    r.stub.down = False
+    _live_tail(r, clock, 60)                         # nothing reads by itself...
+    assert cc.state(r.panel).state == INCOMPLETE
+    n0 = len(r.reads.log)
+    r.panel._done_btn.click()                        # ...the user clicks the badge
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 400), (
+        f"after the hub came back and a retry click: {cc.state(r.panel)}")
+    reads = [(what, key) for _f, what, key, _lat in r.reads.log[n0:]
+             if what[0] == "query"]
+    assert reads, "the click read nothing"
+    for what, key in reads:                          # the LIVE detail: the view
+        assert key[0] == "chart-zoom", key           #   itself (no parked margins)
+        assert what[2:4] == (lo, hi), what
+    assert r.panel._query_owned == set()             # un-owned, under the tail
+    assert r.tc.following
+    r.dump("live_zoom_incomplete_retry")
+    assert cc.summary() == (COMPLETE, 100, 0, 0)
+    problems = [x for k in KEYS for x in _drawn_vs_hub(r, r.panel, k, view_only=True)]
+    assert not problems, "\n".join(problems)
     assert not r.false_complete, r.false_complete[:4]
