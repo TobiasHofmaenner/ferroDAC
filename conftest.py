@@ -34,11 +34,22 @@ incl. Windows) never run it whatever its own marks say.
 
 Temp dirs: for the session, tempfile's default directory is under pytest's basetemp,
 so the ad-hoc tempfile.mkdtemp() dirs tests make are pruned with it (pytest keeps the
-3 most recent runs); the XDG config dir made at import is removed at unconfigure.
+3 most recent runs); the XDG config dir and the session tmp dir made at import are
+removed at unconfigure.
 
 Strict skips: with FERRODAC_STRICT_SKIPS=1 (set in CI) a test or module skipped
 because pytest.importorskip could not import a locked dependency fails the session —
 in a `uv sync`-ed environment that is a broken install, not an optional feature.
+Under pytest-xdist the skips reach the controller as reports and fail it the same.
+
+Parallel runs (pytest-xdist, `-n`): every worker is its own process and imports this
+file itself, so each has its own XDG config dir, HOME, settings INI, basetemp and
+QApplication. `-n` without `--dist` schedules with worksteal. What one test leaves
+behind in its process meets the next test on that worker, in an order that changes
+from run to run: a test that changes garbage collection (on/off, or the GUI-thread
+collector) fails at its own teardown and the state is put back. worksteal ignores
+`xdist_group` marks (pytest_cmdline_main below). Memory, not only cores, limits the
+worker count: about 0.5 GiB per worker for the full suite.
 """
 
 import gc
@@ -70,7 +81,8 @@ os.environ["XDG_CONFIG_HOME"] = _XDG_DIR
 # POSIX and USERPROFILE on Windows, and the code under test writes below it (the
 # spectral-library cache ~/Documents/ferroDAC/library is created when
 # ferrodac.analysis.library is imported; the extensions root and the Documents
-# fallbacks resolve there). Set before any ferrodac import.
+# fallbacks resolve there). Set before any ferrodac import. Removed in
+# pytest_unconfigure.
 _SESSION_TMP = tempfile.mkdtemp(prefix="ferrodac-test-")
 _HOME = os.path.join(_SESSION_TMP, "home")
 os.makedirs(_HOME)
@@ -337,6 +349,32 @@ def make_window(qapp, tmp_path):
 
 
 @pytest.fixture(autouse=True)
+def _gc_state_unchanged():
+    """A test leaves automatic garbage collection on or off as it found it.
+
+    Once the qapp fixture has run, _automatic_gc_stays_off checks the stricter
+    rule (collection off, the session's GUI-thread collector running): this one
+    covers the runs and tests before that. A test that switched collection back
+    on after the qapp fixture let it free QObjects on worker threads and crash a
+    LATER test with a segfault (2026-12-16); under pytest-xdist the crash moved to
+    whichever test that worker ran next. A change fails here, at the test that
+    made it, and the state is put back for the next test."""
+    enabled = gc.isenabled()
+    yield
+    if _gui_thread_gc:
+        return                                  # _automatic_gc_stays_off rules
+    if gc.isenabled() != enabled:
+        if enabled:
+            gc.enable()
+        else:
+            gc.disable()
+        pytest.fail("the test changed process-wide garbage collection: automatic "
+                    "garbage collection was "
+                    + ("switched off" if enabled else "switched back on")
+                    + " — restore the previous state", pytrace=False)
+
+
+@pytest.fixture(autouse=True)
 def _dispose_leftover_windows():
     """Safety net: a MainWindow or TimelineWindow top-level created during the test
     and still alive after it (built without make_window, or opened by the app) is
@@ -373,6 +411,31 @@ def pytest_collection_modifyitems(items):
             item.add_marker(pytest.mark.ui)
 
 
+# -- parallel runs (pytest-xdist) ---------------------------------------------------
+@pytest.hookimpl(wrapper=True)
+def pytest_cmdline_main(config):
+    """`-n N` without `--dist` schedules with `worksteal`, not xdist's `load`.
+
+    `load` hands each worker runs of consecutive tests, and a run it has handed out
+    stays with that worker: the QtWebEngine doc tests (~2 min in all) landed on one
+    worker and held the whole -n 14 run at 128 s while the other 13 sat idle from
+    52 s on. `worksteal` lets an idle worker take half of a busy one's queue: 69 s.
+    An explicit --dist (load, loadfile, ...) is left alone. A wrapper, so this runs
+    before xdist's own hook turns an unset --dist into `load` (a tryfirst hook in a
+    plugin registered before xdist, `-p conftest`, would run after it).
+
+    worksteal ignores `@pytest.mark.xdist_group` (only `--dist loadgroup` honours it,
+    and loadgroup is built on `load`), so the mark cannot keep tests together or off
+    other workers here; test_harness fails a test file that uses it. A test that must
+    not run beside others gets its own marker, deselected from the parallel run and
+    run in a second, serial pass."""
+    opt = config.option
+    if getattr(opt, "numprocesses", None) and getattr(opt, "dist", "no") == "no" \
+            and not getattr(opt, "distload", False):
+        opt.dist = "worksteal"
+    return (yield)
+
+
 # -- temp dirs ---------------------------------------------------------------------
 @pytest.fixture(scope="session", autouse=True)
 def _tempfile_under_basetemp(tmp_path_factory):
@@ -390,8 +453,13 @@ def _tempfile_under_basetemp(tmp_path_factory):
 
 
 def pytest_unconfigure(config):
-    """Remove the session's XDG config dir (made at import, above)."""
+    """Remove the dirs this process made at import (above): the XDG config dir and
+    the session tmp dir (HOME, the settings INI). Every pytest process makes its own,
+    and under -n that is the controller and every worker: left behind, each run added
+    one pair per process to the system temp dir. Session fixtures (the qapp sweep)
+    have ended by now; ignore_errors covers a file Windows still holds open."""
     shutil.rmtree(_XDG_DIR, ignore_errors=True)
+    shutil.rmtree(_SESSION_TMP, ignore_errors=True)
 
 
 # -- FERRODAC_STRICT_SKIPS: a skipped locked import fails the session -------------

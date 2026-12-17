@@ -154,10 +154,27 @@ ferrodac/
 
 ```bash
 uv sync --group dev           # the same locked env CI uses
-make test                     # everything (offscreen Qt)
+make test                     # everything (offscreen Qt), in parallel
 make test-core                # fast gate: Qt-free data plane + in-process gRPC e2e
 make test-ui                  # PySide6 smoke tests only
+make test PAR=                # the same, serially (one process)
 ```
+
+The suite runs in parallel with pytest-xdist (`pytest -n auto`: one worker
+process per physical core; CI uses `-n logical`). Each worker has its own
+QApplication, settings file and HOME, and conftest.py schedules a `-n` run with
+`worksteal`, so an idle worker takes over queued tests from a busy one. On a
+14-core dev box the whole suite takes about 70 s instead of 9-12 min. A test may
+not leave process-wide state changed for the tests after it on the same worker:
+switching garbage collection on or off fails at its own teardown. Coverage of a
+parallel run comes from pytest-cov: `pytest -n auto --cov`.
+
+Each worker needs about 0.5 GiB of RAM for the full suite (its own QApplication
+and QtWebEngine helper processes). When several suites run on one machine at the
+same time, give each fewer workers (`make test PAR="-n 8"`); an oversubscribed
+box also turns the tests' timing budgets into failures. `@pytest.mark.xdist_group`
+has no effect under the worksteal scheduling: a test that must not run beside
+others needs its own marker and a second, serial pass.
 
 - **data plane** (`tests/test_dataplane.py`) — the Qt-free store / resolver /
   replay / sync / dataflow-graph self-tests, wrapped as real pass/fail.

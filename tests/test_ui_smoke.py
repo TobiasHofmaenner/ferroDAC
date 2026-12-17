@@ -1039,7 +1039,7 @@ def test_open_doc_external_uses_configured_command(qapp, monkeypatch, make_windo
 
 
 @pytest.mark.ui
-def test_gui_thread_gc(qapp):
+def test_gui_thread_gc(qapp, monkeypatch):
     """The segfault fix: automatic GC is disabled (so it never runs on a worker
     thread and frees a QObject-with-timer cross-thread), and collection is drained
     from a GUI-thread timer instead."""
