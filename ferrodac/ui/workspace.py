@@ -29,6 +29,7 @@ manual routes are not affected.
 from __future__ import annotations
 
 import contextlib
+import copy
 import logging
 import threading
 import time
@@ -54,6 +55,7 @@ from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
 from ..vision.detector import CONFIG_FIELDS
 from ._common import project_colors, set_project_colors
+from .arrangement import programmatic
 from .widget import register_widget
 from .panels import (PANEL_TYPES, ExportConfigDialog, LiveDrawGovernor, Panel,
                      PanelConfigDialog)
@@ -270,10 +272,15 @@ class WorkspaceArea(QMainWindow):
         self._edit = False              # start locked (presentation) mode
         self.on_configure: Any = None   # set by the Dashboard: fn(panel)
 
+    def panel_docks(self) -> dict:
+        """{panel id: dock} of the panels homed in this area."""
+        return {p.panel_id: d for p, d in self._docks.items()}
+
     def add_panel(self, panel: Panel, title: str) -> PanelDock:
         dock = PanelDock(title, panel, self)
         dock.setObjectName(f"panel::{panel.panel_id}")   # for saveState/restoreState
-        self.addDockWidget(Qt.TopDockWidgetArea, dock)
+        with programmatic():                     # never an arrangement gesture
+            self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, dock)
         self._docks[panel] = dock
         gear = _GearButton(panel, self)
         gear.setVisible(self._edit)
@@ -287,11 +294,12 @@ class WorkspaceArea(QMainWindow):
         if dock is not None:
             # removeDockWidget FIRST: setParent(None)+deleteLater alone leaves the
             # dock in this QMainWindow's dock accounting (deleteLater is async), so
-            # saveState() keeps serializing it as a GHOST. Those ghosts pollute the
-            # blob and, on restore, prevent Qt from rebuilding the splitter tree —
-            # real docks (e.g. the camera) anchored next to a ghost fall back to a
-            # default position. Removing it keeps saveState() in sync with _panels.
-            self.removeDockWidget(dock)
+            # saveState() keeps serializing it as a live dock. Even so Qt keeps a
+            # PLACEHOLDER for it (flagged visible) in every later saveState() — a
+            # blob names every panel ever removed from its area; the arrangement
+            # tree prunes them (core.arrangement.fit, DESIGN §8.5.3).
+            with programmatic():
+                self.removeDockWidget(dock)
             dock.setParent(None)
             dock.deleteLater()
 
@@ -305,13 +313,15 @@ class WorkspaceArea(QMainWindow):
             gear.deleteLater()
         dock = self._docks.pop(panel, None)
         if dock is not None:
-            self.removeDockWidget(dock)          # keep saveState in sync (see remove_panel)
+            with programmatic():
+                self.removeDockWidget(dock)      # keep saveState in sync (see remove_panel)
             dock.setParent(None)
         return dock
 
     def adopt_dock(self, dock: PanelDock, panel: Panel) -> None:
         """Home a dock detached from another area here."""
-        self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, dock)
+        with programmatic():
+            self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, dock)
         self._docks[panel] = dock
         gear = _GearButton(panel, self)
         gear.setVisible(self._edit)
@@ -336,8 +346,9 @@ class WorkspaceArea(QMainWindow):
     def restoreState(self, state, version: int | None = 0) -> bool:  # noqa: N802
         """QMainWindow.restoreState, then any panel the state brought back as a
         floating window is docked again (redock_floating), content intact."""
-        ok = super().restoreState(state, version or 0)
-        note_redocked(redock_floating(self), "on restore")
+        with programmatic():
+            ok = super().restoreState(state, version or 0)
+            note_redocked(redock_floating(self), "on restore")
         return ok
 
     def _apply(self, dock: PanelDock) -> None:
@@ -406,6 +417,11 @@ class GroupPanel(Panel):
 # Built-in plot-export render settings (px + dpi). A project default and per-panel
 # overrides layer on top of this; height 0 = preserve the panel's on-screen aspect.
 EXPORT_DEFAULT = {"width": 1600, "height": 0, "dpi": 96}
+# the keys of a layout dict this build reads, or drops on purpose (the legacy
+# "cursors", read into processors, and "markers", the tags layouts embedded before
+# 0.47, lifted into tags.json once); any other (a later version's) is kept
+_LAYOUT_KEYS = frozenset({"panels", "detectors", "processors", "routes", "default_sink",
+                          "export_default", "cursors", "markers"})
 
 
 class Dashboard(QObject):
@@ -501,6 +517,14 @@ class Dashboard(QObject):
         # key "proc/<pid>#<sink>") and hands a route on one to the host.
         self.on_procedure_route = None           # (pid, sink, source_key | None) -> None
         self.on_layout_imported = None           # () -> None, after every import_layout
+        # (why) -> None: a panel was added, removed or moved into or out of a group
+        # ("") or a layout was imported ("import"): the app's arrangement engine
+        # fits its intended arrangement to the panels (ui/arrangement.py)
+        self.on_panels_changed = None
+        self._importing = 0                      # >0 = inside import_layout
+        # each group box's saved inner arrangement (its state["dock"] blob), held by
+        # the import and applied once the outer arrangement has its size (bug a)
+        self._pending_group_states: list = []
         # layout entries the last import_layout could NOT bring to life (an unknown
         # kind from a newer build / a missing plugin, or one that raised): kept
         # verbatim and re-exported so the next autosave doesn't drop them, plus one
@@ -508,6 +532,11 @@ class Dashboard(QObject):
         self._foreign_panels: list = []
         self._foreign_processors: list = []
         self._foreign_detectors: list = []
+        # keys of the layout and of a known panel's state this build does not know
+        # (a later version's): kept and re-exported, so this version never strips
+        # them (DESIGN §8.4, §8.5.2)
+        self._foreign_layout: dict = {}
+        self._foreign_state: dict = {}           # panel id -> {key: value}
         self._restore_problems: list = []
         self._remote_names: dict = {}            # uuid -> name (hub-viewer devices)
         self._remote_sinks: dict = {}            # uuid -> [app Sink] (for the control dialog)
@@ -730,6 +759,7 @@ class Dashboard(QObject):
         dock = area.add_panel(panel, panel.title)
         dock.closed.connect(lambda _p, pid=pid: self.remove_panel(pid))
         self._emit_ports()
+        self._panels_changed()
         return pid
 
     def move_panel(self, pid: str, group: "str | None") -> bool:
@@ -753,7 +783,16 @@ class Dashboard(QObject):
             self._group_of[pid] = group
         else:
             self._group_of.pop(pid, None)
+        self._panels_changed()
         return True
+
+    def _panels_changed(self, why: str = "") -> None:
+        """Tell the arrangement engine (on_panels_changed) that the panels changed;
+        inside an import only once, at its end."""
+        if self._importing and why != "import":
+            return
+        if self.on_panels_changed is not None:
+            self.on_panels_changed(why)
 
     def group_of(self, pid: str):
         """The id of the group box a panel is in, or None."""
@@ -860,6 +899,7 @@ class Dashboard(QObject):
         panel = self._panels.get(pid)
         if panel is None:
             return
+        self._foreign_state.pop(pid, None)
         if isinstance(panel, GroupPanel):        # its children survive at the top level
             for child in [c for c, g in self._group_of.items() if g == pid]:
                 self.move_panel(child, None)
@@ -884,6 +924,7 @@ class Dashboard(QObject):
                 self.default_sink_id = charts[0] if charts else None
         area.remove_panel(panel)
         self._emit_ports()
+        self._panels_changed()
 
     def offscreen_copy(self, panel, procs: dict):
         """A detached copy of a display panel for an off-screen render (the recording
@@ -1153,6 +1194,9 @@ class Dashboard(QObject):
             if pid in self._group_of:
                 entry["group"] = self._group_of[pid]
             st = panel.state() if hasattr(panel, "state") else {}
+            extra = self._foreign_state.get(pid)
+            if extra:                                  # a later version's keys, kept
+                st = {**extra, **(st or {})}
             if st:
                 entry["state"] = st
             if getattr(panel, "export_spec", None):    # per-panel render override
@@ -1182,6 +1226,8 @@ class Dashboard(QObject):
                "routes": routes, "default_sink": self.default_sink_id}
         if self.export_default:
             out["export_default"] = self.export_default
+        for k, v in self._foreign_layout.items():      # a later version's keys, kept
+            out.setdefault(k, copy.deepcopy(v))
         return out
 
     def export_spec_for(self, panel) -> dict:
@@ -1210,12 +1256,51 @@ class Dashboard(QObject):
             self._rebuild_device_ports()
 
     def import_layout(self, data: dict) -> None:
-        with self.freeze_ports():              # one notification for the whole import
-            self._import_layout_inner(data)
-            if self.on_layout_imported is not None:
-                # the procedure host re-applies its bindings over whatever the
-                # layout said (DESIGN §18.4: instances belong to the project)
-                self.on_layout_imported()
+        self._importing += 1
+        try:
+            with self.freeze_ports():          # one notification for the whole import
+                self._import_layout_inner(data)
+                if self.on_layout_imported is not None:
+                    # the procedure host re-applies its bindings over whatever the
+                    # layout said (DESIGN §18.4: instances belong to the project)
+                    self.on_layout_imported()
+        finally:
+            self._importing -= 1
+        if self._pending_group_states:
+            # by default each group's blob is applied on the next turn, once the
+            # caller has arranged the outer area: a group's area is 100x30 and
+            # hidden during the import, and a blob applied there comes back with an
+            # even split (bug a, DESIGN §8.5.7). The app takes them first, at once
+            # (take_pending_group_states), so this finds nothing.
+            QTimer.singleShot(0, self, self._apply_pending_group_states)
+        self._panels_changed("import")
+
+    def take_pending_group_states(self) -> list:
+        """The group boxes' saved inner arrangements the last import held back,
+        [(group panel, state)], and forget them (the default deferral then finds
+        nothing): the app applies the arrangement itself, synchronously."""
+        held, self._pending_group_states = self._pending_group_states, []
+        return held
+
+    def apply_group_states(self, held: list) -> list:
+        """Restore each group's inner blob [(group panel, state)] — the 1.4.2 way,
+        once the outer arrangement has its final size. Returns a restore problem
+        for each group that did not restore (each also logged); the caller reports
+        them with the import's (restore_problems() was read before this runs)."""
+        problems = []
+        for panel, st in held:
+            if self._panels.get(panel.panel_id) is not panel:
+                continue                         # cleared or replaced since
+            try:
+                panel.set_state(st)
+            except Exception as exc:                     # noqa: BLE001 — per entry
+                log.warning("group %r arrangement not restored", panel.panel_id,
+                            exc_info=True)
+                problems.append(f"group {panel.panel_id!r}: arrangement not restored: {exc}")
+        return problems
+
+    def _apply_pending_group_states(self) -> None:
+        self.apply_group_states(self.take_pending_group_states())   # (logged)
 
     def _import_layout_inner(self, data: dict) -> None:
         """Rebuild the dashboard from a layout. Each entry is restored on its own: an
@@ -1233,6 +1318,9 @@ class Dashboard(QObject):
         self._foreign_panels = []
         self._foreign_processors = []
         self._foreign_detectors = []
+        self._foreign_layout = {k: copy.deepcopy(v) for k, v in data.items()
+                                if k not in _LAYOUT_KEYS}
+        self._foreign_state = {}
         self._restore_problems = []
         problem = self._restore_problems.append
         entries = data.get("panels", [])
@@ -1264,6 +1352,7 @@ class Dashboard(QObject):
                         deferred_groups.append((panel, p["state"]))
                     else:
                         panel.set_state(p["state"])
+                    self._keep_foreign_state(pid, panel, p["state"])
                 if panel is not None and p.get("export_spec"):
                     panel.export_spec = p["export_spec"]
             except Exception as exc:                     # noqa: BLE001 — per entry
@@ -1272,13 +1361,7 @@ class Dashboard(QObject):
                 if pid not in self._panels:
                     self._foreign_panels.append(p)
                 problem(f"panel {pid!r} ({kind}) could not be restored: {exc}")
-        for panel, st in deferred_groups:
-            try:
-                panel.set_state(st)
-            except Exception as exc:                     # noqa: BLE001 — per entry
-                log.warning("group %r arrangement not restored", panel.panel_id,
-                            exc_info=True)
-                problem(f"group {panel.panel_id!r}: arrangement not restored: {exc}")
+        self._pending_group_states = deferred_groups     # applied after the import
         if data.get("default_sink"):
             self.default_sink_id = data["default_sink"]
         for d in data.get("detectors", []):
@@ -1340,6 +1423,25 @@ class Dashboard(QObject):
                                 exc_info=True)
                     problem(f"route {src} -> {sink} could not be applied: {exc}")
         self._emit_ports()
+
+    def _keep_foreign_state(self, pid: str, panel, saved) -> None:
+        """Keep the keys of a panel's saved ``state`` that its ``state()`` does not
+        give back (a later version's), so export_layout writes them again. A group's
+        inner blob ("dock") is its own; its other keys are kept."""
+        if not isinstance(saved, dict):
+            return
+        if isinstance(panel, GroupPanel):
+            known = {"dock"}
+        else:
+            try:
+                known = set(panel.state() or {})
+            except Exception:                            # noqa: BLE001 — per entry
+                log.warning("panel %r: its state could not be read back", pid,
+                            exc_info=True)
+                return
+        extra = {k: copy.deepcopy(v) for k, v in saved.items() if k not in known}
+        if extra:
+            self._foreign_state[pid] = extra
 
     def restore_problems(self) -> list:
         """What the last import_layout could not restore, one human-readable line per
@@ -2298,8 +2400,9 @@ class Dashboard(QObject):
         short. Returns the titles of the panels it docked; the caller logs them."""
         if not mouse_is_up():
             return []
-        fixed = redock_floating(self.area)
-        for p in list(self._panels.values()):
-            if isinstance(p, GroupPanel):
-                fixed += redock_floating(p.area)
+        with programmatic():                     # never an arrangement gesture
+            fixed = redock_floating(self.area)
+            for p in list(self._panels.values()):
+                if isinstance(p, GroupPanel):
+                    fixed += redock_floating(p.area)
         return fixed

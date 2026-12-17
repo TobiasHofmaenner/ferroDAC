@@ -357,6 +357,12 @@ class ProjectSyncService(QObject):
         its colleagues had published by then (the channel colours wait for it)."""
         return pid in self._ok_at
 
+    def running(self, pid: str) -> bool:
+        """A sync of ``pid`` is running on its git worker now (not one waiting for
+        a slot): it may be between a merge's write and its commit, so a layout
+        write waits for it (DESIGN §8.5.4). ``changed(pid)`` follows its end."""
+        return pid in self._inflight
+
     # -- git -------------------------------------------------------------------
     def set_git(self, probe) -> None:
         """The startup probe's answer (core.gitbin.GitProbe). While git does not

@@ -148,6 +148,11 @@ def test_a_saved_floating_dock_is_docked_again_on_load(qapp, make_window, tmp_pa
     qapp.processEvents()
     path = str(tmp_path / "legacy.json")
     w1._write_session(path)
+    with open(path, encoding="utf-8") as fh:         # an older build wrote no
+        legacy = json.load(fh)                       # arrangement key (1.4.3)
+    legacy.pop("arrangement", None)
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(legacy, fh)
     saved = {(p["id"], p["kind"], p["title"], p.get("group"))
              for p in dash.export_layout()["panels"]}
 
