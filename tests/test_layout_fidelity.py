@@ -11,7 +11,7 @@ colleagues keeps this bench's window; neither a first open nor device activity
 rewrites an unedited layout (PR 14b, DESIGN §8.5.4-§8.5.7). Bars, readouts and a
 chart's legend keep their channels' order through the file (``panel_order``), a
 chart's Y zoom comes back on this bench and a dragged legend with the arrangement
-(PR 15, §8.5.16). Every other test is an
+(PR 15, §8.5.17). Every other test is an
 xfail(strict=True) probe of a measured fidelity loss, with the PR that fixes it and the
 cause in its reason. When a fix lands its probe XPASSes, which strict turns into a
 failure: drop the marker then and keep the test as the regression guard.

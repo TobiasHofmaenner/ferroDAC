@@ -123,17 +123,26 @@ def memory_of(data: Any) -> dict:
     return out
 
 
-def merged(data: Any, layout: Any, entries: dict, owned: Iterable[str]) -> dict:
+def merged(data: Any, layout: Any, entries: dict, owned: Iterable[str]) -> "dict | None":
     """The ``panel_order`` a write of ``layout`` puts in the file ``data``: this
-    bench's ``entries``, plus the file's entries for panels of ``layout`` whose order
-    this bench does not decide (``owned``: the panels it has an order for, or whose
-    entry it kept as found). So a write never drops an order a colleague put in the
-    file since this bench opened the layout; an entry of a panel no longer in
-    ``layout`` goes with the panel."""
+    bench's ``entries``, plus every entry of the file whose order this bench does not
+    decide (``owned``: the panels it has an order for, or whose entry it kept as
+    found). So a write never drops an order a colleague put in the file since this
+    bench opened the layout, nor a key it cannot place (a later version's, a hand
+    edit): only the entry of a panel the file's layout held and ``layout`` no longer
+    does goes, with the panel.
+
+    None (the file's key is left as it is) when the file has a ``panel_order`` that
+    is not an object: a later version's form, which this build neither reads nor
+    writes its own entries over (DESIGN §8.5.9, point 6)."""
+    if isinstance(data, dict) and KEY in data and not isinstance(data[KEY], dict):
+        return None
     pids = set(kinds_of_layout(layout))
+    filed = kinds_of_layout(data.get("layout") if isinstance(data, dict) else None)
+    gone = set(filed) - pids
     owned = set(owned)
     out = {pid: copy.deepcopy(v) for pid, v in entries_of(data).items()
-           if pid in pids and pid not in owned}
+           if pid not in owned and pid not in gone}
     out.update(copy.deepcopy(entries))
     return {pid: out[pid] for pid in sorted(out)}
 

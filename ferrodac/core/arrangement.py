@@ -219,6 +219,20 @@ def canonical(tree: Tree) -> Tree:
     return out
 
 
+def with_legends(tree: Tree, ref: Any) -> Tree:
+    """``tree`` (decoded from a session's blobs, which cannot express a legend's
+    place) with the legends of ``ref``, the arrangement it is compared with or
+    replaces: an older version that rewrote the blob did not move a legend, so the
+    legend stays where ``ref`` has it (DESIGN §8.5.9). A new canonical tree; ``ref``
+    None or without legends: none."""
+    out = canonical(tree)
+    out.pop("legends", None)
+    legends = legends_of(ref)
+    if legends:
+        out["legends"] = legends
+    return out
+
+
 def set_legend(tree: Tree, pid: str, place: Any) -> bool:
     """Put the legend of panel ``pid`` at ``place`` ([x, y]; None: its default
     place) in ``tree``, in place. True when it changed."""
@@ -1063,6 +1077,11 @@ class ArrangementStore:
     pinned at the upgrade), ``local_base``, ``kinds`` (the layout's panels as this
     bench last saw them: rule 2's fit test) and, in a solo project, ``written``
     (the arrangement the file held when this bench last wrote or loaded it).
+    Since PR 15 a record also holds this bench's ``view`` of the layout's panels (a
+    chart's Y zoom, a waterfall's colour range), the channels' ``order`` of each
+    panel as this bench last knew it, and ``order_seen``, the layout file's
+    ``panel_order`` entries as this bench last read or wrote them (each per panel
+    id, with the panel's kind; core.panelorder).
     Unknown keys, in the file and in each record, are kept. A store of a later
     format is read as empty and never written (``newer``); one that is not JSON is kept aside as
     ``<id>.json.corrupt-<UTC time>`` and started afresh; one that cannot be read (a
@@ -1376,6 +1395,20 @@ class ArrangementStore:
         """The channels' order of each panel whose order this bench knows now
         ({panel id: (kind, keys)})."""
         self._note_per_panel(key, "order", "keys", orders)
+
+    def order_seen(self, key: "str | None") -> dict:
+        """{panel id: (kind, keys)}: the layout file's ``panel_order`` entries as
+        this bench last read them from it or wrote them into it. A file entry still
+        equal to its one here has not changed since, so this bench's ``order`` (which
+        may be newer: a re-route waits for a content write) wins over it at an
+        import; one that differs is a colleague's newer order."""
+        return {pid: v for pid, v in self._per_panel(key, "order_seen", "keys").items()
+                if isinstance(v[1], list) and all(isinstance(k, str) for k in v[1])}
+
+    def note_order_seen(self, key: "str | None", entries: dict) -> None:
+        """The layout file holds these ``panel_order`` entries ({panel id: (kind,
+        keys)}) as this bench just read or wrote it."""
+        self._note_per_panel(key, "order_seen", "keys", entries)
 
     def clear_local(self, key: "str | None") -> None:
         """The layout follows the shared arrangement again on this bench."""

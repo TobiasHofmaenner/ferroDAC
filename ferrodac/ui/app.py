@@ -142,6 +142,20 @@ def _missing_text(missing) -> str:
             "written. Try again when the hub answers.")
 
 
+def kept_y_text(titles) -> str:
+    """The open's line about charts that show a Y range kept from last time on this
+    bench (DESIGN §8.5.2, Q-A4), so a curve outside that range is not taken for
+    missing data; "" for none."""
+    names = ", ".join(f"“{t}”" for t in titles)
+    if not names:
+        return ""
+    if len(titles) == 1:
+        return (f"Chart {names} shows the Y range you set last time; the A in its "
+                "lower-left corner fits it to the data again.")
+    return (f"Charts {names} show the Y range you set last time; the A in a chart's "
+            "lower-left corner fits it to the data again.")
+
+
 def _loading_text(names, computing: bool, timeout_s: float, hub: bool = True) -> str:
     """The plot export's failure when its deadline passed with data still on its way
     (DESIGN §22 I-16): the curves still loading ([(name, key)]), and the curves drawn
@@ -489,6 +503,8 @@ class MainWindow(QMainWindow):
         # it was opened: left untouched until the next open (_open_unreadable_session)
         self._working_hold = None
         self._layout_notice = ""           # which layout a (re)open shows, and why
+        self._view_notice = ""             # …which charts show a Y range kept from last time
+        self._view_key = False             # the store record whose view the open restored
         self._publish_after_restore = False   # a change found at the startup restore
         # (pid, layout path, content key, monotonic time, gestures, wall time) of a
         # hub project opened before the hub delivered it in this session: its first
@@ -756,7 +772,7 @@ class MainWindow(QMainWindow):
             self._init_session_persistence()    # restores markers, then recovers
             # the clock starts LIVE (sessions do not persist it): a finished campaign
             # as the last-active project lands on its data instead (DESIGN §8.3)
-            self._land_on_campaign(self._project_mgr.active)
+            self._land_at_open(self._project_mgr.active)
         if self._lab_notice:                    # queued AFTER the session restore, so
             QTimer.singleShot(0, self._show_lab_notice)   # its "Loaded …" is not last
 
@@ -3492,6 +3508,7 @@ class MainWindow(QMainWindow):
         if cur is None or mgr.get(pid) is None or (gone is None and cur.id == pid):
             return
         self._arrangement_timer.stop()             # (saved with the working session below)
+        self._view_key = False                     # (the open below sets it)
         if gone is None and getattr(self, "_autosave_on", False):
             # save current the way an autosave does: an edit made inside the autosave
             # debounce also reaches its named layout (and a hub project's record),
@@ -3533,7 +3550,7 @@ class MainWindow(QMainWindow):
         notice = self._take_layout_notice()        # which layout it shows, and why
         self._await_hub_delivery(p)                # opened offline: its record may follow
         self._wire_doc_panels()                    # macro services for any doc panels
-        self._land_on_campaign(p)                  # a finished campaign parks the clock on it
+        self._land_at_open(p)                      # a finished campaign parks the clock on it
         sync = getattr(self, "_project_sync", None)
         if sync is not None:
             sync.touch(pid, "activate")            # a hub project catches up with its repo
@@ -5160,11 +5177,12 @@ class MainWindow(QMainWindow):
             data[panelorder.KEY] = order
         return data
 
-    def _order_to_write(self, old, layout: dict) -> dict:
+    def _order_to_write(self, old, layout: dict) -> "dict | None":
         """The ``panel_order`` a write of the live ``layout`` puts into the layout
         file ``old`` (its content as read just before; None when missing): this
-        bench's entries, and the file's entries of panels whose order this bench
-        does not decide (core.panelorder.merged)."""
+        bench's entries, and the file's entries this bench does not decide; None
+        (the file's key stays as it is) when the file holds one in a form this build
+        does not read (core.panelorder.merged)."""
         return panelorder.merged(old, layout, self.dashboard.export_panel_order(),
                                  self.dashboard.order_owned())
 
@@ -5512,13 +5530,15 @@ class MainWindow(QMainWindow):
         """This bench just wrote the layout file ``path`` with ``data``: when it is a
         layout of the active project, its record remembers the file's blobs
         (``file_sig``), so File ▸ Open of a solo project's layout tells this bench's
-        own file from one written since by someone else. Never raises."""
+        own file from one written since by someone else, and the file's
+        ``panel_order`` entries (``order_seen``, _order_for_open). Never raises."""
         try:
             stem = self._layout_stem_of(path)
             store = self._arrangement_store() if stem is not None else None
             if store is None or stem is None:
                 return
             store.note_file(stem, arr.file_signature(data))
+            store.note_order_seen(stem, panelorder.memory_of(data))   # (PR 15)
         except Exception:                          # noqa: BLE001 — reported; secondary
             report(logging.getLogger("ferrodac"), "arrangement record", key=path)
             return
@@ -5623,17 +5643,19 @@ class MainWindow(QMainWindow):
                 rec = store.local(arr.UNBOUND)
                 if rec is not None and arr.fits(rec, store.kinds(arr.UNBOUND), rows):
                     return rec
-        tree = self._decode_session(data)
-        if store is not None and is_working:       # an older version arranged it since
-            mine = store.local(arr.UNBOUND)
-            if mine is not None and arr.diff(mine, arr.fit(tree, rows)):
-                store.keep_before(arr.UNBOUND, "older version")
-        return tree
+        mine = store.local(arr.UNBOUND) if store is not None and is_working else None
+        tree = self._decode_session(data, legends_from=mine)
+        if mine is not None and arr.diff(mine, arr.fit(tree, rows)):
+            store.keep_before(arr.UNBOUND, "older version")   # an older version
+        return tree                                            # arranged it since
 
-    def _decode_session(self, data) -> dict:
+    def _decode_session(self, data, legends_from=None) -> dict:
         """The arrangement a session or layout file holds: its valid ``arrangement``
         key, else its blobs decoded (raises BlobError). Docks saved floating are
-        noted as docked again."""
+        noted as docked again. A blob cannot hold a legend's place, so a tree
+        decoded from blobs takes the legends of ``legends_from``: the arrangement
+        this bench showed before, which it is compared with or replaces (an older
+        version that rewrote the blob did not move a legend; arr.with_legends)."""
         status, key = arr.file_key(data)
         if status == "valid":
             return arr.canonical(key)
@@ -5641,7 +5663,7 @@ class MainWindow(QMainWindow):
         if floating:                               # saved floating: docked again
             titles = {pp.panel_id: pp.title for pp in self.dashboard.panels()}
             note_redocked([titles.get(pid, pid) for pid in floating], "on restore")
-        return tree
+        return arr.with_legends(tree, legends_from)
 
     def _arrangement_solo_open(self, store, stem: str, bound: str, data, path: str,
                                is_working: bool, rows) -> dict:
@@ -5667,7 +5689,8 @@ class MainWindow(QMainWindow):
                 tree = store.shown(stem)
                 if tree is not None and arr.fits(tree, store.kinds(stem), rows):
                     return tree
-            tree = arr.fit(self._decode_session(data), rows)
+            tree = arr.fit(self._decode_session(data, legends_from=store.shown(stem)),
+                           rows)
             if not sig_ok:                         # an older version arranged it since
                 for key in {stem, store.working_key}:
                     old = store.shown(key)
@@ -5685,6 +5708,8 @@ class MainWindow(QMainWindow):
             tree = old if old is not None else arr.canonical(info["tree"])
         else:
             tree = arr.fit(info["tree"], rows)
+            if info["rule"] in (3, 4) and old is not None:   # (a blob holds no legend)
+                tree = arr.fit(arr.with_legends(tree, old), rows)
             if old is not None and arr.diff(old, tree):
                 store.set_before(stem, old, "file changed")
             store.pin(stem, info, kinds)
@@ -5700,23 +5725,29 @@ class MainWindow(QMainWindow):
         kinds = self._arranger.kinds()
         had = store.shared_info(stem)
         prev = arr.signature(had["tree"]) if had is not None else None
+        shown_before = store.shown(stem)
         same_file = not is_working and self._norm_dir(path) == self._norm_dir(bound)
         fdata = data if same_file else self._read_session_data(bound)
         session = self._arr_session if (is_working and self._arr_session is not None) \
             else data
+        info = arr.effective_shared(fdata, store.record(stem), rows,
+                                    not_after=self._arr_not_after,
+                                    fallback=session if fdata is None else None)
+        # a tree decoded from this bench's session blob has the legends of what this
+        # bench showed (its record), else of the shared arrangement: a blob cannot
+        # hold a legend's place, so an older version never moved one
+        ref = shown_before if had is not None else info["tree"]
         decoded = None
         if is_working and isinstance(session, dict) and session.get("active_layout") == stem:
             dock = session.get("dock")
             blob = dock.get("workspace") if isinstance(dock, dict) else None
             if not (store.working_sig and store.working_sig == arr.blob_signature(blob)
                     and store.working_key == stem):
-                decoded = arr.fit(self._decode_session(session), rows)
+                decoded = arr.fit(self._decode_session(session, legends_from=ref), rows)
         mine_from_session = None
         if self._arr_session_mine == stem and had is None and store.local(stem) is None:
-            mine_from_session = arr.fit(self._decode_session(session), rows)
-        info = arr.effective_shared(fdata, store.record(stem), rows,
-                                    not_after=self._arr_not_after,
-                                    fallback=session if fdata is None else None)
+            mine_from_session = arr.fit(
+                self._decode_session(session, legends_from=info["tree"]), rows)
         replaced = False
         if decoded is not None and had is None:    # the first 1.4.3 open here
             if info["from"] == "key" and info["rule"] == 1:
@@ -5804,31 +5835,62 @@ class MainWindow(QMainWindow):
     # -- the channels' order and this bench's view at an open (PR 15) -------------
     def _order_for_open(self, data: dict, path: str, layout_from: "str | None",
                         bound) -> tuple:
-        """``(order, memory, view_key)`` of an open (see _open_session_data): the
-        ``panel_order`` of the file the layout comes from (``layout_from``'s when it
-        is shown inside this machine's session), this bench's last order of each
-        panel of the bound layout (_order_memory; when this machine's session is
-        shown, the bound layout file's entries for the panels the session has none
-        for), and the store record whose view the open brings back (the bound
-        layout's; ``arr.UNBOUND`` for this machine's unbound session; False: none).
+        """``(order, memory, seen, view_key)`` of an open (see _open_session_data):
+
+        - ``order``: the ``panel_order`` of the layout file the layout comes from
+          (``layout_from``'s; the bound layout file's when this machine's session
+          shows it; else the file opened);
+        - ``memory``: this bench's last order of each panel of the bound layout
+          (_order_memory; when this machine's session is shown, its own entries,
+          the newest, over it);
+        - ``seen``: the bound layout file's entries as this bench last read or wrote
+          them (_order_seen_at_open): an entry of ``order`` still equal to it has not
+          changed since, so ``memory`` wins over it (Dashboard._apply_orders);
+        - ``view_key``: the store record whose view the open brings back (the bound
+          layout's; ``arr.UNBOUND`` for this machine's unbound session; False:
+          none).
+
         Never raises."""
         try:
             bound, stem, is_working = self._open_bound(data, path, layout_from, bound)
             memory = self._order_memory(stem)
-            if layout_from is None:
-                order = panelorder.entries_of(data)
-                if is_working and stem is not None:
-                    # this bench's session of a layout: a panel it has no order for
-                    # takes the layout file's (a colleague's; working.json may be
-                    # older than 1.4.3)
-                    memory.update(panelorder.memory_of(self._read_session_data(bound)))
+            if layout_from is not None:
+                fpath = layout_from
+            elif is_working and stem is not None:
+                # this bench's session of a layout: its entries are this bench's own,
+                # the newest; the order is the layout file's (a colleague's may be newer)
+                memory.update(panelorder.memory_of(data))
+                fpath = bound
             else:
-                order = panelorder.entries_of(self._read_session_data(layout_from))
+                fpath = None
+            fdata = self._read_session_data(fpath) if fpath is not None else data
+            order = panelorder.entries_of(fdata)
+            from_bound = stem is not None and (
+                self._layout_stem_of(fpath if fpath is not None else path) == stem)
+            seen = self._order_seen_at_open(stem, fdata) if from_bound else {}
             view_key = stem if stem is not None else (arr.UNBOUND if is_working else False)
-            return order, memory, view_key
+            return order, memory, seen, view_key
         except Exception:                          # noqa: BLE001 — reported; routing order
             report(logging.getLogger("ferrodac"), "panel order of an open")
-            return None, None, False
+            return None, None, None, False
+
+    def _order_seen_at_open(self, stem, fdata) -> dict:
+        """The layout ``stem``'s file entries as this bench last read or wrote them
+        (the store's ``order_seen``), before this open notes the ones the file
+        ``fdata`` holds now as seen. {} when there is no store. Never raises."""
+        try:
+            store = self._arrangement_store() if stem else None
+            if store is None:
+                return {}
+            seen = store.order_seen(stem)
+            if isinstance(fdata, dict):
+                store.note_order_seen(stem, panelorder.memory_of(fdata))
+                if store.dirty:
+                    self._save_arrangement_store(store)
+            return seen
+        except Exception:                          # noqa: BLE001 — reported; none
+            report(logging.getLogger("ferrodac"), "panel order seen", key=stem)
+            return {}
 
     def _order_memory(self, stem) -> dict:
         """{panel id: (kind, keys)}: this bench's last order of each panel of the
@@ -5851,10 +5913,17 @@ class MainWindow(QMainWindow):
             report(logging.getLogger("ferrodac"), "panel order memory", key=stem)
         return out
 
-    def _restore_view(self, key) -> None:
+    def _restore_view(self, key, *, notice: bool = True) -> None:
         """Bring back what each panel's view keeps on this bench for the layout
         ``key`` (its store record: a chart's Y zoom, a waterfall's colour range;
-        Q-A4), on the panels of the same id and kind. False: nothing. Never raises."""
+        Q-A4), on the panels of the same id and kind. False: nothing. The open's
+        notice (``notice``) names the charts that show a Y range kept from last
+        time, so a curve outside it is not taken for missing data. The key is
+        remembered for the landing that follows the open (_land_at_open). Never
+        raises."""
+        self._view_key = key
+        if notice:
+            self._view_notice = ""
         if key is False:
             return
         try:
@@ -5862,10 +5931,26 @@ class MainWindow(QMainWindow):
             if store is None:
                 return
             view = store.view(key)
-            self.dashboard.apply_view_state({pid: v[1] for pid, v in view.items()},
-                                            {pid: v[0] for pid, v in view.items()})
+            done = self.dashboard.apply_view_state({pid: v[1] for pid, v in view.items()},
+                                                   {pid: v[0] for pid, v in view.items()})
+            if notice:
+                self._view_notice = kept_y_text(
+                    [pp.title for pp in self.dashboard.panels() if pp.panel_id in done
+                     and pp.kind == "chart" and "y" in (view[pp.panel_id][1] or {})])
         except Exception:                          # noqa: BLE001 — reported; secondary
             report(logging.getLogger("ferrodac"), "panel view of an open")
+
+    def _land_at_open(self, p) -> None:
+        """The landing on a finished campaign that an open makes (startup, a project
+        switch; _land_on_campaign). Its new slice fits Y and the colour range again,
+        as a navigation does, but it is not the user's: the view this bench keeps
+        for the layout just opened comes back over it (Q-A4), so the next write
+        does not drop it. Before a startup's deferred restore (no open yet) there
+        is nothing to bring back: that restore brings it after the landing."""
+        self._land_on_campaign(p)
+        key = getattr(self, "_view_key", False)
+        if key is not False:
+            self._restore_view(key, notice=False)
 
     def _arrange_open(self, tree: "dict | None", held: list) -> list:
         """Show the arrangement of an open, in its first synchronous pass (before
@@ -6039,7 +6124,8 @@ class MainWindow(QMainWindow):
                 # import quarantines the file first)
                 got = self._import_layout_contained(
                     layout, path, order=panelorder.entries_of(data),
-                    memory=self._order_memory(name))
+                    memory=self._order_memory(name),
+                    seen=self._order_seen_at_open(name, data))
                 got += self._arrange_fresh(path, layout, data)
                 self._restore_view(name)
                 self._report_restore_problems(path, got)
@@ -6446,11 +6532,13 @@ class MainWindow(QMainWindow):
         return stem, True
 
     def _take_layout_notice(self) -> str:
-        """The notice the last (re)open left about the layout it shows, and about
-        the shared arrangement it shows (DESIGN §8.5.5), once."""
+        """The notice the last (re)open left about the layout it shows, about the
+        shared arrangement it shows (DESIGN §8.5.5), and about a Y range kept from
+        last time (_restore_view), once."""
         notice, self._layout_notice = getattr(self, "_layout_notice", ""), ""
         line, self._arr_notice = getattr(self, "_arr_notice", ""), ""
-        return " ".join(t for t in (notice, line) if t)
+        view, self._view_notice = getattr(self, "_view_notice", ""), ""
+        return " ".join(t for t in (notice, line, view) if t)
 
     def _await_hub_delivery(self, p) -> None:
         """Project ``p`` was just opened. When it is a hub project the hub has not
@@ -6834,14 +6922,16 @@ class MainWindow(QMainWindow):
         record decides the arrangement, _arrangement_for_open)."""
         src = layout_from or path
         log = logging.getLogger("ferrodac")
-        order, memory, view_key = self._order_for_open(data, path, layout_from, bound)
+        order, memory, seen, view_key = self._order_for_open(data, path, layout_from,
+                                                             bound)
         # docks a legacy state left floating (group boxes', workspace's, window's) are
         # docked again by each restoreState; one log line for the whole load
         with redock_batch(f"loading {os.path.basename(src)}"):
             # rebuild the model first (so docks exist), then restore Qt state
             problems = self._import_layout_contained(data.get("layout", {}), src,
                                                      once=layout_from is not None,
-                                                     order=order, memory=memory)
+                                                     order=order, memory=memory,
+                                                     seen=seen)
             held = self.dashboard.take_pending_group_states()
             try:
                 if devices:
@@ -6879,18 +6969,19 @@ class MainWindow(QMainWindow):
         return problems
 
     def _import_layout_contained(self, layout, path: str, *, once: bool = False,
-                                 order=None, memory=None) -> list:
+                                 order=None, memory=None, seen=None) -> list:
         """Import `layout` (read from the file `path`) into the dashboard; never
-        raises. ``order`` and ``memory``: the channels' order of its panels (the
-        file's ``panel_order``, and this bench's last order of a panel it has no
-        entry for; Dashboard.import_layout). Returns the restore problems: the
+        raises. ``order``, ``memory`` and ``seen``: the channels' order of its
+        panels (the file's ``panel_order``, this bench's last order of each panel,
+        and the file's entries as this bench last read or wrote them;
+        Dashboard.import_layout). Returns the restore problems: the
         dashboard's per-entry restore_problems(), or, when import_layout itself
         raised, one problem naming the copy of `path` that _quarantine_session kept
         before any autosave can overwrite it (``once``: or one kept before with the
         same bytes, _quarantine_once)."""
         self._layout_on_disk, self._layout_wrote = None, False
         try:
-            self.dashboard.import_layout(layout, order=order, memory=memory)
+            self.dashboard.import_layout(layout, order=order, memory=memory, seen=seen)
             problems = self.dashboard.restore_problems()
         except Exception as exc:                    # noqa: BLE001 — never lose the file
             logging.getLogger("ferrodac").error("layout import failed for %s", path,

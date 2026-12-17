@@ -1197,10 +1197,11 @@ class ChartPanel(Panel, _LegendPanel):
         self.on_x_range = None                # callback(t0, t1) — set by the Dashboard
         self._last_x_broadcast = None         # last X range sent or adopted from a sibling
         self._pi.vb.sigRangeChangedManually.connect(self._emit_manual_x_range)
-        # a Y zoom is kept on this bench (view_state): a user's zoom, pan or 'A'
-        # tells the Dashboard when it changed it
+        # a Y zoom is kept on this bench (view_state): a user's zoom, pan, 'A' or a Y
+        # range set in the right-click menu tells the Dashboard when it changed it
         if vb is not None:
             vb.sigRangeChangedManually.connect(self._on_user_view)
+            self._watch_y_menu(vb)
         # The 'A' (auto-range) button re-links: the Dashboard puts the linked siblings'
         # X back on autorange too, so 'A' undoes a linked pan the way the pan spread.
         self.on_x_autorange = None            # callback() — set by the Dashboard
@@ -1211,7 +1212,7 @@ class ChartPanel(Panel, _LegendPanel):
         self._pi.autoBtn.clicked.connect(self._emit_x_autorange)
         auto_btn = getattr(self._pi, "autoBtn", None)
         if auto_btn is not None:
-            auto_btn.clicked.connect(self._on_user_view)
+            auto_btn.clicked.connect(self._on_user_y)
         # Marker items are WINDOWED to the visible range and re-synced ONLY when the
         # tag SET changes (markers.changed, coalesced), on a mode flip (ChartFeed.
         # reconcile), after a USER pan/zoom settles, or when a PARKED/PLAYING view
@@ -1455,10 +1456,32 @@ class ChartPanel(Panel, _LegendPanel):
         self._view_told = self.view_state()
 
     def _on_user_view(self, *_a) -> None:
-        """A user's zoom, pan or 'A' on this chart: a kept Y zoom still waiting for
-        its log mode gives way to it."""
+        """A user's zoom or pan on this chart (sigRangeChangedManually). A kept Y
+        zoom still waiting for its log mode gives way to one that set Y (Y autorange
+        is off after it); a pan or wheel along time leaves it waiting."""
+        if not self.plot.getViewBox().autoRangeEnabled()[1]:
+            self._view_pending = None
+        self._view_may_have_changed()
+
+    def _on_user_y(self, *_a) -> None:
+        """The user set Y themselves: 'A', or the right-click menu's Y axis entries
+        (a range typed in, Manual, Auto) or View All, which pyqtgraph does not
+        report as a manual range change. A kept Y zoom still waiting gives way."""
         self._view_pending = None
         self._view_may_have_changed()
+
+    def _watch_y_menu(self, vb) -> None:
+        """Connect the view box menu's Y axis entries and View All to _on_user_y
+        (after pyqtgraph's own handlers, connected when the menu was made)."""
+        menu = getattr(vb, "menu", None)
+        ctrl = getattr(menu, "ctrl", None)
+        if menu is None or not ctrl or len(ctrl) < 2:
+            return
+        y = ctrl[1]
+        for sig in (y.manualRadio.clicked, y.autoRadio.clicked,
+                    y.minText.editingFinished, y.maxText.editingFinished,
+                    menu.viewAll.triggered):
+            sig.connect(self._on_user_y)
 
     # -- the order of the curves and the legend (core.panelorder; PR 15) ------------
     def source_order(self) -> list:

@@ -868,3 +868,29 @@ def test_the_store_keeps_this_benchs_order_and_view_per_layout(tmp_path):
     assert again.move("Main", "Renamed") and again.order("Renamed")   # follows a rename
     again.data["layouts"]["Renamed"]["order"]["junk"] = ["not", 1]    # a hand edit
     assert "junk" not in again.order("Renamed")
+
+
+def test_a_tree_decoded_from_a_blob_takes_the_legends_of_the_one_it_is_compared_with():
+    """A blob cannot hold a legend's place: a tree decoded from one (an older
+    version rewrote it) takes the legends of the arrangement it is compared with or
+    replaces, so the legend alone never reads as a rearrangement (§8.5.9)."""
+    decoded = _tree(h([0.5, 0.5], P("c1"), P("c2")))
+    ref = _with_legends(_tree(h([0.3, 0.7], P("c1"), P("c2"))), c1=[0.1, 0.9])
+    out = A.with_legends(decoded, ref)
+    assert out["legends"] == {"c1": [0.1, 0.9]}
+    assert A.diff(out, ref)[0][1] == "proportion" and len(A.diff(out, ref)) == 1
+    assert A.diff(A.with_legends(_tree(h([0.3, 0.7], P("c1"), P("c2"))), ref), ref) == []
+    assert "legends" not in A.with_legends(_with_legends(decoded, c2=[0.5, 0.5]), None)
+    assert "legends" not in decoded                                     # (a new tree)
+
+
+def test_the_store_keeps_the_entries_this_bench_last_read_or_wrote(tmp_path):
+    path = str(tmp_path / "arrangements" / "p.json")
+    store = A.ArrangementStore(path)
+    store.note_order_seen("Main", {"bars-1": ("bars", ["ui/s3", "ui/s1"])})
+    assert store.dirty and store.save()
+    again = A.ArrangementStore.load(path)
+    assert again.order_seen("Main") == {"bars-1": ("bars", ["ui/s3", "ui/s1"])}
+    assert again.order_seen("Other") == {}
+    again.note_order_seen("Main", {})              # the file has none now
+    assert again.order_seen("Main") == {} and "order_seen" not in again.record("Main")
