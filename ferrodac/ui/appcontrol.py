@@ -28,6 +28,8 @@ from ..core.reserved import (READ_ONLY_TAG, RESERVED_KIND, ReservedProjectError,
 from ..core.sinkvalue import SinkValueError
 from ..core.tag import (RECORDING, REF_DIMS, REF_PROJECT, SAMPLE_KIND, SEVERITIES,
                         marker_to_dict)
+from .arrangement_actions import Refused as ArrangementRefused
+from .arrangement_chip import API_RESET_REACH, API_SAVE_AS_REACH, API_SHARE_REACH
 from .tasks import GuiTimeout
 
 
@@ -1236,6 +1238,87 @@ def build_control_surface(app) -> ControlSurface:
                params={"panel_id": {"type": "string"}, "id": {"type": "string"},
                        "title": {"type": "string", "required": True}},
                returns="{ok, panel_id, title}")
+
+    # -- the panel arrangement (DESIGN §8.5.6, §8.5.10) ------------------------
+    # The same refusals and texts as the menus; each description says whom the verb
+    # reaches, so an assistant driving the API knows which verbs reach other benches.
+    def _arrangement(fn):
+        def run(p):
+            try:
+                return fn(p)
+            except ArrangementRefused as exc:
+                raise ControlError(str(exc)) from exc
+        return run
+
+    s.query("layout.arrangement", gui(lambda _: app._arr_actions.describe()),
+            description="The open layout's panel arrangement on this bench: 'shared' (the "
+                        "arrangement every bench of the project shows at its next open of "
+                        "the layout, as this bench knows it) and 'shown' (the one on "
+                        "screen), as trees of fractions; 'differs' (this bench's differs "
+                        "from the shared one); who shared the shared one and when "
+                        "('shared_by', 'shared_at'); 'state' (the status-bar chip: '' "
+                        "hidden, 'changed', 'changed, newer shared', 'updated'); 'newer' "
+                        "({shared_by, shared_at} of a newer shared arrangement that "
+                        "arrived while the layout is open: it shows at the next open); "
+                        "'before' (why an arrangement is kept to bring back: 'reset', "
+                        "'replaced', …); 'colleagues' (false: a project only this computer "
+                        "uses, whose layouts hold their arrangement directly).",
+            returns="{layout, colleagues, shared, shown, differs, shared_by, shared_at, "
+                    "state, newer, before}")
+
+    def _share_arrangement(p):
+        replace = p.get("replace")
+        if replace is not None and not isinstance(replace, bool):
+            raise ControlError("layout.share_arrangement: 'replace' must be true or false")
+        text = app._arr_actions.share(replace=replace, ask=False)
+        st = app._arr_actions.describe()
+        return {"ok": True, "layout": st["layout"], "message": text,
+                "shared_by": st["shared_by"], "shared_at": st["shared_at"]}
+    s.register("layout.share_arrangement", gui(_arrangement(_share_arrangement)),
+               description="Share this bench's panel arrangement of the open layout as "
+                           "the layout's shared arrangement. " + API_SHARE_REACH + " "
+                           "Changes no panel, chart or route. Refused, with the reason, "
+                           "in a project only this computer uses, when the layout file "
+                           "cannot be read, when the dashboard is not the one in the "
+                           "file, when there is nothing of this bench's to share (the "
+                           "screen shows the shared arrangement, or a newer one is "
+                           "waiting: see layout.arrangement's 'state'), and while the "
+                           "project sync runs. When the file holds a newer shared "
+                           "arrangement (or one this version cannot read) it is refused "
+                           "with the question the menu asks, unless 'replace' is true.",
+               params={"replace": {"type": "boolean"}},
+               returns="{ok, layout, message, shared_by, shared_at}")
+
+    def _save_arrangement_as(p):
+        name = p.get("name")
+        if name is not None and not isinstance(name, str):
+            raise ControlError("layout.save_arrangement_as: 'name' must be a string")
+        text = app._arr_actions.save_as(name, ask=False)
+        return {"ok": True, "layout": app._active_layout_stem(), "message": text}
+    s.register("layout.save_arrangement_as", gui(_arrangement(_save_arrangement_as)),
+               description="Save the panel arrangement on screen as a new layout 'name' "
+                           "(default: '<layout>_<this bench>', made unique; a layout's "
+                           "name is its file name, so characters other than letters, "
+                           "digits, '.' and '-' become '_'; the reply's 'layout' is the "
+                           "name it got), a copy of the open layout's panels and "
+                           "settings. " + API_SAVE_AS_REACH + " Panels and settings "
+                           "changed afterwards go into the new layout. A name that "
+                           "exists, also in another upper/lower case, is refused: it "
+                           "never replaces a layout. Refused in a project only this "
+                           "computer uses (its layout already saves its arrangement) "
+                           "and while the project sync runs.",
+               params={"name": {"type": "string"}},
+               returns="{ok, layout, message}")
+
+    def _reset_arrangement(_p):
+        text = app._arr_actions.reset()
+        return {"ok": True, "layout": app._active_layout_stem(), "message": text}
+    s.register("layout.reset_arrangement", gui(_arrangement(_reset_arrangement)),
+               description="Put the open layout back on its shared panel arrangement "
+                           "(the newest one in the layout file, also one that arrived "
+                           "while it is open); this bench's own is kept to bring back "
+                           "(View ▸ Arrangement ▸ Undo reset). " + API_RESET_REACH,
+               returns="{ok, layout, message}")
 
     # -- tags: edit + delete (delete is destructive) -------------------------
     def _tag_update(p):

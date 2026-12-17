@@ -278,7 +278,8 @@ def test_an_arrangement_change_stays_on_this_bench_without_a_write_or_a_republis
     this bench's own until it is shared on purpose (DESIGN §8.5.3, §8.5.6): this
     bench's arrangement store holds it as ``local``, the shared file's bytes stay as
     they were (1.4.2 rewrote them with this bench's blob: bug b), nothing is
-    republished, and reopening the layout after another one shows it tabbed."""
+    republished, the arrangement chip is lit, and reopening the layout after another
+    one shows it tabbed."""
     from ferrodac.core import arrangement as A
     w = make_window()
     hub = _shared_project(w)
@@ -300,6 +301,8 @@ def test_an_arrangement_change_stays_on_this_bench_without_a_write_or_a_republis
     mine = w._arrangement_store().local("Default")
     assert mine is not None and any("tabs" in str(a) for a in mine["areas"].values())
     assert A.diff(mine, w._arranger.tree()) == []
+    assert w._arr_actions.refresh()["state"] == "changed"     # the chip is lit (14c)
+    assert w._arr_actions.chip.text() == "Arrangement changed here"
     w._open_layout(p.layout_path("Other"))
     assert _dock(w, c2) not in w.workspace.tabifiedDockWidgets(_dock(w, c1))
     w._open_layout(p.layout_path("Default"))

@@ -767,3 +767,71 @@ def test_panel_rows_of_a_layout_dict():
                                                          "group": "g"}, 5, {"kind": "x"}]}
     assert A.panel_rows_of(layout) == [("g", "group", None), ("c", "chart", "g")]
     assert A.panel_rows_of({"panels": 5}) == [] and A.panel_rows_of(None) == []
+
+
+# -- Share arrangement (DESIGN §8.5.6, PR 14c) -----------------------------------------
+
+def test_a_share_write_changes_only_the_arrangement_and_its_blobs():
+    """Share's own writer: ``arrangement``, ``dock.workspace`` and the blob of each
+    group the file has; the content (a colleague's newer one too), devices, window
+    and unknown keys stay. A group the live dashboard does not have keeps its blob,
+    and a group entry without a ``state`` object gets none (that would be content).
+    The canonical content is the same."""
+    from ferrodac.core.layoutbase import safe_canonical
+    data = {"version": 1, "devices": [{"uuid": "theirs"}],
+            "layout": {"panels": [{"id": "g", "kind": "group", "title": "Theirs",
+                                   "state": {"dock": "FILE-G", "later": 1}},
+                                  {"id": "g2", "kind": "group", "title": "G2"},
+                                  {"id": "g3", "kind": "group", "title": "G3",
+                                   "state": {"dock": "FILE-G3"}}],
+                       "later": {"z": 1}},
+            "dock": {"geometry": "GEO", "window": "WIN", "workspace": "FILE-W"},
+            "panel_order": {"x": [1]}, "later_key": {"y": 2},
+            "arrangement": _key(AB)}
+    key = _key(AB2, at="2026-12-17T00:00:00Z")
+    out = A.share_write(data, key, {"workspace": "LIVE-W",
+                                    "groups": {"g": "LIVE-G", "g2": "LIVE-G2"}})
+    assert out["arrangement"] == key and list(out)[-1] == "arrangement"
+    assert out["dock"] == {"geometry": "GEO", "window": "WIN", "workspace": "LIVE-W"}
+    panels = out["layout"]["panels"]
+    assert panels[0]["state"] == {"dock": "LIVE-G", "later": 1}
+    assert "state" not in panels[1]                       # no state: none added
+    assert panels[2]["state"] == {"dock": "FILE-G3"}      # not live here: kept
+    assert panels[0]["title"] == "Theirs" and out["layout"]["later"] == {"z": 1}
+    for k in ("version", "devices", "panel_order", "later_key"):
+        assert out[k] == data[k], k
+    assert safe_canonical(out["layout"]) == safe_canonical(data["layout"])
+    assert data["dock"]["workspace"] == "FILE-W"           # the input is not changed
+    later = A.share_write({**data, "arrangement": {**_key(AB), "format": 2}}, key, {})
+    assert later["arrangement"] == key                     # an explicit Share replaces it
+    assert later["dock"]["workspace"] == "FILE-W"          # (no live blob: the file's)
+
+
+def test_a_newer_key_is_one_later_than_the_one_this_machine_pinned():
+    pinned = _rec(AB, at="2026-12-16T14:03:12Z")
+    assert A.newer_key({"arrangement": _key(AB, at="2026-12-16T14:03:12Z")}, pinned) is None
+    assert A.newer_key({"arrangement": _key(AB2, at="2026-12-15T00:00:00Z")}, pinned) is None
+    got = A.newer_key({"arrangement": _key(AB2, at="2026-12-17T00:00:00Z"),
+                       "dock": {"workspace": "W"}}, pinned)
+    assert got["shared_at"] == "2026-12-17T00:00:00Z" and got["blobs"]["workspace"] == "W"
+    assert A.newer_key({"arrangement": _key(AB2)}, _rec(AB, frm="blob")) is not None
+    assert A.newer_key({"arrangement": _key(AB2)}, None) is not None
+    assert A.newer_key({"arrangement": {**_key(AB2), "format": 2}}, pinned) is None
+    assert A.newer_key({"layout": {}}, pinned) is None and A.newer_key(None, pinned) is None
+
+
+def test_the_store_drops_what_it_kept_to_bring_back(tmp_path):
+    s = A.ArrangementStore(str(tmp_path / "s.json"))
+    assert not s.drop_before("Main")
+    s.set_before("Main", AB, "reset")
+    s.dirty = False
+    assert s.drop_before("Main") and s.dirty and s.before("Main") is None
+    assert not s.drop_before("Main")
+
+
+def test_stamp_parts_name_the_bench_and_the_day():
+    assert A.stamp_parts("LABOR-1", "2026-12-16T14:03:12Z") == ("LABOR-1", "16 Dec 2026")
+    assert A.stamp_parts("LABOR-1", "2026-12-16T14:03:12Z", year=False) == ("LABOR-1",
+                                                                             "16 Dec")
+    assert A.stamp_parts(None, "junk") == ("a colleague", "")
+    assert A.stamp_parts("X", "2099-01-01T00:00:00Z") == ("X", "")   # ahead of this clock

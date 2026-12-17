@@ -656,7 +656,8 @@ def test_the_first_share_after_the_upgrade_keeps_this_benchs_own_arrangement(
     store = w._arrangement_store()
     assert store.before("Default")["why"] == "replaced"
     assert _same(store.before("Default")["tree"], mine)
-    assert "Yours is kept on this bench." in w.statusBar().currentMessage()
+    assert ("Yours is kept: View ▸ Arrangement ▸ Back to my arrangement."
+            in w.statusBar().currentMessage())
 
 
 def test_an_upgraded_bench_keeps_its_arrangement_when_a_142_bench_rewrites_the_blob(
