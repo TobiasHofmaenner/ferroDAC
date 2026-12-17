@@ -4,9 +4,10 @@ One flat button in the status bar, fed by ChartCompleteness.on_summary: "✓ All
 curves loaded" ("✓ Stored chart curves loaded · 2 not checked" when charts hold
 curves the check does not count: processor outputs), "Loading chart data 73 %" or
 "⚠ 2 charts incomplete — click to retry" (clicking reads the missing data of every
-incomplete chart again). Hidden while there is nothing to load: LIVE, playing, no
-chart with a stored curve. Waterfalls and spectra are not checked (it says "chart
-curves").
+incomplete chart again). Hidden while there is nothing to load: LIVE with every
+chart following the live edge (a live chart the user zoomed or panned counts),
+playing, no chart with a stored curve. Waterfalls and spectra are not checked (it
+says "chart curves").
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ _TIPS = {
     COMPLETE: "Every chart curve drawn from stored data shows all the data this PC "
               "(and the hub, when one is connected) holds for its view, checked "
               "against the list of stretches they hold data for. Not checked: "
-              "curves a processor computes while the window replays (each chart's "
+              "curves a processor computes from other channels (each chart's "
               "badge names them), waterfalls and spectra.",
     INCOMPLETE: "Some charts miss data, or could not check it: a read failed and its "
                 "retries ran out, or the hub did not answer. Click to read the "

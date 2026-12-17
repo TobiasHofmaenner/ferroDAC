@@ -102,12 +102,16 @@ on it instead of writing an incomplete plot).
 
 I-16 — completeness (ui/chartcomplete.py). `on_change(panel)` is told of every change
 of a chart's read state (a request sent or waiting, a read's outcome, a navigation);
-`read_state(panel, key)` hands out a curve's reads in flight, the spans its reads
-served and failed to serve and when its last read settled (by `clock`, the check's
-clock too), `asked_until(panel)` the
-"now" of the chart's last navigation or gesture. `reread()` reads a curve's missing
-stretches again and `retry()` gives a chart's failed reads a fresh retry chain (the
-badge's "Incomplete — retry").
+`checked_keys(panel)` names the curves the check counts — PARKED the query-owned
+ones, LIVE the stored curves of a chart whose X the user holds (a zoom or pan, or a
+linked sibling's), which its gesture re-queried under the live tail, and none on a
+chart following the live edge or playing; `read_state(panel, key)` hands out a
+curve's reads in flight, the spans its reads served and failed to serve and when its
+last read settled (by `clock`, the check's clock too), `asked_until(panel)` the
+"now" of the chart's last navigation or gesture (LIVE: the live edge its reads
+stopped at). `reread()` reads a curve's missing stretches again and `retry()` gives a
+chart's failed reads a fresh retry chain (the badge's "Incomplete — retry"), LIVE
+through the LIVE reads (un-owned, under the tail), never the parked owned window.
 """
 
 from __future__ import annotations
@@ -273,6 +277,14 @@ class ChartFeed:
         #   failed spans as it failed them: a detail reads the wanted view at its density,
         #   so what an earlier (coarser) read drew there does not make its failure good
         self._spec_now: dict[int, float] = {}
+        # LIVE, per chart whose X a gesture holds: the stored curves that gesture
+        # re-queried under the live tail (on_chart_zoom), plus a curve routed or
+        # first drawn onto it since — what the check counts there (checked_keys). A
+        # set lookup, as PARKED's _query_owned: recomputing _stored_keys took the
+        # store's lock (ZarrStore.has, source_dtype) on the GUI thread for every
+        # hub-only curve on every check, tick and drag frame; it also dropped those
+        # curves (badge, summary, strip) when the hub was disconnected.
+        self._live_keys: dict[int, set[str]] = {}
         # advance() pump (PLAYING slices, off the GUI thread): one read in flight
         # per generation; `_adv_range` accumulates what the playhead walked
         # meanwhile; `_adv_trace` caches _is_trace per play session. _adv_reset()
@@ -599,6 +611,13 @@ class ChartFeed:
                 self._hook_frame(panel)
                 if owned:
                     panel.set_query_owned(panel._query_owned | {source_key})
+                held = self._live_keys.get(id(panel))
+                if (held is not None and tc.mode is Mode.LIVE
+                        and self._stored_keys(panel, resolver, replay, [source_key])):
+                    # I-16: a curve routed onto a chart whose X a LIVE gesture holds
+                    # is checked there too, as PARKED owns it; its view is drawn by
+                    # the check's re-read of what it misses (reread: the LIVE detail)
+                    held.add(source_key)
                 self._forget_curve(panel, source_key)                   # a new route
                 a, b, mp = self._base_spec(panel, tc, owned)
                 self._query_window_curve(panel, source_key, a, b, mp, owned)
@@ -782,6 +801,7 @@ class ChartFeed:
         self._detail_req.clear()
         self._retry_due.clear()
         self._view.clear()
+        self._live_keys.clear()
         self._detail_span.clear()
         self._base_ok.clear()
         self._late_due.clear()
@@ -830,13 +850,15 @@ class ChartFeed:
             self._served.pop((*pk, slot), None)
         self._detail_failed.pop((*pk, _DETAIL), None)
 
-    def _stored_keys(self, panel, resolver, replay) -> list:
+    def _stored_keys(self, panel, resolver, replay, keys=None) -> list:
         """The chart's STORED SCALAR curves, the ones the window/zoom queries draw:
         every key a LOCAL tier holds (O(1) presence test) and, with a hub attached,
         every non-derived one as well (see _draw_windows). Traces and derived keys
-        stay on the feed path."""
+        stay on the feed path. `keys`: test only those (default: all its curves).
+        Not free — a key no RAM tier holds asks the store under its lock — so it
+        runs at a navigation, a gesture, a route, never per check (I-16)."""
         remote = resolver.remote is not None
-        return [k for k in panel.curve_keys()
+        return [k for k in (panel.curve_keys() if keys is None else keys)
                 if not replay.playback._is_trace(k)          # scalars only
                 and (resolver.knows(k, local_only=True)
                      or (remote and not self._is_derived(k)))]
@@ -865,7 +887,10 @@ class ChartFeed:
         (_base_spec): the line runs to the plot's edges, and a drag past them shows
         data at once. A PARKED draw without ``frame`` (a pause: LIVE or PLAYING →
         PARKED, no navigation) HOLDS each chart's X where it is (ChartPanel.hold_view:
-        no jump) and that is its view, so the base reads past the view's edges too."""
+        no jump) and that is its view, so the base reads past the view's edges too —
+        also a view the user set wholly before the window (a LIVE zoom into older
+        history): the base spans the view and the window, so the history shown is
+        drawn again, not replaced by the window's envelope alone."""
         resolver, replay = self._resolver(), self._replay()
         if resolver is None or replay is None:
             return
@@ -1344,6 +1369,8 @@ class ChartFeed:
                 if todo:
                     if owned:
                         panel.set_query_owned(set(panel._query_owned) | set(todo))
+                    elif pid in self._live_keys:     # I-16: as PARKED owns it, a held
+                        self._live_keys[pid].update(todo)   # LIVE chart checks it
                     for key in todo:
                         if not self._terminal((pid, key, _BASE)):
                             self._fails.pop((pid, key, _BASE), None)   # a fresh chain
@@ -1430,7 +1457,9 @@ class ChartFeed:
         drawn UN-OWNED under the newer buffered samples (I-13 (2)) so the tail keeps
         appending. LIVE used to be a no-op ("the live tail is the buffer's job"), which
         left a zoom into an old stretch of a long grow window magnifying the route-time
-        envelope: minutes per point (2026-12-02).
+        envelope: minutes per point (2026-12-02). Such a held LIVE chart is checked for
+        completeness like a parked one (I-16, checked_keys): its "now" is the live edge
+        the reads stop at, so the tail appended after the gesture is never "missing".
 
         A gesture re-arms a failed detail's retries once they ran out (a new view, a
         new spec). While its retry is due it asks nothing: that retry reads the wanted
@@ -1447,6 +1476,10 @@ class ChartFeed:
         if tc is None or reads is None or resolver is None:
             return
         lo, hi = (t0, t1) if t0 <= t1 else (t1, t0)
+        # the wanted view is the view the chart shows; LIVE the reads stop at the live
+        # edge (and _reissue clips a retry there again), the view does not: the
+        # completeness check compares it with the chart's X range (I-16)
+        view = (lo, hi)
         live = bool(tc.following)
         # a gesture's first re-query, not a 150 ms throttle tick of it (ChartPanel.
         # zoom_trailing): a "failed to load" base gets its one more attempt only here —
@@ -1469,9 +1502,12 @@ class ChartFeed:
                 keys = list(getattr(p, "_query_owned", None) or ())
             if not keys:
                 continue                             # nothing stored on this chart
-            self._view[id(p)] = (lo, hi)             # the wanted view (I-13)
-            if not live:
-                self._spec_now[id(p)] = self._now(tc)    # I-16: expected until now
+            self._view[id(p)] = view                 # the wanted view (I-13)
+            # I-16: expected until now — LIVE until the live edge the reads stop at,
+            # so what the tail appends after the gesture is new data, never missing
+            self._spec_now[id(p)] = float(tc.head) if live else self._now(tc)
+            if live:                                 # I-16: what the check counts
+                self._live_keys[id(p)] = set(keys)
             a, b, mp = self._detail_spec(p, tc, lo, hi, not live)
             ask = not self._detail_covers(p, keys, lo, hi)
             if ask:
@@ -1638,13 +1674,48 @@ class ChartFeed:
 
     def owned_keys(self, panel) -> list:
         """The curves of `panel` the window/zoom reads draw (query-owned), in curve
-        order: the ones a completeness check counts."""
+        order: the ones a completeness check of a parked chart counts."""
         owned = getattr(panel, "_query_owned", ())
         return [k for k in self._curve_keys(panel) if k in owned]
 
+    def live_held(self, panel) -> bool:
+        """The user holds the chart's X — a pan or zoom, or a linked sibling's,
+        switched its X autorange off (ChartPanel.held_x_range) — and that gesture gave
+        it a wanted view (on_chart_zoom): LIVE it shows a stretch of history its
+        detail reads drew under the live tail (I-13 (2)). Back on autorange ('A', a
+        navigation, going live) it follows the live edge: nothing to load. The mode
+        is the caller's to check."""
+        if self._view.get(id(panel)) is None:
+            return False
+        held = getattr(panel, "held_x_range", None)
+        try:
+            return held is not None and held() is not None
+        except Exception:                            # noqa: BLE001 — a panel torn down
+            return False
+
+    def checked_keys(self, panel) -> list:
+        """The curves of `panel` the completeness check counts (I-16), in curve order:
+        PARKED the query-owned ones (owned_keys); LIVE, on a chart whose X the user
+        holds (live_held), the stored scalar curves its gesture re-queried (the
+        parked draw's rule, _stored_keys, applied at the gesture) and any routed or
+        first drawn onto it since, drawn un-owned under the live tail; none on a
+        chart following the live edge, or PLAYING (advance() draws). A set lookup
+        either way: it runs on every check, tick and drag frame."""
+        tc = self._tc()
+        if tc is None:
+            return []
+        if tc.mode is Mode.PARKED:
+            return self.owned_keys(panel)
+        if tc.mode is not Mode.LIVE or not self.live_held(panel):
+            return []
+        keys = self._live_keys.get(id(panel), ())
+        return [k for k in self._curve_keys(panel) if k in keys]
+
     def asked_until(self, panel) -> float:
         """"now" at the chart's last navigation, pause, 'A' or gesture (+inf when not
-        known): data stamped later than that is not expected in the chart yet."""
+        known): data stamped later than that is not expected in the chart yet. LIVE
+        it is the live edge (tc.head) the gesture's reads stopped at: what the tail
+        appends after it is new data."""
         return self._spec_now.get(id(panel), float("inf"))
 
     def wanted_view(self, panel):
@@ -1711,15 +1782,18 @@ class ChartFeed:
     def reread(self, panel, key, spans) -> bool:
         """Read `key`'s data in `spans` again (ChartCompleteness: stretches its
         coverage map holds and the chart does not draw — data a hub received after the
-        read, a read that never reached them). PARKED only. The spans leave the curve's
-        detail pieces (a base keeps every piece and a gesture inside the last detail
-        asks nothing, I-12/I-13, so data there would never be drawn) and the detail is
-        read again from the wanted view, spliced; without a wanted view the base is.
-        Returns whether a read was asked."""
+        read, a read that never reached them). For a curve the check counts
+        (checked_keys): PARKED, or LIVE on a chart whose X the user holds. The spans
+        leave the curve's detail pieces (a base keeps every piece and a gesture inside
+        the last detail asks nothing, I-12/I-13, so data there would never be drawn)
+        and the detail is read again from the wanted view, spliced; without a wanted
+        view (PARKED) the base is. LIVE the detail read is the LIVE one (_reissue):
+        clipped to the live edge, un-owned under the tail (I-13 (2)). Returns whether
+        a read was asked."""
         tc = self._tc()
-        if tc is None or tc.mode is not Mode.PARKED or self._reads() is None:
+        if tc is None or tc.mode is Mode.PLAYING or self._reads() is None:
             return False
-        if key not in getattr(panel, "_query_owned", ()):
+        if key not in self.checked_keys(panel):
             return False
         pid = id(panel)
         spans = [(float(a), float(b)) for a, b in spans if b > a]
@@ -1734,14 +1808,17 @@ class ChartFeed:
 
     def retry(self, panel) -> int:
         """The completeness badge's "Incomplete — retry" (ChartCompleteness.retry):
-        each curve of `panel` whose read failed gets a fresh retry chain (its count
-        reset, so the backoff runs again) and is read again from the current spec —
-        the base span, the wanted view. PARKED only. Returns the reads asked."""
+        each curve of `panel` the check counts (checked_keys) whose read failed gets
+        a fresh retry chain (its count reset, so the backoff runs again) and is read
+        again from the current spec — the base span, the wanted view. PARKED, or LIVE
+        on a chart whose X the user holds: LIVE through the LIVE reads (_reissue: the
+        wanted view clipped to the live edge, the window, both un-owned under the
+        tail). Returns the reads asked."""
         tc = self._tc()
-        if tc is None or tc.mode is not Mode.PARKED or self._reads() is None:
+        if tc is None or tc.mode is Mode.PLAYING or self._reads() is None:
             return 0
         pid, n = id(panel), 0
-        for key in self.owned_keys(panel):
+        for key in self.checked_keys(panel):
             for slot in (_BASE, _DETAIL):
                 tag = (pid, key, slot)
                 if not self._fails.get(tag) or not self._idle(tag):
