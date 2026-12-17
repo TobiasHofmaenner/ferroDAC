@@ -11,6 +11,7 @@ was built to avoid).
 
 import os
 import re
+import sys
 import types
 
 import pytest
@@ -20,17 +21,17 @@ import pytest
 # Each of their tests starts ferroDAC benches in processes of their own (released
 # versions among them, extracted from git), so they take minutes and need the
 # release tags: they run only when asked for, by naming the marker in -m (-m fleet,
-# -m "fleet or fidelity") or with FERRODAC_FLEET=1 / FERRODAC_FIDELITY=1. CI runs
-# both in their own job (.github/workflows/tests.yml); the other jobs skip them.
-_OPT_IN = {"fleet": "FERRODAC_FLEET", "fidelity": "FERRODAC_FIDELITY"}
-
-
+# -m "fleet or fidelity") or with FERRODAC_FLEET=1 / FERRODAC_FIDELITY=1, and never
+# on Windows (tests/harness/optin.py says why). CI runs both in their own job on
+# Linux (.github/workflows/tests.yml); the other jobs skip them.
 def pytest_collection_modifyitems(config, items):
+    from tests.harness import optin
     expr = config.getoption("-m", default="") or ""
-    for marker, env in _OPT_IN.items():
-        if os.environ.get(env) == "1" or re.search(rf"\b{marker}\b", expr):
+    for marker in optin.OPT_IN:
+        reason = optin.skip_reason(marker, expr, os.environ, sys.platform)
+        if not reason:
             continue
-        skip = pytest.mark.skip(reason=f"opt-in: -m {marker} or {env}=1")
+        skip = pytest.mark.skip(reason=reason)
         for item in items:
             if item.get_closest_marker(marker) is not None:
                 item.add_marker(skip)

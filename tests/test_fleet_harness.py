@@ -108,3 +108,74 @@ def test_a_benchs_state_reads_back_as_the_arrangement_it_shows():
     assert fleet.rows(state) == rows
     assert fleet.max_points(fleet.shown(state), want) == 0.0
     assert fleet.titles(state)["chart-2"] == "Pressure (mbar)"
+
+
+def test_the_opt_in_harnesses_run_when_asked_for_and_never_on_windows():
+    """``-m`` naming the marker, or its variable at 1, runs it; anything else skips
+    it, saying how to run it; on Windows it is skipped whatever was asked, saying
+    why (tests/harness/optin.py)."""
+    from tests.harness import optin
+    for marker, env in (("fleet", "FERRODAC_FLEET"), ("fidelity", "FERRODAC_FIDELITY")):
+        assert optin.skip_reason(marker, marker, {}, "linux") == ""
+        assert optin.skip_reason(marker, "fleet or fidelity", {}, "darwin") == ""
+        assert optin.skip_reason(marker, "", {env: "1"}, "linux") == ""
+        assert optin.skip_reason(marker, "ui", {}, "linux") == f"opt-in: -m {marker} or {env}=1"
+        assert optin.skip_reason(marker, "ui", {env: "0"}, "linux")
+        for asked in (marker, ""):
+            why = optin.skip_reason(marker, asked, {env: "1"}, "win32")
+            assert "not on Windows" in why and "select()" in why
+    assert optin.skip_reason("fleet", "fleetwood", {}, "linux")     # a word, not a part
+
+
+def test_the_publish_stub_notes_what_it_sent_and_logs_what_it_could_not(tmp_path):
+    """``fleet_bench.hub_publish``, the benches' ``HubClient.publish_project``: with
+    the link up the record goes to the hub through the wire conversion and the
+    client notes its version in ``_project_sent``, as the real method does (so the
+    echo of an earlier publish is not published again); with the link down the hub
+    logs it as unsent and nothing is noted; 1.4.0's client has no
+    ``_project_sent``."""
+    import types
+
+    from tests.harness import fleet_bench
+    hub = FileHub(str(tmp_path))
+    bench = types.SimpleNamespace(name="A", online=True, hub=hub)
+    client = types.SimpleNamespace(_project_sent={})
+    publish = fleet_bench.hub_publish(bench, client)
+    publish({**_rec(3), "sources": [], "windows": [], "git_remote": ""})
+    assert client._project_sent == {PID: 3}
+    assert hub.record()["version"] == 3
+    bench.online = False
+    publish({**_rec(4), "sources": [], "windows": [], "git_remote": ""})
+    assert client._project_sent == {PID: 3}                # not handed over
+    assert hub.record()["version"] == 3
+    assert [(p["version"], p["taken"]) for p in hub.published("A")] == [(3, True)]
+    assert [(p["version"], p["taken"]) for p in hub.unsent("A")] == [(4, None)]
+    bench.online = True
+    publish({**_rec(5), "sources": [], "windows": [], "git_remote": ""})
+    assert client._project_sent == {PID: 5}
+    old = types.SimpleNamespace()                            # 1.4.0's client
+    fleet_bench.hub_publish(bench, old)({**_rec(6), "sources": [], "windows": [],
+                                         "git_remote": ""})
+    assert not hasattr(old, "_project_sent") and hub.record()["version"] == 6
+
+
+def test_moved_measures_the_splits_of_one_scope():
+    """``fleet.moved``, which every drag of the fleet tests checks: how far the
+    splits of the workspace or of one group box moved, in points, and infinitely
+    far when a drag changed the structure."""
+    import copy
+
+    def tree(top, inner):
+        return {"format": 1, "areas": {"top": {"size": 1.0, "node": {
+            "split": "h", "sizes": top, "items": [{"panel": "a"}, {"panel": "g"}]}}},
+            "groups": {"g": {"areas": {"top": {"size": 1.0, "node": {
+                "split": "h", "sizes": inner, "items": [{"panel": "x"}, {"panel": "y"}]}}}}}}
+    t0 = tree([0.5, 0.5], [0.3, 0.7])
+    assert fleet.moved(t0, tree([0.5, 0.5], [0.4, 0.6])) == 0.0
+    assert fleet.moved(t0, tree([0.5, 0.5], [0.4, 0.6]), "g") == pytest.approx(10.0)
+    assert fleet.moved(t0, tree([0.6, 0.4], [0.3, 0.7])) == pytest.approx(10.0)
+    assert fleet.moved(t0, tree([0.6, 0.4], [0.3, 0.7]), "g") == 0.0
+    swapped = copy.deepcopy(t0)
+    swapped["groups"]["g"]["areas"]["top"]["node"]["split"] = "v"
+    assert fleet.moved(t0, swapped, "g") == float("inf")
+    assert fleet.moved(t0, swapped) == 0.0

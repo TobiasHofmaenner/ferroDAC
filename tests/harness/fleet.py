@@ -320,3 +320,22 @@ def max_points(a, b) -> float:
     structure or tab order differs; the front tab is not compared)."""
     from ferrodac.core import arrangement as A
     return A.max_error(A.canonical(a), A.canonical(b))
+
+
+def moved(a, b, scope: str = "") -> float:
+    """How far the splits of one scope moved from tree ``a`` to tree ``b``, in
+    points: the workspace (``""``) or the group box ``scope``. Infinite when the
+    scope's structure or tab order changed (a separator drag never does that)."""
+    import math
+
+    from ferrodac.core import arrangement as A
+    worst = 0.0
+    for where, kind, pp in A.errors(A.canonical(a), A.canonical(b)):
+        head = where.split("/")[0]
+        mine = head.startswith(f"{scope}:") if scope else ":" not in head
+        if not mine or kind == "front tab":
+            continue
+        if kind not in ("proportion", "area"):
+            return math.inf
+        worst = max(worst, pp)
+    return worst

@@ -98,9 +98,21 @@ class FileHub:
         self._write("connected.json", sorted(names))
 
     def published(self, bench: "str | None" = None) -> list:
-        """Every publish a bench made, taken or not: ``{bench, version, taken, record}``."""
+        """Every publish a bench sent to the hub, taken or not: ``{bench, version,
+        taken, record}``."""
         return [p for p in self._lines("published.jsonl")
-                if bench is None or p["bench"] == bench]
+                if p["taken"] is not None and (bench is None or p["bench"] == bench)]
+
+    def unsent(self, bench: "str | None" = None) -> list:
+        """Every publish a bench made while its link was down (not sent, nor held,
+        as the client drops it): ``{bench, version, taken: None, record}``."""
+        return [p for p in self._lines("published.jsonl")
+                if p["taken"] is None and (bench is None or p["bench"] == bench)]
+
+    def drop(self, rec: dict, sender: str) -> None:
+        """A publish ``sender`` made with no link: logged, never taken."""
+        self._append("published.jsonl", {"bench": sender, "version": int(rec["version"]),
+                                         "taken": None, "record": rec})
 
     def take(self, rec: dict, sender: str = "") -> bool:
         """A record published by ``sender`` ("": put there by the test). ``rec`` is
@@ -124,6 +136,31 @@ class FileHub:
         except FileNotFoundError:
             pass
         return out
+
+
+def hub_publish(bench, client):
+    """``HubClient.publish_project`` of one bench, on the file hub: with the link
+    up, the record goes through the real wire conversion to ``bench.hub`` and
+    ``client._project_sent`` notes its version, as the real method does (a record
+    older than this bench's copy that arrives later is then the echo of this
+    publish, not a reason to publish again: ``_apply_project``); with the link
+    down it is not sent, nor held, and the hub logs it as unsent. 1.4.0's client
+    keeps no ``_project_sent``."""
+    def publish(rec):
+        if not rec:
+            return None
+        if not bench.online:
+            bench.hub.drop(json.loads(json.dumps(rec)), bench.name)
+            return None
+        from ferrodac.net import convert
+        wire = convert.project_to_proto(rec)
+        bench.hub.take(convert.project_from_proto(wire), bench.name)
+        sent = getattr(client, "_project_sent", None)
+        if isinstance(sent, dict):
+            pid = rec.get("id") or ""
+            sent[pid] = max(sent.get(pid, 0), int(rec.get("version") or 1))
+        return None
+    return publish
 
 
 # -- the bench -------------------------------------------------------------------
@@ -207,6 +244,7 @@ class Bench:
         from ferrodac.ui.app import MainWindow
         engine = Engine()
         manager = DeviceManager(load_builtin_drivers(), engine=engine, registry=None)
+        self._plug_in_saved(manager)
         w = MainWindow(manager, engine, app_dir=self.data)
         self.w = w
         self.messages = []
@@ -233,17 +271,35 @@ class Bench:
         self.settle(0.2)
         return self.op_state()
 
+    def _instruments_path(self) -> str:
+        return os.path.join(self.dir, "fleet-instruments.json")
+
+    def _plug_in_saved(self, manager) -> None:
+        """The instruments plugged into this machine (``op_plug_in``) are in every
+        session its app writes: ``export_active`` lists them."""
+        try:
+            with open(self._instruments_path(), encoding="utf-8") as fh:
+                entries = json.load(fh)
+        except FileNotFoundError:
+            return
+        manager.export_active = lambda entries=entries: json.loads(json.dumps(entries))
+
+    def op_plug_in(self, entries):
+        """Instruments connected to this bench, for good (restarts, other versions
+        on this machine): every session and layout file its app rebuilds lists
+        ``entries`` as its ``devices``, as ``DeviceManager.export_active`` would
+        for a connected instrument. No device runs (no thread, no data): an entry
+        names hardware no bench discovers, so a bench that requests it waits for
+        it, as for an instrument that is not plugged in there."""
+        with open(self._instruments_path(), "w", encoding="utf-8") as fh:
+            json.dump(entries, fh)
+        self._plug_in_saved(self.w.manager)
+        return True
+
     def _attach_hub(self, git: bool) -> None:
         w = self.w
         w.hub._viewer = self._inert()        # the hub looks connected
-        from ferrodac.net import convert
-
-        def publish(rec, self=self):
-            if not self.online:
-                return None                  # no link: not sent (nor held), as the client
-            wire = convert.project_to_proto(rec)
-            return self.hub.take(convert.project_from_proto(wire), self.name)
-        w.hub.publish_project = publish
+        w.hub.publish_project = hub_publish(self, w.hub)
         s = self._sync()
         if s is not None and git:
             s._allow_local = True            # the world's bare repo is a local path
@@ -267,9 +323,14 @@ class Bench:
         return self.op_state()
 
     def op_offline(self):
-        """The hub link drops: publishes are not sent, nothing is delivered."""
+        """The hub link drops: publishes are not sent (the hub logs them as unsent),
+        nothing is delivered, and what the client noted as sent goes with the link
+        (``HubClient.disconnect`` clears ``_project_sent``)."""
         self.online = False
         self.hub.set_connected(self.name, False)
+        sent = getattr(self.w.hub, "_project_sent", None)
+        if isinstance(sent, dict):
+            sent.clear()
         s = self._sync()
         if s is not None:
             s.set_connected(False)
@@ -295,6 +356,28 @@ class Bench:
             self.settle(0.05)
         self.settle(0.2)
         return n
+
+    def op_deliver_during_sync(self, gap=0.05):
+        """The race ``op_deliver`` keeps out of the alternation (DESIGN §8.5.16):
+        one git sync of the shared project is started, and every record the hub
+        took since this bench's last delivery is applied while it runs, ``gap``
+        seconds apart, as a real hub delivers them whatever git is doing. Returns
+        whether the sync started, how many records were applied and how many of
+        them while it was still running, and the sync's error ("" when it
+        succeeded)."""
+        s = self._sync()
+        _settle(self.app, cond=self._idle, timeout=30.0)
+        started = s.sync(PID, "fleet")
+        applied = during = 0
+        for rec in self.hub.pop(self.name):
+            during += bool(s.in_flight(PID))
+            self.w.hub._on_project_gui(json.loads(json.dumps(rec)))
+            applied += 1
+            _settle(self.app, gap)
+        self.settle(0.2)
+        last_error = getattr(s, "last_error", None)          # 1.4.0 has none
+        return {"started": bool(started), "applied": applied, "during": during,
+                "error": last_error(PID) if last_error is not None else ""}
 
     def op_switch(self, pid=PID):
         self.w._switch_project(pid)
@@ -388,12 +471,15 @@ class Bench:
     def op_drag(self, panel, dx=0, dy=0, edge="right", group=None):
         """A real mouse drag of the separator on ``edge`` of ``panel``'s dock (in
         the workspace, or in group box ``group``), sent through the window like a
-        real click."""
+        real click. Returns the docks' geometry after it, and Qt's state of the
+        workspace and the group boxes before and after it (``session``, as in a
+        state), so a test can check that the drag moved what it meant to move."""
         from qtpy.QtCore import QPoint, Qt
         from qtpy.QtTest import QTest
         w = self.w
         d = w.dashboard
         area = d.panel(group).area if group else w.workspace
+        before = self._session()
         dock = self._dock_of(area, panel)
         g = dock.geometry()
         x, y = {"right": (g.x() + g.width() + 2, g.y() + g.height() // 2),
@@ -410,7 +496,17 @@ class Bench:
         if arranger is not None:
             _settle(self.app, cond=lambda: not arranger.busy, timeout=5.0)
         _settle(self.app, 0.1)
-        return self._geometry(area)
+        return {"geometry": self._geometry(area), "before": before,
+                "after": self._session()}
+
+    def _workspace_blob(self) -> str:
+        return base64.b64encode(bytes(self.w.workspace.saveState())).decode("ascii")
+
+    def _session(self) -> dict:
+        """Qt's own state of the workspace and the exported layout (each group box's
+        state in its panel's ``state["dock"]``): what ``fleet.shown`` decodes."""
+        return {"dock": {"workspace": self._workspace_blob()},
+                "layout": self.w.dashboard.export_layout()}
 
     def _dock_of(self, area, pid):
         docks = getattr(area, "_docks", {})
@@ -463,7 +559,6 @@ class Bench:
         copies kept aside, and on a version with the arrangement engine, its
         intent and this bench's records."""
         w = self.w
-        d = w.dashboard
         out = {"version": self.version(), "bench": self.name}
         p = w._project_mgr.active
         out["project"] = getattr(p, "id", None)
@@ -471,12 +566,11 @@ class Bench:
         out["layout"] = (os.path.splitext(os.path.basename(w._active_layout_path))[0]
                          if w._active_layout_path else None)
         try:
-            layout = d.export_layout()
+            out["session"] = self._session()
         except Exception:                    # noqa: BLE001 — reported in the state
-            layout = None
+            out["session"] = {"dock": {"workspace": self._workspace_blob()},
+                              "layout": None}
             out["export_error"] = traceback.format_exc()
-        out["session"] = {"dock": {"workspace": base64.b64encode(
-            bytes(w.workspace.saveState())).decode("ascii")}, "layout": layout}
         key = getattr(w, "_layout_content_key", None)       # 1.4.0 has none
         out["content_key"] = key() if key is not None else None
         out["window"] = [w.width(), w.height()]
