@@ -138,6 +138,9 @@ def _split_errors(w, want):
 
         def at_min(pid, axis, docks=docks):
             d = docks[pid]
+            g = d.geometry()                     # parked behind a tab (Qt moves it
+            if d.isHidden() or g.x() < 0 or g.y() < 0:   # off the area): not laid out
+                return False
             m = d.minimumSizeHint().expandedTo(d.minimumSize())
             return d.width() <= m.width() if axis == "h" else d.height() <= m.height()
 
