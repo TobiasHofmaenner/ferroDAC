@@ -18,7 +18,13 @@ API alike:
 - **Save arrangement as new layout** (Q-A2) writes a new layout with the live
   content and this arrangement, and binds this window to it; the original is not
   touched. Its default name is "<layout>_<bench>": a layout's name is its file's
-  stem, where "(" and " " would become "_".
+  stem, where "(" and " " would become "_". A name that differs from an existing
+  layout's only in upper and lower case is refused too (one file on Windows). In a
+  project only this computer uses the layout already saves its arrangement itself,
+  so the action is not offered there.
+- A dialog runs an event loop in which a record can open another project or
+  layout: an action that goes on after its question, its name dialog or a running
+  sync goes on only while the same layout of the same project is open.
 - **Reset to the shared arrangement** (or, when nothing of this bench's is on
   screen, **Show the shared arrangement now**) applies the newest shared one the
   file holds, keeping this bench's as ``before``; **Undo reset** / **Back to my
@@ -41,7 +47,7 @@ from qtpy.QtWidgets import QMenu, QMessageBox, QPushButton
 
 from ..core import arrangement as A
 from ..core.errors import report
-from ..core.layoutbase import bench_label, unique_layout_name
+from ..core.layoutbase import bench_label
 from . import arrangement_chip as T
 from ._common import app_settings
 from .arrangement_chip import (CHANGED, CHANGED_NEWER, PILL_MS, PILL_TEXT, SAME, UPDATED,
@@ -59,6 +65,29 @@ def stored_name(p, name: str) -> str:
     """The name a layout called ``name`` gets in project ``p``: its file's stem
     (characters other than letters, digits, "." and "-" become "_")."""
     return os.path.splitext(os.path.basename(p.layout_path(name)))[0]
+
+
+def existing_layout(p, name: str) -> "str | None":
+    """The layout of project ``p`` that a layout called ``name`` would be stored
+    as, ignoring upper and lower case, or None. Windows (the lab PCs) keeps
+    "Main_durga" and "main_durga" in one file, so a second layout of that name would
+    overwrite the first there when the project reaches it."""
+    want = stored_name(p, name)
+    for have in p.layouts():
+        if have.casefold() == want.casefold():
+            return have
+    return want if os.path.exists(p.layout_path(want)) else None
+
+
+def unique_name(p, base: str) -> str:
+    """``base`` as stored, or "<base>_2", "<base>_3" …: the first name no layout of
+    project ``p`` has, ignoring upper and lower case."""
+    base = stored_name(p, base)
+    name, n = base, 1
+    while existing_layout(p, name) is not None:
+        n += 1
+        name = f"{base}_{n}"
+    return name
 
 
 class Refused(Exception):
@@ -86,8 +115,8 @@ class ArrangementActions(QObject):
         #: answers a Share's question: (text, theirs: bool) -> "theirs" | "replace" |
         #: "cancel" (a QMessageBox; tests replace it)
         self.ask: Callable[[str, bool], str] = self._ask_box
-        #: asks the name of a new layout: (layout, default, shared) -> name | None
-        self.ask_name: Callable[[str, str, bool], "str | None"] = self._ask_name_dialog
+        #: asks the name of a new layout: (layout, default) -> name | None
+        self.ask_name: Callable[[str, str], "str | None"] = self._ask_name_dialog
 
     # -- what is open --------------------------------------------------------------
     def _context(self, *, act: bool = False):
@@ -103,8 +132,31 @@ class ArrangementActions(QObject):
         if p is None or not path or stem is None or store is None:
             raise Refused(T.no_layout_text())
         if act and not w._arranger.ready:
-            raise Refused("The dashboard is still being opened: try again in a moment.")
+            raise Refused(T.opening_text())
         return p, stem, path, store
+
+    def _at(self, p, path: str) -> tuple:
+        """Where an action started: (project id, layout file)."""
+        return (p.id, self._w._norm_dir(path))
+
+    def _here(self, at: "tuple | None", done: str):
+        """The open layout's context for an action, as ``_context(act=True)``.
+        ``at`` (``_at``) is where the action started when it goes on after its
+        question, its name dialog or a running sync: a dialog runs an event loop in
+        which a hub record can open another project or layout, so then the same
+        layout of the same project must still be open, else it is refused and
+        nothing is ``done``."""
+        try:
+            ctx = self._context()
+        except Refused:
+            if at is None:
+                raise
+            raise Refused(T.moved_text(done)) from None
+        if at is not None and self._at(ctx[0], ctx[2]) != at:
+            raise Refused(T.moved_text(done))
+        if not self._w._arranger.ready:
+            raise Refused(T.opening_text())
+        return ctx
 
     def status(self) -> dict:
         """The open layout's arrangement on this bench: ``state`` (the chip's),
@@ -170,7 +222,8 @@ class ArrangementActions(QObject):
         arrangement (not a tab switch: §8.5.6's diff) drops the arrangement kept to
         bring back (``before``: until the next gesture, §8.5.4). The first gesture
         that lights the chip says once, on this machine, what it means; in full
-        screen a pill says so for 4 s each time."""
+        screen a pill says so for 4 s each time, and the one-time line waits for the
+        status bar (``on_fullscreen_left``)."""
         w = self._w
         was = self.state
         seen = self._seen
@@ -190,10 +243,21 @@ class ArrangementActions(QObject):
             return
         if getattr(w, "_fullscreen", None) is not None:
             w._show_fs_note(PILL_TEXT, PILL_MS, color=T.CHIP_COLOR)
+            return
+        self._say_first_once()
+
+    def on_fullscreen_left(self) -> None:
+        """Full screen ended: the status bar is back, so a lit chip's one-time line
+        that full screen hid is said now."""
+        if self.state in (CHANGED, CHANGED_NEWER):
+            self._say_first_once()
+
+    def _say_first_once(self) -> None:
+        """The one-time status line at the first change (once per machine)."""
         settings = app_settings()
         if str(settings.value(FIRST_SAID, "")) != "1":
             settings.setValue(FIRST_SAID, "1")
-            w.statusBar().showMessage(T.first_change_text(), 15000)
+            self._w.statusBar().showMessage(T.first_change_text(), 15000)
 
     def on_arrival(self, pid: str) -> None:
         """A hub record or a git sync changed project ``pid``'s files: the Share's
@@ -244,9 +308,10 @@ class ArrangementActions(QObject):
         else:
             share = ("Share arrangement", T.SHARE_REACH.format(name=stem), True,
                      self._menu_share)
-        save = ("Save arrangement as new layout…",
-                T.SAVE_AS_REACH if colleagues else T.SAVE_AS_REACH_SOLO.format(name=stem),
-                True, self._menu_save_as)
+        save = (("Save arrangement as new layout…", T.SAVE_AS_REACH, True,
+                 self._menu_save_as) if colleagues else
+                ("Save arrangement as new layout…", T.solo_save_as_text(stem), False,
+                 None))
         if not colleagues:
             reset = ("Reset to the shared arrangement", T.solo_text(stem), False, None)
         elif state == UPDATED:
@@ -350,16 +415,15 @@ class ArrangementActions(QObject):
             return "replace"
         return "cancel"
 
-    def _ask_name_dialog(self, stem: str, default: str, shared: bool) -> "str | None":
+    def _ask_name_dialog(self, stem: str, default: str) -> "str | None":
         p = self._w._project_mgr.active
 
-        def exists(name: str) -> bool:
-            return p is not None and os.path.exists(p.layout_path(name))
+        def taken(name: str) -> "str | None":
+            return existing_layout(p, name) if p is not None else None
 
         def stored(name: str) -> str:
             return stored_name(p, name) if p is not None else name
-        dlg = SaveArrangementDialog(stem, default, exists, shared=shared,
-                                    stored=stored, parent=self._w)
+        dlg = SaveArrangementDialog(stem, default, taken, stored=stored, parent=self._w)
         ok = dlg.exec() == SaveArrangementDialog.DialogCode.Accepted
         name = dlg.name()
         dlg.deleteLater()
@@ -386,56 +450,77 @@ class ArrangementActions(QObject):
 
     def share(self, *, replace: "bool | None" = None, ask: bool = True) -> str:
         """Share arrangement (DESIGN §8.5.6): this bench's arrangement of the open
-        layout becomes its shared one. Refused (Refused, with the reason) when no
-        layout of a project with colleagues is open, when the file cannot be read,
-        or when the dashboard did not load the bound file (a hub project's error
-        paths, ``_loaded_from``). When the file holds a newer shared arrangement, or
-        one this version cannot read, it asks first (``ask``; "Show theirs" is
-        Reset) — or, for the local API, goes on only with ``replace`` True and is
-        otherwise refused with the question. While the project's sync runs the
-        write waits for its end. Returns the status text."""
+        layout becomes its shared one. Refused (Refused, with the reason) as the menu
+        entry is disabled: no layout of a project with colleagues open, a dashboard
+        that did not load the bound file (a hub project's error paths,
+        ``_loaded_from``), nothing of this bench's on screen (the shared arrangement
+        from a Share, or a newer one waiting); and when the file cannot be read.
+        When the file holds a newer shared arrangement, or one this version cannot
+        read, it asks first (``ask``: the menu; "Show theirs" is Reset), and asks
+        again when what it asked about changed before the write — or, for the local
+        API (``ask`` False), goes on only with ``replace`` True and is otherwise
+        refused with the question. While the project's sync runs the menu's Share
+        waits for its end; the API's is refused (it would answer before knowing).
+        Returns the status text ("" when the question was cancelled)."""
+        return self._share(replace=bool(replace), ask=ask, at=None, answered=None)
+
+    @staticmethod
+    def _question(data, rec, stem: str) -> "tuple | None":
+        """What Share asks before it replaces the file's shared arrangement ``data``
+        against this machine's record ``rec``: (what it asks about, the question,
+        whether "Show theirs" applies), or None when it need not ask."""
+        status, key = A.file_key(data)
+        newer = A.newer_key(data, rec)
+        if newer is not None:
+            return ("newer", A.order(newer)), T.newer_question(stem, newer), True
+        if status in ("newer", "invalid"):
+            return ((status, json.dumps(key, sort_keys=True, default=str)),
+                    T.unreadable_question(stem), False)
+        return None
+
+    def _share(self, *, replace: bool, ask: bool, at: "tuple | None",
+               answered: "tuple | None") -> str:
+        """Share, from its start (``at`` None) or going on after its question or a
+        sync (``at``: where it started; ``answered``: what the user answered
+        Replace to)."""
         w = self._w
-        p, stem, path, store = self._context(act=True)
+        p, stem, path, store = self._here(at, "shared")
         if not A.has_colleagues(p):
             raise Refused(T.solo_text(stem))
         if getattr(p, "is_hub", False) and not w._loaded_from(path):
             raise Refused(T.not_loaded_text(stem))
+        st = self.status()                          # the menu's own refusals
+        if st["state"] == UPDATED:
+            raise Refused(T.waiting_share_text(stem, st["newer"]))
+        if st["state"] == SAME and (st["shared"] or {}).get("from") == "key":
+            raise Refused(T.nothing_to_share_text(stem))
         data = self._read_file(path, stem)
-        status, _key = A.file_key(data)
-        newer = A.newer_key(data, store.record(stem))
-        if status in ("newer", "invalid") or newer is not None:
-            question = (T.newer_question(stem, newer) if newer is not None
-                        else T.unreadable_question(stem))
-            if replace is None and ask:
-                answer = self.ask(question, newer is not None)
+        asks = self._question(data, store.record(stem), stem)
+        if asks is not None and asks[0] != answered:
+            about, question, theirs = asks
+            if not ask:
+                if not replace:
+                    raise Refused(question + " (Nothing was shared; pass replace: true "
+                                  "to replace it.)")
+            else:
+                start = self._at(p, path)
+                answer = self.ask(question, theirs)
                 if answer == "theirs":
+                    self._here(start, "changed")
                     return self.reset()
                 if answer != "replace":
                     return ""
-                replace = True
-            if not replace:
-                raise Refused(question + " (Nothing was shared; pass replace: true to "
-                              "replace it.)" if not ask else question)
+                return self._share(replace=True, ask=True, at=start, answered=about)
         if w._sync_running(p):
-            pid = p.id
-            w._when_sync_done(pid, lambda: self._after_sync(
-                pid, path, lambda: self.share(replace=replace, ask=ask)))
+            if not ask:
+                raise Refused(T.sync_running_text())
+            start, pid = self._at(p, path), p.id
+            w._when_sync_done(pid, lambda: self._menu(lambda: self._share(
+                replace=replace, ask=True, at=start, answered=answered)))
             text = f"Sharing the arrangement of “{stem}” once the project sync has finished…"
             self._say(text, 6000)
             return text
         return self._share_now(p, stem, path, store)
-
-    def _after_sync(self, pid: str, path: str, fn: Callable[[], str]) -> None:
-        """A layout write that waited for a sync of ``pid``: it runs when the same
-        layout of the same project is still open."""
-        w = self._w
-        p = w._project_mgr.active
-        if (p is None or p.id != pid or not w._active_layout_path
-                or w._norm_dir(w._active_layout_path) != w._norm_dir(path)):
-            self._say("The arrangement was not shared or saved: another layout was "
-                      "opened before the project sync finished.", 10000)
-            return
-        self._menu(fn)
 
     def _live_blobs(self) -> dict:
         """The Legacy copy of the arrangement on screen: the workspace's blob and
@@ -484,7 +569,7 @@ class ArrangementActions(QObject):
             text = (f"The arrangement of “{stem}” is saved in the layout but could not "
                     "be published (see the log); it goes out with the layout's next "
                     "change.")
-            w._commit_project(f"Layout arrangement: {stem}")
+            w._commit_project(f"Layout arrangement: {stem}", say=text)
             self._say(text, 15000)
             self.refresh()
             return text
@@ -503,7 +588,9 @@ class ArrangementActions(QObject):
         replaces the sharer's file. When a record of the project that arrives
         within ten minutes leaves the layout file without this Share (no key, or an
         earlier one), the Share is written into it (with the file's content) and
-        published once more. Never twice."""
+        published once more. Never twice, and never after a later Share reached the
+        file: the later stamp wins on every bench, so this one is not put back over
+        it (also when an older bench drops that later key afterwards)."""
         r = self._retry
         if not r or r["pid"] != pid:
             return
@@ -519,13 +606,26 @@ class ArrangementActions(QObject):
         if not os.path.exists(path):              # deleted by a colleague: not put back
             self._retry = None
             return
-        if not self._lacks(w._read_session_data(path), r):
+        data = w._read_session_data(path)
+        if self._overtaken(data, r):              # a later Share replaced this one
+            self._retry = None
+            return
+        if not self._lacks(data, r):
             return
         self._retry = None
         if w._sync_running(p):
             w._when_sync_done(pid, lambda: self._put_back(p, path, r))
             return
         self._put_back(p, path, r)
+
+    @staticmethod
+    def _overtaken(data, r) -> bool:
+        """The file ``data`` holds a valid key ordered after the Share ``r``'s."""
+        if data is None:
+            return False
+        status, key = A.file_key(data)
+        return status == "valid" and A.order(A.key_info(key)) > A.order(
+            A.key_info(r["key"]))
 
     @staticmethod
     def _lacks(data, r) -> bool:
@@ -560,42 +660,62 @@ class ArrangementActions(QObject):
         """Save arrangement as new layout (Q-A2): a new layout ``name`` (asked when
         None and ``ask``; else "<layout>_<bench>" made unique) with the live
         content and the arrangement on screen as its shared one; this window
-        switches to it. A name that exists is refused: it never replaces a layout.
-        The original layout's file is not touched; only once the new file is
-        written and bound does its ``local`` here become null. Returns the status
-        text ("" when the dialog was cancelled)."""
-        w = self._w
-        p, stem, path, _store = self._context(act=True)
-        colleagues = A.has_colleagues(p)
+        switches to it. A name that exists, also only in another case, is refused:
+        it never replaces a layout. Not in a project only this computer uses (its
+        layout already saves its arrangement). The original layout's file is not
+        touched; only once the new file is written and bound does its ``local``
+        here become null. While the project's sync runs the menu's waits for its
+        end; the API's (``ask`` False) is refused. Returns the status text ("" when
+        the dialog was cancelled)."""
+        p, stem, path, _store = self._here(None, "saved")
+        if not A.has_colleagues(p):
+            raise Refused(T.solo_save_as_text(stem))
         if name is None:
-            default = stored_name(p, unique_layout_name(p, f"{stem}_{bench_label()}"))
-            name = self.ask_name(stem, default, colleagues) if ask else default
-            if name is None:
-                return ""
+            default = unique_name(p, f"{stem}_{bench_label()}")
+            if not ask:
+                name = default
+            else:
+                start = self._at(p, path)
+                name = self.ask_name(stem, default)
+                if name is None:
+                    return ""
+                return self._save_as(name, ask=True, at=start)
+        return self._save_as(name, ask=ask, at=None)
+
+    def _save_as(self, name: str, *, ask: bool, at: "tuple | None") -> str:
+        """Save as, with its name; ``at``: where it started, when it goes on after
+        its dialog or a sync."""
+        w = self._w
+        p, stem, path, _store = self._here(at, "saved")
+        if not A.has_colleagues(p):
+            raise Refused(T.solo_save_as_text(stem))
         name = str(name).strip()
         if not name:
             raise Refused("The new layout needs a name.")
         new_path = p.layout_path(name)
         name = stored_name(p, name)                # a layout's name is its file's
-        if os.path.exists(new_path):
-            raise Refused(T.exists_text(name))
+        have = existing_layout(p, name)
+        if have is not None:
+            raise Refused(T.exists_text(have, name))
         if w._sync_running(p):
-            pid = p.id
-            w._when_sync_done(pid, lambda: self._after_sync(
-                pid, path, lambda: self.save_as(name, ask=False)))
+            if not ask:
+                raise Refused(T.sync_running_text())
+            start, pid = self._at(p, path), p.id
+            w._when_sync_done(pid, lambda: self._menu(
+                lambda: self._save_as(name, ask=True, at=start)))
             text = f"Saving “{name}” once the project sync has finished…"
             self._say(text, 6000)
             return text
-        return self._save_as_now(p, stem, name, new_path, colleagues)
+        return self._save_as_now(p, stem, name, new_path)
 
-    def _save_as_now(self, p, stem: str, name: str, new_path: str,
-                     colleagues: bool) -> str:
+    def _save_as_now(self, p, stem: str, name: str, new_path: str) -> str:
         w = self._w
         if w._autosave_timer.isActive() and getattr(w, "_autosave_on", False):
             w._autosave_timer.stop()               # content first: into the layout it
             w._do_autosave()                       # was made in
-        if os.path.exists(new_path):
-            raise Refused(T.exists_text(name))
+        have = existing_layout(p, name)
+        if have is not None:
+            raise Refused(T.exists_text(have, name))
         try:
             w._write_session(new_path)             # the live content + this arrangement
         except Exception as exc:                   # noqa: BLE001 — reported; refused
@@ -619,7 +739,7 @@ class ArrangementActions(QObject):
                 report(log, "layout autosave", key=new_path)
         w._refresh_explorer()
         self._publish(p)                           # (else: with the layout's next change)
-        text = T.saved_as_text(name, stem, colleagues)
+        text = T.saved_as_text(name, stem)
         w._commit_project(f"Layout: {name} (arrangement of {stem})", say=text)
         self._say(text, 12000)
         self.refresh()

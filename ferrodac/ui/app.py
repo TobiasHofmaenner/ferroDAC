@@ -48,7 +48,7 @@ from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_re
 from ..core.tag import curated_device_ids
 from ._common import app_settings, color_for, fmt, recording_refusal
 from .arrangement import Arranger
-from .arrangement_actions import ArrangementActions
+from .arrangement_actions import ArrangementActions, existing_layout
 from .hubclient import ConnectHubDialog, HubController
 from .interactions import HubReasks, PendingInteractions, RequestsPanel, RequestToast
 from .logview import LogPanel, QtLogHandler, SyncStatusWidget
@@ -885,6 +885,7 @@ class MainWindow(QMainWindow):
         # chip, View ▸ Arrangement and the three actions (DESIGN §8.5.6)
         self._arr_actions = ArrangementActions(self)
         self.statusBar().addPermanentWidget(self._arr_actions.chip)
+        self._arranger.fitted.connect(self._arr_actions.refresh_soon)   # panels changed
         view.addSeparator()
         self.edit_action = view.addAction("Edit layout")
         self.edit_action.setCheckable(True)
@@ -1378,6 +1379,9 @@ class MainWindow(QMainWindow):
                 self._redock_strays("leaving full screen")
         if self.fullscreen_action.isChecked() != on:
             self.fullscreen_action.setChecked(on)      # a direct call keeps the menu in step
+        acts = getattr(self, "_arr_actions", None)
+        if not on and acts is not None:                # the arrangement chip's one-time
+            acts.on_fullscreen_left()                  # line, which full screen hid
 
     def _show_fullscreen_hint(self) -> None:
         """A pill over the workspace for a few seconds: how to get back."""
@@ -7099,6 +7103,9 @@ class MainWindow(QMainWindow):
             return
         path = p.layout_path(name)
         existed = os.path.exists(path)
+        same = None if existed else existing_layout(p, name)
+        if same is not None:                       # another case of an existing name:
+            name, path, existed = same, p.layout_path(same), True   # one file on Windows
         if existed and QMessageBox.question(
                 self, "Replace layout?",
                 f"A layout named “{name}” already exists. Replace it?") \

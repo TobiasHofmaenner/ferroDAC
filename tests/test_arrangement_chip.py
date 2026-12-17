@@ -165,8 +165,10 @@ def test_a_drag_out_and_back_leaves_the_chip_out(qapp, make_window, tmp_path):
 def test_a_solo_project_has_no_chip_and_view_arrangement_says_why(
         qapp, make_window, tmp_path):
     """A project only this computer uses (no hub, no git remote) has no chip and
-    no Share or Reset (Q-A6): its layouts hold their arrangement directly. View ▸
-    Arrangement says so; Save arrangement as new layout stays."""
+    no Share, Reset or Save arrangement as new layout (Q-A6): its layouts hold their
+    arrangement directly, so "“Main” stays as it is" would not be true (the drag
+    is in Main.json already). View ▸ Arrangement says so and points to File ▸ Add
+    Layout; Back to my arrangement stays."""
     w = _bench(qapp, make_window, tmp_path / "A")
     p = w._project_mgr.track(str(tmp_path / "Solo"), "Solo")
     os.makedirs(p.layouts_dir, exist_ok=True)
@@ -179,13 +181,21 @@ def test_a_solo_project_has_no_chip_and_view_arrangement_says_why(
     assert e["Share arrangement"][0] is False
     assert "a project only this computer uses" in e["Share arrangement"][1]
     assert e["Reset to the shared arrangement"][0] is False
-    assert e["Save arrangement as new layout…"][0] is True
-    assert "“Main” stays as it is" in e["Save arrangement as new layout…"][1]
+    assert e["Save arrangement as new layout…"] == (False, (
+        "“Main” belongs to a project only this computer uses: it saves its arrangement "
+        "itself, so it already holds the one on screen. File ▸ Add Layout… keeps a copy "
+        "under another name."))
+    _pump(qapp, timeout=2.0)                        # the drag's own save (1.5 s)…
+    assert _same(_read(p.layout_path("Main"))["arrangement"], _shown(w))   # …in Main
     from ferrodac.ui.arrangement_actions import Refused
     with pytest.raises(Refused, match="only this computer uses"):
         w._arr_actions.share()
     with pytest.raises(Refused, match="only this computer uses"):
         w._arr_actions.reset()
+    w._arr_actions.ask_name = lambda stem, default: pytest.fail("no name is asked")
+    with pytest.raises(Refused, match="File ▸ Add Layout"):
+        w._arr_actions.save_as()
+    assert p.layouts() == ["Main"]
     store = w._arrangement_store()                  # an arrangement kept at an open
     store.set_before("Main", L, "file changed")     # (the file was written elsewhere)
     assert _entries(w)["Back to my arrangement"][0]
@@ -568,14 +578,14 @@ def test_save_arrangement_as_new_layout(qapp, make_window, tmp_path, monkeypatch
     sent = len(hub.published[w])
     seen = []
 
-    def name(stem, default, shared):
-        seen.append((stem, default, shared))
+    def name(stem, default):
+        seen.append((stem, default))
         return default
     w._arr_actions.ask_name = name
     text = w._arr_actions.save_as()
     from ferrodac.ui.arrangement_actions import stored_name
     new = stored_name(p, f"Main_{bench_label()}")
-    assert seen == [("Main", new, True)]
+    assert seen == [("Main", new)]
     assert text == f"Now working in “{new}”. “Main” is unchanged for everyone."
     assert os.path.basename(w._active_layout_path) == f"{new}.json"
     assert w.windowTitle().startswith(f"ferroDAC — Shared — {new}")
@@ -618,7 +628,8 @@ def test_the_save_as_dialog_names_the_layout_and_refuses_an_existing_name(qapp):
     from qtpy.QtWidgets import QDialogButtonBox
 
     from ferrodac.ui.arrangement_chip import SaveArrangementDialog
-    dlg = SaveArrangementDialog("Main", "Main (LABOR-1)", lambda n: n == "Other")
+    dlg = SaveArrangementDialog("Main", "Main (LABOR-1)",
+                                lambda n: "Other" if n.casefold() == "other" else None)
     save = dlg.buttons.button(QDialogButtonBox.StandardButton.Save)
     assert dlg.info.text() == (
         "“Main (LABOR-1)” starts as a copy of “Main” with this arrangement. Everyone "
@@ -627,7 +638,12 @@ def test_the_save_as_dialog_names_the_layout_and_refuses_an_existing_name(qapp):
         "“Main”.")
     assert save.isEnabled() and dlg.edit.toolTip() and save.toolTip()
     dlg.edit.setText("Other")
-    assert not save.isEnabled() and "already exists" in dlg.warn.text()
+    assert not save.isEnabled() and dlg.warn.text().startswith(
+        "A layout named “Other” already exists. ")
+    dlg.edit.setText("other")                       # one file on Windows
+    assert not save.isEnabled() and dlg.warn.text().startswith(
+        "A layout named “Other” already exists (“other” would be the same file on "
+        "Windows).")
     dlg.edit.setText("  ")
     assert not save.isEnabled()
     dlg.deleteLater()
@@ -692,6 +708,8 @@ def test_the_four_api_verbs_with_their_reach(qapp, make_window, tmp_path):
     assert ("Adds a layout every bench sees; nobody's dashboard changes; this window "
             "switches to it.") in verbs["layout.save_arrangement_as"]["description"]
     assert "This bench only." in verbs["layout.reset_arrangement"]["description"]
+    assert "(default: '<layout>_<this bench>', made unique;" in verbs[
+        "layout.save_arrangement_as"]["description"]  # the name it really gets
     for name in ("layout.share_arrangement", "layout.save_arrangement_as",
                  "layout.reset_arrangement"):
         assert verbs[name]["scope"] == "control" and not verbs[name]["destructive"]
@@ -803,13 +821,400 @@ def test_save_as_through_its_dialog_takes_the_default_name(
 
 def test_a_share_that_cannot_be_published_says_so_and_stays_in_the_file(
         qapp, make_window, tmp_path, monkeypatch):
+    """The warning stays readable: the commit's status line repeats it instead of
+    a green "✔ Layout arrangement: Main" that suggests it went out."""
     w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
     _gesture(w, L)
 
     def locked(_p):
         raise PermissionError(13, "project.json locked")
     monkeypatch.setattr(w, "_republish_if_hub", locked)
+    made = []
+    monkeypatch.setattr(w, "_commit_project",
+                        lambda message, say=None: made.append((message, say)))
     text = w._arr_actions.share()
     assert "could not be published" in text
+    assert made == [("Layout arrangement: Main", text)]
     assert _same(_read(p.layout_path("Main"))["arrangement"], L)
     assert w._arr_actions._retry is None
+
+
+# -- the review round: what a dialog's event loop, a later Share and the API may do --
+
+def _ask_twice(w, answers, during=None):
+    """Answers Share's questions in turn; ``during(n)`` runs inside question n (a
+    dialog runs an event loop in which records arrive)."""
+    asked = []
+
+    def ask(text, theirs):
+        asked.append(text)
+        if during is not None:
+            during(len(asked))
+        return answers[len(asked) - 1]
+    w._arr_actions.ask = ask
+    return asked
+
+
+@pytest.mark.parametrize("answer", ["replace", "theirs"])
+def test_share_goes_on_only_while_the_same_layout_is_open_after_its_question(
+        qapp, make_window, tmp_path, answer):
+    """The hub opens another project while Share's question is open (a record's
+    landing, the project deleted on the hub): the answer then does nothing to the
+    hub layout, and nothing is put into the other project's."""
+    from ferrodac.ui.arrangement_actions import Refused
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
+    _gesture(w, L)
+    hub.put({"Main": _file(key=_key(K1, at=T2, by="LABOR-2"))})
+    _pump(qapp, timeout=0.1)
+    raw = open(p.layout_path("Main"), "rb").read()
+    sent = len(hub.published[w])
+    home = _home(w)
+
+    def away(_n):
+        w._switch_project(home)
+        _pump(qapp, timeout=0.2)
+    _ask_twice(w, [answer], away)
+    with pytest.raises(Refused, match="Another layout was opened meanwhile: nothing was"):
+        w._arr_actions.share()
+    assert open(p.layout_path("Main"), "rb").read() == raw
+    assert len(hub.published[w]) == sent
+    assert w._project_mgr.active.id == home and w._arrangement_store().before(
+        "Main") is None
+
+
+def test_save_as_goes_on_only_while_the_same_layout_is_open_after_its_dialog(
+        qapp, make_window, tmp_path, monkeypatch):
+    """Another project is opened while the name dialog is open: no layout is
+    written into the hub project, and this window stays bound where it is."""
+    from ferrodac.ui.arrangement_actions import Refused
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
+    _gesture(w, L)
+    sent = len(hub.published[w])
+    commits = _commits(w, monkeypatch)
+    home = _home(w)
+
+    def name(stem, default):
+        w._switch_project(home)
+        _pump(qapp, timeout=0.2)
+        return "Copy"
+    w._arr_actions.ask_name = name
+    with pytest.raises(Refused, match="Another layout was opened meanwhile: nothing was "
+                                      "saved"):
+        w._arr_actions.save_as()
+    assert not os.path.exists(p.layout_path("Copy")) and p.layouts() == ["Main"]
+    assert w._project_mgr.active.id == home
+    bound = w._active_layout_path or ""
+    assert os.path.dirname(os.path.abspath(bound)) != os.path.abspath(p.layouts_dir)
+    assert "Copy" not in w.windowTitle()
+    assert len(hub.published[w]) == sent and commits == []
+
+
+def test_share_asks_again_when_a_later_share_arrives_during_its_question(
+        qapp, make_window, tmp_path):
+    """Replace answers the question about LABOR-2's Share. LABOR-3 Shared while
+    the question was open: that one is not replaced without asking."""
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
+    _gesture(w, L)
+    hub.put({"Main": _file(key=_key(K1, at=T2, by="LABOR-2"))})
+    _pump(qapp, timeout=0.1)
+
+    def during(n):
+        if n == 1:
+            hub.put({"Main": _file(key=_key(OLD, at=T3, by="LABOR-3"))})
+            _pump(qapp, timeout=0.1)
+    asked = _ask_twice(w, ["replace", "cancel"], during)
+    assert w._arr_actions.share() == ""
+    assert [a.split(" shared")[0] for a in asked] == ["LABOR-2", "LABOR-3"]
+    key = _read(p.layout_path("Main"))["arrangement"]
+    assert _same(key, OLD) and key["shared_by"] == "LABOR-3"
+    asked = _ask_twice(w, ["replace"])                 # asked again: Replace it is
+    w._arr_actions.share()
+    assert len(asked) == 1 and _same(_read(p.layout_path("Main"))["arrangement"], L)
+
+
+def test_share_asks_again_when_the_sync_it_waited_for_brought_a_later_share(
+        qapp, make_window, tmp_path, monkeypatch):
+    w, hub, p = _open(qapp, make_window, tmp_path, "git-remote",
+                      {"Main": _file(key=_key(K0))})
+    path = p.layout_path("Main")
+    _gesture(w, L)
+    _write(path, _file(key=_key(K1, at=T2, by="LABOR-2")))
+    running = {p.id}
+    monkeypatch.setattr(w._project_sync, "running", lambda pid: pid in running)
+    asked = _ask_twice(w, ["replace", "cancel"])
+    assert "once the project sync has finished" in w._arr_actions.share()
+    assert len(asked) == 1 and _read(path)["arrangement"]["shared_by"] == "LABOR-2"
+    _write(path, _file(key=_key(OLD, at=T3, by="LABOR-3")))     # the sync's merge
+    running.clear()
+    w._on_sync_state(p.id)
+    assert len(asked) == 2 and asked[1].startswith("LABOR-3 shared a newer arrangement")
+    assert _read(path)["arrangement"]["shared_by"] == "LABOR-3"   # cancelled: kept
+
+
+def test_the_retry_never_puts_an_older_share_back_over_a_later_one(
+        qapp, make_window, tmp_path):
+    """"The later stamp wins on every bench": LABOR-2 Shares after this bench
+    (within the retry's 10 minutes), then a 1.4.2 bench drops the key. The retry
+    does not put this bench's older Share back into the file or the hub record."""
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
+    _gesture(w, L)
+    w._arr_actions.share()
+    mine = _read(p.layout_path("Main"))["arrangement"]
+    later = A.format_stamp(A.parse_stamp(mine["shared_at"]) + 100)
+    hub.put({"Main": _file(key=_key(K1, at=later, by="LABOR-2"))})
+    _pump(qapp, timeout=0.1)
+    assert w._arr_actions._retry is None                # a later Share ends the watch
+    sent = len(hub.published[w])
+    hub.put({"Main": _file()})                          # a 1.4.2 bench drops the key
+    _pump(qapp, timeout=0.1)
+    assert "arrangement" not in _read(p.layout_path("Main"))
+    assert len(hub.published[w]) == sent
+    assert "arrangement" not in json.loads(hub.record["layouts"]["Main"])
+
+
+@pytest.mark.parametrize("why", ["ten minutes", "deleted"])
+def test_the_retry_ends_after_ten_minutes_or_with_the_layout(
+        qapp, make_window, tmp_path, monkeypatch, why):
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub",
+                      {"Main": _file(key=_key(K0)), "Other": _file()})
+    _gesture(w, L)
+    w._arr_actions.share()
+    assert w._arr_actions._retry is not None
+    sent = len(hub.published[w])
+    if why == "ten minutes":
+        now = time.monotonic() + 601.0
+        monkeypatch.setattr("ferrodac.ui.arrangement_actions.time.monotonic",
+                            lambda: now)
+        hub.put({"Main": _file()})                      # a record without it, too late
+    else:
+        w._open_layout(p.layout_path("Other"))
+        hub.put({"Other": _file()})                     # Main deleted by a colleague
+    _pump(qapp, timeout=0.1)
+    assert w._arr_actions._retry is None
+    assert len(hub.published[w]) == sent
+    if why == "deleted":
+        assert not os.path.exists(p.layout_path("Main"))
+
+
+def test_the_api_share_has_the_menus_refusals(qapp, make_window, tmp_path):
+    """layout.share_arrangement refuses where View ▸ Arrangement ▸ Share is
+    disabled: nothing of this bench's on screen (the shared arrangement from a
+    Share), or a newer Share waiting with nothing of this bench's (the third state;
+    also with ``replace``). Nothing is written or published."""
+    import types
+
+    from ferrodac.core.control import ControlError
+    from ferrodac.ui.appcontrol import build_control_surface
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
+    real_bridge = w._gui_bridge
+    w._gui_bridge = types.SimpleNamespace(post_and_wait=lambda fn, **kw: fn())
+    surface = build_control_surface(w)
+    w._gui_bridge = real_bridge
+    sent = len(hub.published[w])
+    raw = open(p.layout_path("Main"), "rb").read()
+    with pytest.raises(ControlError, match="there is nothing of yours to share"):
+        surface.dispatch("layout.share_arrangement", scope="control")
+    assert open(p.layout_path("Main"), "rb").read() == raw
+    hub.put({"Main": _file(key=_key(K1, at=T2, by="LABOR-2"))})
+    _pump(qapp, timeout=0.1)
+    assert _state(w) == "updated"
+    raw = open(p.layout_path("Main"), "rb").read()
+    with pytest.raises(ControlError, match="LABOR-2 shared a newer arrangement.*this "
+                                           "bench has not changed it"):
+        surface.dispatch("layout.share_arrangement", {"replace": True}, scope="control")
+    assert open(p.layout_path("Main"), "rb").read() == raw
+    assert len(hub.published[w]) == sent
+
+
+def test_the_api_is_refused_while_the_project_sync_runs(
+        qapp, make_window, tmp_path, monkeypatch):
+    """The API answers at once: while the sync runs its Share and Save as are
+    refused (a deferred Share could be refused later in the status bar, with the
+    API's wording, after the caller was told it was ok)."""
+    import types
+
+    from ferrodac.core.control import ControlError
+    from ferrodac.ui.appcontrol import build_control_surface
+    w, hub, p = _open(qapp, make_window, tmp_path, "git-remote",
+                      {"Main": _file(key=_key(K0))})
+    real_bridge = w._gui_bridge
+    w._gui_bridge = types.SimpleNamespace(post_and_wait=lambda fn, **kw: fn())
+    surface = build_control_surface(w)
+    w._gui_bridge = real_bridge
+    _gesture(w, L)
+    running = {p.id}
+    monkeypatch.setattr(w._project_sync, "running", lambda pid: pid in running)
+    for verb, params in (("layout.share_arrangement", {}),
+                         ("layout.save_arrangement_as", {"name": "Copy"})):
+        with pytest.raises(ControlError, match="The project sync is running"):
+            surface.dispatch(verb, params, scope="control")
+    assert not w._after_sync.get(p.id)
+    running.clear()
+    w._on_sync_state(p.id)
+    assert _same(_read(p.layout_path("Main"))["arrangement"], K0)
+    assert not os.path.exists(p.layout_path("Copy"))
+
+
+def test_save_as_waits_for_a_running_sync_and_goes_on_only_in_the_same_layout(
+        qapp, make_window, tmp_path, monkeypatch):
+    w, hub, p = _open(qapp, make_window, tmp_path, "git-remote",
+                      {"Main": _file(key=_key(K0)), "Other": _file()})
+    _gesture(w, L)
+    running = {p.id}
+    monkeypatch.setattr(w._project_sync, "running", lambda pid: pid in running)
+    w._arr_actions.ask_name = lambda stem, default: "Copy"
+    assert w._arr_actions.save_as() == "Saving “Copy” once the project sync has finished…"
+    assert not os.path.exists(p.layout_path("Copy"))
+    running.clear()
+    w._on_sync_state(p.id)
+    assert os.path.basename(w._active_layout_path) == "Copy.json"
+    assert _same(_read(p.layout_path("Copy"))["arrangement"], L)
+    running.add(p.id)                                   # …and after another layout opens
+    w._arr_actions.ask_name = lambda stem, default: "Copy2"
+    w._arr_actions.save_as()
+    w._open_layout(p.layout_path("Other"))
+    running.clear()
+    w._on_sync_state(p.id)
+    assert not os.path.exists(p.layout_path("Copy2"))
+    assert w.statusBar().currentMessage() == (
+        "Another layout was opened meanwhile: nothing was saved.")
+    assert os.path.basename(w._active_layout_path) == "Other.json"
+
+
+def test_a_name_that_differs_only_in_case_is_refused(
+        qapp, make_window, tmp_path, monkeypatch):
+    """The lab PCs run Windows, where "other.json" and "Other.json" are one file:
+    Save arrangement as new layout refuses such a name, its default skips one, and
+    File ▸ Add Layout asks to replace the layout of that name, as on Windows."""
+    from qtpy.QtWidgets import QInputDialog, QMessageBox
+
+    from ferrodac.core.layoutbase import bench_label
+    from ferrodac.ui.arrangement_actions import Refused, stored_name
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0)),
+                                                         "Other": _file()})
+    _gesture(w, L)
+    with pytest.raises(Refused, match=r"A layout named “Other” already exists \(“other” "
+                                      r"would be the same file on Windows\)"):
+        w._arr_actions.save_as("other", ask=False)
+    base = stored_name(p, f"Main_{bench_label()}")
+    _write(p.layout_path(base.lower()), _file())        # e.g. made on a Linux bench
+    w._arr_actions.ask_name = lambda stem, default: default
+    w._arr_actions.save_as()
+    assert os.path.basename(w._active_layout_path) == f"{base}_2.json"
+    asked = []
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("OTHER", True))
+    monkeypatch.setattr(QMessageBox, "question",
+                        lambda _parent, title, text, *a: (asked.append(text),
+                                                          QMessageBox.No)[1])
+    w._on_add_layout()
+    assert asked == ["A layout named “Other” already exists. Replace it?"]
+    assert sorted(n.casefold() for n in p.layouts()).count("other") == 1
+
+
+def test_the_chip_follows_a_change_of_the_panels(qapp, make_window, tmp_path):
+    """A panel removed can make this bench's arrangement the shared one: the chip
+    goes out with it, as View ▸ Arrangement says."""
+    three = json.loads(json.dumps(LAYOUT))
+    three["panels"].append({"id": "chart-3", "kind": "chart", "title": "Flow"})
+    k = _t({"split": "h", "sizes": [0.3, 0.7], "items": [
+        {"panel": "chart-1"}, {"split": "v", "sizes": [0.5, 0.5], "items": [
+            {"panel": "chart-2"}, {"panel": "chart-3"}]}]})
+    mine = _t({"split": "h", "sizes": [0.3, 0.7], "items": [
+        {"panel": "chart-1"}, {"split": "v", "sizes": [0.2, 0.8], "items": [
+            {"panel": "chart-2"}, {"panel": "chart-3"}]}]})
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub",
+                      {"Main": _file(three, key=_key(k))})
+    _gesture(w, mine)
+    chip = w._arr_actions.chip
+    assert _state(w) == "changed" and chip.isVisibleTo(w)
+    w.dashboard.remove_panel("chart-3")
+    _pump(qapp, timeout=0.2)
+    assert w._arr_actions.status()["state"] == ""
+    assert not chip.isVisibleTo(w)
+
+
+def test_the_one_time_line_waits_for_the_status_bar_after_full_screen(
+        qapp, make_window, tmp_path):
+    """A bench that runs its dashboard in full screen: the first change shows the
+    pill, and the one-time line is said when full screen ends, not used up unseen."""
+    from ferrodac.ui._common import app_settings
+    from ferrodac.ui.arrangement_actions import FIRST_SAID
+    app_settings().remove(FIRST_SAID)
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
+    w._set_fullscreen(True)
+    _pump(qapp, timeout=0.2)
+    _drag(qapp, w, 60)
+    assert w._fs_note is not None and w._fs_note.isVisible()
+    assert str(app_settings().value(FIRST_SAID, "")) != "1"
+    w._set_fullscreen(False)
+    _pump(qapp, timeout=0.1)
+    assert w.statusBar().currentMessage() == (
+        "Arrangement changed on this bench only. Share arrangement shows it to "
+        "colleagues on ferroDAC 1.4.3 or newer at their next open.")
+    assert str(app_settings().value(FIRST_SAID, "")) == "1"
+
+
+def test_a_share_that_arrives_by_git_lights_the_chip_and_is_said_once(
+        qapp, make_window, tmp_path):
+    w, hub, p = _open(qapp, make_window, tmp_path, "git-remote",
+                      {"Main": _file(key=_key(K0))})
+    chip = w._arr_actions.chip
+    assert not chip.isVisibleTo(w)
+    _write(p.layout_path("Main"), _file(key=_key(K1, at=T2, by="LABOR-2")))
+    w.statusBar().clearMessage()
+    w._on_project_synced(p.id, ["layouts/Main.json"])   # a pull brought the Share
+    assert chip.isVisibleTo(w) and chip.text() == "Shared arrangement updated"
+    assert _same(_shown(w), K0)                         # shown at the next open only
+    assert w.statusBar().currentMessage() == (
+        "LABOR-2 shared a new arrangement of “Main”. It shows the next time you open it.")
+    w.statusBar().clearMessage()
+    w._on_project_synced(p.id, ["layouts/Main.json"])   # said once
+    assert w.statusBar().currentMessage() == ""
+
+
+def test_the_navigator_context_menu_of_the_open_layout_has_the_arrangement_entries(
+        qapp, make_window, tmp_path, monkeypatch):
+    """Through the real right-click: the open layout's menu ends with Arrangement,
+    whose entries are View ▸ Arrangement's."""
+    from qtpy.QtCore import Qt
+    from qtpy.QtWidgets import QMenu, QTreeWidgetItemIterator
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub",
+                      {"Main": _file(key=_key(K0)), "Other": _file()})
+    _gesture(w, L)
+    w.navigator_dock.show()
+    w._refresh_explorer()
+    _pump(qapp, timeout=0.2)
+    nav = w.navigator
+    shown = []
+
+    class Shown(QMenu):                                 # records what the menu shows
+        def exec(self, *_a, **_k):
+            shown.append([(a.text(), [(x.text(), x.isEnabled(), x.toolTip())
+                                      for x in a.menu().actions()]
+                           if a.menu() is not None else None)
+                          for a in self.actions() if not a.isSeparator()])
+    monkeypatch.setattr("ferrodac.ui.docks.QMenu", Shown)
+    items = {}
+    it = QTreeWidgetItemIterator(nav._tree)
+    while it.value() is not None:
+        item = it.value()
+        pay = item.data(0, Qt.ItemDataRole.UserRole) or {}
+        if pay.get("t") == "layout":
+            items[os.path.basename(pay.get("path") or "")] = item
+        it += 1
+    for name in ("Main.json", "Other.json"):
+        item = items[name]
+        nav._tree.scrollToItem(item)
+        _pump(qapp, timeout=0.05)
+        nav._context_menu(nav._tree.visualItemRect(item).center())
+    assert len(shown) == 2
+    subs = [[(t, sub) for t, sub in m if sub is not None] for m in shown]
+    assert [len(x) for x in subs] == [1, 0]             # only the open layout's
+    title, sub = subs[0][0]
+    assert title == "Arrangement" and shown[0][-1][0] == "Arrangement"   # at the end
+    w.arrangement_menu.aboutToShow.emit()
+    assert sub == [(a.text(), a.isEnabled(), a.toolTip())
+                   for a in w.arrangement_menu.actions()]
+    assert [t for t, enabled, _tip in sub if enabled] == [
+        "Share arrangement", "Save arrangement as new layout…",
+        "Reset to the shared arrangement"]

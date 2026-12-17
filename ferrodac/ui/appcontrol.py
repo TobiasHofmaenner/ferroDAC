@@ -1279,10 +1279,13 @@ def build_control_surface(app) -> ControlSurface:
                            "the layout's shared arrangement. " + API_SHARE_REACH + " "
                            "Changes no panel, chart or route. Refused, with the reason, "
                            "in a project only this computer uses, when the layout file "
-                           "cannot be read, or when the dashboard is not the one in the "
-                           "file. When the file holds a newer shared arrangement (or one "
-                           "this version cannot read) it is refused with the question "
-                           "the menu asks, unless 'replace' is true.",
+                           "cannot be read, when the dashboard is not the one in the "
+                           "file, when there is nothing of this bench's to share (the "
+                           "screen shows the shared arrangement, or a newer one is "
+                           "waiting: see layout.arrangement's 'state'), and while the "
+                           "project sync runs. When the file holds a newer shared "
+                           "arrangement (or one this version cannot read) it is refused "
+                           "with the question the menu asks, unless 'replace' is true.",
                params={"replace": {"type": "boolean"}},
                returns="{ok, layout, message, shared_by, shared_at}")
 
@@ -1294,11 +1297,16 @@ def build_control_surface(app) -> ControlSurface:
         return {"ok": True, "layout": app._active_layout_stem(), "message": text}
     s.register("layout.save_arrangement_as", gui(_arrangement(_save_arrangement_as)),
                description="Save the panel arrangement on screen as a new layout 'name' "
-                           "(default: '<layout> (<this bench>)'), a copy of the open "
-                           "layout's panels and settings. " + API_SAVE_AS_REACH + " "
-                           "Panels and settings changed afterwards go into the new "
-                           "layout. A name that exists is refused: it never replaces a "
-                           "layout.",
+                           "(default: '<layout>_<this bench>', made unique; a layout's "
+                           "name is its file name, so characters other than letters, "
+                           "digits, '.' and '-' become '_'; the reply's 'layout' is the "
+                           "name it got), a copy of the open layout's panels and "
+                           "settings. " + API_SAVE_AS_REACH + " Panels and settings "
+                           "changed afterwards go into the new layout. A name that "
+                           "exists, also in another upper/lower case, is refused: it "
+                           "never replaces a layout. Refused in a project only this "
+                           "computer uses (its layout already saves its arrangement) "
+                           "and while the project sync runs.",
                params={"name": {"type": "string"}},
                returns="{ok, layout, message}")
 

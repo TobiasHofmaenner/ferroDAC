@@ -104,7 +104,8 @@ arrangement on screen as its shared one. The window title names the open layout
 **Sharing your arrangement, on purpose.** While your arrangement of the open layout
 differs from the shared one, a blue chip in the status bar says **Arrangement
 changed here** (the first time, the status bar also says what that means; in full
-screen a note over the panels says it for a few seconds). Click it, or use
+screen a note over the panels says it for a few seconds, and the status bar
+explains it when you leave full screen). Click it, or use
 **View ▸ Arrangement** or the open layout's right-click menu in the Workspace tree:
 
 - **Share arrangement** makes yours the layout's shared arrangement. Colleagues on
@@ -114,9 +115,10 @@ screen a note over the panels says it for a few seconds). Click it, or use
   you are asked first (**Show theirs**, **Replace**, **Cancel**).
 - **Save arrangement as new layout…** keeps your arrangement as a new layout that
   everyone can open (by default "Main_<your computer>"; an existing name is
-  refused). Nobody's dashboard changes, and this window switches to the new
-  layout: panels and settings you change from then on go into it, not into the
-  original, which is unchanged for everyone.
+  refused, also one that differs only in upper and lower case, because Windows
+  keeps those in one file). Nobody's dashboard changes, and this window switches
+  to the new layout: panels and settings you change from then on go into it, not
+  into the original, which is unchanged for everyone.
 - **Reset to the shared arrangement** puts this computer back on the newest shared
   arrangement; **View ▸ Arrangement ▸ Undo reset** brings yours back (also after a
   restart, until you next change the arrangement). Only this computer changes.
@@ -126,8 +128,11 @@ status bar says so once and the chip reads **Arrangement changed here · newer
 shared one** (or **Shared arrangement updated** when you had not changed yours,
 with **Show the shared arrangement now** in its menu). Each entry's tooltip says
 whom it reaches; an entry that does not apply is greyed out and its tooltip says
-why. A project only you use (no hub, no git remote) has no chip: its layouts keep
-their arrangement themselves. After upgrading, each layout's author can share it
+why. A project only you use (no hub, no git remote) has no chip and none of these
+actions: its layouts keep their arrangement themselves (to keep a copy under
+another name, use **File ▸ Add Layout…**). If another project or layout opens
+while one of these questions is on screen (a colleague's change arriving), the
+action stops and changes nothing. After upgrading, each layout's author can share it
 once (**View ▸ Arrangement ▸ Share arrangement**), so every computer on 1.4.3 or
 newer gets it for every screen size.
 

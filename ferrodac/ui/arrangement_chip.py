@@ -37,8 +37,6 @@ SHARE_REACH = ("Colleagues on ferroDAC 1.4.3 or newer see it the next time they 
                "open “{name}”.")
 SAVE_AS_REACH = ("Adds a layout everyone can open. Nobody's dashboard changes; this "
                  "window switches to the new layout.")
-SAVE_AS_REACH_SOLO = ("Adds a layout to this project; “{name}” stays as it is. This "
-                      "window switches to the new layout.")
 THIS_BENCH = "This bench only."
 # …and the local API's descriptions (the same reach, for an assistant driving it)
 API_SHARE_REACH = ("Reaches every bench of the project on ferroDAC 1.4.3 or newer at "
@@ -113,9 +111,8 @@ def back_text(name: str, why: str) -> str:
     return f"Your arrangement of {q(name)} is back (this bench only)."
 
 
-def saved_as_text(new: str, old: str, shared: bool) -> str:
-    return (f"Now working in {q(new)}. {q(old)} is unchanged"
-            + (" for everyone." if shared else "."))
+def saved_as_text(new: str, old: str) -> str:
+    return f"Now working in {q(new)}. {q(old)} is unchanged for everyone."
 
 
 def newer_question(name: str, newer: "dict | None") -> str:
@@ -139,6 +136,25 @@ def solo_text(name: str) -> str:
     return (f"{q(name)} belongs to a project only this computer uses (no hub, no git "
             "remote): its arrangement is saved straight into the layout, so there is "
             "no shared arrangement to share or reset to.")
+
+
+def solo_save_as_text(name: str) -> str:
+    return (f"{q(name)} belongs to a project only this computer uses: it saves its "
+            "arrangement itself, so it already holds the one on screen. File ▸ Add "
+            "Layout… keeps a copy under another name.")
+
+
+def moved_text(done: str) -> str:
+    return f"Another layout was opened meanwhile: nothing was {done}."
+
+
+def opening_text() -> str:
+    return "The dashboard is still being opened: try again in a moment."
+
+
+def sync_running_text() -> str:
+    return ("The project sync is running: nothing was changed. Try again once it has "
+            "finished.")
 
 
 def not_loaded_text(name: str) -> str:
@@ -202,9 +218,13 @@ def back_tip(name: str, why: str) -> str:
             + _WHY.get(why, "it was replaced") + "). " + THIS_BENCH)
 
 
-def exists_text(name: str) -> str:
-    return (f"A layout named {q(name)} already exists. Save arrangement as new layout "
-            "never replaces a layout: choose another name.")
+def exists_text(name: str, typed: "str | None" = None) -> str:
+    """``name``: the layout that exists; ``typed``: the name asked for, when it
+    differs from it only in upper and lower case (one file on Windows)."""
+    case = (f" ({q(typed)} would be the same file on Windows)"
+            if typed and typed != name else "")
+    return (f"A layout named {q(name)} already exists{case}. Save arrangement as new "
+            "layout never replaces a layout: choose another name.")
 
 
 # -- the chip ------------------------------------------------------------------------
@@ -240,20 +260,21 @@ class ArrangementChip(QToolButton):
 class SaveArrangementDialog(QDialog):
     """Asks for the new layout's name (DESIGN §8.5.6, Q-A2). The default is
     "<layout>_<bench>", made unique; a name that exists is refused (Save stays
-    disabled and an amber line says why): this action never replaces a layout. The
-    text below the name says what the new layout starts as and that this window
-    switches to it, under the name it is saved as (``stored``: a layout's name is
-    its file's stem)."""
+    disabled and an amber line says why): this action never replaces a layout.
+    ``taken(name)`` names the layout a name would be stored as, ignoring upper and
+    lower case (one file on Windows), or None. The text below the name says what the
+    new layout starts as and that this window switches to it, under the name it is
+    saved as (``stored``: a layout's name is its file's stem)."""
 
-    def __init__(self, layout_name: str, default: str, exists: Callable[[str], bool],
-                 *, shared: bool = True, stored: "Callable[[str], str] | None" = None,
+    def __init__(self, layout_name: str, default: str,
+                 taken: "Callable[[str], str | None]", *,
+                 stored: "Callable[[str], str] | None" = None,
                  parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("Save arrangement as new layout")
         self._old = layout_name
-        self._exists = exists
+        self._taken = taken
         self._stored = stored or (lambda n: n)
-        self._shared = shared
         box = QVBoxLayout(self)
         box.addWidget(QLabel("Name of the new layout:"))
         self.edit = QLineEdit(default)
@@ -273,8 +294,7 @@ class SaveArrangementDialog(QDialog):
                                         | QDialogButtonBox.StandardButton.Cancel)
         save = self.buttons.button(QDialogButtonBox.StandardButton.Save)
         if save is not None:
-            save.setToolTip(SAVE_AS_REACH if shared
-                            else SAVE_AS_REACH_SOLO.format(name=layout_name))
+            save.setToolTip(SAVE_AS_REACH)
         self.buttons.accepted.connect(self.accept)
         self.buttons.rejected.connect(self.reject)
         box.addWidget(self.buttons)
@@ -291,20 +311,14 @@ class SaveArrangementDialog(QDialog):
         renamed = (f"Saved as {q(shown)}: a layout's name is its file's name, so "
                    "characters other than letters, digits, “.” and “-” become “_”.\n"
                    if name and shown != name else "")
-        if self._shared:
-            text = (f"{q(shown)} starts as a copy of {q(old)} with this arrangement. "
-                    "Everyone can open it; nobody's dashboard changes. This window "
-                    f"switches to {q(shown)}: panels and settings you change from now "
-                    f"on go into it, not into {q(old)}.")
-        else:
-            text = (f"{q(shown)} starts as a copy of {q(old)} with this arrangement; "
-                    f"{q(old)} stays as it is. This window switches to {q(shown)}: "
-                    "panels and settings you change from now on go into it, not into "
-                    f"{q(old)}.")
+        text = (f"{q(shown)} starts as a copy of {q(old)} with this arrangement. "
+                "Everyone can open it; nobody's dashboard changes. This window "
+                f"switches to {q(shown)}: panels and settings you change from now on "
+                f"go into it, not into {q(old)}.")
         self.info.setText(renamed + text)
-        taken = bool(name) and self._exists(name)
-        self.warn.setText(exists_text(shown) if taken else "")
-        self.warn.setVisible(taken)
+        have = self._taken(name) if name else None
+        self.warn.setText(exists_text(have, shown) if have else "")
+        self.warn.setVisible(bool(have))
         save = self.buttons.button(QDialogButtonBox.StandardButton.Save)
         if save is not None:
-            save.setEnabled(bool(name) and not taken)
+            save.setEnabled(bool(name) and not have)
