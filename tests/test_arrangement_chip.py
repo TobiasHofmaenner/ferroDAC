@@ -7,7 +7,8 @@ arrangement and its blobs change; the questions; the refusals; the one retry aft
 a dropped same-version publish), Save arrangement as new layout (Q-A2), Reset, Undo
 reset and Back to my arrangement (Q-A1), Show the shared arrangement now, the
 full-screen pill, the one-time status line, the layout in the window title and the
-four local API verbs with their reach texts.
+four local API verbs with their reach texts; the same actions as buttons on the
+main toolbar, right of Edit layout (user request 2026-12-17).
 """
 
 import json
@@ -21,6 +22,7 @@ pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
 
 from ferrodac.core import arrangement as A  # noqa: E402
 from ferrodac.core.layoutbase import safe_canonical  # noqa: E402
+from ferrodac.ui import arrangement_chip as T_  # noqa: E402
 from tests.test_arrangement_shared import (K0, K1, LAYOUT, OLD, PID, L,  # noqa: E402
                                            _autosave, _bench, _file, _gesture, _key,
                                            _open, _pump, _read, _same, _shown, _t,
@@ -501,8 +503,8 @@ def test_reset_and_undo_reset_across_a_restart(qapp, make_window, tmp_path):
     sent = len(hub.published[w])
     _gesture(w, L)
     assert w._arr_actions.reset() == (
-        "Arrangement reset to the shared one (this bench only). View ▸ Arrangement ▸ "
-        "Undo reset brings yours back.")
+        "Arrangement reset to the shared one (this bench only). Undo reset on the "
+        "toolbar brings yours back.")
     assert _same(_shown(w), K0) and _state(w) == ""
     assert open(p.layout_path("Main"), "rb").read() == raw     # nothing shared changes
     assert len(hub.published[w]) == sent
@@ -1259,3 +1261,101 @@ def test_a_dragged_legend_lights_the_chip_resets_and_is_shared(qapp, make_window
     w2._switch_project(T.PID)
     T._pump(qapp, timeout=0.3)
     assert w2.dashboard.panel("chart-1").legend_place() == place
+
+
+# -- the toolbar's buttons (user request 2026-12-17) ------------------------------------
+
+def _tb(w):
+    """{text: (enabled, lit)} of the toolbar's arrangement buttons, as now."""
+    a = w._arr_actions
+    a.refresh()
+    return {b.text(): (b.isEnabled(), bool(w.main_toolbar.widgetForAction(b).styleSheet()))
+            for b in (a.tb_share, a.tb_save_as, a.tb_reset)}
+
+
+GREY = {"Share arrangement": (False, False), "Save as new layout…": (False, False),
+        "Reset": (False, False)}
+
+
+def test_edit_layout_and_the_arrangement_buttons_sit_right_of_the_cloud(
+        qapp, make_window, tmp_path):
+    """The actions were a right-click or a menu away: Edit layout and Share
+    arrangement / Save as new layout… / Reset sit right of the Cloud button. Greyed
+    while the shared arrangement is on screen (each tooltip says why); a drag enables
+    them and lights Share in the chip's colour; Reset runs from there and turns into
+    Undo reset, which brings the drag back; a newer Share arriving after a reset
+    lights Show shared now, which shows it."""
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
+    a = w._arr_actions
+    acts = [x for x in w.main_toolbar.actions() if not x.isSeparator()]
+    i = acts.index(w.hub_action)
+    assert acts[i + 1:] == [w.edit_action, a.tb_share, a.tb_save_as, a.tb_reset]
+    assert all(b.isVisible() for b in acts[i + 1:])
+    assert _tb(w) == GREY
+    assert a.tb_share.toolTip() == T_.nothing_to_share_text("Main")
+    assert a.tb_save_as.toolTip() == (
+        "This bench already shows the shared arrangement of “Main”. To keep a copy of "
+        "the layout as it is: View ▸ Arrangement ▸ Save arrangement as new layout…")
+    assert a.tb_reset.toolTip() == "This bench already shows the shared arrangement of “Main”."
+    _drag(qapp, w)
+    assert _tb(w) == {"Share arrangement": (True, True),
+                      "Save as new layout…": (True, False), "Reset": (True, False)}
+    assert a.tb_share.toolTip() == ("Colleagues on ferroDAC 1.4.3 or newer see it the "
+                                    "next time they open “Main”.")
+    mine = _shown(w)
+    a.tb_reset.trigger()
+    assert _same(_shown(w), K0)
+    assert w.statusBar().currentMessage() == (
+        "Arrangement reset to the shared one (this bench only). Undo reset on the "
+        "toolbar brings yours back.")
+    assert _tb(w) == {"Share arrangement": (False, False),
+                      "Save as new layout…": (False, False), "Undo reset": (True, False)}
+    a.tb_reset.trigger()                                             # Undo reset
+    assert _same(_shown(w), mine) and _state(w) == "changed"
+    assert _tb(w)["Reset"] == (True, False)
+    a.tb_reset.trigger()
+    hub.put({"Main": _file(key=_key(K1, at=T2, by="LABOR-2"))})     # a colleague Shares
+    _pump(qapp, timeout=0.1)
+    assert _same(_shown(w), K0) and _state(w) == "updated"
+    assert _tb(w) == {"Share arrangement": (False, False),
+                      "Save as new layout…": (False, False),
+                      "Show shared now": (True, True)}
+    a.tb_reset.trigger()
+    assert _same(_shown(w), K1) and _state(w) == ""
+    assert w.statusBar().currentMessage().startswith(
+        "Showing the arrangement of “Main” that LABOR-2 shared on 2 Nov")
+
+
+def test_share_from_the_toolbar_shares_and_greys_the_buttons(
+        qapp, make_window, tmp_path, monkeypatch):
+    w, hub, p = _open(qapp, make_window, tmp_path, "hub", {"Main": _file(key=_key(K0))})
+    a = w._arr_actions
+    _commits(w, monkeypatch)
+    sent = len(hub.published[w])
+    _drag(qapp, w)
+    mine = _shown(w)
+    a.tb_share.trigger()
+    assert w.statusBar().currentMessage() == (
+        "Arrangement of “Main” shared. Colleagues on ferroDAC 1.4.3 or newer see it the "
+        "next time they open it.")
+    assert len(hub.published[w]) == sent + 1
+    assert _same(_read(p.layout_path("Main"))["arrangement"], mine)
+    assert _tb(w) == GREY
+
+
+def test_a_solo_project_shows_edit_layout_but_no_arrangement_buttons(
+        qapp, make_window, tmp_path):
+    """A project only this computer uses has nothing to share (Q-A6): the toolbar
+    keeps Edit layout and hides the three buttons, also after a drag."""
+    w = _bench(qapp, make_window, tmp_path / "A")
+    p = w._project_mgr.track(str(tmp_path / "Solo"), "Solo")
+    os.makedirs(p.layouts_dir, exist_ok=True)
+    _write(p.layout_path("Main"), _file(key=_key(K0)))
+    w._switch_project(p.id)
+    _pump(qapp, timeout=0.2)
+    _drag(qapp, w)
+    a = w._arr_actions
+    a.refresh()
+    assert w.edit_action.isVisible()
+    assert not any(b.isVisible() for b in (a.tb_share, a.tb_save_as, a.tb_reset))
+

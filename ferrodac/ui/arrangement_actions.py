@@ -2,9 +2,10 @@
 (DESIGN §8.5.6, §8.5.10; PR 14c).
 
 ``ArrangementActions`` belongs to the MainWindow. It decides the chip's state for the
-open layout, offers the actions in the chip's menu, View ▸ Arrangement and the
-Workspace navigator's context menu, and carries them out for the menus and the local
-API alike:
+open layout, offers the actions in the chip's menu, View ▸ Arrangement, the
+Workspace navigator's context menu and as buttons on the main toolbar (right of Edit
+layout, ``add_to_toolbar``), and carries them out for the menus, the buttons and the
+local API alike:
 
 - **Share arrangement** publishes this bench's arrangement of the open layout as
   its shared one, through its own writer (core.arrangement.share_write): the file
@@ -43,7 +44,7 @@ import time
 from typing import Any, Callable
 
 from qtpy.QtCore import QObject, QTimer
-from qtpy.QtWidgets import QMenu, QMessageBox, QPushButton
+from qtpy.QtWidgets import QMenu, QMessageBox, QPushButton, QToolBar
 
 from ..core import arrangement as A
 from ..core.errors import report
@@ -117,6 +118,7 @@ class ArrangementActions(QObject):
         self.ask: Callable[[str, bool], str] = self._ask_box
         #: asks the name of a new layout: (layout, default) -> name | None
         self.ask_name: Callable[[str, str], "str | None"] = self._ask_name_dialog
+        self._tb: "QToolBar | None" = None      # the main toolbar (add_to_toolbar)
 
     # -- what is open --------------------------------------------------------------
     def _context(self, *, act: bool = False):
@@ -213,6 +215,7 @@ class ArrangementActions(QObject):
             self._seen = st["shown"]
         try:
             self.chip.show_state(st["state"], st["layout"] or "", st["newer"])
+            self._sync_toolbar(st)
         except RuntimeError:                       # silent-ok: the window is closing
             pass
         return st
@@ -278,11 +281,12 @@ class ArrangementActions(QObject):
             w.statusBar().showMessage(T.arrival_text(stem, newer), 15000)
 
     # -- the menus -------------------------------------------------------------------
-    def entries(self, *, chip: bool = False) -> list:
-        """[(text, tooltip, enabled, action)] for View ▸ Arrangement and the
-        navigator (``chip``: the chip's menu, which offers only what its state
-        means). A disabled entry's tooltip says why it does not apply."""
-        st = self.status()
+    def entries(self, *, chip: bool = False, st: "dict | None" = None) -> list:
+        """[(text, tooltip, enabled, action)] for View ▸ Arrangement, the navigator
+        and the toolbar (``chip``: the chip's menu, which offers only what its state
+        means; ``st``: the ``status()`` already taken). A disabled entry's tooltip
+        says why it does not apply."""
+        st = st if st is not None else self.status()
         state, stem, colleagues = st["state"], st["layout"], st["colleagues"]
         if stem is None:
             why = T.no_layout_text()
@@ -345,6 +349,61 @@ class ArrangementActions(QObject):
             act.setEnabled(bool(enabled))
             if enabled and action is not None:
                 act.triggered.connect(lambda _=False, fn=action: fn())
+
+    # -- the toolbar (user request 2026-12-17: the actions in sight) ---------------
+    def add_to_toolbar(self, tb: QToolBar) -> None:
+        """The actions as buttons on ``tb`` (the main toolbar, right of Edit layout):
+        Share arrangement, Save as new layout… and Reset, which is Show shared now
+        when a newer shared arrangement arrived and Undo reset after a reset. Each is
+        enabled only when it applies, with the menus' tooltip (a disabled one says
+        why), and Save as new layout only while this bench's arrangement differs; the
+        one the chip's state asks for is lit in its colour. Hidden where nothing is
+        shared: no layout open, or a project only this computer uses (Q-A6)."""
+        self._tb = tb
+        self._tb_reset_fn: Callable[[], None] = self._menu_reset
+        self.tb_share = tb.addAction(T.TB_SHARE)
+        self.tb_save_as = tb.addAction(T.TB_SAVE_AS)
+        self.tb_reset = tb.addAction(T.TB_RESET)
+        self.tb_share.triggered.connect(lambda _=False: self._menu_share())
+        self.tb_save_as.triggered.connect(lambda _=False: self._menu_save_as())
+        self.tb_reset.triggered.connect(lambda _=False: self._tb_reset_fn())
+        self._sync_toolbar(self.status())
+
+    def _sync_toolbar(self, st: dict) -> None:
+        """Put the toolbar's buttons in step with the status ``st`` (``refresh``)."""
+        if self._tb is None:
+            return
+        stem, state = st["layout"], st["state"]
+        shown = stem is not None and bool(st["colleagues"])
+        for act in (self.tb_share, self.tb_save_as, self.tb_reset):
+            act.setVisible(shown)
+        if stem is None or not shown:
+            return
+        share, save, reset, back = self.entries(st=st)
+        changed = state in (CHANGED, CHANGED_NEWER)
+        self._tb_set(self.tb_share, T.TB_SHARE, share, lit=changed)
+        if not changed and save[2]:
+            save = (save[0], T.unchanged_save_as_text(stem), False, None)
+        self._tb_set(self.tb_save_as, T.TB_SAVE_AS, save)
+        if back[2] and not reset[2]:
+            self._tb_set(self.tb_reset, T.TB_UNDO if st["before"] == "reset"
+                         else T.TB_BACK, back)
+            self._tb_reset_fn = self._menu_back
+        else:
+            self._tb_set(self.tb_reset, T.TB_SHOW if state == UPDATED else T.TB_RESET,
+                         reset, lit=state == UPDATED)
+            self._tb_reset_fn = self._menu_reset
+
+    def _tb_set(self, act, text: str, entry: tuple, *, lit: bool = False) -> None:
+        """One toolbar button from its menu ``entry`` (text, tooltip, enabled, _)."""
+        _text, tip, enabled, _fn = entry
+        act.setText(text)
+        act.setToolTip(tip)
+        act.setStatusTip(tip)
+        act.setEnabled(bool(enabled))
+        btn = self._tb.widgetForAction(act) if self._tb is not None else None
+        if btn is not None:
+            btn.setStyleSheet(T.LIT_STYLE if lit and enabled else "")
 
     def _say(self, text: str, ms: int = 10000) -> None:
         if text:
