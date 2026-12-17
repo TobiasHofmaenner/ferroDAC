@@ -1285,6 +1285,17 @@ class ArrangementStore:
         rec["before"] = {"tree": canonical(tree), "why": why}
         self.dirty = True
 
+    def drop_before(self, key: "str | None") -> bool:
+        """Forget the arrangement kept as ``before`` (it was brought back, or this
+        bench changed its arrangement since: DESIGN §8.5.4). True when there was
+        one."""
+        rec = self._rec(key)
+        if rec is None or "before" not in rec:
+            return False
+        rec.pop("before")
+        self.dirty = True
+        return True
+
     def shown(self, key: "str | None") -> "Tree | None":
         """What an open of the layout shows on this bench: its ``local`` when it has
         one, else the shared arrangement with this bench's front tabs."""
@@ -1427,9 +1438,11 @@ def stamp_ahead(shared_at: Any, now: "float | None" = None) -> bool:
     return s is not None and s > (time.time() if now is None else now) + AHEAD_S
 
 
-def stamp_text(shared_by: Any, shared_at: Any, *, year: bool = True) -> str:
-    """"LABOR-1 shared on 16 Dec 2026" for a status line; without the date when the
-    stamp is unreadable or more than a day ahead of this clock (logged once)."""
+def stamp_parts(shared_by: Any, shared_at: Any, *, year: bool = True) -> tuple[str, str]:
+    """``(who, date)`` of a shared arrangement for the UI: the bench label ("a
+    colleague" when there is none) and "16 Dec 2026" (``year`` False: "16 Dec"), or
+    "" when the stamp is unreadable or more than a day ahead of this clock (logged
+    once)."""
     who = shared_by if isinstance(shared_by, str) and shared_by else "a colleague"
     s = parse_stamp(shared_at)
     if s is None or stamp_ahead(shared_at):
@@ -1437,10 +1450,16 @@ def stamp_text(shared_by: Any, shared_at: Any, *, year: bool = True) -> str:
             _AHEAD_LOGGED.add(shared_at)
             log.warning("an arrangement shared by %s is stamped %s, more than a day "
                         "ahead of this computer's clock", who, shared_at)
-        return f"{who} shared"
+        return who, ""
     g = time.gmtime(int(s))
-    date = f"{g.tm_mday} {_MONTHS[g.tm_mon - 1]}" + (f" {g.tm_year}" if year else "")
-    return f"{who} shared on {date}"
+    return who, f"{g.tm_mday} {_MONTHS[g.tm_mon - 1]}" + (f" {g.tm_year}" if year else "")
+
+
+def stamp_text(shared_by: Any, shared_at: Any, *, year: bool = True) -> str:
+    """"LABOR-1 shared on 16 Dec 2026" for a status line; without the date when the
+    stamp is unreadable or more than a day ahead of this clock (logged once)."""
+    who, date = stamp_parts(shared_by, shared_at, year=year)
+    return f"{who} shared on {date}" if date else f"{who} shared"
 
 
 def order(info: "dict | None") -> tuple:
@@ -1698,6 +1717,46 @@ def solo_write(data: Any, session: dict, key: "dict | None") -> dict:
     if key is not None and file_key(data)[0] not in ("newer", "invalid"):
         out[KEY] = key
     return _ordered(out)
+
+
+def share_write(data: Any, key: dict, blobs: "dict | None") -> dict:
+    """What Share arrangement writes into a shared layout file (DESIGN §8.5.6, PR
+    14c): a read-modify-write of the file ``data`` that sets only its
+    ``arrangement`` (``key``, stamped), ``dock.workspace`` and the ``state["dock"]``
+    of each group the file has (``blobs``: ``{"workspace": b64, "groups": {id:
+    b64}}``, the Legacy copy of the arrangement at the sharer's size). Everything
+    else stays as the file holds it: its content too, also a colleague's newer
+    content that this dashboard does not show yet, so ``canonical_layout`` of the
+    file does not change. A group the file does not have gets nothing, nor does a
+    group entry without a ``state`` object (adding one would change the content)."""
+    out = copy.deepcopy(data) if isinstance(data, dict) else {}
+    blobs = blobs if isinstance(blobs, dict) else {}
+    ws = blobs.get("workspace")
+    if isinstance(ws, str) and ws:
+        dock = out.get("dock")
+        dock = dict(dock) if isinstance(dock, dict) else {}
+        dock["workspace"] = ws
+        out["dock"] = dock
+    groups = blobs.get("groups")
+    for gid, entry in _group_panels(out.get("layout")).items():
+        blob = groups.get(gid) if isinstance(groups, dict) else None
+        st = entry.get("state")
+        if isinstance(blob, str) and blob and isinstance(st, dict):
+            entry["state"] = {**st, "dock": blob}
+    out[KEY] = key
+    return _ordered(out)
+
+
+def newer_key(data: Any, rec: "dict | None") -> "dict | None":
+    """The shared arrangement a layout file ``data`` holds when it is later than the
+    one this machine pinned for the layout (``rec``): a Share that arrived while
+    the layout is open, shown at its next open (DESIGN §8.5.6). None when the file
+    has no valid format-1 key, or not a later one."""
+    status, key = file_key(data)
+    if status != "valid":
+        return None
+    info = key_info(key, file_blobs(data))
+    return info if order(info) > order(info_of(rec)) else None
 
 
 #: has_git_remote's last answer per project folder (kept while .git/config is locked)

@@ -3822,6 +3822,9 @@ class ProjectActions:
     set_current_sample: Callable = field(default=lambda *a: None)    # (sid)
     clear_current_sample: Callable = field(default=lambda *a: None)  # ()
     remove_sample: Callable = field(default=lambda *a: None)   # (sid) confirms first
+    # the open layout's arrangement (DESIGN §8.5.6): fills a submenu of the open
+    # layout's context menu with View ▸ Arrangement's entries
+    arrangement_menu: Callable = field(default=lambda *a: None)   # (QMenu)
 
 
 class ProjectNavigator(QWidget):
@@ -4204,7 +4207,21 @@ class ProjectNavigator(QWidget):
                 a.setEnabled(False)
             else:
                 a.triggered.connect(lambda _=False, cb=cb: cb())
+        self._add_arrangement_menu(menu, item.data(0, Qt.UserRole) or {})
         menu.exec(self._tree.mapToGlobal(pos))
+
+    def _add_arrangement_menu(self, menu: QMenu, pay: dict) -> "QMenu | None":
+        """The open layout's context menu ends with an Arrangement submenu: View ▸
+        Arrangement's entries (Share, Save as new layout, Reset, Undo reset / Back
+        to my arrangement), each with its tooltip (DESIGN §8.5.6). Returns it."""
+        fill = getattr(self.actions, "arrangement_menu", None)
+        if pay.get("t") != "layout" or not pay.get("active") or fill is None:
+            return None
+        menu.addSeparator()
+        sub = menu.addMenu("Arrangement")
+        sub.setToolTipsVisible(True)
+        fill(sub)
+        return sub
 
     def _update_action_bar(self) -> None:
         """Rebuild the bottom bar to the SELECTED node's actions (or empty)."""

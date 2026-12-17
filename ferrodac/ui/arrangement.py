@@ -361,6 +361,10 @@ class Arranger(QObject):
     turn."""
 
     changed = Signal()
+    #: the intent was fitted to a change of the panels (one added, removed, or moved
+    #: into or out of a group), or an import nobody arranged was adopted: what is on
+    #: screen may now be the shared arrangement, or no longer (the chip, §8.5.6)
+    fitted = Signal()
 
     def __init__(self, dashboard, workspace: QMainWindow, parent=None):
         super().__init__(parent)
@@ -519,12 +523,14 @@ class Arranger(QObject):
         for k in self._ordered_keepers():
             k.build()
         self.first_pass()
+        self.fitted.emit()
 
     def _settle_import(self) -> None:
         """An import that no open arranged in the same turn: what Qt shows becomes
         the intent (as 1.4.2 showed it), so nothing on screen moves."""
         if self._stale and _alive(self._ws):
             self.adopt()
+            self.fitted.emit()
 
     # -- edit mode -------------------------------------------------------------
     def set_edit_mode(self, on: bool) -> None:
