@@ -131,12 +131,14 @@ def test_window_applies_the_project_names_and_stores_a_rename(qapp, make_window,
         assert w.dashboard.source_port("u1/a").name == "Chamber"   # the project's names apply
 
         class Dlg:                                     # the ⚙ dialog answers "Pressure"
-            def __init__(self, port, parent=None):
+            def __init__(self, port, parent=None, **_kw):
                 assert port.key == "u1/a" and port.given == "A"
             def exec(self):
                 return 1
             def name(self):
                 return "Pressure"
+            def color(self):                           # the colour left as it was
+                return ""
         monkeypatch.setattr(docks, "SourceSettingsDialog", Dlg)
         w._open_source_settings("u1/a")
         assert w.dashboard.source_port("u1/a").name == "Pressure"

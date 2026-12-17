@@ -53,6 +53,7 @@ from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
 from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
 from ..vision.detector import CONFIG_FIELDS
+from ._common import project_colors, set_project_colors
 from .widget import register_widget
 from .panels import (PANEL_TYPES, ExportConfigDialog, LiveDrawGovernor, Panel,
                      PanelConfigDialog)
@@ -1659,6 +1660,51 @@ class Dashboard(QObject):
             self._display_names.pop(key, None)
         self._refresh_name(key)
         self._emit_ports()
+
+    # -- channel colours (the project's, source_colors.json) ------------------
+    def channel_colors(self) -> dict:
+        """The project's channel colours in force: key -> ``#rrggbb`` (a copy)."""
+        return project_colors()
+
+    def set_channel_colors(self, colors) -> None:
+        """Install a project's channel colours (key -> ``#rrggbb``), replacing the
+        set in force: a project switch, or a colleague's colours arriving with the
+        file sync. Each display showing a channel whose colour changed is
+        recoloured in place (no re-route: its history and legend order stay), and
+        the Sources cards follow."""
+        changed = set_project_colors(colors)
+        for key in changed:
+            self._recolor(key)
+        if changed:
+            self._emit_ports()
+
+    def display_source_keys(self) -> list:
+        """The sources routed onto a display panel (a chart, a readout, …), in
+        route order: the channels the project's dashboards show."""
+        out = []
+        for key, targets in list(self._routes.items()):
+            for skey in targets:
+                sink = self._sinks.get(skey)
+                if sink is not None and sink.kind == "display":
+                    out.append(key)
+                    break
+        return out
+
+    def _recolor(self, key: str) -> None:
+        """Redraw ``key`` in its colour on each display it is routed to. A panel
+        with ``recolor_source`` repaints in place; any other (a plugin widget)
+        drops and re-adds the source, as a rename does."""
+        for skey in list(self._routes.get(key, ())):
+            sink = self._sinks.get(skey)
+            if sink is None or sink.kind != "display" or sink.panel is None:
+                continue
+            recolor = getattr(sink.panel, "recolor_source", None)
+            if recolor is not None:
+                recolor(key)
+                continue
+            sink.panel.remove_source(key)
+            if self._apply_route(key, skey) is not False and self._on_display is not None:
+                self._on_display(key, sink.panel)       # backfill history (#8)
 
     # -- channel lens (filter the Sources VIEW to the project's selection) ---
     def set_source_lens(self, keys) -> None:
