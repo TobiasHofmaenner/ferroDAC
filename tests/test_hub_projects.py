@@ -328,7 +328,10 @@ def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, mon
             running = False
             await tick
         assert ack.ok
-        assert elapsed < 0.5, elapsed
+        # the deadline is 0.2 s, and Gitea answers only after `release` below: the
+        # RPC returning at all shows it did not wait. 1.5 s leaves room for a busy
+        # Windows runner (0.59 s seen, 2026-12-17)
+        assert elapsed < 1.5, elapsed
         assert stored_remote == ""                      # published without a remote …
         assert max(gaps) < 0.1, max(gaps)               # … and the loop never stalled
         first = await asyncio.wait_for(q.get(), 1.0)
