@@ -73,6 +73,54 @@ another program holds open.
 The chart shows live data immediately. The whole session (devices, panels,
 routes) is restored when you start the app again.
 
+**Panel sizes are kept as proportions.** When you drag the line between two panels
+(also inside a group box), click a tab or move a panel in Edit layout, this
+computer saves it within a couple of seconds, so a crash no longer loses it. After
+a restart, or in a bigger or smaller window, every panel takes the same share of
+the space as before, and the first picture you see is already right. A window too
+small for a panel's minimum size squeezes that panel for now; your proportions come
+back once there is room again. Only your own drags, tab clicks (or the mouse wheel
+over the tabs) and Edit layout moves change the proportions, never a resize or full
+screen. A panel you add goes to the right of the top row (in a group box, the
+group's top row) and takes at most a quarter of its width; the others shrink to
+make room. A panel you remove leaves its
+space to its neighbours. A Player/Log strip you dragged taller stays that tall.
+
+**Your arrangement stays on this computer.** In a project you share with
+colleagues (a hub project, or a project with a git remote), dragging, tabbing or
+moving panels changes only what this computer shows: the layout file and your
+colleagues' dashboards are not touched, and nothing is published for it. Each
+layout carries one *shared* arrangement for everyone, stored as proportions, so it
+looks the same on every screen size. A computer that opens a layout for the first
+time shows that shared arrangement inside its own window, with its own devices.
+When a colleague shares a newer arrangement, you get it the next time you open that
+layout (never while you are working in it); if you had changed the arrangement
+yourself, the status bar says so and your own is kept on this computer. A layout
+you add (**File ▸ Add Layout…**) takes the arrangement on screen as its shared one.
+(Sharing your arrangement of an existing layout on purpose is added in a later
+1.4.3 build.)
+
+Upgrading changes nothing on screen: every computer keeps the arrangement it had,
+until a colleague shares one, or a layout made on 1.4.3 already carries one; that
+one is then shown, and the status bar says your own is kept on this computer.
+Opening a layout from the project's layouts in **File ▸ Open Layout** or the
+Workspace tree keeps your window and your devices in a shared project (the status
+bar says so when the layout lists devices that are not running here: start them
+with **🔌 Devices**); in a project only you use, it still brings the layout's
+window and devices along, so a layout can stay a device set there. Such a solo
+project's layout is saved after you change its panels or their arrangement, not
+every few seconds, and not because someone else saved it in a folder you share
+with a sync tool; **File ▸ Open Layout** shows this computer's arrangement of it
+while the file is as this computer last saved or opened it, and the file's own when
+someone else saved it since (this computer keeps its own as well). In a shared
+project a layout file is saved only when its panels or settings changed; in every
+project, everything in it this version does not know (from a newer ferroDAC) is
+kept.
+This computer keeps its arrangements in the `arrangements` folder of your data
+folder (`Documents/ferroDAC`), outside every project, so no project history sees
+them; before its first save, 1.4.3 keeps a copy of each project's `working.json` in
+the `pre-1.4.3` folder there.
+
 **Zooming a chart.** The mouse wheel over a chart zooms its time axis around the
 cursor, and dragging the plot moves along the time axis; the Y axis keeps fitting
 the curves in view, so no line slides out of sight while you zoom or pan. To zoom
@@ -356,7 +404,13 @@ you can delete these copies once you have checked them). A project shared with a
 whose dashboard was kept only on this computer gets it back as a new shared
 layout named after your computer, for example `Working_layout_LABOR_1`; open it
 on the other benches to see its chart names there. Deleting the layout you have
-open switches to the project's next layout.
+open switches to the project's next layout. A layout a colleague renamed opens
+under its new name with your arrangement of it. While the project is being synced
+with its shared repository, a layout change waits for the sync to finish (a second
+or two) and is then saved and published as usual. A layout you add then is saved
+when the sync has finished; if the sync brought a layout of the same name, yours
+gets the next free name (for example "Bake 2"), and if you open another project
+before the sync ends, the status bar says the layout was not added.
 
 ## If something is off
 

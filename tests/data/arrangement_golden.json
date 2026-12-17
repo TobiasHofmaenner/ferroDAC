@@ -1,0 +1,697 @@
+{
+ "_about": "Qt QMainWindow.saveState() blobs (PySide6 6.9.3) for the pure-Python decoder (core.arrangement.decode_state), with the tree each must decode to. The 'generated' cases were saved from a live WorkspaceArea whose on-screen arrangement matched the expected tree within 0.01 point; the 'v1.4.2' cases are dock.workspace and group blobs from files ferroDAC 1.4.2 wrote in the 2026-12-16 two-bench experiment (DESIGN \u00a78.5).",
+ "cases": {
+  "generated: nested splits, a tab stack, a group": {
+   "session": {
+    "dock": {
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPoAAACvPwBAAAAAvwAAAAAAAABSgAAAJQA/////AIAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAxAQAAAAAAAAGQAAAAQwD///78AAABlgAAASYAAACwAQAAG/oAAAABAgAAAAP7AAAAIABwAGEAbgBlAGwAOgA6AG4AdQBtAGUAcgBpAGMALQAzAQAAAAD/////AAAAHAD///77AAAAHABwAGEAbgBlAGwAOgA6AGcAYQB1AGcAZQAtADQBAAAAAP////8AAACTAP///vsAAAAgAHAAYQBuAGUAbAA6ADoAbgB1AG0AZQByAGkAYwAtADUBAAAAAP////8AAAAcAP///vwAAAFQAAACmAAAAR4A/////AIAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAJXAAAAQwD///78AAACXQAAAF8AAABfAP///vwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwByAG8AdQBwAC0ANgEAAAFQAAABtAAAAJwA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANwEAAAMKAAAA3gAAAHwA////AAAD6AAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+    },
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-1",
+       "kind": "chart"
+      },
+      {
+       "id": "chart-2",
+       "kind": "chart"
+      },
+      {
+       "id": "numeric-3",
+       "kind": "numeric"
+      },
+      {
+       "id": "gauge-4",
+       "kind": "gauge"
+      },
+      {
+       "id": "numeric-5",
+       "kind": "numeric"
+      },
+      {
+       "id": "group-6",
+       "kind": "group",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAGmAAAAQfwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AOAEAAAAAAAAAaAAAAEQA////+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQA5AQAAAG4AAAE4AAAARAD///8AAAGmAAAAAAAAAAQAAAAEAAAACAAAAAj8AAAAAA=="
+       }
+      },
+      {
+       "id": "numeric-7",
+       "kind": "numeric"
+      },
+      {
+       "id": "chart-8",
+       "kind": "chart",
+       "group": "group-6"
+      },
+      {
+       "id": "chart-9",
+       "kind": "chart",
+       "group": "group-6"
+      }
+     ]
+    }
+   },
+   "expect": {
+    "format": 1,
+    "areas": {
+     "top": {
+      "size": 1.0,
+      "node": {
+       "split": "h",
+       "sizes": [
+        0.332,
+        0.668
+       ],
+       "items": [
+        {
+         "split": "v",
+         "sizes": [
+          0.5764,
+          0.4236
+         ],
+         "items": [
+          {
+           "panel": "chart-1"
+          },
+          {
+           "tabs": [
+            "numeric-3",
+            "gauge-4",
+            "numeric-5"
+           ],
+           "current": "gauge-4"
+          }
+         ]
+        },
+        {
+         "split": "v",
+         "sizes": [
+          0.8631,
+          0.1369
+         ],
+         "items": [
+          {
+           "panel": "chart-2"
+          },
+          {
+           "split": "h",
+           "sizes": [
+            0.6626,
+            0.3374
+           ],
+           "items": [
+            {
+             "panel": "group-6"
+            },
+            {
+             "panel": "numeric-7"
+            }
+           ]
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    "groups": {
+     "group-6": {
+      "areas": {
+       "top": {
+        "size": 1.0,
+        "node": {
+         "split": "h",
+         "sizes": [
+          0.25,
+          0.75
+         ],
+         "items": [
+          {
+           "panel": "chart-8"
+          },
+          {
+           "panel": "chart-9"
+          }
+         ]
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "generated: four dock areas": {
+   "session": {
+    "dock": {
+     "workspace": "AAAA/wAAAAD9AAAABAAAAAAAAAHxAAACBPwCAAAAAfsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMwEAAABJAAACBAAAAEMA///+AAAAAQAAAfEAAAIE/AIAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQA0AQAAAEkAAAD/AAAAQwD///77AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADUBAAABTgAAAP8AAABDAP///gAAAAIAAAPoAAAAQ/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAABLAAAAEQA////+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAATIAAAK2AAAARAD///8AAAADAAAD6AAAAGn8AQAAAAH7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADYBAAAAAAAAA+gAAABEAP///wAAAAAAAAIEAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-1",
+       "kind": "chart"
+      },
+      {
+       "id": "chart-2",
+       "kind": "chart"
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart"
+      },
+      {
+       "id": "chart-4",
+       "kind": "chart"
+      },
+      {
+       "id": "chart-5",
+       "kind": "chart"
+      },
+      {
+       "id": "chart-6",
+       "kind": "chart"
+      }
+     ]
+    }
+   },
+   "expect": {
+    "format": 1,
+    "areas": {
+     "top": {
+      "size": 0.0974,
+      "node": {
+       "split": "h",
+       "sizes": [
+        0.3018,
+        0.6982
+       ],
+       "items": [
+        {
+         "panel": "chart-1"
+        },
+        {
+         "panel": "chart-2"
+        }
+       ]
+      }
+     },
+     "bottom": {
+      "size": 0.1526,
+      "node": {
+       "panel": "chart-6"
+      }
+     },
+     "left": {
+      "size": 0.5,
+      "node": {
+       "panel": "chart-3"
+      }
+     },
+     "right": {
+      "size": 0.5,
+      "node": {
+       "split": "v",
+       "sizes": [
+        0.5,
+        0.5
+       ],
+       "items": [
+        {
+         "panel": "chart-4"
+        },
+        {
+         "panel": "chart-5"
+        }
+       ]
+      }
+     }
+    },
+    "groups": {}
+   }
+  },
+  "generated: a removed panel's placeholder": {
+   "session": {
+    "dock": {
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPoAAACvPwBAAAAA/wAAAAAAAADOgAAAHwA/////AIAAAAC+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0AMQEAAAAAAAABWwAAABwA///++wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0AMwEAAAFhAAABWwAAABwA///++wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0AMgEAAALEAAAAjwAAAAAAAAAA+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANAEAAANAAAAAqAAAAHwA////AAAA/gAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+    },
+    "layout": {
+     "panels": [
+      {
+       "id": "numeric-1",
+       "kind": "numeric"
+      },
+      {
+       "id": "numeric-3",
+       "kind": "numeric"
+      },
+      {
+       "id": "numeric-4",
+       "kind": "numeric"
+      }
+     ]
+    }
+   },
+   "raw_leaves": [
+    "numeric-1",
+    "numeric-3",
+    "numeric-2",
+    "numeric-4"
+   ],
+   "expect": {
+    "format": 1,
+    "areas": {
+     "top": {
+      "size": 1.0,
+      "node": {
+       "split": "h",
+       "sizes": [
+        0.8309,
+        0.1691
+       ],
+       "items": [
+        {
+         "split": "v",
+         "sizes": [
+          0.5,
+          0.5
+         ],
+         "items": [
+          {
+           "panel": "numeric-1"
+          },
+          {
+           "panel": "numeric-3"
+          }
+         ]
+        },
+        {
+         "panel": "numeric-4"
+        }
+       ]
+      }
+     }
+    },
+    "groups": {}
+   }
+  },
+  "generated: a dock saved floating": {
+   "session": {
+    "dock": {
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPoAAACvPwBAAAAA/sAAAAgAHAAYQBuAGUAbAA6ADoAbgB1AG0AZQByAGkAYwAtADEBAAAAAAAAA1MAAAB8AP////sAAAAgAHAAYQBuAGUAbAA6ADoAbgB1AG0AZQByAGkAYwAtADIDAAAC7AAAAAIAAAB+AAACvPsAAAAgAHAAYQBuAGUAbAA6ADoAbgB1AG0AZQByAGkAYwAtADMBAAADWQAAAI8AAAB8AP///wAAAP4AAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "layout": {
+     "panels": [
+      {
+       "id": "numeric-1",
+       "kind": "numeric"
+      },
+      {
+       "id": "numeric-2",
+       "kind": "numeric"
+      },
+      {
+       "id": "numeric-3",
+       "kind": "numeric"
+      }
+     ]
+    }
+   },
+   "floating": [
+    "numeric-2"
+   ],
+   "expect_scope": {
+    "areas": {
+     "top": {
+      "size": 1.0,
+      "node": {
+       "split": "h",
+       "sizes": [
+        0.5708,
+        0.3333,
+        0.0959
+       ],
+       "items": [
+        {
+         "panel": "numeric-1"
+        },
+        {
+         "panel": "numeric-2"
+        },
+        {
+         "panel": "numeric-3"
+        }
+       ]
+      }
+     }
+    }
+   }
+  },
+  "v1.4.2: A working.json": {
+   "session": {
+    "dock": {
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAVUAAABDAP///vwAAAFbAAABoAAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBnAHIAbwB1AHAALQA0AQAAAAAAAAJBAAABJAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAACRwAAAYEAAABEAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (mbar)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAIzAAABg/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAABFwAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAEdAAABFgAAAHwA////AAABzgAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ]
+    }
+   },
+   "expect": {
+    "format": 1,
+    "areas": {
+     "top": {
+      "size": 1.0,
+      "node": {
+       "split": "v",
+       "sizes": [
+        0.4505,
+        0.5495
+       ],
+       "items": [
+        {
+         "panel": "chart-2"
+        },
+        {
+         "split": "h",
+         "sizes": [
+          0.5998,
+          0.4002
+         ],
+         "items": [
+          {
+           "panel": "group-4"
+          },
+          {
+           "panel": "chart-3"
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    "groups": {
+     "group-4": {
+      "areas": {
+       "top": {
+        "size": 1.0,
+        "node": {
+         "split": "h",
+         "sizes": [
+          0.5009,
+          0.4991
+         ],
+         "items": [
+          {
+           "panel": "gauge-5"
+          },
+          {
+           "panel": "numeric-6"
+          }
+         ]
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "v1.4.2: B3 Default.json": {
+   "session": {
+    "dock": {
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABJAD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAAAAAAAAS8AAACvAP///vwAAAE1AAABxgAAAEMA///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAHhAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAAB5wAAAeEAAABEAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (mbar)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAO6AAABEvwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAB2gAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAHgAAAB2gAAAHwA////AAADugAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ]
+    }
+   },
+   "expect": {
+    "format": 1,
+    "areas": {
+     "top": {
+      "size": 1.0,
+      "node": {
+       "split": "v",
+       "sizes": [
+        0.4003,
+        0.5997
+       ],
+       "items": [
+        {
+         "panel": "group-4"
+        },
+        {
+         "split": "h",
+         "sizes": [
+          0.5,
+          0.5
+         ],
+         "items": [
+          {
+           "panel": "chart-2"
+          },
+          {
+           "panel": "chart-3"
+          }
+         ]
+        }
+       ]
+      }
+     }
+    },
+    "groups": {
+     "group-4": {
+      "areas": {
+       "top": {
+        "size": 1.0,
+        "node": {
+         "split": "h",
+         "sizes": [
+          0.5,
+          0.5
+         ],
+         "items": [
+          {
+           "panel": "gauge-5"
+          },
+          {
+           "panel": "numeric-6"
+          }
+         ]
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  "v1.4.2: Bauto Default.json": {
+   "session": {
+    "dock": {
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAABPsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAGPAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAABlQAAAQkAAABEAP////sAAAAcAHAAYQBuAGUAbAA6ADoAZwByAG8AdQBwAC0ANAEAAAKkAAABJAAAASQA////AAADyAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+    },
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (B)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAEWAAAC3vwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAlAAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAACaAAAAfAAAAHwA////AAABFgAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ]
+    }
+   },
+   "expect": {
+    "format": 1,
+    "areas": {
+     "top": {
+      "size": 1.0,
+      "node": {
+       "split": "h",
+       "sizes": [
+        0.4174,
+        0.2771,
+        0.3055
+       ],
+       "items": [
+        {
+         "panel": "chart-2"
+        },
+        {
+         "panel": "chart-3"
+        },
+        {
+         "panel": "group-4"
+        }
+       ]
+      }
+     }
+    },
+    "groups": {
+     "group-4": {
+      "areas": {
+       "top": {
+        "size": 1.0,
+        "node": {
+         "split": "h",
+         "sizes": [
+          0.5441,
+          0.4559
+         ],
+         "items": [
+          {
+           "panel": "gauge-5"
+          },
+          {
+           "panel": "numeric-6"
+          }
+         ]
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}

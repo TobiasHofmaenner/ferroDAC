@@ -1310,6 +1310,1839 @@ stay as they are).
   over any stored version (it bumps past it), so a peer's delete re-sent from here
   would undo a newer bench's re-assertion; the hub's tombstone keeps no origin, so
   this goes by kind alone.
+- **New keys in layout files (1.4.3, §8.5.2).** Every version up to 1.4.2 rebuilds a
+  layout file's `layout` from its own export and drops what it does not know, and
+  every newer bench reads that drop as a colleague's content change. A new shared
+  key therefore goes at the top level of the file, outside `layout`, while such
+  benches are in the fleet (`arrangement` and `panel_order` in 1.4.3). From 1.4.3 on,
+  a bench keeps what a newer one wrote: panels, detectors and processors of an
+  unknown kind (as since 1.4.0), unknown keys in a known panel's `state` and in
+  `layout`, unknown top-level keys (its writes are read-modify-writes), and an
+  `arrangement` of a later format, which only an explicit Share replaces.
+
+### 8.5 The layout arrangement: shared, proportional, shared on purpose (1.4.3)
+
+*Designed 2026-12-16 from the user's decisions of that day, and revised the same day
+after three reviews (data safety, user goals, feasibility), each with offscreen
+probes. PRs 14a (the arrangement engine) and 14b (the shared arrangement) are built;
+what they do differently from the text below is in §8.5.14 and §8.5.15. 14c-d and
+15 are not built yet. For the panel arrangement
+it replaces the foundation design's
+"shared, advisory, the newer side wins silently, still Qt's blob" (§23.4 and
+Q-F2(a) on branch `docs/foundation-design`), and in the release plan it replaces
+PRs 14 and 15 and pulls PR 45 forward (§8.5.12).*
+
+A layout's **arrangement** is where its panels sit: the dock area, the splits and
+their ratios, the tab stacks with their order and front tab, and each group box's
+inner splits. Up to 1.4.2 it is stored only as Qt's `saveState()` pixel blob:
+`dock.workspace` at the top of the file, and a group's `state["dock"]` inside the
+layout. Offscreen measurements of 1.4.2 (two benches, real MainWindow) show four
+problems:
+- **A fresh open ignores it.** A bench that opens a hub project for the first time
+  imports the panels only and docks them side by side. Only File ▸ Open Layout
+  applies the blob, and it then also moves and resizes the window and requests the
+  devices listed in the file.
+- **It is not proportional.** A chart that takes 22 % of the height where the blob
+  was saved came out at 29, 46 and 58 % in three smaller windows. Re-applied at
+  another size, the earlier fidelity study measured errors of 12-41 points.
+- **Bug a:** a group box's inner split is lost on every restart, on the bench's own
+  machine.
+- **Bug b:** any bench that opens the layout fresh writes its default side-by-side
+  arrangement over the author's in the shared file. Git and the bench's next
+  content publish spread it.
+
+The user decided (2026-12-16):
+1. A dashboard looks the same on every box. The arrangement is shared with the
+   layout and stored as proportions, so it does not depend on the screen size.
+2. A bench that opens a project fresh (no working session for it) shows the shared
+   arrangement. It does not take over that bench's window size or devices.
+3. Arrangement changes stay on the bench until the user acts. The user can **Share
+   arrangement** (publish it into the shared layout), **Save arrangement as new
+   layout** (keep a personal or alternative variant as a new named layout, leaving
+   the shared one alone), or **Reset** (back to the shared arrangement). A chip
+   shows when the arrangement differs from the shared one.
+4. A colleague receives a shared arrangement at their next open of the layout,
+   never while they are working with it.
+5. Content changes keep auto-syncing exactly as in 1.4.2. Content means panels
+   added or removed, chart names, which channels are on which chart, and panel
+   settings.
+6. Bugs a and b are fixed.
+7. Users can see which actions affect other users.
+
+#### 8.5.1 Goals and non-goals
+
+Goals:
+- **G1 (decision 1):** one shared arrangement per named layout, stored as a tree of
+  fractions. Re-applied at any window size, every split is within 0.1 point of the
+  saved one unless a panel's minimum size forces Qt to clamp it.
+- **G2 (decision 2):** a fresh open shows the shared arrangement inside this bench's
+  window, with this bench's devices.
+- **G3 (decision 3):** each bench keeps its own arrangement of each layout. It stays
+  local until the user picks Share arrangement or Save arrangement as new layout.
+  Reset goes back to the shared one, and a chip shows when the two differ.
+- **G4 (decision 4):** a shared arrangement is applied only when a layout is
+  opened, never to a dashboard on screen. A newer Share replaces this bench's own
+  arrangement at that open, and this bench's is kept for one click back (Q-A1).
+- **G5 (decision 6):** a restart brings back every split, group splits included,
+  and the first frame painted is already right. A shared layout file is never
+  rewritten with a bench's window or devices. Its arrangement changes only on
+  purpose (Share, a new layout), or when a 1.4.3 bench puts back a shared
+  arrangement that an older bench dropped.
+- **G6 (no-wipe):** 1.4.2 and older benches keep working with these files. Nothing
+  is removed from a file. The upgrade changes nothing on screen, at the first open
+  or later, until someone Shares (or a layout made on 1.4.3 already carries a
+  shared arrangement at this bench's first 1.4.3 open); this bench's own is then
+  kept one click away (Q-A1). This bench's arrangement records live where no
+  older version writes, so a rollback and a re-upgrade lose none of them.
+
+Non-goals:
+- **No change to content sync** (decision 5). The autosave writes and publishes
+  content as §8.2's 1.4.2 rules say: `reopen_choice`, the `shared_layout_base`
+  note, kept-aside copies and the catch-up all stay. Content that arrives while a
+  layout is open is still shown at the next reopen. This section adds no live
+  re-apply of content. If one is built later, it re-imports content only and leaves
+  the arrangement on screen as it is (decision 4).
+- **No hub, proto or record change.** `core/projects.py` is in the hub's import
+  closure and does not change. That includes `canonical_layout`,
+  `record_changes`, `record_news` and `apply_record`.
+- **Devices, window geometry and the outer docks stay per machine** in
+  `working.json`. Removing them from shared files is layouts v2 (PR 34). 1.4.3 only
+  stops applying them from, and writing them into, the layouts of projects with
+  colleagues. Solo projects keep 1.4.2's behaviour (Q-A3, Q-A6).
+- **No floating panels** (#52), **no per-screen-size variants of an arrangement**,
+  and **no merge inside an arrangement**: a shared arrangement is one value, and
+  the latest Share wins.
+
+#### 8.5.2 What is shared and what is mine
+
+**Projects with colleagues.** The sharing rules of this section apply to hub
+projects and to projects with a git remote (such as a local clone of a hub project,
+`_clone_hub_project`). One predicate, `has_colleagues(project)`, decides this; #23's
+later marker uses the same one (§8.5.10). A **solo project** (neither) has nobody to
+share with. Its layouts keep 1.4.2's behaviour, with the arrangement stored as a
+tree (§8.5.4, Q-A6).
+
+There are four classes:
+- **Content** is shared and auto-syncs under §8.2's 1.4.2 rules. In a project with
+  colleagues, every content edit reaches every bench.
+- **Arrangement** is shared as proportions, but only on purpose (Share arrangement,
+  or a new layout). Until then it belongs to the bench, and Reset returns to the
+  shared one.
+- **Mine** belongs to this bench only. It is kept in `working.json`, in the
+  per-machine arrangement store (§8.5.4) or in QSettings, or not saved at all.
+- **Legacy** is a per-machine value that 1.4.2 and older still write into shared
+  files. 1.4.3 keeps whatever it finds, but never applies or updates it in a
+  project with colleagues. Layouts v2 retires it.
+
+Rows marked **(Q-A…)** were arguable. Each carries the design's recommendation and
+is asked in §8.5.13.
+
+| Property | Stored in 1.4.2 | Class in 1.4.3 |
+|---|---|---|
+| `version` | top level, always 1 | format; stays 1 |
+| `devices` (uuid, driver, hardware id, name, options without secrets, `rate_hz`, `sink_values`) | top level of every session and layout file; File ▸ Open Layout requests them | Mine; Legacy in the layout files of projects with colleagues (Q-A3) |
+| `dock.geometry`, `dock.window` (the window; the outer docks: navigator, Sources, Events, Requests, Docs, Procedures, Player/Log strip, toolbar) | same | Mine; Legacy in the layout files of projects with colleagues (Q-A3) |
+| `dock.workspace`: the dashboard's areas, splits, tab stacks, front tabs | Qt pixel blob | Arrangement, as the new `arrangement` tree; the blob stays as a Legacy copy of the shared arrangement for 1.4.2 and older |
+| a group box's `state["dock"]` (its inner splits and tabs) | pixel blob inside `layout`, left out of the content key | Arrangement (`arrangement.groups`); the blob stays as a Legacy copy |
+| `active_layout`, `shared_layout_base` | `working.json` | Mine (unchanged) |
+| this bench's arrangement of each layout, its last known shared one, Undo | – | Mine, in the per-machine arrangement store outside the project (§8.5.4) |
+| panel `id`, `kind`, `title` (chart names, group headings) | `layout.panels[]` | Content |
+| order of `layout.panels[]` | implicit (creation order) | Content, incidental: it orders the panels an arrangement does not place |
+| `group` (Place in ▸ group box) | `panels[]` | Content (Q-A7) |
+| `export_spec` per panel, `export_default` | `panels[]`, `layout` | Content |
+| `routes` to panels, `default_sink` | `layout` | Content |
+| `routes` into a device setpoint (`<uuid>#<sink>`) | `routes` | Content in 1.4.3; Mine with layouts v2 (Q-F2(b), Q-A7) |
+| `processors` (cursor, gas), `detectors` (camera reader with its region and settings) | `layout` | Content (the region: Q-A7) |
+| panels, detectors and processors of a kind this build does not know | kept verbatim since 1.4.0 (`_foreign_*`) | Content |
+| unknown keys in a known panel's `state`, unknown keys of `layout` | dropped by every export up to 1.4.2 (`state()` and `export_layout` build fresh dicts) | Content, kept from 1.4.3 on (14b) |
+| unknown top-level keys of a layout file | dropped by every write up to 1.4.2 (`_session_data`) | kept by 1.4.3's read-modify-write |
+| chart `ylabel`, `logy`, σ band (`show_sigma`, `sigma_k`) | panel `state` | Content (σ band: Q-A7) |
+| spectrum, waterfall, spectrum + waterfall, gauge, gas composition, slider, button and toggle settings | panel `state` | Content |
+| slider `pos`, toggle `on` | panel `state`; published by the next autosave | Content in 1.4.3; Mine with layouts v2 (Q-A7) |
+| Document `path` | panel `state`, an absolute path | Content. The absolute path is an existing bug (a colleague receives the author's path); making it project-relative is a separate fix |
+| bar order, readout order, chart legend and curve order | not saved (routing order; lost on reload) | Content rider: a top-level `panel_order` key outside `layout`, written with every content write and compared by nothing (PR 15, Q-A8) |
+| chart Y zoom (range, autorange off), waterfall colour levels | not saved | Mine, in the per-machine store per layout (PR 15; Q-A4) |
+| legend position (chart, spectrum, spectrum + waterfall) | not saved | Arrangement: `arrangement.legends`, as a fraction of the plot (PR 15; Q-A4) |
+| which tab of a stack is in front | in the blob | Arrangement records it when shared; switching tabs is Mine and never lights the chip (Q-A4) |
+| channel and curve colours | not saved: the order in which each process first meets a channel | Content per project, like display names (Q-A5; a separate PR) |
+| time window, live width, live/parked, slide/grow, Spectrum X zoom | in memory | Mine |
+| folded groups in Sources and Events, navigator folds, Events search, Edit layout, full screen | in memory; Edit layout and full screen always start off | Mine |
+| Timeline: checked channels and speed (QSettings `timeline/state`, global); its window size and split (lost today) | QSettings / not saved | Mine (size and split: PR 14d) |
+| Link time axes, tag lock, tag view (`tag_view.json`), editor command, hub address, `lastSession`, Devices window split (`devices/splitter`, already proportional) | QSettings / files | Mine (unchanged) |
+| display names (`source_names.json`), channel lens (`sources.json`), bookmarks, campaign span | project files and record | Content (unchanged) |
+
+**Two rules about `layout`:**
+- **Mine stays outside `layout`.** 1.4.1 and 1.4.2 compare everything under
+  `layout` as content, except a group's `state["dock"]`, and publish it. Slider
+  `pos` and toggle `on` already show what happens to per-machine values kept there.
+- **A new shared key stays outside `layout` while older benches are in the fleet.**
+  Every 1.4.x up to 1.4.2 rebuilds `layout` from its own export, so it drops a key
+  it does not know at its first autosave after an open. Every newer bench then reads
+  that drop as a colleague's content change: a false "Layout changed on another
+  bench" notice, a kept-aside copy, and the value lost at the next reopen, because
+  the reopen import starts with `clear_layout`. A probe on 1.4.2 showed exactly this
+  for the panel-state keys PR 15 had planned (`reopen_choice` gave "changed
+  elsewhere", keep aside). New keys therefore go at the top level of the file, where
+  no content comparison on any version looks: `arrangement` and `panel_order` in
+  1.4.3. §8.4's forward-compatibility guards gain this rule.
+
+#### 8.5.3 The arrangement model
+
+**The tree (format 1).** The tree is JSON and holds fractions only:
+
+```json
+"arrangement": {
+  "format": 1,
+  "areas": {
+    "top": {"size": 1.0, "node":
+      {"split": "h", "sizes": [0.3503, 0.6497], "items": [
+        {"split": "v", "sizes": [0.5997, 0.4003], "items": [
+          {"panel": "chart-2"},
+          {"tabs": ["numeric-4", "gauge-5", "numeric-6"], "current": "gauge-5"}]},
+        {"split": "v", "sizes": [0.5495, 0.4505], "items": [
+          {"panel": "chart-3"},
+          {"split": "h", "sizes": [0.5994, 0.4006], "items": [
+            {"panel": "group-7"}, {"panel": "numeric-8"}]}]}]}}},
+  "groups": {"group-7": {"areas": {"top": {"size": 1.0, "node":
+    {"split": "h", "sizes": [0.2507, 0.7493], "items": [
+      {"panel": "chart-9"}, {"panel": "chart-10"}]}}}}},
+  "shared_by": "LABOR-1",
+  "shared_at": "2026-12-16T14:03:12Z"
+}
+```
+
+- **Nodes.** A node is one of three things:
+  - `{"panel": id}`;
+  - `{"tabs": [id, …], "current": id}`;
+  - `{"split": "h"|"v", "sizes": [f, …], "items": [node, …]}`, where `"h"` means
+    side by side.
+
+  Panels are named by id, not by title, because titles change and repeat.
+- **Canonical form.** Two captures of the same picture give the same JSON. Splits
+  are n-ary; no split sits directly inside a split of the same direction; a split
+  has at least two items. Sizes sum to 1 and are written rounded to 4 decimals
+  (0.01 point).
+- **Areas.** `top`, `bottom`, `left` and `right` are the workspace's Qt dock areas
+  (the workspace has no central widget). The `size` of `top` or `bottom` is its
+  share of the height, stacked with the middle row. The `size` of `left` or `right`
+  is its share of the middle row's width.
+- **Groups.** `groups` holds each group box's inner area, keyed by the group's panel
+  id. This also works for a group in a tab stack. Groups do not nest.
+- **Legends** (PR 15, if Q-A4 is answered as recommended). An optional
+  `"legends": {"<panel id>": [x, y]}` gives a dragged legend's offset as fractions
+  of its plot area. A panel with no entry keeps its default legend place. The key is
+  optional within format 1, and 14b readers keep it as an unknown key.
+- **Who shared it, and when.** `shared_by` is the bench label
+  (`layoutbase.bench_label`). `shared_at` is UTC to the second and orders Shares.
+  Both are set when a tree becomes a layout's shared arrangement (Share, or a new
+  layout). They take no part in comparisons or in the signature.
+  - **The stamp is Lamport-style.** It is the later of now and one second after
+    every `shared_at` this bench knows for that layout (the file's and its own
+    record's). A Share therefore always beats every arrangement its bench had seen,
+    even when that bench's clock is behind, or when another bench's clock ran ahead
+    and dated its Share in the future.
+  - A `shared_at` more than a day ahead of this bench's clock is logged once. The
+    UI then names the bench but not the date ("shared by LABOR-1").
+  - Equal stamps (two Shares in the same second) are ordered by `shared_by`, then by
+    the signature, so every bench picks the same one.
+- **Signature.** The SHA-256 of the canonical `{format, areas, groups}`.
+- **Validation.**
+  - A `format` above 1 means "needs a newer ferroDAC". The tree is not applied.
+  - A tree is invalid if it has an unknown node type, the same id twice, a size that
+    is not finite or is negative, more than 4 areas, more than 512 leaves, depth
+    above 24, or an id over 128 characters. It is logged once per file content.
+  - **Neither kind is ever replaced, except by an explicit Share.** Such a key is
+    written back unchanged by every 1.4.3 write, including the restore of §8.5.4,
+    whatever its `shared_at` says. Share asks before replacing it. 1.4.3 thus never
+    does to a later format what 1.4.2 does to this one.
+  - Unknown extra keys are ignored and kept.
+- **Size.** 545 bytes in compact form for the 10-panel test dashboard; its blob is
+  760.
+- **Position in the file.** The tree is written with the file's `indent=2` as its
+  last top-level key. A Share and a colleague's content edit then fall in separate
+  git hunks.
+
+**Fitting a tree to the content.** These are pure functions in
+`core/arrangement.py`:
+- **Prune.** A panel the layout no longer holds is dropped: removed, or moved into
+  or out of a group. Its siblings are renormalised, a split left with one child
+  collapses, and same-direction nesting is merged.
+  - Migration needs prune too. A 1.4.2 blob keeps a placeholder, flagged visible,
+    for every panel ever removed from its area, because `removeDockWidget` leaves
+    one. The comment in `WorkspaceArea.remove_panel` that says otherwise is wrong;
+    this was reproduced in plain Qt 6.9.3.
+- **Place extras.** A panel the tree does not place becomes a new column at the
+  right of the top area. Such a panel was added since, by this bench or by a
+  colleague's content. A grouped panel goes to its group's area.
+  - Extras are taken in `layout.panels[]` order. Each gets an average column's
+    share, at most 25 %, and the other columns shrink to make room.
+  - 1.4.2's `addDockWidget(Top)` puts a new panel in the same place.
+  - The rule is deterministic, so every bench places the same unplaced panel the
+    same way.
+  - `Dashboard.add_panel` and Place in ▸ group use the same rule. Adding or
+    regrouping a panel therefore does not by itself make the arrangement differ
+    from the shared one.
+- **Cells.** From the fractions and an area's current size, compute every visible
+  cell's width and height, top-down. Separator widths are taken off, and leftover
+  pixels go to the largest remainders.
+
+**Capture.** Capture lives in `ui/arrangement.py` and uses public Qt API only. As
+built (§8.5.14), it reads the area's own layout state through `saveState()` and the
+blob decoder below, which holds the sizes and order Qt lays out even while a dropped
+dock is still animating or the area is hidden; the rectangles are read for the
+separator hit test and for the measurements. The prototype's capture took 0.09 ms
+and read:
+1. each area's tab stacks, from the area's tab bars. In PySide6 6.9.3,
+   `tabData(i)` is the dock's C++ pointer; when it is not, the order of
+   `tabifiedDockWidgets` is the fallback;
+2. each dock's area (`dockWidgetArea`);
+3. the rectangles of each visible dock, and of each tab stack (its current dock
+   plus its tab bar).
+
+It then cuts each area recursively with straight cuts, left to right and then top to
+bottom; Qt's dock layout can always be cut this way. A child's fraction is its
+extent divided by the sum of the extents. A hidden group's inner tab stack is read
+correctly too (checked in review).
+
+**Only a user's gesture changes the intent, and only the part it touched.** Capture
+never runs on a resize, full screen, a clamp, `_slim_bottom_dock` or a restore:
+recapturing on a resize writes the clamping into the tree (measured: 4.31 points).
+A measured tree is also never compared whole with the intent: a drag moves splits
+the user did not touch, because Qt re-fits nested splits and clamps a child at its
+minimum size. In review, a 330 px drag of the root separator moved an untouched
+nested split by 2.85 points (a readout at its minimum), and a 150 px drag moved a
+group's inner split by 0.98. A rule that took every split which moved wrote that
+clamp into the intent, and dragging back did not undo it. The gestures are:
+- **A separator drag.** The area itself receives the press and the release; a real
+  click sent through the window reaches the `WorkspaceArea` (checked in review). An
+  event filter on the workspace and on each group area hit-tests the press against
+  the area's cells: the press lies on no child widget, in the gap between children
+  i and i+1 of exactly one split (or between two dock areas, whose shares it then
+  sets). At the release, only that split takes its measured fractions, for all
+  of its children, because Qt can push beyond the two neighbours. Its descendants,
+  every other split, other areas and the groups keep their intended fractions. One
+  size pass then puts the nested splits back to their intent on screen. A press
+  that hits no gap of the tree (an outer separator, which resizes the area) is not a
+  gesture.
+- **A tab moved in a stack.** The tab bar's `tabMoved` changes that stack's order
+  only.
+- **A dock moved or tabbed in Edit layout.** An event filter on each dock's title
+  bar records a press while Edit layout is on. A `dockLocationChanged` or a tab-bar
+  change counts as a gesture only between that press and the processing of its
+  release. On the next event-loop turn the measured structure is compared with the
+  intended one, and the smallest subtree whose structure changed is replaced by its
+  measured form. Fractions outside that subtree are kept.
+- **Leaving Edit layout** compares structure once more, as a safety net for a
+  missed signal. It never compares fractions across the session, because a resize
+  or full screen in between would read as a change.
+- **A tab switched.** Only `current` is updated. It does not light the chip
+  (Q-A4); while no local arrangement exists, the front tab is remembered per machine
+  (`front`, §8.5.4).
+- **A panel added, removed or regrouped.** This is content. The intended
+  arrangement is updated by prune and place extras, not by measuring.
+- **A dock re-docked after a lost drag** (`_redock_strays`). It is put back where
+  the intended arrangement has it (a rebuild), not captured.
+
+**Programmatic dock changes are never gestures.** `dockLocationChanged` also fires
+when the app moves docks: in review, one apply of a tree emitted it 6 times, and
+Place in ▸ group once. A depth counter is raised around every programmatic dock
+change: build and rebuild, the size pass, `restoreState`, `add_panel`,
+`remove_panel`, `move_panel` (detach and adopt), and the import. Gesture signals
+are ignored while it is above zero, and until the event-loop turn after it drops
+back. The title-bar press is the second guard. As built (§8.5.14), every gesture
+starts with a user's press (on a separator, a dock's title bar in Edit layout, or a
+tab bar) and is taken once the mouse is up. No Qt signal starts one, so the counter
+only marks a press made inside a programmatic change as no gesture, and nothing is
+muted after it: a press right after a Keeper's size pass is the user's.
+
+**A gesture is saved on this bench only.** Each gesture that changes the intent
+schedules a save of this bench's arrangement record (§8.5.4) and of `working.json`,
+with the usual 1.5 s debounce. A gesture never writes a shared file; the exception
+is a solo project (§8.5.4). 1.4.2 scheduled nothing on a gesture, so a crash lost
+it.
+
+**Apply.**
+1. **Build.**
+   - `removeDockWidget` on every dock of the area.
+   - Per area, `addDockWidget(area, first leaf, orientation)`.
+   - Per split, first `splitDockWidget(previous child's first leaf, next child's
+     first leaf, orientation)` for all siblings, then recurse into each child. A
+     dock may be split only before it becomes a sub-split or a tab stack.
+   - Tab stacks come last: `tabifyDockWidget` in order, then `show()` on
+     everything.
+   - The current tab of each stack (the tree's, or this bench's `front`) goes on a
+     one-shot list. `raise_()` does nothing until the area's tab bar exists, which
+     is after the area's first layout. In review, a tree built before `show()` (the
+     fresh open in the constructor) came up with every stack on its first tab.
+
+   This takes about 19 ms for 10 panels.
+2. **Size pass.** Compute every visible cell from the area's current size and call
+   `resizeDocks` once for all widths and once for all heights. This takes 0.25 ms.
+   Every cell must be passed, because `resizeDocks` walks up from each leaf: sizing
+   a subtree through one representative leaf corrupts splits nested in the same
+   direction. The first size pass that runs with the area laid out also raises the
+   tabs on the one-shot list, and then clears it. Later passes do not, so the
+   user's own tab switches are not undone.
+3. **Order.** The workspace goes first, then each group: a group's inner area has
+   its real size only after the outer pass.
+4. **The Keeper** (the size gate). It is **synchronous**.
+   - There is one Keeper per area: the workspace and each group area. It holds the
+     intended arrangement. An event filter on the area runs the size pass in the
+     area's `Resize` event and then calls `area.layout().activate()`. Qt has
+     already applied its own fit at that point, because `QApplication` hands the
+     event to the widget's layout before the object's event filters. The frame
+     painted after a resize is therefore already right.
+   - A zero-timer is not used. In review it painted one wrong frame on every
+     resize, 10-23 points off with four areas, before the timer ran. Without
+     `activate()` the wrong frame is painted too.
+   - Resizes come from the window's final geometry and maximise at startup, a
+     window resize, full screen, an outer split dragged (which resizes a group), a
+     group raised from behind a tab, and the bottom strip being slimmed.
+   - Pixels are derived and the intent is the truth, so a pass at an intermediate
+     or tiny size does no harm.
+   - A separator drag does not resize the area, so no size pass runs during one.
+     After a gesture the Keeper is pointed at the new intent; nothing is rebuilt.
+5. **The first pass of every open is synchronous too.** Before updates are
+   re-enabled (`_restore_and_enable_autosave` re-enables them in its `finally`, the
+   1.4.1 "paint once, already assembled" fix), or before the window is first shown
+   on the fresh open in the constructor: activate the main window's layout, then
+   the workspace's, size the workspace, then activate and size each group area.
+   Leaving the first pass to a timer showed the built but unsized structure, 32.5
+   points off, in review.
+
+This replaces 1.4.2's apply-once at a fixed moment: 1.4.2 applies the workspace
+blob at the constructor's 1320x840, before the window's own state, and a group's
+blob at 100x30 while it is hidden.
+
+**Minimum sizes and DPI.** Qt clamps a cell that is smaller than its dock's minimum
+size. The intent is kept, and the proportion comes back once there is room again.
+Layout runs in logical pixels, so the fractions hold at any scaling by
+construction: scaling only makes the logical workspace smaller, so clamping starts
+earlier. (The first runs at "device pixel ratio 1.5" and "144 dpi" did not test
+this: in this Qt, the first left widgets at ratio 1.0 and the second became ratio
+1.5 at 96 logical dpi. The rounding of `cells` is unit-tested instead.)
+
+**Measured.** All runs are offscreen, with the real MainWindow, Dashboard and
+panels. The arrangement was captured in a 1600x1000 window (workspace 968x763).
+Each figure is the largest error over all splits, in points. The feasibility review
+re-ran the prototype; every figure came out identical.
+
+| Applied at (workspace) | Tree + Keeper | 1.4.2 blob, restored as today | Blob, bug a fixed |
+|---|---|---|---|
+| 1280x720 (848x483) | 0.07 | – | – |
+| 1280x720 (648x483) | 5.02 (an inner chart at its 68 px minimum) | 24.93 | 5.02 |
+| 1600x1000 (968x763) | 0.00 | 25.07 | 0.00 |
+| 2560x1440 (1928x1203) | 0.03 | 25.0 | 38.65 |
+
+The 1280x720 window gave a 848 or 648 px wide workspace depending on its side docks.
+
+More results:
+- **Four areas** (top, left, right, bottom). At 1280x720 / 1600x1000 / 2560x1440 the
+  tree gave 2.06 (clamped) / 0.00 / 0.07; the blob gave 9.95 / 0.00 / 19.96. Five
+  more area combinations (top + left, left only, top + bottom, left + right,
+  right + bottom) stayed within 0.04 at three sizes.
+- **Tabs and the current tab** came back in every run on a window that was already
+  shown. Built before `show()`, they need the one-shot list above (measured: with
+  it, every front tab is right).
+- **Restarts.** Five restarts, recapturing each time, gave 0.00. The prototype
+  applied the tree after `_restore_and_enable_autosave` had finished and the window
+  had settled; the integrated path (inside the restore, updates off, a saved or
+  maximised geometry arriving later) is 14a's acceptance measurement (§8.5.11).
+  The blob path loses the group split every time (25.07).
+- **The first frame.** A synchronous size pass followed by `activate()` makes the
+  first frame painted after a resize right (2.06 clamped / 0.07 / 0.00 / 0.02 at
+  four sizes). Without `activate()`, or with a zero-timer, that frame is 10-23
+  points off.
+- **Missing panels** gave 0.05.
+- **An added panel** took 25 %. The rest stayed within 0.06, except a group's inner
+  split at 1.49, which was clamped.
+- **A group behind a tab** gave 20.17 with a one-shot apply and 0.00 with the Keeper
+  once it was raised.
+- **A window resized after the apply.** Qt's own fitting drifts 2.3-5.2 with one
+  area and 10-23 with four areas. With the Keeper it stays at 0.00-0.07 wherever
+  nothing is clamped, in any order of resizes.
+- **A separator drag** changes only the dragged split (+12.47). It is kept through a
+  resize (0.04), and Reset brings the arrangement back to 0.00.
+
+**Code.**
+- `core/arrangement.py` is Qt-free. It holds the model, validation, canonical form,
+  signature, the stamp, prune, place extras, cells, `diff`, `effective_shared`
+  (§8.5.4), the per-machine store, and a pure-Python decoder of Qt's `saveState`
+  blob. Only the app imports it; `core/projects.py` and the hub's import closure
+  stay as they are.
+- `ui/arrangement.py` holds capture, build, the size pass, the Keeper and the
+  gesture watcher with its guard.
+
+#### 8.5.4 Storage and migration
+
+**The shared layout file** (`layouts/<name>.json`) gains top-level keys after
+`dock`: `arrangement` (14b) and `panel_order` (PR 15).
+
+```json
+{"version": 1,
+ "devices": [],
+ "layout": {"panels": [{"id": "group-7", "kind": "group", "title": "Turbo",
+                        "state": {"dock": "<blob: the shared group arrangement>"}}, …], …},
+ "dock": {"workspace": "<blob: the shared arrangement, for 1.4.2 and older>"},
+ "panel_order": {"bars-11": ["ui/slider-13", "ui/slider-12"]},
+ "arrangement": {"format": 1, "areas": {…}, "groups": {…},
+                 "shared_by": "LABOR-1", "shared_at": "2026-12-16T14:03:12Z"}}
+```
+
+- **Outside `layout`.** `canonical_layout` therefore never sees either key, on any
+  version, and neither do `reopen_choice`, the bind or the record's keep rules. An
+  arrangement or an order is never a content change for any bench (§8.5.2).
+- **`version` stays 1.** 1.4.x never checks it; layouts v2 sets 2.
+- **The blobs stay.** `dock.workspace` and each group's `state["dock"]` remain as a
+  Legacy copy of the shared arrangement, rendered at the sharing bench's size, and
+  are written whenever the shared arrangement is written or restored. 1.4.2 and
+  older apply them on File ▸ Open Layout. 1.4.3 reads them only to migrate.
+- **Per-machine keys in existing files.** `devices`, `dock.geometry` and
+  `dock.window` are kept as found (no-wipe). In a project with colleagues 1.4.3
+  never updates or applies them (Q-A3). A solo project keeps using them as 1.4.2
+  does.
+- **Files 1.4.3 creates in a project with colleagues** carry `"devices": []` and no
+  `geometry` or `window`. When an old bench opens one with File ▸ Open, it keeps its
+  own window and requests no devices. Both keys are optional for 1.4.0-1.4.2
+  (`data.get("devices", [])`, `dock.get("geometry")`), and `request_devices` only
+  adds devices.
+
+**What 1.4.3 writes into a shared file** (a project with colleagues; solo projects
+follow below). Every write is a read-modify-write. The file is read just before its
+atomic replace, and every value not named below is kept, unknown keys included.
+
+| Event | `layout` | group `state["dock"]` | `arrangement` | `dock.workspace` | `devices`, `dock.geometry`, `dock.window` | `panel_order` | Publish |
+|---|---|---|---|---|---|---|---|
+| Autosave after a content change here | live | the file's for a group the file has, live for a new group; the record's with a restore | the file's, or a restore (below) | the file's; the record's with a restore | the file's | live, known entries only (§8.5.9) | yes (1.4.2 rule) |
+| Autosave without a content change | no write | | | | | | no |
+| Share arrangement | the file's | live | this bench's arrangement, stamped | live | the file's | the file's | yes, plus a commit |
+| A new layout: Add layout, Save arrangement as new layout, a first "Default", "Working layout <host>", sharing a project | live (a project shared while not open: its `working.json`'s) | live | the arrangement on screen, stamped | live | `[]`, no geometry or window | live | as in 1.4.2 |
+| Rename, duplicate, record apply, git | bytes kept | | | | | | as in 1.4.2 |
+
+**No write without a content change (bug b).** In `_autosave_named_layout`, a
+project with colleagues returns `False` (no write, no publish) when the live content
+key equals `_layout_baseline`. This replaces 1.4.2's hub-only branch at
+app.py:5745-5754 ("nothing shared changed here: keep the arrangement + devices in the
+file"), which existed only to carry this bench's arrangement and devices into the
+shared file. It also gates the tail of the function for git-remote projects, which
+1.4.2 wrote on every autosave. Deleting the branch alone is not enough: a hub layout
+would then fall through to the tail, which writes the file and returns "publish"
+whenever the bytes differ from the live export (an older file the import
+normalises, or another bench's write). A review probe confirmed that path: a publish
+with no edit, which #20's guard forbids. After the gate, the function runs as in
+1.4.2 (the `_loaded_from` guard, `unshared or bytes changed`), with the
+read-modify-write as its write.
+
+**The restore.** A content write puts back a shared arrangement that an older bench
+dropped:
+- When the file has no `arrangement` and this machine's record holds a shared tree
+  from a key, that tree is written with its own `shared_by` and `shared_at`, and
+  with the blobs it came with (the record's `blobs`), so the Legacy copy matches
+  the key again.
+- When the file has a valid format-1 key with an earlier stamp than the record's,
+  it is replaced the same way.
+- A key of a later format, or an invalid one, is written back unchanged (§8.5.3).
+- A tree decoded from a blob, and this bench's local tree, are never written by a
+  restore.
+
+The restore rides on a publish that 1.4.2's rules make anyway, so it adds no
+publish of its own.
+
+**When the read fails.**
+- **The file cannot be read** (an `OSError`: on Windows, antivirus, backup and sync
+  tools cause sharing violations; `_open_unreadable_session` handles the same at an
+  open): nothing is written. The autosave fails as a failed write does today
+  ("Layout NOT autosaved — see the log"), and `_layout_baseline` and
+  `_publish_pending` keep their values, so the next autosave tries again. The edit
+  is safe in `working.json` meanwhile.
+- **The file is missing:** a content change writes it anew (live content, this
+  machine's shared tree when it came from a key, no devices or window) and
+  publishes it, as 1.4.2 does. This keeps 1.4.2's rule that an edit here to a layout
+  a colleague deleted brings the layout back ("a keep wins over a delete",
+  `_layouts_to_keep`); deleting it again sticks. Without a content change nothing
+  is written, and the next open sorts out the binding (`_reopen_after_delete`).
+- **The file is not JSON, or not a JSON object** (a hand edit, a foreign tool): it
+  is treated as missing, after its bytes are kept aside as `_quarantine_session`
+  does. 1.4.2 also wrote its content over such a file; refusing would leave every
+  later edit unsaved there. Git keeps the old bytes too.
+- **A shared layout file is never built from `_session_data()`,** on any path, so a
+  failure can never write this bench's window, devices or blobs into it.
+
+**Writes wait for a running sync.** The git worker merges on its own thread
+(projectsync `_ops.run`). A write between the merge's write and its commit would
+revert the merge, and the revert would then be committed and published. While a
+sync of the project is running, a layout write (content, Share, a new layout) is
+postponed and runs from the sync's `_done`. 1.4.2 has the same race on every
+autosave; projectsync gains `running(pid)` for it (`in_flight` also counts a queued
+sync).
+
+**Solo projects (Q-A6).** Nobody shares them, so they have no chip and no Share. The
+autosave writes the open layout when the content changed **or** a gesture changed
+this bench's arrangement since the last write. Device activity alone writes nothing,
+and identical bytes are not written again; 1.4.2 wrote on every autosave. The write
+holds this bench's arrangement as `arrangement` (stamped, so it is an ordinary key
+if the project is shared later), the live blobs, and this bench's
+devices and window, so File ▸ Open can still use a layout as a device set (Q-A3),
+and the layout carries its arrangement into the shared project. A missing
+file of the open layout is written again at the next such write.
+
+**This bench's arrangement records** live in a per-machine store, one file per
+project: `<app data dir>/arrangements/<project id>.json`. The app data dir
+(`_app_dir()`) is where the registry and `hub_cache` live. The store is outside every
+project folder, so no git sees it, and no older version writes it. Two other places
+were rejected:
+- **`working.json`.** 1.4.2 rebuilds `working.json` from scratch at every autosave
+  (`_session_data`, app.py:5069-5082). A rollback would wipe the local arrangements
+  of every layout that is not open, the Undo, and this machine's knowledge of the
+  shared trees, and `working.json`'s blob holds only the open layout.
+- **A file in the project folder.** Older versions rewrite the managed `.gitignore`
+  block with their own list (`projectgit._with_managed_block`, `_IGNORE_PATTERNS`),
+  so a 1.4.2 bench would commit and push it.
+
+```json
+{"format": 1,
+ "working_sig": "<sha256 of the dock.workspace blob 1.4.3 last wrote into working.json>",
+ "layouts": {
+  "Main":     {"shared": {…tree…}, "from": "key",
+               "shared_by": "LABOR-1", "shared_at": "2026-12-16T14:03:12Z",
+               "blobs": {"workspace": "<b64>", "groups": {"group-7": "<b64>"}},
+               "kinds": {"chart-2": "chart", "group-7": "group", …},
+               "local": {…tree…}, "local_base": "<signature of the shared tree it was made against>",
+               "before": {"tree": {…tree…}, "why": "reset"},
+               "view": {…PR 15: Y zoom and colour levels per panel…}},
+  "Bake-out": {"shared": {…tree…}, "from": "blob", "kinds": {…}, "local": null,
+               "front": {"numeric-4": "gauge-5"}, "missing_since": "2026-12-20"}}}
+```
+
+- **`shared`** is the layout's shared arrangement as this machine knows it. It is
+  pinned: it changes only at an open that finds a newer key (rule 1 below), at a
+  Share or a new layout made here, and, in a solo project, at each gesture. An
+  arrival while the layout is open, and a content write, leave it alone, so it is
+  always the tree on screen while `local` is null.
+- **`from`** says where it came from: `key` (a layout file's `arrangement`, or a
+  Share or new layout made here), `blob` (decoded from a file written before 1.4.3,
+  or this bench's own blob at the migration), or `none` (nothing to decode).
+- **`shared_by`, `shared_at`, `blobs`** come with `from: key`: the key's stamp, and
+  the Legacy blobs that were written with it.
+- **`kinds`** maps each panel of the layout, as this bench last saw it, to its
+  panel kind (rule 2).
+- **`own`** (14b) marks a `shared` tree that is this bench's own arrangement,
+  pinned at the upgrade; a Share that replaces it keeps it as `before`.
+- **`written`** (14b, solo projects only) is the arrangement the layout file holds
+  as this bench last wrote or loaded it; the autosave compares with it.
+- **`local`** is this bench's own arrangement of the layout; `null` means it follows
+  the shared one. **`local_base`** is the signature of the shared tree that `local`
+  was made against.
+- **`before`** holds a tree this bench may want back: one a Reset discarded
+  (`why: reset`), or one a newer Share replaced at an open (`why: replaced`, Q-A1).
+  It is kept, across restarts, until the next gesture or the next Reset.
+- **`front`** records which tab is in front, per tab stack (keyed by the stack's
+  first panel), while `local` is null.
+- **`view`** is PR 15's per-machine view state (Y zoom, colour levels; Q-A4).
+- **`missing_since`** is set when the layout is no longer in the project. The entry
+  is dropped 30 days later, so a layout that comes back finds it again (a record
+  that did not list it for a while, then `_layouts_to_keep`'s keep).
+- **Renames.** A rename made here moves the entry. A colleague's rename is found by
+  content (`_reopen_after_delete`, §8.5.5), and the entry moves to the matched name
+  when that name has none.
+- **Writing.** The store is written with the `working.json` autosave (the same
+  debounce, atomic: `.tmp`, then replace). An unreadable store is set aside as
+  `<id>.json.corrupt-<UTC time>` and started afresh; the migration below then runs
+  again from `working.json`.
+
+`working.json` keeps its 1.4.2 keys, and gains `panel_order` (PR 15), which a
+rollback drops without harm. Its `dock.workspace` and group blobs are still written
+from the live dashboard, so a rollback shows this bench's arrangement of the open
+layout.
+
+**The shared arrangement of a layout** is `core.arrangement.effective_shared`. It
+runs at each open and takes the first rule that applies:
+1. **The file has a valid format-1 `arrangement`.** It is adopted and pinned, with
+   its stamp and blobs, unless this machine's record holds one from a key with a
+   later stamp. In that case the record's is kept: an older bench, or a restored
+   older copy, put the earlier tree there, and this bench's next content write
+   restores the later one.
+2. **This machine has a record for the layout, and the record still fits the
+   file.** It fits when at least half of the panels this bench last saw in the
+   layout are still in the file, each with the same kind (the record's `kinds`,
+   refreshed at each open and at each `working.json` write while the layout is open
+   here; 14b, §8.5.15). Its `shared` is used, whatever its source. A file
+   without a key, or with a key of a later format or an invalid one, changes
+   nothing on this screen. In particular, a blob that a 1.4.2 bench rewrote is never
+   decoded again.
+3. **No record (the first open of this layout on this bench), or a record that no
+   longer fits** (the layout was deleted and re-created under the same name by an
+   older bench). The tree decoded from the file's `dock.workspace` and group blobs,
+   pruned to the layout's panels, is pinned at once (`from: blob`).
+4. **Nothing to decode.** Place extras positions every panel (1.4.2's side-by-side
+   default), pinned as `from: none`.
+
+Rules 2 and 3 replace an earlier draft's "decode the file's blob at every open". With
+it, every upgraded bench followed whichever arrangement the last 1.4.2 bench had
+written into the file, and bug b makes that a random one. A review probe on the real
+files of the two-bench run showed the author's bench jump to a fresh bench's
+side-by-side default at its next open.
+
+**What an open shows** is `local` when there is one, else the shared arrangement,
+with one exception (Q-A1):
+- **When the shared arrangement's signature differs from `local_base`** and the
+  shared arrangement came from a key, someone Shared since this bench's arrangement
+  was made. The newer shared one is shown.
+  This bench's arrangement moves to `before` (`why: replaced`), and the status bar
+  says: "Opened “Main” with the arrangement LABOR-1 shared on 16 Dec. Yours is kept:
+  View ▸ Arrangement ▸ Back to my arrangement."
+- **Back to my arrangement** makes it `local` again, with `local_base` set to the
+  current shared signature, so it is not replaced again until the next Share.
+- **A shared arrangement re-derived without a key** (rules 3 and 4: a record that
+  no longer fits) is no Share: `local` stays, made against the new one, unless it no
+  longer fits the layout's panels either (a layout re-created under the same name);
+  then it is kept as `before` (`why: file changed`) and the file's is shown (14b).
+
+**Migration (no-wipe).**
+- **The upgrade rewrites no shared file.** A file gains the key when someone Shares,
+  when a new layout is created, or when a 1.4.3 bench restores a key an older bench
+  dropped (§8.5.9). Git history and the F1 bundle keep every earlier version.
+- **The first 1.4.3 open of a project that has a `working.json` changes nothing on
+  screen, and lights no chip.**
+  - For the active layout (the one `working.json` holds), `shared` is pinned to the
+    tree decoded from `working.json`'s own blobs, which is this bench's
+    arrangement, with `from: blob`. `local` is null.
+  - The exception (14b): when the layout file already has a key at that first open
+    (a layout made on 1.4.3, or Shared, before this bench upgraded), the key is
+    adopted (rule 1) and this bench's own goes to `before` (`why: replaced`), with
+    Q-A1's status line.
+  - There was no deliberate shared arrangement before 1.4.3, so nothing is lost.
+    Each bench keeps what it showed in 1.4.2, and the first real Share reaches every
+    1.4.3 bench at its next open. This bench's own tree is pinned with `own`, and
+    the Share that replaces it keeps it as `before` (`why: replaced`) with Q-A1's
+    status line, so it stays one click away like a `local` (14b).
+  - The other layouts get their record at their first open (rule 3). That shows
+    what 1.4.2's File ▸ Open showed.
+  - An earlier draft took the file's blob as the shared tree and this bench's as
+    `local`. Which bench then had a chip, and which one silently lost its
+    arrangement to the first Share, depended on who had autosaved last. Its chip
+    hint, "Share stores yours", invited a bench to publish a 1.4.2 default nobody
+    had chosen.
+- **Share is available before anyone has shared.** While a layout's shared
+  arrangement is not from a key, View ▸ Arrangement ▸ Share arrangement is enabled
+  with the tooltip "Store this arrangement of “Main” for everyone. It has none saved
+  for every screen size yet." No chip and no prompt invite it (Q-A9).
+- **The blob decoder.** It reads Qt's state format, which is private but has not
+  changed in years (QMainWindowLayout version marker 0xFF, dock state 0xFD, the
+  sequence, tab and widget markers 0xFC, 0xFA, 0xFB).
+  - Decoding gives the same tree as capturing the live widgets (0.00 point). A panel
+    added to a group behind a tab does not trip it (checked in review).
+  - It is guarded: an exception, an unknown marker or an inconsistent count gives no
+    tree. In that case 1.4.2's path runs once (the blob is restored, the group blobs
+    as in §8.5.7), and the tree is captured after the first synchronous pass. This
+    is the one capture not caused by a gesture.
+- **Old damage stays.** A blob saved while clamped (4.31 points in the test), or
+  saved after bug a evened a group split, cannot be recovered from its bytes.
+- **A copy before the first write.** Before 1.4.3 first writes a project's
+  `working.json`, it copies the file once to
+  `<data root>/pre-1.4.3/<project id>-working.json`, next to the F1 bundles and
+  outside the project, so no git sees it. Shared files need no copy, because 1.4.3
+  only adds top-level keys to them, and git keeps their history.
+- **Rollback to 1.4.2.** 1.4.2 restores `working.json`'s blobs, so it shows this
+  bench's arrangement of the open layout, with 1.4.2's restore flaws. It ignores
+  `arrangement`, `panel_order` and the store, and drops both keys on its next write
+  of each file (§8.5.9). The store is untouched.
+- **Upgrading again.** The store is still there. When `working.json`'s
+  `dock.workspace` no longer matches `working_sig`, an older version wrote it since.
+  The decoded tree of the active layout then becomes `local` if it differs from the
+  shared one by more than the chip's tolerance, with `local_base` set to the current
+  shared signature; otherwise `local` stays null. Every other record is as 1.4.3
+  left it.
+- **14a without 14b.** The migration runs per field, not per store. An entry with
+  `local` but no `shared` (written by 14a alone) gets `shared` pinned to that tree
+  and `local` null, which changes nothing on screen.
+
+#### 8.5.5 Behaviour per path
+
+"Local, else shared" means: this bench's `local` arrangement of that layout when it
+has one, otherwise the shared arrangement (§8.5.4); a newer Share than `local_base`
+replaces `local` at the open, which stays one click away (Q-A1). Everything about
+content is as in §8.2 (1.4.2). The table is for projects with colleagues; a solo
+project shows its file's arrangement and keeps 1.4.2's window and devices.
+
+| Path (entry point) | Content | Arrangement shown | Window | Devices |
+|---|---|---|---|---|
+| Startup, hub project with a `working.json` (`_restore_working_session(geometry=True)`) | `reopen_choice`, unchanged | local, else shared | `working.json` | `working.json` |
+| Project switch, project with a `working.json` (also the pending hub landing, `_land_elsewhere`, API `project.switch`) | `reopen_choice`, unchanged | local, else shared | kept | `working.json` |
+| Fresh open: startup or switch with no `working.json` (`_open_first_layout`) | the file | shared (the file's key, else its blob, pinned) | kept | none requested |
+| Reopen `same`, `unchanged`, `changed here` | the session | local, else shared | as 1.4.2 | as 1.4.2 |
+| Reopen `shared unreadable` | the session | local, else this machine's `shared`, else the session's blob | as 1.4.2 | as 1.4.2 |
+| Reopen `changed elsewhere`, `both changed`, `no base`, `working unreadable` (`_show_shared_layout`; kept-aside copies as 1.4.2) | the file | local, else shared: one tree. 1.4.2 mixed `working.json`'s workspace blob with the file's group blobs | as 1.4.2 | as 1.4.2 |
+| Unbound session left by 1.4.1 (`_bind_shared_layout`) | the session | this bench's arrangement, decoded from the session. Bound to an existing layout: that becomes `local` if it differs from the shared one. A new "Working layout <host>": it becomes the file's shared arrangement | as 1.4.2 | as 1.4.2 |
+| Bound layout gone (`_reopen_after_delete`), matched by content (a colleague's rename) | as 1.4.2 | the old name's record moves to the matched name when that name has none; then local, else shared. With no record at all, the session's blob becomes `local`, which is what 1.4.2 showed. The notice says "showing “Main2”, which holds the same dashboard, with this bench's arrangement" | as 1.4.2 | as 1.4.2 |
+| Bound layout gone, no match | as 1.4.2 | the layout shown next: local, else shared (1.4.2 put the old layout's blob over it). The old record gets `missing_since` | as 1.4.2 | as 1.4.2 |
+| `working.json` unreadable (`_open_unreadable_session`) | the file | shared | kept | none requested |
+| The 1.4.2 catch-up within 120 s of an open (`_catch_up_open`, `_finish_open_on_delivery`) | as 1.4.2 | as at the open, with the file that arrived (a rename moves the record as above). Two more guards: an arrived key is adopted only when its `shared_at` is not later than the open, and only when no arrangement gesture was made since the open (the gesture is this bench's own then, and the content is still shown inside it); a later Share waits for the next open | kept | not requested |
+| File ▸ Open Layout and the navigator's Open, for a file in `layouts/` (`_open_layout`) | the file | local, else shared | **kept** (1.4.2 took the file's; Q-A3) | **not requested** (1.4.2 requested the file's; Q-A3) |
+| File ▸ Open of a file outside `layouts/` (a kept-aside copy), then bound by content | that file | that file's own blob; it becomes `local` of the layout it binds to | that file's, as 1.4.2 | that file's, as 1.4.2 |
+| File ▸ Add Layout… (the app's only "save as"; `save_session` has no callers), Save arrangement as new layout (§8.5.6) | live | the arrangement on screen becomes the new layout's shared arrangement | kept | – |
+| Delete the open layout (`_navigator_edit`) | as 1.4.2 | the next layout: local, else shared | kept | already active |
+| Rename or duplicate a layout | bytes kept | rename: this bench's record moves with it; duplicate: the copy starts from the file's shared arrangement | kept | – |
+| Share a project (`_layout_for_share`, `_write_layout_file`) | as 1.4.2 | the new shared file gets this bench's arrangement of it as its shared arrangement | – | – |
+
+Notes:
+- **Where a window or devices still come from.** In a project with colleagues,
+  1.4.3 takes a window geometry, outer dock state or device list only from this
+  bench's own `working.json` (startup) and from a session file opened from outside
+  `layouts/`. Both are 1.4.2's intent. It never takes them from a layout in
+  `layouts/`. A solo project's File ▸ Open still takes them from the file (Q-A3).
+- **When the arrangement is applied.** After the content import and after
+  `restoreGeometry` and `restoreState(window)`, by the synchronous first pass of
+  §8.5.3, before updates are re-enabled or the window is first shown.
+  `_open_session_data` no longer calls `workspace.restoreState` when a tree exists,
+  and group blobs are no longer applied inside the import (§8.5.7).
+- **`_open_layout` runs the pending autosave first,** as `_switch_project` does. An
+  edit or gesture made within the 1.5 s debounce then reaches the layout it was made
+  in. 1.4.2 drops it; this was read in the code, not measured.
+- **`_slim_bottom_dock` runs only when no window state was restored** (a fresh
+  start). A Player/Log strip the user dragged taller then survives a restart (the
+  probe). The strip is window chrome (Mine) and is not in the tree.
+- **The arrangement news line.** When an open shows a shared arrangement different
+  from the one this machine last showed, the status bar says: "Opened “Main” with
+  the arrangement LABOR-1 shared on 16 Dec 2026." When it replaced this bench's
+  own, it adds: "Yours is kept: View ▸ Arrangement ▸ Back to my arrangement."
+
+#### 8.5.6 Local and shared: the chip and the three actions
+
+**When the arrangement differs.** `core.arrangement.diff` compares two intended
+arrangements after fitting both to the current content: pruned, with extras placed
+by the same rule. They differ when:
+- the structure differs: the set of leaves under a split, a split's direction, or
+  the area a panel is in;
+- the order of tabs in a stack differs;
+- any split or area size is more than 0.5 point apart;
+- a legend is more than 0.5 point of its plot away (PR 15).
+
+The front tab is ignored. The comparison never uses measured sizes: a clamped cell
+measures about 20 points off without anything having changed. A gesture whose
+result lands within the tolerance of the shared arrangement sets `local` to null,
+and the chip goes out.
+
+**The chip.** A permanent status-bar widget, beside the sync and tag-lock chips. It
+is hidden while the dashboard shows the shared arrangement as this machine knows it.
+It has three states:
+- **"Arrangement changed here"**: `local` is set. Tooltip: "This bench's panel
+  arrangement of “Main” differs from the shared one. Only this bench sees it."
+- **"Arrangement changed here · newer shared one"**: `local` is set, and a newer
+  shared arrangement arrived while the layout is open. The tooltip names
+  `shared_by` and `shared_at`.
+- **"Shared arrangement updated"**: `local` is null, and a newer shared arrangement
+  arrived while the layout is open. Tooltip: "LABOR-1 shared a new arrangement of
+  “Main” on 16 Dec. It shows the next time you open “Main”."
+
+**The menu.** Clicking the chip opens:
+- **Share arrangement**: "Colleagues on ferroDAC 1.4.3 or newer see it the next
+  time they open “Main”." (not in the third state);
+- **Save arrangement as new layout…**: "Adds a layout everyone can open. Nobody's
+  dashboard changes; this window switches to the new layout." (not in the third
+  state);
+- **Reset to the shared arrangement** (this bench only), or in the third state
+  **Show the shared arrangement now** (this bench only).
+
+Showing a newer arrangement on the user's click keeps decision 4: nothing is applied
+unless the user opens the layout or asks.
+
+**Other places.** The same entries, plus **Undo reset** or **Back to my
+arrangement** (whichever `before` holds), are always in View ▸ Arrangement (an
+entry that does not apply is disabled, and its tooltip says why) and in the
+navigator's context menu for the open layout.
+
+**Full screen.** The status bar is hidden there, so a pill like the refusal pill
+(`_fs_note`) shows "Arrangement changed here (this bench only)" for 4 s after the
+gesture that made it differ. The chip is back when full screen ends.
+
+**The first time.** The first gesture that lights the chip also shows a status-bar
+message once: "Arrangement changed on this bench only. Share arrangement shows it to
+colleagues on ferroDAC 1.4.3 or newer at their next open."
+
+**Share arrangement.**
+1. **When it is refused.** Share is refused, with the reason, when no shared layout
+   is bound, when the file cannot be read, or when the dashboard did not load the
+   bound file. The last is one of §8.2's error paths (`_loaded_from`), where the
+   session is on screen but never written to the file.
+2. **When it asks first.**
+   - The file holds a newer shared arrangement than the one on this screen is
+     based on: a valid key with a later stamp than this machine's pinned `shared`
+     (someone Shared while this layout was open; the chip's second state). The
+     question: "LABOR-1 shared a newer arrangement of “Main” on 16 Dec. Replace it
+     for everyone with yours?" with [Show theirs] [Replace] [Cancel]. Show theirs
+     is Reset.
+   - The file's key needs a newer ferroDAC, or is invalid (§8.5.3): "“Main” has an
+     arrangement this version cannot read. Replace it for everyone?"
+3. **Content goes first.** The pending autosave runs, so content goes out under its
+   own rules.
+4. **The write.** A dedicated writer reads the bound file and writes:
+   - `arrangement`: this bench's arrangement fitted to the live panels, with
+     `shared_by` and the Lamport stamp (§8.5.3);
+   - `dock.workspace` and each group's `state["dock"]`: the live blobs.
+
+   Everything else stays as it is in the file. That includes a colleague's newer
+   content that arrived in the file while this dashboard still shows an older one.
+   The writer does not go through `_write_session`, so `_layout_on_disk`,
+   `_layout_baseline` and `_layout_wrote` keep their values. Through
+   `_write_session`, `_layout_on_disk` would take the colleague's content and the
+   next reopen would read "unchanged" and keep the stale dashboard; this bench's
+   next edit would then publish over the colleague's (bug #20).
+5. **Publish and commit.** `_republish_active_if_hub` publishes; offline, the record
+   goes up at the next connect like any offline edit. A commit "Layout arrangement:
+   <name>" follows (§8.2's boundary commit). In a project with a git remote, the
+   commit is what shares it.
+6. **This bench.** In the store, `shared` becomes the tree (`from: key`, with its
+   stamp and blobs) and `local` becomes null. The chip goes out, and the status bar
+   says: "Arrangement of “Main” shared. Colleagues on ferroDAC 1.4.3 or newer see it
+   the next time they open it."
+7. **One retry.** The hub drops a publish whose version equals the one it holds
+   ("idempotent same-version upsert", server/hub/core.py:707-709), and the client
+   never sees that. The colleague's record then replaces the sharer's file, and the
+   next sync commits it. So, once per Share: when the next record for that layout
+   that arrives within 10 minutes lacks this Share (no key, or an older one), the
+   Share's write and publish run once more. Never more than once, so there is no
+   ping-pong with older benches, which drop the key.
+
+Share changes no content. `canonical_layout` stays the same, so nothing reacts:
+not any bench's `shared_layout_base` note, `reopen_choice`, kept-aside copies, the
+bind, or the record's keep rules.
+
+**When a colleague publishes content at the same time.**
+- **A 1.4.3 colleague.** Their content write keeps the arrangement that is in their
+  copy of the file (read-modify-write). The Share therefore survives every content
+  publish made after the Share reached that bench's file.
+- **A real race.** A record published in between, within the propagation delay,
+  wins the whole file by the hub's version order, as every 1.4.x publish does. Git
+  merges the two files when their hunks do not touch (the arrangement is its own
+  block at the end) and otherwise keeps one side whole. The retry (step 7) puts the
+  Share back.
+- **Recovery beyond that.** The overwritten Share is still in git history, and the
+  sharing bench still knows it with a later stamp. Rule 1 keeps it as that bench's
+  shared arrangement, and that bench's next content publish restores it.
+- **Two Shares.** The later stamp wins on every bench, whichever version of the file
+  a bench holds. Because the stamp is Lamport-style (§8.5.3), a Share always beats
+  every arrangement its bench had seen, whatever the bench clocks say. Only two
+  Shares made without either bench having seen the other's are ordered by the
+  clocks.
+- **So, per part:** the content follows 1.4.2 (the latest record, or git's merge,
+  wins), and the arrangement goes to the latest Share.
+
+**Save arrangement as new layout…** (Q-A2)
+1. **Name.** A dialog asks for the name. The default is "<layout> (<bench label>)",
+   made unique with `unique_layout_name`. An existing name is refused: this action
+   never replaces a layout. The dialog says: "“Main (LABOR-1)” starts as a copy of
+   “Main” with this arrangement. Everyone can open it; nobody's dashboard changes.
+   This window switches to “Main (LABOR-1)”: panels and settings you change from now
+   on go into it, not into “Main”."
+2. **Content first.** The pending autosave runs.
+3. **The new file.** `layouts/<new>.json` gets the live content, the arrangement on
+   screen as its `arrangement` (stamped), the live blobs, and `"devices": []`.
+4. **Bind.** The dashboard is bound to the new layout, as File ▸ Add Layout does:
+   `_active_layout_path`, the baseline, `_layout_on_disk`, and `_layout_wrote =
+   True`. Then publish, and commit "Layout: <new> (arrangement of <old>)".
+5. **The original layout.** Its file is not touched. Only after the new file is
+   written and bound does its `local` on this bench become null (that arrangement is
+   now saved in the new layout); a failed write leaves everything as it was.
+   Opening the original again shows its shared arrangement.
+6. **After saving.** The status bar says: "Now working in “Main (LABOR-1)”. “Main”
+   is unchanged for everyone." The window title shows the open layout from 14c on
+   ("ferroDAC — <project> — <layout>", `_update_project_title`), so a fork stays
+   visible.
+
+File ▸ Add Layout… is the same operation with its own name dialog, which keeps its
+existing "Replace?" question.
+
+**Reset to the shared arrangement.**
+- `before` takes `local` (`why: reset`), `local` becomes null, and the shared
+  arrangement is applied (a rebuild, then the Keeper). Reset first reads the file's
+  key as an open does (rule 1), so it shows the newest shared arrangement, also one
+  that arrived while the layout was open. Show the shared arrangement now is the
+  same with `local` already null.
+- Only the store and `working.json` are written; nothing shared changes.
+- View ▸ Arrangement ▸ Undo reset brings `before` back. It is kept across restarts
+  until the next gesture or the next Reset (§8.5.4).
+- The status bar says: "Arrangement reset to the shared one (this bench only). View
+  ▸ Arrangement ▸ Undo reset brings yours back."
+
+**Only at the next open.**
+- **On arrival.** A shared arrangement that arrives by record or git while the layout
+  is open is not applied; the arrival only writes the file. The chip takes its
+  second or third state, and the status bar says once: "LABOR-1 shared a new
+  arrangement of “Main”. It shows the next time you open it."
+- **When it is shown.** At the next open of that layout on that bench: startup, a
+  project switch, File ▸ Open, or the 1.4.2 catch-up. The catch-up counts as part of
+  the open: it runs only within 120 s of the open, only while the content is
+  unchanged since, only if there was no arrangement gesture since, and only for a
+  Share stamped no later than the open (§8.5.5).
+- **With a local arrangement**, the newer shared one replaces it at that open, and
+  this bench's stays one click away (§8.5.4, Q-A1).
+
+**Local API.** Four verbs, with the same refusals and texts as the menu. Their
+descriptions carry the menu's reach text, so an assistant driving the API is told
+which ones reach other benches:
+- `layout.arrangement` (query): the shared and the shown tree, `differs`,
+  `shared_by`, `shared_at`;
+- `layout.share_arrangement`: "Reaches every bench of the project on ferroDAC 1.4.3
+  or newer at its next open of the layout.";
+- `layout.save_arrangement_as {name}`: "Adds a layout every bench sees; nobody's
+  dashboard changes; this window switches to it.";
+- `layout.reset_arrangement`: "This bench only."
+
+They keep the default `control` scope, like the content verbs (`layout.rename_panel`
+reaches every bench at once and is `control` too).
+
+**Which projects have a chip** (Q-A6). Projects with colleagues (§8.5.2) follow this
+section. A solo project has no chip and no Share, and its layouts store the
+arrangement directly (§8.5.4).
+
+#### 8.5.7 The two bugs
+
+**(a) A group box's inner split is lost at every restart, on its own bench.**
+- **Cause.** `Dashboard._import_layout_inner` applies each group's blob
+  (`GroupPanel.set_state` → `self.area.restoreState`, workspace.py:1274-1280) inside
+  the import. At that point the group's area is 100x30 and hidden. Qt fits the saved
+  sizes into that space, the minimum sizes clamp, and the split comes back even:
+  25/75 becomes 50/50, 25.07 points at every restart.
+- **Spread.** Nothing re-applies the blob at the final size. The next autosave
+  stores the even split in `working.json` and, through bug b's path, in the shared
+  file. Every import path has the bug.
+- **Fix.** The import no longer applies group blobs itself. It holds them, and by
+  default applies them from `QTimer.singleShot(0, …)` after the import, so every
+  caller gets the fix, tests and future import paths included. The app claims them
+  first, synchronously, through `Dashboard.take_pending_group_states()`, which
+  empties the list so the timer finds nothing:
+  - **The tree path:** the app applies the arrangement tree in the open's first
+    synchronous pass (§8.5.3: groups after the workspace, each with its Keeper).
+  - **The fallback, when no tree can be made** (the decoder failed, §8.5.4): the
+    app applies the held blobs after the outer `restoreState`, `restoreGeometry`
+    and the window's `restoreState`, once the main window's and the workspace's
+    layouts are activated, and before updates are re-enabled. Measured: the group's
+    inner area is then 357x312 (its final size), and three restarts gave 0.00
+    points. A timer there would paint one frame with the group unarranged.
+  - The probe `test_group_inner_split_survives_a_layout_round_trip` runs at
+    Dashboard level (`import_layout`, then `area.restoreState`) and passes
+    pixel-exact through the default deferral; with a hand-over to the app alone it
+    would stay failing. On its own the blob fix covers a restart at the same size;
+    the tree covers other sizes too.
+  - As built (§8.5.14), the fallback restores the window's geometry and state
+    before the workspace blob too, so the outer blob is also applied at the final
+    size.
+
+**(b) A fresh bench writes its default arrangement over the author's.**
+1. `_open_first_layout` handles fresh opens: startup, project switch, or an
+   unreadable session. It imports only the layout's panels and binds the file.
+2. The import's `ports_changed` schedules an autosave.
+3. `_autosave_named_layout` finds a hub layout whose content is unchanged and which
+   `_named_layout_is_ours` accepts (the same content, or unchanged since this
+   dashboard loaded it: `_layout_on_disk`). It rewrites the file (app.py:5752) with
+   this bench's side-by-side default `dock.workspace`, its window, its devices and
+   its group blobs, which are tiny because of bug a. It does not publish.
+4. Git commits and pushes the file, and the bench's next content edit publishes it
+   (app.py:5759 → 5716).
+5. This repeats at every autosave on every bench that has the layout open. Device
+   activity counts too: `_rebuild_device_ports` ends in `_emit_ports`. Each bench
+   writes its own pixels, so the file flips between benches.
+
+1.4.1 behaves the same, 1.4.0 also publishes every time, and git-remote clones write
+on every autosave through the function's tail.
+
+**Fix:**
+1. **No write without a content change** in a project with colleagues: the function
+   returns `False` when the content key equals the baseline, which replaces the
+   hub-only branch and gates the tail for git-remote projects (§8.5.4). Deleting the
+   branch alone would make hub layouts fall through to the tail and publish without
+   an edit.
+2. **Every named-layout write is the read-modify-write** of §8.5.4, which never
+   carries this bench's arrangement, window or devices into the file of a project
+   with colleagues, and is never built from `_session_data()`.
+3. **A fresh open shows the shared arrangement** (§8.5.5), so nothing on screen
+   needs "correcting".
+4. **A solo project** writes only after a content change or a gesture.
+
+The probes `test_first_open_of_a_shared_layout_does_not_rewrite_its_arrangement` and
+`test_device_activity_does_not_rewrite_an_unedited_named_layout` use local projects
+(`track()`, `_project_mgr.active`), so they pass through rule 4. Bug b lives in
+projects with colleagues, so 14b adds a hub variant and a git-remote variant of
+each (§8.5.11).
+
+#### 8.5.8 With the 1.4.2 binding rules (§8.2)
+
+- **Content comparisons are blind to the arrangement and the order.**
+  `canonical_layout` stays as it is, because the hub uses it. `arrangement` and
+  `panel_order` sit outside `layout` and a group's blob is stripped, so no content
+  comparison sees any of them: not `reopen_choice`, `_named_layout_is_ours`,
+  `_bind_shared_layout`'s match, `_layout_with_content`, `_keep_working_aside`'s
+  dedupe, `_layouts_to_keep` or `_same_layout`. An arrangement difference therefore
+  never:
+  - produces a `changed elsewhere`, `both changed` or `no base` case;
+  - keeps a copy aside;
+  - creates a "Working layout <host>";
+  - counts as an edit for the autosave or the publish.
+- **The content note is untouched.** Arrangement events do not change
+  `shared_layout_base`. A Share does not set `wrote`, and leaves `_layout_on_disk`
+  and `_layout_baseline` alone (§8.5.6).
+  - The arrangement has its own per-machine base, `local_base`, in the store
+    (§8.5.4).
+  - 1.4.2's `read_base` ignores keys it does not know.
+- **The arrangement is decided separately from the content.** The decision runs
+  beside `reopen_choice` and does not depend on it. Whichever content a reopen shows
+  (the session's or the shared file's), the arrangement is `local` when there is
+  one, otherwise the shared one, with Q-A1's exception.
+- **Notices stay content-only.** `_show_shared_layout`'s check "the same once
+  imported: no news" and its notices look at content only. An arrangement arrival
+  has its own status line (§8.5.5, §8.5.6) and never produces a kept-aside notice.
+- **The hub glue's raw comparisons stay.** `record_changes`, `record_news` and
+  `offline_loss` in `core/projects.py` (in the hub's import closure) are unchanged.
+  - A Share is a publish, so a record that carries one is news.
+  - An offline Share that the hub's newer record replaces is named ("layout “X”")
+    and kept in the project history like any offline edit. The sharing bench's
+    later stamp then restores it with that bench's next content publish (§8.5.6).
+- **The catch-up is part of the open.** `_finish_open_on_delivery` and
+  `_catch_up_open` apply an arrived shared arrangement as a reopen would, with two
+  more guards (§8.5.5). The `working.json` write they make before reopening is
+  joined by a write of the store.
+- **A colleague's rename keeps this bench's arrangement.** `_reopen_after_delete`
+  binds by content, as in 1.4.2, and moves the record with it (§8.5.5). In 1.4.2
+  the same path restored the session's blob; dropping the old name's record would
+  have lost this bench's arrangement to someone else's rename.
+
+#### 8.5.9 Mixed fleet
+
+1.4.2 and older benches will keep reading and writing these files for a while.
+
+**What a 1.4.2 or 1.4.1 bench does with a 1.4.3 file:**
+1. **Reading.** It ignores `arrangement` and `panel_order`: it reads only `layout`,
+   `devices` and `dock.*`, and never checks `version`.
+   - A fresh open shows its side-by-side default, as in 1.4.2.
+   - With its own session, it shows its own arrangement.
+   - File ▸ Open Layout applies `dock.workspace`, the Legacy copy of the shared
+     arrangement. For a file 1.4.3 created, it keeps its own window and requests no
+     devices (the file has no `geometry`, and `"devices": []`).
+   - Bars, readouts and legends come up in routing order.
+2. **Writing.** Every autosave rebuilds the whole file (`_session_data`). That
+   drops `arrangement` and `panel_order` and writes its own `dock.workspace`,
+   window, devices and group blobs. This happens at once on a fresh open (bug b) and
+   at each later autosave, and git pushes the result. A content edit also publishes
+   it. It also drops unknown keys inside `layout` (§8.5.2), which is why 1.4.3 adds
+   none there.
+3. **No false notices.** Both keys are outside `layout`, so 1.4.1 and 1.4.2 content
+   comparisons do not see them appear or vanish, and neither do 1.4.3's.
+
+**A 1.4.0 bench** behaves the same, and publishes the file without the keys at every
+autosave, so within about 1.5 s of opening the layout.
+
+**What a 1.4.3 bench does with a file an older bench wrote:**
+1. **The key is missing.** It shows the shared arrangement it has pinned (rule 2),
+   whatever its source. The older bench's write changes nothing on this screen,
+   on an upgraded bench as on a fresh one. Only a bench that has never opened the
+   layout decodes the file's blob (rule 3), once.
+2. **It restores the key.** Its next content publish writes back the tree it pinned
+   from a key, with its original `shared_by`, `shared_at` and blobs (§8.5.4). This
+   is restoring, not sharing: no chip, and no extra publish, because it rides on a
+   content publish that 1.4.2's rules make anyway. It never writes a tree decoded
+   from a blob, and never this bench's local tree.
+3. **Old blobs are ignored** once a layout has a record on this bench.
+4. **The order is kept.** `panel_order` is gone from the file, but nothing compares
+   it, so no notice and no kept-aside copy follow. On import, a panel with no entry
+   keeps this bench's last order for the same panel id and kind (the live
+   dashboard's, else `working.json`'s), fitted to its current routes; a panel this
+   bench never knew an order for comes up in routing order and gets **no** entry,
+   so this bench's next content write does not spread a routing order as if it
+   were someone's choice. Entries this bench knows come back with that write.
+5. **Competing restores.** When two 1.4.3 benches know different shared trees, the
+   later stamp wins on both (rule 1), so restores converge on the newest Share.
+6. **Keys from later versions.** A key of a later format, or an invalid one, is kept
+   unchanged by every 1.4.3 write (§8.5.3). Unknown keys inside `layout` (a known
+   panel's `state`, `layout` itself) are kept by 1.4.3's export from 14b on, and
+   unknown top-level keys by its read-modify-write. 1.4.3 is therefore not the
+   bench that strips a later version's data.
+
+**The cost of a mixed fleet** is now small and visible:
+- Until someone Shares a layout, every bench shows the arrangement it showed in
+  1.4.2, and a bench that has never opened the layout shows the file's blob, which
+  is what 1.4.2's File ▸ Open showed.
+- Once a layout has a key, a 1.4.3 bench whose copy of the file lost it to an older
+  bench before this bench saw it keeps its pinned arrangement (or, never having
+  opened the layout, decodes the blob once) until a 1.4.3 content publish or Share
+  puts the key back in its copy. Recovering the key from the file's git history was
+  considered and left out: it would put a git query on the open path for a
+  transition that ends with the upgrade.
+- 1.4.2 benches never show a Share. The Share texts say "colleagues on ferroDAC
+  1.4.3 or newer", and the release notes say so too.
+
+**Alternation (the test).** One file is written by turns by a 1.4.2 bench (any
+autosave) and a 1.4.3 bench (content edits). The 1.4.3 bench is run both as an
+upgraded bench (with a `working.json` from 1.4.2) and as a fresh one:
+- the 1.4.3 bench's arrangement on screen never changes;
+- the key is back after each 1.4.3 content write, with blobs that match it;
+- bar, readout and legend order on the 1.4.3 bench never change;
+- neither side keeps a copy aside or shows a notice.
+
+**One bench rolled back and upgraded again:** see §8.5.4. Older versions rewrite
+`working.json` whole, but the store is outside their reach; `working_sig` tells
+1.4.3 that an older version arranged the open layout meanwhile.
+
+**What a 1.4.3 bench never does to older benches:**
+- it never removes `devices`, `dock.geometry` or `dock.window` from a shared file,
+  and never writes them when it updates one in a project with colleagues;
+- whenever it writes the key (Share, a new layout, a restore), it writes the
+  matching Legacy blobs, so `dock.workspace` and the group blobs hold the shared
+  arrangement at the sharer's size. A content write that has no key to restore
+  leaves the file's blobs as they are, so they may then hold an older bench's
+  arrangement, as in 1.4.2;
+- it keeps `version` at 1.
+
+#### 8.5.10 Visibility: what affects others (#23-lite)
+
+In 1.4.3:
+- **The chip** shows at all times whether this bench's arrangement is its own or
+  the shared one, and when a newer shared one is waiting.
+- **The three actions say whom they reach.**
+  - Share reaches "colleagues on ferroDAC 1.4.3 or newer, at their next open".
+  - Save as new layout "adds a layout everyone can open; nobody's dashboard
+    changes; this window switches to it".
+  - Reset applies to "this bench only".
+- **An open** names the shared arrangement it applied and who shared it (§8.5.5).
+- **The window title** names the open layout, so a forked layout is always visible.
+- **The API verbs** carry the same reach texts in their descriptions (§8.5.6).
+
+Later (request #23, parked, not built now): in a project with colleagues, every
+Content action reaches them at once. A marker would hang on the predicate that
+already decides the chip, `has_colleagues(project)` (§8.5.2), and attach where the
+app shares:
+- **the record publishes:** the `_republish_*` calls at app.py 2368, 2380, 2769,
+  3005, 3188, 3202, 3292, 3343, 3347, 3369, 3389, 3397, 5553, 5716, 6115 and 6160,
+  and appcontrol.py 1809 and 1852;
+- **the git-only shares:** channel names (2063) and documents (1001);
+- **the ⚙ dialog's apply** (`_configure_panel` → `_propagate_title`);
+- **the content API verbs** (`layout.add_panel`, `layout.route`, `layout.unroute`,
+  `layout.remove_panel`, `layout.rename_panel`): the same reach text in their
+  descriptions.
+
+It would show a small "shared" badge on those actions and on the ⚙ dialog's OK, plus
+a status line after each publish: "Shared with this project's benches". The classes
+of §8.5.2 decide where it goes:
+- Content actions get the badge.
+- Arrangement actions need none: they stay local until Share, which already says
+  whom it reaches.
+- Mine needs none.
+
+#### 8.5.11 Tests
+
+The branch `fix/layout-fidelity` (at 0c258d5) holds 15 xfail(strict) probes and 2
+guards. Run against main a1ab567 on 2026-12-16, all 15 probes still fail and both
+guards pass. Several drive the arrangement with `resizeDocks`, `tabifyDockWidget` or
+a Dashboard-level `saveState`/`restoreState`. Under 14a those are programmatic, not
+gestures, and the intent lives above the Dashboard, so such a probe could never
+pass and strict xfail would hide that. They are rewritten with real mouse drags sent
+through `w.windowHandle()` (`QTest.mousePress`/`mouseMove`/`mouseRelease`, which in
+review moved a separator by 120 px exactly like a real click).
+
+| Probe | Passes with |
+|---|---|
+| group inner split survives a layout round trip | 14a (the Dashboard-level default deferral, §8.5.7) |
+| restart applies the workspace arrangement at the final size | 14a |
+| a save while clamped does not lose the ratios | 14a, rewritten: a real drag, a shrink, an app-level save and restart |
+| restart keeps the bottom strip and the workspace size | 14a (slim only on a fresh start) |
+| dragging a splitter schedules an autosave | 14a, rewritten with a real drag: the store and `working.json` are written, the shared file is not |
+| Timeline reopens with its size and split | 14d |
+| switching to a project with only named layouts keeps the arrangement | 14b (to within 1 px; rule 3 on a fresh open) |
+| opening a named layout keeps this machine's window | 14b, moved to a hub project (Q-A3); a solo counterpart asserts 1.4.2's behaviour |
+| first open of a shared layout does not rewrite its arrangement | 14b (solo rule as written; plus hub and git-remote variants) |
+| device activity does not rewrite an unedited named layout | 14b (as above) |
+| bar and readout order; chart legend order survive a round trip | 15, rewritten to round-trip the file (`layout` plus `panel_order`), since the order sits outside `layout` |
+| chart view state survives a round trip | 15, split by Q-A4: the Y range per machine, the legend in the arrangement |
+| an arriving version of the open layout is not overwritten | stays xfail: content that arrives while a layout is open shows at the next reopen (decision 5); the reason is updated |
+| a layout that arrived while closed is not overwritten at restart (a local project) | stays xfail: a local project's session wins (§8.2, decision 5) |
+
+**Existing tests changed on purpose** (each in the PR that changes the behaviour):
+- `tests/test_hub_layout_republish.py::test_an_arrangement_change_is_kept_in_the_hub_layout_without_a_republish`
+  (14b). It expects the autosave to rewrite the shared file's `dock.workspace`,
+  which is bug b, and uses a programmatic `tabifyDockWidget`. Rewritten as an Edit
+  layout gesture: the store's `local` is written, the shared file's bytes are
+  unchanged, nothing is published, reopening after another layout shows `local`,
+  and (14c) the chip is lit.
+- `::test_an_older_hub_layout_file_is_kept_up_to_date_until_a_colleague_replaces_it`
+  (14b), inverted. An older hub file that the import normalises is no longer
+  rewritten without a content change: its bytes stay and nothing is published.
+  That rewrite was not a content change and published nothing in 1.4.2, but git
+  carried it, and a colleague whose note held the file as it was then read
+  "changed elsewhere". Dropping it is the bug b fix, not a change to content sync.
+- `::test_a_local_project_layout_is_still_written_on_every_autosave` (14b),
+  rewritten for Q-A6: a solo project's layout is written after a content change or
+  a gesture, not on a bare autosave, and a missing file comes back at the next such
+  write.
+- The guard `test_returning_to_a_project_keeps_an_unsaved_splitter_drag` (14a): the
+  `resizeDocks` "drag" becomes a real drag. With `resizeDocks` it would start
+  failing, because switching back re-applies the intent.
+- `test_hub_layout_republish.py::test_an_arrangement_change_is_kept_in_the_hub_layout_without_a_republish`
+  also changes in 14a, minimally: its programmatic `tabifyDockWidget` is made inside
+  Edit layout, so leaving Edit layout takes it (a programmatic tabify alone is
+  undone at the next open). 14b rewrites the rest as described above.
+
+**New tests:**
+- **Qt-free** (`tests/test_arrangement_model.py`, 14a and 14b):
+  - canonical form, validation and limits;
+  - prune, place extras and cells, against hand-computed fractions; the rounding of
+    `cells` at fractional sizes;
+  - the `diff` tolerance (0.49 and 0.51 points, structure, tab order, the front tab
+    ignored);
+  - `effective_shared`'s four rules: each with the file's key older, equal, newer,
+    missing, of format 2 and invalid; a record from a key, from a blob and none; the
+    fit check with a layout re-created under the same name;
+  - the Lamport stamp, ties, and a stamp a year ahead;
+  - the store: per-field migration, `missing_since` and the 30-day drop, a rename,
+    `working_sig`;
+  - the pure-Python blob decoder against golden 1.4.0-1.4.2 blobs (with placeholder
+    entries, tabs, four areas, groups), which must equal Qt's own decode;
+  - stable signatures.
+- **Offscreen UI** (`tests/test_arrangement.py`):
+  - **Sizes (14a).** Capture at 1600x1000, apply at 1280x720, 1600x1000 and
+    2560x1440: at most 0.1 point where nothing is clamped; clamped splits are
+    flagged and come back within 0.1 point once the window grows.
+  - **The first frame (14a).** An application event filter records the arrangement
+    error at the first `Paint` after a resize and after a restart. It must be within
+    0.1 point (or clamped) at that frame, not one frame later.
+  - **Restarts (14a)** through the real `_restore_and_enable_autosave`, with a saved
+    geometry different from the constructor's 1320x840, and once maximised; five
+    restarts at 0.00; a group behind a tab; sequences of resizes; missing and added
+    panels.
+  - **Gestures (14a).** A real separator drag changes only that split. A drag out
+    and back with a nested split clamped on the way leaves the intent equal to where
+    it started (the chip stays out in 14c). Adding a panel, Place in ▸ group, a
+    rebuild and `_redock_strays` with Edit layout on leave `local` unchanged.
+  - **Bug a (14a)** at Dashboard level, and the app's synchronous fallback when the
+    decoder fails.
+  - **The write rules (14b).** An unchanged older hub file is neither written nor
+    published, and the same for a git-remote project (the review's fall-through
+    probe). A file locked during a content autosave keeps its key, nothing is
+    written, and the retry writes. A non-JSON file is kept aside, then written as a
+    missing one. A missing file is written with a content change (no devices, no
+    window) and not without one. A write waits for a running sync.
+  - **Restores (14b).** A format-2 key and an invalid key each survive ten content
+    publishes unchanged. A restore writes the key with its own blobs.
+  - **Clocks (14b).** With one bench's clock a year ahead and another's a year
+    behind, a later Share wins on every bench.
+  - **Renames (14b).** A colleague's rename keeps this bench's arrangement (the
+    review's rename probe inverted), also through the catch-up.
+  - **Migration (14b).** No chip on any of the seven real files of the two-bench
+    run. An upgraded bench's arrangement does not change when a 1.4.2 bench
+    rewrites the blob (the review's rule-3 probe inverted). A rollback and
+    re-upgrade keep the store, and a rearrangement made under 1.4.2 becomes `local`.
+  - **Fresh open (14b)** in the constructor of a hub project without a
+    `working.json`: the front tabs and the splits are right after `show()`, and the
+    window and devices are kept.
+  - **The reopen matrix (14b):** each `reopen_choice` case × `local` null or set ×
+    the file's key newer, older or missing.
+  - **Catch-up (14b).** The gesture guard, and a Share stamped after the open waits
+    for the next open.
+  - **File ▸ Open (14b).** It runs the pending autosave first. In a hub project it
+    keeps the window and requests no devices; in a solo project it takes the file's.
+  - **Share (14c).** The file differs only in `arrangement`, `dock.workspace` and the
+    group blobs; the canonical content is unchanged; one publish and one commit;
+    `local` is null. Share is refused on §8.2's error paths. Share while the file
+    holds a colleague's newer content: the next reopen shows the colleague's
+    content and keeps no copy aside. Share asks when a newer shared arrangement is in
+    the file. The retry runs once after a dropped same-version publish, never twice.
+  - **Q-A1 (14c).** A newer Share replaces `local` at the next open, the status line
+    says so, and Back to my arrangement brings it back, also after a restart.
+  - **Save arrangement as new layout (14c).** A new file; the binding moves; the
+    original file's bytes are unchanged; the original's `local` is cleared only
+    after the new file is written (a failed write leaves it); the title names the
+    new layout.
+  - **Reset and Undo reset (14c)**, across a restart; with Edit layout on, Reset and
+    Undo reset leave no captured `local` behind.
+  - **The chip's third state (14c)** on an arrival while open, and Show the shared
+    arrangement now.
+  - **Order (15).** A layout file without `panel_order`: no notice, no kept-aside
+    copy, and the order kept; a panel whose order this bench never knew gets no
+    entry. Unknown keys in a known panel's `state` and in `layout` survive an import
+    and export (14b).
+- **Mixed fleet** (PR 16's harness, with a v1.4.2 fixture beside 1.4.0 and 1.4.1):
+  - ten alternations with the real 1.4.2 `_session_data` write, against an upgraded
+    and against a fresh 1.4.3 bench (§8.5.9);
+  - a 1.4.2 fresh open, then a 1.4.3 reopen: no notice, no kept-aside copy, the
+    arrangement and the order kept (the data-safety review's probe inverted);
+  - a 1.4.2 File ▸ Open of a file 1.4.3 created;
+  - 1.4.0 publishing at every autosave;
+  - rollback and re-upgrade of `working.json` beside the store;
+  - two Shares, and competing restores converging on the later stamp.
+- **The measurement harness** (moved from 14a to PR 16) grows from the 2026-12-16
+  prototype into `tests/harness/arrangement_fidelity.py`, with the marker
+  `fidelity`; CI runs it on Linux.
+  - It runs under `QT_QPA_PLATFORM=offscreen:configfile=<screens>` on one
+    3840x2160 screen, and once more with `QT_SCALE_FACTOR=1.25` for fractional
+    scaling. An earlier draft's 5760x3240 "ratio 1.5" screen repeated the ratio-1 run
+    in this Qt, so it is dropped.
+  - It has two scenarios: one area with tabs and a group, and four areas.
+  - It writes the per-split error table and the first-frame errors as JSON, and
+    fails above 0.1 point wherever nothing is clamped.
+
+#### 8.5.12 PRs for 1.4.3, and what moves
+
+These replace plan PRs 14 (layout fidelity 1a) and 15 (panel-state keys), and pull
+PR 45 (the fraction tree, planned after 1.8.0) forward:
+
+| # | PR (branch) | What users get | Depends on | Effort |
+|---|---|---|---|---|
+| 14a | Arrangement engine (`fix/layout-arrangement-engine`) | Dashboards come back as left on this bench, at any window size, without a wrong first frame; group splits survive restarts; a drag is saved at once | 1, 10 | ~4.5-5 d |
+| 14b | Shared arrangement (`feat/shared-arrangement`) | A fresh bench shows the author's arrangement; opening a layout no longer rewrites it (bug b) or moves your window; nothing changes on screen at the upgrade | 14a | ~4-4.5 d |
+| 14c | Chip, Share, Save as new layout, Reset (`feat/arrangement-chip`) | The chip, the three actions, Undo reset and Back to my arrangement; the layout name in the title; the four API verbs | 14b | ~2.5 d |
+| 14d | Timeline window (`fix/timeline-geometry`) | The Timeline reopens with its size and split | – | ~0.5 d |
+| 15 | Order rider and view state (`feat/layout-panel-state`) | Bar, readout and legend order survive a restart and reach colleagues on 1.4.3; Y zoom is remembered on this bench; legend position joins the arrangement (Q-A4, Q-A8) | 14b | ~2 d |
+| 16 | Mixed-fleet harness (`test/mixed-fleet-harness`), plus a v1.4.2 fixture, the arrangement alternation and the fidelity harness | Nothing visible | – | ~3.5 d |
+
+- **14a** adds nothing to shared files: until 14b it writes them as 1.4.2 does.
+  **It is not released on its own** (merged together with 14b): until 14b, the
+  next content autosave still writes this bench's arrangement into shared files
+  (bug b), and nothing offers back an arrangement kept as `before` (14c). It
+  holds:
+  - `core/arrangement.py` (model, validation, canonical form, signature, prune,
+    place extras, cells, `diff`, the blob decoder with its golden blobs, the store
+    with `local` and `front`) and `ui/arrangement.py`;
+  - build, the size pass, the one-shot front tabs, and the synchronous Keeper,
+    wired into the updates-off restore and the pre-show fresh open;
+  - the gesture watcher: separator hit-test, title-bar presses, the suppression
+    guard;
+  - a save of the store and `working.json` after each gesture;
+  - bug a, and the migration of this bench's own blobs;
+  - `_slim_bottom_dock` only on a fresh start;
+  - the six probes and the guard rewritten, the first-frame and restart acceptance
+    tests.
+- **14b** holds:
+  - the `arrangement` key, and the read-modify-write with its failure rules, the
+    sync wait and unknown-key preservation;
+  - no write without a content change in projects with colleagues; the solo rule
+    (Q-A6);
+  - the store's `shared`, `effective_shared`, the stamp, the restore with its
+    blobs, and the behaviour per path of §8.5.5, Q-A1's replacement included;
+  - File ▸ Open without the file's window or devices in projects with colleagues
+    (Q-A3);
+  - the catch-up guards, the rename move and `missing_since`;
+  - the migration, `working_sig`, and the `pre-1.4.3` copy of `working.json`;
+  - the three existing tests rewritten.
+- **14c** holds `ArrangementChip` with its three states, View ▸ Arrangement, the
+  navigator entries, the full-screen pill, the status texts, Share's writer,
+  question and retry, Save arrangement as new layout, the layout in the title, and
+  the `layout.*` verbs.
+- **Effort.** 14a-d and 15 come to about 13.5-14.5 agent-days, where the plan had
+  4.5-6 for PRs 14 and 15; PR 16 grows from 2.5-3 to about 3.5. 1.4.3 grows by about
+  9 days. Each PR ships green on its own. If 1.4.3 must stay smaller, 15 and 14d can
+  move to 1.4.4 (about 2.5 days) without breaking any of the user's decisions;
+  14a-c cannot be split without leaving decision 3 half-built.
+
+What moves or is superseded:
+- **Foundation §23.4 and Q-F2(a)** ("shared, advisory, the newer side wins silently,
+  Qt's blob") are superseded: the arrangement is a proportional tree, local until
+  shared on purpose, delivered at the next open, with a chip. Q-F2(d) is answered for
+  fresh opens (decision 2), and for File ▸ Open by Q-A3. On `docs/foundation-design`:
+  - §23.4's `layouts/*.json` row changes to "`arrangement` atomic, the latest stamp
+    wins; `panel_order` content per panel; `dock.workspace` and the group blobs
+    legacy";
+  - Q-F2 is rewritten to match.
+- **PR 34 (layouts v2)** takes `arrangement` as it is and moves only devices, window
+  and sink routes. It may move `panel_order` into each panel's `state` once no
+  1.4.2 bench is left (the fleet gate below). §23.4's per-machine
+  `machine.layouts.<name>` absorbs the store's records.
+- **PR 45** is done by 14a and 14b and leaves 1.9.0.
+- **PR 18 (the merge engine)** types `arrangement` as one atomic value (the later
+  stamp wins), `panel_order` per panel as content, and the blobs and per-machine
+  keys as legacy (either side is kept).
+- **Live re-apply of content while a layout is open** is not part of this design
+  (decision 5). If it is built later, it leaves the arrangement on screen as it is.
+- **No new fleet gate.** The later fleet gate F4 (no bench below 1.8.0) lets the
+  legacy blobs and per-machine keys leave the shared files.
+- **§8.4's forward-compatibility guards** gain the rule of §8.5.2: a new shared key
+  goes outside `layout` while benches that rebuild `layout` are in the fleet.
+- **The release notes of 1.4.3** ask each layout's author to Share it once after
+  upgrading (Q-A9), and say that Shares reach colleagues on 1.4.3 or newer.
+
+#### 8.5.13 Open questions for the user
+
+Each question has a recommended answer, which the design above already assumes.
+
+- **Q-A1: your arrangement against a colleague's newer Share, at your next open.**
+  - Recommended (changed after review): theirs is shown. Yours is kept one click
+    away (View ▸ Arrangement ▸ Back to my arrangement), across restarts, until your
+    next change of the arrangement; the status bar says so at the open. Save
+    arrangement as new layout is the way to keep a personal arrangement for good.
+    Reason: decision 4 says colleagues receive a Share at their next open, and
+    separators can be dragged in normal mode, so with "yours stays" any bench that
+    once nudged a split by 5 px would never see a Share again.
+  - Alternative: yours stays, the chip reads "· newer shared one", and Reset shows
+    theirs. The Share texts then must say "colleagues who have not changed theirs".
+- **Q-A2: what Save arrangement as new layout makes.**
+  - Recommended: a full copy of the layout (its panels and this arrangement) named
+    "<layout> (<bench>)". The window switches to the copy. The original is unchanged
+    for everyone, and on this bench it goes back to its shared arrangement.
+  - The cost: the content forks. Panels and channels you change afterwards go into
+    the copy only, and colleagues' changes to the original no longer reach you. The
+    dialog and a status line say so, and the window title shows the open layout.
+  - Alternative: save the copy but stay on the original, which keeps your
+    arrangement as local, with the chip lit (and, with Q-A1, replaced by the next
+    Share).
+- **Q-A3: File ▸ Open Layout and the navigator's Open.**
+  - Recommended (narrowed after review): in projects with colleagues they keep this
+    bench's window and devices, like every other open. 1.4.2 takes the file's
+    window and requests the file's devices, and those are whichever bench wrote the
+    file last. Solo projects keep 1.4.2's behaviour, so a layout there can still be
+    a device set ("Bake-out" brings up the RGA with its options and rate).
+  - Alternative: the same everywhere; solo users then lose layouts as device sets.
+  - A session file opened from outside `layouts/` (a kept-aside copy) still restores
+    its window and devices.
+- **Q-A4: view state.** Recommended:
+  - a chart's Y zoom and a waterfall's colour levels belong to this bench:
+    remembered per layout, never shared, no chip;
+  - a dragged legend is part of the arrangement: shared with Share, undone by Reset;
+  - the front tab of a stack is recorded by Share, but switching tabs never lights
+    the chip.
+
+  PR 15 had planned the Y range and the legend offset as content.
+- **Q-A5: channel colours.**
+  - Recommended: fix colours per project and share them like display names, in a
+    small separate PR outside 14a-d.
+  - Today each bench colours channels in the order it first meets them, so "Pressure
+    is blue" differs between benches and between restarts. That breaks decision 1
+    without any layout being involved.
+- **Q-A6: projects without colleagues.**
+  - Recommended: a project with no hub record and no git remote saves the
+    arrangement straight into its layout, with no chip and nothing to share. Its
+    layout is written after a content change or an arrangement change, no longer on
+    every autosave, and keeps this bench's window and devices.
+  - Hub projects and projects with a git remote (local clones) get the chip and the
+    actions.
+  - Caveat: a project folder that two benches share through a synced folder
+    (Nextcloud, a network drive) without git looks solo to this rule. Such benches
+    still write their own arrangement into the file, but only on a change, not every
+    few seconds as in 1.4.2.
+- **Q-A7: the rest of §8.5.2.** Recommended:
+  - group membership, the σ band and the camera reader's region stay content;
+  - the live time window stays this bench's;
+  - slider and toggle values, and routes into a device's setpoint, become this
+    bench's only with layouts v2 (PR 34), not in 1.4.3.
+- **Q-A8 (new): bar, readout and legend order.** The release plan put them inside
+  each panel's `state`. A probe on 1.4.2 showed that a 1.4.2 bench strips such keys
+  at its first autosave, and every 1.4.3 bench then reads a colleague's content
+  change: a false notice, a kept-aside copy, and the order lost.
+  - Recommended: a top-level `panel_order` key outside `layout`. It is written with
+    every content publish and compared by nothing, so 1.4.2 benches cannot cause
+    notices. The order reaches colleagues on 1.4.3 with your next content publish
+    (an order change alone, re-routing the same channels, waits for one). 1.4.2
+    benches show routing order. PR 34 can move it into the panels' state later.
+    Your earlier "yes" on new keys in shared layout files would cover this key and
+    `arrangement`.
+  - Alternative: keep the order on each bench only (Mine) until no 1.4.2 bench is
+    left.
+- **Q-A9 (new): the first Share after the upgrade.** Until someone Shares a layout,
+  every bench keeps the arrangement it had, and a new bench gets the file's legacy
+  arrangement.
+  - Recommended: the release notes ask each layout's author to Share it once after
+    upgrading; View ▸ Arrangement ▸ Share arrangement is enabled for that, with no
+    chip and no prompt.
+  - Alternative: a one-time status hint on the first open of a layout that has no
+    shared arrangement yet: "“Main” has no arrangement saved for every screen size.
+    View ▸ Arrangement ▸ Share arrangement stores this one for everyone." The risk is
+    that a bench shares a default nobody chose.
+
+#### 8.5.14 As built: PR 14a (the arrangement engine)
+
+14a keeps this bench's arrangement of each layout as a tree of fractions and fixes
+restore fidelity. It writes nothing new into shared files and shows no chip; layout
+files are written as in 1.4.2 (bug b stays until 14b). What it built, where it
+differs from the text above, and why:
+
+- **Modules.** `core/arrangement.py` (Qt-free: model, validation, canonical form,
+  signature, prune, place extras, cells, `diff`, `merge_structure`, the blob decoder,
+  the store) and `ui/arrangement.py` (capture, build, the size pass, the Keeper per
+  area, the gesture watcher and its guard: `Arranger`, `AreaKeeper`). The stamp,
+  `effective_shared` and the restore are 14b's.
+- **The intent is always fitted to the panels.** A content change (a panel added,
+  removed, or moved by Place in ▸) refits it by prune and place extras, rebuilds the
+  areas and runs a size pass; it is never measured. Place extras adds one panel at a
+  time (each takes an average column's share, at most a quarter), so adding panels
+  one by one or all at once gives the same tree.
+- **The store as 14a writes it.** Each `working.json` write also writes this bench's
+  record of the layout open in it: `local` (the intent on screen, content refits
+  included) and `kinds`. There is no `shared` yet; 14b's per-field migration turns
+  such an entry into `shared` with `local` null, which changes nothing on screen. A
+  dashboard bound to no layout of the project's `layouts/` folder keeps its record
+  under a top-level `unbound` key. `front` is supported by the store but not used
+  yet, because every 14a record has a `local`. Two more per-record keys:
+  - **`file_sig`**: the SHA-256 of the layout file's arrangement blobs
+    (`dock.workspace` and each group's `state["dock"]`, `file_signature`) as this
+    bench last wrote or loaded the file. It is noted at every write of a layout of
+    the active project's `layouts/` folder and at every File ▸ Open of one.
+  - **`before`** (`{"tree", "why"}`, §8.5.4's key): a `local` that an arrangement
+    this bench did not make replaced at an open, kept so nothing is lost. 14a uses
+    two new reasons, `older version` (a rollback, below) and `file changed`
+    (File ▸ Open, below). 14a never drops it; §8.5.4's "until the next gesture or
+    Reset" starts with 14c, which offers it back.
+- **The store is secondary.** A failed write of it (an antivirus or backup lock)
+  never fails the save of `working.json` or a layout: it is logged, rate-limited
+  (`report`), the store stays dirty and the next write tries again, so the status
+  bar does not say "Layout NOT autosaved" and the hub catch-up still reopens. A
+  store that could not be read at its load is not written while it cannot be read,
+  and is read again at the next write. The store follows its project id to another
+  folder (Share project's ☁ copy keeps the id).
+- **`working_sig` is pulled forward from 14b, with `working_key`.** The store notes
+  the SHA-256 of the `dock.workspace` blob written into `working.json` and the record
+  written with it. A restore from `working.json` uses that record only while the
+  blob is still the one written with it; otherwise (a rollback to 1.4.2 rearranged
+  it, or no store yet) the blob is decoded. Without it, a rollback and re-upgrade
+  would have shown the older record over 1.4.2's rearrangement.
+- **Which tree an open shows in 14a.** From `working.json`: the record above if it
+  still fits the panels (§8.5.4 rule 2's half-the-leaves test), else the tree decoded
+  from the session's blobs. When `working_sig` no longer matches (an older version
+  wrote `working.json` since), the decoded tree is shown and each record the next
+  write replaces (`working_key`'s and the bound layout's) moves to `before` (`older
+  version`) when it differs by more than the chip's tolerance. A 1.4.2 start alone
+  counts as such a rearrangement: its restore drifts the splits and evens a group's
+  (bug a), and its close autosave writes the result. File ▸ Open of a layout in
+  `layouts/`: this bench's record of that layout while the file still holds the
+  blobs of `file_sig` and the record fits, else the file's blobs decoded, as 1.4.2's
+  File ▸ Open showed them; this bench's record then moves to `before` (`file
+  changed`) and the record holds the file's arrangement with its `file_sig` at
+  once, so opening another layout and coming back shows it again. Without that
+  check a colleague's (or a rollback's) newer arrangement in the file was not shown
+  and the next autosave wrote this bench's over it. 14b replaces the check with
+  `effective_shared` in projects with colleagues. The window and devices still come
+  from the file (Q-A3 is 14b). A fresh open (no session): this bench's
+  record if it fits, else every panel side by side (place extras), as in 1.4.2, with
+  each group box's inner arrangement decoded from the layout and applied at the
+  group's final size (bug a fixed there too); 14b adds the file's workspace
+  arrangement (rule 3). An import that no open arranges in the same turn adopts what
+  Qt shows.
+- **Front tabs built before `show()`** are raised in the area's Show event: the
+  Resize that `show()` delivers comes before the area counts as visible.
+- **A blob saved floating** (before docks stopped floating) decodes with the dock in
+  the place it sat, at an average share, and is logged as re-docked, as 1.4.2 did.
+- **Capture and gestures** are described in §8.5.3 as built: capture reads Qt's
+  layout state through `saveState()` and the decoder; gestures start with a press
+  and are taken when the mouse is up, so the guard needs no settle turn (in an early
+  build it muted presses for two turns after every size pass, which swallowed a real
+  drag that followed a resize). Leaving Edit layout's structure check is not muted.
+  A wheel over a tab bar (Qt switches tabs on wheel on Linux and Windows) and a key
+  on a focused one start a tab gesture too, so the front tab they bring up is the
+  intent's. A drag between two dock areas sets only those two: they take the
+  measured ratio between them within the share they had together (the middle row,
+  left and right side by side, is what top and bottom leave), and every other
+  area keeps its intended share, so a clamped area elsewhere is never written in.
+- **Gestures wait for an arranged import.** Between an import that no open arranged
+  and the next turn, which adopts what Qt shows, `Arranger.ready` is false: no
+  gesture is taken and a `working.json` written then records nothing.
+- **A hand-edited file never stops an open.** A value of the wrong type in a session
+  or layout file (`"dock": "x"`, `"layout": {"panels": 5}`) counts as no blob, and
+  anything unexpected on the arrangement's path is logged and falls back to 1.4.2's
+  restore (or, in a fresh open, to place extras), so `open_session`,
+  `_open_first_layout` and `_switch_project` keep their never-raise contracts and
+  the window still comes up. A group blob that the fallback cannot restore is
+  reported with the open's problems, as in 1.4.2.
+- **The decoder's fallback** restores the window first, then the workspace blob,
+  then the group blobs, then captures (§8.5.7). A fresh open whose group blob the
+  decoder cannot read restores that blob the same way.
+- **`_open_layout`** first saves an arrangement change still in its 1.5 s debounce,
+  so a drag reaches the record of the layout it was made in. Running the pending
+  content autosave there stays 14b's.
+- **`_slim_bottom_dock`** runs only when the open restored no window state.
+- **Tests.** `tests/test_arrangement_model.py` (Qt-free, with Qt-written golden blobs
+  in `tests/data/arrangement_golden.json`: generated scenarios and three 1.4.2 files
+  of the two-bench run), `tests/test_arrangement.py` (sizes, first frames, five
+  restarts plain and maximised, gestures as real mouse events, the fallback, the
+  migration rules) and `tests/test_layout_fidelity.py` (the probes, those of 14a
+  turned into tests; the 14b probes now arrange their panels with gestures, so they
+  keep failing for their own reason). The offscreen screen is 800x800 and a restored
+  geometry is fitted to it, so the restart tests run a 780x740 window (or maximised)
+  with the side docks hidden, and their tolerance is one pixel where 0.1 point is
+  less than a pixel. The measurement harness on a large virtual screen stays PR 16's.
+- **Place extras as specified.** Each added panel takes `min(1/(n+1), 25 %)`, so the
+  second panel of a fresh dashboard gets a quarter of the row (1.4.2's Qt split gave
+  it about 44 %), and on a narrow window it can stop at its minimum width. An even
+  share for a row that is still a plain side-by-side row would match 1.4.2 more
+  closely and stay deterministic; left for the user to decide.
+
+
+#### 8.5.15 As built: PR 14b (the shared arrangement)
+
+14b gives each layout of a project with colleagues one shared arrangement, kept as
+the top-level `arrangement` key of its file, and makes every layout write a
+read-modify-write. It shows no chip and has no Share (14c). What it built, where it
+differs from the text above, and why:
+
+- **Modules.** `core/arrangement.py` gains the stamp (`stamp`, `order`,
+  `stamp_text`), the key (`file_key`, `key_info`, `key_of`, `new_key`),
+  `effective_shared`, `restore_for`, the three writes (`content_write`,
+  `new_layout_write`, `solo_write`), `panel_rows_of`, `record_fits` (rule 2) and
+  `has_colleagues` (a hub project, or the git config names a remote: read
+  directly, no git process; a `.git` file's `gitdir:` is followed, and a linked
+  worktree's config is its main repository's, through `commondir`). **A git config
+  that cannot be read** (a lock) keeps the folder's last answer, and counts as
+  "colleagues" when there is none: that side never writes this bench's window,
+  devices or arrangement into a layout file, so a lock cannot cause an accidental
+  Share. The store gains `shared` with `from`, the stamp, `blobs`, `kinds` and
+  `own`, `local` with `local_base`, `front`, `before` (`set_before`), `written`
+  (solo), `missing_since` (`sweep`), `move`, `note_panels`, and `migrate` (per
+  field, run at each open: an entry with `local` and no `shared`). The `unbound`
+  record keeps 14a's `local`. `ProjectSyncService` gains `running(pid)`;
+  `Dashboard` keeps unknown keys of `layout` and of a known panel's `state`.
+- **Every layout write goes through `_write_session`.** For a layout file it reads
+  the file just before the atomic replace and keeps every key it does not write.
+  In a project with colleagues that is a new shared layout (live content and
+  blobs, the arrangement on screen as the stamped key, `"devices": []`, no
+  geometry or window); content autosaves write through `_write_layout_content`
+  (`content_write`, with the restore). In a solo project, or for a file outside
+  every project, it is this bench's whole session as 1.4.2 wrote it plus its
+  stamped arrangement; the file's stamp is reused while the tree is unchanged, so
+  an unchanged layout gives the same bytes. Identical bytes are never written
+  again. Sharing a project (`_layout_for_share`) writes the layout it makes in the
+  shared form, although the project is still solo at that moment.
+- **When the read fails.** A lock raises: nothing is written, the autosave reports
+  "Layout NOT autosaved", and the baseline and `_publish_pending` stay. A file that
+  is not JSON is copied aside first (`_quarantine_session`: `<name>.json.restore-
+  failed-<time>` next to it, as 1.4.2 does for a layout that does not import);
+  **when that copy cannot be made the write is refused too**, rather than written
+  over bytes nobody kept. A missing file written by a content change gets the live
+  content (with the live group blobs, which are part of `layout`), no devices or
+  window, and the record's key with its blobs when it came from a key; without one
+  it gets no `dock.workspace` (the live one would be this bench's arrangement).
+- **The bug b gate** is as specified, for hub and git-remote projects alike; the
+  `_loaded_from` guard stays hub-only, as in 1.4.2. `_named_layout_is_ours` is
+  gone with the branch it served.
+- **A colleague's rename is also found by the content this bench loaded.** Since an
+  unedited file is no longer rewritten into the form its import gives, an older
+  file keeps the form it arrived in, and its canonical content can differ from the
+  session's. `_reopen_after_delete` therefore also matches a layout whose content
+  signature is the note's `shared` when the session is unchanged since (`here`).
+  Without it, `test_a_deleted_layout_is_not_brought_back[colleague-renamed]` kept a
+  copy aside and lost the rename.
+- **Writes that wait for a sync.** The content autosave waits while
+  `running(pid)`: it is queued once and runs from the sync service's `changed`
+  signal, and only while the same layout of the same project is still open (else
+  the change is in `working.json`, whose note says "changed here", and the next
+  open publishes it). File ▸ Add Layout waits the same way and says so in the status
+  bar. **Open-time new layouts do not wait** (the first "Default" of a project with
+  no layout, "Working layout <host>" of a binding, the layout Share project makes):
+  an open cannot be postponed, the "Working layout" name is unique to the bench, and
+  "Default" is made only when the project has no layout at all; they are as exposed
+  to the race as every 1.4.2 write was.
+- **Which tree an open shows** (`_arrangement_for_open`, with an explicit `bound`
+  where the bound layout is not `layout_from` or working.json's): in a project with
+  colleagues, the bound layout's `local` when it has one, else its pinned shared one
+  (`effective_shared`), with Q-A1's replacement; the first 1.4.3 open of
+  working.json's layout pins this bench's own blobs as the shared arrangement
+  (unless the file already has a key, which is adopted, and this bench's then goes
+  to `before`, `why: replaced`, with Q-A1's status line: the one case where the
+  upgrade changes what is on screen, for a layout made on 1.4.3 or Shared before
+  this bench upgraded; G6 and the migration text are qualified to match); a
+  `working_sig` that no longer matches makes the decoded tree `local` (an old
+  `local` goes to `before`, `older version`). **A fresh open shows `local` too**
+  when this bench has one (the table says "shared"): a
+  first open has none, and a bench whose `working.json` is gone keeps its own
+  arrangement instead of losing it at the next write. In a solo project the store's
+  `shared` is the layout's arrangement as this bench keeps it; a File ▸ Open (and a
+  fresh open) keeps 14a's `file_sig` check, so a file someone else wrote since
+  without a newer key shows its own arrangement (`trust_record=False`), and this
+  bench's goes to `before` (`file changed`). The open saves the store at once.
+- **Rule 2's fit test uses the panels this bench last saw** (`record_fits`: the
+  record's `kinds`, refreshed by `note_panels` at each open and each `working.json`
+  write while the layout is open here), not the pinned tree's leaves as §8.5.4
+  first said. A review probe showed why: a bench that replaced 3 of 4 panels itself
+  and arranged the new ones fell to rule 3 or 4 at its next open, and the re-derived
+  tree then replaced its own arrangement as if a Share had come. **Only a shared
+  arrangement from a key replaces `local` (Q-A1).** A re-derived one (rules 3 and 4)
+  leaves `local` in place, rebased onto it, unless `local` no longer fits the
+  layout's panels either (a layout re-created under the same name with other
+  panels): then it goes to `before` (`file changed`) and the file's is shown.
+- **The first Share after the upgrade keeps this bench's own arrangement.** The
+  migration pins this bench's 1.4.2 arrangement with `own`. When a key later
+  replaces it (rule 1) and differs, the old tree goes to `before` (`replaced`) and
+  the status line adds "Yours is kept on this bench.", as for a replaced `local`.
+  §8.5.4 said "nothing is lost" because no Share existed before 1.4.3; taken with
+  Q-A1 ("kept one click away"), that bench's arrangement is not lost either. A tree
+  decoded from the file's blob at a first open (rule 3) is not `own`, and a Share
+  replaces it without a `before`.
+- **The status lines.** "Opened “Main” with the arrangement LABOR-1 shared on 16 Dec
+  2026." shows when the shared arrangement shown came from a key and differs from
+  the one this bench had pinned (or replaced its own); never at a bench's first
+  open of a layout. Q-A1 adds "Yours is kept on this bench." — the menu path
+  ("View ▸ Arrangement ▸ Back to my arrangement") joins the text in 14c, with the
+  menu. A colleague's rename says "…which holds the same dashboard, with this
+  bench's arrangement."
+- **Solo projects (Q-A6).** A gesture's save writes the open layout too (the
+  autosave runs). The autosave writes the layout after a content change or when
+  the arrangement on screen differs (`diff`) from the record's `written`: the
+  arrangement the file held when this bench last wrote or loaded it (set at each
+  solo layout write, at an open that shows the file's own arrangement, and at the
+  first 1.4.3 open to what it shows). So an arrangement someone else wrote into the
+  file since (two benches sharing a folder through a sync tool, Q-A6's caveat) is
+  no reason to write; a review probe showed 14b's first rule ("differs from the
+  file's key") flip-flopping between two such benches on device activity. A
+  later-format or invalid key is never replaced. The store's `shared` follows the
+  intent at each `working.json` write (`from: blob`) and is pinned `from: key` with
+  the stamp the layout write used. Front-tab changes are recorded but do not by
+  themselves write the layout.
+- **The catch-up** keeps 1.4.2's tuple and adds the gesture count and the wall time
+  of the open. A key stamped after the open is passed over
+  (`effective_shared(not_after=…)`), so the content shows and the Share waits for
+  the next open. After an arrangement gesture since the open (a drag, one tab
+  click) the catch-up still runs, as in 1.4.2, but adopts no arrangement that
+  arrived (`not_after=-inf`): the `working.json` write just before the reopen
+  records the gesture as this bench's own (or its front tab), the colleague's
+  content is shown inside it, and a Share made before the open waits for the next
+  open too. An earlier 14b build skipped the whole catch-up after a gesture; the
+  review showed this bench's next edit then publishing its stale content over the
+  colleague's (a revert for everyone).
+- **Unknown keys.** A panel keeps the keys of its saved `state` that its `state()`
+  does not give back after `set_state` (a group box: every key but `dock`), and the
+  layout keeps keys outside the ones this build reads; the panel's own keys always
+  win, and a removed panel's kept keys go with it.
+- **The pre-1.4.3 copy** is made at the first `working.json` write of each project
+  on this bench, and the store notes it (`pre_1_4_3`), so a project 1.4.3 created
+  gets none later. The copy is made whenever none exists and the store has no
+  note, also while the store cannot be read (a lock): it is marked once the store
+  can be written, and the existing copy prevents a second one. A store of a later
+  format makes none. A copy that cannot be made is logged; the write goes on.
+- **Line endings.** Layout writes produce this system's line endings, as the
+  text-mode writes of 1.4.2 and of the hub delivery (`Project.apply_record`) do
+  (CRLF on Windows), so a git diff shows only the lines that changed.
+- **File ▸ Open in a project with colleagues** (Q-A3) says so when the file lists
+  devices that are not running here: "Kept this computer's window and devices: in a
+  shared project, opening a layout does not start the devices it lists (N not
+  running here). Start them with 🔌 Devices." 1.4.2 started them.
+- **File ▸ Add Layout after a sync it waited for.** When another project is open
+  by then, nothing is written and the status bar says "Layout “X” was not added:
+  another project was opened before the project sync finished." When the merge
+  brought a layout of the same name (the user was not asked to replace one), that
+  layout is kept and the new one takes the next free name, said in the status bar.
+- **The legacy `markers` key** (tags embedded in layouts before 0.47) counts among
+  the keys this build reads or drops on purpose, beside `cursors`, so it is not kept
+  as a later version's key.
+- **Existing tests changed** besides the three of §8.5.11: the 14b probes of
+  `tests/test_layout_fidelity.py` are tests now (with hub and git-remote variants, a
+  solo counterpart of the window probe, and the splitter-drag test run in a
+  git-remote and in a solo project); "a layout that arrived while closed" stays
+  xfail but makes an edit, since a bare autosave no longer rewrites a solo layout;
+  `SHARED_KEYS` of `tests/test_shared_layout_binding.py` includes `arrangement`;
+  14a tests that hand-edit a file "as 1.4.2 wrote it" now drop the key (1.4.2
+  does), a solo store's record is `shared`, and the fresh-open test asserts the
+  file's arrangement; `tests/test_no_floating_docks.py`'s legacy file has no key.
+  New: `tests/test_arrangement_shared.py` (write rules, restores, later formats,
+  clocks — each bench makes a new shared arrangement of the layout, as Share will
+  in 14c —, renames also through the catch-up, the migration of the seven real files
+  of the two-bench run in `tests/data/arrangement_two_bench.json`, the rule-3 probe
+  inverted, rollback and re-upgrade, the fresh open in the constructor, the reopen
+  matrix of 36 cases and its two unread-file rows, the catch-up guards, File ▸
+  Open, unknown keys) and the Qt-free cases in `tests/test_arrangement_model.py`.
+  The review round added: content churn on a keyless layout (hub and git-remote,
+  with and without `local`, reopen and restart), a layout re-created under the same
+  name, the first Share after the upgrade, the catch-up after a drag and after a
+  real tab click, a solo layout written by another bench in a synced folder, a
+  locked `.git/config` and a linked worktree, the pre-1.4.3 copy with a locked
+  store, Add Layout after a sync, line endings, the devices line of File ▸ Open, and
+  the legacy `markers` key.
+- **Not in 14b:** the chip, Share and its retry, Save arrangement as new layout,
+  Reset, Undo reset and Back to my arrangement, the window title and the `layout.*`
+  verbs (14c); `panel_order` and view state (15).
 
 ---
 

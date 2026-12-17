@@ -1,0 +1,978 @@
+{
+ "_about": "Real files ferroDAC 1.4.2 wrote in the 2026-12-16 two-bench experiment (DESIGN \u00a78.5): each bench's working.json of the project and the project's layouts/Default.json as that bench last had it. Offscreen benches, no devices. Used by the 1.4.3 migration tests (tests/test_arrangement_shared.py).",
+ "benches": {
+  "A": {
+   "working": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (mbar)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAIzAAABg/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAABFwAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAEdAAABFgAAAHwA////AAABzgAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAABAAAAGQAABkAAAAQAAAAAAQAAABkAAAZAAAAEAAAAAAAAAAAADwAAAAABAAAAGQAABkAAAAQA",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAVUAAABDAP///vwAAAFbAAABoAAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBnAHIAbwB1AHAALQA0AQAAAAAAAAJBAAABJAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAACRwAAAYEAAABEAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "active_layout": "Default",
+    "shared_layout_base": {
+     "layout": "Default",
+     "shared": "1c055c8150d507a1d42158ba3701b465b2a289ab583f556895423e5e4270412e",
+     "here": "1c055c8150d507a1d42158ba3701b465b2a289ab583f556895423e5e4270412e",
+     "wrote": true
+    }
+   },
+   "layout": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (mbar)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAIzAAABg/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAABFwAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAEdAAABFgAAAHwA////AAABzgAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAABAAAAGQAABkAAAAQAAAAAAQAAABkAAAZAAAAEAAAAAAAAAAAADwAAAAABAAAAGQAABkAAAAQA",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAVUAAABDAP///vwAAAFbAAABoAAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBnAHIAbwB1AHAALQA0AQAAAAAAAAJBAAABJAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAACRwAAAYEAAABEAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    }
+   }
+  },
+  "B3": {
+   "working": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (mbar)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAO6AAABEvwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAB2gAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAHgAAAB2gAAAHwA////AAADugAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAABAAAAGQAABkAAAAQAAAAAAQAAABkAAAZAAAAEAAAAAAAAAAAADwAAAAABAAAAGQAABkAAAAQA",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABJAD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAAAAAAAAS8AAACvAP///vwAAAE1AAABxgAAAEMA///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAHhAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAAB5wAAAeEAAABEAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "active_layout": "Default",
+    "shared_layout_base": {
+     "layout": "Default",
+     "shared": "1c055c8150d507a1d42158ba3701b465b2a289ab583f556895423e5e4270412e",
+     "here": "1c055c8150d507a1d42158ba3701b465b2a289ab583f556895423e5e4270412e",
+     "wrote": false
+    }
+   },
+   "layout": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (mbar)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAO6AAABEvwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAB2gAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAHgAAAB2gAAAHwA////AAADugAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAABAAAAGQAABkAAAAQAAAAAAQAAABkAAAZAAAAEAAAAAAAAAAAADwAAAAABAAAAGQAABkAAAAQA",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABJAD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAAAAAAAAS8AAACvAP///vwAAAE1AAABxgAAAEMA///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAHhAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAAB5wAAAeEAAABEAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    }
+   }
+  },
+  "Bauto": {
+   "working": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (B)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAEWAAAC3vwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAlAAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAACaAAAAfAAAAHwA////AAABFgAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAABAAAAGQAABkAAAAQAAAAAAQAAABkAAAZAAAAEAAAAAAAAAAAADwAAAAABAAAAGQAABkAAAAQA",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAABPsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAGPAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAABlQAAAQkAAABEAP////sAAAAcAHAAYQBuAGUAbAA6ADoAZwByAG8AdQBwAC0ANAEAAAKkAAABJAAAASQA////AAADyAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+    },
+    "active_layout": "Default",
+    "shared_layout_base": {
+     "layout": "Default",
+     "shared": "2df5ab5947a253d7d3bacaa76b1031d921fba9bdef494d3023ebe200a6323de4",
+     "here": "2df5ab5947a253d7d3bacaa76b1031d921fba9bdef494d3023ebe200a6323de4",
+     "wrote": false
+    }
+   },
+   "layout": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure (B)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAEWAAAC3vwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAlAAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAACaAAAAfAAAAHwA////AAABFgAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAABAAAAGQAABkAAAAQAAAAAAQAAABkAAAZAAAAEAAAAAAAAAAAADwAAAAABAAAAGQAABkAAAAQA",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAABPsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAGPAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAABlQAAAQkAAABEAP////sAAAAcAHAAYQBuAGUAbAA6ADoAZwByAG8AdQBwAC0ANAEAAAKkAAABJAAAASQA////AAADyAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+    }
+   }
+  },
+  "Bsmall": {
+   "working": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAGUAAAAkfwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAxwAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAADNAAAAxwAAAHwA////AAABlAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAAAAAAAAAAABP8AAALPAAAAAAAAAAAAAAT/AAACzwAAAAAAAAAABVYAAAAAAAAAAAAABP8AAALP",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAB4/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAeMAAACeAP///wAAAAEAAAFcAAAB4/wCAAAAAfwAAAA2AAAB4wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABQAAAACT/AEAAAAB/AAAAAAAAAUAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAACiAAAAeMAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAKIAAAB4/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAKIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAS4AAABDAP///vwAAAE0AAAArwAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAzAQAAAAAAAADgAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAAA5gAAAaIAAAEkAP///wAAAogAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "active_layout": "Default",
+    "shared_layout_base": {
+     "layout": "Default",
+     "shared": "dbb3e57fb92c9a1b2279e8c18f7d97a7bdaefa940bdd619e1b2a3c2af4129880",
+     "here": "dbb3e57fb92c9a1b2279e8c18f7d97a7bdaefa940bdd619e1b2a3c2af4129880",
+     "wrote": false
+    }
+   },
+   "layout": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAGUAAAAkfwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAxwAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAADNAAAAxwAAAHwA////AAABlAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAAAAAAAAAAABP8AAALPAAAAAAAAAAAAAAT/AAACzwAAAAAAAAAABVYAAAAAAAAAAAAABP8AAALP",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAB4/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAeMAAACeAP///wAAAAEAAAFcAAAB4/wCAAAAAfwAAAA2AAAB4wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABQAAAACT/AEAAAAB/AAAAAAAAAUAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAACiAAAAeMAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAKIAAAB4/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAKIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAS4AAABDAP///vwAAAE0AAAArwAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAzAQAAAAAAAADgAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAAA5gAAAaIAAAEkAP///wAAAogAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    }
+   }
+  },
+  "Bfresh_1600x1000": {
+   "working": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAEWAAAC3vwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAlAAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAACaAAAAfAAAAHwA////AAABFgAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAAAAAAAAAAABj8AAAPnAAAAAAAAAAAAAAY/AAAD5wAAAAAAAAAADwAAAAAAAAAAAAAABj8AAAPn",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAABPsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAA/////wAAAAAAAAAA+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAFMAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAABUgAAAUwAAABEAP////sAAAAcAHAAYQBuAGUAbAA6ADoAZwByAG8AdQBwAC0ANAEAAAKkAAABJAAAASQA////AAADyAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+    },
+    "active_layout": "Default",
+    "shared_layout_base": {
+     "layout": "Default",
+     "shared": "dbb3e57fb92c9a1b2279e8c18f7d97a7bdaefa940bdd619e1b2a3c2af4129880",
+     "here": "dbb3e57fb92c9a1b2279e8c18f7d97a7bdaefa940bdd619e1b2a3c2af4129880",
+     "wrote": false
+    }
+   },
+   "layout": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature (K)",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAEWAAAC3vwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAlAAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAACaAAAAfAAAAHwA////AAABFgAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAAAAAAAAAAABj8AAAPnAAAAAAAAAAAAAAY/AAAD5wAAAAAAAAAADwAAAAAAAAAAAAAABj8AAAPn",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAABPsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAA/////wAAAAAAAAAA+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAyAQAAAAAAAAFMAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADMBAAABUgAAAUwAAABEAP////sAAAAcAHAAYQBuAGUAbAA6ADoAZwByAG8AdQBwAC0ANAEAAAKkAAABJAAAASQA////AAADyAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+    }
+   }
+  },
+  "G": {
+   "working": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAJkAAAAzvwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAABLwAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAE1AAABLwAAAHwA////AAACZAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAABAAAAGQAABkAAAAQAAAAAAQAAABkAAAZAAAAEAAAAAAAAAAAADwAAAAABAAAAGQAABkAAAAQA",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAgoAAABDAP///vwAAAIQAAAA6wAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAzAQAAAAAAAAFQAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAABVgAAAnIAAAEkAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "active_layout": "Default",
+    "shared_layout_base": {
+     "layout": "Default",
+     "shared": "4ee6240dc14e8ba805759f6e33d7a297dd9ae0a036f50b23a7482163fd37df8b",
+     "here": "4ee6240dc14e8ba805759f6e33d7a297dd9ae0a036f50b23a7482163fd37df8b",
+     "wrote": true
+    }
+   },
+   "layout": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAJkAAAAzvwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAABLwAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAE1AAABLwAAAHwA////AAACZAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAABAAAAGQAABkAAAAQAAAAAAQAAABkAAAZAAAAEAAAAAAAAAAAADwAAAAABAAAAGQAABkAAAAQA",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAgoAAABDAP///vwAAAIQAAAA6wAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAzAQAAAAAAAAFQAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAABVgAAAnIAAAEkAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    }
+   }
+  },
+  "LA": {
+   "working": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAJkAAAAxvwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAtgAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAC8AAABqAAAAHwA////AAACZAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAAAAAAAAAAABj8AAAPnAAAAAAAAAAAAAAY/AAAD5wAAAAAAAAAADwAAAAAAAAAAAAAABj8AAAPn",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAhIAAABDAP///vwAAAIYAAAA4wAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAzAQAAAAAAAAFQAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAABVgAAAnIAAAEkAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    },
+    "active_layout": "Default",
+    "shared_layout_base": {
+     "layout": "Default",
+     "shared": "4ee6240dc14e8ba805759f6e33d7a297dd9ae0a036f50b23a7482163fd37df8b",
+     "here": "4ee6240dc14e8ba805759f6e33d7a297dd9ae0a036f50b23a7482163fd37df8b",
+     "wrote": true
+    }
+   },
+   "layout": {
+    "version": 1,
+    "devices": [],
+    "layout": {
+     "panels": [
+      {
+       "id": "chart-2",
+       "kind": "chart",
+       "title": "Pressure",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "chart-3",
+       "kind": "chart",
+       "title": "Temperature",
+       "state": {
+        "ylabel": "",
+        "show_sigma": false,
+        "sigma_k": 1.0
+       }
+      },
+      {
+       "id": "group-4",
+       "kind": "group",
+       "title": "Turbo",
+       "state": {
+        "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAJkAAAAxvwBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0ANQEAAAAAAAAAtgAAAJQA////+wAAACAAcABhAG4AZQBsADoAOgBuAHUAbQBlAHIAaQBjAC0ANgEAAAC8AAABqAAAAHwA////AAACZAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+       }
+      },
+      {
+       "id": "gauge-5",
+       "kind": "gauge",
+       "title": "Speed",
+       "group": "group-4",
+       "state": {
+        "min": 0.0,
+        "max": 100.0,
+        "step": 0.0,
+        "decimals": 1,
+        "zones": "",
+        "marker": null
+       }
+      },
+      {
+       "id": "numeric-6",
+       "kind": "numeric",
+       "title": "Current",
+       "group": "group-4"
+      }
+     ],
+     "detectors": [],
+     "processors": [],
+     "routes": {},
+     "default_sink": "chart-2"
+    },
+    "dock": {
+     "geometry": "AdnQywADAAAAAAAAAAAAAAAABj8AAAPnAAAAAAAAAAAAAAY/AAAD5wAAAAAAAAAADwAAAAAAAAAAAAAABj8AAAPn",
+     "window": "AAAA/wAAAAD9AAAAAwAAAAAAAAEQAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFcAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPwBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADfAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAABkAAAACT/AEAAAAB/AAAAAAAAAZAAAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAADyAAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+     "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAPIAAAC+/wBAAAAAvsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAADyAAAAAAAAAAA/AAAAAAAAAPIAAABbgD////8AgAAAAL7AAAAHABwAGEAbgBlAGwAOgA6AGMAaABhAHIAdAAtADIBAAAAAAAAAhIAAABDAP///vwAAAIYAAAA4wAAAK8A///+/AEAAAAC+wAAABwAcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAzAQAAAAAAAAFQAAAARAD////7AAAAHABwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADQBAAABVgAAAnIAAAEkAP///wAAA8gAAAAAAAAABAAAAAQAAAAIAAAACPwAAAAA"
+    }
+   }
+  }
+ }
+}
