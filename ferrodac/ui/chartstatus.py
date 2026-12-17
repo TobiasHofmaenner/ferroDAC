@@ -23,7 +23,7 @@ _TIPS = {
     COMPLETE: "Every chart curve drawn from stored data shows all the data this PC "
               "(and the hub, when one is connected) holds for its view, checked "
               "against the list of stretches they hold data for. Not checked: "
-              "curves a processor computes while the window replays (each chart's "
+              "curves a processor computes from other channels (each chart's "
               "badge names them), waterfalls and spectra.",
     INCOMPLETE: "Some charts miss data, or could not check it: a read failed and its "
                 "retries ran out, or the hub did not answer. Click to read the "

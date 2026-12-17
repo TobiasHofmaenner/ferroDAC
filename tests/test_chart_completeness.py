@@ -729,8 +729,11 @@ def test_one_curve_whose_map_fails_leaves_the_others_complete():
 
 def test_the_tooltip_names_the_curves_the_check_does_not_count():
     """Processor outputs are drawn from the replay re-stream and not checked: the
-    badge said ✓ with nothing to tell them apart. The tooltip names them."""
+    badge said ✓ with nothing to tell them apart. The tooltip names them — in words
+    true in every mode it shows in: a held LIVE chart's processor curves are
+    computed live, nothing replays (review of the live-zoom badge, 2026-12-17)."""
     from ferrodac.ui.chartcomplete import COMPLETE
+    from ferrodac.ui.chartstatus import _TIPS
     st = _store_with("lab/a", BASE + np.arange(0, 100.0))
     cc, panel = _sync_check(Resolver([st]), ["lab/a"], [5.0])
     panel.curve_keys = lambda: ["lab/a", "calc/leak"]
@@ -738,7 +741,8 @@ def test_the_tooltip_names_the_curves_the_check_does_not_count():
     cc.check()
     cc.check()
     assert panel.badge == COMPLETE
-    assert "Not checked: Leak rate" in panel.tip
+    assert "Not checked: Leak rate (computed by a processor" in panel.tip
+    assert "replay" not in panel.tip and "replay" not in _TIPS[COMPLETE]
 
 
 def test_a_local_store_error_is_not_reported_as_a_hub_failure(tmp_path):
@@ -1325,17 +1329,22 @@ def test_a_live_chart_is_checked_while_the_user_holds_its_x_and_only_then():
 
 
 class _LivePanel:
-    """A chart for ChartFeed in LIVE (Qt-free): curves `dev/a` (stored) and
-    `derived/x` (a processor's), its X held at `held` (None: on autorange)."""
+    """A chart for ChartFeed in LIVE (Qt-free): curves `keys` (default `dev/a`,
+    stored, and `derived/x`, a processor's), its X held at `held` (None: on
+    autorange)."""
 
-    def __init__(self):
+    def __init__(self, keys=("dev/a", "derived/x")):
         self._query_owned = set()
         self.plot = types.SimpleNamespace(width=lambda: 800)
         self.held = None
+        self.keys = list(keys)
         self.drawn = []                                # (key, n, keep_newer, span)
 
     def curve_keys(self):
-        return ["dev/a", "derived/x"]
+        return list(self.keys)
+
+    def feed(self, readings):                          # the live tail (not used)
+        pass
 
     def held_x_range(self):
         return self.held
@@ -1440,6 +1449,61 @@ def test_the_feed_counts_a_held_live_chart_and_reads_it_again_the_live_way():
     assert not cf.reread(panel, "dev/a", [(BASE + 150.0, BASE + 160.0)])
 
 
+def test_a_held_live_chart_s_curves_are_named_by_its_gesture_not_on_every_check():
+    """Review of the live-zoom badge (2026-12-17): LIVE, checked_keys ran the stored-
+    curve rule (_stored_keys) on every check — every 500 ms tick, every read state
+    change, every drag frame — and that rule asks the store under its lock on the
+    GUI thread (Resolver.knows → ZarrStore.has; source_dtype behind _is_trace) for
+    every curve no RAM tier holds; and a hub disconnect dropped the hub-only curves
+    from the check (badge, summary and strip gone: the plot jumped), where a parked
+    chart keeps its owned curves. Now the gesture names them, as a navigation names
+    a parked chart's (_query_owned): a set lookup per check, the hub going away
+    changes nothing; a curve routed onto the held chart is counted too (a
+    processor's is not), one removed is not; a navigation forgets them."""
+    from ferrodac.store import TimeContext
+    from ferrodac.ui.chartfeed import ChartFeed
+    st = _store_with("dev/a", BASE + np.arange(0, 300.0))
+    st.add_source("dev/b", name="dev/b")
+    t = BASE + np.arange(0, 300.0)
+    st.append("dev/b", t, np.ones_like(t), epoch="e0")
+    st.finalize_rollups("dev/b")
+    res = Resolver([st])
+    res.set_remote(_Hub({"hub/c": [(BASE, BASE + 300.0)]}))
+    asked = []                                         # the store lookups
+    real_knows = res.knows
+    res.knows = lambda k, local_only=False: (asked.append(k),
+                                             real_knows(k, local_only))[1]
+    clock = [BASE + 300.0]
+    tc = TimeContext(width=100.0, now_fn=lambda: clock[0])
+    panel, reads = _LivePanel(["dev/a", "hub/c", "derived/x"]), _DisplayReads()
+    replay = types.SimpleNamespace(playback=types.SimpleNamespace(
+        _is_trace=lambda k: (asked.append(k), False)[1]))
+    cf = ChartFeed(panels=lambda: [panel], resolver=lambda: res, reads=lambda: reads,
+                   time_context=lambda: tc, replay=lambda: replay)
+    cf._is_derived = lambda k: k.startswith("derived/")
+    panel.held = (BASE + 120.0, BASE + 400.0)
+    cf.on_chart_zoom(panel, BASE + 120.0, BASE + 400.0)
+    assert asked                                       # the gesture looked them up
+    assert cf.checked_keys(panel) == ["dev/a", "hub/c"]
+    asked.clear()
+    for _ in range(100):                               # ticks, changes, drag frames
+        assert cf.checked_keys(panel) == ["dev/a", "hub/c"]
+    assert asked == []                                 # no store lookup per check
+    res.clear_remote()                                 # the hub is disconnected:
+    assert cf.checked_keys(panel) == ["dev/a", "hub/c"]   # the chart keeps its check
+    panel.keys.append("dev/b")                         # a route onto the held chart
+    cf.backfill_route("dev/b", panel)
+    panel.keys.append("derived/y")                     # a processor's: never stored
+    cf.backfill_route("derived/y", panel)
+    assert cf.checked_keys(panel) == ["dev/a", "hub/c", "dev/b"]
+    panel.keys.remove("hub/c")                         # a curve removed
+    assert cf.checked_keys(panel) == ["dev/a", "dev/b"]
+    cf.reconcile(force=True)                           # a navigation: a new display
+    assert cf.checked_keys(panel) == []                # (no gesture in it yet)
+    cf.backfill_route("dev/b", panel)                  # a route onto it: not held
+    assert cf.checked_keys(panel) == []
+
+
 @pytest.mark.ui
 def test_a_play_that_runs_into_the_live_edge_gives_the_strip_back(qapp):
     """Playing keeps the badge's strip (the badge is back at the pause, the plot does
@@ -1506,6 +1570,10 @@ def test_a_live_chart_zoomed_out_over_stored_data_is_checked_on_the_main_window(
     from ferrodac.ui import chartfeed as cf_mod
     from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE, LOADING
     monkeypatch.setattr(cf_mod, "_RETRY_MS", (20, 40, 80))   # the backoff, quick
+    # a PC with no hub set up (the session's settings are shared by its tests: an
+    # address another left behind made this one "a hub, not attached": Incomplete)
+    from ferrodac.ui.app import MainWindow
+    monkeypatch.setattr(MainWindow, "_hub_configured", lambda self: False)
     key = "lab/p1"
     app_dir = tmp_path / "app"
     now = _t.time()

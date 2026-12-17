@@ -2785,18 +2785,27 @@ class ChartPanel(Panel, _LegendPanel):
         exact, no jump: a view still autoranging is frozen there (frame_window), a
         view the user set stays — and return it, the parked chart's view (DESIGN
         §22 I-15: its base then reads past the view's edges, so the line reaches
-        them). None — X untouched — when the view does not overlap the window
-        [t0, t1] (nothing of it shown yet)."""
+        them). A view the user set is returned wherever it is: a LIVE zoom or pan
+        draws the history it shows under the tail (I-13 (2)), also before the
+        window — returning None there left the chart no view, so the pause's base
+        read only the window and replaced the whole curve: the history the user was
+        looking at went blank, and a completeness re-read (no view: the base again)
+        could not bring it back (I-16). None — X untouched — for an autoranging
+        view that does not overlap the window [t0, t1] (nothing of it shown yet:
+        an empty chart's default range)."""
         vb = self.plot.getViewBox()
         auto = bool(vb.autoRangeEnabled()[0])
         if auto:
             vb.updateAutoRange()                  # a pending fit first: the view shown next
         (a, b), _ = vb.viewRange()
         a, b = float(a), float(b)
-        if not (b > a and a < t1 and b > t0):
+        if not b > a:
             return None
-        if auto:
-            self.frame_window(a, b)
+        if not auto:
+            return a, b                           # the user's view, where it is
+        if not (a < t1 and b > t0):
+            return None
+        self.frame_window(a, b)
         return a, b
 
     def release_hold(self) -> None:

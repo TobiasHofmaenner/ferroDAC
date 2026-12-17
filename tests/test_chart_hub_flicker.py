@@ -1997,3 +1997,139 @@ def test_a_live_zoom_the_hub_fails_ends_incomplete_and_the_click_reads_it_live(r
     problems = [x for k in KEYS for x in _drawn_vs_hub(r, r.panel, k, view_only=True)]
     assert not problems, "\n".join(problems)
     assert not r.false_complete, r.false_complete[:4]
+
+
+@pytest.mark.ui
+def test_a_held_live_chart_asks_the_store_nothing_per_check_and_keeps_its_badge(
+        rig, monkeypatch):
+    """Review of the live-zoom badge (2026-12-17): a held LIVE chart's check ran the
+    stored-curve rule on every check — every 500 ms tick, every read state change,
+    every frame of a drag — and for a hub-only curve that rule asks the store under
+    its lock on the GUI thread (Resolver.knows → ZarrStore.has): 4 a second at
+    rest, ~200 in a 1 s drag, against the gesture's own dozen; and a hub disconnect
+    dropped those curves from the check: the badge and the summary vanished and the
+    strip was given back, the plot jumping. Now the gesture names them: at rest
+    nothing is looked up, a drag looks up only what its re-queries do, and the hub
+    going away leaves the badge and the plot where they are."""
+    import threading
+    from ferrodac.ui.chartcomplete import COMPLETE
+    r = rig()
+    cc = _completeness(r)
+    clock = [NOW]
+    r.frame(5)
+    _go_live(r, clock)
+    _live_tail(r, clock, 30)
+    r.rubber_band(NOW - 4 * HOUR, NOW + 0.1 * HOUR)
+    assert _until(r, lambda: cc.state(r.panel) is not None
+                  and cc.state(r.panel).state == COMPLETE, 600), cc.state(r.panel)
+    looked, zooms = [], []
+    knows = r.resolver.knows
+
+    def counting_knows(k, local_only=False):
+        if threading.current_thread() is threading.main_thread():
+            looked.append(k)
+        return knows(k, local_only)
+    monkeypatch.setattr(r.resolver, "knows", counting_knows)
+    zoom = r.feed.on_chart_zoom
+    monkeypatch.setattr(r.feed, "on_chart_zoom",
+                        lambda *a, **k: (zooms.append(a), zoom(*a, **k))[1])
+    _live_tail(r, clock, 120)                        # four checks, the tail appending
+    assert cc.state(r.panel).state == COMPLETE
+    assert looked == [], f"{len(looked)} store lookups at rest"
+    r.drag(-0.01, 60)                                # a 1 s drag into the past
+    r.settle(20)
+    assert zooms, "the drag re-queried nothing"
+    assert len(looked) <= len(zooms) * len(KEYS), (len(looked), len(zooms))
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 600), \
+        cc.state(r.panel)
+    vb = r.panel._pi.vb
+    height = vb.sceneBoundingRect().height()
+    r.resolver.clear_remote()                        # the hub is disconnected
+    _live_tail(r, clock, 90)
+    assert cc.state(r.panel) is not None and r.panel.completeness() is not None
+    assert r.feed.checked_keys(r.panel) == list(KEYS)
+    assert cc.summary() is not None
+    assert vb.sceneBoundingRect().height() == height     # the plot does not jump
+
+
+@pytest.mark.ui
+def test_pausing_a_live_chart_held_before_the_window_keeps_its_history(rig):
+    """Review of the live-zoom badge (2026-12-17), pre-existing: LIVE, a chart zoomed
+    into hours before the 10 min window loads its history under the tail and says
+    "✓ Complete". The pause parked it with no view (ChartPanel.hold_view gave None:
+    the view does not overlap the window), so its base read only the window and
+    replaced the whole curve: the history on screen went blank and the check said
+    "⚠ Incomplete" — and the retry could not help (no view: it read the window
+    again). Now the view the user set is the parked chart's view wherever it is:
+    the base reads the view and the window, the history stays drawn at every
+    frame, and the chart is Complete again with the hub's data."""
+    from ferrodac.store.replay import Mode
+    from ferrodac.ui.chartcomplete import COMPLETE, INCOMPLETE
+    r = rig()
+    cc = _completeness(r)
+    clock = [NOW]
+    r.frame(5)
+    _go_live(r, clock)
+    _live_tail(r, clock, 30)
+    lo, hi = W0, W0 + 2 * HOUR                       # hours before the window
+    r.rubber_band(lo, hi)
+    assert _until(r, lambda: cc.state(r.panel) is not None
+                  and cc.state(r.panel).state == COMPLETE, 600), cc.state(r.panel)
+    assert r.tc.window[0] > hi                       # the view is outside the window
+    n_live = len(r.panel.drawn_x(KEYS[0], lo, hi))
+    assert n_live > 400
+    r.tc.pause()                                     # LIVE → PARKED, no navigation
+    r.feed.reconcile()                               # (the app's 50 ms play tick)
+    assert r.tc.mode is Mode.PARKED
+    states, drawn = [], []
+
+    def note():
+        chk = cc.state(r.panel)
+        states.append(None if chk is None else chk.state)
+        drawn.append(min(len(r.panel.drawn_x(k, lo, hi)) for k in KEYS))
+    assert _until(r, lambda: (note() or True) and states[-1] == COMPLETE
+                  and len(states) > 60, 600), sorted(set(map(str, states)))
+    assert INCOMPLETE not in states, sorted(set(map(str, states)))
+    assert min(drawn) > 200, min(drawn)              # never blank, not one frame
+    assert r.panel.held_x_range() == pytest.approx((lo, hi))     # no jump
+    assert r.feed.wanted_view(r.panel) == pytest.approx((lo, hi))  # its view
+    problems = [x for k in KEYS for x in _drawn_vs_hub(r, r.panel, k)]
+    assert not problems, "\n".join(problems)
+    assert not r.false_complete, r.false_complete[:4]
+
+
+@pytest.mark.ui
+def test_play_and_pause_keep_the_badge_strip_frame_by_frame(rig):
+    """Review of the live-zoom badge (2026-12-17), pre-existing: Play's reconcile (the
+    app's 50 ms play tick) tells every chart its read state changed, within a frame;
+    the check hid the badge there with a plain hide, which gave the strip back —
+    the plot grew ~19 px at Play and shrank at the pause (the 500 ms tick's hide
+    that keeps the strip came too late). Now every hide while playing keeps it: the
+    plot's height holds through Play and Pause, at every frame, and the badge is
+    back at the pause."""
+    from ferrodac.store.replay import Mode
+    from ferrodac.ui.chartcomplete import COMPLETE
+    r = rig()
+    cc = _completeness(r)
+    r.frame(5)
+    r.timeline_load(prefetch=None)
+    assert _until(r, lambda: cc.state(r.panel).state == COMPLETE, 400)
+    vb = r.panel._pi.vb
+    parked = vb.sceneBoundingRect().height()
+    heights, badges = [], []
+    r.tc.play()
+    for _ in range(45):
+        r.feed.reconcile()                           # the play tick, every frame
+        r.frame()
+        heights.append(vb.sceneBoundingRect().height())
+        badges.append(r.panel.completeness())
+    assert r.tc.mode is Mode.PLAYING
+    assert badges[-1] is None and cc.summary() is None   # no badge while playing
+    r.tc.pause()
+    for _ in range(45):
+        r.feed.reconcile()
+        r.frame()
+        heights.append(vb.sceneBoundingRect().height())
+    assert r.tc.mode is Mode.PARKED
+    assert r.panel.completeness() is not None        # the badge is back
+    assert set(heights) == {parked}, sorted(set(heights))

@@ -5499,8 +5499,11 @@ Added 2026-12-16 (§22.5, the per-chart completeness indicator):
   — and one status-bar summary for all charts (`ui/chartstatus.py`), hidden in
   PLAYING and in LIVE while no chart is held. The curves counted:
   `ChartFeed.checked_keys` — PARKED the query-owned ones, LIVE (held) the stored
-  scalar curves the gesture re-queried (`_stored_keys`, the parked draw's rule),
-  none on a chart following the live edge. A chart is COMPLETE only after the data
+  scalar curves the gesture re-queried (`_stored_keys`, the parked draw's rule,
+  applied at the gesture and kept per chart, `_live_keys`, with a curve routed or
+  first drawn onto the held chart since; a set lookup per check, as PARKED's
+  `_query_owned` — the rule itself asks the store under its lock), none on a chart
+  following the live edge. A chart is COMPLETE only after the data
   it holds for its view (the X range on screen, up to "now" of its last navigation
   or gesture: `ChartFeed.asked_until`; LIVE the live edge, `tc.head`, its gesture's
   reads stopped at, so what the tail appends after it is new data — a held LIVE
@@ -5558,15 +5561,19 @@ Added 2026-12-16 (§22.5, the per-chart completeness indicator):
   chart with such curves reads "✓ Stored data complete", and the status bar ("✓
   All chart curves loaded" / "✓ Stored chart curves loaded · N not checked") counts
   them; waterfalls and spectra are not checked. While playing the badge's strip
-  stays (the plot does not jump at play / pause); LIVE gives it back — when a held
-  chart's X goes back on autorange ('A', a navigation, going live) its badge hides
-  at once (`on_view_moved`) and the strip is given back, and a strip a play kept
-  is given back when it runs into the live edge; a held LIVE chart paused keeps its
-  badge (it is checked PARKED from then on), so the plot does not jump. The plot
-  export (`view_spec=False`) gets the chart's retries and then FAILS, naming each
-  curve and span, when a window read could not serve a span
-  (`ChartFeed.failed_reads`, `OffscreenPlotRender.missing`) or the private
-  re-stream could not read a hub-only series a copy draws from it — a processor
+  stays (the plot does not jump at play / pause): every hide while playing keeps
+  it, the one the feed's notifications make at Play (within a frame) included;
+  LIVE gives it back — when a held chart's X goes back on autorange ('A', a
+  navigation, going live) its badge hides at once (`on_view_moved`) and the strip
+  is given back, and a strip a play kept is given back when it runs into the live
+  edge; a held LIVE chart paused keeps its badge (it is checked PARKED from then
+  on), so the plot does not jump, and its view wherever it is
+  (`ChartPanel.hold_view` returns a view the user set also when it lies wholly
+  before the window, so the pause's base reads it and the window: the history on
+  screen stays drawn). The plot export (`view_spec=False`) gets the chart's
+  retries and then FAILS, naming each curve and span, when a window read could not
+  serve a span (`ChartFeed.failed_reads`, `OffscreenPlotRender.missing`) or the
+  private re-stream could not read a hub-only series a copy draws from it — a processor
   curve's input, a spectrum's or waterfall's trace (it reads those strictly:
   `_CheckedReplayReader`) —, and when its deadline passes with a stored curve's
   read still in flight or such a series not read yet (a hung hub;
@@ -5906,6 +5913,28 @@ view, so the next drawn point past it may be the tail, an hour on).
 tests/test_chart_completeness.py runs it on the real MainWindow (the local store,
 a rubber-band zoom out, the engine's tail, 'A', a read failing its retries and the
 click) and pins both sides with fakes.
+
+Its review (2026-12-17) found one cost and three older faults it made visible.
+The held chart's curves were the stored-curve rule run on every check — every
+500 ms tick, every read state change, every drag frame — and the rule asks the
+store under its lock on the GUI thread (`ZarrStore.has`, `source_dtype`) for each
+curve no RAM tier holds: 4 lookups a second at rest, ~200 in a 1 s drag against
+the gesture's dozen (the lock behind a recorded 7.7 s GUI wait); a hub disconnect
+also dropped the hub-only curves from the check, so the badge, the summary and the
+strip vanished and the plot jumped, where a parked chart keeps them. The gesture
+now names them (`_live_keys`, see I-16). Pausing a chart held wholly before the
+window (in 1.4.3 already): `hold_view` gave no view there, so the pause's base
+read only the window and replaced the whole curve — the history went blank, the
+check said Incomplete and its retry, with no view, read the window again; a view
+the user set is now the parked view wherever it is. Play gave the strip back
+(in 1.4.3 too): Play's reconcile notifies every chart within a frame and that hide
+did not keep the strip, so the plot grew ~19 px at Play and shrank at the pause;
+every hide while playing keeps it now. The unchecked curves' tooltip no longer
+says they are computed "while the window replays" (live, nothing replays). The rig
+pins each: no store lookup at rest and none in a drag beyond the re-queries', the
+badge and the plot kept through a disconnect; the history drawn at every frame of
+the pause and Complete after it; the plot's height constant through Play and
+Pause.
 
 The merge gate's second round (2026-12-16) narrowed the export's stop rule. As
 first built it stopped for every source no local tier holds whose hub coverage

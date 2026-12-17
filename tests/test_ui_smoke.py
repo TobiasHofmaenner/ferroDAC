@@ -3597,6 +3597,9 @@ def test_hub_autoconnect_gating(qapp, make_window):
         assert calls and calls[-1] == ("host:1234", True, False)
     finally:
         s.setValue("hub/autoconnect", False)             # don't leak to other tests/app
+        for k in ("hub/addr", "hub/agent", "hub/viewer"):
+            s.remove(k)                                  # a remembered address made a
+        #                                                  later window "hub set up"
         w.close()
 
 

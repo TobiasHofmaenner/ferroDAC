@@ -62,11 +62,12 @@ reads (ChartFeed.reread / retry: un-owned, under the tail). A LIVE chart followi
 the live edge (X on autorange) and a PLAYING one show no badge: there is nothing to
 load. When a held LIVE chart goes back on autorange ('A', a navigation, going live)
 its badge hides and the strip is given back — LIVE no badge comes back soon; only
-PLAYING keeps the strip, for the pause. Curves the window reads do not draw
-(processor outputs: the replay re-stream) are not counted: the badge's tooltip
-names them, a complete chart with such curves reads "✓ Stored data complete" (not
-a bare ✓) and the status-bar summary counts them; waterfalls and spectra are not
-checked.
+PLAYING keeps the strip, for the pause (every hide while playing does, the feed's
+notifications at Play included, so the plot never jumps at play and pause). Curves
+the window reads do not draw (processor outputs: computed from other channels, live
+or from the replay re-stream) are not counted: the badge's tooltip names them, a
+complete chart with such curves reads "✓ Stored data complete" (not a bare ✓) and
+the status-bar summary counts them; waterfalls and spectra are not checked.
 
 Display only. Times are the feed's clock (ChartFeed.clock: the monotonic time its
 reads settle by). Qt-free (the panels are duck-typed).
@@ -180,7 +181,7 @@ class CurveCheck:
 class ChartCheck:
     """A chart: the worst state of its curves and the drawn share (0-100; at most 99
     while not complete). `unchecked`: the names of its curves the check does not
-    count (processor outputs, drawn from the replay re-stream)."""
+    count (processor outputs, computed from other channels, not stored)."""
     state: str
     percent: int
     expected: float
@@ -413,6 +414,10 @@ class ChartCompleteness:
                      for k in other]
         return ChartCheck(state, max(0, pct), expected, drawn, curves, unchecked)
 
+    def _playing(self) -> bool:
+        tc = self._tc()
+        return tc is not None and tc.mode is Mode.PLAYING
+
     @staticmethod
     def _held(panel) -> bool:
         """LIVE: the chart's X is held (ChartPanel.held_x_range) — the cheap test of
@@ -514,7 +519,13 @@ class ChartCompleteness:
             if hasattr(panel, "on_view_moved"):      # the view it checks moved
                 panel.on_view_moved = lambda: self._moved_ref(ref)
         try:
-            if chk is None:
+            if chk is None and self._playing():
+                # playing: the badge is back at the pause, its strip stays (so the
+                # plot does not jump). The feed's notifications run this, not only
+                # the 500 ms tick: Play's reconcile notifies every chart within a
+                # frame, and a plain hide there gave the strip back at every play
+                fn(None, keep_room=True)
+            elif chk is None:
                 fn(None)
             elif chk.state == COMPLETE and chk.unchecked:
                 # a bare ✓ over curves it did not check would claim them too
@@ -582,8 +593,8 @@ class ChartCompleteness:
         if chk.unchecked:
             names = ", ".join(chk.unchecked[:4]) + (" …" if len(chk.unchecked) > 4
                                                     else "")
-            lines.append(f"Not checked: {names} (computed from other channels while "
-                         "the window replays).")
+            lines.append(f"Not checked: {names} (computed by a processor from other "
+                         "channels, not read from stored data).")
         return "\n".join(lines)
 
     def _publish(self) -> None:
