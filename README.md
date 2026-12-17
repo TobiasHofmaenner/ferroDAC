@@ -179,7 +179,9 @@ make test-fleet               # opt-in: mixed fleet + arrangement fidelity (minu
   (`tests/harness/arrangement_fidelity.py`).
 
 The opt-in markers run only when named (`-m fleet`, `-m fidelity`) or with
-`FERRODAC_FLEET=1` / `FERRODAC_FIDELITY=1`; CI runs both in their own job.
+`FERRODAC_FLEET=1` / `FERRODAC_FIDELITY=1`; CI runs both in their own job, on Linux.
+They are made for Linux and are skipped on Windows (`tests/harness/optin.py` says
+why).
 
 ## Design docs
 
