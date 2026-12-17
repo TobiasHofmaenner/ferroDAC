@@ -94,6 +94,58 @@ def install_gui_thread_gc(interval_ms: int = 2000):
     return _gc_timer
 
 
+def main_thread_stack(release: list):
+    """The main (GUI) thread's Python stack as a ``traceback.StackSummary`` (None
+    when it runs no Python code), read from ANOTHER thread without that thread ever
+    dropping the last reference to one of the main thread's frames.
+
+    A frame object outlives its function while another thread references it, and
+    it then owns the function's locals: whichever thread drops the last reference
+    frees them. For a GUI-thread frame those are GUI objects (a local QTimer), and
+    freeing them off the GUI thread is a cross-thread Qt destruction
+    ("QObject::killTimer: Timers cannot be stopped from another thread"), after
+    which the main thread SIGSEGVs (2026-12-16: the GUI watchdog kept the frame of
+    one stall until the next). So every main-thread frame reference taken here goes
+    into a new list appended to `release`, and the GUI thread drops them with
+    ``release_frames(release)``; the summary holds no frame. ``sys._current_frames()``
+    also returns the other threads' frames: those references are dropped at once,
+    while their threads are still running them."""
+    held: list = []
+    try:
+        summary = _extract_main_stack(held)
+    except Exception as exc:          # noqa: BLE001 — a diagnostic aid: "?" is printed
+        held.append(exc)              # its traceback reaches the frames: GUI drops it
+        summary = None
+    release.append(held)              # by now `held` is our only path to them
+    return summary
+
+
+def _extract_main_stack(held: list):
+    main = threading.main_thread().ident
+    frames = sys._current_frames()
+    top = frames.pop(main, None) if main is not None else None
+    frames.clear()                    # other threads' frames, still running theirs
+    while top is not None:            # innermost first; `held` keeps every frame
+        held.append(top)              # before this thread lets go of it
+        top = top.f_back
+    if not held:
+        return None
+    return traceback.StackSummary.extract(
+        (f, f.f_lineno) for f in reversed(held))
+
+
+def release_frames(release: list) -> None:
+    """Drop, on the calling (GUI) thread, the main-thread frame references that
+    ``main_thread_stack`` handed over in `release`. Each handed-over list is
+    emptied, not just dropped: the reading thread may still hold that list."""
+    while release:
+        try:
+            held = release.pop()
+        except IndexError:            # emptied meanwhile
+            return
+        held.clear()
+
+
 _wd_thread = None       # kept alive: the GUI-stall watchdog checker
 
 
@@ -103,7 +155,10 @@ def install_gui_watchdog(threshold_ms: int = 500, beat_ms: int = 100):
     `threshold_ms`, logs the stall WITH the main thread's Python stack — i.e.
     it names the blocking call while it is still blocking. Logs the total
     duration when the GUI comes back. The audit's months-invisible per-tick
-    costs become log lines. Returns the heartbeat timer."""
+    costs become log lines. Returns the heartbeat timer.
+
+    The watchdog never drops a reference to a main-thread frame itself (see
+    ``main_thread_stack``): the heartbeat releases them on the GUI thread."""
     global _wd_thread
     if os.environ.get("FERRODAC_NO_DIAG"):
         return None
@@ -111,12 +166,18 @@ def install_gui_watchdog(threshold_ms: int = 500, beat_ms: int = 100):
 
     from qtpy.QtCore import QTimer
     cell = {"beat": _time.monotonic(), "stalled_since": None}
+    release: list = []      # main-thread frames the watchdog read, dropped on the GUI
+
+    def _beat() -> None:
+        cell["beat"] = _time.monotonic()
+        if release:
+            release_frames(release)
+
     timer = QTimer()
-    timer.timeout.connect(lambda: cell.__setitem__("beat", _time.monotonic()))
+    timer.timeout.connect(_beat)
     timer.start(max(20, int(beat_ms)))
 
     def _watch() -> None:
-        main = threading.main_thread()
         while True:
             _time.sleep(0.25)
             now = _time.monotonic()
@@ -124,8 +185,8 @@ def install_gui_watchdog(threshold_ms: int = 500, beat_ms: int = 100):
             if gap > threshold_ms / 1000.0:
                 if cell["stalled_since"] is None:
                     cell["stalled_since"] = cell["beat"]
-                    frame = sys._current_frames().get(main.ident)
-                    stack = "".join(traceback.format_stack(frame)) if frame else "?"
+                    summary = main_thread_stack(release)
+                    stack = "".join(summary.format()) if summary else "?"
                     _write(f"[watchdog] GUI thread stalled > {gap * 1000:.0f} ms — "
                            f"main-thread stack:\n"
                            + "".join("    " + ln for ln in stack.splitlines(True)))

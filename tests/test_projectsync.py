@@ -204,6 +204,47 @@ def test_requests_while_in_flight_run_once_more_afterwards(qapp, tmp_path, monke
     r.runner.complete_all()
 
 
+def test_the_sync_asked_for_again_ends_with_its_service(qapp, tmp_path, monkeypatch,
+                                                        git_isolated):
+    """The follow-up sync queued when an in-flight one ends belongs to its service:
+    once the service is deleted (its window closed) it asks for nothing. It used to
+    run anyway, on the deleted object, inside whatever processed events next: under
+    pytest-xdist that was a later test on the same worker, failing with 'Signal
+    source has been deleted'."""
+    from qtpy.QtCore import QCoreApplication, QEvent
+    r = _rig(qapp, tmp_path, monkeypatch)
+    assert r.svc.touch("p1", "activate")
+    assert r.svc.touch("p1", "activate")                  # asked for again in flight
+    r.runner.complete_all()                               # the follow-up is now queued
+    r.svc.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    for _ in range(5):
+        qapp.processEvents()                              # raised RuntimeError before
+    assert r.runner.pending() == []
+
+
+def test_the_syncs_waiting_for_a_slot_end_with_their_service(qapp, tmp_path,
+                                                             monkeypatch, git_isolated):
+    """The syncs waiting for a free slot are started on the next event-loop turn: that
+    call belongs to the service too. Deleted first (its window closed), nothing starts:
+    it used to start a git op on the deleted service and then raise 'Signal source has
+    been deleted' in whatever processed events next."""
+    from qtpy.QtCore import QCoreApplication, QEvent
+    r = _rig(qapp, tmp_path, monkeypatch)
+    for pid in ("q1", "q2", "q3"):
+        (tmp_path / pid).mkdir()
+        r.mgr.add(pid, tmp_path / pid, pid, remote=str(r.bare))
+        assert r.svc.touch(pid, "records")
+    assert r.svc._waiting == ["q3"]                       # both slots taken
+    r.runner.complete_all()                               # q1 + q2 done: q3 is queued
+    calls = len(r.runner.calls)
+    r.svc.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    for _ in range(5):
+        qapp.processEvents()                              # raised RuntimeError before
+    assert len(r.runner.calls) == calls                   # no git op on a deleted service
+
+
 def test_nothing_happens_without_a_remote_or_a_link(qapp, tmp_path, monkeypatch,
                                                     git_isolated):
     r = _rig(qapp, tmp_path, monkeypatch, connected=False)
@@ -716,3 +757,32 @@ def test_the_first_sync_backup_keeps_the_stores_free_space_floor(
         "Not synced: the backup before this version's first sync failed: not enough "
         "free space"), r.svc.last_error("p1")
     assert _bundles(backup_dir) == []
+
+
+def test_the_automatic_sync_merges_the_channel_colours_key_by_key(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """Both benches add channel colours (here: the file appears on both sides): git
+    conflicts on the file and keeps ours, which would drop the colleague's colours
+    on every bench. The automatic sync merges it key by key, publishes the result at
+    once, and its status line says that the channel colours changed."""
+    import json
+
+    from ferrodac.core import channelcolors as cc
+    from ferrodac.ui.projectsync import sync_project
+    r = _rig(qapp, tmp_path, monkeypatch)
+    r.ProjectRepo.clone(str(r.bare), str(r.other), allow_local=True)
+    ro = r.ProjectRepo(str(r.other))
+    assert cc.write(str(r.other), {"dev/a": "#4fc3f7", "dev/b": "#ff8a65"}).wrote
+    assert sync_project(ro).ok
+    assert cc.write(str(r.folder), {"dev/c": "#81c784"}, keep_existing=True).wrote
+    assert r.svc.touch("p1", "activate")
+    r.runner.complete_all()
+    want = {"dev/a": "#4fc3f7", "dev/b": "#ff8a65", "dev/c": "#81c784"}
+    origin = subprocess.run(["git", "-C", str(r.bare), "show", "main:source_colors.json"],
+                            capture_output=True, text=True, check=True).stdout
+    assert json.loads(origin)["colors"] == want
+    assert cc.read(str(r.folder)).colors == want and not r.repo.is_dirty()
+    assert r.synced == [("p1", ["source_colors.json"])]
+    assert r.statuses[-1] == (
+        "Project One: synced with the hub (1 file arrived, channel colours updated, "
+        "changes published) — merged the channel colours key by key.")

@@ -63,9 +63,11 @@ The hub credential is fetched on that worker and never stored.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import os
+import re
 import time
 from dataclasses import dataclass
 
@@ -73,11 +75,148 @@ from qtpy.QtCore import QObject, QTimer
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
 from qtpy.QtWidgets import QLabel
 
+from ..core import channelcolors
+from ..core.channelcolors import FILE_NAME as COLOURS_FILE
 from ..core.gitbin import GIT_MISSING
-from ..core.projectgit import SyncResult
+from ..core.proc import run_hidden
+from ..core.projectgit import SyncResult, keep_ours
 from ..core.reserved import is_reserved_project_id, lab_refusal
 
 log = logging.getLogger("ferrodac.projectsync")
+
+
+def _rel(relpath: str) -> str:
+    rel = relpath.replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel
+
+
+def sync_keep_ours(relpath: str) -> bool:
+    """The automatic sync's conflict policy: ``projectgit.keep_ours`` plus the
+    channel colours (``source_colors.json``, core.channelcolors): two benches that
+    gave channels colours at the same time must not block the sync. Git keeps this
+    bench's whole file then; ``sync_project`` puts the other side's colours back
+    key by key. In a folder's first sync origin's copy wins and this bench's is
+    saved beside it (``ProjectRepo.sync``). It lives here and not in projectgit,
+    which the hub imports and which stays as it was."""
+    return keep_ours(relpath) or _rel(relpath) == COLOURS_FILE
+
+
+class ColourConflicts:
+    """``sync_keep_ours`` as a sync's conflict policy, noting each conflict on the
+    channel colours file it resolves: the three sides git holds at that moment
+    (the common ancestor's entries, ours, theirs). Keeping ours keeps this bench's
+    WHOLE file, which would drop the colours a colleague gave (a colour chosen by
+    hand put back by another bench's automatic one); ``merged`` says what the file
+    must hold instead. A folder's first sync (no history shared with origin) is not
+    noted: there origin's copy is taken and ours saved beside it, as for every
+    file. Never raises (it runs inside the merge: an exception there would leave
+    the folder mid-merge)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self.seen: list = []                # (base, ours, theirs) entries, merge order
+
+    def __call__(self, relpath: str) -> bool:
+        if _rel(relpath) == COLOURS_FILE:
+            try:
+                sides = self._sides(relpath)
+            except Exception as exc:        # noqa: BLE001 — keep-ours then, as before
+                log.warning("could not read the sides of the channel colours "
+                            "conflict in %s: %s", self.path, exc)
+                sides = None
+            if sides is not None:
+                self.seen.append(sides)
+        return sync_keep_ours(relpath)
+
+    def _git(self, *args):
+        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+        return run_hidden(["git", "-C", self.path, *args], capture_output=True,
+                          env=env, timeout=30)
+
+    def _sides(self, rel: str):
+        if self._git("merge-base", "HEAD", "MERGE_HEAD").returncode != 0:
+            return None                     # a first sync (or unsure): left to git
+        sides = []
+        for stage in (1, 2, 3):
+            r = self._git("cat-file", "blob", f":{stage}:{rel}")
+            if r.returncode != 0:
+                if stage == 1:              # both sides added the file
+                    sides.append({})
+                    continue
+                return None                 # a side removed it: keep ours
+            entries = channelcolors.entries_of(r.stdout)
+            if entries is None:             # a side this version cannot read
+                return None
+            sides.append(entries)
+        return tuple(sides)
+
+    def merged(self, current: dict) -> dict:
+        """The entries the file must hold, given ``current`` (what it holds after
+        the sync): each noted conflict merged key by key (``channelcolors.merge3``),
+        a later one on top of the earlier one's result, and what the merges after
+        it changed (``current`` against the copy git kept) on top of that."""
+        result = None
+        for base, ours, theirs in self.seen:
+            result = channelcolors.merge3(base, ours if result is None else result,
+                                          theirs)
+        return channelcolors.merge3(self.seen[-1][1], current, result or {})
+
+
+def _colours_note(message: str) -> str:
+    """A sync's ``Merged (…).`` message once the colours were merged key by key:
+    the file leaves the "kept this copy of" list, the merge is said instead."""
+    m = re.fullmatch(r"Merged \((.*)\)\.", message, re.S)
+    if not m:
+        return message
+    parts = []
+    for part in m.group(1).split("; "):
+        if part.startswith("kept this copy of "):
+            files = [f for f in part[len("kept this copy of "):].split(", ")
+                     if _rel(f) != COLOURS_FILE]
+            if files:
+                parts.append("kept this copy of " + ", ".join(files))
+        else:
+            parts.append(part)
+    said = "merged the channel colours key by key"
+    if said not in parts:
+        parts.append(said)
+    return f"Merged ({'; '.join(parts)})."
+
+
+def sync_project(repo, cred=None, **kw) -> SyncResult:
+    """``repo.sync(cred, **kw)`` as the automatic sync runs it: ``sync_keep_ours``
+    as the conflict policy, and where a conflict on the channel colours kept this
+    bench's whole file, the colleague's colours put back key by key
+    (``ColourConflicts``): the merged file is written and a second sync publishes
+    it at once (at most twice, if origin keeps moving; then the next sync). Never
+    raises, like ``repo.sync``."""
+    noted = ColourConflicts(repo.path)
+    res = repo.sync(cred, keep_ours=noted, **kw)
+    for _ in range(2):
+        if not (noted.seen and getattr(res, "ok", False)):
+            break
+        cur = channelcolors.read(repo.path)
+        done = (channelcolors.replace_entries(repo.path, noted.merged(cur.entries))
+                if cur.writable else None)
+        if done is None or not done.wrote:
+            break
+        pulled = list(dict.fromkeys([*res.pulled, COLOURS_FILE]))
+        noted = ColourConflicts(repo.path)
+        again = repo.sync(cred, keep_ours=noted, **kw)
+        pushed = res.pushed or (again.ok and again.pushed)
+        msg = _colours_note(res.message.removesuffix(" Pushed."))
+        res = dataclasses.replace(
+            res, message=msg + (" Pushed." if pushed else ""), pushed=pushed,
+            pulled=list(dict.fromkeys([*pulled, *again.pulled])),
+            backup=res.backup or again.backup)
+        if not again.ok:                    # the merged file waits for the next sync
+            log.warning("project %s: the merged channel colours were not published "
+                        "yet: %s", repo.path, again.message)
+            break
+    return res
+
 
 NO_CREDENTIAL = ("Not synced: the hub did not hand out the git credential for this "
                  "project's repo, so nothing was sent without it")
@@ -212,6 +351,11 @@ class ProjectSyncService(QObject):
     def in_flight(self, pid: str) -> bool:
         """A sync of ``pid`` is running or waiting for a free slot."""
         return pid in self._inflight or pid in self._waiting
+
+    def synced_this_session(self, pid: str) -> bool:
+        """A sync of ``pid`` succeeded since the app started: the folder holds what
+        its colleagues had published by then (the channel colours wait for it)."""
+        return pid in self._ok_at
 
     def running(self, pid: str) -> bool:
         """A sync of ``pid`` is running on its git worker now (not one waiting for
@@ -432,9 +576,9 @@ class ProjectSyncService(QObject):
             cred = hub.git_credential(pid) if hub is not None else None
             if not cred and needs_hub_credential(url, pid):
                 return SyncResult(False, NO_CREDENTIAL)
-            return repo.sync(hub_credential_for(url, pid, cred), author=author,
-                             backup_dir=backup_dir, backup_name=pid,
-                             backup_keep_free=keep_free)
+            return sync_project(repo, hub_credential_for(url, pid, cred),
+                                author=author, backup_dir=backup_dir,
+                                backup_name=pid, backup_keep_free=keep_free)
 
         self._ops.run(p.path, work, title="Syncing project with the hub",
                       why="Publishing this project's files and fetching the others' "
@@ -472,7 +616,9 @@ class ProjectSyncService(QObject):
             self._asset_until[pid] = time.monotonic() + self.ASSET_IDLE_COOLDOWN_S
         if pid in self._again:
             self._again.discard(pid)
-            QTimer.singleShot(0, lambda pid=pid: self.sync(pid, "again"))
+            # bound to this service: a follow-up left queued when it is deleted
+            # (its window closed) is dropped, not run on the deleted object
+            QTimer.singleShot(0, self, lambda pid=pid: self.sync(pid, "again"))
         self._next_later()
         self.changed.emit(pid)
 
@@ -495,9 +641,10 @@ class ProjectSyncService(QObject):
 
     def _next_later(self) -> None:
         """A slot came free: start the syncs waiting for one (next event-loop turn,
-        after a follow-up sync of the project that just finished)."""
+        after a follow-up sync of the project that just finished). Bound to this
+        service like that follow-up: deleted first, nothing starts."""
         if self._waiting:
-            QTimer.singleShot(0, self._start_waiting)
+            QTimer.singleShot(0, self, self._start_waiting)
 
     def _start_waiting(self) -> None:
         while self._waiting and len(self._inflight) < self.MAX_PARALLEL:
@@ -514,6 +661,8 @@ class ProjectSyncService(QObject):
         if pulled:
             n = len(pulled)
             parts.append(f"{n} file{'s' if n != 1 else ''} arrived")
+            if COLOURS_FILE in pulled:            # the charts may change colour
+                parts.append("channel colours updated")
         if pushed:
             parts.append("changes published")
         text = f"{name}: synced with the hub ({', '.join(parts)})"

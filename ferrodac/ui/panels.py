@@ -57,6 +57,7 @@ from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
 from ._common import FLAG_COLOR, clock_text, color_for, fmt, recording_entry
+from .logticks import Steps, log_tick_texts, log_ticks
 from .taglabels import (
     cluster_labels,
     cluster_suffix,
@@ -737,6 +738,13 @@ class _TagMenuEntry:
             cb(self.time(), self.visible())
 
 
+def _repaint_legend(legend) -> None:
+    """Repaint a pyqtgraph legend's samples: they draw their curve's pen when
+    painted, so a recoloured curve shows in the legend at once."""
+    for sample, _label in getattr(legend, "items", None) or ():
+        sample.update()
+
+
 class Panel(Widget):
     """Base class for a BUILT-IN display panel = the public `Widget` contract plus
     any ferroDAC-internal conveniences. Built-ins subclass this; third-party widget
@@ -755,6 +763,10 @@ class Panel(Widget):
     def flush_pending_draws(self) -> None:
         """Draw now whatever a throttle timer is still holding back, so an image
         export renders the data the panel already has. Default: nothing held."""
+
+    def recolor_source(self, key) -> None:
+        """Channel ``key`` has a new colour (``color_for``): redraw it in place.
+        Default: nothing drawn in a channel's colour."""
 
     def _on_tag_lock(self, _locked: bool = True) -> None:
         """The tag lock was switched: a panel that draws tags re-syncs them, which
@@ -943,6 +955,64 @@ def _unit_label(unit: str):
     return f"[{u}]" if u.casefold() not in _ARBITRARY else None
 
 
+class _LogAxis(pg.AxisItem):
+    """The value (Y) axis of a plot that can go logarithmic: charts, spectra and the
+    spectrum over a waterfall. In LOG mode it labels at least two ticks at every
+    zoom level (logticks.log_ticks): pyqtgraph's own log axis labels only decades
+    and the 1..9 multiples, so a view zoomed in between two multiples (2.1e-7 to
+    2.9e-7 mbar) showed no value at all (2026-12-16 report). An axis of fixed
+    width (the spectrum over a waterfall, aligned with the waterfall's time axis)
+    gets the finest labels that still fit it: pyqtgraph silently drops a label
+    wider than its axis; when not even two labels fit (a deep zoom, a large font)
+    it tells ``on_width_needed`` the width they need. Display only: the view range,
+    the autorange and the data are untouched (DESIGN §22). LINEAR mode is
+    pyqtgraph's own, unchanged."""
+
+    #: Called on every log tick pass of an axis of fixed width with the width (px)
+    #: its labels need, so the owner can widen the axis (and its neighbours).
+    on_width_needed: Callable[[float], None] | None = None
+
+    def logTickValues(self, minVal, maxVal, size, stdTicks):  # noqa: N802 — pyqtgraph override
+        # pyqtgraph's own instance attributes (the Qt stubs see the methods they shadow)
+        style: dict = self.__dict__["style"]
+        metrics = QFontMetricsF(style.get("tickFont") or QFont())
+        # a label's height as pyqtgraph measures it for crowding (0.8 × the line)
+        text_px = 0.8 * metrics.height()
+        if self.fixedWidth is None or self.orientation not in ("left", "right"):
+            return log_ticks(minVal, maxVal, size, text_px)
+        # the room pyqtgraph's own auto width would give the labels (+2: its
+        # text rectangles are a little wider than the advance)
+        room = (self.fixedWidth - max(0, style["tickLength"])
+                - style["tickTextOffset"][0] - 2)
+        label = self.label                 # the axis title, drawn in the same width
+        if label is not None and label.isVisible():
+            room -= 0.8 * label.boundingRect().height()
+        shift = _si_shift(self.autoSIPrefixScale * self.__dict__["scale"])
+
+        def widest(values: list[float], steps: Steps) -> float:
+            texts = log_tick_texts(values, steps, shift)
+            return max((metrics.horizontalAdvance(t) for t in texts), default=0.0)
+
+        levels = log_ticks(minVal, maxVal, size, text_px,
+                           lambda values, steps: widest(values, steps) <= room)
+        if levels and self.on_width_needed is not None:
+            steps, values = levels[0]
+            self.on_width_needed(self.fixedWidth - room + widest(values, steps or ()))
+        return levels
+
+    def logTickStrings(self, values, scale, spacing):  # noqa: N802 — pyqtgraph override
+        if spacing is None:              # a minor level: ticks and grid lines, no text
+            return []                    # (pyqtgraph skips a level with no strings)
+        if not isinstance(spacing, tuple):           # not a level of logTickValues
+            return super().logTickStrings(values, scale, spacing)
+        return log_tick_texts(values, spacing, _si_shift(scale))   # per-tick steps
+
+
+def _si_shift(scale) -> float:
+    """log10 of an axis's SI-prefix scale (1e9 → 9): what it adds to a log tick."""
+    return math.log10(scale) if scale and scale > 0 else 0.0
+
+
 class _TimeViewBox(pg.ViewBox):
     """A time chart's view box: over the PLOT the mouse wheel zooms time (X) only and
     a left/middle drag pans time only, so Y keeps autoranging and every curve stays
@@ -975,7 +1045,8 @@ class ChartPanel(Panel):
         lay.setContentsMargins(0, 0, 0, 0)
         self.plot = pg.PlotWidget(
             viewBox=_TimeViewBox(),            # the wheel and a drag move time only
-            axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})  # absolute time
+            axisItems={"bottom": pg.DateAxisItem(orientation="bottom"),  # absolute time
+                       "left": _LogAxis(orientation="left")})  # labelled at any zoom
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
         # left too: auto-SI re-labels per autorange tick and can feed the axis-resize →
@@ -1714,6 +1785,21 @@ class ChartPanel(Panel):
             for key in list(self._curves):
                 self._ensure_band(key)
                 self._update_band(key)
+
+    def recolor_source(self, key) -> None:
+        """The curve (and its σ band) in the channel's new colour, in place: the
+        data, the legend entry and its position stay."""
+        curve = self._curves.get(key)
+        if curve is None:
+            return
+        color = color_for(key)
+        curve.setPen(pg.mkPen(color, width=1))
+        band = self._bands.get(key)
+        if band is not None:
+            c = pg.mkColor(color)
+            c.setAlpha(45)
+            band[2].setBrush(pg.mkBrush(c))
+        _repaint_legend(self._legend)
 
     def add_source(self, key, source) -> bool:
         """Route a source onto the chart's single Y axis. Returns True if adopted (or
@@ -2561,18 +2647,14 @@ class _Readout(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
         lay.setSpacing(2)
-        name = QLabel(getattr(source, 'label', source.name))
-        name.setStyleSheet(f"color:{color}; font-weight:700;")
-        lay.addWidget(name)
+        self._name = QLabel(getattr(source, 'label', source.name))
+        lay.addWidget(self._name)
         self.lcd = QLCDNumber()
         self.lcd.setDigitCount(9)
         self.lcd.setSegmentStyle(QLCDNumber.Flat)
         self.lcd.setMinimumHeight(48)
         self.lcd.display("----")
-        from qtpy.QtGui import QColor
-        pal = self.lcd.palette()
-        pal.setColor(QPalette.WindowText, QColor(color))
-        self.lcd.setPalette(pal)
+        self.set_color(color)
         # the LCD, or the condition's word in its place (set_value)
         self.flag = _FlagFace(like=self.lcd)
         self._face = QStackedWidget()
@@ -2582,6 +2664,13 @@ class _Readout(QFrame):
         u = QLabel(self.unit)
         u.setStyleSheet("color:#7f8a99; font-size:10px;")
         lay.addWidget(u)
+
+    def set_color(self, color: str) -> None:
+        """The channel's colour: its name and the LCD digits."""
+        self._name.setStyleSheet(f"color:{color}; font-weight:700;")
+        pal = self.lcd.palette()
+        pal.setColor(QPalette.ColorRole.WindowText, QColor(color))
+        self.lcd.setPalette(pal)
 
     def set_value(self, value, status):
         """Show one reading: its number; the instrument's condition when it names
@@ -2622,6 +2711,11 @@ class NumericPanel(Panel):
         self._readouts[key] = ro
         self._outer.insertWidget(self._outer.count() - 1, ro)
         self._placeholder.setVisible(False)
+
+    def recolor_source(self, key):
+        ro = self._readouts.get(key)
+        if ro is not None:
+            ro.set_color(color_for(key))
 
     def remove_source(self, key):
         self._last_t.pop(key, None)
@@ -2675,7 +2769,7 @@ class SpectrumPanel(Panel):
         super().__init__(parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.plot = pg.PlotWidget()
+        self.plot = pg.PlotWidget(axisItems={"left": _LogAxis(orientation="left")})
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.setLabel("bottom", "x")
         self.plot.setLabel("left", "Intensity")
@@ -2685,7 +2779,7 @@ class SpectrumPanel(Panel):
         # so we don't do manual log math) to the data visible within that X.
         self.plot.enableAutoRange(x=False, y=True)
         self.plot.getViewBox().setAutoVisible(y=True)
-        self.plot.addLegend(offset=(-10, 10))
+        self._legend = self.plot.addLegend(offset=(-10, 10))
         self.plot.getPlotItem().setClipToView(True)
         lay.addWidget(self.plot)
         self._curves: dict = {}            # current run (bright)
@@ -2727,6 +2821,12 @@ class SpectrumPanel(Panel):
         self._curves[key] = self.plot.plot(
             [], [], pen=pg.mkPen(color_for(key), width=1.5),
             name=getattr(source, 'label', source.name))
+
+    def recolor_source(self, key):
+        curve = self._curves.get(key)
+        if curve is not None:
+            curve.setPen(pg.mkPen(color_for(key), width=1.5))
+            _repaint_legend(self._legend)
 
     def remove_source(self, key):
         for store in (self._curves, self._prev_curves):
@@ -3175,11 +3275,15 @@ class SpectrumWaterfallPanel(Panel):
         self._logy = True
 
         # -- spectrum (top) --------------------------------------------------
-        self.p_spec = self.glw.addPlot(row=0, col=0)
+        self.p_spec = self.glw.addPlot(
+            row=0, col=0, axisItems={"left": _LogAxis(orientation="left")})
         self.p_spec.showGrid(x=True, y=True, alpha=0.25)
         self.p_spec.setLabel("left", "Intensity")
         self.p_spec.setLogMode(x=False, y=self._logy)
         self.p_spec.getAxis("left").setWidth(self._AXIS_W)
+        self.p_spec.getAxis("left").on_width_needed = self._axis_width_needed
+        self._axis_w = self._AXIS_W         # both left axes' width now
+        self._axis_w_due: int | None = None  # a width to apply after this paint
         self.p_spec.getAxis("bottom").setStyle(showValues=False)   # m/z shown below
         self.p_spec.getAxis("bottom").enableAutoSIPrefix(False)
         self.p_spec.enableAutoRange(x=False, y=True)
@@ -3245,11 +3349,34 @@ class SpectrumWaterfallPanel(Panel):
              {"min": 64, "max": 2000}),
         ]
 
+    def _axis_width_needed(self, need: float) -> None:
+        """The spectrum's log labels need ``need`` px of axis: both left axes take
+        that width (the two ViewBoxes stay aligned in x), never under _AXIS_W, and
+        narrow again only by more than 10 px (pyqtgraph's own hysteresis), so a
+        deep zoom or a large font never leaves the spectrum without Y labels.
+        Applied after the paint that asks: the layout must not change inside it."""
+        want = max(self._AXIS_W, math.ceil(need))
+        if want > self._axis_w or want < self._axis_w - 10:
+            if self._axis_w_due is None:
+                QTimer.singleShot(0, self, self._apply_axis_width)
+            self._axis_w_due = want
+
+    def _apply_axis_width(self) -> None:
+        want, self._axis_w_due = self._axis_w_due, None
+        if want is None or want == self._axis_w:
+            return
+        self._axis_w = want
+        self.p_spec.getAxis("left").setWidth(want)
+        self.p_wf.getAxis("left").setWidth(want)
+
     def apply_config(self, values):
         super().apply_config(values)
         if "logy" in values:
             self._logy = bool(values["logy"])
             self.p_spec.setLogMode(x=False, y=self._logy)
+            if not self._logy:                 # linear labels are pyqtgraph's own
+                self._axis_w_due = self._AXIS_W
+                self._apply_axis_width()
         if "hold" in values:
             self._hold = bool(values["hold"])
         if values.get("rows"):
@@ -3289,6 +3416,12 @@ class SpectrumWaterfallPanel(Panel):
             [], [], pen=pg.mkPen(color_for(key), width=1.5),
             name=getattr(source, 'label', source.name))
         self._scans = []
+
+    def recolor_source(self, key):
+        curve = self._curves.get(key)
+        if curve is not None:
+            curve.setPen(pg.mkPen(color_for(key), width=1.5))
+            _repaint_legend(getattr(self.p_spec, "legend", None))
 
     def remove_source(self, key):
         if key != self._src_key:

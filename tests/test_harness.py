@@ -4,7 +4,7 @@
   Qt-free gates (-m "not ui", incl. the Windows job) never build a QApplication.
 - tempfile's default directory points under pytest's basetemp, so ad-hoc
   mkdtemp() dirs are pruned with it instead of piling up in the system temp dir;
-  the import-time XDG config dir is removed at unconfigure.
+  the import-time XDG config dir and session tmp dir are removed at unconfigure.
 - FERRODAC_STRICT_SKIPS=1 fails the session when a locked dependency could not be
   imported (pytest.importorskip), so a broken install is not a run of silent skips.
 
@@ -118,7 +118,7 @@ _PROBE = textwrap.dedent('''
 
     def test_locked_dep_missing():
         with open(os.environ["PROBE_OUT"], "w") as f:
-            f.write(os.environ["XDG_CONFIG_HOME"])
+            f.write(os.environ["XDG_CONFIG_HOME"] + "\\n" + os.environ["HOME"])
         pytest.importorskip("ferrodac_probe_missing_dep")
 
 
@@ -141,24 +141,40 @@ _PROBE_MODULE_SKIP = textwrap.dedent('''
 ''')
 
 
-def _run_probe(tmp_path, strict):
-    """Run pytest in a subprocess over two probe files, with the root conftest
-    loaded as a plugin (-p conftest)."""
-    (tmp_path / "probe").mkdir()
-    (tmp_path / "probe" / "test_probe.py").write_text(_PROBE)
-    (tmp_path / "probe" / "test_probe_module.py").write_text(_PROBE_MODULE_SKIP)
-    out = tmp_path / "xdg.txt"
+def _run_pytest(tmp_path, files, *args, strict=False):
+    """Run pytest in a subprocess over probe files ({name: source}) in a fresh dir,
+    with the root conftest loaded as a plugin (-p conftest); extra pytest args
+    first. The repo root leads PYTHONPATH (whatever was there stays after it)."""
+    probe = tmp_path / "probe"
+    probe.mkdir()
+    for name, source in files.items():
+        (probe / name).write_text(source)
     env = {k: v for k, v in os.environ.items()
            if k not in ("FERRODAC_STRICT_SKIPS", "PYTEST_ADDOPTS")}
-    env.update(PYTHONPATH=str(ROOT), PROBE_OUT=str(out))
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(ROOT), os.environ.get("PYTHONPATH", "")) if p)
+    env["PROBE_OUT"] = str(tmp_path / "xdg.txt")          # what a probe test records
     if strict:
         env["FERRODAC_STRICT_SKIPS"] = "1"
-    proc = subprocess.run(
+    return subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "conftest", "-p", "no:cacheprovider",
-         "-W", "ignore::pytest.PytestUnknownMarkWarning", "-m", "not ui", "-rs",
-         f"--basetemp={tmp_path / 'bt'}", str(tmp_path / "probe")],
+         "-W", "ignore::pytest.PytestUnknownMarkWarning", *args,
+         f"--basetemp={tmp_path / 'bt'}", str(probe)],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
-    return proc, (out.read_text() if out.exists() else "")
+
+
+def _run_probe(tmp_path, strict, *args):
+    """The strict-skip probe (two files) under -m "not ui"; returns the process and
+    the two dirs the conftest made at import in the process that ran the probe test:
+    its XDG config dir and its session tmp dir (HOME's parent). Both are gone once
+    that process has ended, or every run (and under -n every worker) leaves them
+    behind in the system temp dir."""
+    proc = _run_pytest(tmp_path, {"test_probe.py": _PROBE,
+                                  "test_probe_module.py": _PROBE_MODULE_SKIP},
+                       "-m", "not ui", "-rs", *args, strict=strict)
+    out = tmp_path / "xdg.txt"
+    xdg, _, home = (out.read_text() if out.exists() else "").partition("\n")
+    return proc, xdg, (os.path.dirname(home) if home else "")
 
 
 def _strict_section(log):
@@ -175,7 +191,7 @@ def _strict_section(log):
 
 
 def test_strict_skips_fail_the_session_on_a_locked_import(tmp_path):
-    proc, xdg = _run_probe(tmp_path, strict=True)
+    proc, xdg, session = _run_probe(tmp_path, strict=True)
     log = proc.stdout + proc.stderr
     assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
     assert "1 deselected" in log, log                     # the qapp test, ui-marked
@@ -184,15 +200,152 @@ def test_strict_skips_fail_the_session_on_a_locked_import(tmp_path):
     assert "ferrodac_probe_missing_module_level" in summary, log
     assert "xarray" not in summary and "POSIX only" not in summary, log
     assert xdg and not os.path.exists(xdg), log           # XDG dir removed at exit
+    assert session and not os.path.exists(session), log   # and the session tmp dir
+
+
+def test_strict_skips_fail_a_parallel_session_too(tmp_path):
+    """CI runs every suite under pytest-xdist: the skips happen in the workers and
+    reach the controller as reports, which must still fail the session."""
+    pytest.importorskip("xdist")
+    proc, xdg, session = _run_probe(tmp_path, True, "-n", "2")
+    log = proc.stdout + proc.stderr
+    assert "2 workers" in log, log
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
+    summary = _strict_section(log)
+    assert "ferrodac_probe_missing_dep" in summary, log
+    assert "ferrodac_probe_missing_module_level" in summary, log
+    assert "xarray" not in summary and "POSIX only" not in summary, log
+    assert xdg and not os.path.exists(xdg), log           # the worker's, removed
+    assert session and not os.path.exists(session), log
 
 
 def test_without_strict_skips_import_skips_stay_skips(tmp_path):
-    proc, xdg = _run_probe(tmp_path, strict=False)
+    proc, xdg, session = _run_probe(tmp_path, strict=False)
     log = proc.stdout + proc.stderr
     assert proc.returncode == pytest.ExitCode.OK, log
     assert _strict_section(log) == "", log
     assert "1 deselected" in log, log
     assert xdg and not os.path.exists(xdg), log
+    assert session and not os.path.exists(session), log
+
+
+# -- parallel runs: -n schedules with worksteal unless --dist says otherwise -------
+# a plugin (-p), so it runs in the controller: the workers' own config always says
+# dist "no" (xdist resets it there)
+_PROBE_DIST_PLUGIN = textwrap.dedent('''
+    import os
+
+
+    def pytest_configure(config):
+        if not hasattr(config, "workerinput"):
+            with open(os.environ["PROBE_OUT"], "w") as f:
+                f.write(config.getoption("dist"))
+''')
+
+
+@pytest.mark.parametrize("args, want", [(("-n", "2"), "worksteal"),
+                                        (("-n", "2", "--dist", "load"), "load"),
+                                        ((), "no")])
+def test_a_parallel_run_schedules_with_worksteal(tmp_path, args, want):
+    """`-n` alone schedules with worksteal (conftest.pytest_cmdline_main): xdist's
+    `load` left the doc tests' two minutes on one worker. An explicit --dist wins,
+    and a run without -n stays serial."""
+    pytest.importorskip("xdist")
+    (tmp_path / "probe_dist_plugin.py").write_text(_PROBE_DIST_PLUGIN)
+    proc = _run_pytest(tmp_path, {"test_probe_dist.py": "def test_nothing():\n    pass\n"},
+                       "-p", "probe_dist_plugin", *args)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.OK, log
+    assert (tmp_path / "xdg.txt").read_text() == want, log
+
+
+def test_a_parallel_run_logs_no_benchmark_warning_per_worker(tmp_path):
+    """pytest-benchmark switches itself off under xdist and says so once in the
+    controller and once in every worker: N+1 copies of one warning at the top of
+    every parallel log (5 in CI, 15 with -n auto here). The repo's pytest config
+    (filterwarnings in pyproject.toml) drops that one message; no test benchmarks."""
+    pytest.importorskip("xdist")
+    pytest.importorskip("pytest_benchmark")
+    env = {k: v for k, v in os.environ.items()
+           if k != "PYTEST_ADDOPTS" and not k.startswith("PYTEST_XDIST_")}
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-n", "2",
+         f"--basetemp={tmp_path / 'bt'}",
+         "tests/test_harness.py::test_mkdtemp_is_routed_under_basetemp"],
+        cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.OK, log
+    assert "2 workers" in log, log
+    assert "Benchmarks are automatically disabled" not in log, log
+
+
+def test_no_test_counts_on_an_xdist_group():
+    """`-n` schedules with worksteal (conftest.pytest_cmdline_main), which ignores
+    `@pytest.mark.xdist_group`: such a mark would look like it keeps tests together
+    (or off other workers) and do nothing."""
+    mark = "xdist" + "_group"                    # this file names it, too
+    users = sorted(str(f.relative_to(ROOT))
+                   for d in (ROOT / "tests", ROOT / "server" / "tests") if d.is_dir()
+                   for f in d.rglob("*.py")
+                   if f.name != Path(__file__).name
+                   and mark in f.read_text(encoding="utf-8", errors="replace"))
+    assert not users, (
+        f"{users} use {mark}, which `pytest -n` (worksteal) ignores: give the tests "
+        "their own marker and run them in a second, serial pass, or switch the "
+        "scheduling to --dist loadgroup on purpose (and change this test)")
+
+
+# -- garbage collection is process-wide: a test leaves it as it found it ----------
+_PROBE_GC = textwrap.dedent('''
+    import gc
+
+
+    def test_switches_collection_off():
+        gc.disable()
+
+
+    def test_runs_next():
+        assert gc.isenabled()
+''')
+
+
+def test_a_test_that_changes_garbage_collection_errors_and_it_is_put_back(tmp_path):
+    """conftest._gc_state_unchanged: a test that leaves automatic garbage collection
+    switched differently errors at its own teardown (not a later test crashing on
+    it), and the next test starts with the state put back."""
+    proc = _run_pytest(tmp_path, {"test_probe_gc.py": _PROBE_GC}, "-rE")
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
+    assert "2 passed, 1 error" in log, log
+    assert "ERROR at teardown of test_switches_collection_off" in log, log
+    assert "automatic garbage collection was switched off" in log, log
+
+
+_PROBE_GUI_GC = textwrap.dedent('''
+    from ferrodac import diagnostics
+
+
+    def test_stops_the_collector(qapp):
+        diagnostics._gc_timer.stop()
+
+
+    def test_runs_next(qapp):
+        assert diagnostics._gc_timer is not None and diagnostics._gc_timer.isActive()
+''')
+
+
+@pytest.mark.ui
+def test_a_test_that_stops_the_gui_thread_collector_errors_and_it_is_restarted(tmp_path):
+    """conftest._check_gui_thread_gc: with automatic collection off (the qapp
+    fixture), a test that stops the GUI-thread collector errors at its own
+    teardown, and the collector runs again for the next test. Left stopped, the rest
+    of that worker would collect nothing at all, and nothing would say so."""
+    proc = _run_pytest(tmp_path, {"test_probe_gui_gc.py": _PROBE_GUI_GC}, "-rE")
+    log = proc.stdout + proc.stderr
+    assert proc.returncode == pytest.ExitCode.TESTS_FAILED, log
+    assert "2 passed, 1 error" in log, log
+    assert "ERROR at teardown of test_stops_the_collector" in log, log
+    assert "stopped the session's GUI-thread collector timer" in log, log
 
 
 # -- isolation of settings and home (STQ-16) -------------------------------------

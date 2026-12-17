@@ -174,12 +174,20 @@ the reason instead: *Underrange*, *Overrange*, *Sensor off*, *Sensor error*,
 *No sensor* or *Ident error*. A chart shows a gap either way, and nothing is
 recorded for that moment.
 
-**Naming channels.** A device names its channels the way its driver does
-(*Pirani*, *ch1*). To show your own name, click the **⚙** on the channel's card in
-**Sources** and type it. The name belongs to the project (everyone on the project
-sees it) and is used on charts, in the Timeline and in exports; the device keeps
-its own name, and recorded data and tags stay with the channel. The **⚙** on the
-device's header opens the device's configuration and controls.
+**Naming and colouring channels.** A device names its channels the way its
+driver does (*Pirani*, *ch1*). To show your own name, click the **⚙** on the
+channel's card in **Sources** and type it. The same dialog sets the channel's
+**Colour**: pick one of the ten colours, or *Other colour…*. The name and the
+colour belong to the project (everyone on the project sees them). The name is
+used on charts, readouts, in the Timeline and in exports, the colour on charts,
+readouts, the Sources cards and in the Timeline; the device keeps its own name,
+and recorded data and tags stay with the channel. A channel keeps the colour it
+had when a chart or readout of the project first showed it, so it looks the same
+after a restart and on every computer of the project. In a project folder you keep
+in step with git yourself (a clone with its own remote), ferroDAC does not fix
+colours on its own: choose the colour in **⚙** to share it, even if it is the
+one the channel shows. The **⚙** on the device's header opens the device's
+configuration and controls.
 
 ## 4. Create a project
 
@@ -250,6 +258,15 @@ the mouse wheel over the names). Over the bars the wheel zooms time. Drag
 the divider above the ribbon to show more rows at once; the ribbon can't be
 dragged shut. A long name is shortened in the column, the device part first;
 hover a name to read it in full.
+
+The Timeline opens at the size and place you last closed it at (maximised if
+it was), with the dividers where you last dragged them, also after a restart.
+This is kept on this computer only and does not change what your colleagues
+see. Until you drag a divider, the ribbon opens tall enough for the project's
+channels. If the screen is now smaller, the window is fitted onto it. The
+dividers are kept separately for the Timeline with and without the camera
+preview: when a camera's video appears or goes while the Timeline is open, they
+move to where you last had them for that view.
 
 **Many channels?** Type in the search box above the Timeline's channel list
 (**Find: name, device, ID**). The list and the ribbon then show only the

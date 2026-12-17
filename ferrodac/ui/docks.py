@@ -61,8 +61,9 @@ from ..vision.detector import (
     DECIMAL_LABELS, FAIL_LABELS, PARSE_LABELS, WHITELIST_PRESETS, Detector,
 )
 from ..vision.ocr import available_engines, ocr_backend, qimage_to_rgb
-from ._common import (FLAG_COLOR, STATUS_COLORS, app_settings, clear_layout, clock_text,
-                      color_for, fmt, recording_entry, span_text)
+from ._common import (CHANNEL_COLOR_NAMES, CHANNEL_COLORS, FLAG_COLOR, STATUS_COLORS,
+                      app_settings, clear_layout, clock_text, color_for, fmt,
+                      recording_entry, span_text)
 from .taglock import lock_tip, tag_lock
 from .workspace import Dashboard
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
@@ -159,7 +160,8 @@ class SourceCard(QFrame):
         if on_settings is not None and port.kind in ("device", "remote", "historic"):
             cfg = QToolButton()
             cfg.setText("⚙")
-            cfg.setToolTip("Channel settings — the name this project shows for it")
+            cfg.setToolTip("Channel settings — the name and colour this project "
+                           "shows for it")
             cfg.clicked.connect(lambda _=False, key=port.key: on_settings(key))
             top.addWidget(cfg)
             self.settings_button = cfg
@@ -1632,6 +1634,7 @@ class SourcesPanel(QWidget):
 
     def _signature(self):
         """Structural identity of every card this panel would build — keys, labels,
+        colours (a colour picked in ⚙ or arriving with the project's file),
         routing, online state, and the sink set (with its names: a renamed procedure
         instance renames its sinks) that drives the route menu — but NOT
         live values (those update via update_live). A device flapping a sink-VALUE
@@ -1639,8 +1642,9 @@ class SourcesPanel(QWidget):
         signature stays identical, so the panel doesn't churn its cards."""
         d = self.dashboard
         return (self._hide_offline.isChecked(),
-                tuple((p.key, p.name, p.origin, p.online, p.dtype, p.unit, p.kind,
-                       getattr(p, "proc_id", ""), tuple(sorted(d.routed(p.key))))
+                tuple((p.key, p.name, color_for(p.key), p.origin, p.online, p.dtype,
+                       p.unit, p.kind, getattr(p, "proc_id", ""),
+                       tuple(sorted(d.routed(p.key))))
                       for p in d.visible_source_ports()),
                 tuple((s.key, s.name, s.unit, tuple(sorted(s.accepts)), s.online)
                       for s in d.sink_ports()),
@@ -1753,13 +1757,27 @@ class SourcesPanel(QWidget):
                 card.set_live(r.value, r.status)
 
 
-class SourceSettingsDialog(QDialog):
-    """A source card's ⚙: the name THIS PROJECT shows for the channel — a relabel
-    that travels with the project folder (source_names.json). The device keeps its
-    own name (`port.given` while relabelled; 'Use device name' returns to it), and
-    data, tags and routes stay keyed by the source key, so history never moves."""
+def _swatch_icon(color: str, size: int = 14) -> QIcon:
+    pm = QPixmap(size, size)
+    pm.fill(QColor(color))
+    return QIcon(pm)
 
-    def __init__(self, port, parent=None):
+
+def color_name(color: str) -> str:
+    """A channel colour as the dialog names it: the palette's word, else its hex."""
+    return CHANNEL_COLOR_NAMES.get(color.lower(), color.lower())
+
+
+class SourceSettingsDialog(QDialog):
+    """A source card's ⚙: the name and the colour THIS PROJECT shows for the
+    channel. The name is a relabel that travels with the project folder
+    (source_names.json); the device keeps its own name (`port.given` while
+    relabelled; 'Use device name' returns to it), and data, tags and routes stay
+    keyed by the source key, so history never moves. The colour travels the same
+    way (source_colors.json, core.channelcolors): the same on every bench of the
+    project."""
+
+    def __init__(self, port, parent=None, color: str = "", stored: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Channel settings")
         self.setMinimumWidth(400)
@@ -1781,11 +1799,37 @@ class SourceSettingsDialog(QDialog):
         self._name.setPlaceholderText(given)
         self._name.setToolTip("Blank = the device's own name")
         form.addRow("Display name", self._name)
+        # the colour the project's file holds for it ("" = none yet): a pick is
+        # stored unless it is that one — picking the colour a channel shows is how
+        # it is fixed where the app does not fix colours itself (a hand-made clone)
+        self._stored = stored.lower()
+        self._color = (color or color_for(port.key)).lower()
+        self._picked = False
+        pick = QToolButton()
+        pick.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        pick.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        pick.setToolTip("The colour of this channel on charts, readouts and its card, "
+                        "the same on every computer of this project")
+        menu = QMenu(pick)
+        menu.setToolTipsVisible(True)
+        for c in CHANNEL_COLORS:
+            act = menu.addAction(_swatch_icon(c), color_name(c))
+            act.setToolTip(f"Draw this channel in {color_name(c).lower()}")
+            act.triggered.connect(lambda _=False, c=c: self.set_color(c))
+        menu.addSeparator()
+        other = menu.addAction("Other colour…")
+        other.setToolTip("Pick any colour")
+        other.triggered.connect(self._pick_color)
+        pick.setMenu(menu)
+        self._pick = pick
+        form.addRow("Colour", pick)
         lay.addLayout(form)
-        hint = QLabel("Shown in this project only — in the Sources panel, chart legends, "
-                      "the Timeline and exports — and shared with everyone on the "
-                      "project. The device keeps its own name; recorded data and tags "
-                      "stay with the channel.")
+        self._paint_color()
+        hint = QLabel("The name and the colour belong to this project: the Sources "
+                      "panel, charts, readouts and the Timeline show them, exports "
+                      "carry the name, and everyone on the project sees the same. The "
+                      "device keeps its own name; recorded data and tags stay with "
+                      "the channel.")
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#8b95a4; font-size:11px;")
         lay.addWidget(hint)
@@ -1805,6 +1849,26 @@ class SourceSettingsDialog(QDialog):
     def _use_given(self) -> None:
         self._name.clear()
         self.accept()
+
+    def _paint_color(self) -> None:
+        self._pick.setIcon(_swatch_icon(self._color))
+        self._pick.setText(color_name(self._color))
+
+    def _pick_color(self) -> None:
+        c = QColorDialog.getColor(QColor(self._color), self, "Channel colour")
+        if c.isValid():
+            self.set_color(c.name())
+
+    def set_color(self, color: str) -> None:
+        """Choose the channel's colour (``#rrggbb``)."""
+        self._color = color.lower()
+        self._picked = True
+        self._paint_color()
+
+    def color(self) -> str:
+        """The colour to store: "" when none was picked, or the pick is the one
+        the project's file holds already."""
+        return self._color if self._picked and self._color != self._stored else ""
 
     def name(self) -> str:
         """The relabel to store: "" when the channel is to carry the device's name
