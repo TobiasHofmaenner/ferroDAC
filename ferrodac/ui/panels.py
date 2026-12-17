@@ -738,6 +738,13 @@ class _TagMenuEntry:
             cb(self.time(), self.visible())
 
 
+def _repaint_legend(legend) -> None:
+    """Repaint a pyqtgraph legend's samples: they draw their curve's pen when
+    painted, so a recoloured curve shows in the legend at once."""
+    for sample, _label in getattr(legend, "items", None) or ():
+        sample.update()
+
+
 class Panel(Widget):
     """Base class for a BUILT-IN display panel = the public `Widget` contract plus
     any ferroDAC-internal conveniences. Built-ins subclass this; third-party widget
@@ -756,6 +763,10 @@ class Panel(Widget):
     def flush_pending_draws(self) -> None:
         """Draw now whatever a throttle timer is still holding back, so an image
         export renders the data the panel already has. Default: nothing held."""
+
+    def recolor_source(self, key) -> None:
+        """Channel ``key`` has a new colour (``color_for``): redraw it in place.
+        Default: nothing drawn in a channel's colour."""
 
     def _on_tag_lock(self, _locked: bool = True) -> None:
         """The tag lock was switched: a panel that draws tags re-syncs them, which
@@ -1775,6 +1786,21 @@ class ChartPanel(Panel):
                 self._ensure_band(key)
                 self._update_band(key)
 
+    def recolor_source(self, key) -> None:
+        """The curve (and its σ band) in the channel's new colour, in place: the
+        data, the legend entry and its position stay."""
+        curve = self._curves.get(key)
+        if curve is None:
+            return
+        color = color_for(key)
+        curve.setPen(pg.mkPen(color, width=1))
+        band = self._bands.get(key)
+        if band is not None:
+            c = pg.mkColor(color)
+            c.setAlpha(45)
+            band[2].setBrush(pg.mkBrush(c))
+        _repaint_legend(self._legend)
+
     def add_source(self, key, source) -> bool:
         """Route a source onto the chart's single Y axis. Returns True if adopted (or
         already shown), False if REFUSED (a different physical dimension than the chart's —
@@ -2621,18 +2647,14 @@ class _Readout(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
         lay.setSpacing(2)
-        name = QLabel(getattr(source, 'label', source.name))
-        name.setStyleSheet(f"color:{color}; font-weight:700;")
-        lay.addWidget(name)
+        self._name = QLabel(getattr(source, 'label', source.name))
+        lay.addWidget(self._name)
         self.lcd = QLCDNumber()
         self.lcd.setDigitCount(9)
         self.lcd.setSegmentStyle(QLCDNumber.Flat)
         self.lcd.setMinimumHeight(48)
         self.lcd.display("----")
-        from qtpy.QtGui import QColor
-        pal = self.lcd.palette()
-        pal.setColor(QPalette.WindowText, QColor(color))
-        self.lcd.setPalette(pal)
+        self.set_color(color)
         # the LCD, or the condition's word in its place (set_value)
         self.flag = _FlagFace(like=self.lcd)
         self._face = QStackedWidget()
@@ -2642,6 +2664,13 @@ class _Readout(QFrame):
         u = QLabel(self.unit)
         u.setStyleSheet("color:#7f8a99; font-size:10px;")
         lay.addWidget(u)
+
+    def set_color(self, color: str) -> None:
+        """The channel's colour: its name and the LCD digits."""
+        self._name.setStyleSheet(f"color:{color}; font-weight:700;")
+        pal = self.lcd.palette()
+        pal.setColor(QPalette.ColorRole.WindowText, QColor(color))
+        self.lcd.setPalette(pal)
 
     def set_value(self, value, status):
         """Show one reading: its number; the instrument's condition when it names
@@ -2682,6 +2711,11 @@ class NumericPanel(Panel):
         self._readouts[key] = ro
         self._outer.insertWidget(self._outer.count() - 1, ro)
         self._placeholder.setVisible(False)
+
+    def recolor_source(self, key):
+        ro = self._readouts.get(key)
+        if ro is not None:
+            ro.set_color(color_for(key))
 
     def remove_source(self, key):
         self._last_t.pop(key, None)
@@ -2745,7 +2779,7 @@ class SpectrumPanel(Panel):
         # so we don't do manual log math) to the data visible within that X.
         self.plot.enableAutoRange(x=False, y=True)
         self.plot.getViewBox().setAutoVisible(y=True)
-        self.plot.addLegend(offset=(-10, 10))
+        self._legend = self.plot.addLegend(offset=(-10, 10))
         self.plot.getPlotItem().setClipToView(True)
         lay.addWidget(self.plot)
         self._curves: dict = {}            # current run (bright)
@@ -2787,6 +2821,12 @@ class SpectrumPanel(Panel):
         self._curves[key] = self.plot.plot(
             [], [], pen=pg.mkPen(color_for(key), width=1.5),
             name=getattr(source, 'label', source.name))
+
+    def recolor_source(self, key):
+        curve = self._curves.get(key)
+        if curve is not None:
+            curve.setPen(pg.mkPen(color_for(key), width=1.5))
+            _repaint_legend(self._legend)
 
     def remove_source(self, key):
         for store in (self._curves, self._prev_curves):
@@ -3376,6 +3416,12 @@ class SpectrumWaterfallPanel(Panel):
             [], [], pen=pg.mkPen(color_for(key), width=1.5),
             name=getattr(source, 'label', source.name))
         self._scans = []
+
+    def recolor_source(self, key):
+        curve = self._curves.get(key)
+        if curve is not None:
+            curve.setPen(pg.mkPen(color_for(key), width=1.5))
+            _repaint_legend(getattr(self.p_spec, "legend", None))
 
     def remove_source(self, key):
         if key != self._src_key:
