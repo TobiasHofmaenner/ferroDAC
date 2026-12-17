@@ -1325,10 +1325,10 @@ stay as they are).
 *Designed 2026-12-16 from the user's decisions of that day, and revised the same day
 after three reviews (data safety, user goals, feasibility), each with offscreen
 probes. PRs 14a (the arrangement engine), 14b (the shared arrangement), 14c (the
-chip and the three actions) and 15 (the order rider and view state) are built;
-what they do differently from the text below is in §8.5.14, §8.5.15, §8.5.16
-and §8.5.17. 14d (the Timeline window) is built on its own branch. For the panel
-arrangement
+chip and the three actions), 15 (the order rider and view state) and 16 (the
+mixed-fleet harness and the fidelity measurement) are built; what they do
+differently from the text below is in §8.5.14 to §8.5.18. 14d (the Timeline
+window) is built on its own branch. For the panel arrangement
 it replaces the foundation design's
 "shared, advisory, the newer side wins silently, still Qt's blob" (§23.4 and
 Q-F2(a) on branch `docs/foundation-design`), and in the release plan it replaces
@@ -2684,7 +2684,8 @@ review moved a separator by 120 px exactly like a real click).
     copy, and the order kept; a panel whose order this bench never knew gets no
     entry. Unknown keys in a known panel's `state` and in `layout` survive an import
     and export (14b).
-- **Mixed fleet** (PR 16's harness, with a v1.4.2 fixture beside 1.4.0 and 1.4.1):
+- **Mixed fleet** (PR 16's harness, with a v1.4.2 fixture beside 1.4.0 and 1.4.1;
+  as built: §8.5.18):
   - ten alternations with the real 1.4.2 `_session_data` write, against an upgraded
     and against a fresh 1.4.3 bench (§8.5.9);
   - a 1.4.2 fresh open, then a 1.4.3 reopen: no notice, no kept-aside copy, the
@@ -2702,7 +2703,8 @@ review moved a separator by 120 px exactly like a real click).
     in this Qt, so it is dropped.
   - It has two scenarios: one area with tabs and a group, and four areas.
   - It writes the per-split error table and the first-frame errors as JSON, and
-    fails above 0.1 point wherever nothing is clamped.
+    fails above 0.1 point wherever nothing is clamped (as built: or one pixel where
+    0.1 point is less than a pixel; §8.5.18).
 
 #### 8.5.12 PRs for 1.4.3, and what moves
 
@@ -3169,160 +3171,6 @@ differs from the text above, and why:
   Reset, Undo reset and Back to my arrangement, the window title and the `layout.*`
   verbs (14c); `panel_order` and view state (15, §8.5.17).
 
-#### 8.5.17 As built: PR 15 (the order rider and view state)
-
-(Numbered after 14c's §8.5.16, which is built on a sibling branch.)
-
-15 keeps the order of the channels in a panel with the layout, keeps a chart's Y
-zoom and a waterfall's colour range on this bench, and makes a dragged legend part
-of the arrangement (Q-A4, Q-A8). What it built, where it differs from the text
-above, and why:
-
-- **Modules.** `core/panelorder.py` (Qt-free: the `panel_order` key, `entry`,
-  `fit`, `insert_at`, `arranged`, `merged`, `put`, `memory_of`). `core/arrangement.py`
-  gains `LEGEND_KINDS`, `legend_value`, `legends_of`, `set_legend`, `with_legends`,
-  legends in `canonical`, `fit` and `diff`, the `order` argument of the three
-  writes, and the store's `view`, `order` and `order_seen` per layout. The dashboard keeps each panel's order
-  (`ui/workspace.py`); the bars, 7-seg and chart panels place a channel by it; the
-  chart, spectrum and spectrum + waterfall panels have a `_Legend` whose finished
-  drag is a gesture (`ui/panels.py`, `ui/arrangement.py`).
-- **Which panels have an order:** bars, 7-seg readouts, and a chart's curves with
-  its legend lines (`ORDERED_KINDS`), as §8.5.2 lists them. A spectrum's legend
-  keeps its routing order; it was left out because each of its channels has a
-  "previous" ghost line in the legend too, and a spectrum rarely shows more than
-  one trace.
-- **An entry** is the list of the panel's channel keys, in order (bars left to
-  right, readouts top to bottom, legend top to bottom and curves bottom to top).
-  It is written only for a panel whose order this bench knows and that orders at
-  least two channels. A panel's order is known when it came from the file's entry,
-  from this bench's memory of it (below), or when the user added the panel or
-  routed a channel into or out of it here. An import that has none shows the
-  routing order and writes no entry (§8.5.9). An order change alone (re-routing
-  the same channels) is not a content change, so it waits for the next content
-  write (Q-A8).
-- **A channel that appears later goes to its place.** The dashboard keeps the
-  order of every channel routed into a panel, also of one whose device or
-  recording is not there yet; when it appears it is put at its place, not at the
-  end. A channel renamed in Sources keeps its place too (1.4.2 moved it to the end
-  of every panel it was on).
-- **This bench's memory of an order** is, per layout, the `order` of its
-  arrangement store record (written with every `working.json` write while the
-  layout is open, each entry with the panel's kind), else `working.json`'s
-  `panel_order` when `working.json` is bound to that layout. §8.5.9 named the live
-  dashboard first; every reopen path writes `working.json` and the store before it
-  imports (File ▸ Open runs the pending autosave, a switch saves the session, the
-  catch-up writes `working.json`), so the store holds the live order at that
-  moment, and it also survives a rollback that rewrote `working.json`. When this
-  bench's own session is shown (startup, a switch), its `panel_order` is this
-  bench's newest memory, and the order read is the bound layout file's.
-- **The file's entry or this bench's newer one** (added after review). A re-route
-  is not a content change, so the layout file keeps its old entry until the next
-  content write (Q-A8). The store's `order_seen` holds, per panel, the file's entry
-  as this bench last read it (at every open from the file) or wrote it (at every
-  write of the layout file). At an import, a file entry still equal to it has not
-  changed since, so this bench's memory, which may be newer, wins; a file entry
-  that differs is a colleague's newer order and wins. So a re-route survives
-  opening another layout and coming back, File ▸ Open of the same layout and a
-  restart, and a colleague's order that reached the file while this bench was
-  closed is shown at the restart (before, `working.json`'s order won there, and the
-  next content write put this bench's old order back over the colleague's). An
-  order that reaches the file while this bench has the layout open is, like
-  content (decision 5), replaced by this bench's next content write when this
-  bench knows an order for that panel; a panel whose order it does not know keeps
-  the colleague's entry (below).
-- **Entries this build does not apply are written back as found:** one of a panel
-  of a kind this build does not know, one of a kind it does not order, and one in a
-  form it cannot read (a later version's). A key that names no panel of the file's
-  layout nor of the live one (a later version's, a hand edit) stays too. A
-  `panel_order` that is not an object (a later version's form) is left exactly as
-  the file has it: this bench writes no entries over it (`merged` returns None).
-  Only the entry of a panel the file's layout held and the written layout no
-  longer does is dropped, with the panel.
-- **A content write keeps an order a colleague wrote since** (an addition to
-  §8.5.4's "live, known entries only"): the file's entries of panels of the
-  written layout whose order this bench does not decide stay (`merged`). An order
-  that reached the file while this bench had the layout open (content shows at the
-  next open, decision 5) is therefore not dropped by this bench's next content
-  write. A solo layout's write merges the same way; a new layout gets this bench's
-  entries; `working.json` gets them too.
-- **Position in the file:** `panel_order` before `arrangement`, which stays last.
-- **The legend's place** is the position of the legend's corner nearest to the
-  plot area's edges, as fractions of the plot area, clamped to 0..1 and rounded to
-  4 decimals: exactly how pyqtgraph anchors a legend dragged with the mouse, so a
-  restore puts it back where it was and it keeps that place at any plot size. A
-  finished drag (the mouse released on the legend) is a gesture: it sets that
-  legend in the intent and is saved like a separator drag, so in a project with
-  colleagues it becomes this bench's `local` (the chip's diff takes a legend more
-  than 0.5 point away, or dragged in one tree only), and a new layout (Add Layout,
-  a first "Default", Share in 14c) carries it in its key. An arrangement applied
-  at an open puts every legend where the tree has it, and back in its default
-  place when the tree names none. The signature covers `legends` when there are
-  any, so a tree without legends keeps its 14b signature. A plot exported from a
-  recording (the off-screen copy) keeps the legend where it is on screen.
-- **A blob holds no legend** (added after review). A tree decoded from a session's
-  or file's blobs (a 1.4.2 write, a rollback) takes the legends of the arrangement
-  it is compared with or replaces (`with_legends`): this bench's record of the
-  layout (what it showed), else, at the first 1.4.3 open, the shared arrangement.
-  So a legend alone never reads as a rearrangement an older version made: no fake
-  `local`, no "Yours is kept" notice, no `before`, and a solo layout's dragged
-  legend survives a rollback and goes into the key with the next write.
-- **This bench's view (Q-A4)** is the store record's `view` of the layout: a
-  chart's Y range with its log mode while the user holds the Y axis at a range of
-  their own (Y autorange off), and a waterfall's (or spectrum + waterfall's) colour
-  range while the user holds the colour bar where they dragged it. It is recorded
-  at every `working.json` write while the layout is open; a user's change of it (a
-  Y zoom, its 'A', a colour-bar drag) schedules that write. Every open of the layout on this
-  bench brings it back on the panels of the same id and kind. A Y range is in the
-  units of its log mode, so it waits until the chart's axis is in that mode (a
-  channel's unit sets it when the channel arrives) and gives way to a user's zoom
-  or pan that set Y (a pan or wheel along time leaves it waiting). Besides the
-  mouse, the right-click menu's Y axis entries (a range typed in, Manual, Auto) and
-  View All count as the user's change and save it at once. As before, a new slice
-  that the user makes (park, scrub, back to live) fits Y and the colour range
-  again, and the next write drops the kept one. The landing an open makes on a
-  finished campaign (startup, a switch; and going back to live when leaving one)
-  is not the user's: the kept view comes back over it (`_land_at_open`), so it
-  survives those projects (added after review). An open that brings back a Y zoom
-  says so in its status line ("Chart “Pressure” shows the Y range you set last
-  time; the A in its lower-left corner fits it to the data again."), so a curve
-  outside a kept range is not taken for missing data. No layout file holds it, and
-  changing it writes nothing shared. An unbound session keeps it in the store's
-  `unbound` record.
-- **Tests.** `tests/test_panel_order.py` (the order module Qt-free; on the
-  dashboard: a channel that appears late, no entry for an order this bench never
-  knew, entries kept as found, a renamed channel, the Y zoom's log mode; on the
-  real window: a file without `panel_order` from a 1.4.2 bench with and without a
-  content edit, a fresh bench, a colleague's order arriving while open,
-  `working.json`, Add Layout and a solo layout across a restart, the alternation
-  of §8.5.9 against an upgraded and a fresh bench (ten 1.4.2 autosaves, reopened by
-  a project switch and by File ▸ Open in turn), a dragged legend in a hub project
-  and in a new layout, a fresh bench showing a shared legend, the Y zoom per layout,
-  a waterfall's colour range across a restart; after review: a re-route not yet
-  written against the file's older entry, solo and hub, and a colleague's newer
-  one; a colleague's order at a restart; a shared legend through a rollback and
-  re-upgrade, a solo dragged legend through one, the first upgrade with a shared
-  legend; the kept Y zoom through the landing on a finished campaign, both ways,
-  with its status line and a restart; a `panel_order` in a form this build does
-  not read; a panel that cannot show its order; the Y menu and a pan along time).
-  The alternation's 1.4.2 writes carry a blob of another arrangement, so a bench
-  that took the file's blob over its pinned key fails it. The 1.4.2 bench is simulated by
-  the file its autosave writes (its whole session, without the keys it does not
-  know); the alternation with the real 1.4.2 code stays PR 16's harness.
-  `tests/test_arrangement_model.py` gains the legends and the store's `view` and
-  `order`; the three probes of `tests/test_layout_fidelity.py` are tests now (the
-  view-state probe as a restart of the real window in a solo and a hub project,
-  with a real legend drag). Changed on purpose: the 14b signature test (`legends`
-  now signs; another unknown key stands in for it), and the 14b content-write test,
-  whose `panel_order` fixture became an entry in a later version's form (kept as
-  found), because a known entry is now fitted to the panel's routes.
-- **Not in 15:** Reset, Undo reset and Share of a legend's place (14c, through the
-  arrangement; the integration of 14c and 15 adds the test that drags a legend
-  and checks the chip, Reset, Undo reset, the Share's key and a colleague's bench);
-  a spectrum's legend order (above); keeping a Y zoom across the user's own
-  navigation. A project shared while it is not open (`_write_layout_file`) makes
-  its first layout from `working.json`'s blob, so a legend dragged in that
-  project's unbound session is not in the new key.
-
 #### 8.5.16 As built: PR 14c (the chip and the three actions)
 
 14c adds the chip, the three actions with Undo reset and Back to my arrangement, the
@@ -3497,6 +3345,351 @@ from the text above, and why:
   `test_hub_layout_republish.py::test_an_arrangement_change_stays_on_this_bench_without_a_write_or_a_republish`
   asserts the chip is lit (§8.5.11), and the first-Share-after-the-upgrade test of
   `test_arrangement_shared.py` the new status line.
+
+
+#### 8.5.17 As built: PR 15 (the order rider and view state)
+
+(Numbered after 14c's §8.5.16, which is built on a sibling branch.)
+
+15 keeps the order of the channels in a panel with the layout, keeps a chart's Y
+zoom and a waterfall's colour range on this bench, and makes a dragged legend part
+of the arrangement (Q-A4, Q-A8). What it built, where it differs from the text
+above, and why:
+
+- **Modules.** `core/panelorder.py` (Qt-free: the `panel_order` key, `entry`,
+  `fit`, `insert_at`, `arranged`, `merged`, `put`, `memory_of`). `core/arrangement.py`
+  gains `LEGEND_KINDS`, `legend_value`, `legends_of`, `set_legend`, `with_legends`,
+  legends in `canonical`, `fit` and `diff`, the `order` argument of the three
+  writes, and the store's `view`, `order` and `order_seen` per layout. The dashboard keeps each panel's order
+  (`ui/workspace.py`); the bars, 7-seg and chart panels place a channel by it; the
+  chart, spectrum and spectrum + waterfall panels have a `_Legend` whose finished
+  drag is a gesture (`ui/panels.py`, `ui/arrangement.py`).
+- **Which panels have an order:** bars, 7-seg readouts, and a chart's curves with
+  its legend lines (`ORDERED_KINDS`), as §8.5.2 lists them. A spectrum's legend
+  keeps its routing order; it was left out because each of its channels has a
+  "previous" ghost line in the legend too, and a spectrum rarely shows more than
+  one trace.
+- **An entry** is the list of the panel's channel keys, in order (bars left to
+  right, readouts top to bottom, legend top to bottom and curves bottom to top).
+  It is written only for a panel whose order this bench knows and that orders at
+  least two channels. A panel's order is known when it came from the file's entry,
+  from this bench's memory of it (below), or when the user added the panel or
+  routed a channel into or out of it here. An import that has none shows the
+  routing order and writes no entry (§8.5.9). An order change alone (re-routing
+  the same channels) is not a content change, so it waits for the next content
+  write (Q-A8).
+- **A channel that appears later goes to its place.** The dashboard keeps the
+  order of every channel routed into a panel, also of one whose device or
+  recording is not there yet; when it appears it is put at its place, not at the
+  end. A channel renamed in Sources keeps its place too (1.4.2 moved it to the end
+  of every panel it was on).
+- **This bench's memory of an order** is, per layout, the `order` of its
+  arrangement store record (written with every `working.json` write while the
+  layout is open, each entry with the panel's kind), else `working.json`'s
+  `panel_order` when `working.json` is bound to that layout. §8.5.9 named the live
+  dashboard first; every reopen path writes `working.json` and the store before it
+  imports (File ▸ Open runs the pending autosave, a switch saves the session, the
+  catch-up writes `working.json`), so the store holds the live order at that
+  moment, and it also survives a rollback that rewrote `working.json`. When this
+  bench's own session is shown (startup, a switch), its `panel_order` is this
+  bench's newest memory, and the order read is the bound layout file's.
+- **The file's entry or this bench's newer one** (added after review). A re-route
+  is not a content change, so the layout file keeps its old entry until the next
+  content write (Q-A8). The store's `order_seen` holds, per panel, the file's entry
+  as this bench last read it (at every open from the file) or wrote it (at every
+  write of the layout file). At an import, a file entry still equal to it has not
+  changed since, so this bench's memory, which may be newer, wins; a file entry
+  that differs is a colleague's newer order and wins. So a re-route survives
+  opening another layout and coming back, File ▸ Open of the same layout and a
+  restart, and a colleague's order that reached the file while this bench was
+  closed is shown at the restart (before, `working.json`'s order won there, and the
+  next content write put this bench's old order back over the colleague's). An
+  order that reaches the file while this bench has the layout open is, like
+  content (decision 5), replaced by this bench's next content write when this
+  bench knows an order for that panel; a panel whose order it does not know keeps
+  the colleague's entry (below).
+- **Entries this build does not apply are written back as found:** one of a panel
+  of a kind this build does not know, one of a kind it does not order, and one in a
+  form it cannot read (a later version's). A key that names no panel of the file's
+  layout nor of the live one (a later version's, a hand edit) stays too. A
+  `panel_order` that is not an object (a later version's form) is left exactly as
+  the file has it: this bench writes no entries over it (`merged` returns None).
+  Only the entry of a panel the file's layout held and the written layout no
+  longer does is dropped, with the panel.
+- **A content write keeps an order a colleague wrote since** (an addition to
+  §8.5.4's "live, known entries only"): the file's entries of panels of the
+  written layout whose order this bench does not decide stay (`merged`). An order
+  that reached the file while this bench had the layout open (content shows at the
+  next open, decision 5) is therefore not dropped by this bench's next content
+  write. A solo layout's write merges the same way; a new layout gets this bench's
+  entries; `working.json` gets them too.
+- **Position in the file:** `panel_order` before `arrangement`, which stays last.
+- **The legend's place** is the position of the legend's corner nearest to the
+  plot area's edges, as fractions of the plot area, clamped to 0..1 and rounded to
+  4 decimals: exactly how pyqtgraph anchors a legend dragged with the mouse, so a
+  restore puts it back where it was and it keeps that place at any plot size. A
+  finished drag (the mouse released on the legend) is a gesture: it sets that
+  legend in the intent and is saved like a separator drag, so in a project with
+  colleagues it becomes this bench's `local` (the chip's diff takes a legend more
+  than 0.5 point away, or dragged in one tree only), and a new layout (Add Layout,
+  a first "Default", Share in 14c) carries it in its key. An arrangement applied
+  at an open puts every legend where the tree has it, and back in its default
+  place when the tree names none. The signature covers `legends` when there are
+  any, so a tree without legends keeps its 14b signature. A plot exported from a
+  recording (the off-screen copy) keeps the legend where it is on screen.
+- **A blob holds no legend** (added after review). A tree decoded from a session's
+  or file's blobs (a 1.4.2 write, a rollback) takes the legends of the arrangement
+  it is compared with or replaces (`with_legends`): this bench's record of the
+  layout (what it showed), else, at the first 1.4.3 open, the shared arrangement.
+  So a legend alone never reads as a rearrangement an older version made: no fake
+  `local`, no "Yours is kept" notice, no `before`, and a solo layout's dragged
+  legend survives a rollback and goes into the key with the next write.
+- **This bench's view (Q-A4)** is the store record's `view` of the layout: a
+  chart's Y range with its log mode while the user holds the Y axis at a range of
+  their own (Y autorange off), and a waterfall's (or spectrum + waterfall's) colour
+  range while the user holds the colour bar where they dragged it. It is recorded
+  at every `working.json` write while the layout is open; a user's change of it (a
+  Y zoom, its 'A', a colour-bar drag) schedules that write. Every open of the layout on this
+  bench brings it back on the panels of the same id and kind. A Y range is in the
+  units of its log mode, so it waits until the chart's axis is in that mode (a
+  channel's unit sets it when the channel arrives) and gives way to a user's zoom
+  or pan that set Y (a pan or wheel along time leaves it waiting). Besides the
+  mouse, the right-click menu's Y axis entries (a range typed in, Manual, Auto) and
+  View All count as the user's change and save it at once. As before, a new slice
+  that the user makes (park, scrub, back to live) fits Y and the colour range
+  again, and the next write drops the kept one. The landing an open makes on a
+  finished campaign (startup, a switch; and going back to live when leaving one)
+  is not the user's: the kept view comes back over it (`_land_at_open`), so it
+  survives those projects (added after review). An open that brings back a Y zoom
+  says so in its status line ("Chart “Pressure” shows the Y range you set last
+  time; the A in its lower-left corner fits it to the data again."), so a curve
+  outside a kept range is not taken for missing data. No layout file holds it, and
+  changing it writes nothing shared. An unbound session keeps it in the store's
+  `unbound` record.
+- **Tests.** `tests/test_panel_order.py` (the order module Qt-free; on the
+  dashboard: a channel that appears late, no entry for an order this bench never
+  knew, entries kept as found, a renamed channel, the Y zoom's log mode; on the
+  real window: a file without `panel_order` from a 1.4.2 bench with and without a
+  content edit, a fresh bench, a colleague's order arriving while open,
+  `working.json`, Add Layout and a solo layout across a restart, the alternation
+  of §8.5.9 against an upgraded and a fresh bench (ten 1.4.2 autosaves, reopened by
+  a project switch and by File ▸ Open in turn), a dragged legend in a hub project
+  and in a new layout, a fresh bench showing a shared legend, the Y zoom per layout,
+  a waterfall's colour range across a restart; after review: a re-route not yet
+  written against the file's older entry, solo and hub, and a colleague's newer
+  one; a colleague's order at a restart; a shared legend through a rollback and
+  re-upgrade, a solo dragged legend through one, the first upgrade with a shared
+  legend; the kept Y zoom through the landing on a finished campaign, both ways,
+  with its status line and a restart; a `panel_order` in a form this build does
+  not read; a panel that cannot show its order; the Y menu and a pan along time).
+  The alternation's 1.4.2 writes carry a blob of another arrangement, so a bench
+  that took the file's blob over its pinned key fails it. The 1.4.2 bench is simulated by
+  the file its autosave writes (its whole session, without the keys it does not
+  know); the alternation with the real 1.4.2 code stays PR 16's harness.
+  `tests/test_arrangement_model.py` gains the legends and the store's `view` and
+  `order`; the three probes of `tests/test_layout_fidelity.py` are tests now (the
+  view-state probe as a restart of the real window in a solo and a hub project,
+  with a real legend drag). Changed on purpose: the 14b signature test (`legends`
+  now signs; another unknown key stands in for it), and the 14b content-write test,
+  whose `panel_order` fixture became an entry in a later version's form (kept as
+  found), because a known entry is now fitted to the panel's routes.
+- **Not in 15:** Reset, Undo reset and Share of a legend's place (14c, through the
+  arrangement; the integration of 14c and 15 adds the test that drags a legend
+  and checks the chip, Reset, Undo reset, the Share's key and a colleague's bench);
+  a spectrum's legend order (above); keeping a Y zoom across the user's own
+  navigation. A project shared while it is not open (`_write_layout_file`) makes
+  its first layout from `working.json`'s blob, so a legend dragged in that
+  project's unbound session is not in the new key.
+
+#### 8.5.18 As built: PR 16 (the mixed-fleet harness and the fidelity measurement)
+
+PR 16 changes nothing users see. It runs the released versions next to this one, on
+one machine, and measures the arrangement at many window sizes. What it built,
+where it differs from §8.5.11, and why:
+
+- **Pinned releases** (`tests/harness/fleet.py`). `RELEASES` pins 1.4.0, 1.4.1 and
+  1.4.2 by their tags' commits, so a moved tag cannot change what is tested.
+  `source(version)` extracts `ferrodac/` and `server/gen/` of that commit with
+  `git archive` into a cache (no worktree, no checkout, nothing written into
+  `.git`) and stamps `__version__` as a release build does. `FERRODAC_FLEET_<1_4_2>`
+  names an existing tree instead (a detached worktree, an unpacked release),
+  `FERRODAC_FLEET_CACHE` keeps the trees between runs, and `FERRODAC_FLEET_CURRENT`
+  runs another tree as the new bench. A clone without the release (CI's shallow
+  checkout) gets a skip that says `git fetch --depth=1 origin tag v1.4.2`.
+- **Benches** (`tests/harness/fleet_bench.py`). Each bench is a process of its own
+  that runs the real `MainWindow` of its version, offscreen, on a 3840x2160 virtual
+  screen. A bench is a machine: its data root, home, XDG config, QSettings INI, git
+  identity, temp dir and host name (the bench label a Share is signed with) live
+  under `<world>/benches/<name>`, so starting another version on the same name is
+  an upgrade or a rollback of that machine. Real serial ports are guarded as in
+  `tests/conftest.py`. The harness drives it line by line (JSON): start, deliver,
+  reconnect, offline, online, switch, reopen, rename, add_panel, autosave,
+  wait_autosave, sync, add_layout (File ▸ Add Layout with its dialog answered),
+  open_layout (File ▸ Open), drag (a real separator drag through the window, which
+  returns Qt's state before and after it), plug_in (an instrument in every session
+  the bench writes: `export_active` lists it, no device runs, and no bench discovers
+  its hardware), deliver_during_sync (the open race below), resize, screenshot,
+  close, state, and `py` for 1.4.3-only introspection. Only names every version
+  from 1.4.0 on has are used, with fallbacks where 1.4.0 lacks one (`deferred`,
+  `last_error`, `_layout_content_key`, `_project_sent`).
+- **The world.** One hub project and one bare git repository. The hub is the
+  suite's `_ProjectsHub` with its record on disk (`FileHub`): a publish is taken
+  when its version is higher, through the real wire conversion, and fanned out to
+  every connected bench (the echo included) until its next delivery; a reconnect
+  sends the current record. The client's `publish_project` is replaced by
+  `hub_publish`, which keeps the real method's bookkeeping: a publish sent notes its
+  version in `_project_sent`, so the echo of an earlier publish is not published
+  again (`_apply_project`), and going offline clears it, as `disconnect` does. The
+  harness's offline is the link only (the app still sees its hub projects as
+  listed): a publish made offline is dropped, as the client drops it without a
+  link, and logged as unsent (`FileHub.unsent`), so the tests count those too. The
+  record's `git_remote` is the bare repository, which
+  the real `ProjectSyncService` of each version syncs (`allow_local`, cooldowns
+  zeroed). The deployed hub's gRPC service is not in the loop: the record rules are
+  the ones the suite already models.
+- **Deliveries and syncs.** A bench takes the hub's records one at a time, each
+  once the git sync the one before started has finished, and every explicit sync
+  must succeed. In one of about thirty alternation runs, with records applied 50 ms
+  apart, a sync of the 1.4.3 bench had failed with "Not synced: the merge did not
+  complete (fatal: stash failed). Nothing was changed." and then backed off for five
+  minutes, so the repository lagged behind the record (nothing was lost: the record
+  and the bench's file had the change). The probe
+  `test_records_applied_while_a_git_sync_runs_do_not_fail_it` keeps this measurable
+  (`xfail`, not strict, so its XFAIL or XPASS shows in every fleet run): a colleague
+  edits three times and pushes, and a bench starts a sync and takes the three
+  records while it runs, 10 to 80 ms apart. With records 10 ms apart it fails at
+  once, on 1.4.2 and on 1.4.3 alike: "Not synced: the merge did not complete (Merge
+  with strategy ort failed.)": a record's files, written into the folder after the
+  sync committed, make git's merge refuse to touch them. With 50 ms it fails only
+  rarely. It is 1.4.2's (the record apply and the sync are unchanged in 1.4.3) and
+  stays open: a fix belongs in the app, not in PR 16.
+- **Reading a bench.** `state` returns Qt's own `saveState()` of the workspace and
+  the exported layout (with each group's blob); `shown()` decodes them with this
+  checkout's decoder into a fitted tree, so every version is read the same way. It
+  also returns the status-bar messages since the last state, the copies kept aside
+  (`<id>.working-*.json`, `*.restore-failed-*`), device requests, window and
+  workspace sizes, and on 1.4.3 the intent and the store.
+- **The tests** (`tests/test_mixed_fleet.py`, marker `fleet`, 14 cases and the
+  probe above):
+  - **Every drag must move** the splits it is meant to move, by at least 2 points,
+    on whatever version runs it (`_drag`, from Qt's state before and after). At
+    1600x1000 the seeded layout's group box sits at its minimum width and its second
+    panel at its own, so a drag inside it moved nothing on 1.4.2 or 1.4.3: the
+    arrangements (`_arrange`) now first widen the group box from its left edge, then
+    drag inside it in the direction that is not clamped.
+  - **The alternation**, 10 rounds, in five variants: the 1.4.3 bench A upgraded
+    from 1.4.2 or fresh, × a layout with a shared arrangement (made by File ▸ Add
+    Layout) or without one; without one, A shows its own (`local`, fresh) or the one
+    it pinned (rule 2: its 1.4.2 one, upgraded; or "pinned", fresh, the blob of the
+    1.4.2 bench's last publish, which A's first open decoded by rule 3). The 1.4.2
+    bench B runs at another window size (1440x900), with an instrument plugged in
+    (`plug_in`), so its writes never carry A's arrangement or an empty device list
+    by accident. It reopens or restarts and autosaves (bug b), git-syncs, drags its
+    own separators in rounds 1, 4 and 7, and edits content in three rounds (once
+    offline); fresh 1.4.2 benches open the project in rounds 3 and 8; A takes it all
+    in, reopens or restarts, and edits content every round (twice in round 6, once
+    offline). Asserted every round: A's intent and what Qt shows never move, while
+    the file A takes in holds another arrangement (in at least 8 of the 10 rounds);
+    with a key, A's content write puts the key back into the file, the record and
+    the repository with blobs that hold it (the group box's too), and without one it
+    never writes a key; that write keeps the file's `version`, `devices`,
+    `dock.geometry` and `dock.window` (B's, or the fresh bench's) in all three
+    (§8.5.9); content arrives on both sides; each bench publishes once per content
+    edit and never otherwise (the restore rides on that publish; an edit made
+    offline is one unsent publish and one at the reconnect); no arrangement news
+    line; and the upgrade itself changes nothing on screen (G6).
+  - A 1.4.0, 1.4.1 and 1.4.2 bench opening the layout fresh (bug b, pushed by git)
+    costs the 1.4.3 bench nothing at a reopen and a restart, and its next content
+    write restores the key, with blobs (the group box's too) that hold it, in the
+    file, the record and the repository (the data-safety review's probe inverted).
+  - A 1.4.0, 1.4.1 and 1.4.2 bench's File ▸ Open of a layout 1.4.3 made keeps its
+    window, requests no device, and shows the Legacy blob's arrangement (the top
+    level within 3 points; 1.4.2's own group restore is bug a).
+  - 1.4.0 publishing at every autosave: the key comes back with each 1.4.3 content
+    write, no notice, no copy, the arrangement unchanged.
+  - Rollback to 1.4.2 and back: 1.4.2 shows this bench's own arrangement (closer to
+    it than to the key, with 1.4.2's restore flaws), never touches the store (its
+    bytes are compared), drops the key; a drag made under 1.4.2 becomes `local` at
+    the upgrade back, with no notice, no arrangement news line and no copy kept
+    aside; the shared one stays the key's, the replaced `local` is kept as `before`
+    (`older version`), and the next content write restores the key with its blobs in
+    the file, the record and the repository, keeping the window 1.4.2 wrote.
+  - Two Shares and competing restores: A's Add Layout, then C's Add Layout replacing
+    it (a later stamp, another group split too), a 1.4.2 bench drops the key, A
+    restores its earlier key, C keeps and restores its later one, and A shows C's at
+    its next reopen (with the arrangement news line naming C); file, record and
+    repository end on C's key with blobs that hold it. File ▸ Add Layout over an
+    existing layout is 14b's only way to give a layout a new shared arrangement;
+    Share (14c) joins the tests when it is built.
+- **Deviations from §8.5.11, and why.**
+  - **Copies kept aside.** "Neither side keeps a copy aside or shows a notice"
+    holds while only the 1.4.3 bench edits content (§8.5.9's alternation). Once the
+    1.4.2 bench edits content too, 1.4.2's content rule (`reopen_choice`, "changed
+    elsewhere" with `wrote`) keeps a session aside whenever a colleague's content
+    replaces content this bench wrote itself, on both benches. That is content sync
+    (decision 5, unchanged), not the arrangement. The alternation therefore asserts:
+    no notice on the 1.4.3 bench in a round where the 1.4.2 bench changed only the
+    arrangement, and a copy only by that rule, at most one per such round, holding
+    that bench's own last write (`_Copies`): in ten rounds, at most three per bench
+    (four for the 1.4.2 bench in the "pinned" variant, whose publish comes first).
+  - **1.4.0's bug #20.** A 1.4.0 bench republishes its stale session over a
+    colleague's edit (fixed in 1.4.1). The 1.4.0 test shows the layout's latest
+    content on 1.4.0 with File ▸ Open in its rounds, and ends with one round of #20:
+    the 1.4.3 bench then shows 1.4.0's content with a notice and keeps its own edit
+    in a copy (the rule above), and its arrangement does not move.
+  - **Order** (`panel_order`, bar, readout and legend order) is PR 15's and is not
+    asserted yet.
+  - **The fidelity tolerance** is 0.1 point, or one pixel where 0.1 point is less
+    than a pixel: Qt lays docks out in whole logical pixels (as in 14a's tests).
+- **The fidelity measurement** (`tests/harness/arrangement_fidelity.py`, marker
+  `fidelity`, `tests/test_arrangement_fidelity.py`). The two scenarios of §8.5.11 are
+  built at 1600x1000 and their arrangement applied there as an intent (as a restore
+  applies it). Every split is measured against that intent, the arrangement the app
+  keeps and restores: at 1600x1000 first (what the widgets show there is reported
+  as `measured`, and must match the intent within the tolerance unless clamped),
+  then at 1024x640, 1280x720, 1600x1000, 1920x1080, 2560x1440 and 3200x1800, live
+  (a resize: the Keeper) and through a restart (the window left at that size, the
+  app closed and started on the same data root), with the error at the first frame
+  painted after each. With `QT_SCALE_FACTOR=1.25` the sizes are device pixels, so
+  the logical workspace shrinks as on a screen set to 125 %; given as logical sizes,
+  the 1.25 run repeated the scale-1 run exactly. A split is clamped when one of its
+  laid-out docks sits at its minimum along the split's axis; an area's share when any
+  dock of the scope does along that axis. Measured (worst unclamped split, live =
+  restart = first frame): scale 1, 0.03-0.14 points; scale 1.25, 0.02-0.19 points.
+  - The same rule fixed `_split_errors` in `tests/test_arrangement.py`: it counted
+    a dock parked behind a tab (Qt moves it off the area) as clamped, so the root
+    split of the 14a scenario was never checked. It holds.
+- **What it catches.** With `FERRODAC_FLEET_CURRENT` set to the 1.4.2 tree, all 14
+  fleet tests fail (the keyed ones find no key; in the keyless alternations the
+  arrangement of the "new" bench moves at the upgrade, or it keeps no arrangement
+  record). Mutants of 1.4.3, each run as the new bench: restore never (caught in
+  round 1); rule 2 off (round 1 of the upgraded and of the "pinned" keyless
+  alternation); a content write that empties `devices` and drops `dock.geometry`
+  and `dock.window` (round 1 of the upgraded alternations, and the rollback); a
+  restore that keeps the file's group blobs (round 1 of the fresh keyed
+  alternation, the fresh-open and the two-Shares tests); a reopen that keeps the
+  session aside when nothing changed (the rollback, at the upgrade back). With the
+  publish bookkeeping taken out of `hub_publish`, the alternation fails in round 7
+  (the echo of round 6's first publish is published again). With the Keeper's size
+  pass disabled after the first one, the fidelity measurement reports 147 splits
+  off by 20-57 points.
+- **What runs where.** The fleet and fidelity tests are opt-in (`tests/conftest.py`):
+  they run when `-m` names their marker or with `FERRODAC_FLEET=1` /
+  `FERRODAC_FIDELITY=1`, and are skipped otherwise. CI runs both in the job "mixed
+  fleet + fidelity" on Linux, which fetches the three release tags first, sets
+  `FERRODAC_FLEET_REQUIRE=1` (a missing release fails instead of skipping) and
+  uploads the fidelity report. `tests/test_fleet_harness.py` (the hub model, the
+  publish stub, the extraction, the state reader, `moved`, the opt-in rule) is
+  Qt-free and runs in every job, Windows included. The fleet and fidelity tests
+  are skipped on Windows whatever is asked (`tests/harness/optin.py`): the fleet
+  reads its benches with `select()` on pipes, which Windows offers only for
+  sockets, and Qt splits the virtual screen's path in `QT_QPA_PLATFORM` at the
+  drive's colon. They are made for Linux, where CI runs them. Locally: `make
+  test-fleet`. On the dev box the fleet takes about 9 minutes and the fidelity
+  measurement about 30 seconds.
+- **Not in 16:** the design's "1.4.2 blob, restored as today" column (the fleet
+  tests against the 1.4.2 tree show its drift instead); the real gRPC hub in the
+  loop; a Share variant (14c) and the order checks (15).
 
 ---
 

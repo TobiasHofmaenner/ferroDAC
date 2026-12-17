@@ -115,6 +115,8 @@ faulthandler_timeout = 300
 markers = [
     "integration: real-gRPC end-to-end against an in-process hub (needs grpcio)",
     "ui: needs PySide6 / offscreen Qt",
+    "fleet: mixed-fleet harness, benches of released versions in processes of their own (opt-in: -m fleet or FERRODAC_FLEET=1)",
+    "fidelity: arrangement fidelity measurement on a large virtual screen (opt-in: -m fidelity or FERRODAC_FIDELITY=1)",
 ]
 # the in-process gRPC servers emit teardown noise at GC — not a test failure; an
 # exception escaping a background thread IS one (it would otherwise pass as a warning).
