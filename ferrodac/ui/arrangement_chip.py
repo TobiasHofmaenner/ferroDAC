@@ -1,7 +1,8 @@
 """The arrangement chip, its texts and the Save arrangement as new layout dialog
 (DESIGN §8.5.6, §8.5.10; PR 14c).
 
-The chip sits in the status bar beside the sync and tag-lock chips. It is hidden
+The chip sits in the status bar beside the sync and tag-lock chips; the actions are
+also buttons on the main toolbar, right of Edit layout (``TB_*``, ``LIT_STYLE``). It is hidden
 while the dashboard shows the open layout's shared arrangement as this machine knows
 it, and has three states: this bench's arrangement differs from the shared one; it
 differs and a newer shared one arrived while the layout is open; or it does not
@@ -95,8 +96,8 @@ def shared_text(name: str) -> str:
 
 
 def reset_text() -> str:
-    return ("Arrangement reset to the shared one (this bench only). View ▸ Arrangement "
-            "▸ Undo reset brings yours back.")
+    return ("Arrangement reset to the shared one (this bench only). Undo reset on the "
+            "toolbar brings yours back.")
 
 
 def shown_now_text(name: str, info: "dict | None") -> str:
@@ -226,6 +227,24 @@ def exists_text(name: str, typed: "str | None" = None) -> str:
     return (f"A layout named {q(name)} already exists{case}. Save arrangement as new "
             "layout never replaces a layout: choose another name.")
 
+
+
+# -- the toolbar's buttons (user request 2026-12-17: the actions in sight) ----------
+#: the buttons' short texts; their tooltips are the menus' (whom each reaches, or why
+#: it does not apply)
+TB_SHARE, TB_SAVE_AS, TB_RESET = "Share arrangement", "Save as new layout…", "Reset"
+TB_SHOW, TB_UNDO, TB_BACK = "Show shared now", "Undo reset", "Back to mine"
+#: the button for what the chip's state asks (Share while this bench's arrangement
+#: differs, Show shared now when a newer one arrived) is lit in the chip's colour
+LIT_STYLE = (f"QToolButton{{color:#0b0f16;background:{CHIP_COLOR};border-radius:3px;"
+             "padding:2px 8px;font-weight:700;}"
+             f"QToolButton:hover{{background:{CHIP_HOVER};}}")
+
+
+def unchanged_save_as_text(name: str) -> str:
+    """The toolbar's Save as new layout while the shared arrangement is on screen."""
+    return (already_shared_text(name) + " To keep a copy of the layout as it is: "
+            "View ▸ Arrangement ▸ Save arrangement as new layout…")
 
 # -- the chip ------------------------------------------------------------------------
 class ArrangementChip(QToolButton):

@@ -980,7 +980,6 @@ class MainWindow(QMainWindow):
         tb.setObjectName("MainToolBar")
         tb.setMovable(False)
         tb.addAction("🔌 Devices", self._open_devices)
-        tb.addAction(self.edit_action)
         tb.addSeparator()
         self.record_action = tb.addAction("● Record", self._toggle_record)
         tb.addAction("＋ Tag", self._add_tag)
@@ -989,6 +988,12 @@ class MainWindow(QMainWindow):
         tb.addAction("📄 Docs", self._open_docs)
         tb.addSeparator()
         tb.addAction(self.hub_action)
+        # the layout's buttons, right of the Cloud (user request 2026-12-17): Edit
+        # layout, then the arrangement's Share / Save as new layout / Reset, in sight
+        # (they were a right-click or a menu away), greyed while they do not apply
+        tb.addSeparator()
+        tb.addAction(self.edit_action)
+        self._arr_actions.add_to_toolbar(tb)
 
     def _timeline_sources(self) -> dict:
         """{key: device-qualified name} for the Timeline: the dashboard's LIVE sources
@@ -7880,7 +7885,9 @@ def apply_dark_theme(app: QApplication) -> None:
     app.setPalette(pal)
     # menus only: a disabled entry ("Add recording at … (not recorded yet)", "(no
     # procedure with a manual trigger)") is drawn muted — the palette above gives
-    # every colour group the same text colour, so it looked clickable
+    # every colour group the same text colour, so it looked clickable (a toolbar's
+    # disabled button, e.g. Share arrangement with nothing to share, is muted by the
+    # style sheet below)
     menu_pal = QPalette(pal)
     for role in (QPalette.ColorRole.Text, QPalette.ColorRole.WindowText,
                  QPalette.ColorRole.ButtonText):
@@ -7896,6 +7903,8 @@ def apply_dark_theme(app: QApplication) -> None:
         QPushButton:checked, QToolButton:checked { background:#4dabf7;
             color:#0b0b10; border-color:#4dabf7; }
         QToolButton::menu-indicator { image: none; }
+        QToolBar QToolButton:disabled { color:#5f6a7a; background:#161b24;
+            border-color:#1f2633; }
         QStatusBar { color:#8b95a4; }
         QDockWidget::title { background:#171c26; padding:5px 8px; font-weight:700; }
         QToolBar { background:#11151c; border:none; spacing:6px; padding:4px; }
