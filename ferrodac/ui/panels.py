@@ -57,6 +57,7 @@ from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
 from ._common import FLAG_COLOR, clock_text, color_for, fmt, recording_entry
+from .logticks import Steps, log_tick_texts, log_ticks
 from .taglabels import (
     cluster_labels,
     cluster_suffix,
@@ -943,6 +944,64 @@ def _unit_label(unit: str):
     return f"[{u}]" if u.casefold() not in _ARBITRARY else None
 
 
+class _LogAxis(pg.AxisItem):
+    """The value (Y) axis of a plot that can go logarithmic: charts, spectra and the
+    spectrum over a waterfall. In LOG mode it labels at least two ticks at every
+    zoom level (logticks.log_ticks): pyqtgraph's own log axis labels only decades
+    and the 1..9 multiples, so a view zoomed in between two multiples (2.1e-7 to
+    2.9e-7 mbar) showed no value at all (2026-12-16 report). An axis of fixed
+    width (the spectrum over a waterfall, aligned with the waterfall's time axis)
+    gets the finest labels that still fit it: pyqtgraph silently drops a label
+    wider than its axis; when not even two labels fit (a deep zoom, a large font)
+    it tells ``on_width_needed`` the width they need. Display only: the view range,
+    the autorange and the data are untouched (DESIGN §22). LINEAR mode is
+    pyqtgraph's own, unchanged."""
+
+    #: Called on every log tick pass of an axis of fixed width with the width (px)
+    #: its labels need, so the owner can widen the axis (and its neighbours).
+    on_width_needed: Callable[[float], None] | None = None
+
+    def logTickValues(self, minVal, maxVal, size, stdTicks):  # noqa: N802 — pyqtgraph override
+        # pyqtgraph's own instance attributes (the Qt stubs see the methods they shadow)
+        style: dict = self.__dict__["style"]
+        metrics = QFontMetricsF(style.get("tickFont") or QFont())
+        # a label's height as pyqtgraph measures it for crowding (0.8 × the line)
+        text_px = 0.8 * metrics.height()
+        if self.fixedWidth is None or self.orientation not in ("left", "right"):
+            return log_ticks(minVal, maxVal, size, text_px)
+        # the room pyqtgraph's own auto width would give the labels (+2: its
+        # text rectangles are a little wider than the advance)
+        room = (self.fixedWidth - max(0, style["tickLength"])
+                - style["tickTextOffset"][0] - 2)
+        label = self.label                 # the axis title, drawn in the same width
+        if label is not None and label.isVisible():
+            room -= 0.8 * label.boundingRect().height()
+        shift = _si_shift(self.autoSIPrefixScale * self.__dict__["scale"])
+
+        def widest(values: list[float], steps: Steps) -> float:
+            texts = log_tick_texts(values, steps, shift)
+            return max((metrics.horizontalAdvance(t) for t in texts), default=0.0)
+
+        levels = log_ticks(minVal, maxVal, size, text_px,
+                           lambda values, steps: widest(values, steps) <= room)
+        if levels and self.on_width_needed is not None:
+            steps, values = levels[0]
+            self.on_width_needed(self.fixedWidth - room + widest(values, steps or ()))
+        return levels
+
+    def logTickStrings(self, values, scale, spacing):  # noqa: N802 — pyqtgraph override
+        if spacing is None:              # a minor level: ticks and grid lines, no text
+            return []                    # (pyqtgraph skips a level with no strings)
+        if not isinstance(spacing, tuple):           # not a level of logTickValues
+            return super().logTickStrings(values, scale, spacing)
+        return log_tick_texts(values, spacing, _si_shift(scale))   # per-tick steps
+
+
+def _si_shift(scale) -> float:
+    """log10 of an axis's SI-prefix scale (1e9 → 9): what it adds to a log tick."""
+    return math.log10(scale) if scale and scale > 0 else 0.0
+
+
 class _TimeViewBox(pg.ViewBox):
     """A time chart's view box: over the PLOT the mouse wheel zooms time (X) only and
     a left/middle drag pans time only, so Y keeps autoranging and every curve stays
@@ -975,7 +1034,8 @@ class ChartPanel(Panel):
         lay.setContentsMargins(0, 0, 0, 0)
         self.plot = pg.PlotWidget(
             viewBox=_TimeViewBox(),            # the wheel and a drag move time only
-            axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})  # absolute time
+            axisItems={"bottom": pg.DateAxisItem(orientation="bottom"),  # absolute time
+                       "left": _LogAxis(orientation="left")})  # labelled at any zoom
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.getAxis("bottom").enableAutoSIPrefix(False)
         # left too: auto-SI re-labels per autorange tick and can feed the axis-resize →
@@ -2675,7 +2735,7 @@ class SpectrumPanel(Panel):
         super().__init__(parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        self.plot = pg.PlotWidget()
+        self.plot = pg.PlotWidget(axisItems={"left": _LogAxis(orientation="left")})
         self.plot.showGrid(x=True, y=True, alpha=0.25)
         self.plot.setLabel("bottom", "x")
         self.plot.setLabel("left", "Intensity")
@@ -3175,11 +3235,15 @@ class SpectrumWaterfallPanel(Panel):
         self._logy = True
 
         # -- spectrum (top) --------------------------------------------------
-        self.p_spec = self.glw.addPlot(row=0, col=0)
+        self.p_spec = self.glw.addPlot(
+            row=0, col=0, axisItems={"left": _LogAxis(orientation="left")})
         self.p_spec.showGrid(x=True, y=True, alpha=0.25)
         self.p_spec.setLabel("left", "Intensity")
         self.p_spec.setLogMode(x=False, y=self._logy)
         self.p_spec.getAxis("left").setWidth(self._AXIS_W)
+        self.p_spec.getAxis("left").on_width_needed = self._axis_width_needed
+        self._axis_w = self._AXIS_W         # both left axes' width now
+        self._axis_w_due: int | None = None  # a width to apply after this paint
         self.p_spec.getAxis("bottom").setStyle(showValues=False)   # m/z shown below
         self.p_spec.getAxis("bottom").enableAutoSIPrefix(False)
         self.p_spec.enableAutoRange(x=False, y=True)
@@ -3245,11 +3309,34 @@ class SpectrumWaterfallPanel(Panel):
              {"min": 64, "max": 2000}),
         ]
 
+    def _axis_width_needed(self, need: float) -> None:
+        """The spectrum's log labels need ``need`` px of axis: both left axes take
+        that width (the two ViewBoxes stay aligned in x), never under _AXIS_W, and
+        narrow again only by more than 10 px (pyqtgraph's own hysteresis), so a
+        deep zoom or a large font never leaves the spectrum without Y labels.
+        Applied after the paint that asks: the layout must not change inside it."""
+        want = max(self._AXIS_W, math.ceil(need))
+        if want > self._axis_w or want < self._axis_w - 10:
+            if self._axis_w_due is None:
+                QTimer.singleShot(0, self, self._apply_axis_width)
+            self._axis_w_due = want
+
+    def _apply_axis_width(self) -> None:
+        want, self._axis_w_due = self._axis_w_due, None
+        if want is None or want == self._axis_w:
+            return
+        self._axis_w = want
+        self.p_spec.getAxis("left").setWidth(want)
+        self.p_wf.getAxis("left").setWidth(want)
+
     def apply_config(self, values):
         super().apply_config(values)
         if "logy" in values:
             self._logy = bool(values["logy"])
             self.p_spec.setLogMode(x=False, y=self._logy)
+            if not self._logy:                 # linear labels are pyqtgraph's own
+                self._axis_w_due = self._AXIS_W
+                self._apply_axis_width()
         if "hold" in values:
             self._hold = bool(values["hold"])
         if values.get("rows"):
