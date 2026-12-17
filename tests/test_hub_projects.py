@@ -342,16 +342,40 @@ def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, mon
 
     # the stall check is about PublishProject blocking the loop, not a garbage
     # collection pause landing in its window (0.13-0.27 s on Windows CI late in
-    # the suite): collect first, then keep the collector off while it runs
+    # the suite): collect first, then keep the collector off while it runs.
+    # Restore the collector's state, never force it on: once the qapp fixture has
+    # run, automatic collection is OFF for the session (install_gui_thread_gc), and
+    # turning it back on let collections run on worker threads and free QObjects
+    # there: the suite then SIGSEGVed at random later tests (2026-12-16).
+    was_enabled = gc.isenabled()
     gc.collect()
     gc.disable()
     try:
         asyncio.run(run())
     finally:
-        gc.enable()
+        if was_enabled:
+            gc.enable()
     assert gitea.calls == ["P1"]
     assert hub._projects["P1"].git_remote == "https://git/P1.git"
     assert Project(str(tmp_path / "p" / "P1")).git_remote == "https://git/P1.git"
+
+
+def test_the_deadline_test_leaves_automatic_gc_off_when_it_found_it_off(tmp_path,
+                                                                       monkeypatch):
+    """Regression (2026-12-16): the deadline test above pauses the collector while
+    it measures loop stalls, and it switched it back ON unconditionally. In a full
+    run the qapp fixture has switched automatic collection off for the session, so
+    from that test on collections ran on worker threads, freed QObjects there, and
+    the process SIGSEGVed at random later tests. It must restore what it found."""
+    was = gc.isenabled()
+    gc.disable()
+    try:
+        test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path,
+                                                                       monkeypatch)
+        assert not gc.isenabled()
+    finally:
+        if was:
+            gc.enable()
 
 
 def test_publish_inherits_stored_remote_without_provisioning(tmp_path):

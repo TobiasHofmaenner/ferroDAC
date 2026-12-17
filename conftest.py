@@ -14,13 +14,19 @@ or writes the real settings (the Windows registry, the macOS plist,
 ~/.config/ferroDAC).
 
 Qt window lifetime: every MainWindow a test builds through `make_window` is
-deleted when that test ends, an autouse safety net deletes any other new
+closed (the app's shutdown, shown or not, unless the test closed it) and deleted
+when that test ends, an autouse safety net deletes any other new
 MainWindow/TimelineWindow, and the session `qapp` fixture sweeps what is left
 while the QApplication is still alive. Widgets that survive to interpreter exit
 are deleted by PySide's QCoreApplication teardown, where destroying a chart's
 graphics items drops Python references that re-enter widget and QGraphicsScene
 teardown mid-destruction (SIGSEGV); with them gone the run exits through normal
 finalisation (atexit handlers, coverage data, the real exit status).
+
+Garbage collection: the session `qapp` fixture switches automatic collection off
+and drains it from a GUI-thread timer, as the app does (install_gui_thread_gc); an
+autouse check fails any later test that leaves it switched on or that stops or
+replaces that timer.
 
 Selection: a test that uses a Qt fixture (qapp, make_window, control_surface) is
 marked `ui` at collection, before -m selection, so the Qt-free gates (-m "not ui",
@@ -123,19 +129,38 @@ def _process_deferred_deletes() -> None:
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
-def _dispose_window(w) -> None:
-    """Delete one top-level window now, while the QApplication is alive: close it if
-    it is visible, deleteLater(), deliver the deferred delete, collect the Python
-    cycles that release, and deliver the deletes that collection queued."""
+def _dispose_window(w):
+    """Delete one top-level window now, while the QApplication is alive: close it
+    (the app's own shutdown) unless the test already did, deleteLater(), deliver the
+    deferred delete, collect the Python cycles that release, and deliver the deletes
+    that collection queued. Returns the exception closeEvent raised, if any (the
+    disposal completes anyway; _dispose_windows raises it once every window is
+    gone)."""
     import shiboken6
+    error = None
     if shiboken6.isValid(w):
-        if w.isVisible():
-            w.close()                    # the app's own shutdown (closeEvent)
+        # closeEvent is the app's shutdown. Qt delivers it on EVERY close() of a
+        # window that was never shown (most test windows; a shown window only on
+        # the first), so a test's own close() and this one would both run it. A
+        # MainWindow records that its shutdown ran (`_shut_down`, set by closeEvent,
+        # which also runs it only once): one the test closed is not closed again.
+        # A TimelineWindow's closeEvent is written to run twice (the app closes it
+        # again at quit). Until 2026-12 only VISIBLE windows were closed here: every
+        # hidden one left six threads running for the rest of the session (the
+        # engine's three bus pumps, the store writer's flusher, the task pool's
+        # worker, the procedures dispatcher), over a thousand late in a full run,
+        # which slowed it, and a crash's faulthandler dump lists only the newest 100
+        # threads, so it no longer showed the crashing one.
+        if not getattr(w, "_shut_down", False):
+            try:
+                w.close()
+            except Exception as e:       # noqa: BLE001 — raised by _dispose_windows
+                error = e
         mgr = getattr(w, "manager", None)
         if mgr is not None:
-            # closeEvent stops the device manager only for a SHOWN window; a hidden
-            # one (most tests) left its discovery QThread running, and a process
-            # that exited within a scan of its last window aborted in ~QThread
+            # A window that left its device manager running (closeEvent raised
+            # before stopping it) kept its discovery QThread, and a process that
+            # exited within a scan of its last window aborted in ~QThread
             # ("QThread: Destroyed while thread is still running"). stop() is
             # idempotent, wakes the scan loop at once and parks a thread still
             # probing for the exit reaper.
@@ -147,6 +172,19 @@ def _dispose_window(w) -> None:
     _process_deferred_deletes()
     gc.collect()
     _process_deferred_deletes()
+    return error
+
+
+def _dispose_windows(windows) -> None:
+    """Dispose every window in order, then raise what their closeEvents raised: one
+    exception as is, several as an ExceptionGroup holding them all. A test whose
+    window cannot shut down cleanly (e.g. a fake that the shutdown calls into)
+    errors at teardown, after all its windows are gone."""
+    errors = [e for e in (_dispose_window(w) for w in windows) if e is not None]
+    if len(errors) == 1:
+        raise errors[0]
+    if errors:
+        raise ExceptionGroup(f"closeEvent raised in {len(errors)} windows", errors)
 
 
 def _sweep_windows(app) -> None:
@@ -169,11 +207,20 @@ def _sweep_windows(app) -> None:
     _process_deferred_deletes()
 
 
+#: True once the qapp fixture has switched automatic garbage collection off for the
+#: session (install_gui_thread_gc); from then on it must stay off (see
+#: _automatic_gc_stays_off).
+_gui_thread_gc = False
+#: The GUI-thread collector timer the qapp fixture started; it must keep running.
+_session_gc_timer = None
+
+
 @pytest.fixture(scope="session")
 def qapp():
     """A single QApplication for the UI smoke tests. On teardown it deletes the
     windows still alive (see the module docstring) so the interpreter can exit
     normally."""
+    global _gui_thread_gc, _session_gc_timer
     from qtpy.QtWidgets import QApplication
     app = QApplication.instance() or QApplication([])
     _isolate_qsettings()
@@ -184,11 +231,63 @@ def qapp():
     # GUI-thread collector is exactly what app.main() installs.
     try:
         from ferrodac.diagnostics import install_gui_thread_gc
-        install_gui_thread_gc()
+        _session_gc_timer = install_gui_thread_gc()
+        _gui_thread_gc = True
     except Exception:                       # noqa: BLE001 — guard is best-effort
         pass
     yield app
     _sweep_windows(app)
+
+
+@pytest.fixture(autouse=True)
+def _automatic_gc_stays_off():
+    """Once the qapp fixture has switched automatic garbage collection off and
+    started the GUI-thread collector, a test that leaves automatic collection ON,
+    or the collector stopped or replaced, fails here (_check_gui_thread_gc)."""
+    yield
+    if _gui_thread_gc:
+        _check_gui_thread_gc()
+
+
+def _check_gui_thread_gc() -> None:
+    """Fail the running test (after repairing the state) when automatic garbage
+    collection is on or the session's GUI-thread collector timer no longer runs.
+
+    With automatic collection on, a collection runs on whichever thread allocates;
+    on a worker thread it frees QObjects there (a cross-thread destruction), and
+    the process SIGSEGVs later, in some other test's processEvents (2026-12-16: one
+    test's unconditional gc.enable() crashed full suites at random points from then
+    on). A test that pauses the collector restores the state it found: ``was =
+    gc.isenabled()`` … ``if was: gc.enable()``. Without the collector timer, cycles
+    are never collected for the rest of the session (main's test_gui_thread_gc
+    replaced it with a timer of its own and stopped that one, so the session's was
+    deleted). A test that installs a collector of its own puts the session's back:
+    ``diagnostics._gc_timer = <the one it found>``."""
+    global _session_gc_timer
+    import shiboken6
+
+    from ferrodac import diagnostics
+    problems = []
+    if gc.isenabled():
+        gc.disable()
+        problems.append("left automatic garbage collection ON for the rest of the "
+                        "session (the qapp fixture had switched it off): restore "
+                        "the state it found instead (was = gc.isenabled() ... if "
+                        "was: gc.enable())")
+    timer = _session_gc_timer
+    if timer is None or not shiboken6.isValid(timer):
+        problems.append("deleted the session's GUI-thread collector timer")
+        _session_gc_timer = diagnostics.install_gui_thread_gc()
+    else:
+        if diagnostics._gc_timer is not timer:
+            problems.append("replaced the session's GUI-thread collector timer "
+                            "(diagnostics._gc_timer): put the one it found back")
+            diagnostics._gc_timer = timer
+        if not timer.isActive():
+            problems.append("stopped the session's GUI-thread collector timer")
+            timer.start()
+    if problems:
+        pytest.fail("this test " + "; and ".join(problems), pytrace=False)
 
 
 @pytest.fixture(scope="session")
@@ -234,8 +333,7 @@ def make_window(qapp, tmp_path):
         return w
 
     yield make
-    for w in reversed(made):
-        _dispose_window(w)
+    _dispose_windows(reversed(made))
 
 
 @pytest.fixture(autouse=True)
@@ -257,8 +355,7 @@ def _dispose_leftover_windows():
     import shiboken6
     new = [w for w in app.topLevelWidgets()
            if _is_test_window(w) and shiboken6.getCppPointer(w)[0] not in before]
-    for w in new:
-        _dispose_window(w)
+    _dispose_windows(new)
 
 
 # -- selection: Qt-fixture tests are `ui` ------------------------------------------
