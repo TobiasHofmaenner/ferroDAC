@@ -1,6 +1,6 @@
 """A mixed fleet on one shared project (DESIGN §8.5.9, §8.5.11; PR 16).
 
-Benches of 1.4.0 and 1.4.2 (the real released code, pinned by commit:
+Benches of 1.4.0, 1.4.1 and 1.4.2 (the real released code, pinned by commit:
 ``tests/harness/fleet.py``) and of this checkout run in separate processes, each
 with its own data root and settings, on one hub project whose files also travel by
 git. They take turns: saves, publishes, git syncs, fresh opens, restarts, offline
@@ -12,12 +12,14 @@ These tests are slow (each bench is a process that builds the real MainWindow) a
 need the released sources, so they run only when asked for: ``-m fleet`` or
 ``FERRODAC_FLEET=1`` (``tests/conftest.py``). CI runs them in their own job, with
 the release tags fetched. ``FERRODAC_FLEET_CURRENT=<tree>`` runs another build as
-the new bench: with the 1.4.2 tree there, every test here fails.
+the new bench: with the 1.4.2 tree there, every test here fails (but the probe of
+an open race at the end, an expected failure of 1.4.2 and 1.4.3 alike).
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 
 import pytest
@@ -37,6 +39,14 @@ CONTENT = {"panels": [
     {"id": "numeric-6", "kind": "numeric", "title": "Current", "group": "group-4"}],
     "detectors": [], "processors": [], "routes": {}, "default_sink": "chart-1"}
 SEED = {"version": 1, "devices": [], "layout": CONTENT, "dock": {}}
+
+# The instrument the 1.4.2 bench B has plugged in: every file B rebuilds lists it
+# under "devices" (fleet_bench.op_plug_in). No bench discovers it.
+B_INSTRUMENT = {"uuid": "b0b0b0b0b0b04000800000000000b001", "driver": "fake_temp",
+                "hardware_id": "SIM-TEMP-B", "friendly": "Bake-out thermometer",
+                "friendly_user": True, "options": {}, "rate_hz": 1.0, "sink_values": {}}
+# B's window: not A's size, so what B writes is never A's arrangement by accident.
+B_SIZE = (1440, 900)
 
 # The words of a notice that says the layout's content changed on another bench, or
 # that a dashboard was kept aside.
@@ -84,6 +94,15 @@ def _intent(state):
     return state["intent"] if state.get("intent") is not None else fleet.shown(state)
 
 
+def _record(state, name):
+    """A bench's arrangement record of layout ``name`` (1.4.3's store); an older
+    build run as the new bench has none, which fails here, not with a TypeError."""
+    rec = ((state.get("store") or {}).get("layouts") or {}).get(name)
+    assert rec is not None, (f"bench {state['bench']} ({state['version']}) keeps no "
+                             f"arrangement record of {name}")
+    return rec
+
+
 def _key_of(data):
     return (data or {}).get("arrangement")
 
@@ -100,12 +119,43 @@ def _key_tree(key):
     return A.canonical({k: key[k] for k in ("format", "areas", "groups")})
 
 
-def _arrange(bench, group=True):
+def _drag(bench, panel, dx, group=None, at_least=2.0):
+    """A real separator drag (``fleet_bench.op_drag``) that must move the splits of
+    its scope (the workspace, or the group box ``group``) by ``at_least`` points on
+    this bench, whatever its version: a drag that a dock's minimum size swallows
+    would test nothing. Returns how far they moved."""
+    r = bench.drag(panel=panel, dx=dx, group=group)
+    pts = fleet.moved(fleet.shown({"session": r["before"]}),
+                      fleet.shown({"session": r["after"]}), group or "")
+    assert at_least <= pts < math.inf, (bench.name, bench.version, panel, dx, group, pts)
+    return pts
+
+
+def _arrange(bench):
     """This bench's own arrangement, made with real mouse drags: the first chart
+    narrower, the group box wider (from its left edge: at 1600x1000 the box sits
+    at its minimum width, and its second panel at its own), then the group box's
+    first panel narrower. Each drag must move its splits (``_drag``)."""
+    _drag(bench, "chart-1", -120)
+    _drag(bench, "chart-3", -130)
+    _drag(bench, "chart-5", -30, group="group-4")
+
+
+def _rearrange(bench):
+    """Another arrangement, made on top of ``_arrange``'s: the second chart
     narrower, the group box's first panel wider."""
-    bench.drag(panel="chart-1", dx=-180)
-    if group:
-        bench.drag(panel="chart-5", dx=90, group="group-4")
+    _drag(bench, "chart-2", -60)
+    _drag(bench, "chart-5", 30, group="group-4")
+
+
+def _for_older(data):
+    """What a 1.4.3 bench must leave in a shared file for older benches (§8.5.9):
+    its ``version``, ``devices``, and the window (``dock.geometry``,
+    ``dock.window``)."""
+    data = data or {}
+    dock = data.get("dock") if isinstance(data.get("dock"), dict) else {}
+    return {"version": data.get("version"), "devices": data.get("devices"),
+            "geometry": dock.get("geometry"), "window": dock.get("window")}
 
 
 def _sync(bench):
@@ -176,29 +226,43 @@ class _Copies:
             self.wrote = None
 
 
-@pytest.mark.parametrize("keyed", [True, False], ids=["shared-key", "no-key"])
-@pytest.mark.parametrize("upgraded", [True, False], ids=["upgraded", "fresh"])
-def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keyed,
-                                                        upgraded):
+@pytest.mark.parametrize("upgraded,keyed,own", [
+    pytest.param(True, True, False, id="upgraded-shared-key"),
+    pytest.param(True, False, False, id="upgraded-no-key"),
+    pytest.param(False, True, False, id="fresh-shared-key"),
+    pytest.param(False, False, True, id="fresh-no-key"),
+    pytest.param(False, False, False, id="fresh-no-key-pinned")])
+def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, upgraded,
+                                                        keyed, own):
     """Ten rounds on one hub layout whose file also travels by git. The 1.4.2 bench
-    B takes A's changes in (records, git), reopens (every third round: restarts),
-    and its autosave rewrites the file with its own arrangement and without the key
-    (bug b), which its git sync pushes; in rounds 2, 5 (offline) and 9 it also
-    edits content, published. In rounds 3 and 8 a 1.4.2 bench that never had the
-    project opens it fresh and syncs. The 1.4.3 bench A takes it all in, reopens
-    (every third round: restarts) and edits content every round, once offline.
+    B (another window size, an instrument plugged in) takes A's changes in
+    (records, git), reopens (every third round: restarts), and its autosave
+    rewrites the file with its own arrangement, window and devices and without the
+    key (bug b), which its git sync pushes; in rounds 1, 4 and 7 it drags a
+    separator first, and in rounds 2, 5 (offline) and 9 it also edits content,
+    published. In rounds 3 and 8 a 1.4.2 bench that never had the project opens it
+    fresh and syncs. The 1.4.3 bench A takes it all in, reopens (every third
+    round: restarts) and edits content every round, twice in round 6, once
+    offline.
 
     A is upgraded from 1.4.2 (its own 1.4.2 arrangement is what it shows) or
     fresh. The layout either has a shared arrangement (A made it with File ▸ Add
-    Layout, so its file has the key) or none (A's arrangement stays this bench's).
+    Layout, so its file has the key) or none: then A shows the arrangement it
+    pinned (rule 2: its 1.4.2 one when upgraded, else the blob of B's last
+    publish, which its first open of the layout decoded: "pinned") or its own
+    (``local``, "fresh-no-key").
 
     Asserted every round: A's arrangement never changes (its intent, and what Qt
-    shows); with a key, A's content write puts the key back into the file, the
-    record and the repository, with Legacy blobs that hold that arrangement, and
-    without one A never writes a key; every content edit reaches the other bench;
-    each bench publishes once per content edit and never otherwise; A shows a
-    notice only after B changed content, and no arrangement news line; a bench
-    keeps a copy aside only by 1.4.2's content rule (``_Copies``)."""
+    shows), although the file it takes in holds another; with a key, A's content
+    write puts the key back into the file, the record and the repository, with
+    Legacy blobs that hold that arrangement, and without one A never writes a
+    key; A's write keeps the file's version, devices and window (B's) in all
+    three; every content edit reaches the other bench; each bench publishes once
+    per content edit (offline: once, unsent, and once at the reconnect) and
+    never otherwise; A shows a notice only after B changed content, and no
+    arrangement news line; a bench keeps a copy aside only by 1.4.2's content
+    rule (``_Copies``)."""
+    from ferrodac.core import arrangement as A
     _need(fleet_cache, "1.4.2")
     world.seed({"Main": SEED})
     if upgraded:                                     # A ran 1.4.2 first, arranged
@@ -208,13 +272,22 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
         _sync(a)
         shown_142 = fleet.shown(a.state())
         a.quit()
-    b, _ = _start(world, "B", "1.4.2")
+    b, _ = _start(world, "B", "1.4.2", size=B_SIZE)
+    b.plug_in(entries=[B_INSTRUMENT])
     b.autosave()
+    pinned = not (upgraded or keyed or own)
+    if pinned:                                       # B published the layout last:
+        b.rename(panel="chart-1", title="Pressure B0")   # the record A gets first
+        b.autosave()                                 # holds B's blob
+        b_wrote = fleet.titles(b.state())
     _sync(b)
     a, st = _start(world, "A", fleet.CURRENT)
+    if pinned:                                       # A's first open of the layout:
+        rec = _record(st, "Main")                    # rule 3 decodes the blob, once
+        assert rec["from"] == "blob" and _same(rec["shared"], fleet.shown(st)), rec
     if upgraded:                                     # the upgrade changes nothing on
         assert fleet.max_points(fleet.shown(st), shown_142) <= 1.0   # screen (G6),
-        rec = st["store"]["layouts"]["Main"]         # lights no chip, names no
+        rec = _record(st, "Main")                    # lights no chip, names no
         assert rec.get("local") is None and rec["from"] == "blob"    # shared one
         assert not [m for m in st["messages"] if "with the arrangement" in m]
     a.deliver()
@@ -222,7 +295,7 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
     st = a.reopen()
     name = "Main"
     if keyed:
-        _arrange(a, group=not upgraded)
+        (_rearrange if upgraded else _arrange)(a)
         name = "Bake-out"
         st = a.add_layout(name=name)
         _sync(a)
@@ -232,28 +305,35 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
         b.open_layout(name=name)                    # B opens the new layout
         b.autosave()
         _sync(b)
-    elif not upgraded:
+    elif own:
         _arrange(a)                                  # A's own arrangement (local)
+        assert a.wait_autosave()                     # the gesture's save
         st = a.state()
+    rec = _record(st, name)
+    if not keyed:                                    # what holds A's arrangement:
+        assert (rec.get("local") is not None) == own, rec   # its own, or rule 2
     intent0, shown0 = _intent(st), fleet.shown(st)
     assert st["layout"] == name
     titles = dict(fleet.titles(st))
     copies = {"A": _Copies("A"), "B": _Copies("B")}
-    fresh = 0
+    if pinned:
+        copies["B"].wrote_content(b_wrote)
+    fresh = other = 0
 
     for i in range(1, 11):
         b_edits = i in (2, 5, 9)
         sent = {n: len(world.hub.published(n)) for n in ("A", "B")}
+        unsent = {n: len(world.hub.unsent(n)) for n in ("A", "B")}
         # -- B (1.4.2): takes A's changes in, reopens, writes its own arrangement
         b.deliver()
         _sync(b)
         b, st_b = _restart(world, b) if i % 3 == 0 else (b, b.reopen())
         assert st_b["layout"] == name, (i, st_b["layout"])
         assert fleet.titles(st_b) == titles, (i, fleet.titles(st_b), titles)
-        copies["B"].check(b, st_b, colleague_wrote=True, where=i)
+        copies["B"].check(b, st_b, colleague_wrote=i > 1, where=i)   # A: every round
         b.autosave()                                 # device activity: bug b
-        if i in (4, 7):
-            b.drag(panel="chart-2", dx=60)           # B rearranges its own screen
+        if i in (1, 4, 7):                           # B rearranges its own screen
+            _drag(b, "chart-2", 50 if i == 4 else -50)
             b.autosave()
         if b_edits:
             if i == 5:
@@ -286,30 +366,46 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, keye
             assert not _notices(st), (i, st["messages"])
         assert not [m for m in st["messages"] if "with the arrangement" in m], i
         copies["A"].check(a, st, colleague_wrote=b_edits, where=i)
+        taken_in = _file(a, name)                    # the file as an older bench wrote it
+        older = _for_older(taken_in)
+        assert older["version"] == 1 and older["geometry"], (i, older)   # B's (F's in
+        assert older["devices"] == ([] if i in (3, 8) else [B_INSTRUMENT]), i  # 3, 8)
+        other += bool(A.diff(_blob_tree(taken_in, fleet.rows(st)), intent0))
         if i == 7:
             a.offline()
-        titles["chart-2"] = f"Temperature A{i}"
-        a.rename(panel="chart-2", title=titles["chart-2"])
-        a.autosave()
+        for panel, base in ([("chart-2", "Temperature"), ("chart-3", "Flow")]
+                            if i == 6 else [("chart-2", "Temperature")]):
+            titles[panel] = f"{base} A{i}"           # round 6: two edits, two publishes
+            a.rename(panel=panel, title=titles[panel])
+            a.autosave()
         copies["A"].wrote_content(titles)
         if i == 7:
             a.online()                               # the edit goes up at reconnect
         _sync(a)
         on_disk = _file(a, name)
         rec = world.record_layout(name)
-        if keyed:
-            assert _key_of(on_disk) == key, i
-            assert _key_of(rec) == key, i
-            assert _key_of(world.remote_layout(name)) == key, i
-            assert _same(_blob_tree(on_disk, fleet.rows(st)), _key_tree(key)), i
-        else:
-            assert _key_of(on_disk) is None and _key_of(rec) is None, i
+        remote = world.remote_layout(name)
+        for where, got in (("file", on_disk), ("record", rec), ("repository", remote)):
+            assert _for_older(got) == older, (i, where, _for_older(got), older)
+            if keyed:
+                assert _key_of(got) == key, (i, where)
+                assert _same(_blob_tree(got, fleet.rows(st)), _key_tree(key)), (i, where)
+            else:
+                assert _key_of(got) is None, (i, where)
         assert {p["id"]: p["title"] for p in rec["layout"]["panels"]} == titles, i
         # one publish per content edit, on both sides: no restore, reopen, restart,
-        # sync or arrangement write publishes (#20's guard, §8.5.4's restore)
-        assert len(world.hub.published("A")) - sent["A"] == 1, i
+        # sync, echo or arrangement write publishes (#20's guard, §8.5.4's restore);
+        # an edit made offline is not sent, and goes up once at the reconnect
+        assert len(world.hub.published("A")) - sent["A"] == (2 if i == 6 else 1), i
+        assert len(world.hub.unsent("A")) - unsent["A"] == (1 if i == 7 else 0), i
         assert len(world.hub.published("B")) - sent["B"] == (1 if b_edits else 0), i
+        assert len(world.hub.unsent("B")) - unsent["B"] == (1 if i == 5 else 0), i
 
+    # the older benches' writes held another arrangement than A's in most rounds
+    # (all but the fresh benches' defaults, when A shows a default too): rule 2 (or
+    # A's own) had something to resist
+    assert other >= 8, other
+    print(f"rounds in which A took in another arrangement than its own: {other}")
     b.deliver()
     _sync(b)
     st_b = b.reopen()
@@ -340,7 +436,8 @@ def test_an_older_bench_opening_the_layout_fresh_costs_the_143_bench_nothing(
     default over the file and drops the key (bug b; 1.4.0 publishes it at once),
     and its git sync pushes that. The 1.4.3 bench that made the layout takes it in
     (record and git) and reopens: no notice, no copy kept aside, its arrangement and
-    the content as they were. Its next content write puts the key back."""
+    the content as they were. Its next content write puts the key back, with
+    Legacy blobs (the group box's too) that hold it."""
     _need(fleet_cache, old)
     world.seed({"Main": SEED})
     a, st, key = _keyed_layout(world)
@@ -365,9 +462,11 @@ def test_an_older_bench_opening_the_layout_fresh_costs_the_143_bench_nothing(
     a.rename(panel="chart-3", title="Flow (l/min)")
     a.autosave()
     _sync(a)
-    assert _key_of(_file(a, "Bake-out")) == key
-    assert _key_of(world.record_layout("Bake-out")) == key
-    assert _key_of(world.remote_layout("Bake-out")) == key
+    for got in (_file(a, "Bake-out"), world.record_layout("Bake-out"),
+                world.remote_layout("Bake-out")):            # the key, and blobs that
+        assert _key_of(got) == key                           # hold it (the group box's
+        assert _same(_blob_tree(got, fleet.rows(st)), _key_tree(key))   # too: not the
+    #                                                          older bench's default)
 
 
 @pytest.mark.parametrize("old", ["1.4.0", "1.4.1", "1.4.2"])
@@ -454,17 +553,18 @@ def test_a_rollback_to_142_and_the_upgrade_back_lose_no_arrangement(world, fleet
     this bench's own arrangement of the open layout (from working.json), never
     touches the arrangement store, and drops the key of the file it rewrites.
     A drag made under 1.4.2 is what the upgrade back shows, as this bench's own
-    (``local``); the shared arrangement is still the key's, the arrangement it
-    replaced is kept as ``before``, and the next content write restores the key."""
+    (``local``), with no notice, no arrangement news line and no copy kept aside;
+    the shared arrangement is still the key's, the arrangement it replaced is kept
+    as ``before``, and the next content write restores the key, with its blobs, in
+    the file, the record and the repository, and keeps the window 1.4.2 wrote."""
     _need(fleet_cache, "1.4.2")
     world.seed({"Main": SEED})
     a, st, key = _keyed_layout(world)
-    a.drag(panel="chart-2", dx=120)                 # this bench's own (local)
+    _drag(a, "chart-2", -80)                        # this bench's own (local)
     assert a.wait_autosave()                        # the drag's save (1.5 s debounce)
     st = a.state()
     mine, titles = _intent(st), fleet.titles(st)
-    store = st["store"]
-    rec = store["layouts"]["Bake-out"]
+    rec = _record(st, "Bake-out")
     assert rec["local"] is not None and _same(rec["local"], mine, tol=0.01)
     store_path = a.py("result = w._arrangement_store().path")
     a.quit()
@@ -478,7 +578,7 @@ def test_a_rollback_to_142_and_the_upgrade_back_lose_no_arrangement(world, fleet
         fleet.max_points({**got, **top}, {**_key_tree(key), **top})   # restore flaws
     a.autosave()
     assert _key_of(_file(a, "Bake-out")) is None    # 1.4.2 drops it (bug b)
-    a.drag(panel="chart-1", dx=150)                 # a change made under 1.4.2
+    _drag(a, "chart-1", 150)                        # a change made under 1.4.2
     a.autosave()
     st = a.state()
     under_142 = fleet.shown(st)
@@ -488,14 +588,23 @@ def test_a_rollback_to_142_and_the_upgrade_back_lose_no_arrangement(world, fleet
 
     a, st = _start(world, "A", fleet.CURRENT)       # the upgrade back
     assert st["layout"] == "Bake-out" and fleet.titles(st) == titles
+    assert not st["kept_aside"] and not _notices(st), st["messages"]
+    assert not [m for m in st["messages"] if "with the arrangement" in m]
     assert _same(_intent(st), under_142, tol=0.5)
-    rec = st["store"]["layouts"]["Bake-out"]
+    rec = _record(st, "Bake-out")
     assert _same(rec["local"], under_142, tol=0.5)
     assert _same(rec["shared"], _key_tree(key), tol=0.01)
     assert rec["before"]["why"] == "older version" and _same(rec["before"]["tree"], mine)
+    older = _for_older(_file(a, "Bake-out"))        # as 1.4.2 rewrote it, window and all
+    assert older["geometry"], older
     a.rename(panel="chart-3", title="Flow (after the upgrade)")
     a.autosave()
-    assert _key_of(_file(a, "Bake-out")) == key
+    _sync(a)
+    for got in (_file(a, "Bake-out"), world.record_layout("Bake-out"),
+                world.remote_layout("Bake-out")):
+        assert _key_of(got) == key and _for_older(got) == older
+        assert _same(_blob_tree(got, fleet.rows(st)), _key_tree(key))
+    assert not a.state()["kept_aside"]
 
 
 def test_two_shares_and_competing_restores_converge_on_the_later_one(world, fleet_cache):
@@ -504,7 +613,8 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     the key. A, which has not reopened since its own, restores the earlier key with
     its next content write; C keeps its later one at its reopen (rule 1) and
     restores it with its own content write; at A's next reopen A shows C's. Both
-    end on C's arrangement, and so do the record and the file."""
+    end on C's arrangement, and so do the file, the record and the repository,
+    with Legacy blobs (the group box's too) that hold it."""
     _need(fleet_cache, "1.4.2")
     world.seed({"Main": SEED})
     a, st_a0, key_a = _keyed_layout(world)
@@ -514,8 +624,8 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     c.switch()
     st_c = c.open_layout(name="Bake-out")
     assert _same(_intent(st_c), _key_tree(key_a), tol=0.01)
-    c.drag(panel="chart-1", dx=200)
-    c.drag(panel="chart-3", dx=-100)
+    _drag(c, "chart-1", 150)
+    _drag(c, "chart-5", 40, group="group-4")
     st_c = c.add_layout(name="Bake-out")            # replaces it: a second Share
     key_c = _key_of(_file(c, "Bake-out"))
     from ferrodac.core import arrangement as A
@@ -556,10 +666,53 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     a.rename(panel="chart-3", title="Flow (A again)")
     a.autosave()
     _sync(a)
-    assert _key_of(world.record_layout("Bake-out")) == key_c
-    assert _key_of(world.remote_layout("Bake-out")) == key_c
+    for got in (_file(a, "Bake-out"), world.record_layout("Bake-out"),
+                world.remote_layout("Bake-out")):    # C's key, and blobs that hold it
+        assert _key_of(got) == key_c                 # (the group box's too)
+        assert _same(_blob_tree(got, fleet.rows(st_a)), _key_tree(key_c))
     for path in _kept_aside(world):                 # 1.4.2's content rule only: what
         with open(path, encoding="utf-8") as fh:    # a bench wrote itself and a
             held = {p["id"]: p["title"]               # colleague's later content
                     for p in json.load(fh)["layout"]["panels"]}   # replaced
         assert held in wrote, path
+
+
+# -- an open item, measured (§8.5.16) --------------------------------------------------
+class SyncRaced(AssertionError):
+    """A git sync failed while hub records were applied during it."""
+
+
+@pytest.mark.xfail(raises=SyncRaced, strict=False, reason=(
+    "open, in 1.4.2 and 1.4.3 alike (DESIGN §8.5.16): hub records applied while a "
+    "git sync runs make its merge refuse the changed files ('Merge with strategy ort "
+    "failed.', once 'fatal: stash failed'), and the sync backs off for five minutes; "
+    "XPASS: not in these tries"))
+@pytest.mark.parametrize("version", ["1.4.2", fleet.CURRENT])
+def test_records_applied_while_a_git_sync_runs_do_not_fail_it(world, fleet_cache,
+                                                              version):
+    """What ``op_deliver`` keeps out of the other tests: a colleague (Q) edits the
+    layout three times (three records) and pushes, and the bench P (1.4.2, or this
+    checkout) starts a git sync and takes the records while it runs, as a real hub
+    delivers them: 10 to 80 ms apart, one spacing per try. Four tries; a failed
+    sync is reported as this test's expected failure, with the sync's message."""
+    _need(fleet_cache, "1.4.2")
+    world.seed({"Main": SEED})
+    p, _ = _start(world, "P", version)
+    q, _ = _start(world, "Q", fleet.CURRENT)
+    p.autosave()
+    _sync(p)
+    q.deliver()
+    _sync(q)
+    tries = []
+    for k, gap in enumerate((0.01, 0.03, 0.05, 0.08)):
+        for j, panel in enumerate(("chart-3", "numeric-6", "chart-2")):
+            q.rename(panel=panel, title=f"Try {k}.{j}")
+            q.autosave()
+        _sync(q)
+        r = p.deliver_during_sync(gap=gap)
+        tries.append(r)
+        assert r["started"] and r["applied"] == 3 and r["during"] >= 1, tries  # set up
+        if r["error"]:
+            raise SyncRaced(f"try {k} ({gap * 1000:.0f} ms apart): {r['error']} ({tries})")
+    st = p.reopen()
+    assert fleet.titles(st)["chart-2"] == "Try 3.2", fleet.titles(st)
