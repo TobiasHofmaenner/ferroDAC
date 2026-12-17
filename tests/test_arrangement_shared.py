@@ -226,7 +226,8 @@ def test_a_content_change_writes_only_the_content(qapp, make_window, tmp_path):
     devices, window and unknown keys stay as they were, and the record goes out."""
     theirs = _file(key=_key(K0), devices=[{"uuid": "theirs", "driver": "fake_psu"}],
                    dock={"geometry": "GEO", "window": "WIN", "workspace": "THEIRS"},
-                   panel_order={"chart-1": ["a"]}, from_a_later_version={"x": 1})
+                   panel_order={"chart-1": {"a later version's form": ["a"]}},
+                   from_a_later_version={"x": 1})
     w, hub, p = _hub_bench(qapp, make_window, tmp_path, {"Main": theirs})
     _rename(w, "Pressure (calibrated)")
     _autosave(w)

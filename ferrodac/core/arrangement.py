@@ -9,7 +9,8 @@ size:
 
     {"format": 1,
      "areas":  {"top": {"size": 1.0, "node": NODE}, ...},     # top bottom left right
-     "groups": {"<group panel id>": {"areas": {...}}}}
+     "groups": {"<group panel id>": {"areas": {...}}},
+     "legends": {"<panel id>": [x, y]}}                      # optional (PR 15)
 
     NODE := {"panel": id}
           | {"tabs": [id, ...], "current": id}
@@ -17,7 +18,11 @@ size:
 
 ``"h"`` puts the items side by side. The ``size`` of ``top`` / ``bottom`` is its share
 of the height, stacked with the middle row; that of ``left`` / ``right`` its share of
-the middle row's width (the workspace has no central widget).
+the middle row's width (the workspace has no central widget). ``legends`` gives the
+place of each legend the user dragged aside (chart, spectrum, spectrum + waterfall),
+as fractions of its plot area: the position of the legend's corner nearest to the
+plot's edges (below 0.5: its left or top edge), as pyqtgraph anchors a dragged
+legend. A panel with no entry has its legend in the default place.
 
 Pure Python and Qt-free: the model (validation, canonical form, signature), fitting a
 tree to a layout's panels (prune, place extras), the pixel cells of a tree at a size,
@@ -43,6 +48,7 @@ import time
 from collections.abc import Iterable
 from typing import Any
 
+from . import panelorder
 from .errors import report
 
 log = logging.getLogger("ferrodac.arrangement")
@@ -58,6 +64,8 @@ DECIMALS = 4
 TOLERANCE_PP = 0.5
 #: a panel placed by place_extras takes an average column's share, at most this much
 EXTRA_SHARE_MAX = 0.25
+#: the panel kinds with a legend whose place is part of the arrangement (PR 15)
+LEGEND_KINDS = frozenset({"chart", "spectrum", "specwf"})
 
 Tree = dict[str, Any]
 Node = dict[str, Any]
@@ -169,20 +177,83 @@ def _canonical_scope(scope: dict) -> dict:
     return {"areas": areas}
 
 
+def legend_value(value: Any) -> "list | None":
+    """A legend's place ``[x, y]`` in canonical form (each a fraction of the plot
+    area, clamped to 0..1 and rounded to DECIMALS), or None when ``value`` is not
+    two finite numbers."""
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return None
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+               and math.isfinite(v) for v in value):
+        return None
+    return [round(min(1.0, max(0.0, float(v))), DECIMALS) for v in value]
+
+
+def legends_of(tree: Any) -> dict:
+    """{panel id: [x, y]} of a tree's ``legends`` in canonical form, sorted by id;
+    an entry that is not a short id with two finite numbers is left out (the key is
+    optional in format 1, and a malformed one never makes a tree invalid)."""
+    found = tree.get("legends") if isinstance(tree, dict) else None
+    raw: dict = found if isinstance(found, dict) else {}
+    out = {}
+    for pid in sorted(k for k in raw if isinstance(k, str) and k and len(k) <= MAX_ID):
+        v = legend_value(raw[pid])
+        if v is not None:
+            out[pid] = v
+    return out
+
+
 def canonical(tree: Tree) -> Tree:
-    """The canonical ``{format, areas, groups}`` of a tree: two captures of the same
-    picture give the same JSON. Other keys (``shared_by``, a later format's) are not
-    part of it."""
+    """The canonical ``{format, areas, groups}`` of a tree (plus ``legends`` when a
+    legend was dragged aside): two captures of the same picture give the same JSON.
+    Other keys (``shared_by``, a later format's) are not part of it."""
     groups = {}
     for gid in sorted(tree.get("groups") or {}):
         g = _canonical_scope(tree["groups"][gid])
         if g["areas"]:
             groups[gid] = g
-    return {"format": FORMAT, **_canonical_scope(tree), "groups": groups}
+    out = {"format": FORMAT, **_canonical_scope(tree), "groups": groups}
+    legends = legends_of(tree)
+    if legends:
+        out["legends"] = legends
+    return out
+
+
+def with_legends(tree: Tree, ref: Any) -> Tree:
+    """``tree`` (decoded from a session's blobs, which cannot express a legend's
+    place) with the legends of ``ref``, the arrangement it is compared with or
+    replaces: an older version that rewrote the blob did not move a legend, so the
+    legend stays where ``ref`` has it (DESIGN §8.5.9). A new canonical tree; ``ref``
+    None or without legends: none."""
+    out = canonical(tree)
+    out.pop("legends", None)
+    legends = legends_of(ref)
+    if legends:
+        out["legends"] = legends
+    return out
+
+
+def set_legend(tree: Tree, pid: str, place: Any) -> bool:
+    """Put the legend of panel ``pid`` at ``place`` ([x, y]; None: its default
+    place) in ``tree``, in place. True when it changed."""
+    legends = legends_of(tree)
+    v = legend_value(place) if place is not None else None
+    if legends.get(pid) == v:
+        return False
+    if v is None:
+        legends.pop(pid, None)
+    else:
+        legends[pid] = v
+    if legends:
+        tree["legends"] = {k: legends[k] for k in sorted(legends)}
+    else:
+        tree.pop("legends", None)
+    return True
 
 
 def signature(tree: Tree) -> str:
-    """SHA-256 of the canonical ``{format, areas, groups}``."""
+    """SHA-256 of the canonical ``{format, areas, groups}`` (and ``legends``, when a
+    tree has one: a tree without legends keeps the signature it had before)."""
     blob = json.dumps(canonical(tree), sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -367,8 +438,9 @@ def fit(tree: "Tree | None", panels: Iterable[PanelRow]) -> Tree:
     that moved into or out of a group) is pruned, and a panel the tree does not
     place goes to the right of its scope's top area (_place_extras), in
     ``layout.panels[]`` order. Deterministic: every bench places the same unplaced
-    panel the same way. Returns a new canonical tree; keys other than format, areas
-    and groups are not carried."""
+    panel the same way. A legend's place is kept while its panel is in the layout.
+    Returns a new canonical tree; keys other than format, areas, groups and legends
+    are not carried."""
     rows = list(panels)
     tree = tree if isinstance(tree, dict) else {}
     top_ids = [pid for pid, _kind, group in rows if not group]
@@ -384,6 +456,11 @@ def fit(tree: "Tree | None", panels: Iterable[PanelRow]) -> Tree:
         placed = set(scope_leaves(g))
         _place_extras(g, [p for p in members if p not in placed])
         out["groups"][gid] = g
+    kinds = kinds_of(rows)
+    legends = {pid: v for pid, v in legends_of(tree).items()
+               if kinds.get(pid) in LEGEND_KINDS}
+    if legends:
+        out["legends"] = legends
     return canonical(out)
 
 
@@ -568,11 +645,21 @@ def max_error(want: Tree, got: Tree, *, front: bool = False) -> float:
 
 def diff(a: Tree, b: Tree, tol_pp: float = TOLERANCE_PP) -> list:
     """What makes ``b`` a different arrangement from ``a`` ([] when it is the same):
-    a structure or tab-order difference, or a split more than ``tol_pp`` points
-    off. Which tab is in front is ignored."""
-    return [(where, kind, pp) for where, kind, pp in errors(canonical(a), canonical(b))
-            if kind in ("structure", "tab order")
-            or (kind in ("proportion", "area") and pp > tol_pp)]
+    a structure or tab-order difference, a split more than ``tol_pp`` points off, or
+    a legend dragged aside in one and not the other, or more than ``tol_pp`` points
+    of its plot apart. Which tab is in front is ignored."""
+    out = [(where, kind, pp) for where, kind, pp in errors(canonical(a), canonical(b))
+           if kind in ("structure", "tab order")
+           or (kind in ("proportion", "area") and pp > tol_pp)]
+    la, lb = legends_of(a), legends_of(b)
+    for pid in sorted(set(la) | set(lb)):
+        if pid not in la or pid not in lb:
+            out.append((f"legend {pid}", "legend", None))
+            continue
+        pp = 100.0 * max(abs(x - y) for x, y in zip(la[pid], lb[pid], strict=True))
+        if pp > tol_pp:
+            out.append((f"legend {pid}", "legend", pp))
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -990,6 +1077,11 @@ class ArrangementStore:
     pinned at the upgrade), ``local_base``, ``kinds`` (the layout's panels as this
     bench last saw them: rule 2's fit test) and, in a solo project, ``written``
     (the arrangement the file held when this bench last wrote or loaded it).
+    Since PR 15 a record also holds this bench's ``view`` of the layout's panels (a
+    chart's Y zoom, a waterfall's colour range), the channels' ``order`` of each
+    panel as this bench last knew it, and ``order_seen``, the layout file's
+    ``panel_order`` entries as this bench last read or wrote them (each per panel
+    id, with the panel's kind; core.panelorder).
     Unknown keys, in the file and in each record, are kept. A store of a later
     format is read as empty and never written (``newer``); one that is not JSON is kept aside as
     ``<id>.json.corrupt-<UTC time>`` and started afresh; one that cannot be read (a
@@ -1255,6 +1347,68 @@ class ArrangementStore:
         if rec.get("written") != new:
             rec["written"] = new
             self.dirty = True
+
+    # -- this bench's view and channel order of a layout (PR 15) -----------------
+    def _per_panel(self, key: "str | None", field: str, value: str) -> dict:
+        rec = self._rec(key)
+        raw = rec.get(field) if rec else None
+        out = {}
+        for pid, e in (raw if isinstance(raw, dict) else {}).items():
+            if (isinstance(pid, str) and isinstance(e, dict)
+                    and isinstance(e.get("kind"), str) and value in e):
+                out[pid] = (e["kind"], copy.deepcopy(e[value]))
+        return out
+
+    def _note_per_panel(self, key: "str | None", field: str, value: str,
+                        items: dict) -> None:
+        rec = self._rec(key, create=True)
+        assert rec is not None
+        new = {pid: {"kind": v[0], value: copy.deepcopy(v[1])}
+               for pid, v in sorted((items or {}).items())
+               if isinstance(pid, str) and isinstance(v, (tuple, list)) and len(v) == 2
+               and isinstance(v[0], str) and v[1]}
+        if (rec.get(field) or {}) != new:
+            if new:
+                rec[field] = new
+            else:
+                rec.pop(field, None)
+            self.dirty = True
+
+    def view(self, key: "str | None") -> dict:
+        """{panel id: (kind, view state)} this bench keeps for the layout (a chart's
+        Y zoom, a waterfall's colour range; Q-A4): this bench's only, never shared."""
+        return self._per_panel(key, "view", "state")
+
+    def note_view(self, key: "str | None", view: dict) -> None:
+        """The panels of the layout keep this view on this bench now ({panel id:
+        (kind, state)}; a panel with none fits its view itself)."""
+        self._note_per_panel(key, "view", "state", view)
+
+    def order(self, key: "str | None") -> dict:
+        """{panel id: (kind, keys)}: the channels' order of each panel of the layout
+        as this bench last knew it (core.panelorder) — for an import of a file whose
+        entry an older bench dropped."""
+        return {pid: v for pid, v in self._per_panel(key, "order", "keys").items()
+                if isinstance(v[1], list) and all(isinstance(k, str) for k in v[1])}
+
+    def note_order(self, key: "str | None", orders: dict) -> None:
+        """The channels' order of each panel whose order this bench knows now
+        ({panel id: (kind, keys)})."""
+        self._note_per_panel(key, "order", "keys", orders)
+
+    def order_seen(self, key: "str | None") -> dict:
+        """{panel id: (kind, keys)}: the layout file's ``panel_order`` entries as
+        this bench last read them from it or wrote them into it. A file entry still
+        equal to its one here has not changed since, so this bench's ``order`` (which
+        may be newer: a re-route waits for a content write) wins over it at an
+        import; one that differs is a colleague's newer order."""
+        return {pid: v for pid, v in self._per_panel(key, "order_seen", "keys").items()
+                if isinstance(v[1], list) and all(isinstance(k, str) for k in v[1])}
+
+    def note_order_seen(self, key: "str | None", entries: dict) -> None:
+        """The layout file holds these ``panel_order`` entries ({panel id: (kind,
+        keys)}) as this bench just read or wrote it."""
+        self._note_per_panel(key, "order_seen", "keys", entries)
 
     def clear_local(self, key: "str | None") -> None:
         """The layout follows the shared arrangement again on this bench."""
@@ -1638,15 +1792,17 @@ def _group_panels(layout: Any) -> dict:
             and isinstance(p.get("id"), str)}
 
 
-def content_write(data: Any, layout: dict, restore: "dict | None" = None) -> dict:
+def content_write(data: Any, layout: dict, restore: "dict | None" = None,
+                  order: "dict | None" = None) -> dict:
     """What a content write puts in a shared layout file (a project with
     colleagues; DESIGN §8.5.4): a read-modify-write of the file ``data`` (None when
     it is missing). ``layout`` is the live content; each group's ``state["dock"]``
     is the file's for a group the file has, the live one for a new group, the
     record's with a ``restore``. ``arrangement`` and ``dock.workspace`` are the
-    file's, or the restore's with its blobs. ``devices``, ``dock.geometry``,
-    ``dock.window`` and every other key are the file's: never this bench's. A
-    missing file is written anew with no devices and no window."""
+    file's, or the restore's with its blobs. ``panel_order`` is ``order`` (PR 15:
+    the channels' order, core.panelorder.merged; none: no key). ``devices``,
+    ``dock.geometry``, ``dock.window`` and every other key are the file's: never
+    this bench's. A missing file is written anew with no devices and no window."""
     out = copy.deepcopy(data) if isinstance(data, dict) else {"version": 1, "devices": []}
     layout = copy.deepcopy(layout)
     filed = _group_panels(data.get("layout") if isinstance(data, dict) else None)
@@ -1676,15 +1832,17 @@ def content_write(data: Any, layout: dict, restore: "dict | None" = None) -> dic
             dock = dict(dock) if isinstance(dock, dict) else {}
             dock["workspace"] = rblob
             out["dock"] = dock
+    panelorder.put(out, order)
     return _ordered(out)
 
 
 def new_layout_write(data: Any, layout: dict, workspace_blob: "str | None",
-                     key: dict) -> dict:
+                     key: dict, order: "dict | None" = None) -> dict:
     """A new shared layout (Add layout, a first "Default", "Working layout <host>",
     sharing a project): the live content and blobs, the arrangement on screen as
-    its stamped ``key``, ``"devices": []`` and no window. Unknown top-level keys of a
-    file it replaces are kept."""
+    its stamped ``key``, the channels' order ``order`` (``panel_order``),
+    ``"devices": []`` and no window. Unknown top-level keys of a file it replaces
+    are kept."""
     out = copy.deepcopy(data) if isinstance(data, dict) else {}
     out["version"] = out.get("version", 1)
     out["devices"] = []
@@ -1697,15 +1855,18 @@ def new_layout_write(data: Any, layout: dict, workspace_blob: "str | None",
     else:
         dock.pop("workspace", None)
     out["dock"] = dock
+    panelorder.put(out, order)
     out[KEY] = key
     return _ordered(out)
 
 
-def solo_write(data: Any, session: dict, key: "dict | None") -> dict:
+def solo_write(data: Any, session: dict, key: "dict | None",
+               order: "dict | None" = None) -> dict:
     """A solo project's layout file (DESIGN §8.5.4, Q-A6): a read-modify-write of the
     file ``data`` with this bench's ``session`` (devices, layout, window and blobs,
-    as 1.4.2 wrote) and its arrangement as the stamped ``key``. A key of a later
-    format or an invalid one in the file is kept unchanged; every other key too."""
+    as 1.4.2 wrote), the channels' order ``order`` (``panel_order``) and its
+    arrangement as the stamped ``key``. A key of a later format or an invalid one in
+    the file is kept unchanged; every other key too."""
     out = copy.deepcopy(data) if isinstance(data, dict) else {}
     out["version"] = out.get("version", session.get("version", 1))
     out["devices"] = session.get("devices", [])
@@ -1714,6 +1875,7 @@ def solo_write(data: Any, session: dict, key: "dict | None") -> dict:
     dock = dict(dock) if isinstance(dock, dict) else {}
     dock.update(session.get("dock") or {})
     out["dock"] = dock
+    panelorder.put(out, order)
     if key is not None and file_key(data)[0] not in ("newer", "invalid"):
         out[KEY] = key
     return _ordered(out)
