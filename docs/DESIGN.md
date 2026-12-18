@@ -1451,7 +1451,7 @@ is asked in §8.5.13.
 | panel `id`, `kind`, `title` (chart names, group headings) | `layout.panels[]` | Content |
 | order of `layout.panels[]` | implicit (creation order) | Content, incidental: it orders the panels an arrangement does not place |
 | `group` (Place in ▸ group box) | `panels[]` | Content (Q-A7) |
-| `export_spec` per panel, `export_default` | `panels[]`, `layout` | Content |
+| `export_spec` per panel, `export_default` (`width`, `height`, `dpi`; `theme` from 2026-12-18, §14) | `panels[]`, `layout` | Content |
 | `routes` to panels, `default_sink` | `layout` | Content |
 | `routes` into a device setpoint (`<uuid>#<sink>`) | `routes` | Content in 1.4.3; Mine with layouts v2 (Q-F2(b), Q-A7) |
 | `processors` (cursor, gas), `detectors` (camera reader with its region and settings) | `layout` | Content (the region: Q-A7) |
@@ -4147,6 +4147,100 @@ than it was saved on.
   (their minimums feed the arrangement, §8.5.11).
 
 Tests: `tests/test_window_fit.py`.
+
+**Plot image exports: Light by default (user request, decided 2026-12-18).**
+Every chart image (a recording card's 🖼 Plots, the /rec *Export now* of a
+document, a procedure's `ctx.plot`, the export dialog's preview) used to be drawn
+in the screen's dark theme; on a white page or in print it showed as a dark box
+with pastel curves, the palette's yellow nearly invisible. The export settings
+gained a `theme`, Light or Dark, next to `width`, `height` and `dpi`, layered the
+same way: `EXPORT_DEFAULT` (`ui/workspace.py`) ← the project default
+(`export_default`, View ▸ Export defaults…) ← the chart's override (`export_spec`,
+⚙ ▸ Export…), key by key (`Dashboard.export_spec_for`). The `ExportConfigDialog`
+edits it, and its preview renders the chosen theme; with a chart's override
+unticked the preview and the size readout show the project default, which is
+what the chart then exports at.
+
+- **Light is the default for new and existing projects.** A spec without `theme`
+  (every layout up to 1.4.4, an older bench's dialog, a procedure's bare chart,
+  which has no override and takes the project default) exports light; only an
+  explicit `"dark"` exports dark (`_common.export_theme`). The release note says
+  that exports turn light at the upgrade.
+- **The light look** (`ui/exporttheme.py`): pure white background (`#ffffff`, not
+  a near-white that would show as a grey box on a white page); the chrome (axis
+  lines, ticks, tick labels, axis titles, plot titles, legend text and frame, the
+  default outline of bars and error bars), drawn on screen in the foreground
+  `#c7d0db`, takes the light ink `#262d36` (14:1); the grid follows as the tick
+  pen at its own alpha, a light grey; the legend keeps its transparent
+  background; a tag's or a cursor's label keeps its backing fill, turned white at
+  the same alpha. Widths, dashes, symbols, alphas, positions and data are
+  unchanged: only colours change.
+- **The darker-shade rule** (`_common.export_color`, one pure deterministic
+  function for every colour a chart draws: the palette, a project's
+  `source_colors.json` colours including near-white picks, tag kinds and
+  severities, recording spans, σ bands, procedure threshold lines, bars): the
+  same OKLCH hue, the lightness lowered just until the WCAG contrast against
+  white is at least 3:1 for lines and marks, 4.5:1 for words drawn in the colour
+  (tag labels, cursor labels, an axis title in a curve's colour). The chroma is
+  cut only where sRGB cannot hold it at the lower lightness; a colour already
+  dark enough is returned unchanged; alpha is kept. A line, a mark or a word is
+  shaded **as drawn** (`blend`): its blend with the white page at its own alpha
+  must reach the contrast, so a tag line or a recording span's edge (150/255
+  alpha) takes a deeper shade than the opaque 3:1 one, which at that alpha came
+  out about 1.9:1 (`#ffd54f` → `#5e4a00` at 150, blended `#a09569`, 3:1; review
+  2026-12-18); a line too faint for even black to reach 3:1 (below ~106/255) was
+  meant faint and takes the opaque colour's shade. A fill (a recording span, a σ
+  band, a bar) is shaded opaque and keeps its alpha, so a span stays a light
+  tint that hides no curve. The light ink is for the chrome alone: a curve or a
+  tag someone coloured like the foreground takes its own shade (`#c7d0db` →
+  `#8d95a0`), so it stays told apart from a black one. Dark is the identity. The
+  palette: `#4fc3f7`→`#1e9fd2`,
+  `#ff8a65`→`#e67450`, `#81c784`→`#60a463`, `#ffd54f`→`#b49100`,
+  `#e57373`→`#e47373`, `#64b5f6`→`#4a9bda`, `#4db6ac`→`#38a49b`; `#ba68c8`,
+  `#a1887f`, `#f06292` are dark enough already.
+- **A heatmap stays as it is.** A waterfall's colormap image and a colour bar's
+  gradient are exported unchanged, and so is what lies over their drawn pixels
+  (tag lines and labels over scans, recording spans across them, the colour
+  bar's handles), whose colours were chosen to read on the heatmap. What lies
+  beside the image or over its empty rows (a missing scan is NaN, drawn
+  transparent, so white on paper; a waterfall whose scans cover only part of its
+  window has many) is on the paper and is restyled like a chart's: the test is
+  per item, on the image's own values under the item's rectangle. A tag line
+  over scans keeps its screen colour also where it runs into the narrow margin
+  beside the image. The chrome around them follows the theme.
+- **The chart on screen never changes.** `themed_export(exporter, theme)` wraps
+  the one synchronous `ImageExporter.export` call: it walks the scene the
+  exporter renders (all of it, not only the export item's children: a tag label
+  is its line's sibling, a second Y axis's ViewBox a scene item of its own),
+  restyles each shown item, renders, and puts back the very pen, brush and colour
+  objects it took, then marks the restyled items for a repaint (an axis's cached
+  picture is dropped; a bar chart, which pyqtgraph 0.14 paints from pens and
+  brushes it caches in `setOpts`, has those caches rebuilt for the export and the
+  very cached objects put back, not through `setOpts`, which would re-range the
+  live view). The exporter's own `background` parameter is put back too. Nothing
+  repaints between the restyle
+  and the restore, so the preview, which renders the live chart, leaves no trace;
+  the recording and procedure plots restyle their off-screen copies the same way.
+  Dark does nothing at all: a dark export is pixel for pixel the image it was.
+- **pyqtgraph's own right-click ▸ Export…** (every chart, spectrum, waterfall,
+  bar and composition panel keeps it) rendered the live scene as the screen
+  shows it: a dark PNG whatever the settings said (review 2026-12-18). For each
+  dashboard panel (`Dashboard.add_panel`), `follow_theme_in_export_menu` puts a
+  themed dialog behind that menu entry: its PNG and SVG exports, through the
+  file dialog or the clipboard and also of the "Entire Scene", run inside
+  `themed_export` in the theme of the chart's effective export settings at that
+  moment. Size and the other parameters stay the dialog's own (it is the
+  user's explicit, one-off choice); CSV, HDF5 and Matplotlib export data, not a
+  picture, and are left as they are. No DPI tag there, as before.
+- **Older benches** (1.4.0 to 1.4.4, all with the same code here): they store
+  `export_default` and `export_spec` verbatim, so a layout carrying `theme` opens,
+  saves and syncs with the key kept (`tests/test_mixed_fleet.py`); they ignore it
+  and export dark. OK in their export dialog rebuilds the spec from its three
+  fields and so drops `theme`: that level then falls back to the one below it
+  (the chart to the project's theme, the project to Light). From this version on
+  the dialog hands back the keys it has no control for, so a later version's key
+  survives it, and a `theme` value it does not know (shown as the Light it
+  exports at) is written back as it came unless the user picks a theme.
 
 **Primary client: Qt (PySide6 + pyqtgraph).** One app is simultaneously bench
 tool ⊕ publishing agent ⊕ remote viewer (over the network) ⊕ analysis launcher.

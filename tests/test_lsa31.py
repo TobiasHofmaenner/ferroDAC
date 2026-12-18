@@ -13,6 +13,7 @@ import pytest
 pytest.importorskip("serial")
 
 import ferrodac.devices.lsa31 as mod  # noqa: E402
+from ferrodac.core.reading import STATUS_SENSOR_OFF, STATUS_UNDERRANGE, status_text  # noqa: E402
 from ferrodac.devices.lsa31 import (  # noqa: E402
     LSA31,
     LSA31Device,
@@ -424,6 +425,7 @@ def _read(dev, sid):
 
 
 def test_device_reads_all_channels_from_one_transaction(fake):
+    fake.state["outp"] = 1                     # HV on: the pump measures
     dev = _device(fake)
     fake.meas_count = 0
     values = {sid: _read(dev, sid) for sid in
@@ -434,6 +436,73 @@ def test_device_reads_all_channels_from_one_transaction(fake):
     assert values["vbat"] == (pytest.approx(7.91), 0)
     v, st = values["pressure"]
     assert math.isnan(v) and st == 0           # honest nan until sensitivity set
+
+
+# -- pressure validity (user, 2026-12-18): HV off and <= 0 are no pressure -------------- #
+
+def test_with_the_hv_off_the_pump_reports_no_pressure(fake):
+    """The pressure is the pump current times its sensitivity: with the HV output
+    off that current is the electrometer's offset and noise, not a pressure. The
+    pressure is "Sensor off" (no value: a gap, nothing stored); the current itself
+    is still a measurement."""
+    fake.state.update(outp=0, sens=2.7e4, curr=3.1e-9)
+    dev = _device(fake)
+    v, st = _read(dev, "pressure")
+    assert math.isnan(v) and st == STATUS_SENSOR_OFF
+    assert status_text(st) == "Sensor off"
+    assert _read(dev, "current") == (pytest.approx(3.1e-9), 0)
+
+
+@pytest.mark.parametrize("curr", [-4.2e-11, -0.0, 0.0])
+def test_a_pressure_at_or_below_zero_is_underrange(fake, curr):
+    """Near the bottom of the range the noise takes the current, and the pressure,
+    to zero or below: no pressure is <= 0, so the frame says "Underrange" and gives no
+    value. The (negative) current is still reported as measured."""
+    fake.state.update(outp=1, sens=2.7e4, curr=curr)
+    dev = _device(fake)
+    v, st = _read(dev, "pressure")
+    assert math.isnan(v) and st == STATUS_UNDERRANGE
+    assert status_text(st) == "Underrange"
+    cv, cst = _read(dev, "current")
+    assert cst == 0 and cv == pytest.approx(curr, abs=1e-30)
+
+
+def test_the_instruments_under_range_flag_stays_a_fault_with_the_hv_on(fake):
+    """ST_UNDERRANGE is a current below NEGATIVE full scale: an instrument fault,
+    not a low pressure. Its flag is checked before the <= 0 rule, so with the HV on
+    it stays a failed reading (1), never "Underrange"."""
+    fake.state.update(outp=1, sens=2.7e4, curr=-2e-3, status=mod.ST_UNDERRANGE)
+    dev = _device(fake)
+    v, st = _read(dev, "pressure")
+    assert math.isnan(v) and st == 1
+
+
+def test_with_the_hv_on_a_positive_pressure_is_reported(fake):
+    fake.state.update(outp=1, sens=2.7e4, curr=8.9e-8)
+    dev = _device(fake)
+    assert _read(dev, "pressure") == (pytest.approx(8.9e-8 * 2.7e4), 0)
+
+
+def test_with_the_hv_on_and_no_sensitivity_the_pressure_stays_an_honest_nan(fake):
+    fake.state.update(outp=1, sens=0.0)
+    dev = _device(fake)
+    v, st = _read(dev, "pressure")
+    assert math.isnan(v) and st == 0
+
+
+def test_the_pressure_follows_the_hv_bit_of_the_same_frame(fake):
+    """HV switched off on the front panel: the next frame says so, and its pressure
+    is "Sensor off" — the status bit and the value come from one MEAS? instant."""
+    fake.state.update(outp=1, sens=2.7e4, curr=8.9e-8)
+    dev = _device(fake)
+    assert _read(dev, "pressure")[1] == 0
+    fake.state["outp"] = 0
+    dev._meas = None                           # the next poll's fresh MEAS?
+    v, st = _read(dev, "pressure")
+    assert math.isnan(v) and st == STATUS_SENSOR_OFF
+    fake.state["outp"] = 1
+    dev._meas = None
+    assert _read(dev, "pressure") == (pytest.approx(8.9e-8 * 2.7e4), 0)
 
 
 def test_hv_readback_reflects_external_toggle_and_marks_dirty(fake):

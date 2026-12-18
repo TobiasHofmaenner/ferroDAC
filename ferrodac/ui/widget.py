@@ -63,7 +63,7 @@ class Widget(QWidget):
         self.panel_id = ""
         self.title = ""
         self._unsub = None
-        self.export_spec = None    # per-widget render-export override {width,height,dpi}; None=project default
+        self.export_spec = None    # per-widget render-export override {width,height,dpi,theme}; None=project default
 
     # -- control input (is_input widgets) ------------------------------------
     def current_value(self):

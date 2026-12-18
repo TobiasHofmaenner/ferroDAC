@@ -9,7 +9,9 @@ reusable outside ferroDAC (cal stations, flashing scripts):
     Plain synchronous methods; no Qt.
   * :class:`LSA31Device` — the thin ferroDAC ``BaseDevice`` wrapper: five scalar
     sources sharing one acquisition instant, an HV-output toggle sink, and pump
-    sensitivity / averaging-filter options.
+    sensitivity / averaging-filter options. The pressure is no value while the HV
+    output is off ("Sensor off") or at or below zero ("Underrange"):
+    :func:`_pressure_reading`.
 
 Link: USB CDC virtual COM port (or the rear UART), **115200 8N1, no flow
 control, LF terminator**. Every command answers exactly one line within ~0.8 s.
@@ -39,6 +41,7 @@ from decimal import Decimal
 from typing import Callable, Optional, TypeVar
 
 from ..core.base import BaseDevice
+from ..core.reading import STATUS_SENSOR_OFF, STATUS_UNDERRANGE
 from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
                                    probe_claimed)
 from ..core.serial_connect import (
@@ -508,6 +511,27 @@ def _option_number(text: str, what: str, cast: Callable[[str], _Num]) -> _Num:
         raise LSA31Error(f"{what}: {text!r} is not {noun}") from exc
 
 
+def _pressure_reading(m: "Meas") -> tuple[float, int]:
+    """The ``pressure`` source's (value, status) for a MEAS? frame whose current is
+    in range. The pressure is the pump current times the pump sensitivity, so it is
+    a pressure only while the pump runs: with the HV output off (``ST_HV_ON`` clear
+    in the same frame) the current is the electrometer's offset and noise, and the
+    product is no reading of the chamber — "Sensor off", no value (user, 2026-12-18;
+    the firmware will stop reporting it too). Near the bottom of the range that noise
+    also takes the current, and so the pressure, to zero or below: no pressure is
+    <= 0, so such a frame is "Underrange", no value — a lower bound with a positive
+    threshold is hard to define for a pump, so only the impossible values are
+    dropped. Both are non-zero statuses: charts draw a gap, the store keeps nothing,
+    a readout shows the condition (core.reading). NaN (no pump sensitivity set yet)
+    stays as it was."""
+    if not m.status & ST_HV_ON:
+        return math.nan, STATUS_SENSOR_OFF
+    p = m.pressure
+    if not math.isnan(p) and p <= 0.0:
+        return math.nan, STATUS_UNDERRANGE
+    return p, 0                                   # nan until sensitivity is set
+
+
 class LSA31Device(BaseDevice):
     driver = "lsa31"
     discoverable = True
@@ -673,6 +697,8 @@ class LSA31Device(BaseDevice):
             except Exception:
                 self._meas = None
                 return math.nan, 1
+        if m is None:                             # (typed Optional; a frame is always set)
+            return math.nan, 1
         st = m.status
         if source.id == "current":
             if st & (ST_OVERLOAD | ST_UNDERRANGE):
@@ -681,7 +707,7 @@ class LSA31Device(BaseDevice):
         if source.id == "pressure":
             if st & (ST_OVERLOAD | ST_UNDERRANGE):
                 return math.nan, 1                # derived from an invalid current
-            return m.pressure, 0                  # nan until sensitivity is set
+            return _pressure_reading(m)
         if source.id == "hv":
             return m.voltage, 0
         if source.id == "temp":

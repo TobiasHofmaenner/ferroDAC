@@ -54,7 +54,8 @@ from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
 from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
 from ..vision.detector import CONFIG_FIELDS
-from ._common import project_colors, set_project_colors
+from ._common import (EXPORT_THEME_DEFAULT, export_theme, project_colors,
+                      set_project_colors)
 from .arrangement import programmatic
 from .widget import register_widget
 from .panels import (PANEL_TYPES, ExportConfigDialog, LiveDrawGovernor, Panel,
@@ -414,9 +415,14 @@ class GroupPanel(Panel):
 # --------------------------------------------------------------------------- #
 #  Dashboard / router
 # --------------------------------------------------------------------------- #
-# Built-in plot-export render settings (px + dpi). A project default and per-panel
-# overrides layer on top of this; height 0 = preserve the panel's on-screen aspect.
-EXPORT_DEFAULT = {"width": 1600, "height": 0, "dpi": 96}
+# Built-in plot-export render settings (px + dpi + theme). A project default and
+# per-panel overrides layer on top of this; height 0 = preserve the panel's on-screen
+# aspect. "theme" (2026-12-18): Light unless a layer says "dark" — a spec stored
+# before it existed has no "theme" and so exports light (_common.export_theme).
+# Benches up to 1.4.4 keep the key through a load and a save (they store these
+# dicts verbatim) and ignore it (they export dark); OK in their export dialog
+# writes the spec without it.
+EXPORT_DEFAULT = {"width": 1600, "height": 0, "dpi": 96, "theme": EXPORT_THEME_DEFAULT}
 # the keys of a layout dict this build reads, or drops on purpose (the legacy
 # "cursors", read into processors, and "markers", the tags layouts embedded before
 # 0.47, lifted into tags.json once); any other (a later version's) is kept
@@ -774,6 +780,11 @@ class Dashboard(QObject):
             legend.on_moved = lambda pid=pid: self._legend_moved(pid)
         if isinstance(panel, Panel):              # Y zoom, colour range (this bench)
             panel.on_view_changed = self._view_changed
+        if hasattr(panel, "export_item") and panel.export_item() is not None:
+            # pyqtgraph's own right-click ▸ Export… draws in the chart's export theme
+            from .exporttheme import follow_theme_in_export_menu
+            follow_theme_in_export_menu(
+                panel, lambda p=panel: export_theme(self.export_spec_for(p)))
 
         if isinstance(panel, GroupPanel):
             panel.area.on_configure = self._configure_panel
@@ -875,10 +886,14 @@ class Dashboard(QObject):
         self._emit_ports()
 
     def _render_panel_preview(self, panel, spec):
-        """A panel's CURRENT plot → QPixmap at the spec size, for the export dialog's
-        live preview. Width is capped for snappiness (it only needs to show aspect)."""
+        """A panel's CURRENT plot → QPixmap at the spec size and theme, for the export
+        dialog's live preview. Width is capped for snappiness (it only needs to show
+        aspect). It renders the LIVE chart: a light theme restyles it only for the
+        synchronous render and puts everything back before returning
+        (exporttheme.themed_export), so the chart on screen never changes."""
         from pyqtgraph.exporters import ImageExporter
         from qtpy.QtGui import QPixmap
+        from .exporttheme import themed_export
         pi = panel.export_item() if hasattr(panel, "export_item") else None
         if pi is None:
             return None
@@ -892,19 +907,23 @@ class Dashboard(QObject):
                 ex.parameters()["height"] = int(round(h * w / full))
             # the loading band is display-only: never in the preview's image
             hidden = getattr(panel, "band_hidden", None)
-            with hidden() if hidden is not None else contextlib.nullcontext():
+            with hidden() if hidden is not None else contextlib.nullcontext(), \
+                    themed_export(ex, export_theme(spec)):
                 img = ex.export(toBytes=True)
             return QPixmap.fromImage(img) if img is not None else None
         except Exception:                           # noqa: BLE001
             return None
 
     def _configure_export(self, panel) -> None:
-        """Per-panel export override (the 'Export…' button in the ⚙ dialog)."""
+        """Per-panel export override (the 'Export…' button in the ⚙ dialog). With
+        the override unticked, the preview shows the project default (``fallback``):
+        what the chart is then exported at."""
         dlg = ExportConfigDialog(
             self.export_spec_for(panel),
             lambda s: self._render_panel_preview(panel, s), self.area,
             title=f"Export · {panel.title}", overridable=True,
-            overriding=getattr(panel, "export_spec", None) is not None)
+            overriding=getattr(panel, "export_spec", None) is not None,
+            fallback=self._project_export_spec())
         if dlg.exec():
             panel.export_spec = dlg.result_spec()   # dict (override) or None (use default)
 
@@ -912,8 +931,7 @@ class Dashboard(QObject):
         """Edit the project-wide export default (a sample chart drives the preview)."""
         sample = next((p for p in self._panels.values()
                        if getattr(p, "plot", None) is not None), None)
-        base = dict(EXPORT_DEFAULT)
-        base.update(self.export_default or {})
+        base = self._project_export_spec()
         render = (lambda s: self._render_panel_preview(sample, s)) if sample else None
         dlg = ExportConfigDialog(base, render, self.area,
                                  title="Export defaults · project", overridable=False)
@@ -1265,12 +1283,18 @@ class Dashboard(QObject):
 
     def export_spec_for(self, panel) -> dict:
         """Effective plot-export settings for a panel: built-in default ← project
-        default ← per-panel override."""
+        default ← per-panel override, key by key (a layer without "theme" leaves the
+        one below it: at the bottom, the built-in light)."""
+        spec = self._project_export_spec()
+        if getattr(panel, "export_spec", None):
+            spec.update(panel.export_spec)
+        return spec
+
+    def _project_export_spec(self) -> dict:
+        """The project's plot-export settings: built-in default ← project default."""
         spec = dict(EXPORT_DEFAULT)
         if self.export_default:
             spec.update(self.export_default)
-        if getattr(panel, "export_spec", None):
-            spec.update(panel.export_spec)
         return spec
 
     def clear_layout(self) -> None:

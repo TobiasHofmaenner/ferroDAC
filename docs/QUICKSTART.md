@@ -307,6 +307,24 @@ open the Timeline.
 **File → Export CSV…** does the same for whatever time window the charts show
 right now, recording or not.
 
+**Plot images.** A recording card's **🖼 Plots** writes a PNG of each chart over
+the recording into the project's reports (a document's /rec *Export now* and a
+procedure's chart use the same images). They come out **light**: a white
+background, dark axes and labels, and every curve, tag and recording span in its
+own colour, in a darker shade where the screen's colour would be faint on white
+(the yellow becomes ochre, the sky blue a mid blue). That suits reports and
+print. **View ▸ Export defaults…** sets the size, the DPI and the **Theme**
+(Light or Dark) for the whole project; **Export…** in a chart's **⚙** changes
+them for that chart only (tick *Override the project default*). The preview
+next to the settings shows the image as it will be written (with the override
+unticked, the project default the chart then uses). **Dark** draws the chart as
+the screen shows it. A chart's right-click ▸ **Export…** (PNG, SVG or a copy to
+the clipboard, at the size you set there) follows the chart's theme too. Up to 1.4.4 every image was dark; projects that
+never chose a theme now export light. A colleague still on 1.4.4 or older keeps
+your choice in the shared layout but exports dark. OK in that version's export
+dialog saves the settings without a theme: a chart's settings then follow the
+project's theme, and the project's settings go back to Light.
+
 **Is all the data in?** While the charts show a past window (not playing), a
 small badge under each chart's time axis, at the right, says how far it is. Live,
 the badge also appears on a chart you zoomed or panned (so it shows a stretch of
