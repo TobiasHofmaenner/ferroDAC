@@ -548,6 +548,54 @@ def test_a_140_bench_publishing_at_every_autosave_costs_the_143_bench_nothing(
     assert _same(_intent(st), intent0, tol=0.01)
 
 
+# -- export settings with a theme (DESIGN §14, 2026-12-18) on an older bench ---------
+# The layout as a bench with export themes writes it once its export settings were
+# edited: the project default and one chart's override carry "theme".
+THEMED = {**CONTENT,
+          "export_default": {"width": 1200, "height": 0, "dpi": 150, "theme": "dark"},
+          "panels": [dict(p, export_spec={"width": 800, "height": 0, "dpi": 96,
+                                          "theme": "light"})
+                     if p["id"] == "chart-1" else dict(p) for p in CONTENT["panels"]]}
+
+
+@pytest.mark.parametrize("old", sorted(fleet.RELEASES))
+def test_an_older_bench_keeps_the_export_theme_it_does_not_know(world, fleet_cache, old):
+    """A layout whose export settings carry "theme" opens on every older bench
+    without a notice or a copy kept aside; the bench keeps both dicts verbatim (its
+    exports ignore the key: they stay dark), and its next content write saves and
+    pushes them with the theme. Its own export dialog's OK writes the spec without
+    "theme" (DESIGN §14: the newer bench then exports that chart in the project's
+    theme)."""
+    _need(fleet_cache, old)
+    world.seed({"Main": {**SEED, "layout": THEMED}})
+    b, st = _start(world, "B", old)
+    assert st["layout"] == "Main", st["layout"]
+    assert not st["kept_aside"] and not _notices(st), st["messages"]
+    got = b.py("d = w.dashboard\n"
+               "p = d.panel('chart-1')\n"
+               "result = {'default': d.export_default, 'spec': p.export_spec,\n"
+               "          'eff': d.export_spec_for(p)}")
+    assert got["default"] == THEMED["export_default"]
+    assert got["spec"]["theme"] == "light" and got["eff"]["width"] == 800
+    b.rename(panel="chart-2", title="Temperature (C)")
+    b.autosave()
+    _sync(b)
+    for data in (_file(b, "Main"), world.remote_layout("Main")):
+        layout = data["layout"]
+        assert {p["id"]: p["title"] for p in layout["panels"]}["chart-2"] \
+            == "Temperature (C)"
+        assert layout["export_default"] == THEMED["export_default"]
+        spec = next(p for p in layout["panels"] if p["id"] == "chart-1")["export_spec"]
+        assert spec == THEMED["panels"][0]["export_spec"]
+    ok = b.py("from ferrodac.ui.panels import ExportConfigDialog\n"
+              "d = w.dashboard\n"
+              "dlg = ExportConfigDialog(d.export_spec_for(d.panel('chart-1')), None, w,\n"
+              "                         overridable=True, overriding=True)\n"
+              "result = dlg.result_spec()\n"
+              "dlg.deleteLater()")
+    assert ok["width"] == 800 and "theme" not in ok
+
+
 def test_a_rollback_to_142_and_the_upgrade_back_lose_no_arrangement(world, fleet_cache):
     """One machine: 1.4.3, rolled back to 1.4.2, upgraded again (§8.5.4). 1.4.2 shows
     this bench's own arrangement of the open layout (from working.json), never

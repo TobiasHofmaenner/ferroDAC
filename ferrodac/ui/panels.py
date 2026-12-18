@@ -56,7 +56,8 @@ from ..core.reading import status_text
 from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
-from ._common import FLAG_COLOR, clock_text, color_for, fmt, recording_entry
+from ._common import (FLAG_COLOR, clock_text, color_for, export_theme, fmt,
+                      recording_entry)
 from .logticks import Steps, log_tick_texts, log_ticks
 from .taglabels import (
     cluster_labels,
@@ -963,10 +964,15 @@ class PanelConfigDialog(QDialog):
 
 
 class ExportConfigDialog(QDialog):
-    """Configure plot-export render settings (pixels + DPI) with a LIVE preview.
-    Generic: ``render_preview(spec)`` returns a QPixmap rendered at the given size
-    (the caller knows how — ImageExporter on the panel), or None for a placeholder.
-    Used for a per-panel override (``overridable=True``) or the project default."""
+    """Configure plot-export render settings (pixels + DPI + theme) with a LIVE
+    preview. Generic: ``render_preview(spec)`` returns a QPixmap rendered at the
+    given size and theme (the caller knows how — ImageExporter on the panel), or
+    None for a placeholder. Used for a per-panel override (``overridable=True``) or
+    the project default. Keys of ``spec`` it has no control for (a later version's)
+    are handed back in ``result_spec`` as they came, so OK never drops a key this
+    build does not know (up to 1.4.4 it dropped "theme")."""
+
+    _KEYS = ("width", "height", "dpi", "theme")
 
     def __init__(self, spec, render_preview, parent=None, title="Export settings",
                  overridable=False, overriding=False):
@@ -974,6 +980,7 @@ class ExportConfigDialog(QDialog):
         self.setWindowTitle(title)
         self._render = render_preview
         spec = spec or {}
+        self._kept = {k: v for k, v in spec.items() if k not in self._KEYS}
         root = QHBoxLayout(self)
 
         left = QVBoxLayout()
@@ -985,9 +992,21 @@ class ExportConfigDialog(QDialog):
         self._h.setValue(int(spec.get("height", 0)))
         self._dpi = QSpinBox(); self._dpi.setRange(0, 1200); self._dpi.setSingleStep(10)
         self._dpi.setSuffix(" dpi"); self._dpi.setValue(int(spec.get("dpi", 96)))
+        # Light (the default): white paper, dark axes, each curve in a darker shade
+        # of its colour where the screen's pastel would be faint on white; Dark: the
+        # chart as the screen shows it (DESIGN §14, 2026-12-18)
+        self._theme = QComboBox()
+        self._theme.addItem("Light", "light")
+        self._theme.addItem("Dark", "dark")
+        self._theme.setCurrentIndex(self._theme.findData(export_theme(spec)))
+        self._theme.setToolTip(
+            "Light: white background and dark axes, for documents and print; a curve\n"
+            "keeps its colour, in a darker shade where it would be faint on white.\n"
+            "Dark: the chart as it looks on screen.")
         form.addRow("Width", self._w)
         form.addRow("Height", self._h)
         form.addRow("DPI", self._dpi)
+        form.addRow("Theme", self._theme)
         left.addLayout(form)
 
         self._override = None
@@ -1020,19 +1039,20 @@ class ExportConfigDialog(QDialog):
         self._timer.timeout.connect(self._refresh)
         for sb in (self._w, self._h):
             sb.valueChanged.connect(lambda _=0: self._timer.start())
+        self._theme.currentIndexChanged.connect(lambda _=0: self._timer.start())
         self._dpi.valueChanged.connect(lambda _=0: self._update_readout())   # text only
         self._on_override()
         self._refresh()
 
     def _on_override(self, *_):
         on = self._override.isChecked() if self._override is not None else True
-        for sb in (self._w, self._h, self._dpi):
+        for sb in (self._w, self._h, self._dpi, self._theme):
             sb.setEnabled(on)
         self._timer.start()
 
     def _current(self) -> dict:
         return {"width": self._w.value(), "height": self._h.value(),
-                "dpi": self._dpi.value()}
+                "dpi": self._dpi.value(), "theme": self._theme.currentData()}
 
     def _update_readout(self):
         s = self._current()
@@ -1063,7 +1083,7 @@ class ExportConfigDialog(QDialog):
         (meaning: fall back to the project default)."""
         if self._override is not None and not self._override.isChecked():
             return None
-        return self._current()
+        return {**self._kept, **self._current()}
 
 
 _ARBITRARY = {"", "a.u.", "a_u", "au", "arb", "arbitrary_unit", "dimensionless"}
