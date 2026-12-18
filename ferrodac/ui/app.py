@@ -19,7 +19,7 @@ from typing import Any
 
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
-from qtpy.QtCore import QByteArray, QStandardPaths, Qt, QTimer, Signal
+from qtpy.QtCore import QByteArray, QEvent, QStandardPaths, Qt, QTimer, Signal
 from qtpy.QtGui import QColor, QIcon, QKeySequence, QPalette
 from qtpy.QtWidgets import (
     QApplication,
@@ -30,6 +30,7 @@ from qtpy.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QStyle,
 )
 
 from ..core import channelcolors
@@ -59,6 +60,7 @@ from .panels import PANEL_TYPES
 from .taglock import MENU_TEXT as LOCK_TAGS_TEXT
 from .taglock import REFUSED_MS, UnlockedChip, lock_tip, tag_lock
 from .tasks import run_task
+from .windowfit import SqueezeScroll, fit_rect, unsqueezed_height
 from .workspace import (DOCK_EDITABLE, Dashboard, WorkspaceArea, mouse_is_up,
                         note_redocked, redock_batch, redock_floating)
 # View widgets/dialogs live in docks.py; re-exported here so the shell
@@ -638,9 +640,14 @@ class MainWindow(QMainWindow):
         # the hub's channel list asked for, in, or failed: the empty Sources panel
         # says it waits for the hub's list (a hung hub left it saying "No sources")
         self.hub.catalog_state.connect(self.sources_panel.refresh)
+        # Every tool dock's content sits in a SqueezeScroll (ui/windowfit.py): the dock
+        # goes down to its title bar and about one row, and scrolls below its content's
+        # minimum, so the window fits a laptop screen however the docks are arranged
+        # (stacked, their minimums add up). The Player is one row already, and the Docs
+        # view a header row over a web view that scrolls itself: they stay as they are.
         self.sources_dock = QDockWidget("Sources", self)
         self.sources_dock.setObjectName("SourcesDock")
-        self.sources_dock.setWidget(self.sources_panel)
+        self.sources_dock.setWidget(SqueezeScroll(self.sources_panel))
         self.sources_dock.setMinimumWidth(280)
         self.addDockWidget(Qt.RightDockWidgetArea, self.sources_dock)
 
@@ -649,7 +656,7 @@ class MainWindow(QMainWindow):
                                       on_peaks=self._open_peaks_config)
         self.sinks_dock = QDockWidget("Sinks", self)
         self.sinks_dock.setObjectName("SinksDock")
-        self.sinks_dock.setWidget(self.sinks_panel)
+        self.sinks_dock.setWidget(SqueezeScroll(self.sinks_panel))
         self.sinks_dock.setMinimumWidth(280)
         self.addDockWidget(Qt.RightDockWidgetArea, self.sinks_dock)
         self._tags_show_all = False
@@ -669,7 +676,7 @@ class MainWindow(QMainWindow):
         self.events_panel.on_add_recording = self._add_recording_at   # card ▸ Add recording
         self.events_dock = QDockWidget("Events", self)
         self.events_dock.setObjectName("EventsDock")
-        self.events_dock.setWidget(self.events_panel)
+        self.events_dock.setWidget(SqueezeScroll(self.events_panel))
         self.events_dock.setMinimumWidth(280)
         self.addDockWidget(Qt.RightDockWidgetArea, self.events_dock)
 
@@ -679,7 +686,7 @@ class MainWindow(QMainWindow):
         self.requests_panel = RequestsPanel(self.interactions, self._device_name_for)
         self.requests_dock = QDockWidget("Requests", self)
         self.requests_dock.setObjectName("RequestsDock")
-        self.requests_dock.setWidget(self.requests_panel)
+        self.requests_dock.setWidget(SqueezeScroll(self.requests_panel))
         self.requests_dock.setMinimumWidth(280)
         self.addDockWidget(Qt.RightDockWidgetArea, self.requests_dock)
         self.interactions.changed.connect(self._refresh_requests_badge)
@@ -726,7 +733,7 @@ class MainWindow(QMainWindow):
             arrangement_menu=lambda menu: self._arr_actions.populate(menu)))
         self.navigator_dock = QDockWidget("Workspace", self)
         self.navigator_dock.setObjectName("NavigatorDock")
-        self.navigator_dock.setWidget(self.navigator)
+        self.navigator_dock.setWidget(SqueezeScroll(self.navigator))
         self.navigator_dock.setMinimumWidth(240)
         self.addDockWidget(Qt.LeftDockWidgetArea, self.navigator_dock)
         self._setup_procedures()             # §18.4: before any layout restore
@@ -779,7 +786,7 @@ class MainWindow(QMainWindow):
         logging.getLogger().addHandler(self._log_handler)
         self.log_dock = QDockWidget("Log", self)
         self.log_dock.setObjectName("LogDock")
-        self.log_dock.setWidget(self.log_panel)
+        self.log_dock.setWidget(SqueezeScroll(self.log_panel))
         self.addDockWidget(Qt.BottomDockWidgetArea, self.log_dock)
         if getattr(self, "player_dock", None) is not None:
             self.tabifyDockWidget(self.player_dock, self.log_dock)
@@ -1081,7 +1088,7 @@ class MainWindow(QMainWindow):
             ph.setWordWrap(True)
             ph.setStyleSheet("color:#7f8a99; padding:24px;")
             ph.setToolTip(str(exc))
-            self.docs_dock.setWidget(ph)
+            self.docs_dock.setWidget(SqueezeScroll(ph))   # four lines + padding
             return
         from .docs import DocServices
         self._docs_view = DocView(DocServices(
@@ -1371,6 +1378,60 @@ class MainWindow(QMainWindow):
             note_redocked(fixed, occasion)
         if fixed:                                  # back where the intended arrangement
             self._arranger.rebuild()               # has it: a rebuild, not a capture
+
+    # -- the window on the screen ---------------------------------------------
+    def fit_to_screen(self) -> bool:
+        """Shrink the window onto its screen's available area (the desktop minus the
+        task bar or panels) and move it there, title bar first, when it is larger or
+        off the edge; True when it changed. A geometry restored from a session saved
+        on a bigger screen, the first run's 1320 x 840 on a laptop, a window
+        un-maximised to such a size: the bottom (Player, status bar) was cut off.
+        Qt's restoreGeometry() fits only onto the screen the session was saved on,
+        and leaves the geometry as it was when that screen's width differs by more
+        than a quarter. A window nothing has placed yet (the first run, before show())
+        is only made smaller: the window manager still places it. Maximised,
+        minimised or full screen (also the F11 workspace) it does nothing: the window
+        manager sizes those."""
+        states = (Qt.WindowState.WindowMaximized | Qt.WindowState.WindowFullScreen
+                  | Qt.WindowState.WindowMinimized)
+        if getattr(self, "_fullscreen", None) is not None \
+                or self.windowState() & states:
+            return False
+        geo, frame = self.geometry(), self.frameGeometry()
+        screen = QApplication.screenAt(frame.center()) or self.screen()
+        if screen is None:
+            return False
+        area = screen.availableGeometry()
+        if area.isEmpty():
+            return False
+        margins = (geo.left() - frame.left(), geo.top() - frame.top(),
+                   frame.right() - geo.right(), frame.bottom() - geo.bottom())
+        if not any(margins):                 # no frame yet (not shown, or the window
+            #                                  manager has not framed it): a title bar
+            margins = (0, self.style().pixelMetric(QStyle.PixelMetric.PM_TitleBarHeight),
+                       0, 0)
+        fitted = fit_rect(geo, area, margins, self.minimumSize())
+        if not self.testAttribute(Qt.WidgetAttribute.WA_Moved):
+            if fitted.size() == geo.size():
+                return False
+            self.resize(fitted.size())
+            return True
+        if fitted == geo:
+            return False
+        self.setGeometry(fitted)
+        return True
+
+    def changeEvent(self, event):  # noqa: N802
+        super().changeEvent(event)
+        if event.type() != QEvent.Type.WindowStateChange:
+            return
+        # un-maximised: the window manager gives back the size from before, which
+        # may be from a bigger screen (the window moved screens maximised); fitted a
+        # turn later, once the new geometry is in
+        was = getattr(event, "oldState", lambda: Qt.WindowState.WindowNoState)()
+        if was & Qt.WindowState.WindowMaximized \
+                and not self.windowState() & Qt.WindowState.WindowMaximized:
+            QTimer.singleShot(0, self.fit_to_screen)
 
     # -- full-screen workspace -----------------------------------------------
     def _set_fullscreen(self, on: bool) -> None:
@@ -3455,7 +3516,7 @@ class MainWindow(QMainWindow):
             reveal=self._reveal_path)
         self.procedures_dock = QDockWidget("Procedures", self)
         self.procedures_dock.setObjectName("ProceduresDock")
-        self.procedures_dock.setWidget(self.procedures_panel)
+        self.procedures_dock.setWidget(SqueezeScroll(self.procedures_panel))
         self.procedures_dock.setMinimumWidth(280)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.procedures_dock)
         self.tabifyDockWidget(self.events_dock, self.procedures_dock)
@@ -7052,12 +7113,21 @@ class MainWindow(QMainWindow):
         with the Log only needs room for a few log lines — not a third of the window.
         Restored/default layouts tend to size that tabbed area to the log view's tall
         native hint, leaving the raised Player tab mostly empty; pull it back to the
-        Log's modest sizeHint. The user can still drag it taller (it re-persists)."""
+        Log's modest sizeHint. The user can still drag it taller (it re-persists).
+        Never below the Log's own minimum, though: the dock can go lower (it scrolls
+        then, SqueezeScroll), but a fresh start shows the Log as it always did, its
+        header and four lines; the floor holds for this resize only."""
         if getattr(self, "player_dock", None) is None:
             return                              # no transport → the Log starts hidden
         try:
             h = self.log_panel.sizeHint().height()
-            self.resizeDocks([self.log_dock], [h], Qt.Vertical)
+            log = self.log_dock
+            log.setMinimumHeight(unsqueezed_height(log))
+            try:
+                self.resizeDocks([log], [h], Qt.Vertical)
+                self.layout().activate()        # laid out now, while the floor holds
+            finally:
+                log.setMinimumHeight(0)         # back to the squeezable minimum
         except Exception:
             pass                                # sizing is cosmetic; never break startup
 
@@ -7128,6 +7198,9 @@ class MainWindow(QMainWindow):
                 if geometry and dock.get("window"):
                     self.restoreState(QByteArray.fromBase64(dock["window"].encode()))
                     self._window_restored = True
+                if geometry and dock.get("geometry"):
+                    self.fit_to_screen()    # saved on a bigger screen: onto this one,
+                    #                         before the arrangement takes its size
                 if tree is None and dock.get("workspace"):   # after the window: its size
                     self.workspace.restoreState(
                         QByteArray.fromBase64(dock["workspace"].encode()))
@@ -8061,7 +8134,8 @@ def main(argv=None) -> int:
     engine = Engine()
     manager = DeviceManager(drivers, engine=engine, registry=registry, secrets=secrets)
     win = MainWindow(manager, engine, extensions=ext_mgr)
-    win.show()
+    win.fit_to_screen()                    # the first run's 1320 x 840 on a laptop (a
+    win.show()                             # restored session is fitted as it restores)
     # a disabled durable store gets its one critical dialog per launch, once the
     # event loop runs (the permanent status-bar label stays after it is dismissed)
     QTimer.singleShot(0, win.alert_store_disabled)

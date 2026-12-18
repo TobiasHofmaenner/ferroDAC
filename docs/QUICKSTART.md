@@ -66,6 +66,9 @@ another program holds open.
    window; they never become separate floating windows. A panel dropped outside
    the window goes back where it was, and an older layout that still had a
    floating window opens with it docked again.
+   On a small screen the side docks go down to their title and one row and
+   scroll the rest, so the window can be made much shorter than before; a window
+   last used on a bigger screen opens fitted onto this one.
 4. For a dashboard on the lab monitor, **View ▸ Full-screen workspace** (**F11**)
    shows only the panels on the whole screen; **Esc** or **F11** brings the docks,
    toolbar and menu back exactly as they were. **Ctrl+E** still edits the layout
