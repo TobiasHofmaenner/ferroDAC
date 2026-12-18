@@ -2103,7 +2103,8 @@ Notes:
   `layouts/`. Both are 1.4.2's intent. It never takes them from a layout in
   `layouts/`. A solo project's File ▸ Open still takes them from the file (Q-A3).
 - **When the arrangement is applied.** After the content import and after
-  `restoreGeometry` and `restoreState(window)`, by the synchronous first pass of
+  `restoreGeometry` and `restoreState(window)` (and, since 2026-12-18, the fit of
+  the window onto its screen, §14), by the synchronous first pass of
   §8.5.3, before updates are re-enabled or the window is first shown.
   `_open_session_data` no longer calls `workspace.restoreState` when a tree exists,
   and group blobs are no longer applied inside the import (§8.5.7).
@@ -4070,6 +4071,82 @@ which 1.4.2 and older rewrite whole at every close: older versions neither read
 nor drop them, so a downgrade and an upgrade keep them. Nothing in a project or a
 layout file changes. The test harness (root `conftest.py`) removes both keys
 before every test, so each test's Timeline opens as on a first run.
+
+**The main window on a small screen (user report 2026-12-18).** "The height of the
+main window cannot be made smaller than a certain value; not maximised, the bottom
+is cut off." A dock's minimum height is its content's, and docks stacked in one
+area add theirs up. Measured at the app's 12 px font, title bar included: Events
+231 px (a header, two lens rows, the sample chooser, the search box and a list
+whose scroll bars alone want 68 px), Workspace 174, Sources and Procedures 149,
+Sinks 139, Requests 134, Log 130, Player 67. The window could not be lower than
+524 px with the default layout, or 1388 px with all nine docks shown and stacked:
+taller than a laptop screen, or than a window brought back on a smaller screen
+than it was saved on.
+- **Every tool dock squeezes** (`ui/windowfit.py`). The content of Sources, Sinks,
+  Events, Requests, Procedures, Workspace and Log (and the Docs placeholder shown
+  without QtWebEngine) sits in a `SqueezeScroll`, a frameless scroll area whose
+  minimum height is 2.5 text lines (42 px: a panel's header row). A dock now goes
+  down to 69 px with its title bar; below its content's own minimum the content
+  keeps that minimum and scrolls, nothing is laid over anything. At any larger
+  size nothing changes: the area takes the content's size hint (a dock area's first
+  layout is the same) and its minimum width (the docks keep their width rules: 280,
+  240 and 320 px set on them, Procedures 357 and Sources 312 from their header
+  rows), and has no frame, no background and no tab stop (Tab still walks the
+  content's controls, and Qt's scroll area scrolls the focused one into view). The
+  default window at 1400 x 900 is the same to the pixel. The Player (one row,
+  67 px) and the Docs web view (a header row over a page that scrolls itself,
+  68 px) stay as they are. Now 301 px with the default layout and 765 px with all
+  nine stacked; the minimum width, 677 px, is unchanged. A limit: a 1366 x 768
+  laptop leaves about 700 px under its task bar and title bar, room for eight
+  docks in one column, not nine (lower than 2.5 lines a squeezed dock would cut its
+  header row). Squeezed, a list's own scroll bar shows beside the area's (the area
+  pans over the content at its minimum height, the list scrolls its rows, so
+  neither can go); squeezed and at its minimum width as well, a dock needs the
+  vertical bar's width too and shows a horizontal bar. Only while squeezed.
+- **A dock placed by hand comes up whole** (`MainWindow._unsqueeze_docks`, added
+  after review the same day). Qt sizes a dock dragged into an area, split off or
+  tabbed, and the docks it takes room from, down to their minimums: the squeezed
+  ones now, so a Log split over the Player came up 86 px (its header, no line), a
+  Workspace dropped under Sources 75 px behind a scroll bar. A turn after each
+  placement (`dockLocationChanged`; a drag's lift-out, the drop's slide and a
+  restore are none) every dock on show that is lower than its content's minimum
+  (its tab group's tallest) gets it back from the docks taller than theirs, when
+  the window has room for every dock's content minimum; the minimums hold as
+  floors for that one layout pass, as in `_slim_bottom_dock`. Splits are as in
+  1.4.4 to the pixel; the dropped Workspace is 174 px (1.4.4: 180, Qt's drop gap
+  with its separator). Without the room (a short window) the placement stays as Qt
+  made it: the window is never made taller. A restored layout is the saved one,
+  a dock the user dragged low stays low; it is lifted back only by the next
+  placement, as every dock then is.
+- **The fresh start's Player/Log strip is as before.** `_slim_bottom_dock` pulls the
+  strip to the Log's size hint; the Log's minimum used to stop it at 130 px, which
+  is now the floor of that one resize (`unsqueezed_height`), so the Log starts
+  unsqueezed, its header and four lines.
+- **A window larger than its screen is fitted onto it** (`MainWindow.fit_to_screen`,
+  `windowfit.fit_rect`): shrunk to the screen's available area (minus the task bar
+  or panels, with the window's frame) and moved so that its title bar is on it.
+  Qt's `restoreGeometry` fits only onto the screen the geometry was saved on, and
+  restores nothing when that screen's width differs by more than a quarter (the
+  first run's 1320 x 840 then stays, on a laptop too). The fit runs after a
+  startup restore's `restoreGeometry` and `restoreState(window)`, before the
+  arrangement is applied at the final size (§8.5.5); in `main()` before the first
+  `show()` (only the size: the window manager still places the window); and a turn
+  after the window is un-maximised. Never when maximised, minimised or in full
+  screen (F11): the window manager sizes those, and leaving F11 is unchanged.
+  On X11 (checked on Xvfb with xfwm4 after review) the window manager frames a
+  window a moment after `show()`, after both startup fits: they assume a title bar
+  (`PM_TitleBarHeight`, 24 px), and xfwm4's 29 px bar and 5 px borders left the
+  bottom 10 px off a 1366 x 768 screen. Until the frame is known the window is
+  asked again every 50 ms for two seconds and fitted with the real frame
+  (`_await_frame`; under a window manager that draws no frame the wait runs out
+  and the assumed title bar's fit stands): 1320 x 734, the frame exactly 768 px. Un-maximised, xfwm4 gives the normal size back after
+  the state change, after that turn's fit (an 1800 x 1200 came back as it was):
+  every resize for a second after un-maximising is fitted too; moves are not, so a
+  window dragged out of maximised is left where the hand puts it.
+- The panels' docks inside the workspace and the Timeline window are not touched
+  (their minimums feed the arrangement, §8.5.11).
+
+Tests: `tests/test_window_fit.py`.
 
 **Plot image exports: Light by default (user request, decided 2026-12-18).**
 Every chart image (a recording card's 🖼 Plots, the /rec *Export now* of a
