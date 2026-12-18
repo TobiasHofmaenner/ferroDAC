@@ -12,10 +12,14 @@ off unless maximised.
   whose minimum height is two and a half text lines, so a dock goes down to its
   title bar plus about one row and scrolls its content below the content's own
   minimum. Above that it is invisible: the content's size hint and minimum width, no
-  frame, no background, no tab stop of its own.
+  frame, no background, no tab stop of its own. A dock the user places (drags,
+  splits off, tabs) comes up whole all the same where the window has the room
+  (``unsqueezed_height``, ``MainWindow._unsqueeze_docks``): Qt would size it, or its
+  neighbours, down to the squeezed minimum.
 - ``fit_rect``: a window geometry larger than the screen's available area is shrunk
   onto it and moved so that the title bar is on the screen
-  (``MainWindow.fit_to_screen``).
+  (``MainWindow.fit_to_screen``; again once the window manager has framed the
+  window, ``SETTLE_POLL_MS``).
 """
 
 from __future__ import annotations
@@ -29,6 +33,18 @@ from qtpy.QtWidgets import QDockWidget, QFrame, QScrollArea, QWidget
 # bar that is 69 px a dock; docks stacked in one column take about 76 px each with the
 # separator between them (nine: 765 px of window, menu, tool and status bar included).
 SQUEEZED_LINES = 2.5
+
+# What settles a moment later is asked about again this often, this many times (two
+# seconds of event loop): the window's frame (title bar, borders), known only once
+# the window manager has framed it, on X11 after show() (until then
+# MainWindow.fit_to_screen assumes a title bar; a window manager that draws no frame
+# never gives one), and a dropped dock's place (MainWindow._unsqueeze_docks).
+SETTLE_POLL_MS = 50
+SETTLE_POLLS = 40
+# Un-maximised, the window manager gives the window its normal size back after the
+# state change (X11): every resize this long after it is fitted. Moves are not: a
+# window dragged out of maximised (and off the screen edge, on purpose) is left be.
+UNMAXIMISE_SETTLE_S = 1.0
 
 
 class SqueezeScroll(QScrollArea):

@@ -5,9 +5,11 @@ certain value; the bottom is cut off when not maximised." The window's minimum
 height was its tool docks' minimum heights added up (Events alone 223 px), so
 with docks stacked it was taller than a laptop screen. Every tool dock now goes
 down to its title bar and about one row and scrolls its content below that
-(SqueezeScroll); at a normal size nothing about the docks changes. A window
+(SqueezeScroll); at a normal size nothing about the docks changes, and a dock
+placed by hand comes up whole where there is room (_unsqueeze_docks). A window
 geometry restored from a session saved on a bigger screen, or un-maximised to
-it, is fitted onto the screen it lands on (MainWindow.fit_to_screen).
+it, is fitted onto the screen it lands on (MainWindow.fit_to_screen), again once
+an X11 window manager has framed it or given it its normal size back.
 
 Offscreen Qt, a real MainWindow from the root conftest's make_window factory. The
 offscreen screen is 800 x 800; a smaller one is faked by patching
@@ -71,6 +73,54 @@ def _stack_all(qapp, w):
 def _fake_screen(monkeypatch, rect):
     from qtpy.QtGui import QScreen
     monkeypatch.setattr(QScreen, "availableGeometry", lambda self: rect)
+
+
+def _squeezed(w):
+    """The main window's docks on show (a tab behind another is parked off the
+    window) that are lower than their content's own minimum: {name: (height, need)}."""
+    from ferrodac.ui.windowfit import unsqueezed_height
+    out = {}
+    for d in w._outer_docks():
+        if d.isHidden() or not w.rect().intersects(d.geometry()):
+            continue
+        if d.height() < unsqueezed_height(d):
+            out[d.objectName()] = (d.height(), unsqueezed_height(d))
+    return out
+
+
+def _drag_title(qapp, dock, onto, at):
+    """Drag ``dock`` by its title bar and drop it at ``at`` in ``onto``, as a hand
+    does: Qt lifts it out (it floats while dragged) and plugs it where it lands."""
+    from qtpy.QtCore import QPoint, Qt
+    from qtpy.QtTest import QTest
+    left, none = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+    press = QPoint(dock.width() // 2, 8)
+    QTest.mousePress(dock, left, none, press)
+    _pump(qapp, 30)
+    start, end = dock.mapToGlobal(press), onto.mapToGlobal(at)
+    for i in range(1, 21):
+        QTest.mouseMove(dock, dock.mapFromGlobal(start + (end - start) * i / 20))
+        _pump(qapp, 20)
+    assert dock.isFloating()                         # lifted out: a drag
+    QTest.mouseRelease(dock, left, none, dock.mapFromGlobal(end))
+    _pump(qapp, 3000, lambda: not dock.isFloating())  # slid into place
+    _pump(qapp, 300)
+
+
+def _late_frame(monkeypatch):
+    """An X11 window manager: it frames the window (29 px title bar, 5 px borders,
+    xfwm4's) a moment after show(); before, the frame is the window. Returns the
+    switch the test throws when the window manager has framed it."""
+    from qtpy.QtCore import QRect
+
+    from ferrodac.ui.app import MainWindow
+    framed = {"on": False}
+
+    def frame(self):
+        g = self.geometry()
+        return g.adjusted(-5, -29, 5, 5) if framed["on"] else QRect(g)
+    monkeypatch.setattr(MainWindow, "frameGeometry", frame)
+    return framed
 
 
 def _restart(qapp, make_window, app_dir):
@@ -194,6 +244,81 @@ def test_a_fresh_start_shows_the_log_unsqueezed(qapp, make_window, tmp_path):
     assert not w.log_dock.widget().verticalScrollBar().isVisible()
 
 
+@pytest.mark.parametrize("place", ["events under workspace", "log over player"])
+def test_a_dock_split_off_another_comes_up_whole(qapp, make_window, place):
+    """A dock placed in a normal-size window comes up with its content whole, as
+    before docks could squeeze: Qt shares the room out down to each dock's
+    minimum, the squeezed one now (Events came up 168 px with a scroll bar, the
+    Log 86 px, its header and no line; in the app's theme). 1.4.4 had, and has
+    again: Events 231 and the Workspace 399; Log 130 over the Player's 67."""
+    from qtpy.QtCore import Qt
+    w = _shown(qapp, make_window)
+    if place == "events under workspace":
+        w.splitDockWidget(w.navigator_dock, w.events_dock, Qt.Orientation.Vertical)
+        placed = w.events_dock
+    else:
+        if getattr(w, "player_dock", None) is None:
+            pytest.skip("no Player dock (durable store unavailable)")
+        w.splitDockWidget(w.player_dock, w.log_dock, Qt.Orientation.Vertical)
+        placed = w.log_dock
+    _pump(qapp, 300)
+    assert w.rect().intersects(placed.geometry())    # on show, not a tab behind
+    assert _squeezed(w) == {}, _squeezed(w)
+    assert not placed.widget().verticalScrollBar().isVisible()
+    assert w.size().toTuple() == (1400, 900)         # the room came from the docks
+    w.resize(1400, 200)                              # the floors were for that pass:
+    _pump(qapp, 150)                                 # the window still goes short
+    assert w.height() == w.minimumSizeHint().height() <= 400
+
+
+def test_a_dock_dragged_by_its_title_bar_comes_up_whole(qapp, make_window):
+    """The hand's placement: the Workspace dragged by its title bar and dropped on
+    the lower part of Sources. Qt gives the dropped dock its minimum when the drop
+    has no room for its old height, the squeezed 69 px now (it came up 75 px, the
+    tree behind a scroll bar; 1.4.4: 180 px; in the app's theme)."""
+    from qtpy.QtCore import QPoint, Qt
+    w = _shown(qapp, make_window)
+    src = w.sources_dock
+    _drag_title(qapp, w.navigator_dock, src, QPoint(src.width() // 2, src.height() - 40))
+    assert w.dockWidgetArea(w.navigator_dock) == Qt.DockWidgetArea.RightDockWidgetArea
+    assert w.rect().intersects(w.navigator_dock.geometry())
+    assert _squeezed(w) == {}, _squeezed(w)
+
+
+def test_a_placement_in_a_short_window_leaves_the_squeeze(qapp, make_window):
+    """Without room for every dock's content the placement stays as Qt made it:
+    the window is never made taller to unsqueeze a dock."""
+    from qtpy.QtCore import Qt
+    w = _shown(qapp, make_window)
+    w.resize(1400, 330)
+    _pump(qapp, 150)
+    assert w.height() == 330
+    w.splitDockWidget(w.navigator_dock, w.events_dock, Qt.Orientation.Vertical)
+    _pump(qapp, 300)
+    assert w.height() == 330
+    assert "EventsDock" in _squeezed(w)              # squeezed, as there is no room
+    assert w.minimumSizeHint().height() <= 330       # and the window can stay short
+
+
+def test_a_restored_layout_keeps_a_dock_the_user_squeezed(qapp, make_window):
+    """A restore signals every dock's place: it is no placement. A dock the user
+    dragged low stays low, as saved."""
+    from qtpy.QtCore import Qt
+    w = _shown(qapp, make_window)
+    w.splitDockWidget(w.navigator_dock, w.events_dock, Qt.Orientation.Vertical)
+    _pump(qapp, 300)
+    w.resizeDocks([w.events_dock], [80], Qt.Orientation.Vertical)   # the separator
+    _pump(qapp, 150)
+    low = w.events_dock.height()
+    assert "EventsDock" in _squeezed(w)
+    state = w.saveState()
+    w.splitDockWidget(w.events_dock, w.navigator_dock, Qt.Orientation.Vertical)
+    _pump(qapp, 300)
+    assert w.restoreState(state)
+    _pump(qapp, 300)
+    assert w.events_dock.height() == low
+
+
 # -- the window fits the screen ----------------------------------------------------
 
 def test_fit_rect():
@@ -253,6 +378,59 @@ def test_unmaximising_fits_the_window_onto_the_screen(qapp, make_window, monkeyp
     w.showNormal()
     _pump(qapp, 150)
     assert area.contains(w.frameGeometry()), (w.frameGeometry(), area)
+
+
+def test_unmaximised_the_size_the_window_manager_gives_back_late_is_fitted(
+        qapp, make_window, monkeypatch):
+    """X11: the window manager gives an un-maximised window its normal size back
+    after the state change, after the turn's fit has run (xfwm4: 1800 x 1200 on a
+    1366 x 768 screen, left as it came). Each resize for a moment after it is
+    fitted as well."""
+    from qtpy.QtCore import QRect
+    w = _shown(qapp, make_window, size=(700, 400))
+    w.showMaximized()
+    _pump(qapp, 100)
+    area = QRect(0, 0, 760, 460)
+    _fake_screen(monkeypatch, area)
+    w.showNormal()
+    _pump(qapp, 50)                                  # the turn's fit has run
+    w.setGeometry(40, 60, 1800, 1200)                # the window manager's, late
+    _pump(qapp, 150)
+    assert area.contains(w.frameGeometry()), (w.frameGeometry(), area)
+
+
+@pytest.mark.parametrize("start", ["first run", "restore"])
+def test_the_fit_is_redone_once_the_window_manager_has_framed_the_window(
+        qapp, make_window, monkeypatch, tmp_path, start):
+    """X11 frames a window a moment after show(), after both startup fits ran
+    (main()'s before show(), the restore's on the first turn): they assumed a
+    24 px title bar, and xfwm4's 29 px bar and 5 px borders left the bottom 10 px
+    off the screen. Once the frame is known the window is fitted again."""
+    from qtpy.QtCore import QRect
+    app_dir = tmp_path / "app"
+    if start == "restore":                           # a session bigger than the screen
+        w = make_window(app_dir=app_dir)
+        w.resize(780, 740)
+        w.move(20, 40)
+        w.show()
+        _pump(qapp, 150)
+        w.close()
+        area = QRect(10, 20, 760, 460)
+    else:
+        area = QRect(0, 0, 1366, 768)                # the first run's 1320 x 840
+    framed = _late_frame(monkeypatch)
+    _fake_screen(monkeypatch, area)
+    w = make_window(app_dir=app_dir)                 # main()'s order:
+    w.fit_to_screen()                                # before show(), unframed
+    w.show()
+    _pump(qapp, 2000, lambda: w._autosave_on)        # the restore, unframed
+    _pump(qapp, 100)
+    assert w._window_restored == (start == "restore")
+    assert not area.contains(w.frameGeometry().adjusted(-5, -29, 5, 5))   # 10 px off
+    framed["on"] = True                              # the window manager framed it
+    _pump(qapp, 1000, lambda: area.contains(w.frameGeometry()))
+    assert area.contains(w.frameGeometry()), (w.frameGeometry(), area)
+    assert w.frameGeometry().height() == area.height()
 
 
 def test_maximised_and_full_screen_are_left_alone(qapp, make_window, monkeypatch):

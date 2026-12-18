@@ -4096,9 +4096,28 @@ than it was saved on.
   default window at 1400 x 900 is the same to the pixel. The Player (one row,
   67 px) and the Docs web view (a header row over a page that scrolls itself,
   68 px) stay as they are. Now 301 px with the default layout and 765 px with all
-  nine stacked; the minimum width, 677 px, is unchanged. Squeezed and at its
-  minimum width as well, a dock needs the vertical bar's width too and shows a
-  horizontal bar.
+  nine stacked; the minimum width, 677 px, is unchanged. A limit: a 1366 x 768
+  laptop leaves about 700 px under its task bar and title bar, room for eight
+  docks in one column, not nine (lower than 2.5 lines a squeezed dock would cut its
+  header row). Squeezed, a list's own scroll bar shows beside the area's (the area
+  pans over the content at its minimum height, the list scrolls its rows, so
+  neither can go); squeezed and at its minimum width as well, a dock needs the
+  vertical bar's width too and shows a horizontal bar. Only while squeezed.
+- **A dock placed by hand comes up whole** (`MainWindow._unsqueeze_docks`, added
+  after review the same day). Qt sizes a dock dragged into an area, split off or
+  tabbed, and the docks it takes room from, down to their minimums: the squeezed
+  ones now, so a Log split over the Player came up 86 px (its header, no line), a
+  Workspace dropped under Sources 75 px behind a scroll bar. A turn after each
+  placement (`dockLocationChanged`; a drag's lift-out, the drop's slide and a
+  restore are none) every dock on show that is lower than its content's minimum
+  (its tab group's tallest) gets it back from the docks taller than theirs, when
+  the window has room for every dock's content minimum; the minimums hold as
+  floors for that one layout pass, as in `_slim_bottom_dock`. Splits are as in
+  1.4.4 to the pixel; the dropped Workspace is 174 px (1.4.4: 180, Qt's drop gap
+  with its separator). Without the room (a short window) the placement stays as Qt
+  made it: the window is never made taller. A restored layout is the saved one,
+  a dock the user dragged low stays low; it is lifted back only by the next
+  placement, as every dock then is.
 - **The fresh start's Player/Log strip is as before.** `_slim_bottom_dock` pulls the
   strip to the Log's size hint; the Log's minimum used to stop it at 130 px, which
   is now the floor of that one resize (`unsqueezed_height`), so the Log starts
@@ -4114,6 +4133,16 @@ than it was saved on.
   `show()` (only the size: the window manager still places the window); and a turn
   after the window is un-maximised. Never when maximised, minimised or in full
   screen (F11): the window manager sizes those, and leaving F11 is unchanged.
+  On X11 (checked on Xvfb with xfwm4 after review) the window manager frames a
+  window a moment after `show()`, after both startup fits: they assume a title bar
+  (`PM_TitleBarHeight`, 24 px), and xfwm4's 29 px bar and 5 px borders left the
+  bottom 10 px off a 1366 x 768 screen. Until the frame is known the window is
+  asked again every 50 ms for two seconds and fitted with the real frame
+  (`_await_frame`; under a window manager that draws no frame the wait runs out
+  and the assumed title bar's fit stands): 1320 x 734, the frame exactly 768 px. Un-maximised, xfwm4 gives the normal size back after
+  the state change, after that turn's fit (an 1800 x 1200 came back as it was):
+  every resize for a second after un-maximising is fitted too; moves are not, so a
+  window dragged out of maximised is left where the hand puts it.
 - The panels' docks inside the workspace and the Timeline window are not touched
   (their minimums feed the arrangement, §8.5.11).
 
