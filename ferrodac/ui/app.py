@@ -48,7 +48,7 @@ from ..core.projects import ProjectManager
 from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
-from ._common import (app_settings, color_for, colors_to_fix, fmt,
+from ._common import (app_settings, color_for, colors_to_fix, export_theme, fmt,
                       recording_refusal)
 from .arrangement import Arranger
 from .arrangement_actions import ArrangementActions, existing_layout
@@ -4443,10 +4443,13 @@ class MainWindow(QMainWindow):
         timer.start()
 
     def _export_offscreen_plots(self, job, dest_dir: str, spec=None) -> list:
-        """ImageExporter each off-screen copy at its panel's export resolution
-        (off-screen, independent of on-screen size). Returns [{name, abspath,
-        kind}]; a panel that fails is logged and skipped."""
+        """ImageExporter each off-screen copy at its panel's export resolution and
+        theme (off-screen, independent of on-screen size and look; a procedure's bare
+        chart has no override, so it takes the project default). Returns [{name,
+        abspath, kind}]; a panel that fails is logged and skipped."""
         from pyqtgraph.exporters import ImageExporter
+
+        from .exporttheme import themed_export
         job.prepare_export()
         out = []
         for p, cp in job.copies:
@@ -4463,7 +4466,8 @@ class MainWindow(QMainWindow):
                 exporter.parameters()["width"] = int(pspec.get("width", 1600))
                 if int(pspec.get("height", 0)) > 0:
                     exporter.parameters()["height"] = int(pspec["height"])
-                exporter.export(png)
+                with themed_export(exporter, export_theme(pspec)):
+                    exporter.export(png)
                 self._tag_png_dpi(png, int(pspec.get("dpi", 0)))
                 if os.path.exists(png):
                     out.append({"name": getattr(p, "title", "") or p.panel_id,

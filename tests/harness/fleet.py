@@ -1,7 +1,7 @@
 """The mixed-fleet harness (DESIGN §8.5.9, §8.5.11; PR 16).
 
-Real users run 1.4.0, 1.4.1 and 1.4.2 next to newer benches, on the same hub
-projects and git repositories. This harness runs such a fleet on one machine:
+Real users run 1.4.0 to 1.4.4 next to newer benches, on the same hub projects and
+git repositories. This harness runs such a fleet on one machine:
 
 - **Pinned releases.** ``source(version)`` gives the source tree of a released
   version, extracted from git by commit (the tags' commits are pinned in
@@ -54,6 +54,8 @@ RELEASES = {
     "1.4.0": "f7c598ad57006563b4b853562d73dcffa94163d7",
     "1.4.1": "6efdcacf29efd267e40fee2b1aab3c7085f7fc94",
     "1.4.2": "a1ab5671e5ae4ccf0c7f0563135c70c0c631fc59",
+    "1.4.3": "7067213087c8f8ad9ea94e73b53bd9b9f78ade15",
+    "1.4.4": "3c95a6f62ed80795959fcc565e8349bf47a011ca",
 }
 CURRENT = "current"
 

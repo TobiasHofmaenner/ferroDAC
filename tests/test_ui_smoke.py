@@ -3082,15 +3082,17 @@ def test_mainwindow_with_extensions(qapp, tmp_path, make_window):
 
 @pytest.mark.ui
 def test_export_config_dialog(qapp):
-    """The export dialog reads back its spec; toggling a per-panel override OFF means
-    'use the project default' (None); the project-default form has no override toggle."""
+    """The export dialog reads back its spec, with the theme it shows (Light for a
+    spec without one); toggling a per-panel override OFF means 'use the project
+    default' (None); the project-default form has no override toggle."""
     from ferrodac.ui.panels import ExportConfigDialog
     dlg = ExportConfigDialog({"width": 1920, "height": 1080, "dpi": 150},
                              render_preview=lambda s: None,
                              overridable=True, overriding=True)
     try:
         assert (dlg._w.value(), dlg._h.value(), dlg._dpi.value()) == (1920, 1080, 150)
-        assert dlg.result_spec() == {"width": 1920, "height": 1080, "dpi": 150}
+        assert dlg.result_spec() == {"width": 1920, "height": 1080, "dpi": 150,
+                                     "theme": "light"}
         dlg._override.setChecked(False)
         assert dlg.result_spec() is None                  # → fall back to project default
     finally:
@@ -3099,7 +3101,8 @@ def test_export_config_dialog(qapp):
                             render_preview=lambda s: None, overridable=False)
     try:
         assert d2._override is None                        # project default: no toggle
-        assert d2.result_spec() == {"width": 1600, "height": 0, "dpi": 96}
+        assert d2.result_spec() == {"width": 1600, "height": 0, "dpi": 96,
+                                    "theme": "light"}
     finally:
         d2.deleteLater()
 
