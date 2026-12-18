@@ -780,6 +780,11 @@ class Dashboard(QObject):
             legend.on_moved = lambda pid=pid: self._legend_moved(pid)
         if isinstance(panel, Panel):              # Y zoom, colour range (this bench)
             panel.on_view_changed = self._view_changed
+        if hasattr(panel, "export_item") and panel.export_item() is not None:
+            # pyqtgraph's own right-click ▸ Export… draws in the chart's export theme
+            from .exporttheme import follow_theme_in_export_menu
+            follow_theme_in_export_menu(
+                panel, lambda p=panel: export_theme(self.export_spec_for(p)))
 
         if isinstance(panel, GroupPanel):
             panel.area.on_configure = self._configure_panel
@@ -910,12 +915,15 @@ class Dashboard(QObject):
             return None
 
     def _configure_export(self, panel) -> None:
-        """Per-panel export override (the 'Export…' button in the ⚙ dialog)."""
+        """Per-panel export override (the 'Export…' button in the ⚙ dialog). With
+        the override unticked, the preview shows the project default (``fallback``):
+        what the chart is then exported at."""
         dlg = ExportConfigDialog(
             self.export_spec_for(panel),
             lambda s: self._render_panel_preview(panel, s), self.area,
             title=f"Export · {panel.title}", overridable=True,
-            overriding=getattr(panel, "export_spec", None) is not None)
+            overriding=getattr(panel, "export_spec", None) is not None,
+            fallback=self._project_export_spec())
         if dlg.exec():
             panel.export_spec = dlg.result_spec()   # dict (override) or None (use default)
 
@@ -923,8 +931,7 @@ class Dashboard(QObject):
         """Edit the project-wide export default (a sample chart drives the preview)."""
         sample = next((p for p in self._panels.values()
                        if getattr(p, "plot", None) is not None), None)
-        base = dict(EXPORT_DEFAULT)
-        base.update(self.export_default or {})
+        base = self._project_export_spec()
         render = (lambda s: self._render_panel_preview(sample, s)) if sample else None
         dlg = ExportConfigDialog(base, render, self.area,
                                  title="Export defaults · project", overridable=False)
@@ -1278,11 +1285,16 @@ class Dashboard(QObject):
         """Effective plot-export settings for a panel: built-in default ← project
         default ← per-panel override, key by key (a layer without "theme" leaves the
         one below it: at the bottom, the built-in light)."""
+        spec = self._project_export_spec()
+        if getattr(panel, "export_spec", None):
+            spec.update(panel.export_spec)
+        return spec
+
+    def _project_export_spec(self) -> dict:
+        """The project's plot-export settings: built-in default ← project default."""
         spec = dict(EXPORT_DEFAULT)
         if self.export_default:
             spec.update(self.export_default)
-        if getattr(panel, "export_spec", None):
-            spec.update(panel.export_spec)
         return spec
 
     def clear_layout(self) -> None:

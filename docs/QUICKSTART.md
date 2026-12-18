@@ -313,8 +313,10 @@ own colour, in a darker shade where the screen's colour would be faint on white
 print. **View ▸ Export defaults…** sets the size, the DPI and the **Theme**
 (Light or Dark) for the whole project; **Export…** in a chart's **⚙** changes
 them for that chart only (tick *Override the project default*). The preview
-next to the settings shows the image as it will be written. **Dark** draws the
-chart as the screen shows it. Up to 1.4.4 every image was dark; projects that
+next to the settings shows the image as it will be written (with the override
+unticked, the project default the chart then uses). **Dark** draws the chart as
+the screen shows it. A chart's right-click ▸ **Export…** (PNG, SVG or a copy to
+the clipboard, at the size you set there) follows the chart's theme too. Up to 1.4.4 every image was dark; projects that
 never chose a theme now export light. A colleague still on 1.4.4 or older keeps
 your choice in the shared layout but exports dark. OK in that version's export
 dialog saves the settings without a theme: a chart's settings then follow the

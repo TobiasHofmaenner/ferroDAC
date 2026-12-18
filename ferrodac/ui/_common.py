@@ -51,10 +51,11 @@ def export_theme(spec) -> str:
     it says so; no ``theme`` key, no spec or a value this build does not know is
     "light"."""
     theme = spec.get("theme") if isinstance(spec, dict) else spec
-    return "dark" if str(theme or "").strip().lower() == "dark" else EXPORT_THEME_DEFAULT
+    theme = str(theme or "").strip().lower()
+    return theme if theme in EXPORT_THEMES else EXPORT_THEME_DEFAULT
 
 
-def _srgb_to_linear(c: int) -> float:
+def _srgb_to_linear(c: float) -> float:
     v = c / 255.0
     return v / 12.92 if v <= 0.04045 else ((v + 0.055) / 1.055) ** 2.4
 
@@ -66,9 +67,9 @@ def _linear_to_srgb(v: float) -> int:
 
 
 def contrast_on_white(rgb) -> float:
-    """WCAG 2.x contrast ratio of the opaque sRGB colour ``rgb`` (0-255 each)
-    against white: 1.0 (white) to 21.0 (black)."""
-    r, g, b = (_srgb_to_linear(int(c)) for c in rgb[:3])
+    """WCAG 2.x contrast ratio of the opaque sRGB colour ``rgb`` (0-255 each, a
+    blend's fractions too) against white: 1.0 (white) to 21.0 (black)."""
+    r, g, b = (_srgb_to_linear(float(c)) for c in rgb[:3])
     return 1.05 / (0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05)
 
 
@@ -122,22 +123,37 @@ def _oklch_srgb(L: float, C: float, h: float) -> tuple:
     return tuple(_linear_to_srgb(c) for c in _oklch_linear(L, C, h))
 
 
+def _over_white(rgb, alpha: int) -> tuple:
+    """The colour ``rgb`` drawn at ``alpha`` (0-255) over white shows as
+    (source-over compositing, as QPainter blends on an image), unrounded: the
+    pixel's own rounding is the painter's, a step either way."""
+    a = alpha / 255.0
+    return tuple(a * c + (1.0 - a) * 255.0 for c in rgb[:3])
+
+
 @lru_cache(maxsize=4096)
-def _darker_shade(rgb: tuple, min_contrast: float) -> tuple:
-    """``rgb`` itself when it keeps ``min_contrast`` against white; else the
-    lightest shade of its OKLCH hue that does (searched on the OKLCH lightness,
-    checked on the rounded 8-bit result, so the answer always keeps it)."""
-    if contrast_on_white(rgb) >= min_contrast:
+def _darker_shade(rgb: tuple, min_contrast: float, alpha: int = 255) -> tuple:
+    """``rgb`` itself when, drawn at ``alpha`` over white, it keeps ``min_contrast``;
+    else the lightest shade of its OKLCH hue that does (searched on the OKLCH
+    lightness, checked on the rounded 8-bit colour blended as drawn, so the answer
+    always keeps it). When even black at ``alpha`` is too faint (a deliberately
+    faint line), the opaque colour's shade: its tint then stays as faint as it
+    was meant."""
+    def enough(c) -> bool:
+        return contrast_on_white(_over_white(c, alpha)) >= min_contrast
+    if enough(rgb):
         return rgb
+    if alpha < 255 and not enough((0, 0, 0)):
+        return _darker_shade(rgb, min_contrast)
     L, C, h = _oklch(rgb)
     if C < 1e-5:                       # a grey (white, near-white): no hue to keep
         C, h = 0.0, 0.0
     lo, hi = 0.0, L
-    best = _oklch_srgb(0.0, C, h)       # black: always enough
+    best = _oklch_srgb(0.0, C, h)       # black: enough (checked above)
     for _ in range(28):
         mid = 0.5 * (lo + hi)
         cand = _oklch_srgb(mid, C, h)
-        if contrast_on_white(cand) >= min_contrast:
+        if enough(cand):
             lo, best = mid, cand
         else:
             hi = mid
@@ -161,7 +177,8 @@ def _parse_color(color) -> tuple:
     return vals[0], vals[1], vals[2], (vals[3] if len(vals) == 4 else None)
 
 
-def export_color(color, theme: str = EXPORT_THEME_DEFAULT, *, text: bool = False):
+def export_color(color, theme: str = EXPORT_THEME_DEFAULT, *, text: bool = False,
+                 blend: bool = False):
     """The colour a chart element drawn in ``color`` takes in an image export of
     ``theme``. Dark: ``color`` itself (the export looks as the screen does). Light
     (white paper): the same hue, its OKLCH lightness lowered just until the WCAG
@@ -169,6 +186,13 @@ def export_color(color, theme: str = EXPORT_THEME_DEFAULT, *, text: bool = False
     colour), so a pastel made for the dark screen stays readable on paper (the
     palette's yellow becomes ochre, its sky blue a mid blue); a colour already
     dark enough is returned unchanged. Alpha is kept as it is.
+
+    ``blend``: the colour is a line, a mark or a word, drawn at its alpha over the
+    page, so the contrast that counts is the one it shows: a tag line at 60 % alpha
+    takes the darker shade that still reaches 3:1 once blended with the white (if
+    even black at that alpha cannot, the opaque colour's shade). Without it (a
+    fill: a recording span, a σ band) the opaque colour is shaded and the alpha
+    keeps the fill the light tint it was meant to be, hiding no curve.
 
     Pure and deterministic: the one rule for every colour a light export draws (the
     palette, a project's colours, tag kinds, user picks, near-white included).
@@ -178,7 +202,10 @@ def export_color(color, theme: str = EXPORT_THEME_DEFAULT, *, text: bool = False
         return color
     r, g, b, a = _parse_color(color)
     need = EXPORT_TEXT_CONTRAST if text else EXPORT_MARK_CONTRAST
-    out = _darker_shade((r, g, b), need)
+    alpha = 255 if a is None or not blend else a
+    if alpha == 0:                     # drawn as nothing: nothing to read
+        return color
+    out = _darker_shade((r, g, b), need, alpha)
     if out == (r, g, b):
         return color
     if isinstance(color, str):

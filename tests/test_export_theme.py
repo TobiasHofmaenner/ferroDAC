@@ -48,6 +48,12 @@ def _hex(c) -> tuple:
     return tuple(int(c[i:i + 2], 16) for i in (0, 2, 4))
 
 
+def _on_white(rgb, alpha) -> tuple:
+    """What ``rgb`` drawn at ``alpha`` (0-255) over white shows as."""
+    a = alpha / 255.0
+    return tuple(a * c + (1.0 - a) * 255.0 for c in rgb[:3])
+
+
 def _every_chart_colour() -> list:
     """The channel palette, every tag kind's and severity's colour, the default tag
     colour, the condition (flag) amber and the procedure plot's threshold line."""
@@ -138,6 +144,37 @@ def test_the_rule_is_deterministic():
     assert first == again
 
 
+@pytest.mark.parametrize("color", _every_chart_colour())
+def test_a_translucent_line_reaches_3_to_1_as_drawn_on_white(color):
+    """A tag line is drawn at 150/255 alpha: its shade must keep 3:1 once blended
+    with the white page (review 2026-12-18: the opaque 3:1 shade at 60 % alpha
+    came out about 1.9:1), in its own hue, its alpha kept."""
+    from ferrodac.ui._common import export_color
+    rgba = (*_hex(color), 150)
+    got = export_color(rgba, blend=True)
+    assert len(got) == 4 and got[3] == 150
+    assert _wcag(_on_white(got, 150)) >= 3.0, (color, got)
+    h0, c0 = _hue_chroma(_hex(color))
+    h1, c1 = _hue_chroma(got)
+    if c0 > 0.03 and c1 > 0.03:
+        assert abs((h1 - h0 + 180.0) % 360.0 - 180.0) <= 3.0, (color, got)
+    assert _wcag(_on_white(got, 150)) < 3.3          # just enough, not near-black
+    opaque = export_color((*_hex(color), 255), blend=True)
+    assert opaque[:3] == export_color(_hex(color))    # opaque: the same rule
+    assert export_color(rgba) == (*export_color(_hex(color)), 150)   # a fill: no blend
+
+
+def test_a_line_too_faint_to_reach_3_to_1_keeps_its_tint():
+    """Below ~106/255 even black is fainter than 3:1 on white: such a line was
+    meant faint, and takes the opaque colour's shade, alpha kept."""
+    from ferrodac.ui._common import export_color
+    assert export_color((255, 213, 79, 60), blend=True) \
+        == (*_hex(export_color("#ffd54f")), 60)
+    assert export_color((255, 213, 79, 0), blend=True) == (255, 213, 79, 0)
+    assert export_color((255, 213, 79, 150), "dark", blend=True) == (255, 213, 79, 150)
+    assert export_color("#ffd54f96", blend=True) != export_color("#ffd54f96")
+
+
 def test_a_bad_colour_is_refused():
     from ferrodac.ui._common import export_color
     for bad in ("#12345", "nope", (1, 2), (300, 0, 0)):
@@ -174,15 +211,16 @@ def _process_until(qapp, cond, timeout=3.0):
 YELLOW = "#ffd54f"
 
 
-def _chart(qapp, monkeypatch, colours=(YELLOW,), logy=False, tags=True):
-    """A chart with one curve per colour (project colours), a tag, a recording span
-    and its legend, laid out on (an off-screen) screen."""
+def _chart(qapp, monkeypatch, colours=(YELLOW,), logy=False, tags=True, panel=None):
+    """A chart (``panel``, or a new one) with one curve per colour (project
+    colours), a tag, a recording span and its legend, laid out on (an off-screen)
+    screen."""
     from ferrodac.core.markers import MarkerModel, SessionClock
     from ferrodac.core.tag import RECORDING
     from ferrodac.ui import _common
     from ferrodac.ui.panels import ChartPanel
     from ferrodac.ui.workspace import SourcePort
-    p = ChartPanel()
+    p = panel if panel is not None else ChartPanel()
     p.resize(640, 360)
     p.show()
     p.set_display_name("Bake-out")
@@ -315,6 +353,11 @@ def _style_snapshot(scene) -> list:
             row += [it.brush().color().name(), it.brush().color().alpha()]
         if isinstance(it, pg.LegendItem):
             row += [it.opts.get("pen"), it.opts.get("brush")]
+        if isinstance(it, pg.BarGraphItem):            # what 0.14 paints with, too
+            row += [it.opts.get(k) for k in ("pen", "brush", "pens", "brushes")]
+            row += [it._sharedPen, it._sharedBrush, it._pens, it._brushes]
+        if isinstance(it, pg.ErrorBarItem):
+            row += [it.opts.get("pen")]
         out.append(row)
     return out
 
@@ -384,9 +427,11 @@ def test_a_failing_export_still_puts_every_colour_back(qapp, monkeypatch):
 
 @pytest.mark.ui
 def test_tags_spans_and_labels_take_their_light_shades(qapp, monkeypatch, tmp_path):
-    """Inside a light export: a tag line in its darker shade (alpha kept), its label
-    in the text shade on a white backing, the recording span a light tint of its
-    colour (alpha kept, so it hides no curve), the legend and title text dark."""
+    """Inside a light export: a tag line in the darker shade that keeps 3:1 as
+    drawn at its alpha over white (alpha kept), its label in the text shade on a
+    white backing, the recording span a light tint of its colour (alpha kept, so
+    it hides no curve) between edges that keep 3:1 as drawn, the legend and title
+    text dark."""
     _qt()
     import pyqtgraph as pg
     from pyqtgraph.exporters import ImageExporter
@@ -403,12 +448,18 @@ def test_tags_spans_and_labels_take_their_light_shades(qapp, monkeypatch, tmp_pa
             seen["label"] = QColor(line.label.textItem.defaultTextColor())
             seen["fill"] = QColor(line.label.fill.color())
             seen["region"] = QColor(region.brush.color())
+            seen["edges"] = [QColor(e.pen.color()) for e in region.lines]
             seen["legend"] = [lb.opts["color"] for _s, lb in p._legend.items]
             seen["title"] = p.plot.getPlotItem().titleLabel.opts["color"]
         assert line.pen.color().name() == YELLOW              # the screen's, back
         lc = seen["line"]
-        assert (lc.red(), lc.green(), lc.blue()) == _hex(export_color(YELLOW))
         assert lc.alpha() == line.pen.color().alpha() < 255
+        assert _wcag(_on_white((lc.red(), lc.green(), lc.blue()), lc.alpha())) >= 3.0
+        assert (lc.red(), lc.green(), lc.blue(), lc.alpha()) \
+            == export_color((*_hex(YELLOW), lc.alpha()), blend=True)
+        for e, screen in zip(seen["edges"], region.lines, strict=True):
+            assert e.alpha() == screen.pen.color().alpha() < 255
+            assert _wcag(_on_white((e.red(), e.green(), e.blue()), e.alpha())) >= 3.0
         tc = seen["label"]
         assert (tc.red(), tc.green(), tc.blue()) == _hex(export_color(YELLOW, text=True))
         assert (seen["fill"].red(), seen["fill"].green(), seen["fill"].blue()) \
@@ -482,6 +533,50 @@ def test_every_plot_panel_exports_light_and_comes_back_as_it_was(qapp, tmp_path,
         assert _dominant(dark) == (0x11, 0x15, 0x1c), kind
     finally:
         p.close()
+
+
+@pytest.mark.ui
+@pytest.mark.parametrize("kind", ["bars", "composition"])
+def test_a_bar_chart_exports_its_bars_in_their_light_shades(qapp, tmp_path, kind):
+    """pyqtgraph 0.14's BarGraphItem paints from pens and brushes it caches in
+    setOpts, not from its opts (review 2026-12-18: the light export kept the
+    screen's sky blue and the pale outline). The bars take their darker shade, the
+    outline and the error bars the light ink; the very cached objects come back."""
+    _qt()
+    from ferrodac.ui._common import export_color
+    from ferrodac.ui.exporttheme import LIGHT_FOREGROUND
+    from ferrodac.ui.panels import PANEL_TYPES
+    from ferrodac.ui.workspace import Dashboard
+    p = PANEL_TYPES[kind][1]()
+    p.resize(500, 320)
+    p.show()
+    try:
+        view = p._view
+        view.set_bars(["a", "b", "c", "d"], [3.0, 5.0, 2.0, 4.0],
+                      errors=[0.5, 0.4, 0.3, 0.6], title=kind)
+        _process_until(qapp, lambda: False, 0.05)
+        bars = view._bars
+        brush0, pen0 = bars._sharedBrush, bars._sharedPen
+        scene = p.export_item().scene()
+        before = _style_snapshot(scene)
+        grab0 = view.plot.grab().toImage()
+        light = _pixels(_export(p, tmp_path / "l", name=kind))
+        dark = _pixels(_export(p, tmp_path / "d", theme="dark", name=kind))
+        assert bars._sharedBrush is brush0 and bars._sharedPen is pen0
+        assert bars._sharedBrush.color().name() == "#4fc3f7"
+        assert _same_snapshot(before, _style_snapshot(scene))
+        pm = Dashboard._render_panel_preview(None, p, {"width": 600, "height": 0,
+                                                        "dpi": 96, "theme": "light"})
+        assert pm is not None and _near(_pixels(pm.toImage()), _hex("#4fc3f7"), 12) == 0
+        _process_until(qapp, lambda: False, 0.1)
+        assert view.plot.grab().toImage() == grab0          # the live chart: as it was
+    finally:
+        p.close()
+    assert _near(light, _hex("#4fc3f7"), 12) == 0, kind          # never the pastel
+    assert _near(light, _hex(export_color("#4fc3f7")), 12) > 5000, kind
+    assert _near(light, _hex("#c7d0db"), 6) == 0, kind            # no pale outline
+    assert _near(light, _hex(LIGHT_FOREGROUND), 40) > 50, kind
+    assert _near(dark, _hex("#4fc3f7"), 12) > 5000, kind          # dark: as it was
 
 
 def _scan(mz, i=0):
@@ -559,6 +654,169 @@ def test_a_waterfall_keeps_its_heatmap_and_themes_its_chrome(qapp, tmp_path):
     assert _near(light, (0x26, 0x2d, 0x36), 40) > 50     # its axes and title, dark
 
 
+@pytest.mark.ui
+def test_a_waterfall_tag_over_missing_scans_lies_on_the_paper(qapp):
+    """A heatmap keeps the colours of what lies on it, but a waterfall whose scans
+    cover only part of its window has empty (transparent: white) rows (review
+    2026-12-18: a tag there kept its pastel line and its dark label box on the
+    white page). A tag or a span over missing scans is restyled like a chart's; a
+    tag over scans keeps its colours."""
+    _qt()
+    from pyqtgraph.exporters import ImageExporter
+    from qtpy.QtGui import QColor
+    from ferrodac.core.markers import MarkerModel, SessionClock
+    from ferrodac.core.tag import RECORDING
+    from ferrodac.ui._common import export_color
+    from ferrodac.ui.exporttheme import themed_export
+    from ferrodac.ui.panels import WaterfallPanel
+    wf = WaterfallPanel()
+    wf.resize(640, 420)
+    wf.show()
+    try:
+        wf.add_source("rga/scan", None)
+        wf.set_window(T, T + 600.0)
+        mz = np.linspace(1.0, 50.0, 400)
+        wf.feed([types.SimpleNamespace(key="rga/scan", t=T + 6.0 * i, value=_scan(mz, i),
+                                       status=0, partial=False) for i in range(30)])
+        m = MarkerModel()
+        on_scans = m.add(T + 100.0, label="in data")
+        past = m.add(T + 420.0, label="Valve open")
+        span = m.add(T + 450.0, kind=RECORDING, label="REC", t_end=T + 540.0)
+        wf.attach_session(SessionClock(T), m)
+        wf._render()
+        wf.zoom_time(T, T + 600.0)
+        _process_until(qapp, lambda: False, 0.2)
+        line_in, line_out = wf._marker_lines[on_scans], wf._marker_lines[past]
+        region = wf._marker_lines[span]
+        line_in, line_out = (x[0] if isinstance(x, tuple) else x
+                             for x in (line_in, line_out))
+        region = region[0] if isinstance(region, tuple) else region
+        pen_in, fill_in = line_in.pen, QColor(line_in.label.fill.color())
+        pen_out, brush_out = line_out.pen, region.brush
+        with themed_export(ImageExporter(wf.export_item()), "light"):
+            kept = (line_in.pen is pen_in,
+                    QColor(line_in.label.fill.color()) == fill_in)
+            out = QColor(line_out.pen.color())
+            out_fill = QColor(line_out.label.fill.color())
+            span_brush = QColor(region.brush.color())
+        assert line_out.pen is pen_out and region.brush is brush_out     # put back
+    finally:
+        wf.close()
+    assert kept == (True, True)                       # on the scans: as on screen
+    screen = pen_out.color()
+    assert (out_fill.red(), out_fill.green(), out_fill.blue()) == (255, 255, 255)
+    assert span_brush != brush_out.color()            # the span: its light tint
+    assert _wcag(_on_white((out.red(), out.green(), out.blue()), out.alpha())) >= 3.0
+    assert (out.red(), out.green(), out.blue(), out.alpha()) == export_color(
+        (screen.red(), screen.green(), screen.blue(), screen.alpha()), blend=True)
+
+
+@pytest.mark.ui
+def test_a_curve_coloured_like_the_screen_foreground_takes_its_own_shade(qapp,
+                                                                         monkeypatch):
+    """Only chrome (axes, titles, legend) maps the screen's foreground to the
+    light ink; a curve someone coloured #c7d0db takes export_color's shade of it,
+    so it stays told apart from a black curve (review 2026-12-18)."""
+    _qt()
+    from pyqtgraph.exporters import ImageExporter
+    from ferrodac.ui._common import export_color
+    from ferrodac.ui.exporttheme import LIGHT_FOREGROUND, themed_export
+    p = _chart(qapp, monkeypatch, colours=("#c7d0db", "#000000"), tags=False)
+    try:
+        curves = [p._curves[f"dev/c{i}"] for i in range(2)]
+        with themed_export(ImageExporter(p.export_item()), "light"):
+            got = [c.curve.opts["pen"].color().name() for c in curves]
+            axis = p.plot.getPlotItem().getAxis("left").pen().color().name()
+    finally:
+        p.close()
+    assert got == [export_color("#c7d0db"), "#000000"]
+    assert got[0] != LIGHT_FOREGROUND
+    assert axis == LIGHT_FOREGROUND
+
+
+@pytest.mark.ui
+def test_the_right_click_export_draws_in_the_charts_theme(qapp, make_window,
+                                                          monkeypatch, tmp_path):
+    """pyqtgraph's own right-click ▸ Export… on a dashboard chart (review
+    2026-12-18: it wrote dark images whatever the settings said): its PNG (also
+    through the file dialog), its clipboard copy, its SVG and an "Entire Scene"
+    export follow the chart's export theme; the live chart and the exporter's
+    own background parameter come back as they were."""
+    _qt()
+    from pyqtgraph.exporters import ImageExporter, SVGExporter
+    from qtpy.QtGui import QImage
+    from qtpy.QtWidgets import QApplication
+    from ferrodac.ui._common import export_color
+    w = make_window()
+    d = w.dashboard
+    panel = d.panel(d.add_panel("chart"))
+    p = _chart(qapp, monkeypatch, tags=False, panel=panel)
+    scene = p.export_item().scene()
+    scene.contextMenuItem = p.plot.getPlotItem().vb        # as a right-click sets it
+    scene.contextMenu[0].trigger()                         # ▸ Export...
+    dlg = scene.exportDialog
+    dlg.selectBox.hide()                                   # as Export / Copy do
+    before = _style_snapshot(scene)                        # (with its select box)
+    ochre, dark_bg = _hex(export_color(YELLOW)), (0x11, 0x15, 0x1c)
+
+    def pick(cls):
+        for i in range(dlg.ui.formatList.count()):
+            if dlg.ui.formatList.item(i).expClass is cls:
+                dlg.ui.formatList.setCurrentRow(i)
+                return dlg.currentExporter
+        raise AssertionError(cls)
+
+    def light(px):
+        return (_dominant(px) == (255, 255, 255) and _near(px, ochre) > 50
+                and _near(px, _hex(YELLOW)) == 0)
+    try:
+        exp = pick(ImageExporter)
+        exp.parameters()["width"] = 600
+        assert light(_pixels(exp.export(toBytes=True)))
+        assert exp.parameters()["background"].name() == "#11151c"   # put back
+        dlg.ui.copyBtn.click()                             # Copy
+        assert light(_pixels(QApplication.clipboard().image()))
+        dlg.ui.exportBtn.click()                           # Export: the file dialog
+        path = str(tmp_path / "menu.png")
+        exp.fileDialog.fileSelected.emit(path)             # … whose answer renders
+        exp.fileDialog.close()
+        assert light(_pixels(QImage(path)))
+        svg = pick(SVGExporter).export(toBytes=True)
+        svg = svg.decode() if isinstance(svg, bytes) else str(svg)
+        assert 'fill="#ffffff"' in svg and export_color(YELLOW) in svg
+        assert YELLOW not in svg.lower()
+        dlg.ui.itemTree.setCurrentItem(dlg.ui.itemTree.topLevelItem(0))  # the scene
+        exp = pick(ImageExporter)
+        dlg.selectBox.hide()
+        assert light(_pixels(exp.export(toBytes=True)))
+        panel.export_spec = {"theme": "dark"}              # this chart: dark
+        assert _dominant(_pixels(exp.export(toBytes=True))) == dark_bg
+        assert _same_snapshot(before, _style_snapshot(scene))
+    finally:
+        dlg.close()
+
+
+@pytest.mark.ui
+def test_every_plot_panels_right_click_export_follows_the_theme(qapp, make_window):
+    """Each plot view of each exporting panel kind the dashboard makes opens the
+    themed export dialog from its right-click ▸ Export…."""
+    _qt()
+    import pyqtgraph as pg
+    from ferrodac.ui.exporttheme import _ThemedExportDialog
+    w = make_window()
+    d = w.dashboard
+    for kind in ("chart", "spectrum", "waterfall", "specwf", "bars", "composition"):
+        panel = d.panel(d.add_panel(kind))
+        views = panel.findChildren(pg.GraphicsView)
+        assert views, kind
+        for view in views:
+            scene = view.scene()
+            scene.contextMenuItem = None
+            scene.contextMenu[0].trigger()
+            assert isinstance(scene.exportDialog, _ThemedExportDialog), kind
+            scene.exportDialog.close()
+
+
 # -- settings: the spec, the dialog, the layout -----------------------------------
 @pytest.mark.ui
 def test_the_theme_layers_like_width_height_and_dpi(qapp, make_window):
@@ -616,6 +874,79 @@ def test_the_dialog_edits_the_theme_and_previews_it(qapp):
     try:
         assert dlg._theme.currentData() == "dark"
         assert dlg.result_spec()["format"] == "svg"         # a later version's key, kept
+    finally:
+        dlg.deleteLater()
+
+
+@pytest.mark.ui
+def test_with_the_override_off_the_preview_shows_the_project_default(qapp):
+    """Unticking a chart's override means it exports at the project default, so
+    the preview and the size readout show that, not the greyed-out fields."""
+    _qt()
+    from ferrodac.ui.panels import ExportConfigDialog
+    asked = []
+
+    def render(spec):
+        asked.append(dict(spec))
+        return None
+    project = {"width": 1600, "height": 0, "dpi": 96, "theme": "light"}
+    dlg = ExportConfigDialog({"width": 800, "height": 0, "dpi": 300, "theme": "dark"},
+                             render, overridable=True, overriding=True,
+                             fallback=project)
+    try:
+        assert asked[-1]["theme"] == "dark" and asked[-1]["width"] == 800
+        dlg._override.setChecked(False)
+        assert _process_until(qapp, lambda: asked[-1]["theme"] == "light", 2.0)
+        assert asked[-1]["width"] == 1600
+        assert "1600 px" in dlg._phys.text() and "96 dpi" in dlg._phys.text()
+        assert dlg._theme.currentData() == "dark"            # the edit is kept …
+        dlg._override.setChecked(True)                      # … for a re-tick
+        assert _process_until(qapp, lambda: asked[-1]["theme"] == "dark", 2.0)
+    finally:
+        dlg.deleteLater()
+
+
+@pytest.mark.ui
+def test_the_chart_dialog_is_given_the_project_default(qapp, make_window, monkeypatch):
+    _qt()
+    from ferrodac.ui import workspace
+    seen = {}
+
+    class Fake:
+        def __init__(self, spec, render, parent=None, **kw):
+            seen.update(kw, spec=spec)
+
+        def exec(self):
+            return False
+    monkeypatch.setattr(workspace, "ExportConfigDialog", Fake)
+    w = make_window()
+    d = w.dashboard
+    panel = d.panel(d.add_panel("chart"))
+    d.export_default = {"width": 1200, "theme": "dark"}
+    panel.export_spec = {"theme": "light"}
+    d._configure_export(panel)
+    assert seen["fallback"]["theme"] == "dark" and seen["fallback"]["width"] == 1200
+    assert seen["spec"]["theme"] == "light"
+
+
+@pytest.mark.ui
+def test_a_theme_this_build_does_not_know_survives_ok(qapp):
+    """A later version's theme value shows as the Light this build exports at and
+    is written back as it came, unless the user picks a theme."""
+    _qt()
+    from ferrodac.ui._common import EXPORT_THEMES
+    from ferrodac.ui.panels import ExportConfigDialog
+    dlg = ExportConfigDialog({"width": 900, "height": 0, "dpi": 96, "theme": "print"},
+                             None)
+    try:
+        assert [dlg._theme.itemData(i) for i in range(dlg._theme.count())] \
+            == list(EXPORT_THEMES)
+        assert dlg._theme.currentData() == "light"
+        dlg._w.setValue(1000)                               # only the width changed
+        assert dlg.result_spec() == {"width": 1000, "height": 0, "dpi": 96,
+                                     "theme": "print"}
+        dlg._theme.setCurrentIndex(dlg._theme.findData("dark"))
+        assert dlg.result_spec()["theme"] == "dark"
     finally:
         dlg.deleteLater()
 
