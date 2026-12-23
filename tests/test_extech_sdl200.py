@@ -567,6 +567,32 @@ def test_connect_to_a_busy_port_raises_busy_and_frees_the_claim(env):
     assert port_busy(info.value) and PORT not in PORTS_IN_USE    # the manager retries it
 
 
+def test_a_port_that_fails_during_the_connect_says_what_failed(env):
+    dev = _device(env, connect=False)
+    real = env.lines[PORT]
+
+    def broken(start):
+        yield from itertools.islice(real(start), 20)
+        raise OSError(errno.EIO, "Input/output error")
+    env.lines[PORT] = broken
+    with pytest.raises(OSError, match="Input/output error"):
+        dev.connect()
+    assert dev.status == Status.ERROR and PORT not in PORTS_IN_USE
+
+
+def test_polling_is_not_faster_than_the_meter(env):
+    """At a higher rate one message would be stored as two measurements."""
+    dev = _device(env)
+    dev.set_rate_hz(10.0)
+    assert dev.describe().rate_hz == 1.0
+    polls = []
+    for _ in range(40):
+        polls.append([dev._meter._heard[c][1] for c in (1, 2, 3, 4)])
+        _run(dev, 1.0 / dev.describe().rate_hz)
+    assert all(new > old for a, b in itertools.pairwise(polls)
+               for old, new in zip(a, b, strict=True))
+
+
 def test_the_first_poll_after_a_connect_has_every_channel(env):
     env.meter.shows = {1: 18.7, 2: None, 3: 1204.0, 4: -5.2}
     got = _read(_device(env))

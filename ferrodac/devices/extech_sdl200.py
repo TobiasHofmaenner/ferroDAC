@@ -146,8 +146,7 @@ def decode_message(raw: bytes) -> Optional[Message]:
         return Message(channel, unit, None, UNDER_RANGE)
     if not digits.isdigit():                         # bytes.isdigit: ASCII '0'-'9' only
         return None
-    number = int(digits)
-    value = sign * number / 10 ** decimals if number else 0.0       # never -0.0
+    value = sign * int(digits) / 10 ** decimals
     if not MIN_C <= to_celsius(value, unit) <= MAX_C:
         return None
     return Message(channel, unit, value)
