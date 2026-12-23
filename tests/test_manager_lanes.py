@@ -43,6 +43,7 @@ from ferrodac.core import manager as manager_mod
 from ferrodac.core.base import BaseDevice
 from ferrodac.core.device import Interface, Option, Sink, SinkKind, Source, Status
 from ferrodac.core.engine import Engine
+from ferrodac.core.identity import DeviceRegistry
 from ferrodac.core.manager import DeviceManager
 
 
@@ -1147,6 +1148,52 @@ def test_set_option_sync_runs_on_lane_after_pending_write(qapp):
     finally:
         gate.set()
         t.join(5)
+        mgr.stop()
+
+
+def test_an_option_that_redeclares_an_accuracy_reports_it(qapp):
+    """The charts' uncertainty bands are read again only on provenance_changed. A
+    write that changes a σ model emitted it, an option that does (the sensor type of an
+    SDL200) did not, so the bands kept the old accuracy."""
+    from ferrodac.core.uncertainty import Abs
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Opt()
+    changed: list = []
+    mgr.provenance_changed.connect(lambda: changed.append(1))
+    dev._on_option = lambda key, value: dev.set_uncertainty("ch", Abs(0.5))
+    mgr._active[dev.instance_id] = dev
+    try:
+        mgr.set_option(dev.instance_id, "mode", "fast")
+        assert _spin(qapp, lambda: changed == [1])
+        mgr.set_option(dev.instance_id, "mode", "fast")      # the same model: nothing new
+        _spin(qapp, lambda: False, timeout=0.2)
+        assert changed == [1]
+    finally:
+        mgr.stop()
+
+
+def test_a_restore_that_redeclares_an_accuracy_reports_it(qapp):
+    """Opening a project applies its saved options as one 'restore' op. When one of them
+    changed an accuracy nothing said so, and the change stayed flagged until some later,
+    unrelated write or option change announced it."""
+    from ferrodac.core.uncertainty import Abs
+    mgr = DeviceManager([], engine=None, registry=DeviceRegistry())
+    dev = _Opt()
+    changed: list = []
+    mgr.provenance_changed.connect(lambda: changed.append(1))
+    dev._on_option = lambda key, value: dev.set_uncertainty("ch", Abs(float(value)))
+    dev.set_uuid(mgr.registry.register(dev.fingerprint, friendly=dev.name))
+    mgr._active[dev.instance_id] = dev
+    try:
+        (entry,) = mgr.export_active()
+        entry["options"] = {"mode": "0.5"}
+        mgr.request_devices([entry])
+        assert _spin(qapp, lambda: dev._option_values["mode"] == "0.5")
+        assert _spin(qapp, lambda: changed == [1])
+        mgr.request_devices([entry])                         # the same model: nothing new
+        _spin(qapp, lambda: False, timeout=0.2)
+        assert changed == [1] and dev.take_provenance_dirty() is False
+    finally:
         mgr.stop()
 
 

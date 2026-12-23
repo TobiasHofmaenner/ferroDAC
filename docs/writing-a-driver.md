@@ -189,6 +189,10 @@ Which lines of the run log (`ferrodac.log`, `<time> <LEVEL> <logger> <message>`)
 - **Know your hardware's hazards.** Example: on a SAM3X/Arduino-Due, opening the port at
   **1200 baud triggers the bootloader** and resets the instrument — the `LSC`/`LSA31`
   constructors reject 1200 outright (defence in depth). Encode such rules in the controller.
+- **An instrument that only sends** (BPG400, SDL200) is listened to, never asked: bound the
+  listening in `probe_port`, offer it only on evidence no other instrument gives, and
+  without a checksum time the bytes too (DESIGN §5.4). Extra probing slows every driver's
+  discovery, so end it as soon as the bytes rule the instrument out.
 - **Resync after a timeout.** A timed-out reply can leave the stream offset by one; flag it
   and flush the input buffer before the next transaction (`LSC._desynced`) so a command can
   never read the *previous* command's reply.
