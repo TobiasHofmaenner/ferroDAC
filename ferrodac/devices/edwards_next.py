@@ -882,6 +882,12 @@ class EdwardsNextDevice(BaseDevice):
         self._state_tagged: Optional[str] = None
         self._state_seen: tuple = ("", 0)   # (state, consecutive snapshots)
 
+    @classmethod
+    def port_only_id(cls, hardware_id: str) -> bool:
+        """A pump that reports a serial number has an ``EDWARDS-NEXT:`` id; any other
+        goes by its instance id, the serial port or USB path it was found at."""
+        return not hardware_id.startswith("EDWARDS-NEXT:") or "#" in hardware_id
+
     # -- discovery -----------------------------------------------------------------
     @classmethod
     def discover(cls) -> list[Device]:

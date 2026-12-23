@@ -7,6 +7,7 @@ import faulthandler
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -22,7 +23,7 @@ from .serial_arbiter import port_scan
 from .serial_connect import port_busy
 from .devicelane import (FAILED, MERGE_NONE, MERGE_SETPOINT, MERGE_TAIL, DeviceLane,
                          LaneOp)
-from .identity import DeviceRegistry, Fingerprint
+from .identity import DeviceRegistry, Fingerprint, names_only_a_port
 from .secretstore import SecretStore
 
 log = logging.getLogger("manager")
@@ -82,6 +83,13 @@ def _identity_fingerprints(registry: DeviceRegistry, instance_id: str, device) -
     if registry.uuid_for(fp) is not None:
         return (fp,)
     return (fp,) + _legacy_fingerprints(fp, device)
+
+
+def _left_off_name(fp: Fingerprint, entry: dict) -> str:
+    """How devices_left_off names a session entry: "TPG 256 A (COM3)"."""
+    name = entry.get("friendly") or fp.driver
+    port = re.search(r"(COM\d+|/dev/[\w./-]+)$", fp.hardware_id, re.IGNORECASE)
+    return f"{name} ({port[1]})" if port else str(name)
 
 
 @dataclass(eq=False)
@@ -345,6 +353,11 @@ class DeviceManager(QObject):
     #                                 values (instance_id). They are never written on restore;
     #                                 the UI lists the ones that differ (saved_outputs) and
     #                                 writes them only on an explicit apply_saved_outputs.
+    devices_left_off = Signal(object)   # request_devices left these devices of a session
+    #                                 or layout off: [(name with its port, runs here under
+    #                                 this machine's own uuid), ...]. Their hardware id
+    #                                 names only the port, and the instrument there may be
+    #                                 another one (DESIGN §6.1).
     _marshal = Signal(object)       # internal: re-emit a bare Signal on the manager's own
     #                                 (GUI) thread. The *_sync verbs run on RAW worker
     #                                 threads (agent asyncio.to_thread / localapi anyio) —
@@ -370,6 +383,7 @@ class DeviceManager(QObject):
         # (Qt's next plugin load then segfaults).
         self._home_ident = threading.get_ident()
         self._discoverable = [d for d in drivers if getattr(d, "discoverable", False)]
+        self._driver_types = {getattr(d, "driver", None): d for d in drivers}
         self._available: dict[str, Device] = {}
         self._active: dict[str, Device] = {}
         # One ordered lane per device (core.devicelane), keyed by instance_id. A
@@ -980,15 +994,65 @@ class DeviceManager(QObject):
 
         An entry's uuid is resolved to the LOCAL uuid first: a layout from another
         machine may name a device this machine onboarded under its own uuid, which
-        the registry keeps (the foreign uuid only becomes an alias of it)."""
+        the registry keeps (the foreign uuid only becomes an alias of it).
+
+        An entry whose hardware id names only a port (_names_only_a_port) and whose
+        uuid this machine does not know is left off: the instrument on that port here
+        may be another one, and under the foreign uuid, or with the entry's options,
+        the two would be mixed. Nothing is adopted, aliased or waited for; the user
+        adds the device, which records under this machine's own uuid, and
+        devices_left_off names it. The machine that saved the session knows the uuid
+        from its registry (as it does an alias an older version made). When that file
+        was lost, the same happens there: nothing left on disk tells that machine
+        from a second one the data folder was copied to, so the uuid is not taken
+        back unasked (DESIGN §6.1)."""
+        left_off = []
         for e in entries:
             uuid = e.get("uuid")
             if not uuid:
                 continue
-            self._registry.adopt(uuid, Fingerprint(e["driver"], e["hardware_id"]),
-                                 e.get("friendly", ""))
+            fp = Fingerprint(e["driver"], e["hardware_id"])
+            if self._registry.resolve(uuid) is None and self._names_only_a_port(fp):
+                left_off.append((_left_off_name(fp, e), self._leave_off(uuid, fp, e)))
+                continue
+            self._registry.adopt(uuid, fp, e.get("friendly", ""))
             self._pending[self._registry.resolve(uuid) or uuid] = e
         self._try_resolve()
+        if left_off:
+            self.devices_left_off.emit(left_off)
+
+    def _device_with(self, fp: Fingerprint):
+        """The active, else available, device a session entry's fingerprint names
+        (its own fingerprint or a legacy one), or None."""
+        for dev in list(self._active.values()) + list(self._available.values()):
+            own = getattr(dev, "fingerprint", None)
+            if own is not None and (fp == own or fp in _legacy_fingerprints(own, dev)):
+                return dev
+        return None
+
+    def _names_only_a_port(self, fp: Fingerprint) -> bool:
+        """Whether an entry's fingerprint says only where its instrument was plugged
+        in. The device of that fingerprint knows it from its probe when it is here
+        (BaseDevice.port_identity). Else, and for a legacy id, its driver reads the
+        hardware id (port_only_id), or the general rule for a driver this machine
+        lacks."""
+        dev = self._device_with(fp)
+        if dev is not None and dev.fingerprint == fp:
+            return bool(getattr(dev, "port_identity", False))
+        cls = self._driver_types.get(fp.driver) if dev is None else type(dev)
+        return bool(getattr(cls, "port_only_id", names_only_a_port)(fp.hardware_id))
+
+    def _leave_off(self, uuid: str, fp: Fingerprint, entry: dict) -> bool:
+        """Log that a session entry is left off (request_devices), with the uuid its
+        earlier data is under. Returns whether the device of that fingerprint runs
+        here, under this machine's own uuid; it is left as it is."""
+        dev = self._device_with(fp)
+        running = dev is not None and self._active.get(dev.instance_id) is dev
+        log.warning("%s is not switched on for the opened session: its hardware id %s "
+                    "names only a port, and this computer does not know its device id "
+                    "%s%s", entry.get("friendly") or fp.driver, fp.hardware_id, uuid,
+                    f" (the device there runs under {dev.uuid})" if running else "")
+        return running
 
     def _try_resolve(self) -> None:
         if self._resolving or not self._pending:

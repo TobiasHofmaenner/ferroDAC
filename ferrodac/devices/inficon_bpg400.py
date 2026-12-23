@@ -38,6 +38,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..core.base import BaseDevice
+from ..core.identity import usb_serial_is_own
 from ..core.device import (
     CheckResult,
     Device,
@@ -430,6 +431,7 @@ class BPG400Device(BaseDevice):
                              min_hz=0.1, max_hz=10.0),
             primary_source="pressure",
             hardware_id=f"BPG400:{hardware_ident(info)}",
+            port_identity=not usb_serial_is_own(info.usb_serial),
             model=f"INFICON {model}",
             manufacturer="INFICON",
         )
