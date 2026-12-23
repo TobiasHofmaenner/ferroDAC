@@ -10,6 +10,7 @@ Scalar sources for now; the prototype proved the rest of the modalities.
 
 from __future__ import annotations
 
+import html
 import json
 import logging
 import math
@@ -1294,27 +1295,32 @@ class TimelineWindow(QtWidgets.QMainWindow):
             if getattr(p, "_curve", None) is not None:   # a trace's axis is m/z
                 p.setLabel("left", self._axis_name(key))
 
-    def _tailed(self, key) -> bool:
-        """Its name ends in what tells its device from another of the same name."""
-        return any(self._name(key).endswith(t) for t in self._tails)
+    def _tail(self, key) -> str:
+        """The end of its name that tells its device from another of the same name."""
+        name = self._name(key)
+        return max((t for t in self._tails if name.endswith(t)), key=len, default="")
 
     def _named_item(self, key, it=None):
         """The channel's list row (``it``, else a new one) with its present name; one
         the list may have to shorten (_NameDelegate) shows it in full as a tooltip."""
         it = it if it is not None else QtWidgets.QListWidgetItem()
         it.setText(self._name(key))
-        it.setToolTip(self._name(key) if self._tailed(key) else "")
+        it.setToolTip(self._name(key) if self._tail(key) else "")
         return it
 
     def _axis_name(self, key) -> str:
         """The channel's name for its preview's value axis. The axis cuts a long title
-        at both ends, so one that tells same-named devices apart is shortened here, to
-        the height the smallest preview has for it."""
-        name = self._name(key)
-        if not self._tailed(key):
+        at both ends, so a name that tells same-named devices apart goes on two lines,
+        the device over the channel, each fitted to the smallest preview (the channel
+        leaves room for the axis' own scale, " (x0.001)")."""
+        name, tail = self._name(key), self._tail(key)
+        if not tail:
             return name
-        return _fit_name(QtGui.QFontMetrics(self.font()), name,
-                         self._PREVIEW_H - 40, self._tails)
+        channel, _, device = name.removesuffix(tail).partition(" · ")
+        fm, room = QtGui.QFontMetrics(self.font()), self._PREVIEW_H - 28
+        return "<br>".join(html.escape(line.strip()) for line in (
+            _fit_name(fm, device + tail, room, (tail,)),
+            _fit_name(fm, channel, room - fm.horizontalAdvance(" (x0.001)"))))
 
     # -- the channel search (request #21) ---------------------------------------
     def _search_words(self) -> list:

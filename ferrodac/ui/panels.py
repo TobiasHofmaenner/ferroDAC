@@ -4501,7 +4501,7 @@ class _VerticalAxis(pg.AxisItem):
     """Bottom axis that draws its tick labels vertically — for category names
     (gas labels) that would otherwise collide horizontally."""
 
-    HEIGHT, MAX_HEIGHT = 78, 140          # px; the taller one only for names that need it
+    HEIGHT, MAX_HEIGHT = 78, 120          # px; the taller one only for names that need it
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)

@@ -55,8 +55,7 @@ def _dev_dict(d) -> dict:
 def _source_port_dict(sp) -> dict:
     """Serialize a SourcePort (workspace.py) for the source catalog."""
     return {"key": sp.key, "name": sp.name, "dtype": sp.dtype, "unit": sp.unit,
-            "origin": sp.origin, "device_label": sp.device_title, "kind": sp.kind,
-            "online": bool(sp.online)}
+            "origin": sp.origin, "kind": sp.kind, "online": bool(sp.online)}
 
 
 def _sink_dict(sp) -> dict:
@@ -64,8 +63,7 @@ def _sink_dict(sp) -> dict:
     and a remote sink look identical — 'location' is the only tell, and you set them the SAME
     way (sink.set {key, value}); the dashboard routes a remote write over the hub."""
     return {"key": sp.key, "name": sp.name, "dtype": sp.dtype, "unit": sp.unit,
-            "device": sp.origin, "device_label": sp.device_title,
-            "location": "remote" if sp.remote else "local",
+            "device": sp.origin, "location": "remote" if sp.remote else "local",
             "online": bool(sp.online), "min": sp.smin, "max": sp.smax}
 
 
@@ -1133,8 +1131,7 @@ def build_control_surface(app) -> ControlSurface:
     s.query("source.list", gui(_source_list),
             description="List every source port (channel) — scalar/trace/image, "
                         "routed or not, local/historic/remote.",
-            returns="[{key, name, dtype, unit, origin, device_label, kind, online}] — "
-                    "device_label is origin plus what tells same-named devices apart")
+            returns="[{key, name, dtype, unit, origin, kind, online}]")
 
     def _latest_readings():
         # engine.latest() is a thread-safe COPY key->Reading; DERIVED/processor
