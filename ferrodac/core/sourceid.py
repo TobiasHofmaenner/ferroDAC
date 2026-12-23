@@ -20,15 +20,24 @@ from dataclasses import dataclass, field
 _DTYPE_MAP = {"scalar": "float", "trace": "trace", "bool": "bool"}
 
 
-def compose_label(channel: str, device: str) -> str:
+def label_tail(device: str, qual: str) -> str:
+    """The end of a flat label that tells same-named devices apart, " (COM6)", or ""
+    (a device of an unknown name is only told apart in headers). A display that has to
+    shorten a label keeps this part."""
+    return f" ({qual})" if qual and (device or "").strip() else ""
+
+
+def compose_label(channel: str, device: str, qual: str = "") -> str:
     """The device-qualified flat label: ``"{channel} · {device}"`` when the device is
-    known and not already named in the channel; else the bare channel. (Same rule as
-    ``SourcePort.label`` — kept here so historic + live agree.)"""
+    known and not already named in the channel; else the bare channel. ``qual`` is what
+    tells the device from another of the same name (core.devicenames, "" without a
+    clash): ``"Pirani · TPG 256 A (COM6)"``. (``SourcePort.label`` is this rule, so
+    historic + live agree.)"""
     dev = (device or "").strip()
-    chan = channel or ""
-    if dev and dev.lower() not in chan.lower():
-        return f"{chan} · {dev}"
-    return chan
+    label = channel or ""
+    if dev and dev.lower() not in label.lower():
+        label = f"{label} · {dev}"
+    return label + label_tail(dev, qual)
 
 
 @dataclass
@@ -42,10 +51,11 @@ class SourceInfo:
     kind: str                  # "device" | "remote" | "historic" | "virtual"
     is_derived: bool = False   # processor output (not persisted)
     device_meta: dict = field(default_factory=dict)
+    qual: str = ""             # what tells its device from a same-named one (live ports)
 
     @property
     def label(self) -> str:
-        return compose_label(self.channel_name, self.device_name)
+        return compose_label(self.channel_name, self.device_name, self.qual)
 
 
 def resolve_source(key, *, live_ports=None, store=None, now=None) -> SourceInfo:
@@ -65,7 +75,7 @@ def resolve_source(key, *, live_ports=None, store=None, now=None) -> SourceInfo:
         return SourceInfo(
             key, device_id, dev, getattr(port, "name", "") or device_id,
             getattr(port, "unit", ""), getattr(port, "dtype", "float"), kind,
-            bool(getattr(port, "proc_id", "")), {})
+            bool(getattr(port, "proc_id", "")), {}, getattr(port, "qual", ""))
 
     name, unit, dtype = (store.source_meta(key) if store is not None
                          else ("", "", "scalar"))

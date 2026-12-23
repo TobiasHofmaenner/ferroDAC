@@ -417,6 +417,73 @@ hub. The rule now (`DeviceManager.request_devices`):
   an adapter with a factory serial number many share (`0001`, unless the session shows
   it, above), and an LSA3.1 whose EEPROM is blank (`UNSET`) are adopted as before.
 
+### 6.2 Telling same-named devices apart (decided 2026-12-23, 1.4.6)
+
+Most drivers give every instrument one constant name, so two "TPG 256 A" on a bench,
+or one here and a colleague's on the hub, clash by construction. Their data never
+mixes (§6.1); the screens mixed them: one Sources group with interleaved identical
+cards and a ⚙ that opened only the first device, equal legends, two "Setpoint" in a
+route menu, an export column "X (2)". Request #22.
+
+**Groups are per device id, never per name** (`ui/workspace.source_groups`: Sources
+and Curate; folding and ⚙ with them). Inputs, detectors and processors keep their
+group by origin. Same-named devices stand next to each other.
+
+**A clash adds the first thing that separates the devices** (`core/devicenames.
+distinguish`), in this order:
+
+| | shown | note |
+|---|---|---|
+| 1 | asset tag from the device's journal | not when two known devices share one journal entry: it is keyed by the raw hardware id, which two instruments behind one adapter have in common, and nothing says whose tag it is |
+| 2 | bench, by its host name | when they are on different benches (the hub's agent id; a device in the local store was on this one) |
+| 3 | port (`COM6`, `/dev/ttyUSB0`) | a viewer and the store know it only where the driver builds the instance id from it |
+| 4 | the instrument's own serial | only drivers with `BaseDevice.instrument_serial`: LSA3.1, LSC, Keithley 6221, Edwards. Any other hardware id is the USB adapter's serial, printed nowhere a user looks |
+| 5 | `#1`, `#2` | in the order they were onboarded here (the registry), others after them by id |
+
+A field counts when every device of the set has it and it splits the set. What it
+leaves together is split the same way, from the first field on: `durga, COM6` / `durga,
+COM7` / `labor1`, or `durga, LAB-1` / `durga, LAB-2` / `labor1` when the two on durga
+have asset tags (labor1's never has one here: an announcement carries none). The bench
+stays in front of the port then, because on labor1 a bare `COM6` would read as its own.
+
+**The text.** A header says `TPG 256 A · COM6` (Sources, Curate, Events filter, dialog
+titles, operator requests, the /dev and /meta tables), a flat label `Pirani · TPG 256 A
+(COM6)` (`compose_label`: legends, readouts, bars, Timeline, exports, camera names).
+The messages about saved outputs and failed writes and the journal's title use the
+header's text; a running device's card in the Devices window, which has Configure and
+Remove, shows what separates it on a line of its own.
+Where a label is shortened, that end stays (`ui/_common.fit_name`, `SourcePort.tail`).
+Driver, bench, port, hardware id and device id are in the header's tooltip only. An
+export's column names change for clashing devices; the manifest's keys do not.
+
+**Computed over every device with a port**: local, on the hub, offline, recorded,
+curated out, hidden. So a label changes when such a device becomes known or is
+renamed, not when one goes offline or is hidden; a device seen in this session keeps
+the port it had. Displays rename a channel in place (`Panel.rename_source`): curve,
+data, order and legend place stay. One that took a port before the labels were worked
+out is renamed by the next sync (`_shown_labels`).
+
+**The limit: another bench's device is known only from when the hub names it until the
+app closes.** What its bench says about it is not kept. The hub retires a bench's devices when it disconnects,
+and the local copy of their data has no device name. So with a namesake on another
+bench, this bench's own label and CSV column are `… (durga)` once that bench was seen,
+and plain after a restart while it is off. In the same way a pair of LSA3.1, LSC or
+Keithley 6221 reads `COM5` / `COM8` while both were seen, and by serial after a restart
+with one unplugged (its record has no port). Keeping a name fixed would need a stored
+field, which was ruled out: a script that reads columns by name needs renamed devices,
+or the manifest's keys.
+
+**Nothing is stored, sent or written into a name.** The user's own names (a device
+rename, the project's channel names) win and are never changed: a rename ends the
+clash. Older versions are not affected. With no clash the only differences to 1.4.5
+are the two below.
+
+- **A device's control always names its device** in route menus and the Sinks dock
+  (`Setpoint · TPG 256 A`), clash or not: routing a slider to it writes to it.
+- **Channels only the hub knows** have no device name (ListSources carries none): one
+  group per device id, `Unknown device #1`, `#2` instead of one common group. Naming
+  them needs device facts on the hub (a protocol change, not made).
+
 ---
 
 ## 7. The two planes: Live & Record
@@ -4110,7 +4177,8 @@ wheel over the names scroll the y range, while the wheel over the bars still
 zooms time and the time axis stays put. Camera lanes scroll with the rows. Names
 are drawn in a left column (`_RowGutter`, the plot's left axis), never over the
 bars; it is sized to the longest known name (capped; `_fit_name` cuts the
-" · device" part first, then the middle of the channel's name; full name and
+" · device" part first, then the middle of the channel's name, never the end that
+tells same-named devices apart, §6.2; full name and
 source id on hover) so filtering doesn't shift the time axis, and clicks on it
 read no time. The vertical splitter's children can't collapse. The **channel
 search** above the source list is a view filter: every word must occur,
@@ -5617,7 +5685,7 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   view was read): each curve remembers the pieces its details served with their
   seconds per point, a base keeps them all, a detail keeps the finer ones. Keep
   means keep what is DRAWN: a detail records only the sub-spans it served, a
-  re-route (a fresh buffer: rename, route toggle, display names synced in) forgets
+  re-route (a fresh buffer: a route toggle; a rename keeps the curve, §6.2) forgets
   the curve's read state, and a keep span that holds no buffered sample takes the
   result. A read IN FLIGHT takes nothing away: it never breaks the line drawn
   across its span (a zoom between two drawn samples keeps the segment joining them

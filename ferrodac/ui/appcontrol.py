@@ -1760,9 +1760,12 @@ def build_control_surface(app) -> ControlSurface:
         merged = store.get(key)
         merged.update(fields)                        # partial edit — don't wipe other fields
         store.set(key, merged)
-        push = getattr(app, "_push_device_records", None)
-        if callable(push):
-            push()                                   # re-freeze provenance into the store
+        # as the dialog's Save: re-freeze provenance into the store, and tell same-named
+        # devices apart by a new asset tag at once (DESIGN §6.2)
+        saved = (getattr(app, "_on_device_meta_saved", None)
+                 or getattr(app, "_push_device_records", None))
+        if callable(saved):
+            saved()
         return merge_device_info(desc, store.get(key))
     s.register("device.set_meta", gui(_device_set_meta),
                description="Set a device's lab-journal metadata — the same fields the "

@@ -71,6 +71,14 @@ platform hook, not a driver one. Build the `Marker` with `origin_kind=ORIGIN_DEV
 `origin_id=self.data_id`, a `severity`, and `immutable=True` (an emitted fact); see
 `LSCDevice._event_to_tag`.
 
+## Two of your instruments on one bench
+
+Give the device a plain name; do not add the port or a serial to it. While two devices
+share a name, ferroDAC shows what tells them apart, e.g. the port (DESIGN §6.2). If your
+instrument reports its OWN serial number, say which id carries it, as `<prefix>:<serial>`:
+`instrument_serial = "instance_id"` or `"hardware_id"` (class attribute). Leave it unset
+when the id holds a USB adapter's serial.
+
 ## Serial ports: claim before you open
 
 On Windows a serial port opens exclusively: a second open fails with "Access is denied",

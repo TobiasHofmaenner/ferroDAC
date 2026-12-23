@@ -79,7 +79,7 @@ def test_sources_panel_device_gear_on_the_header_channel_gear_on_the_card(qapp):
         db.add_panel("slider")                        # a virtual input: its own group
         opened, settings = [], []
         sp = SourcesPanel(manager, db, on_config=opened.append, on_settings=settings.append)
-        grp = sp._groups["Dev"]
+        grp = sp._groups["device:dev"]                 # (a device's group is keyed by its id)
         assert [b.text() for b in grp.tool_buttons] == ["⚙"]      # ONE device ⚙, on the header
         grp.tool_buttons[0].click()
         assert opened and opened[0].startswith("dev/")             # the device, via its key
@@ -89,7 +89,7 @@ def test_sources_panel_device_gear_on_the_header_channel_gear_on_the_card(qapp):
         assert sp._cards["dev/b"].name_label.toolTip() == ""
         card.settings_button.click()                               # the channel's own ⚙
         assert settings == ["dev/a"]
-        inputs = [g for o, g in sp._groups.items() if o != "Dev"]
+        inputs = [g for o, g in sp._groups.items() if o != "device:dev"]
         assert inputs and all(g.tool_buttons == [] for g in inputs)   # no device ⚙ there
         assert all(c.settings_button is None for k, c in sp._cards.items()
                    if k.startswith("ui/"))                         # inputs are named by their panel

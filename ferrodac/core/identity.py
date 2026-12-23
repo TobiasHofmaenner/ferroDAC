@@ -157,6 +157,12 @@ class DeviceRegistry:
             return uuid
         return self._aliases.get(uuid)
 
+    def onboarding_order(self) -> dict[str, int]:
+        """``{uuid: its place}`` in the order the devices were first added here (the
+        file keeps it): what numbers same-named devices that nothing else tells apart
+        (core.devicenames)."""
+        return {uid: i for i, uid in enumerate(list(self._by_uuid))}
+
     # -- mutation ------------------------------------------------------------
     def register(self, fp: Fingerprint, friendly: str = "",
                  aliases: Iterable[Fingerprint] = (),

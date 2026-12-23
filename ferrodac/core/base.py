@@ -83,6 +83,10 @@ class BaseDevice(Device):
     #                         reopen a physical link with no destructive side effects — never
     #                         sims / cloud / software / camera / drivers that self-heal.
     reconnect_backoff = 2.0   # seconds between throttled auto-reconnect attempts (§21.1)
+    instrument_serial = ""    # which of its ids carries the instrument's OWN serial number,
+    #                         as read from the instrument: "instance_id" or "hardware_id".
+    #                         "" = neither: a USB adapter's serial tells a user nothing, so
+    #                         same-named devices are not told apart by it (core.devicenames)
     legacy_hardware_ids: tuple = ()   # hardware ids an older version of the driver built
     #                         for this instrument; the manager hands them to
     #                         DeviceRegistry.register so an old record keeps its uuid
