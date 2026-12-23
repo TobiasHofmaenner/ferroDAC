@@ -1099,14 +1099,17 @@ class ProjectRepo:
                 seen, since = now, time.monotonic()
         return []
 
-    def _incoming(self) -> set:
+    def _merge_base(self) -> str:
+        """The last commit HEAD and FETCH_HEAD share, "" when there is none."""
+        return self._git("merge-base", "HEAD", "FETCH_HEAD", check=False).stdout.strip()
+
+    def _incoming(self, base: str) -> set:
         """The paths a merge of FETCH_HEAD may write here: what origin changed since
-        the last common commit (every file it has when there is none)."""
-        kw = {"check": False, "encoding": "utf-8", "errors": "surrogateescape"}
-        base = self._git("merge-base", "HEAD", "FETCH_HEAD", check=False).stdout.strip()
+        ``base`` (``_merge_base``; every file it has when that is "")."""
         args = (("diff", "--name-only", "--no-renames", "-z", base, "FETCH_HEAD") if base
                 else ("ls-tree", "-r", "--name-only", "-z", "FETCH_HEAD"))
-        return {p for p in self._git(*args, **kw).stdout.split("\0") if p}
+        out = self._git(*args, check=False, encoding="utf-8", errors="surrogateescape")
+        return {p for p in out.stdout.split("\0") if p}
 
     def _merge_settled(self, merge, commit, met: _Merge, incoming=None):
         """``merge()`` — one git merge of FETCH_HEAD, returning its CompletedProcess —
@@ -1140,7 +1143,7 @@ class ProjectRepo:
                 if r.returncode == 0 or self.in_conflict():
                     return r
                 if incoming is None:
-                    incoming = self._incoming()
+                    incoming = self._incoming(self._merge_base())
                 names = sorted(incoming.intersection(p for _xy, p in self._status()))
                 if idle or not self._refused_for_changes(r, names):
                     return r
@@ -1384,8 +1387,8 @@ class ProjectRepo:
         # a FIRST sync: nothing in common with origin (a cache folder that never had
         # a remote, a bench without git until now) — see sync(). An error counts
         # as first too: its policy is the one that never overwrites the team's copy
-        first = not self._git("merge-base", "HEAD", "FETCH_HEAD",
-                              check=False).stdout.strip()
+        base = self._merge_base()
+        first = not base
         subject = self._fetched_merge_subject()
         before = ""                             # HEAD as the merge that ran last met it
 
@@ -1399,7 +1402,7 @@ class ProjectRepo:
                              "FETCH_HEAD", check=False, extra_env=_ENGLISH)
 
         r = self._merge_settled(merge, lambda: self.commit(message, author=author), met,
-                                self._incoming())
+                                self._incoming(base))
         if r is None:
             return False, (f"Not synced: {met.error}" if met.error else
                            self._raced_message("synced", met.raced)), remote_head

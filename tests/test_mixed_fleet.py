@@ -12,8 +12,7 @@ These tests are slow (each bench is a process that builds the real MainWindow) a
 need the released sources, so they run only when asked for: ``-m fleet`` or
 ``FERRODAC_FLEET=1`` (``tests/conftest.py``). CI runs them in their own job, with
 the release tags fetched. ``FERRODAC_FLEET_CURRENT=<tree>`` runs another build as
-the new bench: with the 1.4.2 tree there, every test here fails (but the probe of
-an open race at the end, an expected failure of 1.4.2 and 1.4.3 alike).
+the new bench: with the 1.4.2 tree there, every test here fails.
 """
 
 from __future__ import annotations
@@ -731,24 +730,27 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
         assert held in wrote, path
 
 
-# -- an open item, measured (§8.5.18) --------------------------------------------------
+# -- records during a git sync (§8.5.18; fixed in 1.4.6, §8.2) ---------------------------
 class SyncRaced(AssertionError):
     """A git sync failed while hub records were applied during it."""
 
 
-@pytest.mark.xfail(raises=SyncRaced, strict=False, reason=(
-    "open, in 1.4.2 and 1.4.3 alike (DESIGN §8.5.18): hub records applied while a "
-    "git sync runs make its merge refuse the changed files ('Merge with strategy ort "
-    "failed.', once 'fatal: stash failed'), and the sync backs off for five minutes; "
-    "XPASS: not in these tries"))
-@pytest.mark.parametrize("version", ["1.4.2", fleet.CURRENT])
+@pytest.mark.parametrize("version", [
+    pytest.param("1.4.2", marks=pytest.mark.xfail(raises=SyncRaced, strict=False, reason=(
+        "1.4.2 to 1.4.5: hub records applied while a git sync runs make its merge "
+        "refuse the changed files ('Merge with strategy ort failed.', once 'fatal: "
+        "stash failed'), and the sync backs off for five minutes; XPASS: not in these "
+        "tries"))),
+    fleet.CURRENT])
 def test_records_applied_while_a_git_sync_runs_do_not_fail_it(world, fleet_cache,
                                                               version):
     """What ``op_deliver`` keeps out of the other tests: a colleague (Q) edits the
     layout three times (three records) and pushes, and the bench P (1.4.2, or this
     checkout) starts a git sync and takes the records while it runs, as a real hub
-    delivers them: 10 to 80 ms apart, one spacing per try. Four tries; a failed
-    sync is reported as this test's expected failure, with the sync's message."""
+    delivers them: 10 to 80 ms apart, one spacing per try. Four tries. This checkout
+    commits what the records wrote and merges again (DESIGN §8.2, "Written during a
+    sync"): every sync succeeds and ends with the last record's content, here and in
+    the repository. 1.4.2's sync fails: its expected failure, with its message."""
     _need(fleet_cache, "1.4.2")
     world.seed({"Main": SEED})
     p, _ = _start(world, "P", version)
@@ -768,5 +770,10 @@ def test_records_applied_while_a_git_sync_runs_do_not_fail_it(world, fleet_cache
         assert r["started"] and r["applied"] == 3 and r["during"] >= 1, tries  # set up
         if r["error"]:
             raise SyncRaced(f"try {k} ({gap * 1000:.0f} ms apart): {r['error']} ({tries})")
+        if version == fleet.CURRENT:
+            _sync(p)                             # nothing backs off; what is left goes up
+            here, record, repo = (fleet.titles({"session": got}) for got in (
+                _file(p, "Main"), world.record_layout("Main"), world.remote_layout("Main")))
+            assert here == record == repo and here["chart-2"] == f"Try {k}.2", tries
     st = p.reopen()
     assert fleet.titles(st)["chart-2"] == "Try 3.2", fleet.titles(st)
