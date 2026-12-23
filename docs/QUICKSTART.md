@@ -223,11 +223,17 @@ have one, else the computer they are connected to, the port, the instrument's se
 number, or a number (*#1*, *#2*). The header then says *TPG 256 A · COM6*, and charts,
 readouts, the Timeline and exports say *Pirani · TPG 256 A (COM6)*. Hover the header
 for the driver, port and ids. To use your own words, rename one of the devices
-(**⚙** on its header ▸ *Name* ▸ **Rename**). A device that is switched off or hidden
-still counts, so a name does not change when you unplug something. A device's controls
-always say which device they belong to: *Setpoint · TPG 256 A* in a slider's
-**Route ▾** menu. Channels that only the hub still knows, of a device it has no name
-for, are listed as *Unknown device #1*, *#2*.
+(**⚙** on its header ▸ *Name* ▸ **Rename**). A device you switch off, unplug or hide
+still counts, so none of that changes a name. A colleague's device counts from the
+moment the hub shows it until you close ferroDAC. So your own channel may be exported
+as *Pirani · TPG 256 A (durga)* today, and as *Pirani · TPG 256 A* tomorrow if the
+colleague's computer is off when you start. If a script finds the exported columns by
+name, rename the devices, or look the columns up by channel key in the export's
+`manifest.json`: the keys stay the same.
+
+A device's controls always say which device they belong to: *Setpoint · TPG 256 A* in a
+slider's **Route ▾** menu. Channels that only the hub still knows, of a device it has no
+name for, are listed as *Unknown device #1*, *#2*.
 
 ## 4. Create a project
 

@@ -354,14 +354,18 @@ distinguish`), in this order:
 | 4 | the instrument's own serial | only drivers with `BaseDevice.instrument_serial`: LSA3.1, LSC, Keithley 6221, Edwards. Any other hardware id is the USB adapter's serial, printed nowhere a user looks |
 | 5 | `#1`, `#2` | in the order they were onboarded here (the registry), others after them by id |
 
-A field counts when every device of the set has it and it splits the set; what it
-leaves together the next one splits: `durga, COM6` / `durga, COM7` / `labor1`. The
-bench stays in front of the port then, because on labor1 a bare `COM6` would read as
-its own.
+A field counts when every device of the set has it and it splits the set. What it
+leaves together is split the same way, from the first field on: `durga, COM6` / `durga,
+COM7` / `labor1`, or `durga, LAB-1` / `durga, LAB-2` / `labor1` when the two on durga
+have asset tags (labor1's never has one here: an announcement carries none). The bench
+stays in front of the port then, because on labor1 a bare `COM6` would read as its own.
 
 **The text.** A header says `TPG 256 A · COM6` (Sources, Curate, Events filter, dialog
 titles, operator requests, the /dev and /meta tables), a flat label `Pirani · TPG 256 A
 (COM6)` (`compose_label`: legends, readouts, bars, Timeline, exports, camera names).
+The messages about saved outputs and failed writes and the journal's title use the
+header's text; a running device's card in the Devices window, which has Configure and
+Remove, shows what separates it on a line of its own.
 Where a label is shortened, that end stays (`ui/_common.fit_name`, `SourcePort.tail`).
 Driver, bench, port, hardware id and device id are in the header's tooltip only. An
 export's column names change for clashing devices; the manifest's keys do not.
@@ -370,7 +374,18 @@ export's column names change for clashing devices; the manifest's keys do not.
 curated out, hidden. So a label changes when such a device becomes known or is
 renamed, not when one goes offline or is hidden; a device seen in this session keeps
 the port it had. Displays rename a channel in place (`Panel.rename_source`): curve,
-data, order and legend place stay.
+data, order and legend place stay. One that took a port before the labels were worked
+out is renamed by the next sync (`_shown_labels`).
+
+**The limit: known means known since the app started.** What a colleague's bench says
+about its device is not kept. The hub retires a bench's devices when it disconnects,
+and the local copy of their data has no device name. So with a namesake on another
+bench, this bench's own label and CSV column are `… (durga)` once that bench was seen,
+and plain after a restart while it is off. In the same way a pair of LSA3.1, LSC or
+Keithley 6221 reads `COM5` / `COM8` while both were seen, and by serial after a restart
+with one unplugged (its record has no port). Keeping a name fixed would need a stored
+field, which was ruled out: a script that reads columns by name needs renamed devices,
+or the manifest's keys.
 
 **Nothing is stored, sent or written into a name.** The user's own names (a device
 rename, the project's channel names) win and are never changed: a rename ends the
