@@ -381,6 +381,7 @@ class MainWindow(QMainWindow):
         self.dashboard = Dashboard(
             self.workspace, engine, manager, data_bus=data_bus,
             historic_sources=self._historic_sources,
+            historic_devices=self._historic_devices, asset_tag=self._asset_tag,
             # a source routed onto a chart backfills from its recorded history (#8)
             on_display=self.chart_feed.backfill_route,
             # heavy processors run off-GUI while live, inline while parked (§21.3)
@@ -676,6 +677,7 @@ class MainWindow(QMainWindow):
                                        for p in self._project_mgr.projects()]
             if getattr(self, "_project_mgr", None) else [])
         self.events_panel.on_add_recording = self._add_recording_at   # card ▸ Add recording
+        self.dashboard.device_labels_changed.connect(self.events_panel.refresh_names)
         self.events_dock = QDockWidget("Events", self)
         self.events_dock.setObjectName("EventsDock")
         self.events_dock.setWidget(SqueezeScroll(self.events_panel))
@@ -1024,7 +1026,8 @@ class MainWindow(QMainWindow):
         from ..core.sourceid import compose_label
         names = dict(self.dashboard.source_names())          # live, derived already filtered
         for key, channel, device, _u, _dt in self._historic_sources():
-            names.setdefault(key, compose_label(channel, device))
+            names.setdefault(key, compose_label(
+                channel, device, self.dashboard.device_qual(key.split("/", 1)[0])))
         return names
 
     def _open_benchmark(self):
@@ -1048,6 +1051,7 @@ class MainWindow(QMainWindow):
                                  self.time_context, self,
                                  names=self._timeline_sources(),
                                  sources_fn=self._timeline_sources,
+                                 tails_fn=self.dashboard.label_tails,
                                  lens_fn=self._curated_source_keys,
                                  reads=self.reads,
                                  markers=self.dashboard.markers,
@@ -2464,7 +2468,7 @@ class MainWindow(QMainWindow):
         falling back to the id — for the inbox/toast card header."""
         for d in self.manager.active_descriptors():
             if device_id in (getattr(d, "uuid", None), d.instance_id):
-                return d.name
+                return self.dashboard.device_title(d.uuid or d.instance_id, d.name)
         return device_id
 
     def _on_device_prompt(self, prompt, on_response) -> None:
@@ -3005,7 +3009,9 @@ class MainWindow(QMainWindow):
     def _tag_device_names(self, axis: str = "device") -> dict:
         """{value: display name} for one Events filter axis: origin_id → device
         name (the device filter and the search), sample id → sample name ("(deleted
-        sample)" / "(unknown sample)" for a dangling ref); other axes show values."""
+        sample)" / "(unknown sample)" for a dangling ref); other axes show values.
+        Devices that share a name are told apart (DESIGN §6.2), a colleague's and a
+        recorded one among them."""
         if axis == "sample":
             store = getattr(self, "samples", None)
             if store is None:
@@ -3014,7 +3020,8 @@ class MainWindow(QMainWindow):
                     for sid in self.dashboard.markers.sample_ids()}
         if axis != "device":
             return {}
-        return {d.data_id: d.name for d in self.manager.active_devices()}
+        return ({d.data_id: d.name for d in self.manager.active_devices()}
+                | self.dashboard.clashing_devices())
 
     def _load_tag_view(self) -> None:
         """Restore the per-machine tag view. A preference, never synced; a bad file
@@ -4099,6 +4106,18 @@ class MainWindow(QMainWindow):
             return None
 
     # -- editor /dev macro: an "instruments used" table for the lab journal --
+    def _asset_tag(self, desc) -> str:
+        """The asset tag this computer's journal holds for a device."""
+        from ..core.devicemeta import device_key
+        return self._device_meta().get(device_key(desc)).get("asset_tag") or \
+            desc.asset_tag or ""
+
+    def _on_device_meta_saved(self) -> None:
+        """A device's journal entry changed: record it with the data, and use a new
+        asset tag to tell same-named devices apart."""
+        self._push_device_records()
+        self.dashboard.refresh_ports()
+
     def _push_device_records(self) -> None:
         """Push current merged device provenance (descriptor + user metadata) to the
         store writer, keyed by the data-plane id (uuid|instance_id) — the source-key
@@ -4193,7 +4212,7 @@ class MainWindow(QMainWindow):
     def _open_device_meta(self, instance_id: str, focus_notes: bool = False):
         """Open the lab-journal / notes editor for a device. Returns the dialog."""
         dlg = DeviceMetaDialog(self.manager, instance_id, self._device_meta(),
-                               on_saved=self._push_device_records,
+                               on_saved=self._on_device_meta_saved,
                                focus_notes=focus_notes, parent=self)
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.show()
@@ -4245,7 +4264,8 @@ class MainWindow(QMainWindow):
         (first-seen order). LIVE descriptors are merged with current user metadata;
         HISTORIC-only devices (no longer connected) come from the store's frozen
         provenance record (already merged at record time — point-in-time, per §8.2).
-        Reconciled on uuid/instance_id/serial so a device shown both ways appears once."""
+        Reconciled on uuid/instance_id/serial so a device shown both ways appears once.
+        ``title`` is the name as a table shows it: same-named devices told apart."""
         from ..core.devicemeta import device_key, merge_device_info
         meta = self._device_meta()
         live_by_id = {}
@@ -4274,14 +4294,17 @@ class MainWindow(QMainWindow):
                 ident = d.uuid or d.instance_id
                 if ident not in seen:
                     seen.add(ident)
-                    rows.append(merge_device_info(d, meta.get(device_key(d))))
+                    rows.append(merge_device_info(d, meta.get(device_key(d)))
+                                | {"title": self.dashboard.device_title(ident, d.name)})
                 continue
             rec = hist_by_id.get(did)
             if rec is not None:
                 ident = rec.get("uuid") or rec.get("instance_id") or did
                 if ident not in seen:
                     seen.add(ident)
-                    rows.append(dict(rec))                # frozen merged record
+                    name = rec.get("name") or ""
+                    rows.append(dict(rec) | {                   # frozen merged record
+                        "title": name and self.dashboard.device_title(did, name)})
         return rows
 
     def _device_journal_markdown(self) -> str:
@@ -4302,7 +4325,7 @@ class MainWindow(QMainWindow):
                     cal += f" → due {r['cal_due']}"
                 if r.get("cal_cert"):
                     cal += f" ({r['cal_cert']})"
-            cells = [r.get("name"), r.get("manufacturer"), r.get("model"), r.get("serial"),
+            cells = [r.get("title"), r.get("manufacturer"), r.get("model"), r.get("serial"),
                      r.get("firmware"), cal, r.get("asset_tag")]
             lines.append("| " + " | ".join(str(c) if c else "—" for c in cells) + " |")
         lines += ["", f"_Acquired with ferroDAC {__version__}._"]
@@ -4343,7 +4366,7 @@ class MainWindow(QMainWindow):
             date = _dt.date.today().isoformat()
 
         devices = self._journal_devices()
-        instruments = ", ".join(d.get("name") or "?" for d in devices) if devices else "—"
+        instruments = ", ".join(d["title"] or "?" for d in devices) if devices else "—"
 
         rows = [
             ("Experiment", experiment),
@@ -5177,7 +5200,10 @@ class MainWindow(QMainWindow):
             dlg.raise_()
             dlg.activateWindow()
             return
-        dlg = ConfigDialog(self.manager, instance_id, self)
+        desc = self.manager.descriptor(instance_id)
+        dlg = ConfigDialog(self.manager, instance_id, self, heading="" if desc is None
+                           else self.dashboard.device_title(desc.uuid or instance_id,
+                                                            desc.name))
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.destroyed.connect(lambda *_: self._dialogs.pop(instance_id, None))
         self._dialogs[instance_id] = dlg
@@ -5426,7 +5452,8 @@ class MainWindow(QMainWindow):
                 did, self.dashboard.remote_name(did),
                 self.dashboard.remote_sinks(did), self.dashboard.remote_options(did),
                 self.dashboard.send_command, self.dashboard.set_config,
-                dashboard=self.dashboard, parent=self)
+                dashboard=self.dashboard, parent=self,
+                heading=self.dashboard.device_title(did, self.dashboard.remote_name(did)))
             dlg.setAttribute(Qt.WA_DeleteOnClose, True)
             dlg.destroyed.connect(lambda *_: self._dialogs.pop(source_key, None))
             self._dialogs[source_key] = dlg
@@ -7808,6 +7835,12 @@ class MainWindow(QMainWindow):
         from ..core.sourceid import resolve_source
         st = self.store_writer.store if self.store_writer is not None else None
         return resolve_source(key, store=st).label or key
+
+    def _historic_devices(self) -> dict:
+        """{device id: its store provenance record} of the recorded devices, as far as
+        the off-thread resolve has them: what tells same-named ones apart (§6.2)."""
+        return {info.device_id: info.device_meta
+                for info in self._srcinfo_cache.values() if info.device_meta}
 
     def _historic_sources(self):
         """Recorded channels (key, channel_name, device_name, unit, dtype) routable

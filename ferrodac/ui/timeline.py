@@ -21,6 +21,7 @@ import pyqtgraph as pg
 from qtpy import QtCore, QtGui, QtWidgets
 
 from ._common import app_settings, clock_text, color_for, recording_entry
+from ._common import fit_name as _fit_name
 
 log = logging.getLogger("ferrodac.timeline")
 
@@ -76,22 +77,28 @@ def _over_time(plot, scene_pos) -> bool:
     return r.left() <= scene_pos.x() <= r.right()
 
 
-_NAME_SEP = " · "                            # "Pressure CH1 · TPG 256A": channel · device
+class _NameDelegate(QtWidgets.QStyledItemDelegate):
+    """Draws the channel list's names. One that ends in what tells its device from
+    another of the same name ("… (COM6)") is shortened to the list's width before that
+    end: cut off at the list's edge, the two devices' rows would read alike. Any other
+    name is drawn as it always was."""
 
+    def __init__(self, view, tails: Callable[[], "set[str]"]):
+        super().__init__(view)
+        self._view = view
+        self._tails = tails
 
-def _fit_name(fm, text: str, width: int) -> str:
-    """`text` cut to `width` px so names that share a long start stay told apart:
-    the device part (after " · ") is cut first; if even the channel part doesn't
-    fit, its middle is cut, so its end (usually the channel number) stays."""
-    if fm.horizontalAdvance(text) <= width:
-        return text
-    chan, sep, dev = text.partition(_NAME_SEP)
-    if sep:
-        room = width - fm.horizontalAdvance(chan + sep)
-        if room >= fm.horizontalAdvance("…"):
-            return chan + sep + fm.elidedText(dev, QtCore.Qt.TextElideMode.ElideRight,
-                                              room)
-    return fm.elidedText(chan, QtCore.Qt.TextElideMode.ElideMiddle, width)
+    def initStyleOption(self, option, index):  # noqa: N802 — Qt override
+        super().initStyleOption(option, index)
+        tails = self._tails()
+        if not any(option.text.endswith(t) for t in tails):
+            return
+        fm = option.fontMetrics
+        beside = (self._view.style().sizeFromContents(      # check box and padding
+            QtWidgets.QStyle.ContentsType.CT_ItemViewItem, option, QtCore.QSize(),
+            self._view).width() - fm.horizontalAdvance(option.text))
+        option.text = _fit_name(fm, option.text,
+                                max(1, self._view.viewport().width() - beside), tails)
 
 
 class CpuBars(QtWidgets.QWidget):
@@ -306,6 +313,7 @@ class _RowGutter(pg.AxisItem):
     def __init__(self):
         super().__init__("left")
         self._rows: list = []                 # (y centre, text, colour, tip)
+        self.tails: "set[str]" = set()        # name ends that are never cut (fit_name)
         self.on_wheel: "Callable[[float], object] | None" = None   # set by the ribbon
         self.setStyle(tickLength=0)           # no ticks: nothing reaches into the plot
         self.setAcceptHoverEvents(True)
@@ -342,7 +350,7 @@ class _RowGutter(pg.AxisItem):
         b, lo, hi = fr
         fm = QtGui.QFontMetrics(self.font())
         w = max(1, int(b.width()) - 2 * self._PAD)
-        return [_fit_name(fm, text, w)
+        return [_fit_name(fm, text, w, self.tails)
                 for y, text, _c, _t in sorted(self._rows, key=lambda r: -r[0])
                 if lo <= y <= hi]
 
@@ -368,7 +376,7 @@ class _RowGutter(pg.AxisItem):
             p.drawText(QtCore.QRectF(b.left() + self._PAD, py - h, w, 2 * h),
                        int(QtCore.Qt.AlignmentFlag.AlignLeft
                            | QtCore.Qt.AlignmentFlag.AlignVCenter),
-                       _fit_name(fm, text, w))
+                       _fit_name(fm, text, w, self.tails))
 
     def hoverEvent(self, ev):
         if ev.isExit():
@@ -421,7 +429,7 @@ class Ribbon(pg.PlotWidget):
     _VIDEO_HUE = (151, 117, 250)         # violet — "video exists here"
 
     def __init__(self, sources, cover, t0, t1, names=None,
-                 cameras=None, video_cover=None):
+                 cameras=None, video_cover=None, tails=()):
         gutter = _RowGutter()
         super().__init__(axisItems={"bottom": pg.DateAxisItem(orientation="bottom"),
                                     "left": gutter})
@@ -430,6 +438,7 @@ class Ribbon(pg.PlotWidget):
         self.setMouseEnabled(x=True, y=False)
         self.hideButtons()
         self._gutter = gutter
+        gutter.tails = set(tails)
         gutter.on_wheel = self._wheel_rows
         # one row's height: 22 px, more where a large (accessibility) font would
         # make neighbouring names touch
@@ -707,12 +716,13 @@ class Ribbon(pg.PlotWidget):
         else:
             self._draw_video_bars()
 
-    def set_sources(self, rows, cover, names=None):
+    def set_sources(self, rows, cover, names=None, tails=()):
         """Rebuild the track rows (labels + bars) for a new source set — used when
         sources appear live (e.g. a device joins the hub) while the Timeline is
         open. The region/head/now markers are independent and stay put."""
         if names is not None:
             self._names = names
+            self._gutter.tails = set(tails)
         self._rows = list(rows)
         self._label_rows()
         self._apply_yrange()              # scalar + video band; keeps the scroll
@@ -947,9 +957,11 @@ class TimelineWindow(QtWidgets.QMainWindow):
     into the live dashboard (the ReplayController, subscribed to the same `tc`).
     Live is just the head at now. Its own charts are a preview of the resolver."""
 
+    _PREVIEW_H = 150           # a preview plot's least height (px)
+
     def __init__(self, resolver, store, time_context, parent=None, names=None,
                  sources_fn=None, lens_fn=None, reads=None, markers=None,
-                 video_store=None):
+                 video_store=None, tails_fn=None):
         super().__init__(parent)
         self._markers = markers              # MarkerModel | None — media tags on
         #                                      the ribbon (scrub-to-photo, §9b)
@@ -967,6 +979,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._names = dict(names or {})      # key -> human display name (accumulated)
         self._sources_fn = sources_fn        # callable → {key: name} of LIVE sources
         #                                      (so sources that join the hub appear)
+        self._tails_fn = tails_fn            # callable → the name ends that tell
+        self._tails: "set[str]" = set()      # same-named devices apart: never cut off
         self._lens_fn = lens_fn              # callable → the active project's curated
         #                                      channel keys (None/empty = no curation)
         self._show_all = False               # off = the project's channel lens (mirrors
@@ -1175,6 +1189,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
         if self._sources_fn is not None:
             try:
                 names.update(self._sources_fn() or {})
+                if self._tails_fn is not None:
+                    self._tails = set(self._tails_fn() or ())
             except Exception:                 # a flaky provider must not break the view
                 pass
         keys = list(dict.fromkeys(list(self._store_keys) + list(names)))
@@ -1248,7 +1264,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self._src_list.blockSignals(True)     # restoring checks must not re-restream
         self._src_list.clear()
         for k in keys:
-            it = QtWidgets.QListWidgetItem(self._name(k))
+            it = self._named_item(k)
             it.setData(QtCore.Qt.UserRole, k)
             it.setForeground(QtGui.QColor(color_for(k)))
             it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
@@ -1272,11 +1288,33 @@ class TimelineWindow(QtWidgets.QMainWindow):
             it = self._src_list.item(i)
             if it is not None:
                 key = str(it.data(QtCore.Qt.ItemDataRole.UserRole))
-                it.setText(str(self._name(key)))
+                self._named_item(key, it)
         self._src_list.blockSignals(False)
         for key, p in self._charts.items():
             if getattr(p, "_curve", None) is not None:   # a trace's axis is m/z
-                p.setLabel("left", self._name(key))
+                p.setLabel("left", self._axis_name(key))
+
+    def _tailed(self, key) -> bool:
+        """Its name ends in what tells its device from another of the same name."""
+        return any(self._name(key).endswith(t) for t in self._tails)
+
+    def _named_item(self, key, it=None):
+        """The channel's list row (``it``, else a new one) with its present name; one
+        the list may have to shorten (_NameDelegate) shows it in full as a tooltip."""
+        it = it if it is not None else QtWidgets.QListWidgetItem()
+        it.setText(self._name(key))
+        it.setToolTip(self._name(key) if self._tailed(key) else "")
+        return it
+
+    def _axis_name(self, key) -> str:
+        """The channel's name for its preview's value axis. The axis cuts a long title
+        at both ends, so one that tells same-named devices apart is shortened here, to
+        the height the smallest preview has for it."""
+        name = self._name(key)
+        if not self._tailed(key):
+            return name
+        return _fit_name(QtGui.QFontMetrics(self.font()), name,
+                         self._PREVIEW_H - 40, self._tails)
 
     # -- the channel search (request #21) ---------------------------------------
     def _search_words(self) -> list:
@@ -1306,7 +1344,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
             it = self._src_list.item(i)
             it.setHidden(it.data(QtCore.Qt.ItemDataRole.UserRole) not in keep)
         if rebuilt or shown != self.ribbon._rows:
-            self.ribbon.set_sources(shown, self._cover, self._names)
+            self.ribbon.set_sources(shown, self._cover, self._names, self._tails)
             if not rebuilt:
                 self.ribbon.scroll_to_top()
         m = len(self._sources)
@@ -1372,8 +1410,10 @@ class TimelineWindow(QtWidgets.QMainWindow):
         sbox.addWidget(self._count)
         lv.addLayout(sbox)
         left = QtWidgets.QListWidget()
+        left.setItemDelegate(_NameDelegate(left, lambda: self._tails))
+        left.setResizeMode(QtWidgets.QListView.ResizeMode.Adjust)   # names fit anew
         for k in self._sources:
-            it = QtWidgets.QListWidgetItem(self._name(k))
+            it = self._named_item(k)
             it.setData(QtCore.Qt.UserRole, k)
             it.setForeground(QtGui.QColor(color_for(k)))     # per-source colour
             it.setFlags(it.flags() | QtCore.Qt.ItemIsUserCheckable)
@@ -1397,7 +1437,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         self.ribbon = Ribbon(self._sources, self._cover, self._view0, self._view1,
                              names=self._names,
                              cameras=list(self._video_cover),
-                             video_cover=self._video_cover)
+                             video_cover=self._video_cover, tails=self._tails)
         self.ribbon.setMinimumHeight(130)    # the time axis and a few rows
         ribbon_pane = QtWidgets.QWidget()    # the ribbon + its row scroll bar
         rp = QtWidgets.QHBoxLayout(ribbon_pane)
@@ -1525,7 +1565,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         line) at ``index`` of the track column (-1: the end) and draw it."""
         p = _PreviewPlot(axisItems={"bottom": pg.DateAxisItem(orientation="bottom")})
         p.setBackground(_PANEL)
-        p.setMinimumHeight(150)
+        p.setMinimumHeight(self._PREVIEW_H)
         p.showGrid(x=True, y=True, alpha=0.15)
         p.setMouseEnabled(x=False, y=False)      # read-only; finder owns the window
         p.setMenuEnabled(False)
@@ -1540,7 +1580,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
             p.addItem(img)
             p._img = img
         else:
-            p.setLabel("left", self._name(key))
+            p.setLabel("left", self._axis_name(key))
             p._curve = p.plot(pen=pg.mkPen(color_for(key), width=2),
                               connect="finite")            # per-source colour
         self._charts[key] = p

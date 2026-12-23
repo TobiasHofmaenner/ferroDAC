@@ -708,6 +708,7 @@ def _sink_from_schema(s: dict) -> Sink:
 # --------------------------------------------------------------------------- #
 class LSCDevice(BaseDevice):
     driver = "lsc"
+    instrument_serial = "instance_id"
     discoverable = True
     reconnectable = True             # a physical serial link — the platform supervisor auto-
     #                                  reconnects a dropped one (issue #10); its _connect/

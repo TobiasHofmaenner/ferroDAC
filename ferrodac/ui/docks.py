@@ -65,7 +65,7 @@ from ._common import (CHANNEL_COLOR_NAMES, CHANNEL_COLORS, FLAG_COLOR, STATUS_CO
                       app_settings, clear_layout, clock_text, color_for, fmt,
                       recording_entry, span_text)
 from .taglock import lock_tip, tag_lock
-from .workspace import Dashboard
+from .workspace import Dashboard, source_groups
 from ..core.tag import (GROUP_AXES, MEDIA, RECORDING, SEVERITIES, SUGGESTED_KINDS, TAG,
                         group_key, group_keys)
 from ..core.tag import color_for as tag_color
@@ -170,10 +170,10 @@ class SourceCard(QFrame):
         # the device (origin) on its own clear line — two devices' identically-named
         # channels (both "Pirani") are told apart, and a remote card names its device.
         origin = (port.origin or "").strip()
-        if origin and origin.lower() not in port.name.lower():
-            dev = QLabel(origin)
+        if origin and (port.qual or origin.lower() not in port.name.lower()):
+            dev = QLabel(port.device_title)
             dev.setStyleSheet("color:#aeb8c6; font-size:11px;")
-            dev.setToolTip(f"Device: {origin}")
+            dev.setToolTip(port.identity or f"Device: {origin}")
             lay.addWidget(dev)
 
         self.value_label = QLabel("—")
@@ -361,10 +361,14 @@ def _flag_input(edit: QLineEdit, msg: str) -> None:
 
 
 class ConfigDialog(QDialog):
-    def __init__(self, manager: DeviceManager, instance_id: str, parent=None):
+    def __init__(self, manager: DeviceManager, instance_id: str, parent=None,
+                 heading: str = ""):
+        """``heading``: the device's name as the dialog's first line shows it (with
+        what tells it from a same-named one); "" = its plain name."""
         super().__init__(parent)
         self.manager = manager
         self.instance_id = instance_id
+        self._heading = heading
         self.setWindowTitle("Configure device")
         self.setMinimumWidth(440)
         self._setpoint_labels: dict[str, tuple] = {}
@@ -382,7 +386,7 @@ class ConfigDialog(QDialog):
     def _build(self, desc: DeviceDescriptor) -> None:
         root = QVBoxLayout(self)
         root.setSpacing(10)
-        title = QLabel(desc.name if desc else self.instance_id)
+        title = QLabel(self._heading or (desc.name if desc else self.instance_id))
         title.setStyleSheet("font-size:15px; font-weight:700;")
         root.addWidget(title)
 
@@ -745,8 +749,9 @@ class RemoteControlDialog(QDialog):
     milestone — this surfaces control inputs only."""
 
     def __init__(self, uuid, name, sinks, options, send_command, send_config,
-                 dashboard=None, parent=None):
+                 dashboard=None, parent=None, heading: str = ""):
         super().__init__(parent)
+        heading = heading or name          # with what tells it from a same-named one
         self._uuid = uuid
         self._send = send_command
         self._config = send_config
@@ -754,9 +759,9 @@ class RemoteControlDialog(QDialog):
         self._sink_widgets: dict = {}      # sink_id -> TOGGLE/ENUM widget (live state)
         self._setpoint_edits: dict = {}    # sink_id -> SETPOINT entry (never refreshed)
         self._option_widgets: dict = {}    # option key -> widget
-        self.setWindowTitle(f"Config · {name}")
+        self.setWindowTitle(f"Config · {heading}")
         lay = QVBoxLayout(self)
-        head = QLabel(f"{name}   ·   hub device")
+        head = QLabel(f"{heading}   ·   hub device")
         head.setStyleSheet("font-weight:700;")
         lay.addWidget(head)
         note = QLabel("Changes are applied on the owning agent over the hub; the "
@@ -1490,10 +1495,11 @@ class CollapsibleGroup(QWidget):
     ``tools``: right-aligned (text, tooltip, callback) tool buttons on the header —
     a device group's ⚙ (its config/control), the general settings next to the
     per-card ⚙ (each channel's own). ``large``: a taller header in a brighter
-    colour, for a header that carries such tools (the Sources panel's devices)."""
+    colour, for a header that carries such tools (the Sources panel's devices).
+    ``tip``: the header's tooltip."""
 
     def __init__(self, title, count, collapsed, on_toggle, action=None, parent=None,
-                 *, tools=(), large=False):
+                 *, tools=(), large=False, tip=""):
         super().__init__(parent)
         self._title = title
         self._on_toggle = on_toggle
@@ -1505,6 +1511,7 @@ class CollapsibleGroup(QWidget):
         color, hover = ("#c7d0db", "#ffffff") if large else ("#8b95a4", "#c7d0db")
         self._btn = QToolButton()
         self._btn.setText(f"{title}  ({count})")
+        self._btn.setToolTip(tip)
         self._btn.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
         self._btn.setArrowType(Qt.RightArrow if collapsed else Qt.DownArrow)
         self._btn.setCursor(Qt.PointingHandCursor)
@@ -1572,7 +1579,8 @@ class CollapsibleGroup(QWidget):
 
 
 class SourcesPanel(QWidget):
-    """The right dock's channel list, grouped per device under a collapsible header.
+    """The right dock's channel list, grouped per device under a collapsible header
+    (per device id: two devices of one name are two groups, told apart in the header).
     Settings come in two levels, like a device's general and specific settings: the
     header's ⚙ is the DEVICE (its config/control dialog), each card's ⚙ is that
     CHANNEL (the name this project shows for it)."""
@@ -1590,8 +1598,8 @@ class SourcesPanel(QWidget):
         self._on_config = on_config              # (source_key) -> open its device's config
         self._on_settings = on_settings          # (source_key) -> the channel's own settings
         self._cards: dict[str, SourceCard] = {}
-        self._groups: dict[str, CollapsibleGroup] = {}   # origin -> its header group
-        self._collapsed: set[str] = set()        # origins folded by the user
+        self._groups: dict[str, CollapsibleGroup] = {}   # SourceGroup.id -> its header
+        self._collapsed: set[str] = set()        # ids of the groups folded by the user
 
         root = QVBoxLayout(self)
         root.setContentsMargins(8, 8, 8, 8)
@@ -1643,10 +1651,10 @@ class SourcesPanel(QWidget):
         d = self.dashboard
         return (self._hide_offline.isChecked(),
                 tuple((p.key, p.name, color_for(p.key), p.origin, p.online, p.dtype,
-                       p.unit, p.kind, getattr(p, "proc_id", ""),
+                       p.unit, p.kind, getattr(p, "proc_id", ""), p.qual, p.identity,
                        tuple(sorted(d.routed(p.key))))
                       for p in d.visible_source_ports()),
-                tuple((s.key, s.name, s.unit, tuple(sorted(s.accepts)), s.online)
+                tuple((s.key, s.label, s.unit, tuple(sorted(s.accepts)), s.online)
                       for s in d.sink_ports()),
                 self._waiting())          # the empty-state's hub hint
 
@@ -1711,10 +1719,8 @@ class SourcesPanel(QWidget):
             self._layout.addWidget(ph)
             self._layout.addStretch(1)
             return
-        groups: dict[str, list] = {}             # origin -> ports (insertion order)
-        for port in ports:
-            groups.setdefault(port.origin or "Unknown device", []).append(port)
-        for origin, gports in groups.items():
+        for group in source_groups(ports):
+            gports = group.ports
             # a processor's outputs group under its name → give that group a Remove
             proc_id = next((p.proc_id for p in gports if getattr(p, "proc_id", "")), "")
             action = (("✕ Remove", lambda pid=proc_id: self.dashboard.remove_processor(pid))
@@ -1727,10 +1733,11 @@ class SourcesPanel(QWidget):
             if on_config is not None and dev is not None:
                 tools = (("⚙", "Device config / control",
                           lambda key=dev.key, cb=on_config: cb(key)),)
-            grp = CollapsibleGroup(origin, len(gports), origin in self._collapsed,
-                                   self._on_group_toggle, action=action,
-                                   tools=tools, large=True)
-            self._groups[origin] = grp
+            grp = CollapsibleGroup(
+                group.title, len(gports), group.id in self._collapsed,
+                lambda _title, folded, gid=group.id: self._on_group_toggle(gid, folded),
+                action=action, tools=tools, large=True, tip=group.lead.identity)
+            self._groups[group.id] = grp
             for port in gports:
                 card = SourceCard(
                     port, color_for(port.key),
@@ -1744,11 +1751,11 @@ class SourcesPanel(QWidget):
             self._layout.addWidget(grp)
         self._layout.addStretch(1)
 
-    def _on_group_toggle(self, origin, collapsed):
+    def _on_group_toggle(self, gid, collapsed):
         if collapsed:
-            self._collapsed.add(origin)
+            self._collapsed.add(gid)
         else:
-            self._collapsed.discard(origin)
+            self._collapsed.discard(gid)
 
     def update_live(self, latest: dict):
         for key, card in self._cards.items():
@@ -1788,7 +1795,7 @@ class SourceSettingsDialog(QDialog):
         title = QLabel(given)
         title.setStyleSheet("font-size:15px; font-weight:700;")
         lay.addWidget(title)
-        bits = [port.origin or "input", port.dtype]
+        bits = [port.device_title if port.origin else "input", port.dtype]
         if port.unit:
             bits.append(port.unit)
         info = QLabel("  ·  ".join(bits))
@@ -1901,7 +1908,7 @@ class SinkCard(QFrame):
         swatch = QLabel()
         swatch.setFixedSize(10, 10)
         swatch.setStyleSheet(f"background:{color}; border-radius:5px;")
-        name = QLabel(port.name)
+        name = QLabel(port.label)                 # a device's sink names its device
         name.setStyleSheet("font-weight:700;")
         top.addWidget(swatch)
         top.addWidget(name)
@@ -1924,7 +1931,7 @@ class SinkCard(QFrame):
         )
         lay.addWidget(self.value_label)
 
-        bits = [port.origin, port.dtype]
+        bits = [port.dtype] if port.kind == "device" else [port.origin, port.dtype]
         if port.unit:
             bits.append(port.unit)
         sub = QLabel("  ·  ".join(bits) + (f"   ←  {bound}" if bound else ""))
@@ -1990,7 +1997,7 @@ class SinksPanel(QWidget):
         active_changed → ports_changed but leaves this identical → no rebuild."""
         d = self.dashboard
         return (self._hide_offline.isChecked(),
-                tuple((p.key, p.name, p.origin, p.online, p.dtype, p.unit, p.kind,
+                tuple((p.key, p.label, p.origin, p.online, p.dtype, p.unit, p.kind,
                        tuple(sorted(p.accepts)), tuple(sorted(d.sources_into(p.key))))
                       for p in d.sink_ports()))
 
@@ -2061,19 +2068,18 @@ class _SourceCurateDialog(QDialog):
         col.setSpacing(3)
         self._checks: dict = {}
         sel = set(selected)
-        last_origin = None
-        for p in sorted(ports, key=lambda p: (p.origin or "", p.name)):
-            if p.dtype not in ("float", "bool", "trace", "image", "video"):
-                continue                            # video/camera sources are curatable too
-            if p.origin != last_origin:             # a light per-device header
-                last_origin = p.origin
-                h = QLabel(p.origin or "Unknown device")
-                h.setStyleSheet("color:#8a93a3; font-weight:700; font-size:11px;")
-                col.addWidget(h)
-            cb = QCheckBox(p.name)
-            cb.setChecked(p.key in sel)
-            self._checks[p.key] = cb
-            col.addWidget(cb)
+        offered = [p for p in ports                 # video/camera sources are curatable too
+                   if p.dtype in ("float", "bool", "trace", "image", "video")]
+        for g in sorted(source_groups(offered), key=lambda g: g.lead.origin or ""):
+            h = QLabel(g.title)                     # a light per-device header
+            h.setStyleSheet("color:#8a93a3; font-weight:700; font-size:11px;")
+            h.setToolTip(g.lead.identity)
+            col.addWidget(h)
+            for p in sorted(g.ports, key=lambda p: p.name):
+                cb = QCheckBox(p.name)
+                cb.setChecked(p.key in sel)
+                self._checks[p.key] = cb
+                col.addWidget(cb)
         col.addStretch(1)
         scroll.setWidget(host)
         lay.addWidget(scroll, 1)
@@ -3773,7 +3779,7 @@ class CursorDialog(QDialog):
         self._source.clear()
         for key in keys:
             sp = self.dashboard._sources.get(key)
-            self._source.addItem(sp.name if sp else key, key)
+            self._source.addItem(sp.short_label if sp else key, key)
         ix = self._source.findData(cur)
         if ix >= 0:
             self._source.setCurrentIndex(ix)

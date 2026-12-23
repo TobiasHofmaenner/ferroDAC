@@ -276,6 +276,7 @@ def probe_port(port: str) -> Optional[ProbeResult]:
 # --------------------------------------------------------------------------- #
 class Keithley6221Device(BaseDevice):
     driver = "keithley6221"
+    instrument_serial = "instance_id"
     discoverable = True
 
     _cache: dict = {}                # port -> ProbeResult | None

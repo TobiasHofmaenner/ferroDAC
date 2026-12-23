@@ -57,7 +57,7 @@ from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
 from ._common import (EXPORT_THEMES, FLAG_COLOR, clock_text, color_for, export_theme,
-                      fmt, recording_entry)
+                      fit_name, fmt, recording_entry)
 from .logticks import Steps, log_tick_texts, log_ticks
 from .taglabels import (
     cluster_labels,
@@ -739,6 +739,16 @@ class _TagMenuEntry:
             cb(self.time(), self.visible())
 
 
+def _rename_curve(legend, curve, source) -> None:
+    """Give a drawn curve, and its legend entry, the source's present label."""
+    name = getattr(source, "label", source.name)
+    curve.opts["name"] = name
+    label = legend.getLabel(curve) if legend is not None else None
+    if label is not None:
+        label.setText(name)
+        legend.updateSize()
+
+
 def _repaint_legend(legend) -> None:
     """Repaint a pyqtgraph legend's samples: they draw their curve's pen when
     painted, so a recoloured curve shows in the legend at once."""
@@ -768,6 +778,11 @@ class Panel(Widget):
     def recolor_source(self, key) -> None:
         """Channel ``key`` has a new colour (``color_for``): redraw it in place.
         Default: nothing drawn in a channel's colour."""
+
+    def rename_source(self, key, source) -> None:
+        """Channel ``key`` has a new label (a rename, or another device of the same
+        name came up): show it in place, so its data, order and view stay. Default:
+        nothing shown under a channel's name."""
 
     def _on_tag_lock(self, _locked: bool = True) -> None:
         """The tag lock was switched: a panel that draws tags re-syncs them, which
@@ -2066,6 +2081,11 @@ class ChartPanel(Panel, _LegendPanel):
             band[2].setBrush(pg.mkBrush(c))
         _repaint_legend(self._legend)
 
+    def rename_source(self, key, source) -> None:
+        curve = self._curves.get(key)
+        if curve is not None:
+            _rename_curve(self._legend, curve, source)
+
     def add_source(self, key, source) -> bool:
         """Route a source onto the chart's single Y axis. Returns True if adopted (or
         already shown), False if REFUSED (a different physical dimension than the chart's —
@@ -2930,7 +2950,8 @@ class _Readout(QFrame):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 6, 8, 6)
         lay.setSpacing(2)
-        self._name = QLabel(getattr(source, 'label', source.name))
+        self._name = QLabel()
+        self.set_name(source)
         lay.addWidget(self._name)
         self.lcd = QLCDNumber()
         self.lcd.setDigitCount(9)
@@ -2947,6 +2968,9 @@ class _Readout(QFrame):
         u = QLabel(self.unit)
         u.setStyleSheet("color:#7f8a99; font-size:10px;")
         lay.addWidget(u)
+
+    def set_name(self, source) -> None:
+        self._name.setText(getattr(source, 'label', source.name))
 
     def set_color(self, color: str) -> None:
         """The channel's colour: its name and the LCD digits."""
@@ -3004,6 +3028,11 @@ class NumericPanel(Panel):
         ro = self._readouts.get(key)
         if ro is not None:
             ro.set_color(color_for(key))
+
+    def rename_source(self, key, source):
+        ro = self._readouts.get(key)
+        if ro is not None:
+            ro.set_name(source)
 
     def source_order(self) -> list:
         """The keys of the readouts, top to bottom."""
@@ -3132,6 +3161,11 @@ class SpectrumPanel(Panel, _LegendPanel):
         if curve is not None:
             curve.setPen(pg.mkPen(color_for(key), width=1.5))
             _repaint_legend(self._legend)
+
+    def rename_source(self, key, source):
+        curve = self._curves.get(key)
+        if curve is not None:
+            _rename_curve(self._legend, curve, source)
 
     def remove_source(self, key):
         for store in (self._curves, self._prev_curves):
@@ -3764,6 +3798,11 @@ class SpectrumWaterfallPanel(Panel, _LegendPanel):
         if curve is not None:
             curve.setPen(pg.mkPen(color_for(key), width=1.5))
             _repaint_legend(getattr(self.p_spec, "legend", None))
+
+    def rename_source(self, key, source):
+        curve = self._curves.get(key)
+        if curve is not None:
+            _rename_curve(getattr(self.p_spec, "legend", None), curve, source)
 
     def remove_source(self, key):
         if key != self._src_key:
@@ -4462,9 +4501,26 @@ class _VerticalAxis(pg.AxisItem):
     """Bottom axis that draws its tick labels vertically — for category names
     (gas labels) that would otherwise collide horizontally."""
 
+    HEIGHT, MAX_HEIGHT = 78, 140          # px; the taller one only for names that need it
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
-        self.setHeight(78)
+        self.setHeight(self.HEIGHT)
+
+    def fit(self, names: list, tails: list) -> list:
+        """The tick texts for ``names``: 18 characters each, as the strip has room for.
+        A name with a tail (what tells its device from a same-named one, else "") is
+        cut before that tail, and the strip grows for it."""
+        fm = QFontMetricsF(self.font())
+        out = [fit_name(fm, n, self.MAX_HEIGHT - 6, (t,)) if t
+               else n if len(n) <= 18 else n[:17] + "…"
+               for n, t in zip(names, tails, strict=True)]
+        need = max((fm.horizontalAdvance(n) + 6
+                    for n, t in zip(out, tails, strict=True) if t), default=0)
+        height = max(self.HEIGHT, math.ceil(need))
+        if self.fixedHeight != height:
+            self.setHeight(height)
+        return out
 
     def drawPicture(self, p, axisSpec, tickSpecs, textSpecs):
         p.setRenderHint(p.RenderHint.Antialiasing, False)
@@ -4662,13 +4718,15 @@ class _BarsView(QWidget):
         self._flag_items: list = []      # amber condition words, reused (set_bars)
         lay.addWidget(self.plot)
 
-    def set_bars(self, labels, heights, errors=None, title="", ylabel=None, flags=None):
+    def set_bars(self, labels, heights, errors=None, title="", ylabel=None, flags=None,
+                 tails=None):
         """``errors`` is a per-bar sequence for symmetric ±err, or an ``(lo, hi)``
         pair of sequences for asymmetric errors (e.g. the gas fit's folded
         bootstrap, §19.7). NaN (no information) draws no whisker. ``flags`` is a
         per-bar condition word ("Underrange", or "" for none), written in amber
         upright in that bar's slot: the tick label stays the bar's own name, so
-        two bars in the same condition are still told apart."""
+        two bars in the same condition are still told apart. ``tails`` is, per bar,
+        the end of its label that is never cut off (SourcePort.tail, or "")."""
         n = len(labels)
         x = np.arange(n, dtype=float)
         h = np.asarray(heights, dtype=float) if n else np.array([])
@@ -4685,8 +4743,9 @@ class _BarsView(QWidget):
                               beam=0.25)
         else:
             self._err.setData(x=np.array([]), y=np.array([]))
-        short = [s if len(s) <= 18 else s[:17] + "…" for s in labels]
-        self.plot.getAxis("bottom").setTicks([list(zip(x.tolist(), short))])
+        axis = self.plot.getAxis("bottom")
+        short = axis.fit(labels, tails or [""] * n)
+        axis.setTicks([list(zip(x.tolist(), short))])
         self._set_flags(x.tolist(), flags or ())
         if ylabel:
             self.plot.setLabel("left", ylabel)
@@ -4738,6 +4797,7 @@ class BarsPanel(Panel):
         self.plot = self._view.plot          # so export_item() / exports find the plot
         lay.addWidget(self._view)
         self._labels: dict = {}              # key -> bar label
+        self._tails: dict = {}               # key -> the end of it that is never cut
         self._vals: dict = {}                # key -> latest value
         self._flags: dict = {}               # key -> the condition its gauge reports
         self._last_t: dict = {}              # key -> t of that value (time guard)
@@ -4761,13 +4821,20 @@ class BarsPanel(Panel):
         if key not in self._labels:
             self._order.insert(panelorder.insert_at(self._order, key, self._source_pref),
                                key)
-        self._labels[key] = (getattr(source, "label", None)
-                             or getattr(source, "name", None) or key)
         self._vals.setdefault(key, 0.0)
-        self._redraw()
+        self._labels[key] = ""
+        self.rename_source(key, source)
+
+    def rename_source(self, key, source):
+        if key in self._labels:
+            self._labels[key] = (getattr(source, "label", None)
+                                 or getattr(source, "name", None) or key)
+            self._tails[key] = getattr(source, "tail", "")
+            self._redraw()
 
     def remove_source(self, key):
         self._labels.pop(key, None)
+        self._tails.pop(key, None)
         self._vals.pop(key, None)
         self._flags.pop(key, None)
         self._last_t.pop(key, None)
@@ -4801,7 +4868,8 @@ class BarsPanel(Panel):
         # a bar its instrument reports a condition for (no height) shows the word
         # in its slot; its tick label stays the channel's name
         flags = [self._flags.get(k, "") for k in self._order]
-        self._view.set_bars(labels, heights, flags=flags)
+        self._view.set_bars(labels, heights, flags=flags,
+                            tails=[self._tails[k] for k in self._order])
 
 
 class CompositionPanel(Panel):
@@ -5286,9 +5354,13 @@ class GaugePanel(Panel):
     def add_source(self, key, source):
         self._key = key
         self._face.unit = getattr(source, "unit", "") or ""
-        self._face.setToolTip(getattr(source, "label", None)
-                              or getattr(source, "name", None) or key)
+        self.rename_source(key, source)
         self._face.update()
+
+    def rename_source(self, key, source):
+        if key == self._key:
+            self._face.setToolTip(getattr(source, "label", None)
+                                  or getattr(source, "name", None) or key)
 
     def remove_source(self, key):
         if key == self._key:

@@ -534,6 +534,7 @@ def _pressure_reading(m: "Meas") -> tuple[float, int]:
 
 class LSA31Device(BaseDevice):
     driver = "lsa31"
+    instrument_serial = "instance_id"
     discoverable = True
 
     _cache: dict = {}                # port -> ProbeResult | None

@@ -1254,8 +1254,10 @@ class HubController(QObject):
                        for s in dev.sources]
             sinks = [convert.sink_from_proto(sk) for sk in dev.sinks]   # control §5.3
             options = [convert.option_from_proto(o) for o in dev.options]  # configure
-            self.dashboard.add_remote_device(dev.uuid, dev.name, sources, sinks,
-                                              options, online=dev.online)
+            self.dashboard.add_remote_device(
+                dev.uuid, dev.name, sources, sinks, options, online=dev.online,
+                driver=dev.driver, instance_id=dev.instance_id,
+                hardware_id=dev.hardware_id, agent_id=dev.agent_id)
             self._remote_active[dev.uuid] = (dev.agent_id or "?",
                                              self._display_descriptor(dev))
             self.remote_available_changed.emit()   # refresh the Devices panel's remote list

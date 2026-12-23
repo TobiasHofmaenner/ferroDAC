@@ -840,6 +840,7 @@ class EdwardsNextDevice(BaseDevice):
     and run-state changes."""
 
     driver = "edwards_next"
+    instrument_serial = "hardware_id"
     discoverable = True
     reconnectable = True            # a physical link: the supervisor reopens it
     reconnect_backoff = 5.0         # never poll a silent (unpowered) controller fast

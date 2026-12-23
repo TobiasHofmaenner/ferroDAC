@@ -31,9 +31,10 @@ from __future__ import annotations
 import contextlib
 import copy
 import logging
+import socket
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -46,11 +47,12 @@ from qtpy.QtCore import QByteArray, QEvent, QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import (QApplication, QDockWidget, QFrame, QLabel, QMainWindow,
                             QToolButton, QVBoxLayout, QWidget)
 
-from ..core import panelorder, units
+from ..core import devicenames, panelorder, units
 from ..core.device import Sink, SinkKind
 from ..core.markers import MarkerModel, SessionClock
 from ..core.reading import Reading, status_text
 from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
+from ..core.sourceid import compose_label, label_tail
 from ..analysis import PROCESSOR_TYPES
 from ..vision import CVRunner, Detector
 from ..vision.detector import CONFIG_FIELDS
@@ -84,6 +86,11 @@ class _LiveDerivedReading(Reading):
 # --------------------------------------------------------------------------- #
 #  Ports
 # --------------------------------------------------------------------------- #
+# the kinds of source a device produces: here, on the hub, or recorded earlier. Any
+# other kind (an input, a detector, a processor output) belongs to its panel or node
+DEVICE_KINDS = ("device", "remote", "historic")
+
+
 @dataclass
 class SourcePort:
     key: str
@@ -97,18 +104,74 @@ class SourcePort:
     proc_id: str = ""    # owning processor id, for processor OUTPUT sources
     given: str = ""      # the name the device/store gave, when the project relabelled
     #                      the channel (`name` is then the relabel); "" = not relabelled
+    qual: str = ""       # what tells its device from another of the same name ("COM6");
+    #                      "" = the name is the device's own. In memory only, set by the
+    #                      Dashboard (_sync_device_labels, DESIGN §6.2)
+    identity: str = ""   # that device's full identity, for tooltips; "" without a qual
 
     @property
     def label(self) -> str:
         """Device-qualified name for FLAT displays — chart legends, the Timeline,
         readouts — where the device isn't shown separately (so two devices' bare
-        'Voltage' channels are told apart): 'Voltage · PSU 1'. The Sources panel
-        groups by device, so it keeps the bare `name`."""
-        dev = (self.origin or "").strip()
-        if (dev and self.kind in ("device", "remote", "historic")
-                and dev.lower() not in self.name.lower()):
-            return f"{self.name} · {dev}"
+        'Voltage' channels are told apart): 'Voltage · PSU 1', and 'Voltage · PSU 1
+        (COM6)' while another device is called PSU 1 too. The Sources panel groups by
+        device, so it keeps the bare `name`."""
+        if self.kind in DEVICE_KINDS:
+            return compose_label(self.name, self.origin, self.qual)
         return self.name
+
+    @property
+    def tail(self) -> str:
+        """The end of `label` that tells same-named devices apart ("" without a
+        clash): a display that shortens the label keeps it."""
+        return label_tail(self.origin, self.qual) if self.kind in DEVICE_KINDS else ""
+
+    @property
+    def short_label(self) -> str:
+        """The bare `name`, for a place that never names the device, unless its
+        device shares its name with another one: then the `label`."""
+        return self.label if self.qual else self.name
+
+    @property
+    def device_title(self) -> str:
+        """What produces it, as a header says it: the device ("PSU 1", in a clash "PSU
+        1 · COM6"), or an input's or a processor's own origin."""
+        if self.kind in DEVICE_KINDS:
+            return devicenames.device_title(self.origin, self.qual)
+        return self.origin or devicenames.UNKNOWN_DEVICE
+
+
+@dataclass
+class SourceGroup:
+    """The ports one device, input or processor produces, under one header."""
+    id: str              # "device:<device id>", else the origin: two devices of one name
+    #                      are two groups
+    lead: SourcePort     # the port that names the group (a live one, if there is one)
+    ports: list
+
+    @property
+    def title(self) -> str:
+        return self.lead.device_title
+
+
+def source_groups(ports: Iterable[SourcePort]) -> list[SourceGroup]:
+    """``ports`` grouped by what produces them, for the Sources panel and the Curate
+    dialog: a device by its id (never its name, which another one may carry), anything
+    else by its origin. In the order the ports come in; same-named devices stand
+    together, COM6 before COM10."""
+    by_id: dict[str, list] = {}
+    for p in ports:
+        gid = (f"device:{p.key.split('/', 1)[0]}" if p.kind in DEVICE_KINDS
+               else p.origin or devicenames.UNKNOWN_DEVICE)
+        by_id.setdefault(gid, []).append(p)
+    out = [SourceGroup(gid, next((p for p in ps if p.kind in ("device", "remote")),
+                                 next((p for p in ps if p.origin), ps[0])), ps)
+           for gid, ps in by_id.items()]
+    first: dict[str, int] = {}
+    for i, g in enumerate(out):
+        first.setdefault(g.lead.origin, i)
+    out.sort(key=lambda g: (first[g.lead.origin], devicenames.natural_key(g.lead.qual)))
+    return out
 
 
 @dataclass
@@ -128,6 +191,22 @@ class SinkPort:
     smax: float = 1.0
     online: bool = True   # False = referenced-but-absent placeholder
     remote: bool = False  # True = a hub device's sink; writes go via SendCommand (§5.3)
+    qual: str = ""        # as SourcePort.qual, for a device's sink
+
+    @property
+    def label(self) -> str:
+        """The sink as a list of all sinks names it. A device's sink always names its
+        device ('Setpoint · TPG 256 A'), clash or not: a slider routed to the wrong
+        instrument's setpoint writes to it."""
+        if self.kind == "device":
+            return compose_label(self.name, self.origin, self.qual)
+        return self.name
+
+    @property
+    def device_title(self) -> str:
+        if self.kind == "device":
+            return devicenames.device_title(self.origin, self.qual)
+        return self.origin
 
 
 # --------------------------------------------------------------------------- #
@@ -432,11 +511,13 @@ _LAYOUT_KEYS = frozenset({"panels", "detectors", "processors", "routes", "defaul
 
 class Dashboard(QObject):
     ports_changed = Signal()     # ports or routes changed (docks refresh)
+    device_labels_changed = Signal()   # same-named devices are told apart differently
     # proc_id, t, out-dict, live_origin — worker → GUI
     _derived = Signal(str, float, object, bool)
 
     def __init__(self, area: WorkspaceArea, engine, manager, parent=None,
-                 data_bus=None, historic_sources=None, is_live=None, on_display=None):
+                 data_bus=None, historic_sources=None, is_live=None, on_display=None,
+                 historic_devices=None, asset_tag=None):
         super().__init__(parent)
         self.area = area
         self.engine = engine
@@ -463,6 +544,12 @@ class Dashboard(QObject):
         # callable → [(key, name, unit, dtype)] of RECORDED channels, so historic
         # data has routable ports for replay even with no live device.
         self._historic_sources = historic_sources
+        # what tells same-named devices apart (DESIGN §6.2): callable -> {device id:
+        # its store provenance record}, and callable(descriptor) -> the asset tag in
+        # this computer's journal
+        self._historic_devices = historic_devices
+        self._asset_tag = asset_tag
+        self._bench = socket.gethostname()       # as the hub names it (hubclient's aid)
         # Display + analysis read from the replay playback bus (so they can
         # re-experience history); control writes stay on the live engine. While
         # following-now the bus is a pass-through of the engine, so this is
@@ -560,6 +647,12 @@ class Dashboard(QObject):
         # chart's Y zoom, a waterfall's colour range): the app saves it
         self.on_view_changed = None
         self._restore_problems: list = []
+        # every device with a port, offline and recorded ones too: device id -> its
+        # DeviceFacts, what tells it from a same-named one, and the label each of its
+        # channels was last shown under (_sync_device_labels)
+        self._device_facts: dict[str, devicenames.DeviceFacts] = {}
+        self._device_quals: dict[str, str] = {}
+        self._shown_labels: dict[str, str] = {}
         self._remote_names: dict = {}            # uuid -> name (hub-viewer devices)
         self._remote_sinks: dict = {}            # uuid -> [app Sink] (for the control dialog)
         self._remote_options: dict = {}          # uuid -> [app Option] (for the config dialog)
@@ -1708,9 +1801,103 @@ class Dashboard(QObject):
         hub connect/disconnect can surface/retire its historic catalog ports."""
         self._rebuild_device_ports()
 
+    # -- telling same-named devices apart (core.devicenames, DESIGN §6.2) ------
+    def _note_local_facts(self, desc, order: dict) -> None:
+        """What a device of this computer can be told apart by."""
+        did = desc.uuid or desc.instance_id
+        tag = self._asset_tag(desc) if self._asset_tag is not None else ""
+        self._device_facts[did] = devicenames.local_facts(
+            desc, bench=self._bench, asset_tag=tag, order=order.get(did))
+
+    def _note_recorded_facts(self, order: dict) -> None:
+        """The same for the devices only the store knows. One seen this session keeps
+        what it said itself: the record has no port, and a label must not change
+        because an instrument was unplugged."""
+        records = self._historic_devices() if self._historic_devices is not None else {}
+        for did, rec in records.items():
+            had = self._device_facts.get(did)
+            if had is None or had.recorded:
+                fp = self.manager.registry.fingerprint_for(did)
+                self._device_facts[did] = devicenames.recorded_facts(
+                    did, rec, bench=self._bench, order=order.get(did),
+                    hardware_id=fp.hardware_id if fp is not None else "")
+
+    def _sync_device_labels(self) -> None:
+        """Work out what tells same-named devices apart and hand it to their ports;
+        a display that already shows a channel takes its new label.
+
+        Over every device with a port, whatever the Sources panel shows: online or
+        not, curated or hidden, here, on the hub or recorded. So a label changes when
+        such a device becomes known or is renamed, never when one goes offline."""
+        ports: list[tuple[str, SourcePort | SinkPort]] = [
+            (p.key.split("/", 1)[0], p) for p in self._sources.values()
+            if p.kind in DEVICE_KINDS]
+        ports += [(p.key.split("#", 1)[0], p) for p in self._sinks.values()
+                  if p.kind == "device"]
+        names: dict[str, str] = {}               # the devices, and the name on a port
+        for did, port in ports:
+            names[did] = names.get(did) or (port.origin or "").strip()
+        facts = {did: self._device_facts.get(did) or devicenames.DeviceFacts(did, name)
+                 for did, name in names.items()}
+        self._device_facts = {d: f for d, f in self._device_facts.items() if d in facts}
+        quals = devicenames.distinguish(facts.values())
+        labels = {}
+        for did, port in ports:
+            port.qual = quals.get(did, "")
+            if facts[did].name and (port.origin or port.qual):
+                port.origin = facts[did].name    # one name for all of a device's ports
+            if isinstance(port, SourcePort):
+                port.identity = devicenames.identity_text(facts[did]) if port.qual else ""
+                labels[port.key] = port.label
+        before, self._shown_labels = self._shown_labels, labels
+        for key, label in labels.items():
+            if before.get(key, label) != label:
+                self._rename_on_displays(key)
+        if quals != self._device_quals:
+            self._device_quals = quals
+            self.device_labels_changed.emit()
+
+    def device_title(self, device_id: str, name: str) -> str:
+        """``name``, the name of the device ``device_id``, as a header shows it: with
+        what tells the device apart while another one has the same name."""
+        return devicenames.device_title(name, self._device_quals.get(device_id, ""))
+
+    def device_qual(self, device_id: str) -> str:
+        """What tells the device from another of the same name; "" without a clash."""
+        return self._device_quals.get(device_id, "")
+
+    def clashing_devices(self) -> dict[str, str]:
+        """``{device id: its title}`` of the named devices that share their name."""
+        return {did: self.device_title(did, f.name)
+                for did, f in self._device_facts.items()
+                if f.name and did in self._device_quals}
+
+    def label_tails(self) -> set[str]:
+        """The label ends (" (COM6)") that tell same-named devices apart now."""
+        return {t for p in self._sources.values() if (t := p.tail)}
+
+    def _rename_on_displays(self, key: str) -> None:
+        """Show ``key`` under its present label on each display it is routed to. A
+        panel renames it in place (``rename_source``); one that cannot (a plugin
+        widget) drops and re-adds the source, the path a route toggle takes, backfill
+        included. Data, routes and tags are keyed and never move."""
+        port = self._sources[key]
+        for skey in list(self._routes.get(key, ())):
+            sink = self._sinks.get(skey)
+            if sink is None or sink.kind != "display" or sink.panel is None:
+                continue
+            rename = getattr(sink.panel, "rename_source", None)
+            if rename is not None:
+                rename(key, port)
+                continue
+            sink.panel.remove_source(key)
+            if self._apply_route(key, skey) is not False and self._on_display is not None:
+                self._on_display(key, sink.panel)       # backfill history (#8)
+
     def _rebuild_device_ports(self):
         new_src, new_snk = {}, {}
         failed = set()
+        order = self.manager.registry.onboarding_order()
         for d in self.manager.active_descriptors():
             # Each device's ports are built on their own and merged only when the
             # whole device succeeds: a malformed descriptor (e.g. a sink whose params
@@ -1734,6 +1921,7 @@ class Dashboard(QObject):
                         smin=(p.minimum if p and p.minimum is not None else 0.0),
                         smax=(p.maximum if p and p.maximum is not None else 1.0),
                     )
+                self._note_local_facts(d, order)
             except Exception:                 # noqa: BLE001 — isolate the bad device
                 iid = getattr(d, "instance_id", "?")
                 failed.add(iid)
@@ -1803,6 +1991,8 @@ class Dashboard(QObject):
             if key not in self._sinks or not self._sinks[key].online:
                 returning_snk.append(key)
             self._sinks[key] = port
+        self._note_recorded_facts(order)
+        self._sync_device_labels()               # before a display binds a new port
 
         # auto-rebind: re-apply the side-effects of existing routes that touch a
         # port which just came (back) online — without writing an input's value to a
@@ -1866,12 +2056,19 @@ class Dashboard(QObject):
         return out
 
     def add_remote_device(self, uuid: str, name: str, sources, sinks=(), options=(),
-                          online: bool = True):
+                          online: bool = True, *, driver: str = "",
+                          instance_id: str = "", hardware_id: str = "",
+                          agent_id: str = ""):
         """Add/refresh a hub device's sources AND control sinks as local-looking
         ports. `sources` is [(source_id, name, dtype, unit)]; `sinks` is a list of app
         `Sink`s and `options` a list of app `Option`s (control plane §5.3 — writes go
-        over the hub via SendCommand/SetConfig). Returning online re-binds a placeholder."""
+        over the hub via SendCommand/SetConfig). Returning online re-binds a placeholder.
+        The driver, ids and bench (``agent_id``) only tell it from a device of the same
+        name (DESIGN §6.2)."""
         self._remote_names[uuid] = name
+        self._device_facts[uuid] = devicenames.remote_facts(
+            uuid, name, driver=driver, instance_id=instance_id, hardware_id=hardware_id,
+            agent_id=agent_id)
         if sinks:
             self._remote_sinks[uuid] = list(sinks)      # for the remote control dialog
         if options:
@@ -1881,6 +2078,7 @@ class Dashboard(QObject):
             existing = self._sources.get(key)
             if existing is not None and existing.kind == "remote":
                 existing.online = online
+                existing.origin = name           # its bench may have renamed the device
                 self._apply_name(existing, sname)
             else:
                 self._sources[key] = self._named(SourcePort(
@@ -1895,6 +2093,7 @@ class Dashboard(QObject):
                 device_id=uuid, sink_id=sk.id, remote=True, online=online,
                 smin=(p.minimum if p and p.minimum is not None else 0.0),
                 smax=(p.maximum if p and p.maximum is not None else 1.0))
+        self._sync_device_labels()
         self._emit_ports()
 
     def set_remote_offline(self, uuid: str):
@@ -1925,6 +2124,7 @@ class Dashboard(QObject):
         self._remote_names.pop(uuid, None)
         self._remote_sinks.pop(uuid, None)
         self._remote_options.pop(uuid, None)
+        self._sync_device_labels()
         self._emit_ports()
 
     def remote_options(self, uuid: str) -> list:
@@ -1976,21 +2176,15 @@ class Dashboard(QObject):
         return self._apply_name(port, port.name)
 
     def _refresh_name(self, key: str) -> None:
-        """Re-name an existing port after its relabel changed. Displays take a
-        source's name when it is routed, so each routed display drops and re-adds
-        the source (the same path a route toggle takes, backfill included) and its
-        legend follows; data, routes and tags are keyed and never move."""
+        """Re-name an existing port after its relabel changed, and on every display
+        that shows it."""
         port = self._sources.get(key)
         if port is None:
             return
         self._apply_name(port, port.given or port.name)
-        for skey in list(self._routes.get(key, ())):
-            sink = self._sinks.get(skey)
-            if sink is None or sink.kind != "display" or sink.panel is None:
-                continue
-            sink.panel.remove_source(key)
-            if self._apply_route(key, skey) is not False and self._on_display is not None:
-                self._on_display(key, sink.panel)       # backfill history (#8)
+        if key in self._shown_labels:
+            self._shown_labels[key] = port.label
+        self._rename_on_displays(key)
 
     def set_display_names(self, names) -> None:
         """Install a project's channel relabels (key -> name), replacing the set in
@@ -2227,19 +2421,20 @@ class Dashboard(QObject):
             # output) source is never stored, so it cannot feed one (§18.4)
             if sp.kind == "procedure" and getattr(src, "proc_id", ""):
                 continue
-            out.append((sp.key, sp.name))
+            out.append((sp.key, sp.label))
         return out
 
     def routed(self, source_key: str) -> set:
         return set(self._routes.get(source_key, set()))
 
     def sources_into(self, sink_key: str) -> list:
-        """Names of the sources routed into a sink — used by the Sinks dock."""
+        """Names of the sources routed into a sink — used by the Sinks dock. A
+        source whose device shares its name carries the device (short_label)."""
         out = []
         for skey, targets in self._routes.items():
             if sink_key in targets:
                 sp = self._sources.get(skey)
-                out.append(sp.name if sp else skey)
+                out.append(sp.short_label if sp else skey)
         return out
 
     def source_bound_to(self, sink_key: str):
