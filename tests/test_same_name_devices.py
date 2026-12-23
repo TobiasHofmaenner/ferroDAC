@@ -396,6 +396,25 @@ def test_nothing_changes_without_a_clash(bench):
 
 
 @pytest.mark.ui
+def test_ports_never_depend_on_what_names_them(bench):
+    """What tells a device apart is text: a descriptor without the optional fields, or
+    a journal that cannot be read, costs no device its ports."""
+    import types
+    db, manager, _add = bench
+    bare = types.SimpleNamespace(uuid="psu", instance_id="psu", name="PSU", sinks=[],
+                                 sources=[Source("v", "V", "V")])
+    manager.active_descriptors = lambda: [bare]
+    db.refresh_ports()
+    assert db.source_names() == {"psu/v": "V · PSU"}
+
+    def unreadable(_desc):
+        raise ValueError("bad journal")
+    db._asset_tag = unreadable
+    db.refresh_ports()
+    assert db.source_port("psu/v").online
+
+
+@pytest.mark.ui
 def test_a_label_does_not_change_when_a_device_goes_away_or_is_hidden(bench):
     """Clashes count every known device: offline, curated out, hidden, or only recorded."""
     db, manager, add = bench

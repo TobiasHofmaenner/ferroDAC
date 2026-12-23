@@ -49,13 +49,16 @@ class DeviceFacts:
 def local_facts(desc, *, bench: str, asset_tag: str = "",
                 order: int | None = None) -> DeviceFacts:
     """A device of this computer, from its descriptor. ``asset_tag`` is the journal's
-    (devicemeta), which the descriptor does not carry."""
+    (devicemeta), which the descriptor does not carry. A field a duck-typed descriptor
+    lacks is unknown, no error."""
+    def text(field: str) -> str:
+        return str(getattr(desc, field, None) or "").strip()
     params = getattr(getattr(desc, "interface", None), "params", None) or {}
-    iid, hw = desc.instance_id or "", desc.hardware_id or ""
+    iid, driver, hw = text("instance_id"), text("driver"), text("hardware_id")
     return DeviceFacts(
-        desc.uuid or iid, (desc.name or "").strip(), desc.driver or "", bench,
+        text("uuid") or iid, text("name"), driver, bench,
         _port_in(iid) or str(params.get("port") or ""),
-        _instrument_serial(desc.driver, iid, hw), (asset_tag or "").strip(), hw,
+        _instrument_serial(driver, iid, hw), (asset_tag or "").strip(), hw,
         device_key(desc), order)
 
 
@@ -98,7 +101,7 @@ def _port_in(instance_id: str) -> str:
     return tail if _PORT.match(tail) else ""
 
 
-def _instrument_serial(driver, instance_id: str, hardware_id: str) -> str:
+def _instrument_serial(driver: str, instance_id: str, hardware_id: str) -> str:
     """The instrument's own serial, from the id its driver says carries it
     (``BaseDevice.instrument_serial``); "" for every other driver, whose hardware id
     is a USB adapter's serial, and when the driver fell back to the port."""

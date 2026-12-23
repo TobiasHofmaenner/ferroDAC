@@ -49,6 +49,7 @@ from qtpy.QtWidgets import (QApplication, QDockWidget, QFrame, QLabel, QMainWind
 
 from ..core import devicenames, panelorder, units
 from ..core.device import Sink, SinkKind
+from ..core.errors import report
 from ..core.markers import MarkerModel, SessionClock
 from ..core.reading import Reading, status_text
 from ..core.sinkvalue import SinkValueError, coerce_sink_value, is_control_value
@@ -1923,7 +1924,6 @@ class Dashboard(QObject):
                         smin=(p.minimum if p and p.minimum is not None else 0.0),
                         smax=(p.maximum if p and p.maximum is not None else 1.0),
                     )
-                self._note_local_facts(d, order)
             except Exception:                 # noqa: BLE001 — isolate the bad device
                 iid = getattr(d, "instance_id", "?")
                 failed.add(iid)
@@ -1933,6 +1933,10 @@ class Dashboard(QObject):
                 continue
             new_src.update(src)
             new_snk.update(snk)
+            try:
+                self._note_local_facts(d, order)
+            except Exception:                 # noqa: BLE001 — logged; it only names it
+                report(log, "device facts", key=did)
         self._port_build_failed = failed
 
         # SOURCES: a device source that's gone but still routed survives as an

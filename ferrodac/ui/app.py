@@ -4110,7 +4110,7 @@ class MainWindow(QMainWindow):
         """The asset tag this computer's journal holds for a device."""
         from ..core.devicemeta import device_key
         return self._device_meta().get(device_key(desc)).get("asset_tag") or \
-            desc.asset_tag or ""
+            getattr(desc, "asset_tag", None) or ""
 
     def _on_device_meta_saved(self) -> None:
         """A device's journal entry changed: record it with the data, and use a new
