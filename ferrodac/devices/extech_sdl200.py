@@ -67,7 +67,8 @@ BAUD = 9600
 MESSAGE_LEN = 16
 STX, CR = 0x02, 0x0D
 VERSION = ord("4")
-CHANNELS = (1, 2, 3, 4)
+CHANNELS = (1, 2, 3, 4)          # NOT SEEN that digit n is input Tn: TM-947SD p. 21 (the
+#                                  one sensor of the recordings came as 1)
 UNIT_C, UNIT_F = "°C", "°F"
 UNITS = {b"01": UNIT_C,
          b"02": UNIT_F}          # NOT SEEN: Extech protocol sheet p. 3, TM-947SD p. 21

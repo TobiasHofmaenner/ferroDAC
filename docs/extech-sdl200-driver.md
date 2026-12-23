@@ -52,7 +52,7 @@ They are for the **meter only**; the error of the probe comes on top.
 | 9600 baud, 8 data bits, no parity, 1 stop bit, no handshake | measured |
 | The meter sends by itself, without being asked | measured |
 | One message per channel, in the order 1, 2, 3, 4; every channel once in 0.94 s (0.91–0.96 s); 0.16–0.40 s from one message to the next | measured |
-| A channel without a sensor is sent too | measured (thermocouple mode) |
+| A channel without a sensor is sent too | measured (which sensor type the meter was set to was not noted) |
 | One or two stray bytes come first when the port is opened, and the first message can be cut | measured |
 | The cable has no line towards the meter | sister (drawing of the cable) |
 | The cable needs DTR on | inferred from that drawing; the driver leaves it on and nobody has tried without |
@@ -63,8 +63,8 @@ A message is 16 bytes, without a line feed and without a checksum:
 |---|---|---|
 | 0 | `02` (hex) | measured |
 | 1 | `'4'`: format version 2 | measured |
-| 2 | channel, `'1'`–`'4'` = T1–T4 | measured; that the digit 1 is input T1 too. For 2, 3 and 4 the assignment is from the sister manual: no sensor was plugged in there |
-| 3–4 | unit: `01` °C, `02` °F | `01` measured, `02` Extech and sister |
+| 2 | channel, `'1'`–`'4'` = T1–T4 | the digits measured, their assignment to the inputs T1–T4 sister. Extech's sheet names display positions instead, which do not quite fit this meter's display |
+| 3–4 | unit: `01` °C, `02` °F | `01` measured (it read 17–23 at room temperature), `02` Extech and sister |
 | 5 | sign: `'0'` +, `'1'` − | `'0'` measured, `'1'` Extech and sister |
 | 6 | number of decimals | `'1'` measured, `'0'` Extech and sister. They also allow 2 and 3; the SDL200 has 0.1° or 1° steps only (manual), so those are dropped |
 | 7–14 | eight digits with leading zeros | measured |
@@ -133,13 +133,15 @@ held 0.7 s longer per 30 s than before.
 
 ## Tested, and not tested
 
-**On a real SDL200** (2026-12-23, Linux, an FTDI FT232R cable, one thermocouple on T1, °C):
-the driver found the meter in about 1 s, connected, and read T1 at 23.2–23.3 °C with "No
-sensor" on T2–T4, as a plain recording just before and after did. With the port set to
-115200 baud from outside, it lost two polls and recovered by itself. It also reads every
-recording made that day (about 3000 rounds, two of them with disturbances) without one
-value on a wrong channel or a step of more than 0.1 °C. The meter sent for 45 minutes
-without a break; how its `PoFF` was set was not noted.
+**On a real SDL200** (2026-12-23, Linux, an FTDI FT232R cable, one sensor at room
+temperature): the driver found the meter in about 1 s, connected, and read T1 at
+23.2–23.3 °C with "No sensor" on T2–T4, as a plain recording just before and after did.
+With the port set to 115200 baud from outside, it lost two polls and recovered by itself.
+It also reads the five recordings made that day (about 3000 rounds in all; two recordings
+contain disturbances) without a value on a wrong channel or a step of more than 0.1 °C.
+The meter sent for 45 minutes without a break; how its `PoFF` was set was not noted.
+**Nobody has compared the readings with the meter's display yet**, nor checked that the
+sensor was in T1.
 
 **Only against a simulated meter** built from this note: °F, temperatures below zero and
 from 1000 °C up, "Underrange", sensors on T2–T4, sensors coming and going, a meter
