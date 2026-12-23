@@ -331,6 +331,58 @@ the same key whether a device is local or remote.
   local-absent, remote-absent, and vanished-mid-session — and makes
   save/restore and shared dashboards the *same* code path.
 
+**A port name is no identity (decided 2026-12-23, 1.4.6).** Opening a session or
+layout used to *adopt* a uuid whose fingerprint this machine had never onboarded, so
+an instrument carried to another bench kept its uuid. Where the driver has no serial
+number to go by, the hardware id is only the port (`TPG256A:COM3`), and that matches
+whatever instrument answers on this machine's COM3: opening bench A's layout gave
+bench B's different instrument A's uuid, and both recorded under the same keys on the
+hub. The rule now (`DeviceManager.request_devices`):
+
+- An entry whose hardware id names only a port, and whose uuid this machine's registry
+  does not know, is **left off**: not adopted, not aliased, not waited for, its options
+  and saved outputs not applied. The layout's routes and charts keep its keys and show
+  the colleague's data from the hub. The user adds the local device, which gets this
+  machine's own uuid. The open's status line names each such device and says why; the
+  log line also has the uuid.
+- **The driver says which ids those are.** `BaseDevice.port_identity` is what it knows
+  of a device from the probe; `port_only_id(hardware_id)` reads an id in a saved
+  session when no such device is here. A doubtful id counts as a port: one click on Add
+  against two instruments' data under one key.
+
+| Driver | Hardware id | Only a port when |
+|---|---|---|
+| `tpg256a`, `qms200`, `modbus_temp`, `inficon_bpg400` | USB adapter's serial number (`:if<n>` for its further ports), else the port | the adapter has no serial number |
+| `keithley6221` | the instrument's (`*IDN?`), else the adapter's serial number, else the port | neither has one |
+| `lsa31`, `lsc` | the instrument's serial number, else the port | it reports none |
+| `edwards_next` | the pump's or its controller's serial number, else the instance id (serial port or USB path) | neither has one |
+| `camera` | the path Qt opens it by | always, except a Windows path that holds the camera's own serial number |
+| `python_device` | an id minted with the device | never |
+| `shelly_cloud`, the simulated devices | a constant | never (see below) |
+
+  Two traps on Windows: a USB device without a serial number is named after its place on
+  the bus (`6&2afb51a5&0&2`), and pyserial reports that, or for an FTDI adapter its first
+  field, as the serial number (`usb_serial_is_own`). And the port-scoped form
+  `<hardware id>#<instance id>`, which the manager gives the second of two devices that
+  share a hardware id (AVD-12), counts as a port: only the port tells the two apart.
+- **The machine that saved the session** knows the uuid from its registry, so its own
+  sessions and layouts open as before. What an older version adopted, or noted as an
+  alias, stays in force and is not rewritten.
+- **The registry file was lost or reset there.** Its own session is then treated like a
+  foreign one: the port-only devices are left off and named at the start, and one the
+  user adds records under a new uuid, its earlier data staying under the old one. It is
+  not taken back silently, because nothing on disk tells this case from a second machine
+  the data folder (`Documents/ferroDAC`, with its sessions and store) was copied to or is
+  synced with, whose COM3 is another instrument. Restoring `registry.json` from a backup
+  brings the uuids back. Devices with a serial number are adopted again as ever.
+- **Mixed versions:** a bench on 1.4.5 or older still adopts. Updating it does not undo
+  that (records stay as they are): the two instruments share the uuid until the
+  bench that took it over has the record removed from its `registry.json` by hand.
+- **Not covered:** ids that are no port and still do not tell which instrument it is. A
+  constant (`shelly-cloud-account`; the simulated devices, on purpose alike everywhere),
+  an adapter with a factory serial number many share (`0001`), and an LSA3.1 whose
+  EEPROM is blank (`UNSET`) are adopted as before.
+
 ---
 
 ## 7. The two planes: Live & Record

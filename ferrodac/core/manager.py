@@ -1011,7 +1011,7 @@ class DeviceManager(QObject):
             uuid = e.get("uuid")
             if not uuid:
                 continue
-            fp = Fingerprint(e["driver"], e["hardware_id"])
+            fp = Fingerprint(e["driver"], e["hardware_id"] or "")
             if self._registry.resolve(uuid) is None and self._names_only_a_port(fp):
                 left_off.append((_left_off_name(fp, e), self._leave_off(uuid, fp, e)))
                 continue
@@ -1037,7 +1037,7 @@ class DeviceManager(QObject):
         hardware id (port_only_id), or the general rule for a driver this machine
         lacks."""
         dev = self._device_with(fp)
-        if dev is not None and dev.fingerprint == fp:
+        if getattr(dev, "fingerprint", None) == fp:
             return bool(getattr(dev, "port_identity", False))
         cls = self._driver_types.get(fp.driver) if dev is None else type(dev)
         return bool(getattr(cls, "port_only_id", names_only_a_port)(fp.hardware_id))
@@ -1051,7 +1051,8 @@ class DeviceManager(QObject):
         log.warning("%s is not switched on for the opened session: its hardware id %s "
                     "names only a port, and this computer does not know its device id "
                     "%s%s", entry.get("friendly") or fp.driver, fp.hardware_id, uuid,
-                    f" (the device there runs under {dev.uuid})" if running else "")
+                    f" (the device there runs under {getattr(dev, 'uuid', None)})"
+                    if running else "")
         return running
 
     def _try_resolve(self) -> None:
