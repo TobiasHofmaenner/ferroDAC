@@ -439,6 +439,15 @@ def test_a_twelve_channel_logger_is_not_taken_for_the_meter(env, first, round_s)
     assert set(verdict.channels) - {1, 2, 3, 4}
 
 
+def test_a_twelve_channel_logger_read_late_is_not_the_meter_either(env):
+    """A computer that stalls hands over a whole round, and the next, in one read: the
+    first four channels are complete and begin again, but not without a fifth."""
+    env.lines[PORT] = lambda start: playback(
+        [(0.05, raw()[:2] + b"123456789ABC"[k % 12:k % 12 + 1] + raw()[3:])
+         for k in range(24)], start)
+    assert listen(PORT).kind == "unsure"
+
+
 def test_a_twelve_channel_logger_is_logged_with_its_channels(env, caplog):
     env.lines[PORT] = lambda start: playback(
         [(k / 12, raw()[:2] + b"123456789ABC"[k % 12:k % 12 + 1] + raw()[3:])
