@@ -2973,6 +2973,9 @@ class _Readout(QFrame):
 
     def set_name(self, source) -> None:
         self._name.setText(getattr(source, 'label', source.name))
+        # a longer name (another device of the same name came up) takes a second line
+        # rather than pushing the panels beside it away
+        self._name.setWordWrap(bool(getattr(source, "tail", "")))
 
     def set_color(self, color: str) -> None:
         """The channel's colour: its name and the LCD digits."""
@@ -4508,21 +4511,45 @@ class _VerticalAxis(pg.AxisItem):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.setHeight(self.HEIGHT)
+        self._all_texts = False           # draw every tick's text (fit)
 
-    def fit(self, names: list, tails: list) -> list:
+    def fit(self, names: list, tails: list, most: float) -> list:
         """The tick texts for ``names``: 18 characters each, as the strip has room for.
         A name with a tail (what tells its device from a same-named one, else "") is
-        cut before that tail, and the strip grows for it."""
+        cut before that tail, and the strip grows for it, up to ``most`` px: to
+        MAX_HEIGHT, or to a long tail with some of the channel's name beside it."""
         fm = QFontMetricsF(self.font())
-        out = [fit_name(fm, n, self.MAX_HEIGHT - 6, (t,)) if t
+
+        def room(tail):
+            wanted = max(self.MAX_HEIGHT, fm.horizontalAdvance(tail) + 46)
+            return int(min(most, wanted)) - 6
+        out = [fit_name(fm, n, room(t), (t,)) if t
                else n if len(n) <= 18 else n[:17] + "…"
                for n, t in zip(names, tails, strict=True)]
         need = max((fm.horizontalAdvance(n) + 6
                     for n, t in zip(out, tails, strict=True) if t), default=0)
+        self._all_texts = any(tails)
         height = max(self.HEIGHT, math.ceil(need))
         if self.fixedHeight != height:
             self.setHeight(height)
         return out
+
+    def generateDrawSpecs(self, p):  # noqa: N802 — pyqtgraph override
+        """pyqtgraph leaves out a text wider than its place, measured lying flat; ours
+        stand upright. While names tell same-named devices apart none may be missing:
+        have it place each tick's index instead, then put the names back."""
+        levels = self._tickLevels
+        if not self._all_texts or not levels:
+            return super().generateDrawSpecs(p)
+        self._tickLevels = [[(x, str(i)) for i, (x, _name) in enumerate(levels[0])]]
+        try:
+            specs = super().generateDrawSpecs(p)
+        finally:
+            self._tickLevels = levels
+        if specs is None:
+            return None
+        axis, ticks, texts = specs
+        return axis, ticks, [(r, flags, levels[0][int(i)][1]) for r, flags, i in texts]
 
     def drawPicture(self, p, axisSpec, tickSpecs, textSpecs):
         p.setRenderHint(p.RenderHint.Antialiasing, False)
@@ -4746,7 +4773,8 @@ class _BarsView(QWidget):
         else:
             self._err.setData(x=np.array([]), y=np.array([]))
         axis = self.plot.getAxis("bottom")
-        short = axis.fit(labels, tails or [""] * n)
+        short = axis.fit(labels, tails or [""] * n,
+                         max(axis.HEIGHT, 0.45 * self.plot.height()))
         axis.setTicks([list(zip(x.tolist(), short))])
         self._set_flags(x.tolist(), flags or ())
         if ylabel:

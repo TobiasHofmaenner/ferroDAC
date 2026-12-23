@@ -286,9 +286,49 @@ def test_every_flat_label_carries_what_tells_them_apart(bench):
     assert [lab.text for _s, lab in chart._legend.items] == want
     assert [db.panel(pids["numeric"])._readouts[k]._name.text() for k in keys] == want
     ticks = db.panel(pids["bars"])._view.plot.getAxis("bottom")._tickLevels[0]
-    assert [t.endswith((" (COM6)", " (COM7)")) and t.startswith("Pir") for _x, t in ticks
-            ] == [True, True] and len({t for _x, t in ticks}) == 2
+    assert [t[-7:] for _x, t in ticks] == [" (COM6)", " (COM7)"]
+    assert all(t.startswith("Pir") for _x, t in ticks)
     assert sorted(db.sources_into(pids["chart"])) == want      # the Sinks dock's line
+
+
+@pytest.mark.ui
+def test_a_long_end_is_shown_in_narrow_places_too(bench, qapp):
+    """A host name and a Linux port are long: no bar loses its name, a readout and a
+    Sinks card take a second line, and a Sources header gives way before its ⚙."""
+    from qtpy.QtGui import QImage, QPainter
+
+    from ferrodac.ui.docks import SourcesPanel
+    from ferrodac.ui.panels import BarsPanel, NumericPanel
+    db, manager, add = bench
+    a, b = add("/dev/ttyUSB0"), add("/dev/ttyUSB1")
+    sp = SourcesPanel(manager, db)
+    plain = sp._groups[f"device:{a}"].minimumSizeHint().width()
+    _remote(db, "r1", host="Apparatnix")
+    sp.refresh()
+    head = sp._groups[f"device:{a}"]
+    assert head._btn.text() == "TPG 256 A · durga, /dev/ttyUSB0  (2)"
+    assert head.minimumSizeHint().width() <= plain
+    keys = [f"{a}/ch1", f"{b}/ch1", "r1/ch1"]
+    bars, readouts = BarsPanel(), NumericPanel()
+    for panel, size in ((bars, (170, 420)), (readouts, (150, 420))):
+        for key in keys:
+            panel.add_source(key, db.source_port(key))
+        panel.resize(*size)
+        panel.show()
+    qapp.processEvents()
+    bars._redraw()                                              # (as every reading does)
+    qapp.processEvents()
+    axis = bars.plot.getAxis("bottom")
+    img = QImage(10, 10, QImage.Format.Format_ARGB32)
+    p = QPainter(img)
+    texts = [t for _r, _f, t in axis.generateDrawSpecs(p)[2]]
+    p.end()
+    assert [t.rpartition(" (")[2] for t in texts] == [
+        "durga, /dev/ttyUSB0)", "durga, /dev/ttyUSB1)", "Apparatnix)"]
+    assert all(t.startswith("P") for t in texts)
+    assert readouts.minimumSizeHint().width() <= 150
+    for w in (bars, readouts, sp):
+        w.deleteLater()
 
 
 @pytest.mark.ui
@@ -575,15 +615,17 @@ def test_the_timeline_never_cuts_what_tells_them_apart(window, qapp):
         lst.initViewItemOption(opt)
         index = lst.model().index(i, 0)
         lst.itemDelegate().initStyleOption(opt, index)
-        drawn[lst.item(i).data(256)] = opt.text
+        drawn[lst.item(i).data(256)] = opt.text.split("\u2028")
         assert lst.sizeHintForIndex(index).width() <= lst.viewport().width()
-    assert drawn[keys[0]].endswith(" (COM6)") and "…" in drawn[keys[0]]
-    assert drawn[keys[1]].endswith(" (COM7)")
+    for key, tail in zip(keys, ("(COM6)", "(COM7)"), strict=True):
+        name, last = drawn[key]                 # too long to share a line with the port
+        assert name.startswith("Main") and "…" in name and last == tail
+    assert len(drawn[f"{a}/ch2"]) == 1 and drawn[f"{a}/ch2"][0].endswith(" (COM6)")
     assert lst.item(0).toolTip()                                # the whole name on hover
     tl._add_track(keys[0])
     axis = tl._charts[keys[0]].getPlotItem().getAxis("left").labelText
     device, channel = axis.split("<br>")
-    assert device.endswith("(COM6)") and channel.startswith("Main")
+    assert device.endswith("(COM6)") and channel.startswith("M") and "…" in channel
     tl.close()
 
 

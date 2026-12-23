@@ -78,11 +78,17 @@ def _over_time(plot, scene_pos) -> bool:
     return r.left() <= scene_pos.x() <= r.right()
 
 
+def _tail_of(name: str, tails) -> str:
+    """The end of ``name`` that tells its device from another of the same name."""
+    return max((t for t in tails if name.endswith(t)), key=len, default="")
+
+
 class _NameDelegate(QtWidgets.QStyledItemDelegate):
     """Draws the channel list's names. One that ends in what tells its device from
     another of the same name ("… (COM6)") is shortened to the list's width before that
-    end: cut off at the list's edge, the two devices' rows would read alike. Any other
-    name is drawn as it always was."""
+    end: cut off at the list's edge, the two devices' rows would read alike. When the
+    channel's own name does not fit beside it, it goes on a second line. Any other name
+    is drawn as it always was."""
 
     def __init__(self, view, tails: Callable[[], "set[str]"]):
         super().__init__(view)
@@ -91,15 +97,21 @@ class _NameDelegate(QtWidgets.QStyledItemDelegate):
 
     def initStyleOption(self, option, index):  # noqa: N802 — Qt override
         super().initStyleOption(option, index)
-        tails = self._tails()
-        if not any(option.text.endswith(t) for t in tails):
+        name, tail = option.text, _tail_of(option.text, self._tails())
+        if not tail:
             return
         fm = option.fontMetrics
         beside = (self._view.style().sizeFromContents(      # check box and padding
             QtWidgets.QStyle.ContentsType.CT_ItemViewItem, option, QtCore.QSize(),
-            self._view).width() - fm.horizontalAdvance(option.text))
-        option.text = _fit_name(fm, option.text,
-                                max(1, self._view.viewport().width() - beside), tails)
+            self._view).width() - fm.horizontalAdvance(name))
+        room = max(1, self._view.viewport().width() - beside)
+        channel = name.removesuffix(tail).partition(" · ")[0]
+        if fm.horizontalAdvance(channel + tail) <= room:
+            option.text = _fit_name(fm, name, room, (tail,))
+        else:
+            option.text = "\u2028".join((              # Qt's line separator
+                _fit_name(fm, name.removesuffix(tail), room),
+                _fit_name(fm, tail.strip(), room)))
 
 
 class CpuBars(QtWidgets.QWidget):
@@ -413,6 +425,7 @@ class Ribbon(pg.PlotWidget):
     ROW_PX = 22                    # a row's least height in px: rows never squeeze
     _ROW_AIR = 4                   # px a row is taller than a name (larger fonts)
     _GUTTER_MIN, _GUTTER_MAX = 90, 200       # the name column's width bounds (px)
+    _GUTTER_TAIL = 100                       # … and what " (COM6)" ends may add to it
     _WHEEL_ROWS = 3                # rows scrolled per wheel notch over the names
 
     windowPreview = QtCore.Signal(float, float)         # live, during a drag (cheap)
@@ -676,7 +689,9 @@ class Ribbon(pg.PlotWidget):
         texts = [r[0] for r in self._labels + self._video_labels]
         texts += [str(v) for v in self._names.values()]
         widest = max((fm.horizontalAdvance(t) for t in texts), default=0)
-        width = int(min(self._GUTTER_MAX,
+        # room for what tells same-named devices apart, beside the channel's name
+        tail = max((fm.horizontalAdvance(t) for t in self._gutter.tails), default=0)
+        width = int(min(self._GUTTER_MAX + min(tail, self._GUTTER_TAIL),
                         max(self._GUTTER_MIN, widest + 2 * _RowGutter._PAD + 2)))
         if self._gutter.fixedWidth != width:
             self._gutter.setWidth(width)
@@ -1295,17 +1310,12 @@ class TimelineWindow(QtWidgets.QMainWindow):
             if getattr(p, "_curve", None) is not None:   # a trace's axis is m/z
                 p.setLabel("left", self._axis_name(key))
 
-    def _tail(self, key) -> str:
-        """The end of its name that tells its device from another of the same name."""
-        name = self._name(key)
-        return max((t for t in self._tails if name.endswith(t)), key=len, default="")
-
     def _named_item(self, key, it=None):
         """The channel's list row (``it``, else a new one) with its present name; one
         the list may have to shorten (_NameDelegate) shows it in full as a tooltip."""
         it = it if it is not None else QtWidgets.QListWidgetItem()
         it.setText(self._name(key))
-        it.setToolTip(self._name(key) if self._tail(key) else "")
+        it.setToolTip(self._name(key) if _tail_of(self._name(key), self._tails) else "")
         return it
 
     def _axis_name(self, key) -> str:
@@ -1313,7 +1323,8 @@ class TimelineWindow(QtWidgets.QMainWindow):
         at both ends, so a name that tells same-named devices apart goes on two lines,
         the device over the channel, each fitted to the smallest preview (the channel
         leaves room for the axis' own scale, " (x0.001)")."""
-        name, tail = self._name(key), self._tail(key)
+        name = self._name(key)
+        tail = _tail_of(name, self._tails)
         if not tail:
             return name
         channel, _, device = name.removesuffix(tail).partition(" · ")

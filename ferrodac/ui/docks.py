@@ -44,6 +44,7 @@ from qtpy.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QToolButton,
@@ -1520,6 +1521,10 @@ class CollapsibleGroup(QWidget):
             f" border:none; padding:{pad}; text-align:left; }}"
             f"QToolButton:hover {{ color:{hover}; }}")
         self._btn.clicked.connect(self._toggle)
+        if tip:      # a title made longer by what tells same-named devices apart: in a
+            #          narrow dock its middle is cut (by Qt) instead of the ⚙ beside it
+            self._btn.setMinimumWidth(80)
+            self._btn.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         head = QHBoxLayout()                     # title + optional right-aligned tools
         head.setContentsMargins(0, 0, 0, 0)
         head.addWidget(self._btn)
@@ -1911,8 +1916,12 @@ class SinkCard(QFrame):
         name = QLabel(port.label)                 # a device's sink names its device
         name.setStyleSheet("font-weight:700;")
         top.addWidget(swatch)
-        top.addWidget(name)
-        top.addStretch(1)
+        if port.kind == "device":                 # … on two lines where it must
+            name.setWordWrap(True)
+            top.addWidget(name, 1)
+        else:
+            top.addWidget(name)
+            top.addStretch(1)
         if on_cv is not None:
             det = QToolButton()
             det.setText("◎ Detections…")
