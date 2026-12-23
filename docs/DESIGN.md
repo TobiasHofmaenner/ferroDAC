@@ -299,9 +299,10 @@ rules follow (the lost bytes and the wrong port speed were both recorded on a re
   driver opens it again. Another program had set the port's speed, and nothing but a new
   open would have ended it. Silence keeps the port open (the instrument may be off).
 - Discovery listens, bounded, and offers the instrument only on evidence that sets it
-  apart: for the SDL200 all four channels, because one maker uses the same format for many
-  meters. A stream in the right format that falls short is logged and tried again, not
-  offered under a wrong name.
+  apart: for the SDL200 all four channels and then the round beginning again, because
+  one maker uses the same format for many meters, a twelve-channel one among them. A stream in
+  the right format from fewer or more channels is logged and tried again, not offered
+  under a wrong name.
 
 Details: [extech-sdl200-driver.md](extech-sdl200-driver.md).
 

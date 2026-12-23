@@ -69,6 +69,9 @@ STX, CR = 0x02, 0x0D
 VERSION = ord("4")
 CHANNELS = (1, 2, 3, 4)          # NOT SEEN that digit n is input Tn: TM-947SD p. 21 (the
 #                                  one sensor of the recordings came as 1)
+# The same message for more channels: a Lutron BTM-4208SD sends 1-9, A, B, C (its manual
+# p. 23). One of these says that the instrument is not an SDL200.
+OTHER_CHANNELS = {byte: int(chr(byte), 16) for byte in b"56789ABC"}
 UNIT_C, UNIT_F = "°C", "°F"
 UNITS = {b"01": UNIT_C,
          b"02": UNIT_F}          # NOT SEEN: Extech protocol sheet p. 3, TM-947SD p. 21
@@ -92,14 +95,15 @@ MIN_C, MAX_C = -200.0, 1700.0
 NO_SENSOR, UNDER_RANGE = "no sensor or over range", "below range"     # Message.gap
 
 # --- timing --------------------------------------------------------------------------- #
-ROUND_S = 0.94                   # every channel once (measured: 0.91-0.96 s)
+ROUND_S = 0.94                   # every channel once (measured: 0.88-1.00 s)
 PORT_TIMEOUT_S = 0.05            # one blocking read
 MESSAGE_SPAN_S = 0.1             # 16 bytes take 17 ms, the next message starts 0.16 s
 #                                  or more after this one: bytes further apart than this
 #                                  never belong to one message
 STALE_S = 3.0                    # a value this old is gone (three rounds missed)
-FIRST_BYTES_S = 0.6              # the longest pause between messages is 0.40 s
-PROBE_LISTEN_S = 1.5             # one whole round after a first message that was cut
+FIRST_BYTES_S = 0.6              # the longest pause between messages is 0.43 s
+PROBE_LISTEN_S = 1.8             # a first message that was cut, the pause after it, one
+#                                  whole round and the message that begins the next
 FOREIGN_BYTES = 48               # this much traffic without one message: not this meter
 CONNECT_TIMEOUT_S = 2.0
 PROBE_RETRY_S = 30.0             # listen again on a silent port (a meter switched on later)
@@ -167,6 +171,7 @@ class Assembler:
         self._t0 = 0.0
         self.noise = 0                       # bytes that were not part of a message
         self.heads = 0                       # beginnings of one: 02, '4', channel
+        self.others: set[int] = set()        # the channels above 4 among them
 
     def feed(self, data: bytes, now: float) -> list[Message]:
         """The messages completed by ``data``, which arrived at ``now`` (seconds)."""
@@ -183,8 +188,12 @@ class Assembler:
                 self.noise += byte != 0      # a 00 is a line held low, not somebody's data
                 continue
             self._buf.append(byte)
-            if len(self._buf) == 3 and self._buf[1] == VERSION and byte in b"1234":
-                self.heads += 1
+            if len(self._buf) == 3 and self._buf[1] == VERSION:
+                if byte in OTHER_CHANNELS:
+                    self.others.add(OTHER_CHANNELS[byte])
+                    self.heads += 1
+                elif byte in b"1234":
+                    self.heads += 1
             if byte == CR or len(self._buf) == MESSAGE_LEN:
                 message = decode_message(bytes(self._buf))
                 if message is None:
@@ -321,20 +330,22 @@ class MeterInfo:
 class Verdict:
     kind: str                          # meter | unsure | foreign | silent | unavailable
     info: Optional[MeterInfo] = None
-    channels: tuple = ()               # the channels heard (unsure)
+    channels: tuple = ()               # the channel numbers heard (unsure)
     retry_at: float = field(default=math.inf)
 
 
 def listen(port: str) -> Verdict:
     """Open ``port``, listen for the meter without sending anything, close it. A silent
-    port costs ``FIRST_BYTES_S``, one with other traffic less, the meter one round.
+    port costs ``FIRST_BYTES_S``, one with other traffic less, the meter one round and
+    the message after it.
 
-    ``meter``: temperature messages from all four channels. ``unsure``: messages in this
-    format, but not from all four (another Extech or Lutron thermometer, or a stream
-    someone else disturbs): listened to again later. ``foreign``: other traffic, never
-    listened to again while the port stays plugged in. ``silent``: nothing, retried
-    later (a meter that is off). ``unavailable``: the port would not open, retried
-    later. A port that is busy raises: no verdict (serial_arbiter)."""
+    ``meter``: temperature messages from all four channels and then the round beginning
+    again, so there is no fifth. ``unsure``: messages in this format, but from fewer or
+    more channels (another Extech or Lutron thermometer, or a stream someone else
+    disturbs): listened to again later. ``foreign``: other traffic, never listened to
+    again while the port stays plugged in. ``silent``: nothing, retried later (a meter
+    that is off). ``unavailable``: the port would not open, retried later. A port that is
+    busy raises: no verdict (serial_arbiter)."""
     try:
         ser = _open_serial(port)
     except Exception as exc:  # noqa: BLE001 — a port that will not open is not ours now…
@@ -342,11 +353,15 @@ def listen(port: str) -> Verdict:
             raise                       # …unless somebody holds it: no verdict yet
         return Verdict("unavailable")
     heard: set[int] = set()
+    again = False                       # a message after all four: the round is complete
     try:
         meter = SDL200(ser)
+        others = meter.assembler.others
         start = time.monotonic()
-        while len(heard) < len(CHANNELS):
-            heard |= {m.channel for m in meter.pump()}
+        while not again and not others:
+            for message in meter.pump():
+                again = again or len(heard) == len(CHANNELS)
+                heard.add(message.channel)
             elapsed = time.monotonic() - start
             if elapsed >= (PROBE_LISTEN_S if heard else FIRST_BYTES_S):
                 break
@@ -356,10 +371,10 @@ def listen(port: str) -> Verdict:
         return Verdict("unavailable")
     finally:
         _close(ser)
-    if len(heard) == len(CHANNELS):
+    if again and not others:
         return Verdict("meter", MeterInfo(port))
     if heard or meter.assembler.heads:
-        return Verdict("unsure", channels=tuple(sorted(heard)))
+        return Verdict("unsure", channels=tuple(sorted(heard | others)))
     return Verdict("foreign" if meter.assembler.noise >= MESSAGE_LEN else "silent")
 
 
@@ -464,8 +479,8 @@ class SDL200Device(BaseDevice):
                 if port not in cls._active_ports:
                     cls._cache[port] = verdict
             if verdict.kind == "unsure" and (was is None or was.kind != "unsure"):
-                log.info("extech_sdl200: %s sends this message format, but only for "
-                         "channels %s; an SDL200 sends 1-4. Not offered, tried again "
+                log.info("extech_sdl200: %s sends this message format, for channels %s; "
+                         "an SDL200 sends 1-4, over and over. Not offered, tried again "
                          "every %g s", port, list(verdict.channels), PROBE_RETRY_S)
         with cls._cls_lock:
             infos = [v.info for p, v in cls._cache.items()

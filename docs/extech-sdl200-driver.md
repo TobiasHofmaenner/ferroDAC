@@ -45,13 +45,19 @@ pp. 10–11, at 23 ± 5 °C ambient) are taken as bounds:
 
 They are for the **meter only**; the error of the probe comes on top.
 
+A change of the sensor type counts from the moment it is made, give or take two seconds; what
+was recorded before keeps the accuracy it was recorded with. **Known gap: going back to *Not set*.** The device
+then has no accuracy, but charts and exports go on using that of the type chosen before,
+because the store's change-log records a new accuracy and not yet the end of one. Set the
+type the meter is really set to instead.
+
 ## The link
 
 | Fact | Grade |
 |---|---|
 | 9600 baud, 8 data bits, no parity, 1 stop bit, no handshake | measured |
 | The meter sends by itself, without being asked | measured |
-| One message per channel, in the order 1, 2, 3, 4; every channel once in 0.94 s (0.91–0.96 s); 0.16–0.40 s from one message to the next | measured |
+| One message per channel, in the order 1, 2, 3, 4; every channel once in 0.94 s (0.91–0.96 s), 0.16–0.40 s from one message to the next; up to 1.01 s and 0.43 s in the 45-minute recording, whose times are only good to about 0.05 s | measured |
 | A channel without a sensor is sent too | measured (which sensor type the meter was set to was not noted) |
 | One or two stray bytes come first when the port is opened, and the first message can be cut | measured |
 | The cable has no line towards the meter | sister (drawing of the cable) |
@@ -102,13 +108,16 @@ time of the poll, up to about a second after the meter sent it.
 
 The driver opens a free port (claimed in the shared arbiter), listens, and closes it:
 
-- **meter**: temperatures from all four channels, which takes about one second. Identity is
-  the USB cable's serial number, else the port. The meter sends no serial number, so
-  another SDL200 on the same cable is taken for the same device.
-- **unsure**: this message format, but not from all four channels. Extech and Lutron use it
-  for many meters. Not offered, logged once, listened to again every 30 s.
+- **meter**: temperatures from all four channels, and then the round beginning again without
+  a fifth, which takes 1 to 1.4 s. Identity is the USB cable's serial number, else the
+  port. The meter sends no serial number, so another SDL200 on the same cable is taken for
+  the same device.
+- **unsure**: this message format, but from fewer channels or from more. Extech and Lutron
+  use it for many meters; their twelve-channel recorder BTM-4208SD numbers its channels 1–9,
+  A, B, C (its manual, p. 23), so its first four look exactly like an SDL200. Not offered,
+  logged once with the channels heard, listened to again every 30 s.
 - **foreign**: other traffic. Not listened to again while the port stays plugged in.
-- **silent**: nothing for 0.6 s (the longest pause between messages is 0.40 s). Again after
+- **silent**: nothing for 0.6 s (the longest pause between messages is 0.43 s). Again after
   30 s, so a meter switched on later appears by itself.
 
 Other Lutron-built **four-channel** thermometers with this format (TM-947SD, Omega

@@ -387,13 +387,16 @@ def test_listen_finds_the_meter_within_one_round(env):
     assert env.serials[0].is_open is False
 
 
-def test_listen_finds_the_meter_whenever_it_starts(env):
-    """Opened at any point of the meter's round, also in the middle of a message."""
+@pytest.mark.parametrize("pace", [1.0, 1.1])
+def test_listen_finds_the_meter_whenever_it_starts(env, pace):
+    """Opened at any point of the meter's round, also in the middle of a message, and at
+    the slowest pace recorded (a round of 1.0 s with a pause of 0.43 s)."""
+    env.meter.STEPS = tuple(step * pace for step in FakeMeter.STEPS)
     def late(offset):
         return lambda start: ((t - offset, b) for t, b in env.meter.stream(start)
                               if t - offset >= start)
     for i in range(48):
-        env.lines[PORT] = late(i * 0.94 / 48 + 0.003)
+        env.lines[PORT] = late(i * 0.94 * pace / 48 + 0.003)
         assert listen(PORT).kind == "meter", i
 
 
@@ -406,10 +409,10 @@ def test_listen_finds_the_meter_whenever_it_starts(env):
     ([(i / 2, b"+1.234E-05,0\r\n") for i in range(20)], "foreign", 0.7),
     # an Extech or Lutron gaussmeter and a humidity meter: same format, other unit
     ([(i / 2, raw(1, b"00000052", unit=b"B2")) for i in range(20)], "unsure", 0.7),
-    ([(i / 2, raw(1 + i % 2, unit=(b"01", b"04")[i % 2])) for i in range(20)], "unsure", 1.6),
+    ([(i / 2, raw(1 + i % 2, unit=(b"01", b"04")[i % 2])) for i in range(20)], "unsure", 1.9),
     # a three-channel and a one-channel thermometer of the same make
-    ([(i / 4, raw(1 + i % 3)) for i in range(20)], "unsure", 1.6),
-    ([(i / 2, raw(1)) for i in range(20)], "unsure", 1.6),
+    ([(i / 4, raw(1 + i % 3)) for i in range(20)], "unsure", 1.9),
+    ([(i / 2, raw(1)) for i in range(20)], "unsure", 1.9),
 ])
 def test_listen_mistakes_nothing_else_for_the_meter(env, stream, kind, at_most):
     env.lines[PORT] = lambda start: playback(stream, start)
@@ -418,6 +421,40 @@ def test_listen_mistakes_nothing_else_for_the_meter(env, stream, kind, at_most):
     assert verdict.kind == kind and verdict.info is None
     assert env.clock() - t0 <= at_most                         # others wait for the port
     assert env.serials[0].is_open is False
+
+
+@pytest.mark.parametrize("first", range(12))
+@pytest.mark.parametrize("round_s", [0.94, 2.0, 5.0])
+def test_a_twelve_channel_logger_is_not_taken_for_the_meter(env, first, round_s):
+    """The Lutron BTM-4208SD sends the same message for channels 1-9, A, B, C (its manual,
+    p. 23): the first four alone look like an SDL200. Wherever the listening begins, it
+    must neither be offered as one nor be written off for good, and what it sends is
+    read off its channels."""
+    def message(i):
+        return raw()[:2] + b"123456789ABC"[i:i + 1] + raw()[3:]
+    env.lines[PORT] = lambda start: playback(
+        [(0.05 + k * round_s / 12, message((first + k) % 12)) for k in range(100)], start)
+    verdict = listen(PORT)
+    assert verdict.kind == "unsure" and verdict.info is None
+    assert set(verdict.channels) - {1, 2, 3, 4}
+
+
+def test_a_twelve_channel_logger_is_logged_with_its_channels(env, caplog):
+    env.lines[PORT] = lambda start: playback(
+        [(k / 12, raw()[:2] + b"123456789ABC"[k % 12:k % 12 + 1] + raw()[3:])
+         for k in range(100)], start)
+    with caplog.at_level("INFO", logger="ferrodac.extech_sdl200"):
+        assert SDL200Device.discover() == []
+    (record,) = caplog.records
+    assert "channels [1, 2, 3, 4, 5]" in record.getMessage()
+
+
+def test_four_channels_count_only_once_the_round_begins_again(env):
+    """All four and then silence: whether a fifth would have come, nobody heard. Not
+    offered now, listened to again."""
+    env.lines[PORT] = lambda start: playback(
+        [(0.05 + i / 5, raw(c)) for i, c in enumerate((1, 2, 3, 4))], start)
+    assert listen(PORT) == mod.Verdict("unsure", channels=(1, 2, 3, 4))
 
 
 def test_a_busy_port_is_no_verdict_and_a_missing_one_is_retried(env):
