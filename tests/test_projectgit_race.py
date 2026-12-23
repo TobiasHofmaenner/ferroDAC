@@ -226,6 +226,19 @@ def test_a_refusal_in_words_nobody_knows_is_told_by_the_changed_file(pair, monke
     ("error: unable to write file f", 1, ["f"], False),
     ("error: open(\"f\"): Permission denied", 1, ["f"], False),
     ("error: cannot replace f: Operation not permitted", 1, ["f"], False),
+    # a name this PC cannot create (over 260 characters on Windows): git had written the
+    # other files by then, so those differ from the last commit
+    ("error: unable to create file a/b.svg: File name too long", 1, ["f"], False),
+    ("error: unable to create file a/b.svg: Filename too long\n"
+     "Merge with strategy ort failed.", 2, ["f"], False),
+    ("error: unable to create file a: b.svg: No such file or directory", 1, ["f"], False),
+    ("error: unable to create symlink l: Function not implemented", 1, ["f"], False),
+    ("error: unable to create file f: File exists\n"
+     "error: unable to create file a/b.svg: File name too long", 1, ["f"], False),
+    # … but a record's rename that got there first is a write here
+    ("error: unable to create file f: File exists", 1, ["f"], True),
+    ("error: unable to create file run 3: f: File exists\n"
+     "Merge with strategy ort failed.", 2, ["run 3: f"], True),
     ("fatal: Unable to create '/p/.git/index.lock': File exists.", 128, ["f"], False),
     ("error: Unable to create '/p/.git/index.lock': File exists.", 1, ["f"], False),
     ("fatal: bad object 1234", 128, ["f"], False),
@@ -266,6 +279,30 @@ def test_other_failures_are_not_retried(pair, monkeypatch, tmp_path):
     merges = _hook(ra, monkeypatch)
     res = ra.sync()
     assert not res.ok and not res.raced and not merges, res
+
+
+def test_a_file_this_pc_cannot_create_is_named_and_not_retried(pair, monkeypatch):
+    """A colleague's file whose path is too long for this PC (over 260 characters on
+    Windows). git writes the other files, then fails: those are not "written here", and
+    the report names the file, at the next sync's real merge too. (They were committed
+    at once as if somebody had written them, and what the user read was "Merge with
+    strategy ort failed.") git's answers as recorded; its half merge is written here."""
+    a, ra, b, rb = pair
+    _write(b, "notes.txt", "theirs\n")
+    _write(b, "reports/long.svg", "plot\n")
+    assert rb.sync().ok
+    said = "error: unable to create file reports/long.svg: File name too long\n"
+
+    def fail(n):
+        if n == 1:
+            _write(a, "notes.txt", "theirs\n")
+            return 1, said
+        return 2, said + "Merge with strategy ort failed.\n"
+    merges = _hook(ra, monkeypatch, result=fail)
+    for n in (1, 2):
+        res = ra.sync()
+        assert not res.ok and not res.raced and res.retried == 0 and len(merges) == n, res
+        assert "reports/long.svg: File name too long" in res.message, res
 
 
 def test_a_refusal_with_nothing_written_is_a_failure_not_a_race(pair, monkeypatch):
@@ -327,6 +364,64 @@ def test_a_folder_that_keeps_changing_gives_up_as_raced(pair, monkeypatch):
     assert _read(a, LAYOUT) == "mine 4\n" and not ra.in_conflict()
     monkeypatch.undo()
     assert ra.sync().ok and rb.sync().ok and _read(b, LAYOUT) == "mine 4\n"
+
+
+def _origin_moves_at_the_first_push(ra, rb, b, monkeypatch, rel, text, at_fetch=None):
+    """A's first push is rejected for real: B pushes ``rel`` just before it.
+    ``at_fetch(n)`` runs right after A's n-th fetch."""
+    real, seen = ra._remote_op, {"push": 0, "fetch": 0}
+
+    def op(*args, **kw):
+        seen[args[0]] += 1
+        if args[0] == "push" and seen["push"] == 1:
+            _write(b, rel, text)
+            assert rb.sync().ok
+        r = real(*args, **kw)
+        if args[0] == "fetch" and at_fetch is not None:
+            at_fetch(seen["fetch"])
+        return r
+    monkeypatch.setattr(ra, "_remote_op", op)
+
+
+@pytest.mark.parametrize("when", ["during the second fetch", "as the second merge starts"])
+def test_a_write_at_the_second_merge_is_still_a_race(pair, monkeypatch, when):
+    """The first merge needs all three retries, the push is rejected (a colleague was
+    faster) and one more file is written before the second merge: outrun, the caller
+    tries again in seconds. (It was a failure with five minutes of back-off, "Not
+    synced:  is still being written here." or git's own words.)"""
+    a, ra, b, rb = pair
+    _write(b, LAYOUT, "theirs\n")
+    assert rb.sync().ok
+    fetch = when == "during the second fetch"
+    _hook(ra, monkeypatch, before=lambda n: (n <= 3 or n == 5 and not fetch)
+          and _write(a, LAYOUT, f"mine {n}\n"))
+    _origin_moves_at_the_first_push(
+        ra, rb, b, monkeypatch, LAYOUT, "theirs again\n",
+        at_fetch=lambda n: n == 2 and fetch and _write(a, LAYOUT, "mine, once more\n"))
+    res = ra.sync()
+    assert not res.ok and res.raced and res.retried == 3, res
+    assert res.message == f"Not synced: {LAYOUT} is still being written here."
+    monkeypatch.undo()
+    assert ra.sync().ok and rb.sync().ok
+    assert _read(b, LAYOUT) == ("mine, once more\n" if fetch else "mine 5\n")
+
+
+def test_a_failed_sync_says_what_it_had_merged(pair, monkeypatch):
+    """The colleague's files are in the folder whether or not the push went through,
+    and whatever stopped the sync after the merge."""
+    a, ra, b, rb = pair
+    _write(b, "from_b.txt", "b\n")
+    assert rb.sync().ok
+    _write(a, "other.txt", "changed here\n")
+    real = ra._remote_op
+
+    def no_push(*args, **kw):
+        if args[0] == "push":
+            raise subprocess.TimeoutExpired("git", 120)
+        return real(*args, **kw)
+    monkeypatch.setattr(ra, "_remote_op", no_push)
+    res = ra.sync()
+    assert not res.ok and res.pulled == ["from_b.txt"], res
 
 
 # -- no half-written file ------------------------------------------------------------
@@ -461,6 +556,41 @@ def test_a_file_that_never_rests_is_committed_as_it_is(pair, monkeypatch):
     assert ra.commit("log") and 1 < len(adds) < 8 and ra.last_error is None
 
 
+def test_a_large_file_still_being_written_is_staged_once(pair, monkeypatch):
+    """A CSV export writes hundreds of megabytes into reports/ while the sync commits:
+    each further try to stage it stored all of it once more (five copies in .git) and
+    the commit held a part of it anyway. A layout written at the same moment is still
+    staged again, without the export."""
+    from ferrodac.core import projectgit
+    monkeypatch.setattr(projectgit, "RESTAGE_MAX", 1000)
+    a, ra, _b, _rb = pair
+    csv = "reports/run [1]/data: a.csv" if os.name != "nt" else "reports/run [1]/data.csv"
+    _write(a, csv, "1,2\n" * 1000)
+
+    def grow(n):
+        with open(a / csv, "a", encoding="utf-8") as fh:
+            fh.write(f"{n},{n}\n" * 1000)
+    adds = _on_add(ra, monkeypatch, grow)
+    assert ra.commit("export") and len(adds) == 1
+    monkeypatch.undo()
+    first = _out(a, "show", f"HEAD:{csv}")
+    copies = []
+
+    def grow_and_write(n):
+        grow(n)
+        if n < 3:
+            _write(a, LAYOUT, f"layout {n}\n")
+        copies.append(_out(a, "rev-parse", f":{csv}"))
+    monkeypatch.setattr(projectgit, "RESTAGE_MAX", 1000)
+    adds = _on_add(ra, monkeypatch, grow_and_write)
+    assert ra.commit("more") and len(adds) == 3
+    assert _out(a, "show", f"HEAD:{LAYOUT}") == "layout 2\n"
+    assert len(set(copies)) == 1 and len(_out(a, "show", f"HEAD:{csv}")) > len(first)
+    monkeypatch.undo()                                   # the export has ended
+    assert ra.commit("the rest") and not ra.is_dirty()
+    assert _out(a, "show", f"HEAD:{csv}") == _read(a, csv)
+
+
 # -- a file written during the merge itself ------------------------------------------
 def test_a_record_written_while_a_conflict_is_resolved_is_kept(pair, monkeypatch):
     """The merge conflicts on a record's layout (keep ours); the next record rewrites
@@ -506,6 +636,170 @@ def test_a_file_with_conflict_markers_is_never_taken_for_an_edit(pair, monkeypat
         b"something else\n" if blob.startswith("AUTO_MERGE") else real(blob)))
     assert ra.sync().ok
     assert _read(a, LAYOUT) == "mine\n" and _out(a, "show", f"HEAD:{LAYOUT}") == "mine\n"
+
+
+# -- a write next to a real conflict: the merge is undone, the write stays ---------------
+# what the file is: (in the last common commit, ours, theirs, written after the merge)
+BESIDE = {
+    "theirs changed it": ("base\n", "base\n", "theirs\n", "late\n"),
+    "both changed it": ("base\n", "mine\n", "theirs\n", "late\n"),
+    "theirs added it": (None, None, "theirs\n", "late\n"),
+    "both added it": (None, "mine\n", "theirs\n", "late\n"),
+    "theirs deleted it": ("base\n", "base\n", None, "late\n"),
+    "we changed it, theirs deleted it": ("base\n", "mine\n", None, "late\n"),
+    "theirs changed it, gone now": ("base\n", "base\n", "theirs\n", None),
+    "both changed it, gone now": ("base\n", "mine\n", "theirs\n", None),
+    "nobody changed it": ("base\n", "base\n", "base\n", "late\n"),
+}
+
+
+def _put(folder, rel, text):
+    if text is not None:
+        _write(folder, rel, text)
+    elif (folder / rel).exists():
+        (folder / rel).unlink()
+
+
+def _get(folder, rel):
+    return _read(folder, rel) if (folder / rel).exists() else None
+
+
+def _conflict_beside(pair, rel, base, ours, theirs):
+    """Both sides edit notes.txt (a real conflict) and have ``rel`` as given."""
+    a, ra, b, rb = pair
+    _put(a, rel, base)
+    assert ra.sync().ok and rb.sync().ok
+    _put(b, rel, theirs)
+    _write(b, "notes.txt", "theirs\n")
+    assert rb.sync().ok
+    _put(a, rel, ours)
+    _write(a, "notes.txt", "mine\n")
+
+
+@pytest.mark.parametrize("how", ["sync", "pull"])
+@pytest.mark.parametrize("what", list(BESIDE))
+def test_a_write_next_to_a_conflict_leaves_no_merge_behind(pair, monkeypatch, what, how):
+    """A record between the merge and its undo: git refused the undo, the folder stayed
+    mid-merge with conflict markers in the user's notes, and every later sync and
+    commit was refused until somebody used git by hand. Written on a file that itself
+    conflicts, the undo threw the write away. Now: undone, the write stays."""
+    rel = "layouts/Main [1].json"
+    base, ours, theirs, late = BESIDE[what]
+    _conflict_beside(pair, rel, base, ours, theirs)
+    a, ra, b, rb = pair
+    if how == "sync":
+        _hook(ra, monkeypatch, after=lambda n: _put(a, rel, late))
+        res = ra.sync()
+        ok, msg = res.ok, res.message
+    else:
+        real = ra._remote_op
+
+        def op(*args, **kw):
+            r = real(*args, **kw)
+            _put(a, rel, late)
+            return r
+        monkeypatch.setattr(ra, "_remote_op", op)
+        assert ra.commit("Before pull")
+        ok, msg = ra.pull(recommit="Before pull")
+    assert not ok and "notes.txt" in msg and "Nothing was changed" in msg, msg
+    assert not ra.in_conflict() and _read(a, "notes.txt") == "mine\n"
+    assert _get(a, rel) == late
+    monkeypatch.undo()
+    _write(a, "notes.txt", "theirs\n")                   # the user settles it: both agree
+    assert ra.sync().ok and rb.sync().ok and _get(b, rel) == late
+
+
+def test_a_write_next_to_a_conflict_is_kept_whatever_its_name(pair, monkeypatch):
+    """git quotes such names in its plain listings."""
+    a, ra, _b, _rb = pair
+    rel = "layouts/Übersicht 3.json"
+    _conflict_beside(pair, rel, "base\n", "mine\n", "theirs\n")
+    _hook(ra, monkeypatch, after=lambda n: _write(a, rel, "late\n"))
+    assert not ra.sync().ok and not ra.in_conflict()
+    assert _read(a, rel) == "late\n" and _read(a, "notes.txt") == "mine\n"
+
+
+def test_a_write_during_the_undo_is_kept_too(pair, monkeypatch):
+    """Written again when everything is staged for the undo, just before git runs it, on
+    a file that conflicts and on one that does not: git refuses, and it is done again."""
+    _conflict_beside(pair, LAYOUT, "base\n", "mine\n", "theirs\n")
+    a, ra, b, rb = pair
+    _write(b, "project.json", '{"v": 2}\n')
+    assert rb.sync().ok
+    real, aborts = ra._git, []
+
+    def spy(*args, **kw):
+        if "--abort" in args:
+            aborts.append(1)
+            if len(aborts) < 3:
+                _write(a, LAYOUT, f"late {len(aborts)}\n")
+                _write(a, "project.json", f'{{"late": {len(aborts)}}}\n')
+        return real(*args, **kw)
+    monkeypatch.setattr(ra, "_git", spy)
+    res = ra.sync()
+    assert not res.ok and len(aborts) == 3 and not ra.in_conflict(), res
+    assert _read(a, LAYOUT) == "late 2\n" and _read(a, "project.json") == '{"late": 2}\n'
+    assert _read(a, "notes.txt") == "mine\n"
+
+
+def test_a_merge_that_cannot_be_undone_is_left_as_a_conflict(pair, monkeypatch):
+    """git keeps refusing (a file another program holds open): reported as ever, and the
+    files still conflict in the index, so a commit by hand cannot take the markers."""
+    _conflict_beside(pair, LAYOUT, "base\n", "mine\n", "theirs\n")
+    from ferrodac.core import projectgit
+    monkeypatch.setattr(projectgit, "SETTLE_QUIET_S", 0.0)
+    a, ra, _b, _rb = pair
+    real = ra._git
+    monkeypatch.setattr(ra, "_git", lambda *args, **kw: (
+        subprocess.CompletedProcess(args, 128, "", "error: unable to unlink old")
+        if "--abort" in args else real(*args, **kw)))
+    res = ra.sync()
+    assert not res.ok and "could not be undone automatically" in res.message, res
+    assert sorted(ra.conflicted_files()) == [LAYOUT, "notes.txt"]
+    monkeypatch.undo()
+    _out(a, "merge", "--abort")
+    assert _read(a, "notes.txt") == "mine\n" and _read(a, LAYOUT) == "mine\n"
+
+
+@pytest.mark.parametrize("crlf", ["true", "input", "false"])
+@pytest.mark.parametrize("how", ["sync", "pull"])
+def test_an_undo_with_nothing_written_restores_the_last_commit(pair, git_isolated, how, crlf):
+    """Every kind of conflict and of merged file, with Windows' line endings too: after
+    the undo the folder is what `merge --abort` alone makes of it, nothing "put back"."""
+    a, ra, b, rb = pair
+    lines = "".join(f"line {i}\n" for i in range(40))
+    for rel in ("moved.txt", "docs/gone.txt", "docs/ours_gone.txt", "merged.txt"):
+        _write(a, rel, lines + rel)
+    (a / "crlf.txt").write_bytes(b"one\r\ntwo\r\n")
+    (a / "blob.bin").write_bytes(bytes(range(256)))
+    assert ra.sync().ok and rb.sync().ok
+    git_isolated.write_text(f"[core]\n\tautocrlf = {crlf}\n")
+    for folder, who in ((b, "theirs"), (a, "mine")):
+        _write(folder, "notes.txt", f"{who}\n")
+        _write(folder, "docs/both new.txt", f"{who}\n")
+        (folder / "crlf.txt").write_bytes(b"one\r\n" + who.encode() + b"\r\n")
+        (folder / "blob.bin").write_bytes(bytes(range(255)) + who.encode())
+        os.rename(folder / "moved.txt", folder / f"moved by {who}.txt")
+    _write(b, "merged.txt", "theirs\n" + lines + "merged.txt")
+    _write(a, "merged.txt", lines + "merged.txt mine\n")
+    _write(b, "docs/from_b.txt", "b\n")
+    (b / "docs/gone.txt").unlink()
+    _write(a, "docs/gone.txt", "mine\n")
+    _write(b, "docs/ours_gone.txt", "theirs\n")
+    (a / "docs/ours_gone.txt").unlink()
+    assert rb.sync().ok
+    assert ra.commit("mine")
+
+    def files():
+        return {str(p.relative_to(a)): p.read_bytes() for p in a.rglob("*")
+                if p.is_file() and ".git" not in p.parts}
+    here, head = files(), ra.head()
+    ok = ra.sync().ok if how == "sync" else ra.pull()[0]
+    assert not ok and not ra.in_conflict() and ra.head() == head and not ra.is_dirty()
+    now = files()
+    if crlf == "true":                                  # git checks out CRLF there
+        now, here = ({k: v.replace(b"\r\n", b"\n") for k, v in d.items()} for d in (now, here))
+    assert now == here
 
 
 # -- History > Pull --------------------------------------------------------------------

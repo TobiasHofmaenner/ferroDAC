@@ -362,6 +362,54 @@ def test_a_sync_outrun_by_writes_runs_again_in_seconds(qapp, tmp_path, monkeypat
     assert not r.svc.deferred("p1") and "last synced at" in r.svc.describe("p1")
 
 
+@pytest.mark.parametrize("end", ["outrun", "push fails"])
+def test_a_sync_that_fails_after_a_merge_still_announces_the_files(
+        qapp, tmp_path, monkeypatch, git_isolated, end):
+    """The colleague's project.json was merged, then the sync gave up (written to at its
+    second merge) or the push failed: the app hears of the file all the same, once. It
+    kept the old one in memory, and the next rename here wrote that back."""
+    from ferrodac.core import projectgit
+    monkeypatch.setattr(projectgit, "SETTLE_QUIET_S", 0.0)
+    r = _rig(qapp, tmp_path, monkeypatch)
+    _colleague_pushes(r, "project.json", '{"name": "renamed"}\n')
+    _colleague_pushes(r, "shared.md", "1\n")
+    (r.folder / "mine.md").write_text("x\n")
+    real, op, merges, pushes = r.ProjectRepo._git, r.ProjectRepo._remote_op, [], []
+
+    def git(repo, *args, **kw):
+        if "merge" in args and "FETCH_HEAD" in args and repo.path == str(r.folder):
+            merges.append(1)
+            if len(merges) > 1:
+                (r.folder / "shared.md").write_text(f"mine {len(merges)}\n")
+        return real(repo, *args, **kw)
+
+    def remote(repo, *args, **kw):
+        if args[0] == "push" and repo.path == str(r.folder):
+            pushes.append(1)
+            if end == "push fails":
+                return False, "fatal: unable to access the hub"
+            if len(pushes) == 1:
+                _colleague_pushes(r, "shared.md", "2\n")
+        return op(repo, *args, **kw)
+    monkeypatch.setattr(r.ProjectRepo, "_git", git)
+    monkeypatch.setattr(r.ProjectRepo, "_remote_op", remote)
+    r.synced.clear()
+    during = []
+    r.svc.synced.connect(lambda pid, _f: during.append(
+        (r.svc.in_flight(pid), r.svc.deferred(pid), bool(r.svc.last_error(pid)))))
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    assert r.synced == [("p1", ["project.json", "shared.md"])]
+    # … when the sync's end is settled: what the app does with them may ask for another
+    assert during == [(False, True, False) if end == "outrun" else (False, False, True)]
+    monkeypatch.undo()
+    r.svc._fail_until.clear()
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    assert not r.svc.last_error("p1")
+    assert not any("project.json" in files for _pid, files in r.synced[1:])
+
+
 def test_a_failure_after_an_outrun_sync_backs_off_as_ever(qapp, tmp_path, monkeypatch,
                                                           git_isolated):
     from ferrodac.core.projectgit import SyncResult

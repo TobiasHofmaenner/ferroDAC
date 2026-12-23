@@ -907,18 +907,25 @@ edited meanwhile. Instead the sync takes in what was written:
   written since the commit that the merge would touch are committed too, before the
   merge starts; when git still refuses because of such a file, the same again. Three
   retries, each once the folder was quiet for 0.25 s (records come 10 to 80 ms
-  apart), given up after 3 s. The user sees nothing of it, the log has every retry.
+  apart), given up after 3 s. A push rejected because a colleague was faster means a
+  second merge in the same sync: the three count over both. The user sees nothing of
+  it, the log has every retry.
   *History ▸ Pull* does the same after its "Before pull" commit.
 - *Only this refusal.* git is asked in English (`LC_ALL=C`), and any of its wordings
   counts (changed files, untracked files in the way, its own `stash create` failing
   because a file changed under it). In words nobody knows, a plain refusal (exit 1
   or 2) counts while a file the merge must write is changed here. A file another
-  program holds open (Windows), a full disk, another git's lock, a real conflict, no
-  network and a broken repo are what they were: reported, five minutes. So are
-  refusals with nothing to commit in between: no one is writing then.
+  program holds open (Windows), a name this PC cannot create (over 260 characters
+  there), a full disk, another git's lock, a real conflict, no network and a broken
+  repo are what they were: reported, five minutes. So are refusals with nothing to
+  commit in between: no one is writing then. The report quotes git's first error,
+  which names the file, not its last line.
 - *Still being written* after that (`SyncResult.raced`): not a failure. The sync runs
   again after 5 s; three in a row are reported ("… is still being written here", the
-  chip) and tried every 30 s.
+  chip) and tried every 30 s. What such a sync, or one whose push failed, had merged
+  before it stopped is announced to the app like any other (`SyncResult.pulled`, the
+  service's `synced`): the files are in the folder, no later sync names them again,
+  and a project.json the app does not read again is overwritten by its next edit.
 - *No half-written file.* A record's layouts were truncated and rewritten in place;
   the sync could commit one empty or cut off (measured: 0.4 to 8 % of the commits
   made under constant rewriting), and a layout over 32 KB, which git maps, killed git and
@@ -926,18 +933,28 @@ edited meanwhile. Instead the sync takes in what was written:
   through a sibling and a rename now, and only when they change (`HubProject`; the
   hub's own folders are written as before). That is not enough, because git sizes a
   file and then opens it, and stores a longer replacement cut to the old length:
-  `commit` stages again what changed while it staged. The wait for a quiet folder
-  covers other programs that write into it piece by piece.
+  `commit` stages again what changed while it staged. Files over 4 MB are staged once
+  only: they are exports and copies that keep growing, and five tries stored a 40 MB
+  CSV five times in `.git` for a commit that held a part of it either way. The wait
+  for a quiet folder covers other programs that write into it piece by piece.
 - *Keep ours keeps the newest.* A merge that conflicts on a record's file put this
   bench's *committed* copy back, over a record written since the merge. The file is
   compared with what git left there first; what was written meanwhile stays.
+- *Undoing a merge* (`ProjectRepo._abort_merge`: a real conflict, in a sync or a
+  pull). git refuses `merge --abort` over a merged file that was written since: a
+  record in those few milliseconds left the project mid-merge for good, conflict
+  markers in the user's file and every later sync and commit refused. On a file that
+  itself conflicted, the undo threw the write away. What was written since the merge
+  is staged and remembered first and put back after the undo; git then refuses only
+  for a still later write, and the same is done again once the folder is quiet.
 - *Open.* `git merge` itself is not safe against a write in the same moment. It looks
   at the files once, at its start, and overwrites what is written from then until it
   puts its own version there; and refusing a real merge, a newer git (seen with
   2.53) resets the folder to the last commit and puts back only what it had stashed
   before. The window is about 5 ms per merge that brings a change to the same file
   (Linux; longer where starting a process is slow, as git starts one in between:
-  Windows is not measured), and it is as old as the automatic sync. Committing first
+  Windows is not measured), and it is as old as the automatic sync. `merge --abort`
+  has the same window over the files it resets. Committing first
   and waiting for quiet keeps most writes out of it. Closing it means merging
   outside the folder and then taking the result in with one checked step: the files
   engine's work.

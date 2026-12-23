@@ -83,7 +83,6 @@ _STAGE_PAUSES = (0.01, 0.04, 0.12, 0.3)     # between the tries to stage files a
 # changing is an export or a copy being written into the folder: each try would hash,
 # compress and store all of it once more, and the commit would hold a part of it anyway
 RESTAGE_MAX = 4 << 20
-ABORT_TRIES = 5             # to undo a merge while files are being written
 
 # git's messages in English, whatever language the PC's git speaks (LC_ALL=C also
 # switches LANGUAGE off): the patterns below read them
@@ -1528,60 +1527,70 @@ class ProjectRepo:
         """``merge --abort`` that also works, and loses nothing, when files are written
         next to the conflict (a hub record between the merge and its undo).
 
-        git refuses to undo a merge over a file it merged that was written since, and
-        the folder then stayed mid-merge, conflict markers in the user's file, every
-        later commit and sync refused until somebody used git by hand. A conflicted
-        file written since is reset without a word: the write was gone. So what was
-        written since the merge is staged and remembered first, and put back once the
-        merge is undone. git itself notices a write after that (the file differs from
-        what is staged) and refuses: then the same again.
+        git refuses to undo a merge over a file it merged that was written since: the
+        folder then stayed mid-merge, conflict markers in the user's file, every later
+        commit and sync refused until somebody used git by hand. A *conflicted* file
+        written since it resets without a word: that write was gone. So the conflicted
+        files and the ones written since are staged as they are, what was written is
+        remembered, and it is put back once the merge is undone. A write after the
+        staging makes the file differ from what is staged: git refuses, and once the
+        folder is quiet (``_settle``) the same is done again, ``RACE_TRIES`` times.
 
         Never raises; the caller asks ``in_conflict()`` whether the merge is gone (a
         file another program holds open can still keep it)."""
-        head: dict = {}                 # written since: path -> the last commit's copy
+        conflicted: set = set()         # … when the undo began
+        written: set = set()            # since the merge, by somebody else than git
         late: dict = {}                 # … and the bytes to put back (None: deleted)
         try:
-            for n in range(ABORT_TRIES):
-                fresh = self._written_since_merge()
-                if n and not fresh:
-                    break               # refused, and not because of a write
-                head.update((p, self._as_written(f"HEAD:{p}")) for p in fresh)
-                if head:
+            for n in range(1 + RACE_TRIES):
+                if n:
+                    self._settle()      # (still written after that: tried all the same)
+                state = self._status()
+                staged = {p for xy, p in state if xy[0] not in " ?"}
+                unmerged = {p for xy, p in state if "U" in xy or xy in ("AA", "DD")}
+                # (also one the merge deleted that is there again: "D " and "??")
+                conflicted |= unmerged
+                written |= {p for xy, p in state
+                            if xy[1] != " " and p in staged} - unmerged
+                if conflicted | written:
                     # (plumbing: takes the names literally, and a file that is gone)
-                    self._git("update-index", "--add", "--remove", "--", *sorted(head),
-                              check=False)
-                    late = {p: self._content(p) for p in head}
-                self._git("merge", "--abort", check=False)
+                    self._git("update-index", "--add", "--remove", "--",
+                              *sorted(conflicted | written), check=False,
+                              errors="replace")
+                    try:
+                        if unmerged:
+                            written |= self._rewritten(unmerged)
+                        late = {p: self._content(p) for p in written
+                                if not os.path.islink(os.path.join(self.path, p))}
+                    except OSError as exc:      # held by another program: nothing is
+                        log.info("cannot undo the merge in %s yet: %s", self.path, exc)
+                        continue                # undone that could not be put back
+                self._git("merge", "--abort", check=False, errors="replace")
                 if not self.in_conflict():
                     break
+            else:                       # not undone: conflicts again, for whoever
+                if conflicted:          # resolves them by hand
+                    self._git("update-index", "--unresolve", "--", *sorted(conflicted),
+                              check=False)
         except Exception as exc:                # noqa: BLE001 — the caller reports it
             log.warning("merge --abort failed in %s: %s", self.path, exc)
         for rel, raw in late.items():
             try:
-                self._put_back(rel, raw, head[rel])
-            except OSError as exc:
+                self._put_back(rel, raw)
+            except (OSError, subprocess.SubprocessError) as exc:
                 log.warning("%s: %s was written while a merge was undone and could not "
                             "be put back: %s", self.path, rel, exc)
 
-    def _written_since_merge(self) -> list:
-        """The files of the unfinished merge that no longer are as git left them: one it
-        merged and staged that differs from the index now (also one it deleted that is
-        there again), or a conflicted one that is neither git's AUTO_MERGE copy nor
-        holds conflict markers. Without AUTO_MERGE (an older git) a conflicted file
-        counts as untouched. Links are left to git."""
-        state = self._status()
-        staged = {p for xy, p in state if xy[0] not in " ?"}
-        found = []
-        for xy, rel in state:
-            if os.path.islink(os.path.join(self.path, rel)):
-                continue
-            if "U" in xy or xy in ("AA", "DD"):
-                left, now = self._as_written(f"AUTO_MERGE:{rel}"), self._content(rel)
-                if left is not None and now != left and not _MARKERS.search(now or b""):
-                    found.append(rel)
-            elif xy[1] != " " and rel in staged:
-                found.append(rel)
-        return found
+    def _rewritten(self, conflicted) -> set:
+        """Which of the ``conflicted`` files, staged as they are now, no longer hold what
+        the merge left in them (its AUTO_MERGE tree). One with conflict markers in it
+        is git's, whatever a line-ending conversion makes of the comparison. Empty
+        when git cannot tell (an older git keeps no AUTO_MERGE)."""
+        out = self._git("--literal-pathspecs", "diff-index", "--cached", "--name-only",
+                        "--no-renames", "-z", "AUTO_MERGE", "--", *sorted(conflicted),
+                        check=False, encoding="utf-8", errors="surrogateescape")
+        differ = {p for p in out.stdout.split("\0") if p} if out.returncode == 0 else set()
+        return {p for p in differ if not _MARKERS.search(self._content(p) or b"")}
 
     def _content(self, rel: str):
         """The bytes of the project's file ``rel``, None when there is none."""
@@ -1591,12 +1600,12 @@ class ProjectRepo:
         except FileNotFoundError:
             return None
 
-    def _put_back(self, rel: str, raw, undone) -> None:
-        """``raw`` (None: no file) as the file ``rel`` again after the undo of a merge
-        put ``undone``, the last commit's copy, there. Anything else there now is a
+    def _put_back(self, rel: str, raw) -> None:
+        """``raw`` (None: no file) as the file ``rel`` again, in place of the last
+        commit's copy that the undo of a merge put there. Anything else there now is a
         still newer write: that one stays."""
         from .projects import put_file
-        now = self._content(rel)
+        undone, now = self._as_written(f"HEAD:{rel}"), self._content(rel)
         if now != undone or now == raw:
             return
         path = os.path.join(self.path, rel)
