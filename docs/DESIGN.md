@@ -5020,6 +5020,10 @@ procedure sinks fed by processor outputs.
   segments the window by epoch and applies the right model per segment. A
   `systematic_continuity` flag on a config edit tells the ufloat path whether a
   systematic persists across the seam.
+  A new model enters the change-log with the device's next flushed reading, not at the
+  moment it is declared, so a chart re-reads its cached models when the log has grown
+  (`StoreWriter.device_log_writes`), not when the device announces the change: read at
+  that moment, the log still gave the old model, and the band kept it (2026-12-23).
 - **Two compute modes stand** (§19.3): analytic scalar-σ live (cheap, independent-inputs)
   + exact `ufloat`/`unumpy` recompute on-demand over the window (correlation-correct;
   stateful chains fall back with a notice). Random/systematic split travels from source.

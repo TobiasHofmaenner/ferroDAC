@@ -148,6 +148,9 @@ class StoreWriter:
         self._device_written: dict = {}  # device_id -> last snapshot persisted (_norm
         #                                  form, to diff); seeded from the store's
         #                                  current snapshot at the device's first flush
+        self.device_log_writes = 0       # how often a changed record was logged. A reader
+        #                                  that caches something from the change-log (the
+        #                                  charts' σ models) reads it again when this moved
         self._source_meta: dict = {}     # source key -> declared {name, unit, dtype}
         #                                  (pushed from the GUI thread; see _declare)
         self._meta_written: dict = {}    # source key -> declaration last persisted
@@ -234,6 +237,7 @@ class StoreWriter:
                 if first or prev.get(f) != v:
                     self.store.emit_device_meta(did, float(t), f, v)
             self._device_written[did] = rec_n
+            self.device_log_writes += 1              # last: the log holds it all by now
         except Exception:                            # noqa: BLE001 — never block writes
             report(log, "device provenance capture", key=did)
 
