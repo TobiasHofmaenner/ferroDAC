@@ -558,7 +558,13 @@ THEMED = {**CONTENT,
                      if p["id"] == "chart-1" else dict(p) for p in CONTENT["panels"]]}
 
 
-@pytest.mark.parametrize("old", sorted(fleet.RELEASES))
+# the releases that predate the export theme (1.4.5 brought it): the ones that do
+# not know the key, and so must keep it untouched
+THEMELESS = sorted(v for v in fleet.RELEASES
+                   if tuple(int(x) for x in v.split(".")) < (1, 4, 5))
+
+
+@pytest.mark.parametrize("old", THEMELESS)
 def test_an_older_bench_keeps_the_export_theme_it_does_not_know(world, fleet_cache, old):
     """A layout whose export settings carry "theme" opens on every older bench
     without a notice or a copy kept aside; the bench keeps both dicts verbatim (its

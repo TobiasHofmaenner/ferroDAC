@@ -887,7 +887,8 @@ class ProcedureHost(QObject):
                 out.append((f"{name} — {PAUSED_TEXT}", False, PAUSED_TEXT, None))
             elif why:                            # before "Enable and run": an off AND
                 out.append((f"{name} — unrouted", False, why, None))   # unrouted one
-            elif st is not None and not st.enabled:
+            elif st is None or not st.enabled:   # no state yet (just added): off, as
+                # everywhere else — enabling one that is on changes nothing
                 out.append((f"Enable and run: {name}", True,
                             f"Switch {name} on on this machine and place its trigger "
                             f"at {stamp}", lambda t, pid=pid: self._enable_and_run(pid, t)))

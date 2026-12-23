@@ -822,7 +822,7 @@ class MainWindow(QMainWindow):
             # as the last-active project lands on its data instead (DESIGN §8.3)
             self._land_at_open(self._project_mgr.active)
         if self._lab_notice:                    # queued AFTER the session restore, so
-            QTimer.singleShot(0, self._show_lab_notice)   # its "Loaded …" is not last
+            QTimer.singleShot(0, self, self._show_lab_notice)   # its "Loaded …" is not last
 
     def _show_tag_lock(self, locked: bool) -> None:
         """View ▸ Lock tags shows the tag lock's state."""
@@ -1550,7 +1550,7 @@ class MainWindow(QMainWindow):
         if was & Qt.WindowState.WindowMaximized \
                 and not self.windowState() & Qt.WindowState.WindowMaximized:
             self._fit_resizes_until = time.monotonic() + UNMAXIMISE_SETTLE_S
-            QTimer.singleShot(0, self.fit_to_screen)
+            QTimer.singleShot(0, self, self.fit_to_screen)
 
     # -- full-screen workspace -----------------------------------------------
     def _set_fullscreen(self, on: bool) -> None:
@@ -1615,8 +1615,8 @@ class MainWindow(QMainWindow):
         hint.adjustSize()
         hint.show()
         hint.raise_()
-        QTimer.singleShot(0, self._place_fullscreen_hint)   # once the window has the screen
-        QTimer.singleShot(5000, self._hide_fullscreen_hint)
+        QTimer.singleShot(0, self, self._place_fullscreen_hint)   # once the window has the screen
+        QTimer.singleShot(5000, self, self._hide_fullscreen_hint)
 
     def _place_fullscreen_hint(self) -> None:
         hint = self._fs_hint
@@ -1762,7 +1762,7 @@ class MainWindow(QMainWindow):
             return                              #   redraws the window — don't re-query
         if not self._prefetch_redraw_pending:   # parked: coalesce the full-window redraw
             self._prefetch_redraw_pending = True
-            QTimer.singleShot(150, self._flush_prefetch_redraw)
+            QTimer.singleShot(150, self, self._flush_prefetch_redraw)
 
     def _flush_prefetch_redraw(self) -> None:
         self._prefetch_redraw_pending = False
@@ -2617,7 +2617,7 @@ class MainWindow(QMainWindow):
         if instance_id not in self._saved_notice_ids:
             self._saved_notice_ids.append(instance_id)
         if len(self._saved_notice_ids) == 1:
-            QTimer.singleShot(0, self._show_saved_outputs_notice)
+            QTimer.singleShot(0, self, self._show_saved_outputs_notice)
 
     def _show_saved_outputs_notice(self) -> None:
         """Status message (15 s) + log line listing the saved outputs that differ from
@@ -2857,7 +2857,7 @@ class MainWindow(QMainWindow):
         .bak): kept in ``_samples_problem`` and shown in a non-modal box on the next
         event-loop turn, like a tags.json problem. The store already logged it."""
         self._samples_problem = msg
-        QTimer.singleShot(0, self._show_samples_problem)
+        QTimer.singleShot(0, self, self._show_samples_problem)
 
     def _hub_configured(self) -> bool:
         """A hub is set up on this PC (connected now, or an address remembered from
@@ -2977,7 +2977,7 @@ class MainWindow(QMainWindow):
         it never blocks startup."""
         self._tags_problem = msg
         logging.getLogger("ferrodac").warning("%s", msg)
-        QTimer.singleShot(0, self._show_tags_problem)
+        QTimer.singleShot(0, self, self._show_tags_problem)
 
     def _show_tags_problem(self) -> None:
         box = QMessageBox(QMessageBox.Warning, "Tag catalog", self._tags_problem or "",
@@ -4605,7 +4605,7 @@ class MainWindow(QMainWindow):
                     self.statusBar().showMessage(
                         f"{label}: data still loading after {timeout_s:g} s "
                         "— the plots may be incomplete", 20000)
-                QTimer.singleShot(0, self._pump_render_queue)   # the next in line
+                QTimer.singleShot(0, self, self._pump_render_queue)   # the next in line
 
         def poll() -> None:
             if render.ready():
@@ -7179,7 +7179,11 @@ class MainWindow(QMainWindow):
             # "windows spawn then assemble" flicker, worst on Windows). singleShot(0) runs
             # the restore on the first event-loop turn, right after show().
             self.setUpdatesEnabled(False)
-            QTimer.singleShot(0, self._restore_and_enable_autosave)
+            # the window as the timer's context: a window closed before the turn
+            # comes (a test's first window, a close right at start) drops the call
+            # instead of restoring into deleted widgets (and setting the session
+            # aside as .restore-failed); every deferred call on self does the same
+            QTimer.singleShot(0, self, self._restore_and_enable_autosave)
         else:
             p = self._project_mgr.active
             if getattr(p, "is_hub", False):     # a hub project is never left unbound:
@@ -7193,7 +7197,7 @@ class MainWindow(QMainWindow):
                 elif notice:
                     self.statusBar().showMessage(notice, 15000)
             self._autosave_on = True
-            QTimer.singleShot(0, self._slim_bottom_dock)   # fresh start: after show()
+            QTimer.singleShot(0, self, self._slim_bottom_dock)   # fresh start: after show()
 
     def _restore_and_enable_autosave(self):
         self._window_restored = False
@@ -7937,7 +7941,7 @@ class MainWindow(QMainWindow):
     def resizeEvent(self, event):  # noqa: N802
         super().resizeEvent(event)
         if time.monotonic() < getattr(self, "_fit_resizes_until", 0.0):
-            QTimer.singleShot(0, self.fit_to_screen)   # just un-maximised (changeEvent);
+            QTimer.singleShot(0, self, self.fit_to_screen)   # just un-maximised (changeEvent);
             #                                            a resize only: a drag moves
         toast = getattr(self, "_requests_toast", None)
         if toast is not None and toast.isVisible():
