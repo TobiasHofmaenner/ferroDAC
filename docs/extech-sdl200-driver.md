@@ -88,7 +88,10 @@ repaired. Two things need more than that:
   the number of one channel under the name of another. This happens when bytes are lost in
   between. Only time gives it away, so a thread takes the bytes in as they arrive, and
   bytes more than 0.1 s apart never form one message.
-- **A digit damaged into another digit** cannot be noticed by anyone.
+- **A byte damaged into another byte the meter can send** cannot be noticed by anyone. That
+  is not only a wrong digit: the channel, the unit, the sign and the number of decimals are
+  one character each, so one damaged byte can put 18.7 °C on another channel or turn it into
+  −18.7 °C, 187 °C or a reading in °F. None of this was seen in the recordings.
 
 A value is kept for 3 s (three rounds). After that the channel reads `----`: the age counts
 from the arrival of the message, however rarely the device is polled. Polling is limited

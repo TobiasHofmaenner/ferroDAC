@@ -309,15 +309,29 @@ def test_anything_else_is_dropped(bad):
     assert decode_message(bad) is None
 
 
-def test_every_single_damaged_byte_of_the_frame_is_caught():
-    """All but the digits: without a checksum a digit damaged into another digit is a
-    different number, and nothing in the message can tell."""
+def test_what_a_single_damaged_byte_can_change_unnoticed():
+    """There is no checksum: a byte damaged into another one the meter can send is a
+    different, perfectly good message. That is not only a digit but also the channel, the
+    unit, the sign and the decimals. This pins the whole list, and that no other damage
+    to a single byte gets through."""
     good = raw(1, b"00000187")
-    for i in (0, 1, 3, 4, 15):
+    read = {}
+    for i in range(len(good)):
         for byte in range(256):
-            damaged = good[:i] + bytes([byte]) + good[i + 1:]
-            if damaged != good and not (i == 4 and byte == ord("2")):       # °C -> °F
-                assert decode_message(damaged) is None, (i, byte)
+            message = decode_message(good[:i] + bytes([byte]) + good[i + 1:])
+            if byte != good[i] and message is not None:
+                read.setdefault(i, {})[chr(byte)] = (message.channel, message.unit,
+                                                     message.value)
+    digits = {i: read.pop(i) for i in range(7, 15) if i in read}
+    assert read == {
+        2: {"2": (2, "°C", 18.7), "3": (3, "°C", 18.7), "4": (4, "°C", 18.7)},
+        4: {"2": (1, "°F", 18.7)},
+        5: {"1": (1, "°C", -18.7)},
+        6: {"0": (1, "°C", 187.0)},
+    }
+    # 1000 °C at the most from the fifth digit; the three before it leave the range
+    assert set(digits) == {10, 11, 12, 13, 14} and set(digits[10]) == {"1"}
+    assert all(set(changed) <= set("0123456789") for changed in digits.values())
 
 
 # -- the stream -------------------------------------------------------------------------- #
