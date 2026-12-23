@@ -474,10 +474,17 @@ class ProjectRepo:
     def conflicted_files(self) -> list:
         """Paths with unresolved merge conflicts (empty when none, or on failure)."""
         try:
-            out = self._git("diff", "--name-only", "--diff-filter=U", check=False).stdout
+            return self._names("diff", "--name-only", "-z", "--diff-filter=U")
         except Exception:                       # noqa: BLE001
             return []
-        return [ln for ln in out.splitlines() if ln.strip()]
+
+    def _names(self, *args) -> list:
+        """The paths a git command prints with ``-z``, as they are. Without it git
+        quotes every name that is not plain ASCII ("docs/Pr\\303\\274fbericht.md"), and
+        no rule for a path (``keep_ours``, what the app reloads) recognised one: two
+        edits of ``docs/Prüfbericht.md`` blocked the project's sync (2026-12-23)."""
+        out = self._git(*args, check=False, encoding="utf-8", errors="surrogateescape")
+        return [p for p in out.stdout.split("\0") if p]
 
     def is_dirty(self) -> bool:
         """True if there are uncommitted changes (or nothing committed yet)."""
@@ -1127,8 +1134,7 @@ class ProjectRepo:
         ``base`` (``_merge_base``; every file it has when that is "")."""
         args = (("diff", "--name-only", "--no-renames", "-z", base, "FETCH_HEAD") if base
                 else ("ls-tree", "-r", "--name-only", "-z", "FETCH_HEAD"))
-        out = self._git(*args, check=False, encoding="utf-8", errors="surrogateescape")
-        return {p for p in out.stdout.split("\0") if p}
+        return set(self._names(*args))
 
     def _merge_settled(self, merge, commit, met: _Merge, incoming=None):
         """``merge()`` — one git merge of FETCH_HEAD, returning its CompletedProcess —
@@ -1695,9 +1701,8 @@ class ProjectRepo:
         head = self.head()
         if not head or head == before:
             return []
-        args = ("diff", "--name-only", before, head) if before else ("ls-files",)
-        out = self._git(*args, check=False).stdout
-        return [ln for ln in out.splitlines() if ln.strip()]
+        return self._names(*(("diff", "--name-only", "-z", before, head) if before
+                             else ("ls-files", "-z")))
 
     def _remote_op(self, *args, ok_msg="", cred=None, extra_env=None):
         if not self.remote_url():
