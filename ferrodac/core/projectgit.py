@@ -79,6 +79,11 @@ SETTLE_QUIET_S = 0.25       # … once nothing was written for this long (a burs
 #                             records comes 10-80 ms apart), so no half-copied file goes in
 SETTLE_MAX_S = 3.0          # … and not at all when the folder is still written after this
 _STAGE_PAUSES = (0.01, 0.04, 0.12, 0.3)     # between the tries to stage files as they are
+# … which are for records, layouts and documents. A file over this many bytes that keeps
+# changing is an export or a copy being written into the folder: each try would hash,
+# compress and store all of it once more, and the commit would hold a part of it anyway
+RESTAGE_MAX = 4 << 20
+ABORT_TRIES = 5             # to undo a merge while files are being written
 
 # git's messages in English, whatever language the PC's git speaks (LC_ALL=C also
 # switches LANGUAGE off): the patterns below read them
@@ -90,11 +95,15 @@ _ENGLISH = {"LC_ALL": "C"}
 _CHANGED_HERE = re.compile(
     r"would be (?:overwritten|removed) by merge|would lose untracked files"
     r"|not uptodate\. cannot merge|stash failed", re.IGNORECASE)
-# … and what a program holding a file open, a full disk or missing rights look like:
-# never a reason to try again at once
+# … and what a program holding a file open, a full disk, missing rights or a name this
+# PC cannot create (a path over 260 characters on Windows) look like: never a reason to
+# try again at once. Only a file that "exists" where git was about to create it is the
+# race again: a record's rename landed there first
 _FILE_TROUBLE = re.compile(
-    r"unable to (?:unlink|write|rename)|permission denied|operation not permitted"
-    r"|invalid argument|no space left|read-only file system|index\.lock", re.IGNORECASE)
+    r"unable to (?:unlink|write|rename)"
+    r"|unable to create (?:file|symlink) [^\n]*$(?<!: file exists)"
+    r"|permission denied|operation not permitted|invalid argument|no space left"
+    r"|read-only file system|index\.lock", re.IGNORECASE | re.MULTILINE)
 # a line git writes into a conflicted file
 _MARKERS = re.compile(rb"^(?:<{7,}|>{7,}) ", re.MULTILINE)
 # `git add` reading a file that is replaced, cut or removed meanwhile
@@ -295,6 +304,7 @@ class _Merge:
     """What the merges of one ``sync`` or ``pull`` met (``_merge_settled``)."""
     pulled: list = field(default_factory=list)     # paths origin's commits changed here
     retried: int = 0            # committed what was written meanwhile and merged again
+    wrote: bool = False         # … and one of those commits had something to commit
     raced: list = field(default_factory=list)      # gave up: what is still being written
     error: str = ""             # gave up: why the commit in between failed
 
@@ -598,12 +608,16 @@ class ProjectRepo:
         status shows such a file as changed since the add (and one created since as
         untracked): it is staged again after a short pause, a few times. A file some
         program never stops writing is then taken as it is, and one that only looks
-        changed (nothing wrote it since the last look) costs one more add."""
+        changed (nothing wrote it since the last look) costs one more add. A file over
+        ``RESTAGE_MAX`` is staged once and left out of the further tries, its own and
+        those another file causes: the next commit takes the rest of it."""
         before, state = None, []
+        large: set = set()
         for pause in (*_STAGE_PAUSES, None):
             t0 = time.time()
+            rest = ["--", ".", *(f":(exclude,literal){p}" for p in sorted(large))]
             try:
-                self._git("add", "-A", extra_env=_ENGLISH)
+                self._git("add", "-A", *(rest if large else ()), extra_env=_ENGLISH)
                 state = self._status()
             except subprocess.CalledProcessError as exc:
                 killed = exc.returncode < 0
@@ -616,6 +630,8 @@ class ProjectRepo:
                 time.sleep(pause)
                 continue
             now = self._stamps(p for xy, p in state if xy[1] != " ")
+            large.update(p for p, st in now.items() if st and st[1] > RESTAGE_MAX)
+            now = {p: st for p, st in now.items() if p not in large}
             if not now or now == before or pause is None:
                 break
             before = now
@@ -624,10 +640,12 @@ class ProjectRepo:
 
     def _status(self) -> list:
         """``[(XY, path), …]``: git status' two letters for every file that differs
-        from the last commit, each untracked file by itself. Paths are decoded as in
+        from the last commit, each untracked file by itself and a renamed one as the
+        deleted and the new file it is on disk. Paths are decoded as in
         ``ensure_ignore`` (UTF-8, any other byte kept)."""
-        out = self._git("status", "--porcelain", "-z", "-uall", encoding="utf-8",
-                        errors="surrogateescape", extra_env=_ENGLISH).stdout
+        out = self._git("-c", "status.renames=false", "status", "--porcelain", "-z",
+                        "-uall", encoding="utf-8", errors="surrogateescape",
+                        extra_env=_ENGLISH).stdout
         parts = iter(out.split("\0"))
         state = []
         for entry in parts:
@@ -1044,10 +1062,7 @@ class ProjectRepo:
         if ok or not self.in_conflict():
             return ok, msg
         files = self.conflicted_files()
-        try:
-            self._git("merge", "--abort", check=False)
-        except Exception as exc:                # noqa: BLE001 — reported just below
-            log.warning("merge --abort failed in %s: %s", self.path, exc)
+        self._abort_merge()                     # (a failure is reported just below)
         named = ", ".join(files)
         if self.in_conflict():
             return False, ("The pull stopped on a conflict" +
@@ -1135,12 +1150,15 @@ class ProjectRepo:
         now. When git refuses again right after a commit found nothing to commit and
         nothing is changed, or no try had anything to commit (something keeps a file
         different), nobody is writing: then, as after any other failure, the last
-        CompletedProcess is returned as it is and nothing is tried again.
+        CompletedProcess is returned as it is and nothing is tried again. The tries and
+        whether one had something to commit are counted in ``met``, over both merges of
+        a sync whose push was rejected: a write that meets the second merge after the
+        first used the tries up is still this race, and not a failure.
 
         Returns the last merge's CompletedProcess; None when it gave up, with
         ``met.raced`` or ``met.error`` saying why."""
-        idle = wrote = False        # the last commit found nothing; any found something
-        r = None
+        idle = False                # the last commit found nothing to commit
+        r = None                    # None: git was not asked yet
         while True:
             names: list = []
             if incoming and not idle:
@@ -1156,7 +1174,7 @@ class ProjectRepo:
                     return r
             what = ", ".join(names[:3]) + ("…" if len(names) > 3 else "")
             if met.retried >= RACE_TRIES:
-                if not wrote:
+                if r is not None and not met.wrote:
                     return r
                 met.raced = names or ["files"]
                 log.info("sync of %s: %s written again during the last of %d tries",
@@ -1173,7 +1191,7 @@ class ProjectRepo:
                          SETTLE_MAX_S, ", ".join(writing[:3]))
                 return None
             idle = commit() is None
-            wrote = wrote or not idle
+            met.wrote = met.wrote or not idle
             if idle and self.last_error:
                 met.error = self.last_error
                 return None
@@ -1313,8 +1331,10 @@ class ProjectRepo:
 
         met = _Merge()
 
-        def result(*args, **kw) -> SyncResult:
-            return SyncResult(*args, backup=backup, retried=met.retried, **kw)
+        def result(ok, msg, pushed=False, **kw) -> SyncResult:
+            # also of a sync that failed later: what it had merged is in the folder
+            return SyncResult(ok, msg, list(dict.fromkeys(met.pulled)), pushed,
+                              backup=backup, retried=met.retried, **kw)
 
         try:
             # inside the try: without git, remote_url() raises (FileNotFoundError)
@@ -1342,28 +1362,26 @@ class ProjectRepo:
                 if not ok:
                     return SyncResult(False, f"Not synced: {line}.")
                 backup = line
-            pulled: list = []
             note = ""                                    # a conflict the merge resolved
             for attempt in (1, 2):
                 ok, msg, remote_head = self._integrate(cred, keep, author, message, met)
-                pulled = list(dict.fromkeys(met.pulled))
                 if not ok:
-                    return result(False, msg, pulled, raced=bool(met.raced))
+                    return result(False, msg, raced=bool(met.raced))
                 if msg.startswith("Merged ("):
                     note = msg
                 if remote_head and remote_head == self.head():
-                    return result(True, note or "Up to date.", pulled, False)
+                    return result(True, note or "Up to date.")
                 if not self.head():                      # nothing here, nothing there
-                    return result(True, "Nothing to sync yet.", pulled, False)
+                    return result(True, "Nothing to sync yet.")
                 ok, msg = self._remote_op("push", "-u", "origin", self.current_branch(),
                                           ok_msg="Pushed.", cred=cred,
                                           extra_env=_UNATTENDED_ENV)
                 if ok:
-                    return result(True, f"{note} Pushed.".strip(), pulled, True)
+                    return result(True, f"{note} Pushed.".strip(), True)
                 if attempt == 1 and _REJECTED.search(msg):
                     continue                             # origin moved: merge it, push again
-                return result(False, f"Not pushed: {msg}", pulled, False)
-            return result(False, "Not pushed: origin kept moving.", pulled, False)
+                return result(False, f"Not pushed: {msg}")
+            return result(False, "Not pushed: origin kept moving.")
         except FileNotFoundError:
             return result(False, GIT_MISSING)
         except subprocess.TimeoutExpired:
@@ -1421,15 +1439,19 @@ class ProjectRepo:
             met.pulled += self._changed_since(before)
             return True, "Merged.", remote_head
         if not self.in_conflict():
-            lines = [ln for ln in (r.stderr or r.stdout or "").splitlines() if ln.strip()]
-            last = lines[-1].strip() if lines else "unknown reason"
-            return False, (f"Not synced: the merge did not complete ({last}). "
+            # git's first error names the file; a real merge ends with "Merge with
+            # strategy ort failed." below it, which says nothing
+            lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines()
+                     if ln.strip()]
+            errors = [ln for ln in lines if ln.startswith(("error:", "fatal:"))]
+            why = (errors or lines[-1:] or ["unknown reason"])[0]
+            return False, (f"Not synced: the merge did not complete ({why}). "
                            "Nothing was changed."), remote_head
         files = self.conflicted_files()
         theirs = [f for f in files if not keep(f)]
         take = [f for f in files if keep(f) and not record_file(f)] if first else []
         if theirs or not files:
-            self._git("merge", "--abort", check=False)
+            self._abort_merge()
             named = ", ".join(theirs or files)
             if self.in_conflict():
                 return False, ("The sync stopped on a conflict" +
@@ -1502,6 +1524,89 @@ class ProjectRepo:
                  self.path, rel)
         return True
 
+    def _abort_merge(self) -> None:
+        """``merge --abort`` that also works, and loses nothing, when files are written
+        next to the conflict (a hub record between the merge and its undo).
+
+        git refuses to undo a merge over a file it merged that was written since, and
+        the folder then stayed mid-merge, conflict markers in the user's file, every
+        later commit and sync refused until somebody used git by hand. A conflicted
+        file written since is reset without a word: the write was gone. So what was
+        written since the merge is staged and remembered first, and put back once the
+        merge is undone. git itself notices a write after that (the file differs from
+        what is staged) and refuses: then the same again.
+
+        Never raises; the caller asks ``in_conflict()`` whether the merge is gone (a
+        file another program holds open can still keep it)."""
+        head: dict = {}                 # written since: path -> the last commit's copy
+        late: dict = {}                 # … and the bytes to put back (None: deleted)
+        try:
+            for n in range(ABORT_TRIES):
+                fresh = self._written_since_merge()
+                if n and not fresh:
+                    break               # refused, and not because of a write
+                head.update((p, self._as_written(f"HEAD:{p}")) for p in fresh)
+                if head:
+                    # (plumbing: takes the names literally, and a file that is gone)
+                    self._git("update-index", "--add", "--remove", "--", *sorted(head),
+                              check=False)
+                    late = {p: self._content(p) for p in head}
+                self._git("merge", "--abort", check=False)
+                if not self.in_conflict():
+                    break
+        except Exception as exc:                # noqa: BLE001 — the caller reports it
+            log.warning("merge --abort failed in %s: %s", self.path, exc)
+        for rel, raw in late.items():
+            try:
+                self._put_back(rel, raw, head[rel])
+            except OSError as exc:
+                log.warning("%s: %s was written while a merge was undone and could not "
+                            "be put back: %s", self.path, rel, exc)
+
+    def _written_since_merge(self) -> list:
+        """The files of the unfinished merge that no longer are as git left them: one it
+        merged and staged that differs from the index now (also one it deleted that is
+        there again), or a conflicted one that is neither git's AUTO_MERGE copy nor
+        holds conflict markers. Without AUTO_MERGE (an older git) a conflicted file
+        counts as untouched. Links are left to git."""
+        state = self._status()
+        staged = {p for xy, p in state if xy[0] not in " ?"}
+        found = []
+        for xy, rel in state:
+            if os.path.islink(os.path.join(self.path, rel)):
+                continue
+            if "U" in xy or xy in ("AA", "DD"):
+                left, now = self._as_written(f"AUTO_MERGE:{rel}"), self._content(rel)
+                if left is not None and now != left and not _MARKERS.search(now or b""):
+                    found.append(rel)
+            elif xy[1] != " " and rel in staged:
+                found.append(rel)
+        return found
+
+    def _content(self, rel: str):
+        """The bytes of the project's file ``rel``, None when there is none."""
+        try:
+            with open(os.path.join(self.path, rel), "rb") as fh:
+                return fh.read()
+        except FileNotFoundError:
+            return None
+
+    def _put_back(self, rel: str, raw, undone) -> None:
+        """``raw`` (None: no file) as the file ``rel`` again after the undo of a merge
+        put ``undone``, the last commit's copy, there. Anything else there now is a
+        still newer write: that one stays."""
+        from .projects import put_file
+        now = self._content(rel)
+        if now != undone or now == raw:
+            return
+        path = os.path.join(self.path, rel)
+        if raw is None:
+            os.remove(path)
+        else:
+            os.makedirs(os.path.dirname(path), exist_ok=True)   # (went with its last file)
+            put_file(path, raw)
+        log.info("%s: %s was written while a merge was undone; kept", self.path, rel)
+
     def _as_written(self, blob: str):
         """The bytes git writes into a file for ``blob`` (``<tree>:<path>``, line endings
         and filters applied), or None."""
@@ -1520,12 +1625,9 @@ class ProjectRepo:
         return text or f"Merge branch '{self.current_branch()}' of origin"
 
     def _undo_merge(self, saved: list) -> None:
-        """``merge --abort`` (back to the committed tree: nothing of ours is lost)
-        and drop the copies a first sync saved for it."""
-        try:
-            self._git("merge", "--abort", check=False)
-        except (OSError, subprocess.SubprocessError) as exc:   # the next sync says so
-            log.warning("merge --abort failed in %s: %s", self.path, exc)
+        """Back to the committed tree (``_abort_merge``: nothing of ours is lost) and
+        drop the copies a first sync saved for it."""
+        self._abort_merge()                              # (failed: the next sync says so)
         for c in saved:                                  # new files: ours is in HEAD
             try:
                 os.remove(os.path.join(self.path, c))

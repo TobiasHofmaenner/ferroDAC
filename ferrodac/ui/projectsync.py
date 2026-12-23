@@ -619,15 +619,18 @@ class ProjectSyncService(QObject):
         if getattr(res, "retried", 0):
             log.info("project %s: files were written during the sync; committed and "
                      "merged again %d time(s): %s", pid[:8], res.retried, res.message)
-        if raced and not res.ok:
-            self._outrun(pid, res.message, backup)
-            return
+        pulled = list(getattr(res, "pulled", None) or [])
         if not getattr(res, "ok", False):
-            # taken, then the sync failed: one line says both, the failure last (a
-            # second line would overwrite the first in the status bar)
-            self._error(pid, getattr(res, "message", "") or "sync failed",
-                        backup=backup)
-            return
+            if raced:
+                self._outrun(pid, res.message, backup)
+            else:
+                # taken, then the sync failed: one line says both, the failure last (a
+                # second line would overwrite the first in the status bar)
+                self._error(pid, getattr(res, "message", "") or "sync failed",
+                            backup=backup)
+            if pulled:                         # merged before it failed (the push did not
+                self.synced.emit(pid, pulled)  # go through): the files are in the folder,
+            return                             # and the next sync will not name them again
         self._inflight.discard(pid)
         asked_by_image = pid in self._asset_reason
         self._asset_reason.discard(pid)
@@ -636,7 +639,6 @@ class ProjectSyncService(QObject):
         self._raced.pop(pid, None)
         self._ok_at[pid] = time.time()
         self._ok_msg[pid] = getattr(res, "message", "") or "Synced."
-        pulled = list(getattr(res, "pulled", None) or [])
         pushed = bool(getattr(res, "pushed", False))
         if pulled:
             self.synced.emit(pid, pulled)
