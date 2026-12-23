@@ -1136,10 +1136,10 @@ class DeviceManager(QObject):
         it, sequentially in that order. Every write is attempted; a failure does not
         stop the later ones. Each sink's outcome is noted on the device like a UI
         write's (_run_write): a failure goes into its descriptor's last_error, a
-        success clears that sink's earlier failure. On the GUI thread when done:
-        emit active_changed (and provenance_changed if the device re-declared a σ
-        model), drop the successfully written ids (a failed one stays pending, so it
-        can be retried or discarded), then call ``on_result([(sink_id, ok, msg)])``.
+        success clears that sink's earlier failure. On the GUI thread when done (and
+        announced, _on_op_result): drop the successfully written ids (a failed one
+        stays pending, so it can be retried or discarded), then call
+        ``on_result([(sink_id, ok, msg)])``.
         With nothing to write, ``on_result([])`` is called at once."""
         device = self._active.get(instance_id)
         items = self.saved_outputs(instance_id)
@@ -1167,9 +1167,6 @@ class DeviceManager(QObject):
                     results.append((sid, True, ""))
 
         def _finished(_op):
-            # _on_op_result has emitted active_changed (a 'restore' op) just before this
-            if device.take_provenance_dirty():
-                self.provenance_changed.emit()
             pending = self._saved_outputs.get(key)
             if pending is not None:
                 written = dict(writes)
@@ -1300,12 +1297,12 @@ class DeviceManager(QObject):
 
     def _on_op_result(self, lane: DeviceLane, op) -> None:
         """GUI thread: a lane op has run (or a write was rejected). Refresh what it
-        changed (a write: active_changed unless silent, then provenance_changed if the
-        device re-declared a σ model; connect/restore: active_changed; option: active
-        and available changed, then provenance_changed likewise), report it if it failed (_report_failure), then call
-        its on_done, also after a failure, so a dialog re-syncs to the unchanged
-        value. op None: the lane has closed and drained, so a retired lane is
-        forgotten."""
+        changed (a write: active_changed unless silent; connect/restore: active_changed;
+        option: active and available changed; then, after any of them,
+        provenance_changed if the device re-declared a σ model), report it if it failed
+        (_report_failure), then call its on_done, also after a failure, so a dialog
+        re-syncs to the unchanged value. op None: the lane has closed and drained, so a
+        retired lane is forgotten."""
         if op is None:
             with self._lanes_lock:
                 for iid, old in list(self._retiring.items()):
@@ -1317,20 +1314,17 @@ class DeviceManager(QObject):
         if op.kind == "write":
             if not op.silent:
                 self.active_changed.emit()
-            # A σ-model re-declaration (e.g. Keithley range) rides even SILENT writes,
-            # so its change-log entry is captured without a full active_changed rebuild.
-            take = getattr(lane.device, "take_provenance_dirty", None)
-            if take is not None and take():
-                self.provenance_changed.emit()
         elif op.kind in ("connect", "restore"):
             self.active_changed.emit()
         elif op.kind == "option":
             self.active_changed.emit()
             self.available_changed.emit()
-            # an option can re-declare a σ model too (the sensor type of an SDL200)
-            take = getattr(lane.device, "take_provenance_dirty", None)
-            if take is not None and take():
-                self.provenance_changed.emit()
+        # Whatever ran may have re-declared a σ model: a write (the Keithley's range), an
+        # option (an SDL200's sensor type), a restore of either. It rides even SILENT
+        # writes, so its change-log entry is captured without an active_changed rebuild.
+        take = getattr(lane.device, "take_provenance_dirty", None)
+        if take is not None and take():
+            self.provenance_changed.emit()
         if op.state == FAILED:
             # a _ConfigOp names its device (it may be on the device-less misc lane)
             iid = getattr(op, "instance_id", None) \
