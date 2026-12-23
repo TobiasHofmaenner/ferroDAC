@@ -1342,6 +1342,7 @@ class ProjectRepo:
                 if not ok:
                     return SyncResult(False, f"Not synced: {line}.")
                 backup = line
+            pulled: list = []
             note = ""                                    # a conflict the merge resolved
             for attempt in (1, 2):
                 ok, msg, remote_head = self._integrate(cred, keep, author, message, met)
