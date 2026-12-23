@@ -146,7 +146,7 @@ held 0.7 s longer per 30 s than before.
 ## Tested, and not tested
 
 **On a real SDL200** (2026-12-23, Linux, an FTDI FT232R cable, one sensor at room
-temperature): the driver found the meter in about 1 s, connected, and read T1 at
+temperature): the driver found the meter in 1.1–1.3 s, connected, and read T1 at
 23.2–23.3 °C with "No sensor" on T2–T4, as a plain recording just before and after did.
 With the port set to 115200 baud from outside, it lost two polls and recovered by itself.
 It also reads the five recordings made that day (about 3000 rounds in all; two recordings
