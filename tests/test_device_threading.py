@@ -177,7 +177,7 @@ def test_probe_claimed_leaves_a_busy_port_for_the_next_pass(arb, monkeypatch, ca
     assert not arb.is_claimed("COMT1")                   # …and still releases
 
 
-# -- the six probing serial drivers against Windows open semantics ------------------- #
+# -- the serial drivers against Windows open semantics -------------------------------- #
 #
 # On Windows a second open of a port fails ("Access is denied"), even from the same
 # process. Before the claim contract a discovery probe and a device connect could open
@@ -185,7 +185,9 @@ def test_probe_claimed_leaves_a_busy_port_for_the_next_pass(arb, monkeypatch, ca
 # a probe that lost cached the port as "not mine" for good. These run each driver's
 # REAL discover() and connect() over winserial_fake's exclusive ports.
 
-_PROBING = ("tpg256a", "modbus_temp", "lsc", "keithley6221", "lsa31", "qms200")
+# (the SDL200 driver only listens, under the same claims)
+_PROBING = ("tpg256a", "modbus_temp", "lsc", "keithley6221", "lsa31", "qms200",
+            "extech_sdl200")
 
 
 class _FastTime:
@@ -214,6 +216,7 @@ def _driver(name):
         "keithley6221": lambda p: mod.Keithley6221Device(mod.ProbeResult(port=p)),
         "lsa31": lambda p: mod.LSA31Device(mod.ProbeResult(port=p)),
         "qms200": lambda p: mod.QMS200Device(mod.ProbeResult(p, 19200, 4)),
+        "extech_sdl200": lambda p: mod.SDL200Device(mod.MeterInfo(p)),
     }[name]
     cls = type(make("COM_X"))
     return mod, cls, make

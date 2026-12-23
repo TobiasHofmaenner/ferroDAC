@@ -1150,6 +1150,27 @@ def test_set_option_sync_runs_on_lane_after_pending_write(qapp):
         mgr.stop()
 
 
+def test_an_option_that_redeclares_an_accuracy_reports_it(qapp):
+    """The charts' uncertainty bands are read again only on provenance_changed. A
+    write that changes a σ model emitted it, an option that does (the sensor type of an
+    SDL200) did not, so the bands kept the old accuracy."""
+    from ferrodac.core.uncertainty import Abs
+    mgr = DeviceManager([], engine=None, registry=None)
+    dev = _Opt()
+    changed: list = []
+    mgr.provenance_changed.connect(lambda: changed.append(1))
+    dev._on_option = lambda key, value: dev.set_uncertainty("ch", Abs(0.5))
+    mgr._active[dev.instance_id] = dev
+    try:
+        mgr.set_option(dev.instance_id, "mode", "fast")
+        assert _spin(qapp, lambda: changed == [1])
+        mgr.set_option(dev.instance_id, "mode", "fast")      # the same model: nothing new
+        _spin(qapp, lambda: False, timeout=0.2)
+        assert changed == [1]
+    finally:
+        mgr.stop()
+
+
 def test_write_sync_ttl_bounds_the_wait_and_never_applies_late(qapp):
     """A remote command's TTL travels into the lane: a write_sync still queued when its
     ttl runs out returns (False, 'expired, not applied') at once, well inside

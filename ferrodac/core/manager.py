@@ -1302,7 +1302,7 @@ class DeviceManager(QObject):
         """GUI thread: a lane op has run (or a write was rejected). Refresh what it
         changed (a write: active_changed unless silent, then provenance_changed if the
         device re-declared a σ model; connect/restore: active_changed; option: active
-        and available changed), report it if it failed (_report_failure), then call
+        and available changed, then provenance_changed likewise), report it if it failed (_report_failure), then call
         its on_done, also after a failure, so a dialog re-syncs to the unchanged
         value. op None: the lane has closed and drained, so a retired lane is
         forgotten."""
@@ -1327,6 +1327,10 @@ class DeviceManager(QObject):
         elif op.kind == "option":
             self.active_changed.emit()
             self.available_changed.emit()
+            # an option can re-declare a σ model too (the sensor type of an SDL200)
+            take = getattr(lane.device, "take_provenance_dirty", None)
+            if take is not None and take():
+                self.provenance_changed.emit()
         if op.state == FAILED:
             # a _ConfigOp names its device (it may be on the device-less misc lane)
             iid = getattr(op, "instance_id", None) \
