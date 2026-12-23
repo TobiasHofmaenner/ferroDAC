@@ -205,6 +205,18 @@ def test_chart_menu_lists_manual_triggers_and_places_the_tag(qapp, make_window):
     _pump(qapp, lambda: host.runner.wait_idle(0.01), 15.0)
 
 
+def test_chart_menu_offers_a_just_added_procedure_as_off(qapp, make_window, monkeypatch):
+    """Until the runner's thread has reported an instance's state (a moment after it
+    was added; longer on a busy PC) the menu listed it like an enabled one, so a
+    click placed its trigger and nothing ran. Unknown counts as off, as on the card."""
+    w = make_window()
+    host, _pid = _add_pumpdown(w)
+    monkeypatch.setattr(host, "state", lambda pid: None)
+    chart = w.dashboard.panel(w.dashboard.default_sink_id)
+    entries = chart.procedure_menu_entries(time.time())
+    assert [e[0] for e in entries] == ["Enable and run: Pump-down time"]
+
+
 # -- a run end to end -----------------------------------------------------------------
 def test_run_at_end_to_end_writes_block_plot_and_result(qapp, make_window):
     from ferrodac.procedures.context import NAMESPACE
