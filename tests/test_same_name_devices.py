@@ -7,8 +7,8 @@ import time
 import pytest
 
 from ferrodac.core.base import BaseDevice
-from ferrodac.core.device import (Interface, Param, RateControl, RateMode, Sink, SinkKind,
-                                  Source)
+from ferrodac.core.device import (DeviceDescriptor, Interface, Param, RateControl, RateMode,
+                                  Sink, SinkKind, Source)
 from ferrodac.core.devicenames import (DeviceFacts, bench_of, device_title, distinguish,
                                        identity_text, local_facts, recorded_facts,
                                        remote_facts)
@@ -44,6 +44,10 @@ def _d(ident, name=TPG, **kw):
     # a field that separates only some: the rest by the next one that can
     ([_d("a", port="COM6"), _d("b", port="COM7"), _d("c", bench="labor1", port="COM6")],
      {"a": "durga, COM6", "b": "durga, COM7", "c": "labor1"}),
+    # … the same way: asset tags first, though a colleague's device never shows one here
+    ([_d("a", asset_tag="LAB-1", port="COM6"), _d("b", asset_tag="LAB-2", port="COM7"),
+      _d("c", bench="labor1", port="COM6")],
+     {"a": "durga, LAB-1", "b": "durga, LAB-2", "c": "labor1"}),
     ([_d("a", port="COM6"), _d("b", port="COM6"), _d("c", bench="labor1")],
      {"a": "durga, #1", "b": "durga, #2", "c": "labor1"}),
     # one of which nothing is known does not take the others' ports away
@@ -437,6 +441,29 @@ def test_a_label_does_not_change_when_a_device_goes_away_or_is_hidden(bench):
 
 
 @pytest.mark.ui
+def test_removing_one_does_not_rename_the_other_for_good(bench):
+    """Remove on a device first recorded in this session: the store's record of it is
+    read off the GUI thread, so it has no port at all for a moment, and its record does
+    not say which port it had. The one that stays keeps its label all the same."""
+    db, manager, add = bench
+    a, b = add("COM6"), add("COM7")
+    names = db.source_names()
+    recorded: dict = {}
+    db._historic_sources = lambda: [(f"{d}/{s}", ch, TPG, "mbar", "float")
+                                    for d in recorded for s, ch in (("ch1", "Pirani"),
+                                                                    ("ch2", "Cathode"))]
+    db._historic_devices = lambda: recorded
+    manager.remove("tpg:COM7")
+    db.refresh_ports()
+    assert db.source_port(f"{b}/ch1") is None
+    recorded[b] = {"name": TPG, "driver": "", "instance_id": "x"}    # the store answers
+    db.refresh_ports()
+    assert db.source_port(f"{b}/ch1").kind == "historic"
+    assert db.source_names() == names
+    assert names[f"{a}/ch1"] == "Pirani · TPG 256 A (COM6)"
+
+
+@pytest.mark.ui
 def test_a_recorded_device_is_told_apart_from_its_record(bench):
     """After a restart the unplugged one is known from the store only."""
     db, _m, add = bench
@@ -482,6 +509,27 @@ def test_a_clash_that_comes_and_goes_renames_the_curve_in_place(bench):
     _remote(db, "r1", "Lab gauge")                              # its own bench renames it
     assert db.source_names()["r1/ch1"] == "Pirani · Lab gauge"
     assert curve.name() == "Load lock · TPG 256 A"
+
+
+@pytest.mark.ui
+def test_a_channel_bound_before_the_labels_are_worked_out_is_renamed(bench):
+    """A layout restored before the hub names a colleague's device has the route first
+    and the port later. Whichever comes first then, the chart taking the port or the
+    labels, the legend says which device it is."""
+    db, _m, add = bench
+    add("COM6")
+    pid = db.add_panel("chart")
+    db._routes["r1/ch1"] = {pid}                                # as a restore leaves it
+    label_sync = db._sync_device_labels
+
+    def bind_first():
+        db._apply_route("r1/ch1", pid)
+        label_sync()
+    db._sync_device_labels = bind_first
+    _remote(db, "r1")
+    chart = db.panel(pid)
+    assert [lab.text for _s, lab in chart._legend.items] == ["Pirani · TPG 256 A (labor1)"]
+    assert chart._curves["r1/ch1"].name() == db.source_names()["r1/ch1"]
 
 
 @pytest.mark.ui
@@ -571,6 +619,69 @@ def test_a_typed_asset_tag_is_used_at_once(window):
     w._on_device_meta_saved()                                   # (the dialog's on_saved)
     assert [w.dashboard.source_names()[f"{d}/ch1"] for d in (a, b)] == [
         "Pirani · TPG 256 A (LAB-1)", "Pirani · TPG 256 A (LAB-2)"]
+    _remote(w.dashboard, "r1")                                  # a colleague's: untagged
+    assert [w.dashboard.source_names()[f"{d}/ch1"] for d in (a, b, "r1")] == [
+        "Pirani · TPG 256 A (durga, LAB-1)", "Pirani · TPG 256 A (durga, LAB-2)",
+        "Pirani · TPG 256 A (labor1)"]
+
+
+@pytest.mark.ui
+def test_an_asset_tag_set_through_the_api_is_used_at_once(window, monkeypatch):
+    import types
+
+    from ferrodac.ui.appcontrol import build_control_surface
+    w, a, b = window
+    monkeypatch.setattr(w, "_gui_bridge", types.SimpleNamespace(     # (this IS the GUI
+        post_and_wait=lambda fn, **_kw: fn()))                       # thread: run inline)
+    surface = build_control_surface(w)
+    for iid, tag in (("tpg:COM6", "LAB-1"), ("tpg:COM7", "LAB-2")):
+        surface.dispatch("device.set_meta", {"instance_id": iid, "asset_tag": tag},
+                         scope="control")
+    assert [w.dashboard.source_names()[f"{d}/ch1"] for d in (a, b)] == [
+        "Pirani · TPG 256 A (LAB-1)", "Pirani · TPG 256 A (LAB-2)"]
+
+
+@pytest.mark.ui
+def test_where_a_wrong_pick_writes_to_the_wrong_device(window, monkeypatch):
+    """The saved-outputs and failed-write messages, the journal's title (the asset tag
+    is typed there) and the Devices window's cards (Configure, Remove)."""
+    from qtpy.QtWidgets import QLabel
+
+    from ferrodac.ui.docks import DeviceCard
+    w, _a, b = window
+    saved = {"tpg:COM6": 3e-4, "tpg:COM7": 5e-2}
+    monkeypatch.setattr(w.manager, "saved_outputs",
+                        lambda iid: [("sp", "Setpoint", saved[iid], 0.0)])
+    w._saved_notice_ids = list(saved)
+    w._show_saved_outputs_notice()
+    line = w.statusBar().currentMessage()
+    assert "TPG 256 A · COM6 (sp=0.0003 mbar); TPG 256 A · COM7 (sp=0.05 mbar)" in line
+    w._on_device_op_failed("tpg:COM7", "write", "no answer")
+    assert "TPG 256 A · COM7: write failed" in w.statusBar().currentMessage()
+    dlg = w._open_device_meta("tpg:COM7")
+    assert dlg.windowTitle() == "Notes & journal — TPG 256 A · COM7"
+    dlg.close()
+
+    w._open_devices()
+    panel = w._devices_win.panel
+
+    def cards(layout):
+        items = [layout.itemAt(i).widget() for i in range(layout.count())]
+        return [(c.desc.instance_id, [x.text() for x in c.findChildren(QLabel, "WhichDevice")])
+                for c in items if isinstance(c, DeviceCard)]
+    assert cards(panel._active_layout) == [("tpg:COM6", ["COM6"]), ("tpg:COM7", ["COM7"])]
+    _remote(w.dashboard, "r1")                                  # it follows at once
+    assert cards(panel._active_layout) == [("tpg:COM6", ["durga, COM6"]),
+                                           ("tpg:COM7", ["durga, COM7"])]
+    theirs = DeviceDescriptor("tpg:COM6", "tpg256a", TPG, Interface("hub", {}))
+    monkeypatch.setattr(w.hub, "active_remote", lambda: {"ferrodac@labor1": [("r1", theirs)]})
+    panel._rebuild_remote()
+    assert cards(panel._remote_layout) == [("tpg:COM6", ["labor1"])]
+    w.dashboard.remove_remote_device("r1")
+    w.manager.rename("tpg:COM6", "Load lock gauge")             # no clash: as before
+    w.dashboard.refresh_ports()
+    assert [c[1] for c in cards(panel._active_layout)] == [[], []]
+    w._devices_win.close()
 
 
 @pytest.mark.ui

@@ -124,11 +124,13 @@ def distinguish(devices: Iterable[DeviceFacts]) -> dict[str, str]:
     another one; a device with a name of its own is not in the result.
 
     The first field that separates a set names its devices. Where it separates only
-    some (two here, one on another bench) the rest are told apart by the next one that
-    can: "durga, COM6", "durga, COM7", "labor1". A field counts only when every device
-    of the set has it, so that one kind of answer names them all; failing that, when at
-    least two have one that differs. Nothing separates them: "#1", "#2", in the order
-    they were first added on this computer, others after them by id.
+    some (two here, one on another bench) the rest are told apart the same way among
+    themselves, from the first field on: "durga, COM6", "durga, COM7", "labor1", or
+    "durga, LAB-1", "durga, LAB-2" when those two have asset tags (a colleague's never
+    shows one here). A field counts only when every device of the set has it, so that
+    one kind of answer names them all; failing that, when at least two have one that
+    differs. Nothing separates them: "#1", "#2", in the order they were first added on
+    this computer, others after them by id.
 
     Devices without a name (channels only the hub holds) are all "Unknown device":
     they are only numbered, there is nothing else to tell."""
@@ -149,13 +151,13 @@ def distinguish(devices: Iterable[DeviceFacts]) -> dict[str, str]:
         values = {} if not name else {
             d.id: tuple("" if i == 0 and shared.get(d.journal_key, 0) > 1 else f(d)
                         for i, f in enumerate(_FIELDS)) for d in group}
-        out.update(_separate([d.id for d in group], values, number, 0))
+        out.update(_separate([d.id for d in group], values, number))
     return out
 
 
-def _separate(ids: list, values: dict, number: dict, start: int) -> dict[str, str]:
-    """:func:`distinguish` for one set, using the fields from ``start`` on."""
-    fields = range(start, len(_FIELDS)) if values else ()
+def _separate(ids: list, values: dict, number: dict) -> dict[str, str]:
+    """:func:`distinguish` for one set. It splits the set into smaller ones, so it ends."""
+    fields = range(len(_FIELDS)) if values else ()
     for everyone in (True, False):
         for f in fields:
             have = {i: values[i][f] for i in ids if values[i][f]}
@@ -167,7 +169,7 @@ def _separate(ids: list, values: dict, number: dict, start: int) -> dict[str, st
                 if value and len(part) == 1:
                     out[part[0]] = value
                     continue
-                rest = _separate(part, values, number, f + 1)
+                rest = _separate(part, values, number)
                 out.update({i: f"{value}, {r}" if value else r for i, r in rest.items()})
             return out
     return {i: number[i] for i in ids}

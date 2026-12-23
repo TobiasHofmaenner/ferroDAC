@@ -1077,7 +1077,8 @@ class MainWindow(QMainWindow):
         if getattr(self, "_devices_win", None) is None:
             win = DevicesWindow(self.manager, self._open_config,
                                 hub=getattr(self, "hub", None),
-                                interactions=self.interactions, parent=self)
+                                interactions=self.interactions, parent=self,
+                                dashboard=self.dashboard)
             win.destroyed.connect(lambda: setattr(self, "_devices_win", None))
             self._devices_win = win
         self._devices_win.show()
@@ -2605,13 +2606,20 @@ class MainWindow(QMainWindow):
         for pid in gone:      # AGENT: close them on the hub too, else viewers keep ghost cards
             self.hub.close_prompt(pid, by="device removed")
 
+    def _device_title(self, instance_id: str) -> str:
+        """A device of this computer as a heading or a message names it: told apart from
+        a same-named one (DESIGN §6.2); its id when the manager has no descriptor."""
+        desc = self.manager.descriptor(instance_id)
+        if desc is None:
+            return instance_id
+        return self.dashboard.device_title(desc.uuid or instance_id, desc.name)
+
     def _on_device_op_failed(self, instance_id, what, message) -> None:
         """A device op failed (manager.device_op_failed): show it in the status bar
         for 8 s, under the device's name (its id when the manager has no descriptor).
         A failed write or option change also stays in the device's last_error until
         that sink or option next succeeds (or the device reconnects)."""
-        desc = self.manager.descriptor(instance_id)
-        name = desc.name if desc is not None else instance_id
+        name = self._device_title(instance_id)
         self.statusBar().showMessage(f"⚠ {name}: {what} failed — {message}", 8000)
 
     def _note_saved_outputs(self, instance_id) -> None:
@@ -2636,7 +2644,7 @@ class MainWindow(QMainWindow):
             units = sink_units(desc)
             vals = ", ".join(f"{sid}={sink_value_text(saved, units.get(sid, ''))}"
                              for sid, _name, saved, _cur in items)
-            parts.append(f"{desc.name if desc else iid} ({vals})")
+            parts.append(f"{self._device_title(iid)} ({vals})")
         if not parts:
             return
         msg = (f"Saved outputs not applied: {'; '.join(parts)} — open the device's "
@@ -4213,7 +4221,8 @@ class MainWindow(QMainWindow):
         """Open the lab-journal / notes editor for a device. Returns the dialog."""
         dlg = DeviceMetaDialog(self.manager, instance_id, self._device_meta(),
                                on_saved=self._on_device_meta_saved,
-                               focus_notes=focus_notes, parent=self)
+                               focus_notes=focus_notes, parent=self,
+                               heading=self._device_title(instance_id))
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.show()
         return dlg
@@ -5200,10 +5209,8 @@ class MainWindow(QMainWindow):
             dlg.raise_()
             dlg.activateWindow()
             return
-        desc = self.manager.descriptor(instance_id)
-        dlg = ConfigDialog(self.manager, instance_id, self, heading="" if desc is None
-                           else self.dashboard.device_title(desc.uuid or instance_id,
-                                                            desc.name))
+        dlg = ConfigDialog(self.manager, instance_id, self,
+                           heading=self._device_title(instance_id))
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.destroyed.connect(lambda *_: self._dialogs.pop(instance_id, None))
         self._dialogs[instance_id] = dlg

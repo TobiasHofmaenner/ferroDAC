@@ -54,6 +54,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from ..core.devicenames import natural_key
 from ..core.manager import DeviceManager
 from ..core.device import DeviceDescriptor, RateMode, SinkKind, is_simulated
 from ..core.reading import status_text
@@ -243,7 +244,9 @@ class SourceCard(QFrame):
 # --------------------------------------------------------------------------- #
 class DeviceCard(QFrame):
     def __init__(self, desc: DeviceDescriptor, active: bool, on_action,
-                 on_configure=None, awaiting=False, parent=None):
+                 on_configure=None, awaiting=False, parent=None, *, qual: str = ""):
+        """``qual``: what tells the device from another of the same name (DESIGN §6.2),
+        on a line of its own: the header row is full."""
         super().__init__(parent)
         self.desc = desc
         self.setObjectName("DeviceCard")
@@ -282,6 +285,11 @@ class DeviceCard(QFrame):
         btn.clicked.connect(lambda: on_action(desc.instance_id))
         header.addWidget(btn)
         lay.addLayout(header)
+        if qual:
+            which = QLabel(qual)
+            which.setObjectName("WhichDevice")
+            which.setStyleSheet("font-size:12px; font-weight:700; color:#aeb8c6;")
+            lay.addWidget(which)
 
         bits = [desc.status.value]
         if desc.firmware:
@@ -982,10 +990,13 @@ class DevicesPanel(QWidget):
     SPLIT_SAVE_MS = 400                  # a drag's last move → save the proportions
 
     def __init__(self, manager: DeviceManager, on_configure, hub=None,
-                 interactions=None, parent=None):
+                 interactions=None, parent=None, *, dashboard=None):
+        """``dashboard``: tells same-named devices apart on their cards (DESIGN §6.2);
+        without one they show their plain names."""
         super().__init__(parent)
         self.manager = manager
         self.on_configure = on_configure
+        self._dashboard = dashboard
         self._hub = hub
         self._interactions = interactions   # PendingInteractions — the '⏳ awaiting' badge
         root = QVBoxLayout(self)
@@ -1036,6 +1047,8 @@ class DevicesPanel(QWidget):
             interactions.changed.connect(self._rebuild_active)
         if hub is not None:
             hub.remote_available_changed.connect(self._rebuild_remote)
+        if dashboard is not None:
+            dashboard.device_labels_changed.connect(self._refresh_names)
         self._rebuild_available()
         self._rebuild_active()
         self._rebuild_remote()
@@ -1112,6 +1125,15 @@ class DevicesPanel(QWidget):
         super().hideEvent(event)
 
     # -- the lists --
+    def _qual(self, device_id: str) -> str:
+        """What tells a running device from another of its name: its card has Configure
+        and Remove. (One that is only offered has no channels yet: not told apart.)"""
+        return self._dashboard.device_qual(device_id) if self._dashboard is not None else ""
+
+    def _refresh_names(self) -> None:
+        self._rebuild_active()
+        self._rebuild_remote()
+
     def _rebuild_available(self):
         descs, hidden = self._offered(self.manager.available_descriptors())
         self._fill(self._avail_layout, descs, active=False)
@@ -1127,13 +1149,16 @@ class DevicesPanel(QWidget):
         # user-initiated add (user=True → auto-curates its channels); remove as-is
         on_action = (self.manager.remove if active
                      else lambda iid: self.manager.add(iid, user=True))
-        for desc in sorted(descs, key=lambda d: d.name):
+        quals = {d.instance_id: self._qual(d.uuid or d.instance_id) if active else ""
+                 for d in descs}
+        for desc in sorted(descs, key=lambda d: (d.name, natural_key(quals[d.instance_id]))):
             awaiting = bool(active and self._interactions is not None
                             and self._interactions.has_pending(
                                 getattr(desc, "uuid", None), desc.instance_id))
             layout.addWidget(
                 DeviceCard(desc, active, on_action,
-                           self.on_configure if active else None, awaiting=awaiting)
+                           self.on_configure if active else None, awaiting=awaiting,
+                           qual=quals[desc.instance_id])
             )
         layout.addStretch(1)
 
@@ -1147,20 +1172,21 @@ class DevicesPanel(QWidget):
         active = self._hub.active_remote() if self._hub is not None else {}
         total = hidden = 0
         for agent in sorted(set(avail) | set(active)):
-            rows = []                                    # (kind, desc, uuid)
+            rows = []                                    # (kind, desc, uuid, qual)
             offered, n_hidden = self._offered(avail.get(agent, []))
             hidden += n_hidden
             for desc in sorted(offered, key=lambda d: d.name):
-                rows.append(("add", desc, None))
-            for uuid, desc in sorted(active.get(agent, []), key=lambda t: t[1].name):
-                rows.append(("remove", desc, uuid))
+                rows.append(("add", desc, None, ""))
+            rows += sorted((("remove", d, u, self._qual(u))
+                            for u, d in active.get(agent, [])),
+                           key=lambda r: (r[1].name, natural_key(r[3])))
             if not rows:
                 continue
             hdr = QLabel(f"on {agent}")
             hdr.setStyleSheet("color:#8b95a4; font-size:11px; font-weight:700;"
                               " margin-top:4px;")
             self._remote_layout.addWidget(hdr)
-            for kind, desc, uuid in rows:
+            for kind, desc, uuid, qual in rows:
                 if kind == "add":
                     on_action = (lambda iid, aid=agent:
                                  self._hub.request_add_remote(aid, iid))
@@ -1168,7 +1194,8 @@ class DevicesPanel(QWidget):
                 else:
                     on_action = (lambda _iid, u=uuid:
                                  self._hub.request_remove_remote(u))
-                    self._remote_layout.addWidget(DeviceCard(desc, True, on_action))
+                    self._remote_layout.addWidget(
+                        DeviceCard(desc, True, on_action, qual=qual))
                 total += 1
         self._remote_layout.addStretch(1)
         self._remote_label.setText(self._header("On other clients", total, hidden))
@@ -1200,7 +1227,9 @@ class DeviceMetaDialog(QDialog):
                ("asset_tag", "Asset tag", "asset_tag")]
 
     def __init__(self, manager, instance_id, devmeta, on_saved=None,
-                 focus_notes=False, parent=None):
+                 focus_notes=False, parent=None, heading: str = ""):
+        """``heading``: the device's name as the window's title shows it (with what
+        tells it from a same-named one); "" = its plain name."""
         super().__init__(parent)
         from ..core.devicemeta import device_key
         self._iid = instance_id
@@ -1208,7 +1237,8 @@ class DeviceMetaDialog(QDialog):
         self._on_saved = on_saved
         desc = manager.descriptor(instance_id)
         self._key = (device_key(desc) if desc else "") or instance_id
-        self.setWindowTitle(f"Notes & journal — {desc.name if desc else instance_id}")
+        self.setWindowTitle(
+            f"Notes & journal — {heading or (desc.name if desc else instance_id)}")
         self.setMinimumWidth(460)
         user = devmeta.get(self._key)
 
@@ -1474,7 +1504,7 @@ class DevicesWindow(QMainWindow):
     DevicesPanel; the panel is unchanged."""
 
     def __init__(self, manager: DeviceManager, on_configure, hub=None,
-                 interactions=None, parent=None):
+                 interactions=None, parent=None, *, dashboard=None):
         super().__init__(parent)
         self.setWindowTitle("ferroDAC — Devices")
         self.setAttribute(Qt.WA_DeleteOnClose, True)
@@ -1483,7 +1513,7 @@ class DevicesWindow(QMainWindow):
             "QMainWindow,QWidget{background:#0e1116;color:#c7d0db;}"
             "QScrollArea{border:none;}")
         self.panel = DevicesPanel(manager, on_configure, hub=hub,
-                                  interactions=interactions)
+                                  interactions=interactions, dashboard=dashboard)
         self.setCentralWidget(self.panel)
 
 

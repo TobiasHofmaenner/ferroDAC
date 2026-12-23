@@ -651,9 +651,11 @@ class Dashboard(QObject):
         # chart's Y zoom, a waterfall's colour range): the app saves it
         self.on_view_changed = None
         self._restore_problems: list = []
-        # every device with a port, offline and recorded ones too: device id -> its
-        # DeviceFacts, what tells it from a same-named one, and the label each of its
-        # channels was last shown under (_sync_device_labels)
+        # device id -> its DeviceFacts, of every device that had a port in this session:
+        # kept when it has none (Remove, until the store's record of it is read), so it
+        # comes back under the port it had. Then, for the devices with a port: what
+        # tells each from a same-named one, and the label each of its channels was last
+        # shown under (_sync_device_labels)
         self._device_facts: dict[str, devicenames.DeviceFacts] = {}
         self._device_quals: dict[str, str] = {}
         self._shown_labels: dict[str, str] = {}
@@ -1842,7 +1844,6 @@ class Dashboard(QObject):
             names[did] = names.get(did) or (port.origin or "").strip()
         facts = {did: self._device_facts.get(did) or devicenames.DeviceFacts(did, name)
                  for did, name in names.items()}
-        self._device_facts = {d: f for d, f in self._device_facts.items() if d in facts}
         quals = devicenames.distinguish(facts.values())
         labels = {}
         for did, port in ports:
@@ -2510,6 +2511,9 @@ class Dashboard(QObject):
         if sink is None or src is None:
             return None
         if sink.kind == "display":
+            # a port bound before _sync_device_labels has seen it: what the display
+            # shows now, so that the sync knows to rename it
+            self._shown_labels.setdefault(source_key, src.label)
             return sink.panel.add_source(source_key, src)   # bool: accepted / refused
         elif sink.kind == "processor":
             proc = self._processors.get(sink.sink_id)
