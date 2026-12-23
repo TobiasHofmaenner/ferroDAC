@@ -181,7 +181,7 @@ class Stepped(SDL200):
         while time_of(self)() < end and self.error is None:
             try:
                 self.pump()
-            except Exception as exc:         # as SDL200._run does
+            except OSError as exc:           # as SDL200._run does
                 self.error = exc
 
     def wait_round(self, timeout: float) -> set:
