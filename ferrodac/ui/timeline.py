@@ -1313,7 +1313,7 @@ class TimelineWindow(QtWidgets.QMainWindow):
         at both ends, so a name that tells same-named devices apart goes on two lines,
         the device over the channel, each fitted to the smallest preview (the channel
         leaves room for the axis' own scale, " (x0.001)")."""
-        name, tail = self._name(key), self._tail(key)
+        name, tail = str(self._name(key)), self._tail(key)
         if not tail:
             return name
         channel, _, device = name.removesuffix(tail).partition(" · ")

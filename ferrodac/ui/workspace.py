@@ -2399,7 +2399,8 @@ class Dashboard(QObject):
         self.on_procedure_route(pid, sink, bound)
 
     def sink_ports(self) -> list:
-        return sorted(self._sinks.values(), key=lambda p: (p.kind != "device", p.name))
+        return sorted(self._sinks.values(), key=lambda p: (
+            p.kind != "device", p.name, devicenames.natural_key(p.qual)))
 
     def compatible_sinks(self, source_key: str) -> list:
         src = self._sources.get(source_key)
