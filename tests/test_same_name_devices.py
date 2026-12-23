@@ -460,6 +460,11 @@ def test_channels_only_the_hub_knows_group_per_device(bench):
         "device:u1": "Unknown device #1  (2)", "device:u2": "Unknown device #2  (1)"}
     assert "Device id: u1" in sp._groups["device:u1"]._btn.toolTip()
     assert db.source_names()["u1/p"] == "Pressure"              # a flat label as before
+    db._historic_sources = lambda: [*hub, ("ui/slider9", "Slider 9", "", "", "float")]
+    db.refresh_ports()                                          # an input of an old layout
+    sp.refresh()                                                # is no device: not numbered
+    assert _headers(sp)["Unknown device"] == "Unknown device  (1)"
+    assert _headers(sp)["device:u2"] == "Unknown device #2  (1)"
     db._historic_sources = lambda: hub[:1]                      # one: nothing to number
     db.refresh_ports()
     sp.refresh()

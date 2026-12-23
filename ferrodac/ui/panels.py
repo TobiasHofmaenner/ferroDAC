@@ -743,7 +743,9 @@ def _rename_curve(legend, curve, source) -> None:
     """Give a drawn curve, and its legend entry, the source's present label."""
     name = getattr(source, "label", source.name)
     curve.opts["name"] = name
-    label = legend.getLabel(curve) if legend is not None else None
+    if legend is None:
+        return
+    label = legend.getLabel(curve)
     if label is not None:
         label.setText(name)
         legend.updateSize()

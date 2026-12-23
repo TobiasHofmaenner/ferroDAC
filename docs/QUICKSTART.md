@@ -216,6 +216,19 @@ colours on its own: choose the colour in **⚙** to share it, even if it is the
 one the channel shows. The **⚙** on the device's header opens the device's
 configuration and controls.
 
+**Two devices with the same name.** Two TPG 256 A, or yours and a colleague's, are two
+groups in **Sources**, each with its own **⚙**. As long as their names are the same,
+ferroDAC adds what tells them apart: the asset tag from the device's journal if both
+have one, else the computer they are connected to, the port, the instrument's serial
+number, or a number (*#1*, *#2*). The header then says *TPG 256 A · COM6*, and charts,
+readouts, the Timeline and exports say *Pirani · TPG 256 A (COM6)*. Hover the header
+for the driver, port and ids. To use your own words, rename one of the devices
+(**⚙** on its header ▸ *Name* ▸ **Rename**). A device that is switched off or hidden
+still counts, so a name does not change when you unplug something. A device's controls
+always say which device they belong to: *Setpoint · TPG 256 A* in a slider's
+**Route ▾** menu. Channels that only the hub still knows, of a device it has no name
+for, are listed as *Unknown device #1*, *#2*.
+
 ## 4. Create a project
 
 In the **Project** menu choose **＋ Project** and pick a folder. The project

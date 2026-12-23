@@ -89,6 +89,9 @@ class _LiveDerivedReading(Reading):
 # the kinds of source a device produces: here, on the hub, or recorded earlier. Any
 # other kind (an input, a detector, a processor output) belongs to its panel or node
 DEVICE_KINDS = ("device", "remote", "historic")
+# key prefixes that are no device id: what an input panel or a CV detector recorded is
+# a "historic" source too once its panel is gone
+_NO_DEVICE = ("ui", "cv")
 
 
 @dataclass
@@ -108,6 +111,12 @@ class SourcePort:
     #                      "" = the name is the device's own. In memory only, set by the
     #                      Dashboard (_sync_device_labels, DESIGN §6.2)
     identity: str = ""   # that device's full identity, for tooltips; "" without a qual
+
+    @property
+    def device_id(self) -> str:
+        """The id of the device that produces it, "" when none does."""
+        did = self.key.split("/", 1)[0] if self.kind in DEVICE_KINDS else ""
+        return "" if did in _NO_DEVICE else did
 
     @property
     def label(self) -> str:
@@ -161,8 +170,8 @@ def source_groups(ports: Iterable[SourcePort]) -> list[SourceGroup]:
     together, COM6 before COM10."""
     by_id: dict[str, list] = {}
     for p in ports:
-        gid = (f"device:{p.key.split('/', 1)[0]}" if p.kind in DEVICE_KINDS
-               else p.origin or devicenames.UNKNOWN_DEVICE)
+        did = p.device_id
+        gid = f"device:{did}" if did else p.origin or devicenames.UNKNOWN_DEVICE
         by_id.setdefault(gid, []).append(p)
     out = [SourceGroup(gid, next((p for p in ps if p.kind in ("device", "remote")),
                                  next((p for p in ps if p.origin), ps[0])), ps)
@@ -201,12 +210,6 @@ class SinkPort:
         if self.kind == "device":
             return compose_label(self.name, self.origin, self.qual)
         return self.name
-
-    @property
-    def device_title(self) -> str:
-        if self.kind == "device":
-            return devicenames.device_title(self.origin, self.qual)
-        return self.origin
 
 
 # --------------------------------------------------------------------------- #
@@ -1830,8 +1833,7 @@ class Dashboard(QObject):
         not, curated or hidden, here, on the hub or recorded. So a label changes when
         such a device becomes known or is renamed, never when one goes offline."""
         ports: list[tuple[str, SourcePort | SinkPort]] = [
-            (p.key.split("/", 1)[0], p) for p in self._sources.values()
-            if p.kind in DEVICE_KINDS]
+            (p.device_id, p) for p in self._sources.values() if p.device_id]
         ports += [(p.key.split("#", 1)[0], p) for p in self._sinks.values()
                   if p.kind == "device"]
         names: dict[str, str] = {}               # the devices, and the name on a port

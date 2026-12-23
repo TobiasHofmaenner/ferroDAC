@@ -833,8 +833,8 @@ class ChartFeed:
 
     def _forget_curve(self, panel, key) -> None:
         """A route (re)drawn from scratch — a new route, or a re-route after a
-        rename, a route toggle or a collaborator's display names (remove_source +
-        add_source + backfill_route): the panel's buffer for the key is new, so the
+        route toggle or a plugin widget's rename (remove_source + add_source +
+        backfill_route): the panel's buffer for the key is new, so the
         old curve's detail span, base-drawn flag and failure counts no longer
         describe it. A kept detail span over the fresh buffer would drop the new
         base draw inside the user's view (I-12 keeps what is DRAWN)."""
