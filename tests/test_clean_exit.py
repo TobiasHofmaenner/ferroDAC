@@ -93,7 +93,21 @@ _MAIN_SCRIPT = textwrap.dedent("""
 """)
 
 
+# main() starts the real device discovery, and a subprocess has none of the conftest's
+# guards: on 2026-12-23 these runs opened the ports of the instruments on the dev box
+# and probed them (a meter's port was left at another baud rate, which spoilt a
+# recording). The guard the fleet benches use comes first in every script.
+_NO_REAL_PORTS = textwrap.dedent(f"""
+    import sys
+    sys.path.insert(0, {os.path.join(_ROOT, "tests", "harness")!r})
+    from fleet_bench import _no_real_serial_ports
+    _no_real_serial_ports()
+    del sys.path[0]
+""")
+
+
 def _run_main(tmp_path, script: str):
+    script = _NO_REAL_PORTS + script
     home = tmp_path / "home"
     home.mkdir()
     pypath = os.pathsep.join(p for p in (_ROOT, os.path.join(_ROOT, "server", "gen"),
@@ -111,6 +125,24 @@ def _run_main(tmp_path, script: str):
     except subprocess.TimeoutExpired as exc:
         pytest.fail(f"the app did not exit within 120 s: {exc.stdout!r} {exc.stderr!r}")
     return r
+
+
+_PORTS_SCRIPT = textwrap.dedent("""
+    import serial
+    from ferrodac.core.serial_arbiter import discovery_ports
+    print("PORTS", [p.device for p in discovery_ports()])
+    try:
+        serial.Serial("/dev/ttyUSB99", 9600)      # no such port, should the guard be gone
+    except serial.SerialException as exc:
+        print("REFUSED", exc)
+""")
+
+
+def test_the_real_main_never_reaches_a_real_serial_port(tmp_path):
+    pytest.importorskip("serial")
+    r = _run_main(tmp_path, _PORTS_SCRIPT)
+    assert "PORTS []" in r.stdout, r.stdout + r.stderr
+    assert "never opens a real instrument port" in r.stdout, r.stdout + r.stderr
 
 
 def test_real_main_quits_cleanly(tmp_path):
