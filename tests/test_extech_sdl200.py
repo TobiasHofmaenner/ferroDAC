@@ -783,7 +783,7 @@ def _until(cond, timeout=5.0) -> bool:
 
 
 def _readers() -> list:
-    return [t for t in threading.enumerate() if t.name.startswith("sdl200-")]
+    return [t for t in threading.enumerate() if t.name.startswith("fd-sdl200-")]
 
 
 def test_the_whole_driver_on_a_real_port(pty_meter):

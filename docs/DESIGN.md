@@ -286,6 +286,25 @@ TCP/IP; later SCPI/VISA). Build that once.
 The **library** of YAML defs + code drivers is itself a shareable, versioned
 artifact — "add any module as long as it's in the library."
 
+**Instruments that only send (decided 2026-12-23, Extech SDL200).** An instrument that
+streams by itself, and cannot be asked, gives a driver no transaction to check. Three
+rules follow (the lost bytes and the wrong port speed were both recorded on a real meter):
+
+- Without a checksum a message is accepted only if every byte is one the instrument can
+  send, and only if its bytes arrived together. Bytes lost in between can join the head of
+  one message to the tail of another into a perfect one with a wrong number; only the
+  pause tells. So the driver's own reader thread times the bytes (§21.4, device I/O),
+  and the poll never takes them from a buffer of unknown age.
+- Bytes that keep coming without making a message mean the port, not the instrument: the
+  driver opens it again. Another program had set the port's speed, and nothing but a new
+  open would have ended it. Silence keeps the port open (the instrument may be off).
+- Discovery listens, bounded, and offers the instrument only on evidence that sets it
+  apart: for the SDL200 all four channels, because one maker uses the same format for many
+  meters. A stream in the right format that falls short is logged and tried again, not
+  offered under a wrong name.
+
+Details: [extech-sdl200-driver.md](extech-sdl200-driver.md).
+
 ---
 
 ## 6. Data model

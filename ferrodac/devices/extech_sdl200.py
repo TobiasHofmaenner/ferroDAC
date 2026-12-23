@@ -239,7 +239,7 @@ class SDL200:
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, daemon=True,
-                                        name=f"sdl200-{getattr(self.ser, 'port', '')}")
+                                        name=f"fd-sdl200-{getattr(self.ser, 'port', '')}")
         self._thread.start()
 
     def _run(self) -> None:
