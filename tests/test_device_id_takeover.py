@@ -21,8 +21,8 @@ from ferrodac.core.device import Interface, Source
 from ferrodac.core.identity import (DeviceRegistry, Fingerprint, names_only_a_port,
                                     usb_serial_is_own)
 from ferrodac.core.manager import DeviceManager
-from ferrodac.devices import (camera, edwards_next, inficon_bpg400, keithley6221, lsa31,
-                              lsc, modbus_temp, qms200, tpg256a)
+from ferrodac.devices import (camera, edwards_next, extech_sdl200, inficon_bpg400,
+                              keithley6221, lsa31, lsc, modbus_temp, qms200, tpg256a)
 
 # what pyserial calls a port on Windows, Linux and macOS
 PORTS = ["COM3", "COM12", "/dev/ttyUSB0", "/dev/ttyACM1", "/dev/cu.usbserial-1410",
@@ -49,6 +49,10 @@ def _bpg(port, serial="", **kw):
         **kw))
 
 
+def _sdl200(port, serial="", **kw):
+    return extech_sdl200.SDL200Device(extech_sdl200.MeterInfo(port, usb_serial=serial, **kw))
+
+
 def _keithley(port, serial="", idn=""):
     return keithley6221.Keithley6221Device(
         keithley6221.ProbeResult(port, serial=idn, usb_serial=serial))
@@ -68,7 +72,7 @@ def _edwards(port, serial="", kind="serial", drive=""):
         edwards_next.PumpIdentity("nEXT-P1", serial=serial, drive_serial=drive)))
 
 
-ADAPTER = [_tpg, _qms, _modbus, _bpg, _keithley]       # goes by the USB adapter's serial
+ADAPTER = [_tpg, _qms, _modbus, _bpg, _sdl200, _keithley]       # goes by the USB adapter's serial
 OWN_SERIAL = [_lsa, _lsc, _edwards]                    # …by the instrument's own
 
 
@@ -92,7 +96,7 @@ def test_a_serial_number_names_the_instrument(make):
     assert not type(dev).port_only_id(dev.fingerprint.hardware_id)
 
 
-@pytest.mark.parametrize("make", [_tpg, _qms, _modbus, _bpg])
+@pytest.mark.parametrize("make", [_tpg, _qms, _modbus, _bpg, _sdl200])
 def test_a_port_of_a_multi_port_adapter_with_a_serial_is_no_port_name(make):
     dev = make("/dev/ttyUSB1", serial="FT4XYZ", usb_interface="1")
     assert dev.fingerprint.hardware_id.endswith("FT4XYZ:if1")

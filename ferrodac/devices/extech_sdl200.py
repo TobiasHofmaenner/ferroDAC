@@ -36,6 +36,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 from ..core.base import BaseDevice
+from ..core.identity import usb_serial_is_own
 from ..core.device import (
     CheckResult,
     Device,
@@ -441,6 +442,7 @@ class SDL200Device(BaseDevice):
                              default_hz=1.0, min_hz=0.1, max_hz=1.0),
             primary_source="t1",
             hardware_id=f"SDL200:{hardware_ident(info)}",
+            port_identity=not usb_serial_is_own(info.usb_serial),
             model="SDL200",
             manufacturer="Extech",
         )
