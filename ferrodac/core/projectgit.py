@@ -90,6 +90,8 @@ _CHANGED_HERE = re.compile(
 _FILE_TROUBLE = re.compile(
     r"unable to (?:unlink|write|rename)|permission denied|invalid argument"
     r"|no space left|read-only file system|index\.lock", re.IGNORECASE)
+# a line git writes into a conflicted file
+_MARKERS = re.compile(rb"^(?:<{7,}|>{7,}) ", re.MULTILINE)
 # `git add` reading a file that is replaced, cut or removed meanwhile
 _READ_RACE = re.compile(
     r"short read while indexing|no such file or directory|unable to stat|mmap failed",
@@ -1423,7 +1425,9 @@ class ProjectRepo:
         saved: list = []
         try:
             for f in kept:                               # keep-ours: keep our copy
-                if self._git("checkout", "--ours", "--", f, check=False).returncode == 0:
+                if self._keep_newest(f):                 # … as of now, not of the commit
+                    self._git("add", "--", f)
+                elif self._git("checkout", "--ours", "--", f, check=False).returncode == 0:
                     self._git("add", "--", f)
                 else:                                    # no copy of ours: we deleted it
                     self._git("rm", "-q", "-f", "--", f, check=False)
@@ -1450,6 +1454,42 @@ class ProjectRepo:
                            "Nothing was changed."), remote_head
         met.pulled += self._changed_since(before)
         return True, _merged_note(kept, took, saved), remote_head
+
+    def _keep_newest(self, rel: str) -> bool:
+        """Put our copy of the conflicted file ``rel`` in place of what the merge left
+        there (git keeps that as AUTO_MERGE), unless a hub record or an edit rewrote
+        the file since: that is our newest copy, and it stays. ``git checkout --ours``
+        puts the older, committed copy over it. A file that still holds conflict
+        markers is never taken for an edit, whatever a line-ending conversion makes of
+        the comparison. False when git cannot tell (no AUTO_MERGE before 2.34, a side
+        that deleted the file, a link or a program): then `checkout --ours` decides."""
+        from .projects import put_file
+        path = os.path.join(self.path, rel)
+        left, ours = self._as_written(f"AUTO_MERGE:{rel}"), self._as_written(f":2:{rel}")
+        try:
+            if left is None or ours is None or os.path.islink(path) \
+                    or os.stat(path).st_mode & 0o111 and os.name != "nt":
+                return False
+            with open(path, "rb") as fh:
+                now = fh.read()
+            if now == left:
+                put_file(path, ours)
+                return True
+        except OSError:
+            return False
+        if _MARKERS.search(now):
+            return False
+        log.info("sync of %s: %s was written during the merge; keeping that copy",
+                 self.path, rel)
+        return True
+
+    def _as_written(self, blob: str):
+        """The bytes git writes into a file for ``blob`` (``<tree>:<path>``, line endings
+        and filters applied), or None."""
+        r = run_hidden(["git", "-C", self.path, "cat-file", "--filters", blob],
+                       capture_output=True, timeout=120,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+        return r.stdout if r.returncode == 0 else None
 
     def _fetched_merge_subject(self) -> str:
         """The message git itself gives a merge of FETCH_HEAD (``Merge branch 'main'
