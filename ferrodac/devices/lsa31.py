@@ -587,6 +587,7 @@ class LSA31Device(BaseDevice):
                              default_hz=1.0, min_hz=0.1, max_hz=5.0),
             primary_source="pressure",
             hardware_id=f"LSA31:{probe.serial or probe.port}",
+            port_identity=not probe.serial,
             model="LSA3.1 Ion-Pump HV Controller",
             manufacturer="Ferrovac",
         )

@@ -21,8 +21,8 @@ _BASE_DRIVER_IDS = {None, "device", "base"}
 # packaged app (the LSC shipped missing here AND from the .spec → 'not detected' on the
 # Windows binary). packaging/ferrodac.spec bundles exactly this list; a test pins it to
 # the actual package contents (tests/test_registry.py).
-_BUILTIN_DEVICE_MODULES = ("camera", "edwards_next", "fake", "inficon_bpg400", "keithley6221",
-                           "lsa31", "lsc", "modbus_temp", "python_device", "qms200",
+_BUILTIN_DEVICE_MODULES = ("camera", "edwards_next", "extech_sdl200", "fake", "inficon_bpg400",
+                           "keithley6221", "lsa31", "lsc", "modbus_temp", "python_device", "qms200",
                            "shelly_cloud", "tpg256a", "uncertainty_specs")
 
 

@@ -41,6 +41,7 @@ import numpy as np
 from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 
 from ..core.base import BaseDevice
+from ..core.identity import usb_serial_is_own
 from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
                                    probe_claimed)
 from ..core.serial_connect import TruncatedLine, port_busy, read_line
@@ -438,6 +439,7 @@ class QMS200Device(BaseDevice):
                              default_hz=0.5, min_hz=0.02, max_hz=2.0),
             primary_source="spectrum",
             hardware_id=f"QMS200:{_hardware_ident(probe)}",
+            port_identity=not usb_serial_is_own(probe.serial),
             model=f"Pfeiffer {model}",
             options=options,
         )

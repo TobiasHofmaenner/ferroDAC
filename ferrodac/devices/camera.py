@@ -23,6 +23,7 @@ from qtpy.QtCore import QCoreApplication, QMetaObject, QObject, Qt, Slot
 from qtpy.QtGui import QImage
 
 from ..core.base import BaseDevice
+from ..core.identity import usb_serial_is_own
 from ..core.device import (
     Interface,
     Modality,
@@ -321,6 +322,19 @@ class CameraDevice(BaseDevice):
         self.legacy_hardware_ids = (hw_id[:24],) if len(hw_id) > 24 else ()
         self._rate_hz = fps
         self._controller = None
+
+    @classmethod
+    def port_only_id(cls, hardware_id: str) -> bool:
+        """The id is the path Qt opens the camera by. ``/dev/video0`` (Linux) and
+        ``0x1420000005ac8600`` (macOS, from the USB location) name a place. The Windows
+        path holds the camera's serial number in its third field, but only for a camera
+        that has one; the usual webcam gets a stand-in there made from its place on the
+        bus ("7&1a2b3c4d&0&0000"). An id cut to 24 characters (``legacy_hardware_ids``)
+        ends before that field: it names the model."""
+        parts = hardware_id.split("#")
+        return (not hardware_id.lower().startswith("\\\\?\\usb#") or len(parts) < 3
+                or not usb_serial_is_own(parts[2])
+                or "#cam:" in hardware_id)            # port-scoped by the manager
 
     @classmethod
     def prepare_discovery(cls) -> None:
