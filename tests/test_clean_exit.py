@@ -70,6 +70,24 @@ def test_window_suite_exits_cleanly(tmp_path):
     assert _ATEXIT_MARK in r.stdout, f"atexit never ran (os._exit?):\n{out}"
 
 
+def test_the_app_started_by_a_test_sees_no_real_serial_port(tmp_path):
+    """The apps started below run the real device discovery, in a process the suite's
+    monkeypatches do not reach: it probed the instruments plugged into the machine
+    (2026-12-23). The guard travels in the environment (tests/portguard)."""
+    script = textwrap.dedent("""
+        import serial, serial.tools.list_ports as list_ports
+        print("ports:", list_ports.comports())
+        # names no machine has: harmless even if the guard is broken
+        for port in ("/dev/ttyUSB987", "/dev/serial/by-id/no-such-port", "COM987"):
+            try:
+                serial.Serial(port)
+            except serial.SerialException as exc:
+                print("guarded" if "never open a real" in str(exc) else exc)
+    """)
+    r = _run_main(tmp_path, script)
+    assert r.stdout.splitlines() == ["ports: []"] + ["guarded"] * 3, r.stdout + r.stderr
+
+
 _MAIN_SCRIPT = textwrap.dedent("""
     import sys
     from qtpy.QtCore import QTimer

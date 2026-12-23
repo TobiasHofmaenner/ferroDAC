@@ -48,6 +48,9 @@ answers.
 
 Instruments are found at their factory line settings: a TPG 256 A at 9600 or
 19200 baud, a Modbus RTU temperature module at 9600 8N1 and slave address 1.
+An Extech SDL200 thermometer only sends, so it must be switched on to be found (up to
+half a minute later). Set its auto power-off (`PoFF`) to OFF, or it switches itself off
+after 10 minutes, and choose its sensor type under **Configure…** to see its accuracy.
 A device that is plugged in but missing from *Available* is usually on a port
 another program holds open.
 

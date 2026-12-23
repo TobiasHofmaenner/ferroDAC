@@ -408,11 +408,12 @@ class MainWindow(QMainWindow):
         self.dashboard.add_panel("chart")
         # Uncertainty bands (DESIGN §19.0): charts get a σ provider — reconstruct over the
         # window, with the per-source model timeline CACHED so a live redraw is pure numpy
-        # and never reads the store lock on the hot path. The cache is invalidated when a
-        # device re-declares its model (provenance_changed) and on a slow tick (so a model
-        # first logged at the opening flush shows up without a manual refresh).
+        # and never reads the store lock on the hot path. The cache follows the store's
+        # change-log, on a slow tick: a model gets there only with its device's next
+        # flushed reading, so one read again as soon as the device re-declares it
+        # (provenance_changed) would be the OLD model, cached for good (2026-12-23).
         self._sigma_timelines: dict = {}
-        manager.provenance_changed.connect(self._sigma_timelines.clear)
+        self._sigma_log_seen = 0            # store_writer.device_log_writes at that read
         # Gap breaks (DESIGN §7.4): charts break the drawn curve at a recorded-data gap
         # via a coverage provider. resolver.coverage takes the store lock, and this is
         # consulted on the per-batch draw path, so cache it — invalidated on the same
@@ -423,12 +424,10 @@ class MainWindow(QMainWindow):
         #                                     gap-breaks beat a network stall on the draw)
         self._sigma_refresh = QTimer(self)
         self._sigma_refresh.setInterval(2000)
-        # retry only keys with NO model yet (the "model logged at the opening
-        # flush" case). A blind clear made every band redraw re-read the store —
+        # never a blind clear: it made every band redraw re-read the store —
         # model_timeline takes the store lock, and the draw path must never queue
-        # behind a writer/sync hold (same class as the sources() stall). Resolved
-        # models are dropped on provenance_changed, the signal that changes them.
-        self._sigma_refresh.timeout.connect(self._retry_empty_sigma_timelines)
+        # behind a writer/sync hold (same class as the sources() stall).
+        self._sigma_refresh.timeout.connect(self._refresh_sigma_timelines)
         self._sigma_refresh.timeout.connect(self._coverage_cache.clear)
         self._sigma_refresh.timeout.connect(self._refresh_dirty_sinks)
         self._sigma_refresh.start()
@@ -4208,17 +4207,25 @@ class MainWindow(QMainWindow):
         self.store_writer.set_device_records(recs)
         self.store_writer.set_source_meta(decl)
 
-    def _retry_empty_sigma_timelines(self) -> None:
-        """Evict only the σ-timeline entries that resolved EMPTY, so a model first
-        logged after the key was seen still shows up — without re-reading resolved
-        models from the store every 2 s on the draw path."""
+    def _refresh_sigma_timelines(self) -> None:
+        """Drop the cached σ-timelines once the writer has logged a changed device
+        record: only then does the store hold the new model, however long the device
+        took to deliver its next reading. Otherwise drop only the entries that resolved
+        EMPTY (nothing logged yet, or a read that failed), so the draw path does not
+        re-read resolved models from the store every 2 s."""
+        writer = getattr(self, "store_writer", None)
+        logged = writer.device_log_writes if writer is not None else 0
+        if logged != self._sigma_log_seen:
+            self._sigma_log_seen = logged
+            self._sigma_timelines.clear()
+            return
         for k in [k for k, v in self._sigma_timelines.items() if not v]:
             self._sigma_timelines.pop(k, None)
 
     def _chart_sigma(self, key, times, values):
         """σ(key, times, values) for a chart's uncertainty band: reconstruct over the
-        window from the change-log. The per-source model timeline is cached (invalidated
-        on provenance_changed + a slow tick), so a live redraw stays pure numpy and never
+        window from the change-log. The per-source model timeline is cached until that log
+        grows (_refresh_sigma_timelines), so a live redraw stays pure numpy and never
         blocks on the store lock. A source with no declared model → None (no band)."""
         store = self.store_writer.store if getattr(self, "store_writer", None) else None
         if store is None:
