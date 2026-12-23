@@ -1888,15 +1888,13 @@ class Dashboard(QObject):
         """Add/refresh a hub device's sources AND control sinks as local-looking
         ports. `sources` is [(source_id, name, dtype, unit)]; `sinks` is a list of app
         `Sink`s and `options` a list of app `Option`s (control plane §5.3 — writes go
-        over the hub via SendCommand/SetConfig). Returning online re-binds a placeholder;
-        a source seen here for the first time is bound to the routes a layout opened
-        before the hub link brought (_bind_appeared)."""
+        over the hub via SendCommand/SetConfig). Returning online re-binds a placeholder."""
         self._remote_names[uuid] = name
-        appeared = []
         if sinks:
             self._remote_sinks[uuid] = list(sinks)      # for the remote control dialog
         if options:
             self._remote_options[uuid] = list(options)  # for the remote config form
+        appeared = []
         for sid, sname, dtype, unit in sources:
             key = f"{uuid}/{sid}"
             existing = self._sources.get(key)
@@ -1908,6 +1906,9 @@ class Dashboard(QObject):
                     appeared.append(key)
                 self._sources[key] = self._named(SourcePort(
                     key, sname, dtype, unit, name, "remote", online=online))
+        # a layout opened before the hub link was up (every start) has routes of sources
+        # first seen now
+        self._drop_refused(self._bind_appeared(appeared))
         for sk in sinks:                          # writable control ports, routed remotely
             key = f"{uuid}#{sk.id}"
             dt = _SINK_DTYPE.get(sk.kind, "float")
@@ -1918,7 +1919,6 @@ class Dashboard(QObject):
                 device_id=uuid, sink_id=sk.id, remote=True, online=online,
                 smin=(p.minimum if p and p.minimum is not None else 0.0),
                 smax=(p.maximum if p and p.maximum is not None else 1.0))
-        self._drop_refused(self._bind_appeared(appeared))
         self._emit_ports()
 
     def set_remote_offline(self, uuid: str):
