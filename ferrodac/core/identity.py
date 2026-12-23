@@ -108,7 +108,8 @@ class DeviceRegistry:
     the rename itself fails, the file stays at ``path`` and saves are off for the
     rest of the session (the ERROR says so): the registry then lives in memory
     only, so no save overwrites that only copy. A failed save is reported to the
-    log (rate-limited); the registry stays in memory."""
+    log (rate-limited); the registry stays in memory and :meth:`save_pending` tries
+    again: a device known only by its port gets its uuid back from this file alone."""
 
     def __init__(self, path: Optional[str] = None):
         self.path = path
@@ -117,6 +118,7 @@ class DeviceRegistry:
         self._by_fp: dict[str, str] = {}         # fingerprint.key -> uuid
         self._aliases: dict[str, str] = {}       # foreign uuid -> local uuid
         self._save_blocked = False   # unreadable file could not be moved: never save over it
+        self._unsaved = False        # the last save failed (save_pending)
         self._load()
 
     # -- lookups -------------------------------------------------------------
@@ -269,6 +271,13 @@ class DeviceRegistry:
                       "registry (devices get new uuids)", self.path, note, exc_info=True)
             self._by_uuid, self._by_fp, self._aliases = {}, {}, {}
 
+    def save_pending(self) -> None:
+        """Save again when the last save failed (on Windows a virus scanner holding the
+        file is enough). A no-op otherwise. Called with the window's autosave and when
+        the manager stops."""
+        if self._unsaved:
+            self._save()
+
     def _save(self) -> None:
         if not self.path or self._save_blocked:
             return
@@ -280,5 +289,7 @@ class DeviceRegistry:
                     json.dump({"version": 1, "devices": self._by_uuid,
                                "aliases": self._aliases}, fh, indent=2)
                 os.replace(tmp, self.path)
+                self._unsaved = False
             except Exception:                       # noqa: BLE001 — kept in memory
+                self._unsaved = True
                 report(log, "device registry save", key=self.path)

@@ -636,6 +636,13 @@ class Dashboard(QObject):
         GUI thread may add or drop one meanwhile)."""
         return [k for k, sinks in list(self._routes.items()) if sinks]
 
+    def routes_device(self, uuid: str) -> bool:
+        """Whether a route starts at a channel of the device ``uuid`` or ends at one of
+        its outputs, the device here or not."""
+        return any(sinks and (k.startswith(f"{uuid}/")
+                              or any(s.startswith(f"{uuid}#") for s in sinks))
+                   for k, sinks in self._routes.items())
+
     def replay_source_keys(self) -> list:
         """The sources the parked/playing re-stream must re-drive (§22 step 4 —
         replay serves ANALYSIS, not pixels): the TRACE sources (waterfall/spectrum
@@ -1820,11 +1827,24 @@ class Dashboard(QObject):
                 if sink_key in targets:
                     if self._apply_route(skey, sink_key) is False:
                         refused.append((skey, sink_key))
-        # a historic port that just appeared (the hub's catalog landed, or the store's
-        # source info) for a route restored before it existed: the route had no port
-        # to bind, so its display never added the source. Bind it now and backfill
-        # its history (#8) — on a slow hub a layout restore always comes first.
-        for skey in appeared_hist:
+        # a historic port that just appeared: the hub's catalog landed, or the store's
+        # source info
+        self._drop_refused(refused + self._bind_appeared(appeared_hist))
+
+        # Track genuinely new device sources but DON'T auto-route them — the user
+        # wires sources to sinks explicitly (silent auto-routing to the default chart
+        # surprised people, and put channels on plots they never asked for).
+        for key in new_src:
+            self._routes.setdefault(key, set())
+        self._emit_ports()
+
+    def _bind_appeared(self, keys) -> list:
+        """Source ports ``keys`` just appeared for routes restored before they existed:
+        such a route had no port to bind, so its display never added the source. Bind
+        it now and backfill its history (#8) — on a slow hub a layout restore always
+        comes first. Returns the refused routes, for _drop_refused."""
+        refused = []
+        for skey in keys:
             for sink_key in list(self._routes.get(skey, ())):
                 if self._apply_route(skey, sink_key) is False:
                     refused.append((skey, sink_key))
@@ -1833,19 +1853,17 @@ class Dashboard(QObject):
                 if (self._on_display is not None and sink is not None
                         and sink.kind == "display" and sink.panel is not None):
                     self._on_display(skey, sink.panel)
+        return refused
+
+    def _drop_refused(self, refused: list) -> None:
+        """Drop the routes a chart refused when their source appeared, and let the app
+        migrate them."""
         for skey, sink_key in refused:
             self._routes.get(skey, set()).discard(sink_key)
             if sink_key in self._orders:          # (not a user's: no order made here)
                 self._note_order(sink_key, skey, False, made_here=False)
             if self._on_route_refused is not None:
                 self._on_route_refused(skey, sink_key)
-
-        # Track genuinely new device sources but DON'T auto-route them — the user
-        # wires sources to sinks explicitly (silent auto-routing to the default chart
-        # surprised people, and put channels on plots they never asked for).
-        for key in new_src:
-            self._routes.setdefault(key, set())
-        self._emit_ports()
 
     def _emit_offline_gap(self, source_key: str) -> None:
         """Publish one NaN so charts show a visible break when a source drops."""
@@ -1870,8 +1888,11 @@ class Dashboard(QObject):
         """Add/refresh a hub device's sources AND control sinks as local-looking
         ports. `sources` is [(source_id, name, dtype, unit)]; `sinks` is a list of app
         `Sink`s and `options` a list of app `Option`s (control plane §5.3 — writes go
-        over the hub via SendCommand/SetConfig). Returning online re-binds a placeholder."""
+        over the hub via SendCommand/SetConfig). Returning online re-binds a placeholder;
+        a source seen here for the first time is bound to the routes a layout opened
+        before the hub link brought (_bind_appeared)."""
         self._remote_names[uuid] = name
+        appeared = []
         if sinks:
             self._remote_sinks[uuid] = list(sinks)      # for the remote control dialog
         if options:
@@ -1883,6 +1904,8 @@ class Dashboard(QObject):
                 existing.online = online
                 self._apply_name(existing, sname)
             else:
+                if existing is None:
+                    appeared.append(key)
                 self._sources[key] = self._named(SourcePort(
                     key, sname, dtype, unit, name, "remote", online=online))
         for sk in sinks:                          # writable control ports, routed remotely
@@ -1895,6 +1918,7 @@ class Dashboard(QObject):
                 device_id=uuid, sink_id=sk.id, remote=True, online=online,
                 smin=(p.minimum if p and p.minimum is not None else 0.0),
                 smax=(p.maximum if p and p.maximum is not None else 1.0))
+        self._drop_refused(self._bind_appeared(appeared))
         self._emit_ports()
 
     def set_remote_offline(self, uuid: str):

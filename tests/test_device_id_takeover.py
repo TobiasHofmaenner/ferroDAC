@@ -11,6 +11,7 @@ from what a probe returns, with the serial I/O stubbed out (no port is ever open
 """
 import json
 import logging
+import os
 import time
 
 import pytest
@@ -212,14 +213,15 @@ def _spin(app, cond, timeout=5.0):
 def bench(qapp, tmp_path):
     """``bench(name)`` → a DeviceManager over that bench's registry.json (a second
     call: the same bench after a restart), with ``.off``: what devices_left_off
-    named."""
+    named, as (name, runs here)."""
     made = []
 
     def make(name, drivers=()):
         reg = DeviceRegistry(str(tmp_path / name / "registry.json"))
         mgr = DeviceManager(list(drivers), registry=reg)
         mgr.off = []
-        mgr.devices_left_off.connect(mgr.off.extend)
+        mgr.devices_left_off.connect(
+            lambda items: mgr.off.extend(item[:2] for item in items))
         made.append(mgr)
         return mgr
 
@@ -328,6 +330,103 @@ def test_a_port_scoped_id_is_not_taken_over(qapp, bench):
     assert [d0.uuid, d1.uuid] == [e["uuid"] for e in layout] and again.off == []
 
 
+def _twins():
+    """Two TPGs behind adapters that both report the factory serial 0001 (AVD-12)."""
+    return (_offline(_tpg("/dev/ttyUSB0", serial="0001")),
+            _offline(_tpg("/dev/ttyUSB1", serial="0001")))
+
+
+@pytest.mark.parametrize("found", [(0, 1), (1, 0), (1,)],
+                         ids=["both", "second found first", "only the second"])
+def test_an_id_the_session_itself_shows_twice_names_neither_instrument(
+        qapp, bench, tmp_path, found):
+    """The registry is lost, or the data folder moved to a new PC: the port-scoped
+    entry is left off, and "TPG256A:0001" alone fits either instrument. Adopted, it
+    switched the SECOND one on under the first one's uuid when that was found first or
+    was the only one here."""
+    session = _saved_on(bench("a"), *_twins())
+    path = tmp_path / "a" / "registry.json"
+    path.unlink()
+    a = bench("a")
+    pair = _twins()
+    a._merge_found([pair[i] for i in found])
+    a.request_devices(session)
+    _spin(qapp, lambda: False, timeout=0.1)
+    assert [d.uuid for d in pair] == [None, None] and a._pending == {}
+    assert a.off == [("TPG 256 A", False), ("TPG 256 A (/dev/ttyUSB1)", False)]
+    for i in found:
+        a.add(pair[i].instance_id, user=True)
+    got = [pair[i].uuid for i in found]
+    assert len(set(got)) == len(found) and not set(got) & {e["uuid"] for e in session}
+
+
+@pytest.mark.parametrize("found", [(0, 1), (1, 0), (1,)],
+                         ids=["both", "second found first", "only the second"])
+def test_an_older_registry_copy_does_not_mix_up_two_adapters_of_one_serial(
+        qapp, bench, tmp_path, found):
+    """registry.json is a copy from before the second TPG was added (a backup put back):
+    it knows the first one's uuid. The first one comes back as ever; the second is left
+    off, never switched on as the first one, and added it gets its own uuid, which it
+    keeps after a restart."""
+    a = bench("a")
+    first, second = _twins()
+    _saved_on(a, first)
+    path = tmp_path / "a" / "registry.json"
+    backup = path.read_bytes()
+    session = _saved_on(a, second)
+    path.write_bytes(backup)
+
+    a = bench("a")
+    pair = _twins()
+    a._merge_found([pair[i] for i in found])
+    a.request_devices(session)
+    _spin(qapp, lambda: False, timeout=0.1)
+    assert pair[0].uuid == (session[0]["uuid"] if 0 in found else None)
+    assert pair[1].uuid is None and a.off == [("TPG 256 A (/dev/ttyUSB1)", False)]
+    a.add(pair[1].instance_id, user=True)
+    own = pair[1].uuid
+    assert own and own not in {e["uuid"] for e in session}
+
+    saved = a.export_active()
+    a = bench("a")
+    pair = _twins()
+    a._merge_found([pair[1]])                             # the second one alone, first
+    a.request_devices(saved)
+    assert _spin(qapp, lambda: a.is_active(pair[1].instance_id)) and pair[1].uuid == own
+
+
+def test_the_known_instrument_on_that_port_is_not_told_apart_from_itself(qapp, bench):
+    """The adapters were swapped since: the instrument the registry knows runs on the
+    port the session has the other one on. It keeps its uuid, also after a restart."""
+    a = bench("a")
+    session = _saved_on(a, *_twins())
+    b = bench("b")
+    b.registry.adopt(session[0]["uuid"], Fingerprint("tpg256a", "TPG256A:0001"))
+    known = _twins()[1]
+    mine = _saved_on(b, known)
+    assert known.uuid == session[0]["uuid"]
+    b.request_devices(session)
+    assert b.off == [("TPG 256 A (/dev/ttyUSB1)", True)]
+    b = bench("b")
+    known = _twins()[1]
+    b._merge_found([known])
+    b.request_devices(mine)
+    assert _spin(qapp, lambda: known.uuid == session[0]["uuid"])
+
+
+def test_a_bench_with_an_adapter_of_that_serial_keeps_its_own_uuid(qapp, bench):
+    """B's own TPG reports 0001 too, on the port of A's second one. A's layout neither
+    aliases A's uuid to it nor writes anything into B's registry."""
+    layout = _saved_on(bench("a"), *_twins())
+    b = bench("b")
+    mine = _twins()[1]
+    _saved_on(b, mine)
+    ub, before = mine.uuid, _file(b)
+    b.request_devices(layout)
+    assert b.off == [("TPG 256 A", True), ("TPG 256 A (/dev/ttyUSB1)", True)]
+    assert mine.uuid == ub and _file(b) == before
+
+
 def test_a_camera_id_cut_to_the_model_is_not_taken_over(qapp, bench):
     """An old layout names a camera by the first 24 characters of its id, i.e. by its
     model. B's camera of that model has a serial number, but it is not A's camera."""
@@ -426,6 +525,46 @@ def test_a_lost_registry_never_gives_the_uuid_back_unasked(qapp, bench, tmp_path
     a._merge_found([dev])
     a.request_devices(session)
     assert _spin(qapp, lambda: a.is_active(dev.instance_id) and dev.uuid == ua)
+
+
+def _refuse_saves(monkeypatch, path, times):
+    """The next ``times`` replacements of ``path`` fail (Windows: a virus scanner holds
+    the file)."""
+    real, left = os.replace, [times]
+
+    def replace(src, dst):
+        if str(dst) == str(path) and left[0] > 0:
+            left[0] -= 1
+            raise PermissionError(13, "in use")
+        return real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+
+def test_a_failed_registry_save_is_made_up_for(qapp, bench, tmp_path, monkeypatch):
+    """The save of a new device's uuid fails once. Nothing else is saved in the session,
+    and the next start knows a port-only device by registry.json alone: the save is
+    tried again when the app closes."""
+    path = tmp_path / "a" / "registry.json"
+    _refuse_saves(monkeypatch, path, 1)
+    a = bench("a")
+    session = _saved_on(a, _offline(_tpg("COM3")))
+    assert not path.exists()
+    a.stop()
+    a = bench("a")
+    dev = _offline(_tpg("COM3"))
+    a._merge_found([dev])
+    a.request_devices(session)
+    assert _spin(qapp, lambda: a.is_active(dev.instance_id))
+    assert dev.uuid == session[0]["uuid"] and a.off == []
+
+
+def test_a_registry_that_saved_is_not_written_again(tmp_path):
+    reg = DeviceRegistry(str(tmp_path / "registry.json"))
+    reg.register(Fingerprint("tpg256a", "TPG256A:COM3"))
+    os.unlink(reg.path)
+    reg.save_pending()
+    assert not os.path.exists(reg.path)
 
 
 # -- the window ---------------------------------------------------------------------------
@@ -528,3 +667,171 @@ def test_a_start_after_the_registry_was_lost_says_so(
                  in w.statusBar().currentMessage())
     assert not w.manager.is_active("tpg:COM3")
     assert w.manager.registry.resolve(ua) is None
+
+
+@pytest.mark.ui
+def test_the_autosave_makes_up_for_a_failed_registry_save(
+        qapp, make_window, tmp_path, tpg_on_com3, monkeypatch):
+    """The session that names the uuid is not left without its registry record until
+    the app closes: a crash would lose the uuid."""
+    w = make_window()
+    path = tmp_path / "registry.json"
+    w.manager.registry.path = str(path)
+    assert _spin(qapp, lambda: "tpg:COM3" in w.manager._available)
+    _refuse_saves(monkeypatch, path, 1)
+    w.manager.add("tpg:COM3", user=True)
+    assert not path.exists()
+    w._do_autosave()
+    uuid = w.manager._active["tpg:COM3"].uuid
+    assert uuid in json.loads(path.read_text(encoding="utf-8"))["devices"]
+
+
+def _started_without_its_registry(qapp, make_window, app_dir):
+    """The window of a bench that starts after its registry was lost, its TPG on COM3
+    left off, at the moment the status bar first says so."""
+    w = make_window(app_dir=app_dir)
+    assert _spin(qapp, lambda: "tpg:COM3" in w.manager._available)
+    w.manager.add("tpg:COM3", user=True)
+    w._write_session(w._working_path(), working=True)
+    w.close()
+    w = make_window(app_dir=app_dir)
+    assert _spin(qapp, lambda: OFF in w.statusBar().currentMessage())
+    return w
+
+
+OFF = "Not switched on: TPG 256 A (COM3)"
+
+
+@pytest.mark.ui
+def test_the_hubs_lines_at_the_start_do_not_hide_the_reason(
+        qapp, make_window, tmp_path, tpg_on_com3, monkeypatch):
+    """A bench that reconnects to its hub on launch: the hub client's lines come right
+    after the restore, and every 2 s again while the hub does not answer. They replaced
+    the reason within milliseconds, and the next autosave drops the device from the
+    session, so no later start says it either."""
+    from ferrodac.ui import app
+    monkeypatch.setattr(app, "LEFT_OFF_MS", 2500, raising=False)
+    w = _started_without_its_registry(qapp, make_window, tmp_path / "app")
+    bar, t0, texts = w.statusBar(), time.monotonic(), []
+    while time.monotonic() - t0 < 1.5:
+        w.hub.status.emit("Cloud viewer: viewer disconnected: UNAVAILABLE")
+        _spin(qapp, lambda: False, timeout=0.05)
+        texts.append(bar.currentMessage())
+    assert all(OFF in t for t in texts)
+    assert "UNAVAILABLE" in texts[-1]                    # (behind it, not dropped)
+    w.hub.status.emit("⚠ command failed: over-voltage lockout")
+    assert _spin(qapp, lambda: bar.currentMessage()
+                 == "⚠ command failed: over-voltage lockout")
+    bar.clearMessage()                                   # (its time is up)
+    assert OFF in bar.currentMessage()
+    # not for ever: once it was on for its time, the hub's lines stand alone again
+    assert _spin(qapp, lambda: OFF not in bar.currentMessage(), timeout=4.0)
+    w.hub.status.emit("Cloud viewer: hub connected")
+    assert _spin(qapp, lambda: bar.currentMessage() == "Cloud viewer: hub connected")
+    bar.clearMessage()
+    assert bar.currentMessage() == ""
+
+
+@pytest.mark.ui
+def test_the_reason_comes_back_after_the_starts_other_messages(
+        qapp, make_window, tmp_path, tpg_on_com3):
+    """A hub's newer layout loading or the project sync says its own line in the first
+    seconds: the reason is back when that one is gone. Once the user has switched a
+    device on it does not come back."""
+    w = _started_without_its_registry(qapp, make_window, tmp_path / "app")
+    bar = w.statusBar()
+    w._restore_working_session(w._project_mgr.active, geometry=False, devices=False)
+    assert bar.currentMessage().startswith("Loaded ")    # what _catch_up_open shows
+    assert w._take_layout_notice() == ""
+    bar.clearMessage()
+    assert OFF in bar.currentMessage()
+    bar.showMessage("Project sync: 1 change pulled", 100)
+    assert _spin(qapp, lambda: OFF in bar.currentMessage())
+    w.manager.add("tpg:COM3", user=True)
+    bar.showMessage("something else")
+    bar.clearMessage()
+    assert bar.currentMessage() == ""
+
+
+@pytest.mark.ui
+def test_the_line_is_true_for_a_device_this_computer_knows(
+        qapp, make_window, tpg_on_com3):
+    """A layout file two PCs edit: A's chart, but the TPG's entry was written by B last,
+    under B's uuid. On A the chart does show the TPG that runs here, and adding it
+    gives it its old uuid back: neither may be denied."""
+    w = make_window()
+    assert _spin(qapp, lambda: "tpg:COM3" in w.manager._available)
+    w.manager.add("tpg:COM3", user=True)
+    ua = w.manager._active["tpg:COM3"].uuid
+    data = _layout_of_a(w)
+    data["layout"]["routes"] = {f"{ua}/ch1": ["chart-9"]}
+    data["devices"][0]["uuid"] = "uuid-of-b"
+    path = _write(w._project_mgr.active.layout_path("Shared"), data)
+    w._open_layout(path)                                  # its TPG runs
+    msg = w.statusBar().currentMessage()
+    assert "runs here" not in msg and "Not switched on" not in msg
+
+    w.manager.remove("tpg:COM3")
+    assert _spin(qapp, lambda: "tpg:COM3" in w.manager._available)
+    w._open_layout(path)                                  # …and off
+    msg = w.statusBar().currentMessage()
+    assert OFF in msg and msg.endswith("Add it with 🔌 Devices.")
+    w.manager.add("tpg:COM3", user=True)
+    assert w.manager._active["tpg:COM3"].uuid == ua
+
+    # an output of the other bench's device in a route: that one is not this device's
+    data["layout"]["routes"] = {f"{ua}/ch1": ["uuid-of-b#sen1"]}
+    w._open_layout(_write(w._project_mgr.active.layout_path("Output"), data))
+    assert "TPG 256 A (COM3) runs here under this computer's own id" in (
+        w.statusBar().currentMessage())
+
+
+@pytest.mark.ui
+def test_the_line_tells_a_new_device_from_a_known_one(qapp, make_window):
+    """Two devices left off, one with a uuid here: only the other gets a new one."""
+    w = make_window()
+    w._note_devices_left_off([("TPG 256 A (COM3)", False, "u1", True),
+                              ("QMS 200 (COM5)", False, "u2", False)])
+    assert ("Not switched on: TPG 256 A (COM3), QMS 200 (COM5)" in w._left_off_notice
+            and "(one new here gets its own id; earlier data keeps the old one)"
+            in w._left_off_notice)
+
+
+@pytest.mark.ui
+def test_a_colleagues_layout_opened_before_the_hub_link_fills_its_chart(
+        qapp, make_window, tpg_on_com3):
+    """Every start restores before the hub link is up, and a layout can be opened
+    offline: the colleague's device arrives after the route to its channel. The chart
+    stayed empty although the Sources panel showed live values."""
+    w = make_window()
+    asked = []
+    w.dashboard._on_display = lambda key, panel: asked.append((key, panel.panel_id))
+    w._open_layout(_write(w._project_mgr.active.layout_path("From A"), _layout_of_a(w)))
+    chart = w.dashboard._panels["chart-9"]
+    assert "uuid-of-a/ch1" not in chart.source_order()
+    dev = ("uuid-of-a", "TPG 256 A", [("ch1", "Load lock", "float", "mbar"),
+                                      ("ch2", "Chamber", "float", "mbar")])
+    asked.clear()                                         # (the open asked too)
+    w.dashboard.add_remote_device(*dev)
+    assert chart.source_order() == ["uuid-of-a/ch1"]
+    assert asked == [("uuid-of-a/ch1", "chart-9")]        # its history is read once
+    w.dashboard.add_remote_device(*dev)                   # the catalog says it again
+    assert len(asked) == 1
+
+
+@pytest.mark.ui
+def test_a_late_hub_channel_of_another_quantity_moves_to_its_own_chart(
+        qapp, make_window):
+    """One quantity per chart (Option B) holds for a route bound late too: the refused
+    channel moves to a sibling chart instead of standing on a chart that hides it."""
+    w = make_window()
+    data = _layout_of_a(w)
+    data["devices"] = []
+    data["layout"]["routes"] = {"uuid-of-a/ch1": ["chart-9"], "uuid-of-c/t": ["chart-9"]}
+    w._open_layout(_write(w._project_mgr.active.layout_path("Mixed"), data))
+    w.dashboard.add_remote_device("uuid-of-a", "TPG", [("ch1", "P", "float", "mbar")])
+    w.dashboard.add_remote_device("uuid-of-c", "Oven", [("t", "T", "float", "°C")])
+    qapp.processEvents()
+    routes = w.dashboard.export_layout()["routes"]
+    assert routes["uuid-of-a/ch1"] == ["chart-9"]
+    assert routes["uuid-of-c/t"] and "chart-9" not in routes["uuid-of-c/t"]
