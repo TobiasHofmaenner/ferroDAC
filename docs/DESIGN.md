@@ -377,8 +377,8 @@ the port it had. Displays rename a channel in place (`Panel.rename_source`): cur
 data, order and legend place stay. One that took a port before the labels were worked
 out is renamed by the next sync (`_shown_labels`).
 
-**The limit: known means known since the app started.** What a colleague's bench says
-about its device is not kept. The hub retires a bench's devices when it disconnects,
+**The limit: another bench's device is known only from when the hub names it until the
+app closes.** What its bench says about it is not kept. The hub retires a bench's devices when it disconnects,
 and the local copy of their data has no device name. So with a namesake on another
 bench, this bench's own label and CSV column are `… (durga)` once that bench was seen,
 and plain after a restart while it is off. In the same way a pair of LSA3.1, LSC or
