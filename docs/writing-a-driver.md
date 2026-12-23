@@ -71,6 +71,14 @@ platform hook, not a driver one. Build the `Marker` with `origin_kind=ORIGIN_DEV
 `origin_id=self.data_id`, a `severity`, and `immutable=True` (an emitted fact); see
 `LSCDevice._event_to_tag`.
 
+## Two of your instruments on one bench
+
+Give the device a plain name; do not add the port or a serial to it. While two devices
+share a name, ferroDAC shows what tells them apart, e.g. the port (DESIGN §6.2). If your
+instrument reports its OWN serial number, say which id carries it, as `<prefix>:<serial>`:
+`instrument_serial = "instance_id"` or `"hardware_id"` (class attribute). Leave it unset
+when the id holds a USB adapter's serial.
+
 ## Serial ports: claim before you open
 
 On Windows a serial port opens exclusively: a second open fails with "Access is denied",
@@ -189,9 +197,35 @@ Which lines of the run log (`ferrodac.log`, `<time> <LEVEL> <logger> <message>`)
 - **Know your hardware's hazards.** Example: on a SAM3X/Arduino-Due, opening the port at
   **1200 baud triggers the bootloader** and resets the instrument — the `LSC`/`LSA31`
   constructors reject 1200 outright (defence in depth). Encode such rules in the controller.
+- **An instrument that only sends** (BPG400, SDL200) is listened to, never asked: bound the
+  listening in `probe_port`, offer it only on evidence no other instrument gives, and
+  without a checksum time the bytes too (DESIGN §5.4). Extra probing slows every driver's
+  discovery, so end it as soon as the bytes rule the instrument out.
 - **Resync after a timeout.** A timed-out reply can leave the stream offset by one; flag it
   and flush the input buffer before the next transaction (`LSC._desynced`) so a command can
   never read the *previous* command's reply.
+
+## Which instrument is it? (`hardware_id`)
+
+The hardware id is how ferroDAC recognises the *same instrument* again, also on another
+computer: a layout opened there gives a device with the same id the same uuid, i.e. the
+same channels (DESIGN §6.1). Build it as `<PREFIX>:<serial number>`, the instrument's own
+serial number first, else the USB adapter's. When there is neither, `<PREFIX>:<port>` is
+fine for this computer, but it says nothing on the next one, where another instrument is
+on COM3. Say so with what the probe found:
+
+```python
+super().__init__(
+    ...,
+    hardware_id=f"MYDEV:{probe.serial or probe.port}",
+    port_identity=not probe.serial,        # usb_serial_is_own(...) for an adapter's serial
+)
+```
+
+A layout from another computer then never hands its uuid to your device; the user adds it.
+Without `port_identity=` the id's text decides (`core.identity.names_only_a_port`). That
+text also decides for a saved device that is not plugged in: override the class method
+`port_only_id(hardware_id)` when your ids do not follow `<PREFIX>:<serial or port>`.
 
 ## Rate & lifecycle
 
@@ -206,6 +240,7 @@ platform owns start/stop/poll and the io-lock — you never spawn the poll threa
 - [ ] `_write` raises on refusal.
 - [ ] `_disconnect` leaves outputs untouched.
 - [ ] Events go through `self.emit_tag(...)`.
+- [ ] `hardware_id` holds a serial number; without one, `port_identity` is true.
 - [ ] Serial: probe and connect under a claim (`probe_claimed`, `PortClaim`), a busy open
       raises instead of caching `None`, probe closes the port, hardware hazards encoded.
 - [ ] Tests against a fake link cover the decode, error, and interleave paths (see `tests/test_lsc.py`).

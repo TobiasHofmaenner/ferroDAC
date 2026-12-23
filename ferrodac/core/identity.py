@@ -16,6 +16,14 @@ local uuid and records the foreign one as an **alias** that only resolves the la
 device entry to the local device (:meth:`DeviceRegistry.resolve`). It is never minted
 onto the device, and the layout's own ``<uuid>/<source>`` keys are not rewritten.
 
+Adopting takes a hardware id that says WHICH instrument it is. One built only from the
+port ("TPG256A:COM3", a USB adapter without a serial number) says where an instrument
+was plugged in on the PC that wrote it; on another PC a different instrument sits there,
+and with the foreign uuid both would record under the same keys on the hub. The
+DeviceManager therefore never adopts such a uuid (``request_devices``, DESIGN §6.1);
+the driver says which ids those are (``BaseDevice.port_identity``,
+:func:`names_only_a_port`).
+
 A device's display name is per machine too. The record's ``friendly`` is the name the
 device had when it was first onboarded (often a driver default, which may be dynamic,
 e.g. it names the host) and is never overwritten by a later onboarding. A user's
@@ -38,6 +46,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import uuid as _uuid
 from dataclasses import dataclass
@@ -59,6 +68,33 @@ class Fingerprint:
         return f"{self.driver}::{self.hardware_id}"
 
 
+# What pyserial calls a serial port ("COM3"; "/dev/ttyUSB0", "/dev/cu.usbserial-10"),
+# a by-id link and a video device included ("/dev/serial/by-id/...", "/dev/video0").
+_PORT_NAME = re.compile(r"/dev/|(\\\\[.?]\\)?COM\d+$", re.IGNORECASE)
+
+
+def usb_serial_is_own(serial: Optional[str]) -> bool:
+    """Whether a USB serial number, as pyserial reports it, is the adapter's own.
+    Windows gives a USB device without one an id made from its place on the bus
+    ("6&2afb51a5&0&2"). pyserial hands that on as the serial number of a composite
+    device, and its first field alone ("6") as the one of an FTDI adapter: such a
+    number names the USB port, not the adapter."""
+    return bool(serial) and "&" not in str(serial) and len(str(serial)) > 1
+
+
+def names_only_a_port(hardware_id: str) -> bool:
+    """Whether a hardware id (``<driver prefix>:<serial or port>``) names only the
+    port, read from the text: for a session entry whose device is not here to ask
+    (``BaseDevice.port_identity``). The manager's port-scoped form
+    ``<hardware_id>#<instance_id>`` counts as one: its hardware id is shared by two
+    devices, and only the port tells them apart. A doubtful text counts as a port:
+    a uuid not adopted costs one click on Add, a wrong one mixes two instruments'
+    data."""
+    base, scoped, _instance_id = hardware_id.partition("#")
+    ident = (base.partition(":")[2] or base).partition(":if")[0]
+    return bool(scoped) or bool(_PORT_NAME.match(ident)) or not usb_serial_is_own(ident)
+
+
 class DeviceRegistry:
     """Persistent ``uuid ↔ fingerprint`` map, plus foreign-uuid aliases (see
     :meth:`adopt`) and per-machine device names (see :meth:`set_friendly`).
@@ -72,7 +108,8 @@ class DeviceRegistry:
     the rename itself fails, the file stays at ``path`` and saves are off for the
     rest of the session (the ERROR says so): the registry then lives in memory
     only, so no save overwrites that only copy. A failed save is reported to the
-    log (rate-limited); the registry stays in memory."""
+    log (rate-limited); the registry stays in memory and :meth:`save_pending` tries
+    again: a device known only by its port gets its uuid back from this file alone."""
 
     def __init__(self, path: Optional[str] = None):
         self.path = path
@@ -81,6 +118,7 @@ class DeviceRegistry:
         self._by_fp: dict[str, str] = {}         # fingerprint.key -> uuid
         self._aliases: dict[str, str] = {}       # foreign uuid -> local uuid
         self._save_blocked = False   # unreadable file could not be moved: never save over it
+        self._unsaved = False        # the last save failed (save_pending)
         self._load()
 
     # -- lookups -------------------------------------------------------------
@@ -118,6 +156,12 @@ class DeviceRegistry:
         if uuid in self._by_uuid:
             return uuid
         return self._aliases.get(uuid)
+
+    def onboarding_order(self) -> dict[str, int]:
+        """``{uuid: its place}`` in the order the devices were first added here (the
+        file keeps it): what numbers same-named devices that nothing else tells apart
+        (core.devicenames)."""
+        return {uid: i for i, uid in enumerate(list(self._by_uuid))}
 
     # -- mutation ------------------------------------------------------------
     def register(self, fp: Fingerprint, friendly: str = "",
@@ -173,7 +217,9 @@ class DeviceRegistry:
 
     def adopt(self, uuid: str, fp: Fingerprint, friendly: str = "") -> None:
         """Make a session's (uuid, fingerprint) resolvable here — used when loading a
-        session or layout, possibly saved on another machine.
+        session or layout, possibly saved on another machine. The caller has made sure
+        that ``fp`` tells which instrument it is (DeviceManager.request_devices): the
+        registry takes it at its word.
 
         * ``uuid`` already has a record here: nothing to do.
         * ``fp`` was never onboarded here: insert the record, so the instrument keeps
@@ -231,6 +277,13 @@ class DeviceRegistry:
                       "registry (devices get new uuids)", self.path, note, exc_info=True)
             self._by_uuid, self._by_fp, self._aliases = {}, {}, {}
 
+    def save_pending(self) -> None:
+        """Save again when the last save failed (on Windows a virus scanner holding the
+        file is enough). A no-op otherwise. Called with the window's autosave and when
+        the manager stops."""
+        if self._unsaved:
+            self._save()
+
     def _save(self) -> None:
         if not self.path or self._save_blocked:
             return
@@ -242,5 +295,7 @@ class DeviceRegistry:
                     json.dump({"version": 1, "devices": self._by_uuid,
                                "aliases": self._aliases}, fh, indent=2)
                 os.replace(tmp, self.path)
+                self._unsaved = False
             except Exception:                       # noqa: BLE001 — kept in memory
+                self._unsaved = True
                 report(log, "device registry save", key=self.path)

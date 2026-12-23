@@ -40,6 +40,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Optional
 
 from ..core.base import BaseDevice
+from ..core.identity import usb_serial_is_own
 from ..core.device import (
     Device,
     Interface,
@@ -358,6 +359,7 @@ class ModbusTempDevice(BaseDevice):
                              default_hz=1.0, min_hz=0.1, max_hz=5.0),
             primary_source="temperature",
             hardware_id=f"MODBUS-TEMP:{hardware_ident(info)}",
+            port_identity=not usb_serial_is_own(info.serial),
             model="Modbus RTU temperature module",
         )
         self._link: Optional[_RtuLink] = None

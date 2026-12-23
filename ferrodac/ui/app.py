@@ -131,6 +131,9 @@ DEFAULT_CONTROL_PORT = 8765
 # has been measuring for hours.
 CATCH_UP_WINDOW_S = 120.0
 
+# How long the status bar shows which devices an open left off, in all (_keep_left_off).
+LEFT_OFF_MS = 15000
+
 
 def _missing_text(missing) -> str:
     """The plot export's failure (DESIGN §22 I-16), naming each curve and the spans
@@ -381,6 +384,7 @@ class MainWindow(QMainWindow):
         self.dashboard = Dashboard(
             self.workspace, engine, manager, data_bus=data_bus,
             historic_sources=self._historic_sources,
+            historic_devices=self._historic_devices, asset_tag=self._asset_tag,
             # a source routed onto a chart backfills from its recorded history (#8)
             on_display=self.chart_feed.backfill_route,
             # heavy processors run off-GUI while live, inline while parked (§21.3)
@@ -405,11 +409,12 @@ class MainWindow(QMainWindow):
         self.dashboard.add_panel("chart")
         # Uncertainty bands (DESIGN §19.0): charts get a σ provider — reconstruct over the
         # window, with the per-source model timeline CACHED so a live redraw is pure numpy
-        # and never reads the store lock on the hot path. The cache is invalidated when a
-        # device re-declares its model (provenance_changed) and on a slow tick (so a model
-        # first logged at the opening flush shows up without a manual refresh).
+        # and never reads the store lock on the hot path. The cache follows the store's
+        # change-log, on a slow tick: a model gets there only with its device's next
+        # flushed reading, so one read again as soon as the device re-declares it
+        # (provenance_changed) would be the OLD model, cached for good (2026-12-23).
         self._sigma_timelines: dict = {}
-        manager.provenance_changed.connect(self._sigma_timelines.clear)
+        self._sigma_log_seen = 0            # store_writer.device_log_writes at that read
         # Gap breaks (DESIGN §7.4): charts break the drawn curve at a recorded-data gap
         # via a coverage provider. resolver.coverage takes the store lock, and this is
         # consulted on the per-batch draw path, so cache it — invalidated on the same
@@ -420,12 +425,10 @@ class MainWindow(QMainWindow):
         #                                     gap-breaks beat a network stall on the draw)
         self._sigma_refresh = QTimer(self)
         self._sigma_refresh.setInterval(2000)
-        # retry only keys with NO model yet (the "model logged at the opening
-        # flush" case). A blind clear made every band redraw re-read the store —
+        # never a blind clear: it made every band redraw re-read the store —
         # model_timeline takes the store lock, and the draw path must never queue
-        # behind a writer/sync hold (same class as the sources() stall). Resolved
-        # models are dropped on provenance_changed, the signal that changes them.
-        self._sigma_refresh.timeout.connect(self._retry_empty_sigma_timelines)
+        # behind a writer/sync hold (same class as the sources() stall).
+        self._sigma_refresh.timeout.connect(self._refresh_sigma_timelines)
         self._sigma_refresh.timeout.connect(self._coverage_cache.clear)
         self._sigma_refresh.timeout.connect(self._refresh_dirty_sinks)
         self._sigma_refresh.start()
@@ -527,6 +530,10 @@ class MainWindow(QMainWindow):
         # it was opened: left untouched until the next open (_open_unreadable_session)
         self._working_hold = None
         self._layout_notice = ""           # which layout a (re)open shows, and why
+        self._left_off_notice = ""         # …which of its devices were not switched on
+        self._left_off_shown = ""          # (the last such line handed out: it is
+        self._left_off_ms = 0              # shown for so much longer, and since when
+        self._left_off_since = None        # it is on the status bar; _keep_left_off)
         self._view_notice = ""             # …which charts show a Y range kept from last time
         self._view_key = False             # the store record whose view the open restored
         self._publish_after_restore = False   # a change found at the startup restore
@@ -599,6 +606,9 @@ class MainWindow(QMainWindow):
         # operator once, after the restore's own status message (see _note_saved_outputs)
         self._saved_notice_ids: list = []
         self.manager.saved_outputs_pending.connect(self._note_saved_outputs)
+        self.manager.devices_left_off.connect(self._note_devices_left_off)
+        self.statusBar().messageChanged.connect(self._keep_left_off)
+        self.manager.device_added.connect(self._left_off_acted_on)
         self.interactions.added.connect(self._on_prompt_added)
         self.interactions.resolved.connect(self._on_prompt_resolved)
         self.interactions.refused.connect(self._on_prompt_refused)
@@ -676,6 +686,7 @@ class MainWindow(QMainWindow):
                                        for p in self._project_mgr.projects()]
             if getattr(self, "_project_mgr", None) else [])
         self.events_panel.on_add_recording = self._add_recording_at   # card ▸ Add recording
+        self.dashboard.device_labels_changed.connect(self.events_panel.refresh_names)
         self.events_dock = QDockWidget("Events", self)
         self.events_dock.setObjectName("EventsDock")
         self.events_dock.setWidget(SqueezeScroll(self.events_panel))
@@ -1024,7 +1035,8 @@ class MainWindow(QMainWindow):
         from ..core.sourceid import compose_label
         names = dict(self.dashboard.source_names())          # live, derived already filtered
         for key, channel, device, _u, _dt in self._historic_sources():
-            names.setdefault(key, compose_label(channel, device))
+            names.setdefault(key, compose_label(
+                channel, device, self.dashboard.device_qual(key.split("/", 1)[0])))
         return names
 
     def _open_benchmark(self):
@@ -1048,6 +1060,7 @@ class MainWindow(QMainWindow):
                                  self.time_context, self,
                                  names=self._timeline_sources(),
                                  sources_fn=self._timeline_sources,
+                                 tails_fn=self.dashboard.label_tails,
                                  lens_fn=self._curated_source_keys,
                                  reads=self.reads,
                                  markers=self.dashboard.markers,
@@ -1073,7 +1086,8 @@ class MainWindow(QMainWindow):
         if getattr(self, "_devices_win", None) is None:
             win = DevicesWindow(self.manager, self._open_config,
                                 hub=getattr(self, "hub", None),
-                                interactions=self.interactions, parent=self)
+                                interactions=self.interactions, parent=self,
+                                dashboard=self.dashboard)
             win.destroyed.connect(lambda: setattr(self, "_devices_win", None))
             self._devices_win = win
         self._devices_win.show()
@@ -1628,7 +1642,39 @@ class MainWindow(QMainWindow):
             self._fs_hint.hide()
 
     def _on_hub_status(self, msg: str) -> None:
-        self.statusBar().showMessage(msg, 6000)
+        """A line from the hub client. A start that reconnects to the hub brings one
+        per channel right after the restore, and every 2 s again while the hub does not
+        answer: while the line about devices left off is due they stand behind it (the
+        sync read-out shows the link's state too). The answer to a command ("✓ …",
+        "⚠ …") is shown alone; the line comes back after it."""
+        left = self._left_off_left()
+        if left and not msg.startswith(("✓", "⚠")):
+            self.statusBar().showMessage(f"{self._left_off_shown} {msg}", left)
+        else:
+            self.statusBar().showMessage(msg, 6000)
+
+    def _left_off_left(self) -> int:
+        """For how many ms the line about devices left off is still due."""
+        since = self._left_off_since
+        on = (time.monotonic() - since) * 1000 if since is not None else 0.0
+        left = int(self._left_off_ms - on)
+        return left if left >= 500 else 0          # (its own timeout ends it, about then)
+
+    def _keep_left_off(self, shown: str) -> None:
+        """The status bar's text changed. The line about devices left off is the only
+        place that says why an instrument is off, and other messages of the same open
+        or start replace it (a hub's newer layout loading, the project sync): it comes
+        back when they are gone, until it was on for LEFT_OFF_MS in all."""
+        self._left_off_ms, self._left_off_since = self._left_off_left(), None
+        if self._left_off_ms and self._left_off_shown in shown:
+            self._left_off_since = time.monotonic()
+        elif self._left_off_ms and not shown:
+            self.statusBar().showMessage(self._left_off_shown, self._left_off_ms)
+
+    def _left_off_acted_on(self, *_) -> None:
+        """The user switched a device on: the line about those left off was read, and
+        may be out of date. It does not come back."""
+        self._left_off_ms = 0
 
     def _on_hub_catalog(self) -> None:
         """The hub's source catalog landed (GUI thread): the routes and Timeline
@@ -2464,7 +2510,7 @@ class MainWindow(QMainWindow):
         falling back to the id — for the inbox/toast card header."""
         for d in self.manager.active_descriptors():
             if device_id in (getattr(d, "uuid", None), d.instance_id):
-                return d.name
+                return self.dashboard.device_title(d.uuid or d.instance_id, d.name)
         return device_id
 
     def _on_device_prompt(self, prompt, on_response) -> None:
@@ -2601,13 +2647,20 @@ class MainWindow(QMainWindow):
         for pid in gone:      # AGENT: close them on the hub too, else viewers keep ghost cards
             self.hub.close_prompt(pid, by="device removed")
 
+    def _device_title(self, instance_id: str) -> str:
+        """A device of this computer as a heading or a message names it: told apart from
+        a same-named one (DESIGN §6.2); its id when the manager has no descriptor."""
+        desc = self.manager.descriptor(instance_id)
+        if desc is None:
+            return instance_id
+        return self.dashboard.device_title(desc.uuid or instance_id, desc.name)
+
     def _on_device_op_failed(self, instance_id, what, message) -> None:
         """A device op failed (manager.device_op_failed): show it in the status bar
         for 8 s, under the device's name (its id when the manager has no descriptor).
         A failed write or option change also stays in the device's last_error until
         that sink or option next succeeds (or the device reconnects)."""
-        desc = self.manager.descriptor(instance_id)
-        name = desc.name if desc is not None else instance_id
+        name = self._device_title(instance_id)
         self.statusBar().showMessage(f"⚠ {name}: {what} failed — {message}", 8000)
 
     def _note_saved_outputs(self, instance_id) -> None:
@@ -2632,13 +2685,45 @@ class MainWindow(QMainWindow):
             units = sink_units(desc)
             vals = ", ".join(f"{sid}={sink_value_text(saved, units.get(sid, ''))}"
                              for sid, _name, saved, _cur in items)
-            parts.append(f"{desc.name if desc else iid} ({vals})")
+            parts.append(f"{self._device_title(iid)} ({vals})")
         if not parts:
             return
         msg = (f"Saved outputs not applied: {'; '.join(parts)} — open the device's "
                f"Configure… (⚙) to apply")
         logging.getLogger("ferrodac").info(msg)
+        shown = self.statusBar().currentMessage()  # the same open's line about devices
+        if self._left_off_shown and self._left_off_shown in shown:   # left off stays
+            msg = f"{self._left_off_shown} {msg}"
         self.statusBar().showMessage(msg, 15000)
+
+    def _note_devices_left_off(self, devices: list) -> None:
+        """The session being opened lists devices it knows only by the port they had,
+        under ids this computer does not know: the manager left them off
+        (DeviceManager.request_devices). The open's own status message says so
+        (_take_layout_notice), and that data recorded from now on is not under the
+        layout's id: after a lost device registry that is where the device's earlier
+        data is. Not of a device this computer has a uuid for: added, it goes on under
+        that one. A device that runs here is named only when the layout (imported by
+        now) has a route of the other id: that chart does not show this device."""
+        off = [name for name, running, _uuid, _known in devices if not running]
+        new = [name for name, running, _uuid, known in devices if not running and not known]
+        on = [name for name, running, uuid, _known in devices
+              if running and self.dashboard.routes_device(uuid)]
+
+        def named(names):
+            return ", ".join(names[:3]) + (f" (+{len(names) - 3} more)" if len(names) > 3
+                                           else "")
+        parts = []
+        if off:
+            parts.append(
+                f"Not switched on: {named(off)} — known only by its port, which may have "
+                "another instrument here. Add it with 🔌 Devices"
+                + (f" ({'it' if len(new) == len(off) else 'one new here'} gets its own "
+                   "id; earlier data keeps the old one)." if new else "."))
+        if on:
+            parts.append(f"{named(on)} runs here under this computer's own id, not the "
+                         "one this layout's channels use.")
+        self._left_off_notice = " ".join(parts)
 
     def _on_prompt_added(self, prompt) -> None:
         """A new request arrived → offer it to the non-blocking arrival toast (which keeps a
@@ -3005,7 +3090,9 @@ class MainWindow(QMainWindow):
     def _tag_device_names(self, axis: str = "device") -> dict:
         """{value: display name} for one Events filter axis: origin_id → device
         name (the device filter and the search), sample id → sample name ("(deleted
-        sample)" / "(unknown sample)" for a dangling ref); other axes show values."""
+        sample)" / "(unknown sample)" for a dangling ref); other axes show values.
+        Devices that share a name are told apart (DESIGN §6.2), a colleague's and a
+        recorded one among them."""
         if axis == "sample":
             store = getattr(self, "samples", None)
             if store is None:
@@ -3014,7 +3101,8 @@ class MainWindow(QMainWindow):
                     for sid in self.dashboard.markers.sample_ids()}
         if axis != "device":
             return {}
-        return {d.data_id: d.name for d in self.manager.active_devices()}
+        return ({d.data_id: d.name for d in self.manager.active_devices()}
+                | self.dashboard.clashing_devices())
 
     def _load_tag_view(self) -> None:
         """Restore the per-machine tag view. A preference, never synced; a bad file
@@ -4099,6 +4187,18 @@ class MainWindow(QMainWindow):
             return None
 
     # -- editor /dev macro: an "instruments used" table for the lab journal --
+    def _asset_tag(self, desc) -> str:
+        """The asset tag this computer's journal holds for a device."""
+        from ..core.devicemeta import device_key
+        return self._device_meta().get(device_key(desc)).get("asset_tag") or \
+            getattr(desc, "asset_tag", None) or ""
+
+    def _on_device_meta_saved(self) -> None:
+        """A device's journal entry changed: record it with the data, and use a new
+        asset tag to tell same-named devices apart."""
+        self._push_device_records()
+        self.dashboard.refresh_ports()
+
     def _push_device_records(self) -> None:
         """Push current merged device provenance (descriptor + user metadata) to the
         store writer, keyed by the data-plane id (uuid|instance_id) — the source-key
@@ -4134,17 +4234,25 @@ class MainWindow(QMainWindow):
         self.store_writer.set_device_records(recs)
         self.store_writer.set_source_meta(decl)
 
-    def _retry_empty_sigma_timelines(self) -> None:
-        """Evict only the σ-timeline entries that resolved EMPTY, so a model first
-        logged after the key was seen still shows up — without re-reading resolved
-        models from the store every 2 s on the draw path."""
+    def _refresh_sigma_timelines(self) -> None:
+        """Drop the cached σ-timelines once the writer has logged a changed device
+        record: only then does the store hold the new model, however long the device
+        took to deliver its next reading. Otherwise drop only the entries that resolved
+        EMPTY (nothing logged yet, or a read that failed), so the draw path does not
+        re-read resolved models from the store every 2 s."""
+        writer = getattr(self, "store_writer", None)
+        logged = writer.device_log_writes if writer is not None else 0
+        if logged != self._sigma_log_seen:
+            self._sigma_log_seen = logged
+            self._sigma_timelines.clear()
+            return
         for k in [k for k, v in self._sigma_timelines.items() if not v]:
             self._sigma_timelines.pop(k, None)
 
     def _chart_sigma(self, key, times, values):
         """σ(key, times, values) for a chart's uncertainty band: reconstruct over the
-        window from the change-log. The per-source model timeline is cached (invalidated
-        on provenance_changed + a slow tick), so a live redraw stays pure numpy and never
+        window from the change-log. The per-source model timeline is cached until that log
+        grows (_refresh_sigma_timelines), so a live redraw stays pure numpy and never
         blocks on the store lock. A source with no declared model → None (no band)."""
         store = self.store_writer.store if getattr(self, "store_writer", None) else None
         if store is None:
@@ -4193,8 +4301,9 @@ class MainWindow(QMainWindow):
     def _open_device_meta(self, instance_id: str, focus_notes: bool = False):
         """Open the lab-journal / notes editor for a device. Returns the dialog."""
         dlg = DeviceMetaDialog(self.manager, instance_id, self._device_meta(),
-                               on_saved=self._push_device_records,
-                               focus_notes=focus_notes, parent=self)
+                               on_saved=self._on_device_meta_saved,
+                               focus_notes=focus_notes, parent=self,
+                               heading=self._device_title(instance_id))
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.show()
         return dlg
@@ -4245,7 +4354,8 @@ class MainWindow(QMainWindow):
         (first-seen order). LIVE descriptors are merged with current user metadata;
         HISTORIC-only devices (no longer connected) come from the store's frozen
         provenance record (already merged at record time — point-in-time, per §8.2).
-        Reconciled on uuid/instance_id/serial so a device shown both ways appears once."""
+        Reconciled on uuid/instance_id/serial so a device shown both ways appears once.
+        ``title`` is the name as a table shows it: same-named devices told apart."""
         from ..core.devicemeta import device_key, merge_device_info
         meta = self._device_meta()
         live_by_id = {}
@@ -4274,14 +4384,17 @@ class MainWindow(QMainWindow):
                 ident = d.uuid or d.instance_id
                 if ident not in seen:
                     seen.add(ident)
-                    rows.append(merge_device_info(d, meta.get(device_key(d))))
+                    rows.append(merge_device_info(d, meta.get(device_key(d)))
+                                | {"title": self.dashboard.device_title(ident, d.name)})
                 continue
             rec = hist_by_id.get(did)
             if rec is not None:
                 ident = rec.get("uuid") or rec.get("instance_id") or did
                 if ident not in seen:
                     seen.add(ident)
-                    rows.append(dict(rec))                # frozen merged record
+                    name = rec.get("name") or ""
+                    rows.append(dict(rec) | {                   # frozen merged record
+                        "title": name and self.dashboard.device_title(did, name)})
         return rows
 
     def _device_journal_markdown(self) -> str:
@@ -4302,7 +4415,7 @@ class MainWindow(QMainWindow):
                     cal += f" → due {r['cal_due']}"
                 if r.get("cal_cert"):
                     cal += f" ({r['cal_cert']})"
-            cells = [r.get("name"), r.get("manufacturer"), r.get("model"), r.get("serial"),
+            cells = [r.get("title"), r.get("manufacturer"), r.get("model"), r.get("serial"),
                      r.get("firmware"), cal, r.get("asset_tag")]
             lines.append("| " + " | ".join(str(c) if c else "—" for c in cells) + " |")
         lines += ["", f"_Acquired with ferroDAC {__version__}._"]
@@ -4343,7 +4456,7 @@ class MainWindow(QMainWindow):
             date = _dt.date.today().isoformat()
 
         devices = self._journal_devices()
-        instruments = ", ".join(d.get("name") or "?" for d in devices) if devices else "—"
+        instruments = ", ".join(d["title"] or "?" for d in devices) if devices else "—"
 
         rows = [
             ("Experiment", experiment),
@@ -5177,7 +5290,8 @@ class MainWindow(QMainWindow):
             dlg.raise_()
             dlg.activateWindow()
             return
-        dlg = ConfigDialog(self.manager, instance_id, self)
+        dlg = ConfigDialog(self.manager, instance_id, self,
+                           heading=self._device_title(instance_id))
         dlg.setAttribute(Qt.WA_DeleteOnClose, True)
         dlg.destroyed.connect(lambda *_: self._dialogs.pop(instance_id, None))
         self._dialogs[instance_id] = dlg
@@ -5426,7 +5540,8 @@ class MainWindow(QMainWindow):
                 did, self.dashboard.remote_name(did),
                 self.dashboard.remote_sinks(did), self.dashboard.remote_options(did),
                 self.dashboard.send_command, self.dashboard.set_config,
-                dashboard=self.dashboard, parent=self)
+                dashboard=self.dashboard, parent=self,
+                heading=self.dashboard.device_title(did, self.dashboard.remote_name(did)))
             dlg.setAttribute(Qt.WA_DeleteOnClose, True)
             dlg.destroyed.connect(lambda *_: self._dialogs.pop(source_key, None))
             self._dialogs[source_key] = dlg
@@ -6892,12 +7007,26 @@ class MainWindow(QMainWindow):
 
     def _take_layout_notice(self) -> str:
         """The notice the last (re)open left about the layout it shows, about the
-        shared arrangement it shows (DESIGN §8.5.5), and about a Y range kept from
-        last time (_restore_view), once."""
+        devices of it left off (DESIGN §6.1), about the shared arrangement it shows
+        (DESIGN §8.5.5), and about a Y range kept from last time (_restore_view),
+        once."""
         notice, self._layout_notice = getattr(self, "_layout_notice", ""), ""
+        off, self._left_off_notice = getattr(self, "_left_off_notice", ""), ""
+        if off:                                    # (else an earlier line stays due: this
+            self._left_off_shown = off             # open did not ask for the devices)
+            self._left_off_ms, self._left_off_since = LEFT_OFF_MS, None
         line, self._arr_notice = getattr(self, "_arr_notice", ""), ""
         view, self._view_notice = getattr(self, "_view_notice", ""), ""
-        return " ".join(t for t in (notice, line, view) if t)
+        return " ".join(t for t in (notice, off, line, view) if t)
+
+    def _show_open_notice(self, notice: str, problems: list) -> None:
+        """Show the notice an open left (_take_layout_notice), after its restore
+        problems when there are any: neither may hide the other."""
+        if notice and problems:
+            self.statusBar().showMessage(
+                f"{self._restore_problems_text(problems)} {notice}", 20000)
+        elif notice:
+            self.statusBar().showMessage(notice, 15000)
 
     def _await_hub_delivery(self, p) -> None:
         """Project ``p`` was just opened. When it is a hub project the hub has not
@@ -7047,7 +7176,9 @@ class MainWindow(QMainWindow):
         session and its arrangement store. The working layout (this bench's own
         session) is always written, AFTER the named one, so the note it keeps of what the named file holds
         (``shared_layout_base``) is never ahead of that file; a named layout that
-        cannot be written does not stop it."""
+        cannot be written does not stop it. A device registry whose last save failed is
+        written first: the uuids of the session's devices are in it."""
+        self.manager.registry.save_pending()
         failed, path = False, None                   # path: the layout being written
         if self._active_layout_path:                 # a named layout open → it tracks
             path = self._active_layout_path          # live edits too (layouts autosave)
@@ -7204,13 +7335,12 @@ class MainWindow(QMainWindow):
         try:
             # a named layout open at quit keeps autosaving after the restart (a hub
             # project's shared layout: a colleague's newer version of it is shown)
-            self._restore_working_session(self._project_mgr.active, geometry=True)
+            problems = self._restore_working_session(self._project_mgr.active,
+                                                     geometry=True)
             # restored before the hub link is up: the project's record may bring a
             # colleague's newer layout (_finish_open_on_delivery)
             self._await_hub_delivery(self._project_mgr.active)
-            notice = self._take_layout_notice()
-            if notice:
-                self.statusBar().showMessage(notice, 15000)
+            self._show_open_notice(self._take_layout_notice(), problems)
             self._refresh_explorer()            # mark it (● … · autosaving)
             self._frame_restored_landing()
         except Exception as exc:                # a bad layout must never freeze the window
@@ -7307,6 +7437,7 @@ class MainWindow(QMainWindow):
             held = self.dashboard.take_pending_group_states()
             try:
                 if devices:
+                    self._left_off_ms = 0           # an earlier open's line is over
                     self.manager.request_devices(data.get("devices", []))
             except Exception as exc:                # noqa: BLE001
                 log.error("saved devices could not be requested", exc_info=True)
@@ -7457,9 +7588,9 @@ class MainWindow(QMainWindow):
             bound = self._bind_shared_layout(p) if self._loaded_from(path) else None
             notice = self._take_layout_notice()
             if bound is not None and not problems:
-                self.statusBar().showMessage(
-                    notice or f"Opened {os.path.basename(path)} as the shared layout "
-                    f"“{bound[0]}” (the same content).", 15000)
+                notice = notice or (f"Opened {os.path.basename(path)} as the shared layout "
+                                    f"“{bound[0]}” (the same content).")
+            self._show_open_notice(notice, problems)
             self._refresh_explorer()
             return
         self._active_layout_path = path
@@ -7475,8 +7606,7 @@ class MainWindow(QMainWindow):
                 "Kept this computer's window and devices: in a shared project, opening "
                 f"a layout does not start the devices it lists ({left} not running "
                 "here). Start them with 🔌 Devices.")) if t)
-        if notice and not problems:
-            self.statusBar().showMessage(notice, 15000)
+        self._show_open_notice(notice, problems)
         self._refresh_explorer()                   # mark the active layout
 
     def _devices_not_started(self, data) -> int:
@@ -7808,6 +7938,12 @@ class MainWindow(QMainWindow):
         from ..core.sourceid import resolve_source
         st = self.store_writer.store if self.store_writer is not None else None
         return resolve_source(key, store=st).label or key
+
+    def _historic_devices(self) -> dict:
+        """{device id: its store provenance record} of the recorded devices, as far as
+        the off-thread resolve has them: what tells same-named ones apart (§6.2)."""
+        return {info.device_id: info.device_meta
+                for info in self._srcinfo_cache.values() if info.device_meta}
 
     def _historic_sources(self):
         """Recorded channels (key, channel_name, device_name, unit, dtype) routable

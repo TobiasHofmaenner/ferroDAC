@@ -708,6 +708,7 @@ def _sink_from_schema(s: dict) -> Sink:
 # --------------------------------------------------------------------------- #
 class LSCDevice(BaseDevice):
     driver = "lsc"
+    instrument_serial = "instance_id"
     discoverable = True
     reconnectable = True             # a physical serial link — the platform supervisor auto-
     #                                  reconnects a dropped one (issue #10); its _connect/
@@ -746,6 +747,7 @@ class LSCDevice(BaseDevice):
                              default_hz=1.0, min_hz=0.1, max_hz=10.0),
             primary_source=primary,
             hardware_id=f"LSC:{probe.serial or probe.port}",
+            port_identity=not probe.serial,
             model=probe.product or "LSC",
             manufacturer="Ferrovac",
         )

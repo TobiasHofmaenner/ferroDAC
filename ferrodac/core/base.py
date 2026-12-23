@@ -45,7 +45,7 @@ from typing import Optional, Sequence
 from .errors import report
 from .reading import Reading
 from .sinkvalue import coerce_sink_value
-from .identity import Fingerprint
+from .identity import Fingerprint, names_only_a_port
 from .device import (
     CheckResult,
     Device,
@@ -83,6 +83,10 @@ class BaseDevice(Device):
     #                         reopen a physical link with no destructive side effects — never
     #                         sims / cloud / software / camera / drivers that self-heal.
     reconnect_backoff = 2.0   # seconds between throttled auto-reconnect attempts (§21.1)
+    instrument_serial = ""    # which of its ids carries the instrument's OWN serial number,
+    #                         as read from the instrument: "instance_id" or "hardware_id".
+    #                         "" = neither: a USB adapter's serial tells a user nothing, so
+    #                         same-named devices are not told apart by it (core.devicenames)
     legacy_hardware_ids: tuple = ()   # hardware ids an older version of the driver built
     #                         for this instrument; the manager hands them to
     #                         DeviceRegistry.register so an old record keeps its uuid
@@ -104,6 +108,7 @@ class BaseDevice(Device):
         cal_due: Optional[str] = None,
         cal_cert: Optional[str] = None,
         asset_tag: Optional[str] = None,
+        port_identity: Optional[bool] = None,
     ):
         self._instance_id = instance_id
         self._name = name
@@ -121,6 +126,7 @@ class BaseDevice(Device):
         self._rate = rate
         self._primary_source = primary_source
         self._hardware_id = hardware_id
+        self._port_identity = port_identity     # None: read from the id (port_identity)
         self._model = model
         # Lab-journal provenance a capable device self-reports (the rest stays None
         # and the user / device DB fills it in). See DeviceDescriptor.
@@ -186,6 +192,28 @@ class BaseDevice(Device):
         if self._fingerprint_override is not None:
             return self._fingerprint_override
         return Fingerprint(self.driver, self._hardware_id or self._instance_id)
+
+    @property
+    def port_identity(self) -> bool:
+        """Whether the fingerprint says only where the device is plugged in, not which
+        instrument it is, so a uuid saved with it on another PC may be a different
+        instrument's and is never adopted (DeviceManager.request_devices). The driver
+        says so from what its probe found (``port_identity=``, e.g. no serial number);
+        one that says nothing is asked about its hardware id (``port_only_id``). A
+        device without a hardware id goes by its instance id, an address, and one the
+        manager told apart by its port (``_fingerprint_override``) by that port."""
+        if self._fingerprint_override is not None or not self._hardware_id:
+            return True
+        if self._port_identity is not None:
+            return self._port_identity
+        return self.port_only_id(self._hardware_id)
+
+    @classmethod
+    def port_only_id(cls, hardware_id: str) -> bool:
+        """``port_identity`` for a hardware id of this driver in a saved session whose
+        device is not here to ask. Override it when the driver's ids do not follow
+        ``<prefix>:<serial or port>``."""
+        return names_only_a_port(hardware_id)
 
     @property
     def name(self) -> str:

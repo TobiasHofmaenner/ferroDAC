@@ -11,6 +11,7 @@ Sources:
 - Pfeiffer compact gauges (TPG 256 A): manufacturer typical "% of reading" for N2.
 - Shelly H&T: Shelly publishes no accuracy → typical SHT3x-class sensor figures.
 - Modbus RTU temperature modules: no published figure → the DS18B20 probe's ±0.5 °C.
+- Extech SDL200: user manual SDL200-en-US V2.6 (9/23), "Electrical Specifications".
 """
 import math
 
@@ -96,3 +97,32 @@ SHELLY_HUMIDITY = Spec(systematic=Abs(5.0 / K_RECT))     # ±5 %RH
 # TODO(verify): the boards publish no figure; a DS18B20 probe is ±0.5 °C over −10…85 °C
 # and the register resolution is 0.1 °C. Bound → 1σ.
 MODBUS_TEMP = Spec(systematic=Abs(0.5 / K_RECT))         # ±0.5 °C
+
+
+# --------------------------------------------------------------------------- #
+#  Extech SDL200 thermometer (docs/extech-sdl200-driver.md)
+# --------------------------------------------------------------------------- #
+# User manual V2.6 pp. 10-11, at 23 ± 5 °C ambient: ±(% of reading + floor), for the
+# METER ONLY ("input probes add additional measurement error"). Row = (pct, floor in °C)
+# of the sensor's main range. The meter's figure is wider at the ends, which a model
+# with one floor cannot say: ±1 °C instead of ±0.5 °C below -50 °C and from 1000 °C up
+# (K, J, T, E). The manual writes "%"; the product page says "% of reading".
+_SDL200_ACCURACY = {
+    "K": (0.4, 0.5),
+    "J": (0.4, 0.5),
+    "T": (0.4, 0.5),
+    "E": (0.4, 0.5),
+    "R": (0.5, 3.0),
+    "S": (0.5, 3.0),
+    "Pt": (0.4, 1.0),
+}
+
+
+def sdl200_uncertainty(sensor: str) -> Spec | None:
+    """σ model of an SDL200 channel for the sensor type set on the meter (its ``tYPE``
+    menu), systematic; None for a type that is not known."""
+    row = _SDL200_ACCURACY.get(sensor)
+    if row is None:
+        return None
+    pct, floor = row
+    return Spec(systematic=FloorRel(floor / K_RECT, (pct / 100.0) / K_RECT))

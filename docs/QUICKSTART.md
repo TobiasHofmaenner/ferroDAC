@@ -48,6 +48,9 @@ answers.
 
 Instruments are found at their factory line settings: a TPG 256 A at 9600 or
 19200 baud, a Modbus RTU temperature module at 9600 8N1 and slave address 1.
+An Extech SDL200 thermometer only sends, so it must be switched on to be found (up to
+half a minute later). Set its auto power-off (`PoFF`) to OFF, or it switches itself off
+after 10 minutes, and choose its sensor type under **Configure…** to see its accuracy.
 A device that is plugged in but missing from *Available* is usually on a port
 another program holds open.
 
@@ -152,7 +155,11 @@ Opening a layout from the project's layouts in **File ▸ Open Layout** or the
 Workspace tree keeps your window and your devices in a shared project (the status
 bar says so when the layout lists devices that are not running here: start them
 with **🔌 Devices**); in a project only you use, it still brings the layout's
-window and devices along, so a layout can stay a device set there. Such a solo
+window and devices along, so a layout can stay a device set there. One exception,
+since 1.4.6: a layout from another computer does not switch on a device it knows
+only by its port (`COM3`, `/dev/ttyUSB0`, most cameras), because a different
+instrument may be on that port here; the status bar names it, and you add it with
+**🔌 Devices**. Such a solo
 project's layout is saved after you change its panels or their arrangement, not
 every few seconds, and not because someone else saved it in a folder you share
 with a sync tool; **File ▸ Open Layout** shows this computer's arrangement of it
@@ -215,6 +222,25 @@ in step with git yourself (a clone with its own remote), ferroDAC does not fix
 colours on its own: choose the colour in **⚙** to share it, even if it is the
 one the channel shows. The **⚙** on the device's header opens the device's
 configuration and controls.
+
+**Two devices with the same name.** Two TPG 256 A, or yours and a colleague's, are two
+groups in **Sources**, each with its own **⚙**. As long as their names are the same,
+ferroDAC adds what tells them apart: the asset tag from the device's journal if both
+have one, else the computer they are connected to, the port, the instrument's serial
+number, or a number (*#1*, *#2*). The header then says *TPG 256 A · COM6*, and charts,
+readouts, the Timeline and exports say *Pirani · TPG 256 A (COM6)*. Hover the header
+for the driver, port and ids. To use your own words, rename one of the devices
+(**⚙** on its header ▸ *Name* ▸ **Rename**). A device you switch off, unplug or hide
+still counts, so none of that changes a name. A colleague's device counts from the
+moment the hub shows it until you close ferroDAC. So your own channel may be exported
+as *Pirani · TPG 256 A (durga)* today, and as *Pirani · TPG 256 A* tomorrow if the
+colleague's computer is off when you start. If a script finds the exported columns by
+name, rename the devices, or look the columns up by channel key in the export's
+`manifest.json`: the keys stay the same.
+
+A device's controls always say which device they belong to: *Setpoint · TPG 256 A* in a
+slider's **Route ▾** menu. Channels that only the hub still knows, of a device it has no
+name for, are listed as *Unknown device #1*, *#2*.
 
 ## 4. Create a project
 
@@ -504,6 +530,16 @@ before the sync ends, the status bar says the layout was not added.
 - *A device shows NaN or an error badge*: open 🔌 Devices; the device's row
   shows the last error. Serial instruments reconnect on their own when the cable
   comes back.
+- *"Not switched on: … known only by its port"*: the layout or session you
+  opened lists an instrument without a serial number (or with one that two of its
+  instruments share), under an id this computer does not know. Add it in
+  🔌 Devices. For a colleague's layout that is all: its
+  charts keep showing the colleague's instrument, yours gets its own channels.
+  If it is your own instrument and your own session, this computer has lost its
+  list of known devices (`registry.json`, in `%LOCALAPPDATA%\ferroDAC` on
+  Windows, `~/.config/ferroDAC` on Linux). Added again, the instrument records
+  as a new device, and its earlier data stays under the old one; to keep one
+  history, close ferroDAC and put a backup of that file back first.
 - *The first device scan on Windows is slow*: known, and being worked on.
   Cameras appear at once (and the simulated devices, with **Show simulated
   devices** ticked); serial instruments follow.

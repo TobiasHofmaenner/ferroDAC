@@ -840,6 +840,7 @@ class EdwardsNextDevice(BaseDevice):
     and run-state changes."""
 
     driver = "edwards_next"
+    instrument_serial = "hardware_id"
     discoverable = True
     reconnectable = True            # a physical link: the supervisor reopens it
     reconnect_backoff = 5.0         # never poll a silent (unpowered) controller fast
@@ -881,6 +882,12 @@ class EdwardsNextDevice(BaseDevice):
         self._prev: Optional[dict] = None   # last snapshot, for tag transitions
         self._state_tagged: Optional[str] = None
         self._state_seen: tuple = ("", 0)   # (state, consecutive snapshots)
+
+    @classmethod
+    def port_only_id(cls, hardware_id: str) -> bool:
+        """A pump that reports a serial number has an ``EDWARDS-NEXT:`` id; any other
+        goes by its instance id, the serial port or USB path it was found at."""
+        return not hardware_id.startswith("EDWARDS-NEXT:") or "#" in hardware_id
 
     # -- discovery -----------------------------------------------------------------
     @classmethod

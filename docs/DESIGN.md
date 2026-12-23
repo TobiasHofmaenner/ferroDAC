@@ -286,6 +286,26 @@ TCP/IP; later SCPI/VISA). Build that once.
 The **library** of YAML defs + code drivers is itself a shareable, versioned
 artifact — "add any module as long as it's in the library."
 
+**Instruments that only send (decided 2026-12-23, Extech SDL200).** An instrument that
+streams by itself, and cannot be asked, gives a driver no transaction to check. Three
+rules follow (the lost bytes and the wrong port speed were both recorded on a real meter):
+
+- Without a checksum a message is accepted only if every byte is one the instrument can
+  send, and only if its bytes arrived together. Bytes lost in between can join the head of
+  one message to the tail of another into a perfect one with a wrong number; only the
+  pause tells. So the driver's own reader thread times the bytes (§21.4, device I/O),
+  and the poll never takes them from a buffer of unknown age.
+- Bytes that keep coming without making a message mean the port, not the instrument: the
+  driver opens it again. Another program had set the port's speed, and nothing but a new
+  open would have ended it. Silence keeps the port open (the instrument may be off).
+- Discovery listens, bounded, and offers the instrument only on evidence that sets it
+  apart: for the SDL200 all four channels and then the round beginning again, because
+  one maker uses the same format for many meters, a twelve-channel one among them. A stream in
+  the right format from fewer or more channels is logged and tried again, not offered
+  under a wrong name.
+
+Details: [extech-sdl200-driver.md](extech-sdl200-driver.md).
+
 ---
 
 ## 6. Data model
@@ -330,6 +350,139 @@ the same key whether a device is local or remote.
   can **manually re-bind** a slot to a different device. One mechanism covers
   local-absent, remote-absent, and vanished-mid-session — and makes
   save/restore and shared dashboards the *same* code path.
+
+**A port name is no identity (decided 2026-12-23, 1.4.6).** Opening a session or
+layout used to *adopt* a uuid whose fingerprint this machine had never onboarded, so
+an instrument carried to another bench kept its uuid. Where the driver has no serial
+number to go by, the hardware id is only the port (`TPG256A:COM3`), and that matches
+whatever instrument answers on this machine's COM3: opening bench A's layout gave
+bench B's different instrument A's uuid, and both recorded under the same keys on the
+hub. The rule now (`DeviceManager.request_devices`):
+
+- An entry whose hardware id names only a port, and whose uuid this machine's registry
+  does not know, is **left off**: not adopted, not aliased, not waited for, its options
+  and saved outputs not applied. The layout's routes and charts keep its keys and show
+  the colleague's data from the hub, also when the layout was opened before the hub link
+  was up (`Dashboard._bind_appeared`). The user adds the local device, which gets this
+  machine's own uuid. The open's status line names each such device and says why; the
+  log line also has the uuid. No later start says it again (the next autosave drops the
+  device from the session), so the line is kept on for 15 s in all: the hub client's
+  lines stand behind it, and it comes back after any other message
+  (`MainWindow._keep_left_off`).
+- **So is an id the session itself shows to be shared.** When it holds an id and its
+  port-scoped form (AVD-12: `TPG256A:0001` and `TPG256A:0001#tpg:/dev/ttyUSB1`), the
+  bench that saved it had two instruments with that id, and the plain one fits either:
+  adopted, it went to whichever was found first. A registry that knows the plain one's
+  uuid but not the scoped one's (an older copy of the file) switches the first
+  instrument on as ever and gives the second a uuid of its own at once, so that it does
+  not pass for the first.
+- **The driver says which ids those are.** `BaseDevice.port_identity` is what it knows
+  of a device from the probe; `port_only_id(hardware_id)` reads an id in a saved
+  session when no such device is here. A doubtful id counts as a port: one click on Add
+  against two instruments' data under one key.
+
+| Driver | Hardware id | Only a port when |
+|---|---|---|
+| `tpg256a`, `qms200`, `modbus_temp`, `inficon_bpg400` | USB adapter's serial number (`:if<n>` for its further ports), else the port | the adapter has no serial number |
+| `keithley6221` | the instrument's (`*IDN?`), else the adapter's serial number, else the port | neither has one |
+| `lsa31`, `lsc` | the instrument's serial number, else the port | it reports none |
+| `edwards_next` | the pump's or its controller's serial number, else the instance id (serial port or USB path) | neither has one |
+| `camera` | the path Qt opens it by | always, except a Windows path that holds the camera's own serial number |
+| `python_device` | an id minted with the device | never |
+| `shelly_cloud`, the simulated devices | a constant | never (see below) |
+
+  Two traps on Windows: a USB device without a serial number is named after its place on
+  the bus (`6&2afb51a5&0&2`), and pyserial reports that, or for an FTDI adapter its first
+  field, as the serial number (`usb_serial_is_own`). And the port-scoped form
+  `<hardware id>#<instance id>`, which the manager gives the second of two devices that
+  share a hardware id (AVD-12), counts as a port: only the port tells the two apart.
+- **The machine that saved the session** knows the uuid from its registry, so its own
+  sessions and layouts open as before. What an older version adopted, or noted as an
+  alias, stays in force and is not rewritten.
+- **The registry file was lost or reset there.** Its own session is then treated like a
+  foreign one: the port-only devices are left off and named at the start, and one the
+  user adds records under a new uuid, its earlier data staying under the old one. It is
+  not taken back silently, because nothing on disk tells this case from a second machine
+  the data folder (`Documents/ferroDAC`, with its sessions and store) was copied to or is
+  synced with, whose COM3 is another instrument. Restoring `registry.json` from a backup
+  brings the uuids back. Devices with a serial number are adopted again as ever. Because
+  a port-only device's uuid comes back from this file alone, a save that failed (a virus
+  scanner holding it) is made up for with the next autosave, or when the app closes
+  (`DeviceRegistry.save_pending`).
+- **Mixed versions:** a bench on 1.4.5 or older still adopts. Updating it does not undo
+  that (records stay as they are): the two instruments share the uuid until the
+  bench that took it over has the record removed from its `registry.json` by hand.
+- **Not covered:** ids that are no port and still do not tell which instrument it is. A
+  constant (`shelly-cloud-account`; the simulated devices, on purpose alike everywhere),
+  an adapter with a factory serial number many share (`0001`, unless the session shows
+  it, above), and an LSA3.1 whose EEPROM is blank (`UNSET`) are adopted as before.
+
+### 6.2 Telling same-named devices apart (decided 2026-12-23, 1.4.6)
+
+Most drivers give every instrument one constant name, so two "TPG 256 A" on a bench,
+or one here and a colleague's on the hub, clash by construction. Their data never
+mixes (§6.1); the screens mixed them: one Sources group with interleaved identical
+cards and a ⚙ that opened only the first device, equal legends, two "Setpoint" in a
+route menu, an export column "X (2)". Request #22.
+
+**Groups are per device id, never per name** (`ui/workspace.source_groups`: Sources
+and Curate; folding and ⚙ with them). Inputs, detectors and processors keep their
+group by origin. Same-named devices stand next to each other.
+
+**A clash adds the first thing that separates the devices** (`core/devicenames.
+distinguish`), in this order:
+
+| | shown | note |
+|---|---|---|
+| 1 | asset tag from the device's journal | not when two known devices share one journal entry: it is keyed by the raw hardware id, which two instruments behind one adapter have in common, and nothing says whose tag it is |
+| 2 | bench, by its host name | when they are on different benches (the hub's agent id; a device in the local store was on this one) |
+| 3 | port (`COM6`, `/dev/ttyUSB0`) | a viewer and the store know it only where the driver builds the instance id from it |
+| 4 | the instrument's own serial | only drivers with `BaseDevice.instrument_serial`: LSA3.1, LSC, Keithley 6221, Edwards. Any other hardware id is the USB adapter's serial, printed nowhere a user looks |
+| 5 | `#1`, `#2` | in the order they were onboarded here (the registry), others after them by id |
+
+A field counts when every device of the set has it and it splits the set. What it
+leaves together is split the same way, from the first field on: `durga, COM6` / `durga,
+COM7` / `labor1`, or `durga, LAB-1` / `durga, LAB-2` / `labor1` when the two on durga
+have asset tags (labor1's never has one here: an announcement carries none). The bench
+stays in front of the port then, because on labor1 a bare `COM6` would read as its own.
+
+**The text.** A header says `TPG 256 A · COM6` (Sources, Curate, Events filter, dialog
+titles, operator requests, the /dev and /meta tables), a flat label `Pirani · TPG 256 A
+(COM6)` (`compose_label`: legends, readouts, bars, Timeline, exports, camera names).
+The messages about saved outputs and failed writes and the journal's title use the
+header's text; a running device's card in the Devices window, which has Configure and
+Remove, shows what separates it on a line of its own.
+Where a label is shortened, that end stays (`ui/_common.fit_name`, `SourcePort.tail`).
+Driver, bench, port, hardware id and device id are in the header's tooltip only. An
+export's column names change for clashing devices; the manifest's keys do not.
+
+**Computed over every device with a port**: local, on the hub, offline, recorded,
+curated out, hidden. So a label changes when such a device becomes known or is
+renamed, not when one goes offline or is hidden; a device seen in this session keeps
+the port it had. Displays rename a channel in place (`Panel.rename_source`): curve,
+data, order and legend place stay. One that took a port before the labels were worked
+out is renamed by the next sync (`_shown_labels`).
+
+**The limit: another bench's device is known only from when the hub names it until the
+app closes.** What its bench says about it is not kept. The hub retires a bench's devices when it disconnects,
+and the local copy of their data has no device name. So with a namesake on another
+bench, this bench's own label and CSV column are `… (durga)` once that bench was seen,
+and plain after a restart while it is off. In the same way a pair of LSA3.1, LSC or
+Keithley 6221 reads `COM5` / `COM8` while both were seen, and by serial after a restart
+with one unplugged (its record has no port). Keeping a name fixed would need a stored
+field, which was ruled out: a script that reads columns by name needs renamed devices,
+or the manifest's keys.
+
+**Nothing is stored, sent or written into a name.** The user's own names (a device
+rename, the project's channel names) win and are never changed: a rename ends the
+clash. Older versions are not affected. With no clash the only differences to 1.4.5
+are the two below.
+
+- **A device's control always names its device** in route menus and the Sinks dock
+  (`Setpoint · TPG 256 A`), clash or not: routing a slider to it writes to it.
+- **Channels only the hub knows** have no device name (ListSources carries none): one
+  group per device id, `Unknown device #1`, `#2` instead of one common group. Naming
+  them needs device facts on the hub (a protocol change, not made).
 
 ---
 
@@ -4090,7 +4243,8 @@ wheel over the names scroll the y range, while the wheel over the bars still
 zooms time and the time axis stays put. Camera lanes scroll with the rows. Names
 are drawn in a left column (`_RowGutter`, the plot's left axis), never over the
 bars; it is sized to the longest known name (capped; `_fit_name` cuts the
-" · device" part first, then the middle of the channel's name; full name and
+" · device" part first, then the middle of the channel's name, never the end that
+tells same-named devices apart, §6.2; full name and
 source id on hover) so filtering doesn't shift the time axis, and clicks on it
 read no time. The vertical splitter's children can't collapse. The **channel
 search** above the source list is a view filter: every word must occur,
@@ -5067,6 +5221,10 @@ procedure sinks fed by processor outputs.
   segments the window by epoch and applies the right model per segment. A
   `systematic_continuity` flag on a config edit tells the ufloat path whether a
   systematic persists across the seam.
+  A new model enters the change-log with the device's next flushed reading, not at the
+  moment it is declared, so a chart re-reads its cached models when the log has grown
+  (`StoreWriter.device_log_writes`), not when the device announces the change: read at
+  that moment, the log still gave the old model, and the band kept it (2026-12-23).
 - **Two compute modes stand** (§19.3): analytic scalar-σ live (cheap, independent-inputs)
   + exact `ufloat`/`unumpy` recompute on-demand over the window (correlation-correct;
   stateful chains fall back with a notice). Random/systematic split travels from source.
@@ -5593,7 +5751,7 @@ Added 2026-12-15 (§22.3, the v1.4.0 hub-load flicker):
   view was read): each curve remembers the pieces its details served with their
   seconds per point, a base keeps them all, a detail keeps the finer ones. Keep
   means keep what is DRAWN: a detail records only the sub-spans it served, a
-  re-route (a fresh buffer: rename, route toggle, display names synced in) forgets
+  re-route (a fresh buffer: a route toggle; a rename keeps the curve, §6.2) forgets
   the curve's read state, and a keep span that holds no buffered sample takes the
   result. A read IN FLIGHT takes nothing away: it never breaks the line drawn
   across its span (a zoom between two drawn samples keeps the segment joining them

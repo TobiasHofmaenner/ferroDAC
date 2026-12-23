@@ -35,6 +35,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from ..core.base import BaseDevice
+from ..core.identity import usb_serial_is_own
 from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
                                    probe_claimed)
 from ..core.serial_connect import TruncatedLine, port_busy, read_line
@@ -276,6 +277,7 @@ def probe_port(port: str) -> Optional[ProbeResult]:
 # --------------------------------------------------------------------------- #
 class Keithley6221Device(BaseDevice):
     driver = "keithley6221"
+    instrument_serial = "instance_id"
     discoverable = True
 
     _cache: dict = {}                # port -> ProbeResult | None
@@ -314,6 +316,7 @@ class Keithley6221Device(BaseDevice):
                              default_hz=1.0, min_hz=0.1, max_hz=5.0),
             primary_source="iout",
             hardware_id=f"KEITHLEY6221:{probe.serial or probe.usb_serial or probe.port}",
+            port_identity=not (probe.serial or usb_serial_is_own(probe.usb_serial)),
             model="Keithley 6221 AC/DC Current Source",
             manufacturer="Keithley",
         )

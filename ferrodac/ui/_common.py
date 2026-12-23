@@ -305,6 +305,31 @@ def fmt(value, unit: str = "") -> str:
     return f"{s} {unit}".rstrip()
 
 
+_NAME_SEP = " · "                            # "Pressure CH1 · TPG 256A": channel · device
+
+
+def fit_name(fm, text: str, width: int, tails=()) -> str:
+    """`text` cut to `width` px so names that share a long start stay told apart:
+    the device part (after " · ") is cut first; if even the channel part doesn't
+    fit, its middle is cut, so its end (usually the channel number) stays. An end in
+    ``tails`` (" (COM6)", Dashboard.label_tails: what tells two devices of one name
+    apart) is never cut while there is room for anything beside it."""
+    from qtpy.QtCore import Qt
+    if fm.horizontalAdvance(text) <= width:
+        return text
+    tail = max((t for t in tails if t and text.endswith(t)), key=len, default="")
+    if tail:
+        room = width - fm.horizontalAdvance(tail)
+        if room >= fm.horizontalAdvance("…"):
+            return fit_name(fm, text.removesuffix(tail), room) + tail
+    chan, sep, dev = text.partition(_NAME_SEP)
+    if sep:
+        room = width - fm.horizontalAdvance(chan + sep)
+        if room >= fm.horizontalAdvance("…"):
+            return chan + sep + fm.elidedText(dev, Qt.TextElideMode.ElideRight, room)
+    return fm.elidedText(chan, Qt.TextElideMode.ElideMiddle, width)
+
+
 def clear_layout(layout) -> None:
     while layout.count():
         item = layout.takeAt(0)

@@ -64,7 +64,8 @@ def test_qt_e2e_script(module):
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen",
                PYTHONPATH=os.pathsep.join(
-                   [str(root), str(root / "server"), str(root / "server" / "gen")]))
+                   [str(root), str(root / "server"), str(root / "server" / "gen"),
+                    os.environ.get("PYTHONPATH", "")]))   # keeps tests/portguard
     proc = subprocess.run(
         [sys.executable, str(root / "server" / "tests" / f"{module}.py")],
         cwd=root, env=env, capture_output=True, text=True, timeout=180)
