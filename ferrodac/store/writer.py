@@ -214,7 +214,10 @@ class StoreWriter:
         append a change-log event for any field that changed. The first flush of a
         device in this process diffs against the snapshot the store already holds
         (an earlier launch's), so a restart logs only the fields that changed since;
-        a device the store has never seen logs every field. Best-effort: a
+        a device the store has never seen logs every field. An accuracy that a source
+        still in the record no longer declares is logged as None, which every reader
+        since 1.4.0 takes as "none from here on"; without that entry the old one would
+        go on applying. Best-effort: a
         persistence hiccup must never break acquisition; it is reported
         (rate-limited, per device) and retried at the device's next flush. Skips
         non-device keys (virtual/derived/ui) — their prefix isn't a known device."""
@@ -236,6 +239,10 @@ class StoreWriter:
             for f, v in rec_n.items():
                 if first or prev.get(f) != v:
                     self.store.emit_device_meta(did, float(t), f, v)
+            for f in prev:
+                kind, _, channel = f.partition(":")
+                if kind == "uncertainty" and f not in rec_n and f"unit:{channel}" in rec_n:
+                    self.store.emit_device_meta(did, float(t), f, None)
             self._device_written[did] = rec_n
             self.device_log_writes += 1              # last: the log holds it all by now
         except Exception:                            # noqa: BLE001 — never block writes

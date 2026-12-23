@@ -1,6 +1,6 @@
 """Devices of one name are told apart (user request #22, DESIGN §6.2): grouped by
 device, not by name, and, only while names clash, named with the first thing that
-separates them: asset tag, bench, port, the instrument's own serial, else a number."""
+separates them: asset tag, bench, the instrument's own serial, port, else a number."""
 
 import time
 
@@ -25,13 +25,19 @@ def _d(ident, name=TPG, **kw):
 @pytest.mark.parametrize("devices, expected", [
     # a name of its own: nothing to tell
     ([_d("a", port="COM6"), _d("b", "Load lock", port="COM7")], {}),
-    # the order: asset tag, bench, port, serial, number — the first that separates
+    # the order: asset tag, bench, serial, port, number — the first that separates
     ([_d("a", asset_tag="LAB-1", port="COM6"), _d("b", asset_tag="LAB-2", port="COM7")],
      {"a": "LAB-1", "b": "LAB-2"}),
     ([_d("a", port="COM6"), _d("b", bench="labor1", port="COM7")],
      {"a": "durga", "b": "labor1"}),
-    ([_d("a", port="COM6", serial="1"), _d("b", port="COM7", serial="2")],
+    ([_d("a", port="COM6", serial="24-281"), _d("b", port="COM7", serial="24-280")],
+     {"a": "24-281", "b": "24-280"}),
+    # … a serial only one of them reported says nothing about the other: the port
+    ([_d("a", port="COM6", serial="24-281"), _d("b", port="COM7")],
      {"a": "COM6", "b": "COM7"}),
+    ([_d("a", port="COM6", serial="24-281"), _d("b", port="COM7", serial="24-280"),
+      _d("c", bench="labor1", serial="24-282")],
+     {"a": "durga, 24-281", "b": "durga, 24-280", "c": "labor1"}),
     ([_d("a", serial="24-281"), _d("b", serial="24-280")], {"a": "24-281", "b": "24-280"}),
     ([_d("a"), _d("b")], {"a": "#1", "b": "#2"}),
     # a field only one of them has does not separate them …
@@ -141,6 +147,21 @@ def test_every_bench_says_the_same():
         "a1": "durga, COM6", "a2": "durga, COM7", "b1": "labor1"}
     assert [bench_of(a) for a in ("ferrodac@labor1", "rig-3", "?", "")] == [
         "labor1", "rig-3", "", ""]
+
+
+def test_a_pair_with_serials_is_called_the_same_on_its_bench_and_in_the_hub():
+    """An LSA3.1's announcement carries its serial and never its port. The bench itself
+    knows both, and by the port it called the pair something no colleague saw."""
+    from ferrodac.devices import lsa31
+    devs = [lsa31.LSA31Device(lsa31.ProbeResult(port, serial)).describe()
+            for port, serial in (("COM5", "24-280"), ("COM6", "24-281"))]
+    here = [local_facts(d, bench="durga") for d in devs]
+    there = [remote_facts(d.instance_id, d.name, driver=d.driver, instance_id=d.instance_id,
+                          hardware_id=d.hardware_id or "", agent_id="ferrodac@durga")
+             for d in devs]
+    assert [f.port for f in here + there] == ["COM5", "COM6", "", ""]
+    assert (list(distinguish(here).values()) == list(distinguish(there).values())
+            == ["24-280", "24-281"])
 
 
 def test_the_text():

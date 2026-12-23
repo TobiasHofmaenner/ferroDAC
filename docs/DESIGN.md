@@ -436,9 +436,14 @@ distinguish`), in this order:
 |---|---|---|
 | 1 | asset tag from the device's journal | not when two known devices share one journal entry: it is keyed by the raw hardware id, which two instruments behind one adapter have in common, and nothing says whose tag it is |
 | 2 | bench, by its host name | when they are on different benches (the hub's agent id; a device in the local store was on this one) |
-| 3 | port (`COM6`, `/dev/ttyUSB0`) | a viewer and the store know it only where the driver builds the instance id from it |
-| 4 | the instrument's own serial | only drivers with `BaseDevice.instrument_serial`: LSA3.1, LSC, Keithley 6221, Edwards. Any other hardware id is the USB adapter's serial, printed nowhere a user looks |
+| 3 | the instrument's own serial | only drivers with `BaseDevice.instrument_serial`: LSA3.1, LSC, Keithley 6221, Edwards. Any other hardware id is the USB adapter's serial, printed nowhere a user looks |
+| 4 | port (`COM6`, `/dev/ttyUSB0`) | a viewer and the store know it only where the driver builds the instance id from it |
 | 5 | `#1`, `#2` | in the order they were onboarded here (the registry), others after them by id |
+
+The serial was behind the port until 2026-12-24. It comes first because it stands on the
+instrument and stays when it is plugged in elsewhere, and because a viewer is not told
+the port of an instrument with a serial: one pair of LSA3.1 read `COM5` / `COM6` on its
+own bench and `24-280` / `24-281` on every other.
 
 A field counts when every device of the set has it and it splits the set. What it
 leaves together is split the same way, from the first field on: `durga, COM6` / `durga,
@@ -5225,6 +5230,10 @@ procedure sinks fed by processor outputs.
   moment it is declared, so a chart re-reads its cached models when the log has grown
   (`StoreWriter.device_log_writes`), not when the device announces the change: read at
   that moment, the log still gave the old model, and the band kept it (2026-12-23).
+  An accuracy a source no longer declares is logged as `None`, "none from here on"
+  (2026-12-24). Only a driver that takes one back writes it: the SDL200, when its sensor
+  type goes back to *Not set*. Readers since 1.4.0 take it that way; without the entry
+  the last model went on applying to everything recorded later.
 - **Two compute modes stand** (§19.3): analytic scalar-σ live (cheap, independent-inputs)
   + exact `ufloat`/`unumpy` recompute on-demand over the window (correlation-correct;
   stateful chains fall back with a notice). Random/systematic split travels from source.
