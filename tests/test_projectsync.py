@@ -341,7 +341,7 @@ def test_a_sync_outrun_by_writes_runs_again_in_seconds(qapp, tmp_path, monkeypat
     r.svc._defer("p1", 25.0)                              # … and another meanwhile
     r.runner.complete_all()
     timer = r.svc._deferred["p1"]
-    assert r.svc.deferred("p1") and 0 < timer.remainingTime() <= 5000
+    assert r.svc.deferred("p1") and 0 < timer.remainingTime() <= 5500   # (a coarse timer)
     assert r.statuses == [] and not r.svc.last_error("p1")
     assert r.svc.attention("p1") == ("", "")
     assert "runs again in a few seconds" in r.svc.describe("p1")
@@ -352,7 +352,7 @@ def test_a_sync_outrun_by_writes_runs_again_in_seconds(qapp, tmp_path, monkeypat
         assert len(r.statuses) == (0 if n == 2 else 1), (n, r.statuses)
     assert r.statuses == ["Project sync: Not synced: project.json is still being "
                           "written here."]
-    assert 5000 < timer.remainingTime() <= 30000
+    assert 5500 < timer.remainingTime() <= 33000
     assert "project.json is still being written" in r.svc.attention("p1")[0]
     assert "Next try in a few seconds" in r.svc.describe("p1")
     monkeypatch.undo()                                    # the writer has finished

@@ -27,6 +27,11 @@ backs it up first (a local tag plus a verified ``git bundle --all`` in
 ferroDAC writes into ``.git/info/attributes`` (``drop_attributes_block``), so a bench
 rolled back to this version merges as this version again.
 
+Files may be written while a ``sync`` runs (hub records are applied on the GUI thread,
+git runs on a worker): what is written before the merge is committed too and the merge
+done again (``_merge_settled``), and a commit never takes a file half read
+(``_stage``); DESIGN §8.2, "Written during a sync".
+
 Everything is defensive: git missing or a failure never raises into the app — a commit
 just doesn't happen.
 """
@@ -88,8 +93,8 @@ _CHANGED_HERE = re.compile(
 # … and what a program holding a file open, a full disk or missing rights look like:
 # never a reason to try again at once
 _FILE_TROUBLE = re.compile(
-    r"unable to (?:unlink|write|rename)|permission denied|invalid argument"
-    r"|no space left|read-only file system|index\.lock", re.IGNORECASE)
+    r"unable to (?:unlink|write|rename)|permission denied|operation not permitted"
+    r"|invalid argument|no space left|read-only file system|index\.lock", re.IGNORECASE)
 # a line git writes into a conflicted file
 _MARKERS = re.compile(rb"^(?:<{7,}|>{7,}) ", re.MULTILINE)
 # `git add` reading a file that is replaced, cut or removed meanwhile
@@ -1119,21 +1124,23 @@ class ProjectRepo:
         ``incoming`` (the paths the merge writes) makes the first try look for such
         files itself; without it git is asked first.
 
-        Looking first is not only quicker. A real merge that git (2.38+) refuses is
-        not without effect: git resets the folder to HEAD and puts back what its own
-        stash held, so a file written after that stash was made is lost. Whatever was
-        written during the fetch, the long part of a sync, is committed before any
-        merge starts.
+        Looking first is not only quicker. A real merge that a newer git (seen with
+        2.53) refuses is not without effect: git resets the folder to HEAD and puts
+        back what its own stash held, so a file written after that stash was made is
+        lost. Whatever was written during the fetch, the long part of a sync, is
+        committed before any merge starts.
 
         A refusal is told by git's words (asked for in English) or, should a git word
         it differently, by a file it had to write that differs from the last commit
-        now. Two refusals in a row with nothing to commit in between are no race
-        (something keeps a file different): then, as after any other failure, the
-        last CompletedProcess is returned as it is and nothing is tried again.
+        now. When git refuses again right after a commit found nothing to commit and
+        nothing is changed, or no try had anything to commit (something keeps a file
+        different), nobody is writing: then, as after any other failure, the last
+        CompletedProcess is returned as it is and nothing is tried again.
 
         Returns the last merge's CompletedProcess; None when it gave up, with
         ``met.raced`` or ``met.error`` saying why."""
-        idle = False                                # the last commit found nothing
+        idle = wrote = False        # the last commit found nothing; any found something
+        r = None
         while True:
             names: list = []
             if incoming and not idle:
@@ -1145,10 +1152,12 @@ class ProjectRepo:
                 if incoming is None:
                     incoming = self._incoming(self._merge_base())
                 names = sorted(incoming.intersection(p for _xy, p in self._status()))
-                if idle or not self._refused_for_changes(r, names):
+                if not self._refused_for_changes(r, names) or (idle and not names):
                     return r
             what = ", ".join(names[:3]) + ("…" if len(names) > 3 else "")
             if met.retried >= RACE_TRIES:
+                if not wrote:
+                    return r
                 met.raced = names or ["files"]
                 log.info("sync of %s: %s written again during the last of %d tries",
                          self.path, what or "files", RACE_TRIES)
@@ -1164,6 +1173,7 @@ class ProjectRepo:
                          SETTLE_MAX_S, ", ".join(writing[:3]))
                 return None
             idle = commit() is None
+            wrote = wrote or not idle
             if idle and self.last_error:
                 met.error = self.last_error
                 return None
@@ -1468,8 +1478,9 @@ class ProjectRepo:
         the file since: that is our newest copy, and it stays. ``git checkout --ours``
         puts the older, committed copy over it. A file that still holds conflict
         markers is never taken for an edit, whatever a line-ending conversion makes of
-        the comparison. False when git cannot tell (no AUTO_MERGE before 2.34, a side
-        that deleted the file, a link or a program): then `checkout --ours` decides."""
+        the comparison. False when git cannot tell (an older git keeps no AUTO_MERGE,
+        a side deleted the file, it is a link or a program): then `checkout --ours`
+        decides."""
         from .projects import put_file
         path = os.path.join(self.path, rel)
         left, ours = self._as_written(f"AUTO_MERGE:{rel}"), self._as_written(f":2:{rel}")

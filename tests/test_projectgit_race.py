@@ -225,6 +225,7 @@ def test_a_refusal_in_words_nobody_knows_is_told_by_the_changed_file(pair, monke
     ("error: unable to unlink old 'data.csv': Invalid argument", 1, ["f"], False),
     ("error: unable to write file f", 1, ["f"], False),
     ("error: open(\"f\"): Permission denied", 1, ["f"], False),
+    ("error: cannot replace f: Operation not permitted", 1, ["f"], False),
     ("fatal: Unable to create '/p/.git/index.lock': File exists.", 128, ["f"], False),
     ("error: Unable to create '/p/.git/index.lock': File exists.", 1, ["f"], False),
     ("fatal: bad object 1234", 128, ["f"], False),
@@ -279,6 +280,38 @@ def test_a_refusal_with_nothing_written_is_a_failure_not_a_race(pair, monkeypatc
     assert not res.ok and not res.raced and len(merges) == 2, res
     assert "the merge did not complete (fatal: stash failed)" in res.message
     assert ra.head() == head
+
+
+def test_a_write_after_one_that_git_put_back_is_still_a_race(pair, monkeypatch):
+    """Refusing a real merge, git may put the folder back to the last commit: then the
+    write is gone and there is nothing to commit. The next record is a race again,
+    not "refused twice with nothing written"."""
+    a, ra, b, rb = pair
+    _write(b, LAYOUT, "theirs\n")
+    assert rb.sync().ok
+    merges = _hook(ra, monkeypatch, before=lambda n: n == 2 and _write(a, LAYOUT, "mine\n"),
+                   result=lambda n: (2, "error: Your local changes to the following files "
+                                        "would be overwritten by merge:\n") if n == 1 else None)
+    res = ra.sync()
+    assert res.ok and res.retried == 2 and len(merges) == 3, res
+    assert _read(a, LAYOUT) == "mine\n"
+
+
+def test_a_file_that_is_always_different_is_a_failure_not_a_race(pair, monkeypatch):
+    """git calls a file changed and `add -A` has nothing to commit for it (two names
+    that differ in case only, on Windows): tried, then reported as ever, and not
+    again every few seconds."""
+    a, ra, b, rb = pair
+    _write(b, LAYOUT, "theirs\n")
+    assert rb.sync().ok
+    _after_fetch(ra, monkeypatch, lambda: _write(a, LAYOUT, "mine\n"))
+
+    def nothing_to_commit(*_a, **_k):
+        ra.last_error = None
+    monkeypatch.setattr(ra, "commit", nothing_to_commit)
+    res = ra.sync()
+    assert not res.ok and not res.raced and "did not complete" in res.message, res
+    assert _read(a, LAYOUT) == "mine\n"
 
 
 def test_a_folder_that_keeps_changing_gives_up_as_raced(pair, monkeypatch):

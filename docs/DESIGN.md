@@ -892,8 +892,55 @@ history, and keep-ours would push them over the team's copies. There origin's
 copy is taken and the folder's own is saved beside it as `<name> (copy from <host>
 <date>)<ext>` and published with the merge (nothing is lost; an untouched starter
 README is not kept). A failing project backs off five minutes
-and is reported once per reason. No hub change: the hub already provisions the
+and is reported once per reason (a folder that was only being written to is not a
+failure: next paragraph). No hub change: the hub already provisions the
 repo and hands out the credential (`Projects.GetGitCredential`).
+
+**Written during a sync (1.4.6, decided 2026-12-23).** The sync runs on a worker
+while the GUI thread applies hub records and the user renames, bookmarks and writes.
+A file written between the sync's commit and its merge made git refuse the merge
+("Your local changes … would be overwritten"), and one such write (a colleague's
+record is enough) stopped the project's sync for five minutes. Records are *not*
+held back during a sync: the record applied late would then replace what the user
+edited meanwhile. Instead the sync takes in what was written:
+- *Commit again, merge again* (`ProjectRepo._merge_settled`). After the fetch, files
+  written since the commit that the merge would touch are committed too, before the
+  merge starts; when git still refuses because of such a file, the same again. Three
+  retries, each once the folder was quiet for 0.25 s (records come 10 to 80 ms
+  apart), given up after 3 s. The user sees nothing of it, the log has every retry.
+  *History ▸ Pull* does the same after its "Before pull" commit.
+- *Only this refusal.* git is asked in English (`LC_ALL=C`), and any of its wordings
+  counts (changed files, untracked files in the way, its own `stash create` failing
+  because a file changed under it). In words nobody knows, a plain refusal (exit 1
+  or 2) counts while a file the merge must write is changed here. A file another
+  program holds open (Windows), a full disk, another git's lock, a real conflict, no
+  network and a broken repo are what they were: reported, five minutes. So are
+  refusals with nothing to commit in between: no one is writing then.
+- *Still being written* after that (`SyncResult.raced`): not a failure. The sync runs
+  again after 5 s; three in a row are reported ("… is still being written here", the
+  chip) and tried every 30 s.
+- *No half-written file.* A record's layouts were truncated and rewritten in place;
+  the sync could commit one empty or cut off (measured: 0.4 to 8 % of the commits
+  made under constant rewriting), and a layout over 32 KB, which git maps, killed git and
+  left its `index.lock`: no commit for a quarter of an hour. A hub copy writes them
+  through a sibling and a rename now, and only when they change (`HubProject`; the
+  hub's own folders are written as before). That is not enough, because git sizes a
+  file and then opens it, and stores a longer replacement cut to the old length:
+  `commit` stages again what changed while it staged. The wait for a quiet folder
+  covers other programs that write into it piece by piece.
+- *Keep ours keeps the newest.* A merge that conflicts on a record's file put this
+  bench's *committed* copy back, over a record written since the merge. The file is
+  compared with what git left there first; what was written meanwhile stays.
+- *Open.* `git merge` itself is not safe against a write in the same moment. It looks
+  at the files once, at its start, and overwrites what is written from then until it
+  puts its own version there; and refusing a real merge, a newer git (seen with
+  2.53) resets the folder to the last commit and puts back only what it had stashed
+  before. The window is about 5 ms per merge that brings a change to the same file
+  (Linux; longer where starting a process is slow, as git starts one in between:
+  Windows is not measured), and it is as old as the automatic sync. Committing first
+  and waiting for quiet keeps most writes out of it. Closing it means merging
+  outside the folder and then taking the result in with one checked step: the files
+  engine's work.
 
 **Channel colours (1.4.3, §8.5.13 Q-A5).** Up to 1.4.2 every bench coloured a
 channel in the order its process first met it (`ui/_common.color_for`, a round
@@ -3529,7 +3576,7 @@ where it differs from §8.5.11, and why:
   open_layout (File ▸ Open), drag (a real separator drag through the window, which
   returns Qt's state before and after it), plug_in (an instrument in every session
   the bench writes: `export_active` lists it, no device runs, and no bench discovers
-  its hardware), deliver_during_sync (the open race below), resize, screenshot,
+  its hardware), deliver_during_sync (the race below), resize, screenshot,
   close, state, and `py` for 1.4.3-only introspection. Only names every version
   from 1.4.0 on has are used, with fallbacks where 1.4.0 lacks one (`deferred`,
   `last_error`, `_layout_content_key`, `_project_sent`).
@@ -3563,7 +3610,9 @@ where it differs from §8.5.11, and why:
   with strategy ort failed.)": a record's files, written into the folder after the
   sync committed, make git's merge refuse to touch them. With 50 ms it fails only
   rarely. It is 1.4.2's (the record apply and the sync are unchanged in 1.4.3) and
-  stays open: a fix belongs in the app, not in PR 16.
+  stayed open here: a fix belongs in the app, not in PR 16. (Fixed in 1.4.6, §8.2
+  "Written during a sync": the probe is a plain test for the current version now,
+  and 1.4.2's stays the expected failure.)
 - **Reading a bench.** `state` returns Qt's own `saveState()` of the workspace and
   the exported layout (with each group's blob); `shown()` decodes them with this
   checkout's decoder into a fitted tree, so every version is read the same way. It
