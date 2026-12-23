@@ -125,11 +125,10 @@ def test_an_accuracy_restored_with_a_project_reaches_the_band(bench):
     assert bench.drawn() == 0.5
     (entry,) = bench.mgr.export_active()
     entry["options"]["bound"] = "3.0"
+    done = []                                           # connected first: the lane's result
+    bench.mgr.provenance_changed.connect(lambda: done.append(1))   # may be here at once
     bench.mgr.request_devices([entry])
-    bench.until(lambda: bench._declared() == 3.0)
-    done = []                                           # the lane's result is on the GUI thread
-    bench.mgr.active_changed.connect(lambda: done.append(1))
-    bench.until(lambda: done)
+    bench.until(lambda: done and bench._declared() == 3.0)
     bench.reading_flushed()
     bench.tick()
     assert bench.drawn() == 3.0
