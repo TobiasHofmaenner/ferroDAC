@@ -140,11 +140,23 @@ class _FrameTimer:
 
 
 def _qtimer_shim(frames):
-    """`QTimer` as app.py uses it (QTimer.singleShot(ms, fn)) on the frame clock."""
+    """`QTimer` as app.py uses it on the frame clock: QTimer.singleShot(ms, fn), or
+    singleShot(ms, context, fn), which Qt drops once the context object is gone
+    (the window's deferred calls, 2026-12-22)."""
+    import shiboken6
+
     class _QTimer:
         @staticmethod
-        def singleShot(ms, fn):                       # noqa: N802 — QTimer API
-            frames.after(frames.ms(ms), fn)
+        def singleShot(ms, *args):                    # noqa: N802 — QTimer API
+            if len(args) == 1:
+                frames.after(frames.ms(ms), args[0])
+                return
+            context, fn = args
+
+            def fire():
+                if shiboken6.isValid(context):
+                    fn()
+            frames.after(frames.ms(ms), fire)
     return _QTimer
 
 
