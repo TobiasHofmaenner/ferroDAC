@@ -265,7 +265,7 @@ def test_the_history_dialogs_pull_calls_on_pulled_once_it_succeeded(
     def run(path, fn, *, title, why="", on_done=None, on_error=None):
         on_done(fn(types.SimpleNamespace(
             last_error=None, remote_url=lambda: "",
-            pull=lambda cred: (outcome["ok"], "x"),
+            pull=lambda cred, **kw: (outcome["ok"], "x"),
             push=lambda cred: (True, "Pushed."))))
     dlg = HistoryDialog(ProjectRepo(str(tmp_path / "p")), "P", None,
                         git_ops=types.SimpleNamespace(run=run),

@@ -36,6 +36,45 @@ def _git(path, *args):
                           text=True, check=True).stdout.strip()
 
 
+def test_pull_takes_a_file_written_while_it_fetches(qapp, tmp_path, git_isolated,
+                                                    sync_tasks, monkeypatch):
+    """A hub record (or a document) written between 'Before pull' and the merge is
+    committed too and the pull goes on. It said "Your local changes … would be
+    overwritten by merge"."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.history_view import HistoryDialog
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    a = tmp_path / "a"
+    a.mkdir()
+    ra = ProjectRepo(str(a))
+    (a / "f.txt").write_text("one\n2\n3\n4\n5\n")
+    assert ra.commit("first")
+    ra.set_remote(str(bare))
+    assert ra.push()[0]
+    b = tmp_path / "b"
+    ProjectRepo.clone(str(bare), str(b), allow_local=True)
+    rb = ProjectRepo(str(b))
+    (b / "f.txt").write_text("one\n2\n3\n4\ntheirs\n")
+    assert rb.commit("from b") and rb.push()[0]
+    real, done = ra._remote_op, []
+
+    def op(*args, **kw):
+        if args[0] == "pull" and not done:
+            done.append(1)
+            (a / "f.txt").write_text("mine\n2\n3\n4\n5\n")
+        return real(*args, **kw)
+    monkeypatch.setattr(ra, "_remote_op", op)
+    dlg = HistoryDialog(ra, "P", None, author=("Ada Lovelace", "ada@example.com"))
+    try:
+        dlg._pull()
+        assert dlg._result.text().startswith("✔"), dlg._result.text()
+        assert (a / "f.txt").read_text() == "mine\n2\n3\n4\ntheirs\n"
+        assert "Ada Lovelace" in _git(a, "log", "--format=%an %s", "--grep=Before pull")
+    finally:
+        dlg.close()
+
+
 def test_pull_commits_pending_changes_first(qapp, tmp_path, git_isolated, sync_tasks):
     from ferrodac.core.projectgit import ProjectRepo
     from ferrodac.ui.history_view import HistoryDialog
@@ -139,7 +178,7 @@ def test_dialog_routes_git_through_the_app_queue(qapp, tmp_path, monkeypatch):
     worker_repo = types.SimpleNamespace(
         last_error=None, remote_url=lambda: "",
         push=lambda cred: (did.append("push") or (True, "Pushed.")),
-        pull=lambda cred: (did.append("pull") or (True, "Up to date.")),
+        pull=lambda cred, **kw: (did.append("pull") or (True, "Up to date.")),
         commit=lambda msg, author=None: did.append(f"commit:{msg}") or "f" * 40)
     calls = []
 

@@ -282,6 +282,152 @@ def test_a_failure_backs_off_is_reported_once_and_a_new_link_retries(
     assert not r.svc.touch("p1", "activate")
 
 
+def _colleague_pushes(r, rel, text):
+    if not r.other.exists():
+        r.ProjectRepo.clone(str(r.bare), str(r.other), allow_local=True)
+    ro = r.ProjectRepo(str(r.other))
+    (r.other / rel).write_text(text)
+    assert ro.sync().ok
+
+
+def _write_before_each_merge(r, monkeypatch, rel, times=10 ** 9):
+    """The project's file is written just before git merges, ``times`` times (through
+    the class: the service's repo is made on its worker). Returns the writes made."""
+    real, wrote = r.ProjectRepo._git, []
+
+    def spy(repo, *args, **kw):
+        if "merge" in args and "FETCH_HEAD" in args and repo.path == str(r.folder) \
+                and len(wrote) < times:
+            wrote.append(1)
+            (r.folder / rel).write_text(f"mine {len(wrote)}\n")
+        return real(repo, *args, **kw)
+    monkeypatch.setattr(r.ProjectRepo, "_git", spy)
+    return wrote
+
+
+def test_a_write_during_a_sync_is_no_error_for_the_user(qapp, tmp_path, monkeypatch,
+                                                        git_isolated, caplog):
+    """A record or a rename written while the sync merges: synced, nothing said but
+    what a sync always says; the log has the retry. (It was "Project sync: Not
+    synced: the merge did not complete", the chip, and five minutes without a sync.)"""
+    r = _rig(qapp, tmp_path, monkeypatch)
+    _colleague_pushes(r, "project.json", '{"v": 2}\n')
+    _write_before_each_merge(r, monkeypatch, "project.json", times=1)
+    r.statuses.clear()
+    caplog.set_level("INFO", "ferrodac")
+    assert r.svc.touch("p1", "activate")
+    r.runner.complete_all()
+    assert r.svc.synced_this_session("p1") and not r.svc.last_error("p1")
+    assert r.svc.attention("p1") == ("", "") and not r.svc.deferred("p1")
+    assert len(r.statuses) == 1 and "synced with the hub" in r.statuses[0], r.statuses
+    assert "committed and merged again 1 time" in caplog.text
+    ro = r.ProjectRepo(str(r.other))
+    assert ro.sync().ok and (r.other / "project.json").read_text() == "mine 1\n"
+
+
+def test_a_sync_outrun_by_writes_runs_again_in_seconds(qapp, tmp_path, monkeypatch,
+                                                       git_isolated):
+    """The file is written before every merge, so the sync gives up: no error and no
+    back-off, the sync is armed again for a few seconds later and then succeeds. The
+    user is told once when it happens three times in a row; it is still retried."""
+    from ferrodac.core import projectgit
+    monkeypatch.setattr(projectgit, "SETTLE_QUIET_S", 0.0)
+    r = _rig(qapp, tmp_path, monkeypatch)
+    _colleague_pushes(r, "project.json", '{"v": 2}\n')
+    _write_before_each_merge(r, monkeypatch, "project.json")
+    r.statuses.clear()
+    r.svc._defer("p1", 25.0)                              # a nudge armed one for later
+    assert r.svc.sync("p1", "test")
+    r.svc._defer("p1", 25.0)                              # … and another meanwhile
+    r.runner.complete_all()
+    timer = r.svc._deferred["p1"]
+    assert r.svc.deferred("p1") and 0 < timer.remainingTime() <= 5500   # (a coarse timer)
+    assert r.statuses == [] and not r.svc.last_error("p1")
+    assert r.svc.attention("p1") == ("", "")
+    assert "runs again in a few seconds" in r.svc.describe("p1")
+    for n in (2, 3, 4):
+        timer.timeout.emit()                              # its time has come
+        r.runner.complete_all()
+        assert r.svc.deferred("p1"), n
+        assert len(r.statuses) == (0 if n == 2 else 1), (n, r.statuses)
+    assert r.statuses == ["Project sync: Not synced: project.json is still being "
+                          "written here."]
+    assert 5500 < timer.remainingTime() <= 33000
+    assert "project.json is still being written" in r.svc.attention("p1")[0]
+    assert "Next try in a few seconds" in r.svc.describe("p1")
+    monkeypatch.undo()                                    # the writer has finished
+    timer.timeout.emit()
+    r.runner.complete_all()
+    assert not r.svc.last_error("p1") and r.svc.attention("p1") == ("", "")
+    assert not r.svc.deferred("p1") and "last synced at" in r.svc.describe("p1")
+
+
+@pytest.mark.parametrize("end", ["outrun", "push fails"])
+def test_a_sync_that_fails_after_a_merge_still_announces_the_files(
+        qapp, tmp_path, monkeypatch, git_isolated, end):
+    """The colleague's project.json was merged, then the sync gave up (written to at its
+    second merge) or the push failed: the app hears of the file all the same, once. It
+    kept the old one in memory, and the next rename here wrote that back."""
+    from ferrodac.core import projectgit
+    monkeypatch.setattr(projectgit, "SETTLE_QUIET_S", 0.0)
+    r = _rig(qapp, tmp_path, monkeypatch)
+    _colleague_pushes(r, "project.json", '{"name": "renamed"}\n')
+    _colleague_pushes(r, "shared.md", "1\n")
+    (r.folder / "mine.md").write_text("x\n")
+    real, op, merges, pushes = r.ProjectRepo._git, r.ProjectRepo._remote_op, [], []
+
+    def git(repo, *args, **kw):
+        if "merge" in args and "FETCH_HEAD" in args and repo.path == str(r.folder):
+            merges.append(1)
+            if len(merges) > 1:
+                (r.folder / "shared.md").write_text(f"mine {len(merges)}\n")
+        return real(repo, *args, **kw)
+
+    def remote(repo, *args, **kw):
+        if args[0] == "push" and repo.path == str(r.folder):
+            pushes.append(1)
+            if end == "push fails":
+                return False, "fatal: unable to access the hub"
+            if len(pushes) == 1:
+                _colleague_pushes(r, "shared.md", "2\n")
+        return op(repo, *args, **kw)
+    monkeypatch.setattr(r.ProjectRepo, "_git", git)
+    monkeypatch.setattr(r.ProjectRepo, "_remote_op", remote)
+    r.synced.clear()
+    during = []
+    r.svc.synced.connect(lambda pid, _f: during.append(
+        (r.svc.in_flight(pid), r.svc.deferred(pid), bool(r.svc.last_error(pid)))))
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    assert r.synced == [("p1", ["project.json", "shared.md"])]
+    # … when the sync's end is settled: what the app does with them may ask for another
+    assert during == [(False, True, False) if end == "outrun" else (False, False, True)]
+    monkeypatch.undo()
+    r.svc._fail_until.clear()
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    assert not r.svc.last_error("p1")
+    assert not any("project.json" in files for _pid, files in r.synced[1:])
+
+
+def test_a_failure_after_an_outrun_sync_backs_off_as_ever(qapp, tmp_path, monkeypatch,
+                                                          git_isolated):
+    from ferrodac.core.projectgit import SyncResult
+    r = _rig(qapp, tmp_path, monkeypatch)
+    r.statuses.clear()
+    assert r.svc.sync("p1", "test")
+    call = r.runner.pending()[0]
+    call.ended = True
+    call.on_done(SyncResult(False, "Not synced: x is still being written here.",
+                            backup="backed up first: x.bundle", raced=True, retried=3))
+    assert r.statuses == ["Project One: backed up first: x.bundle"]    # said once
+    assert r.svc.deferred("p1")
+    assert r.svc.sync("p1", "test")                       # not backing off
+    r.runner.fail_next("Not synced: no network")
+    assert r.statuses[-1] == "Project sync: Not synced: no network"
+    assert not r.svc.sync("p1", "test") and "Next try in 5 min" in r.svc.describe("p1")
+
+
 def test_window_turns_a_hub_project_cache_into_a_clone_and_pulls_a_plot(
         qapp, make_window, tmp_path, git_isolated):
     """End to end through the real app: a hub project's cache folder gets the

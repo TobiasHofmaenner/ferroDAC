@@ -150,12 +150,14 @@ class HistoryDialog(QDialog):
     def _pull(self):
         def op(repo):
             # record pending local work first, so the merge starts from a clean tree
-            # and `merge --abort` (on a conflict) can't lose uncommitted edits
+            # and `merge --abort` (on a conflict) can't lose uncommitted edits; what is
+            # written after that commit, while the pull fetches, joins it (recommit)
             if repo.remote_url():                    # (no remote → pull just says so)
                 repo.commit("Before pull", author=self._author)
                 if repo.last_error:
                     return False, f"Not pulled: {repo.last_error}"
-            return repo.pull(self._git_cred())
+            return repo.pull(self._git_cred(), recommit="Before pull",
+                             author=self._author)
         self._sync(op, "Pulling…", after=self._on_pulled)
 
     def _git_cred(self):

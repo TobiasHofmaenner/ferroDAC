@@ -39,6 +39,39 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def put_file(path: str, raw: bytes) -> bool:
+    """``raw`` as the whole content of ``path``: through a ``*.tmp`` sibling (git
+    ignores those) and one rename, so a reader sees the old file or the new one,
+    never part of one. False when the file holds these bytes already (not touched).
+
+    Windows refuses to rename over a file another program holds open (a git reading
+    it for a commit, a virus scan). The caller is the GUI thread and does not wait
+    for that program: the bytes then go into the file in place, which such a reader
+    allows. OSError when that is refused too (the old content stays)."""
+    try:
+        with open(path, "rb") as fh:
+            if fh.read() == raw:
+                return False
+    except OSError:                                  # none yet, or not readable now
+        pass
+    tmp = f"{path}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        with open(tmp, "xb") as fh:
+            fh.write(raw)
+        try:
+            os.replace(tmp, path)
+        except PermissionError:
+            with open(path, "r+b") as fh:            # (r+: refused = nothing truncated)
+                fh.write(raw)
+                fh.truncate()
+    finally:
+        try:
+            os.remove(tmp)                           # (gone after a rename)
+        except OSError:
+            pass
+    return True
+
+
 def _day(t: float) -> str:
     """'3 Mar' in local time (no %-d: Windows strftime has no padding flag)."""
     lt = time.localtime(t)
@@ -277,7 +310,10 @@ class Project:
         base, new, i = f"{name} copy", f"{name} copy", 2
         while os.path.exists(self.layout_path(new)):
             new = f"{base} {i}"; i += 1
-        shutil.copy2(self.layout_path(name), self.layout_path(new))
+        dest = self.layout_path(new)                 # whole at once: a git sync may be
+        tmp = f"{dest}.tmp"                          # committing the folder right now
+        shutil.copy2(self.layout_path(name), tmp)
+        os.replace(tmp, dest)
         return new
 
     @property
@@ -675,10 +711,16 @@ class Project:
                     pass
         for name, blob in wanted.items():
             try:
-                with open(self.layout_path(name), "w", encoding="utf-8") as fh:
-                    fh.write(blob)
+                self._write_layout(name, blob)
             except Exception:                        # noqa: BLE001
                 pass
+
+    def _write_layout(self, name: str, blob: str) -> None:
+        """One named layout of a record → its file (``apply_record``). In place, as
+        the hub writes its project folders, which nothing commits while it writes;
+        a client's copy is a git clone and writes it whole (``HubProject``)."""
+        with open(self.layout_path(name), "w", encoding="utf-8") as fh:
+            fh.write(blob)
 
     # -- creation ------------------------------------------------------------
     @classmethod
@@ -821,6 +863,18 @@ class HubProject(Project):
     it after a local edit (curate/bookmark/layout) to push the change up."""
 
     is_hub = True
+
+    def _write_layout(self, name: str, blob: str) -> None:
+        """A record's layout, whole or not at all: records are applied on the GUI
+        thread while the project's git sync may be committing this folder on its
+        worker. Truncated and rewritten in place, the file was committed empty or
+        cut off when git read it in between, and a file over 32 KB (git maps it)
+        killed that git, whose index.lock then blocked the project's history for a
+        quarter of an hour. A file that holds these bytes already is left alone: a
+        record that only renames the project must not look like an edit of every
+        layout to a merge (DESIGN §8.2, "Written during a sync")."""
+        raw = blob.replace("\n", os.linesep).encode("utf-8")   # as text mode writes it
+        put_file(self.layout_path(name), raw)
 
     def bump(self) -> dict:
         self.meta["version"] = self.version + 1

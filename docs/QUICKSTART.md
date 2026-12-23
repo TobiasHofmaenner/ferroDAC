@@ -497,7 +497,9 @@ your copy for the files the hub re-materialises (project settings, layouts),
 for documents (their live text lives in the collaboration room) and for
 procedure outputs under `reports/` (the same run on two machines; both end with
 one copy), and reports anything else in the status bar — **Project ▸ History…** is the manual path
-(Push / Pull) for those.
+(Push / Pull) for those. You can keep working while it syncs: what is saved or arrives from a
+colleague in the middle of a sync goes up with it, or a few seconds later. Only a file that some
+program keeps writing for longer holds the sync up; the status bar then names it.
 
 In a hub project your dashboard is always kept in one of the project's shared
 **layouts** (the one marked as open in the Workspace tree), so a chart name or a
