@@ -1081,21 +1081,23 @@ class ProjectRepo:
         return r.returncode == 0, out or "Up to date."
 
     # -- files written during a sync (DESIGN §8.2, "Written during a sync") ----------
-    def _settle(self) -> bool:
+    def _settle(self) -> list:
         """Wait until nothing in the folder was written for ``SETTLE_QUIET_S``: what is
-        committed next must not hold a file somebody is still writing. False when it
-        is still written after ``SETTLE_MAX_S``. (The git worker waits, never the
-        GUI.)"""
+        committed next must not hold a file somebody is still writing. Returns the
+        files still being written after ``SETTLE_MAX_S``, else []. (The git worker
+        waits, never the GUI.)"""
         end = time.monotonic() + SETTLE_MAX_S
         seen, since = self._stamps(p for _xy, p in self._status()), time.monotonic()
+        writing: list = []
         while time.monotonic() - since < SETTLE_QUIET_S:
             if time.monotonic() >= end:
-                return False
+                return writing or sorted(seen)
             time.sleep(0.05)
             now = self._stamps(p for _xy, p in self._status())
             if now != seen:
+                writing = sorted(dict(now.items() ^ seen.items()))
                 seen, since = now, time.monotonic()
-        return True
+        return []
 
     def _incoming(self) -> set:
         """The paths a merge of FETCH_HEAD may write here: what origin changed since
@@ -1152,10 +1154,11 @@ class ProjectRepo:
             log.info("sync of %s: %s written here during the sync; committing and "
                      "merging again (%d of %d)", self.path, what or "files",
                      met.retried, RACE_TRIES)
-            if not self._settle():
-                met.raced = names or ["files"]
-                log.info("sync of %s: files are still being written after %g s",
-                         self.path, SETTLE_MAX_S)
+            writing = self._settle()
+            if writing:
+                met.raced = writing
+                log.info("sync of %s: still being written after %g s: %s", self.path,
+                         SETTLE_MAX_S, ", ".join(writing[:3]))
                 return None
             idle = commit() is None
             if idle and self.last_error:
@@ -1175,8 +1178,9 @@ class ProjectRepo:
 
     @staticmethod
     def _raced_message(what: str, names: list) -> str:
-        named = ", ".join(names[:3]) + ("…" if len(names) > 3 else "")
-        return f"Not {what}: {named} kept changing here meanwhile. Nothing was changed."
+        named = ", ".join(names[:3]) + (" and more" if len(names) > 3 else "")
+        many = len(names) > 1 or names == ["files"]
+        return f"Not {what}: {named} {'are' if many else 'is'} still being written here."
 
     def _merge_pending(self) -> bool:
         return os.path.exists(os.path.join(self.path, ".git", "MERGE_HEAD"))

@@ -35,6 +35,13 @@ manual path). A failed sync
 backs off for ``FAIL_BACKOFF_S`` and is reported once per distinct reason; a sync
 that pulled files emits ``synced`` so the app refreshes what shows them.
 
+Files written while a sync runs (a hub record, a rename, a document) are committed
+and merged inside that sync (``ProjectRepo.sync``, DESIGN §8.2 "Written during a
+sync"). A folder that is written faster than that gives ``SyncResult.raced``: nothing
+is wrong, so there is no back-off and no message; the sync runs again after
+``RACE_RETRY_S``. Only when ``RACE_QUIET`` syncs in a row end that way is it reported
+like a failure, still tried again every ``RACE_RETRY_SLOW_S``.
+
 Never silent: ``eligible(pid)`` says WHY a project does not sync (git missing —
 probed once at startup, see ``set_git`` —, not a hub project, no repo yet, no hub
 link, the Lab — a newer ferroDAC's repo, never synced by this version); a project's last failure stays on record until a sync succeeds; and
@@ -212,6 +219,7 @@ def sync_project(repo, cred=None, **kw) -> SyncResult:
             pulled=list(dict.fromkeys([*pulled, *again.pulled])),
             backup=res.backup or again.backup)
         if not again.ok:                    # the merged file waits for the next sync
+            res = dataclasses.replace(res, raced=again.raced)   # (soon, if only raced)
             log.warning("project %s: the merged channel colours were not published "
                         "yet: %s", repo.path, again.message)
             break
@@ -288,6 +296,9 @@ class ProjectSyncService(QObject):
     ASSET_COOLDOWN_S = 20.0         # between syncs a broken image asks for
     ASSET_IDLE_COOLDOWN_S = 120.0   # after such a sync brought nothing new
     FAIL_BACKOFF_S = 300.0
+    RACE_RETRY_S = 5.0              # the folder was written all through a sync: again soon
+    RACE_QUIET = 3                  # … this often in a row before the user is told
+    RACE_RETRY_SLOW_S = 30.0        # … and this far apart from then on
     MAX_PARALLEL = 2                # syncs running at once; the rest wait their turn
 
     def __init__(self, git_ops, manager, hub=None, *, identity=None,
@@ -307,6 +318,7 @@ class ProjectSyncService(QObject):
         self._asset_until: dict = {}           # pid -> ignore image reports before this
         self._fail_until: dict = {}            # pid -> back off until this
         self._failed_msg: dict = {}            # pid -> the failure already reported
+        self._raced: dict = {}                 # pid -> syncs in a row the folder outran
         self._debounce: dict = {}              # pid -> the after-commit timer
         self._deferred: dict = {}              # pid -> the ONE sync a cooled-down nudge armed
         self._waiting: list = []               # pids waiting for a free slot, in order
@@ -394,9 +406,14 @@ class ProjectSyncService(QObject):
         if pid in self._failed_msg:
             wait = self._fail_until.get(pid, 0.0) - time.monotonic()
             nxt = f" Next try in {math.ceil(wait / 60)} min." if wait > 0 else ""
+            if pid in self._raced and self.deferred(pid):
+                nxt = " Next try in a few seconds."
             return f"{head}: failing — {_sentence(self._failed_msg[pid])}{nxt}"
         if self.in_flight(pid):
             return f"{head}: running…"
+        if pid in self._raced:
+            return (f"{head}: on — files of the project were being written during the "
+                    "last sync; it runs again in a few seconds.")
         if pid in self._ok_at:
             at = time.strftime("%H:%M", time.localtime(self._ok_at[pid]))
             return f"{head}: on — last synced at {at}: {_sentence(self._ok_msg[pid])}"
@@ -433,6 +450,7 @@ class ProjectSyncService(QObject):
         if on:
             self._fail_until.clear()
             self._failed_msg.clear()
+            self._raced.clear()
             self._period.start()
             self.touch(self._active_id(), "connect")
         else:
@@ -498,6 +516,14 @@ class ProjectSyncService(QObject):
             self._deferred[pid] = t
         if not t.isActive():                   # ONE deferred sync, never pushed later
             t.start(max(1, math.ceil(wait_s * 1000)))
+
+    def _sync_within(self, pid: str, wait_s: float) -> None:
+        """Arm the deferred sync of ``pid`` for ``wait_s`` from now at the latest (a
+        nudge during the sync that just ended may have armed it for later)."""
+        t = self._deferred.get(pid)
+        if t is not None and t.isActive() and t.remainingTime() > wait_s * 1000:
+            t.stop()
+        self._defer(pid, wait_s)
 
     def deferred(self, pid: str) -> bool:
         """A nudge inside the cooldown armed a sync of ``pid`` that has not run yet."""
@@ -589,6 +615,13 @@ class ProjectSyncService(QObject):
 
     def _done(self, pid: str, res) -> None:
         backup = getattr(res, "backup", "") or ""
+        raced = bool(getattr(res, "raced", False))
+        if getattr(res, "retried", 0):
+            log.info("project %s: files were written during the sync; committed and "
+                     "merged again %d time(s): %s", pid[:8], res.retried, res.message)
+        if raced and not res.ok:
+            self._outrun(pid, res.message, backup)
+            return
         if not getattr(res, "ok", False):
             # taken, then the sync failed: one line says both, the failure last (a
             # second line would overwrite the first in the status bar)
@@ -600,6 +633,7 @@ class ProjectSyncService(QObject):
         self._asset_reason.discard(pid)
         self._fail_until.pop(pid, None)
         self._failed_msg.pop(pid, None)
+        self._raced.pop(pid, None)
         self._ok_at[pid] = time.time()
         self._ok_msg[pid] = getattr(res, "message", "") or "Synced."
         pulled = list(getattr(res, "pulled", None) or [])
@@ -619,10 +653,36 @@ class ProjectSyncService(QObject):
             # bound to this service: a follow-up left queued when it is deleted
             # (its window closed) is dropped, not run on the deleted object
             QTimer.singleShot(0, self, lambda pid=pid: self.sync(pid, "again"))
+        elif raced:                            # synced, but its follow-up (the merged
+            self._sync_within(pid, self.RACE_RETRY_S)     # colours) was outrun
+        self._next_later()
+        self.changed.emit(pid)
+
+    def _outrun(self, pid: str, msg: str, backup: str) -> None:
+        """A sync that gave up because the project's files kept being written
+        (``SyncResult.raced``): run it again in seconds. Not a failure, so nothing is
+        shown until ``RACE_QUIET`` in a row ended like this."""
+        self._inflight.discard(pid)
+        self._asset_reason.discard(pid)
+        self._again.discard(pid)               # the retry stands for it
+        n = self._raced[pid] = self._raced.get(pid, 0) + 1
+        tell = n >= self.RACE_QUIET
+        wait = self.RACE_RETRY_SLOW_S if tell else self.RACE_RETRY_S
+        log.info("project %s: sync outrun by writes (%d in a row), again in %g s: %s",
+                 pid[:8], n, wait, msg)
+        if backup:                             # said once (the watermark)
+            self.status.emit(self._backup_line(pid, backup))
+        if tell:
+            self._failed_msg[pid] = msg        # (the files it names may change: said once)
+            if n == self.RACE_QUIET:
+                log.warning("project %s: sync failed: %s", pid[:8], msg)
+                self.status.emit(f"Project sync: {msg}")
+        self._sync_within(pid, wait)
         self._next_later()
         self.changed.emit(pid)
 
     def _error(self, pid: str, msg: str, backup: str = "") -> None:
+        self._raced.pop(pid, None)
         self._inflight.discard(pid)
         self._asset_reason.discard(pid)
         self._again.discard(pid)               # the backoff below would refuse it

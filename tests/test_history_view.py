@@ -139,7 +139,7 @@ def test_dialog_routes_git_through_the_app_queue(qapp, tmp_path, monkeypatch):
     worker_repo = types.SimpleNamespace(
         last_error=None, remote_url=lambda: "",
         push=lambda cred: (did.append("push") or (True, "Pushed.")),
-        pull=lambda cred: (did.append("pull") or (True, "Up to date.")),
+        pull=lambda cred, **kw: (did.append("pull") or (True, "Up to date.")),
         commit=lambda msg, author=None: did.append(f"commit:{msg}") or "f" * 40)
     calls = []
 
