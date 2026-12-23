@@ -131,6 +131,9 @@ DEFAULT_CONTROL_PORT = 8765
 # has been measuring for hours.
 CATCH_UP_WINDOW_S = 120.0
 
+# How long the status bar shows which devices an open left off, in all (_keep_left_off).
+LEFT_OFF_MS = 15000
+
 
 def _missing_text(missing) -> str:
     """The plot export's failure (DESIGN §22 I-16), naming each curve and the spans
@@ -526,6 +529,10 @@ class MainWindow(QMainWindow):
         # it was opened: left untouched until the next open (_open_unreadable_session)
         self._working_hold = None
         self._layout_notice = ""           # which layout a (re)open shows, and why
+        self._left_off_notice = ""         # …which of its devices were not switched on
+        self._left_off_shown = ""          # (the last such line handed out: it is
+        self._left_off_ms = 0              # shown for so much longer, and since when
+        self._left_off_since = None        # it is on the status bar; _keep_left_off)
         self._view_notice = ""             # …which charts show a Y range kept from last time
         self._view_key = False             # the store record whose view the open restored
         self._publish_after_restore = False   # a change found at the startup restore
@@ -598,6 +605,9 @@ class MainWindow(QMainWindow):
         # operator once, after the restore's own status message (see _note_saved_outputs)
         self._saved_notice_ids: list = []
         self.manager.saved_outputs_pending.connect(self._note_saved_outputs)
+        self.manager.devices_left_off.connect(self._note_devices_left_off)
+        self.statusBar().messageChanged.connect(self._keep_left_off)
+        self.manager.device_added.connect(self._left_off_acted_on)
         self.interactions.added.connect(self._on_prompt_added)
         self.interactions.resolved.connect(self._on_prompt_resolved)
         self.interactions.refused.connect(self._on_prompt_refused)
@@ -1627,7 +1637,39 @@ class MainWindow(QMainWindow):
             self._fs_hint.hide()
 
     def _on_hub_status(self, msg: str) -> None:
-        self.statusBar().showMessage(msg, 6000)
+        """A line from the hub client. A start that reconnects to the hub brings one
+        per channel right after the restore, and every 2 s again while the hub does not
+        answer: while the line about devices left off is due they stand behind it (the
+        sync read-out shows the link's state too). The answer to a command ("✓ …",
+        "⚠ …") is shown alone; the line comes back after it."""
+        left = self._left_off_left()
+        if left and not msg.startswith(("✓", "⚠")):
+            self.statusBar().showMessage(f"{self._left_off_shown} {msg}", left)
+        else:
+            self.statusBar().showMessage(msg, 6000)
+
+    def _left_off_left(self) -> int:
+        """For how many ms the line about devices left off is still due."""
+        since = self._left_off_since
+        on = (time.monotonic() - since) * 1000 if since is not None else 0.0
+        left = int(self._left_off_ms - on)
+        return left if left >= 500 else 0          # (its own timeout ends it, about then)
+
+    def _keep_left_off(self, shown: str) -> None:
+        """The status bar's text changed. The line about devices left off is the only
+        place that says why an instrument is off, and other messages of the same open
+        or start replace it (a hub's newer layout loading, the project sync): it comes
+        back when they are gone, until it was on for LEFT_OFF_MS in all."""
+        self._left_off_ms, self._left_off_since = self._left_off_left(), None
+        if self._left_off_ms and self._left_off_shown in shown:
+            self._left_off_since = time.monotonic()
+        elif self._left_off_ms and not shown:
+            self.statusBar().showMessage(self._left_off_shown, self._left_off_ms)
+
+    def _left_off_acted_on(self, *_) -> None:
+        """The user switched a device on: the line about those left off was read, and
+        may be out of date. It does not come back."""
+        self._left_off_ms = 0
 
     def _on_hub_catalog(self) -> None:
         """The hub's source catalog landed (GUI thread): the routes and Timeline
@@ -2637,7 +2679,39 @@ class MainWindow(QMainWindow):
         msg = (f"Saved outputs not applied: {'; '.join(parts)} — open the device's "
                f"Configure… (⚙) to apply")
         logging.getLogger("ferrodac").info(msg)
+        shown = self.statusBar().currentMessage()  # the same open's line about devices
+        if self._left_off_shown and self._left_off_shown in shown:   # left off stays
+            msg = f"{self._left_off_shown} {msg}"
         self.statusBar().showMessage(msg, 15000)
+
+    def _note_devices_left_off(self, devices: list) -> None:
+        """The session being opened lists devices it knows only by the port they had,
+        under ids this computer does not know: the manager left them off
+        (DeviceManager.request_devices). The open's own status message says so
+        (_take_layout_notice), and that data recorded from now on is not under the
+        layout's id: after a lost device registry that is where the device's earlier
+        data is. Not of a device this computer has a uuid for: added, it goes on under
+        that one. A device that runs here is named only when the layout (imported by
+        now) has a route of the other id: that chart does not show this device."""
+        off = [name for name, running, _uuid, _known in devices if not running]
+        new = [name for name, running, _uuid, known in devices if not running and not known]
+        on = [name for name, running, uuid, _known in devices
+              if running and self.dashboard.routes_device(uuid)]
+
+        def named(names):
+            return ", ".join(names[:3]) + (f" (+{len(names) - 3} more)" if len(names) > 3
+                                           else "")
+        parts = []
+        if off:
+            parts.append(
+                f"Not switched on: {named(off)} — known only by its port, which may have "
+                "another instrument here. Add it with 🔌 Devices"
+                + (f" ({'it' if len(new) == len(off) else 'one new here'} gets its own "
+                   "id; earlier data keeps the old one)." if new else "."))
+        if on:
+            parts.append(f"{named(on)} runs here under this computer's own id, not the "
+                         "one this layout's channels use.")
+        self._left_off_notice = " ".join(parts)
 
     def _on_prompt_added(self, prompt) -> None:
         """A new request arrived → offer it to the non-blocking arrival toast (which keeps a
@@ -6899,12 +6973,26 @@ class MainWindow(QMainWindow):
 
     def _take_layout_notice(self) -> str:
         """The notice the last (re)open left about the layout it shows, about the
-        shared arrangement it shows (DESIGN §8.5.5), and about a Y range kept from
-        last time (_restore_view), once."""
+        devices of it left off (DESIGN §6.1), about the shared arrangement it shows
+        (DESIGN §8.5.5), and about a Y range kept from last time (_restore_view),
+        once."""
         notice, self._layout_notice = getattr(self, "_layout_notice", ""), ""
+        off, self._left_off_notice = getattr(self, "_left_off_notice", ""), ""
+        if off:                                    # (else an earlier line stays due: this
+            self._left_off_shown = off             # open did not ask for the devices)
+            self._left_off_ms, self._left_off_since = LEFT_OFF_MS, None
         line, self._arr_notice = getattr(self, "_arr_notice", ""), ""
         view, self._view_notice = getattr(self, "_view_notice", ""), ""
-        return " ".join(t for t in (notice, line, view) if t)
+        return " ".join(t for t in (notice, off, line, view) if t)
+
+    def _show_open_notice(self, notice: str, problems: list) -> None:
+        """Show the notice an open left (_take_layout_notice), after its restore
+        problems when there are any: neither may hide the other."""
+        if notice and problems:
+            self.statusBar().showMessage(
+                f"{self._restore_problems_text(problems)} {notice}", 20000)
+        elif notice:
+            self.statusBar().showMessage(notice, 15000)
 
     def _await_hub_delivery(self, p) -> None:
         """Project ``p`` was just opened. When it is a hub project the hub has not
@@ -7054,7 +7142,9 @@ class MainWindow(QMainWindow):
         session and its arrangement store. The working layout (this bench's own
         session) is always written, AFTER the named one, so the note it keeps of what the named file holds
         (``shared_layout_base``) is never ahead of that file; a named layout that
-        cannot be written does not stop it."""
+        cannot be written does not stop it. A device registry whose last save failed is
+        written first: the uuids of the session's devices are in it."""
+        self.manager.registry.save_pending()
         failed, path = False, None                   # path: the layout being written
         if self._active_layout_path:                 # a named layout open → it tracks
             path = self._active_layout_path          # live edits too (layouts autosave)
@@ -7211,13 +7301,12 @@ class MainWindow(QMainWindow):
         try:
             # a named layout open at quit keeps autosaving after the restart (a hub
             # project's shared layout: a colleague's newer version of it is shown)
-            self._restore_working_session(self._project_mgr.active, geometry=True)
+            problems = self._restore_working_session(self._project_mgr.active,
+                                                     geometry=True)
             # restored before the hub link is up: the project's record may bring a
             # colleague's newer layout (_finish_open_on_delivery)
             self._await_hub_delivery(self._project_mgr.active)
-            notice = self._take_layout_notice()
-            if notice:
-                self.statusBar().showMessage(notice, 15000)
+            self._show_open_notice(self._take_layout_notice(), problems)
             self._refresh_explorer()            # mark it (● … · autosaving)
             self._frame_restored_landing()
         except Exception as exc:                # a bad layout must never freeze the window
@@ -7314,6 +7403,7 @@ class MainWindow(QMainWindow):
             held = self.dashboard.take_pending_group_states()
             try:
                 if devices:
+                    self._left_off_ms = 0           # an earlier open's line is over
                     self.manager.request_devices(data.get("devices", []))
             except Exception as exc:                # noqa: BLE001
                 log.error("saved devices could not be requested", exc_info=True)
@@ -7464,9 +7554,9 @@ class MainWindow(QMainWindow):
             bound = self._bind_shared_layout(p) if self._loaded_from(path) else None
             notice = self._take_layout_notice()
             if bound is not None and not problems:
-                self.statusBar().showMessage(
-                    notice or f"Opened {os.path.basename(path)} as the shared layout "
-                    f"“{bound[0]}” (the same content).", 15000)
+                notice = notice or (f"Opened {os.path.basename(path)} as the shared layout "
+                                    f"“{bound[0]}” (the same content).")
+            self._show_open_notice(notice, problems)
             self._refresh_explorer()
             return
         self._active_layout_path = path
@@ -7482,8 +7572,7 @@ class MainWindow(QMainWindow):
                 "Kept this computer's window and devices: in a shared project, opening "
                 f"a layout does not start the devices it lists ({left} not running "
                 "here). Start them with 🔌 Devices.")) if t)
-        if notice and not problems:
-            self.statusBar().showMessage(notice, 15000)
+        self._show_open_notice(notice, problems)
         self._refresh_explorer()                   # mark the active layout
 
     def _devices_not_started(self, data) -> int:

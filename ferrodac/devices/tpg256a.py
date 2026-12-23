@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
 from ..core.base import BaseDevice
+from ..core.identity import usb_serial_is_own
 from ..core.reading import (STATUS_FAILED, STATUS_IDENT_ERROR, STATUS_INVALID,
                             STATUS_NO_SENSOR, STATUS_OK, STATUS_OVERRANGE,
                             STATUS_SENSOR_ERROR, STATUS_SENSOR_OFF, STATUS_UNDERRANGE)
@@ -346,6 +347,7 @@ class TPG256ADevice(BaseDevice):
                              default_hz=1.0, min_hz=0.1, max_hz=5.0),
             primary_source=sources[0].id if sources else None,
             hardware_id=f"TPG256A:{_hardware_ident(probe)}",
+            port_identity=not usb_serial_is_own(probe.serial),
             model="Pfeiffer MaxiGauge TPG 256 A",
         )
         self._unit = probe.unit

@@ -746,6 +746,7 @@ class LSCDevice(BaseDevice):
                              default_hz=1.0, min_hz=0.1, max_hz=10.0),
             primary_source=primary,
             hardware_id=f"LSC:{probe.serial or probe.port}",
+            port_identity=not probe.serial,
             model=probe.product or "LSC",
             manufacturer="Ferrovac",
         )
