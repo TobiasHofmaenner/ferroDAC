@@ -114,10 +114,10 @@ def _instrument_serial(driver: str, instance_id: str, hardware_id: str) -> str:
 
 # -- what tells them apart ----------------------------------------------------------
 # In the user's order (2026-12-23; the serial before the port 2026-12-24: it stands on
-# the instrument, stays when it is plugged in elsewhere, and is what a colleague's
-# screen shows, which is never told the port of an instrument with a serial). The
-# adapter serial in most hardware ids is left out on purpose: it is printed nowhere a
-# user looks.
+# the instrument and stays when it is plugged in elsewhere; and an LSA3.1, LSC or
+# Keithley has its serial in the instance id, so other benches never learn its port).
+# The adapter serial in most hardware ids is left out on purpose: it is printed nowhere
+# a user looks.
 _FIELDS: tuple[Callable[[DeviceFacts], str], ...] = (
     lambda d: d.asset_tag, lambda d: d.bench, lambda d: d.serial, lambda d: d.port)
 

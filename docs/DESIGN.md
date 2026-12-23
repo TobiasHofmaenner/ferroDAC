@@ -441,9 +441,11 @@ distinguish`), in this order:
 | 5 | `#1`, `#2` | in the order they were onboarded here (the registry), others after them by id |
 
 The serial was behind the port until 2026-12-24. It comes first because it stands on the
-instrument and stays when it is plugged in elsewhere, and because a viewer is not told
-the port of an instrument with a serial: one pair of LSA3.1 read `COM5` / `COM6` on its
-own bench and `24-280` / `24-281` on every other.
+instrument and stays when it is plugged in elsewhere, and because the instance id of an
+LSA3.1, LSC or Keithley 6221 holds its serial, so a viewer never learns its port: one
+pair of LSA3.1 read `COM5` / `COM6` on its own bench and `24-280` / `24-281` on every
+other, and on its own after a restart with one unplugged. The card in the Devices window
+adds the port of a device that is told apart by something else.
 
 A field counts when every device of the set has it and it splits the set. What it
 leaves together is split the same way, from the first field on: `durga, COM6` / `durga,
@@ -472,9 +474,10 @@ out is renamed by the next sync (`_shown_labels`).
 app closes.** What its bench says about it is not kept. The hub retires a bench's devices when it disconnects,
 and the local copy of their data has no device name. So with a namesake on another
 bench, this bench's own label and CSV column are `… (durga)` once that bench was seen,
-and plain after a restart while it is off. In the same way a pair of LSA3.1, LSC or
-Keithley 6221 reads `COM5` / `COM8` while both were seen, and by serial after a restart
-with one unplugged (its record has no port). Keeping a name fixed would need a stored
+and plain after a restart while it is off. In the same way a group in which only some
+have a serial goes by port while all were seen, and by serial and number after a restart
+with one of the LSA3.1, LSC or Keithley 6221 in it unplugged (its record has no port).
+Keeping a name fixed would need a stored
 field, which was ruled out: a script that reads columns by name needs renamed devices,
 or the manifest's keys.
 

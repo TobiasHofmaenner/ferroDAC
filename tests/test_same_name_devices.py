@@ -164,6 +164,24 @@ def test_a_pair_with_serials_is_called_the_same_on_its_bench_and_in_the_hub():
             == ["24-280", "24-281"])
 
 
+@pytest.mark.ui
+def test_the_devices_card_of_a_pair_with_serials_still_says_which_port(qapp):
+    """Told apart by serial, a card showed the serial twice and the port nowhere, and
+    the Devices window is where a user looks for the cable."""
+    from qtpy.QtWidgets import QLabel
+
+    from ferrodac.devices import lsa31
+    from ferrodac.ui.docks import DeviceCard
+    desc = lsa31.LSA31Device(lsa31.ProbeResult("COM5", "24-280")).describe()
+
+    def shown(qual):
+        card = DeviceCard(desc, True, lambda _iid: None, qual=qual)
+        return [t for lab in card.findChildren(QLabel) for t in lab.text().split("   ·   ")]
+    assert shown("24-280").count("COM5") == 1
+    assert shown("durga, COM5").count("COM5") == 0            # already in what it says
+    assert "COM5" not in shown("")                            # no clash: as before
+
+
 def test_the_text():
     assert compose_label("Pirani", TPG, "COM6") == "Pirani · TPG 256 A (COM6)"
     assert compose_label("Pirani", TPG) == "Pirani · TPG 256 A"

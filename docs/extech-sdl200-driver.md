@@ -47,7 +47,8 @@ They are for the **meter only**; the error of the probe comes on top.
 
 A change of the sensor type counts from the moment it is made, give or take two seconds; what
 was recorded before keeps the accuracy it was recorded with. Going back to *Not set* ends it
-the same way.
+the same way. The one exception is the **first type ever chosen for a meter**: it also counts
+for what that meter recorded before, while it was *Not set*.
 
 ## The link
 
