@@ -507,8 +507,9 @@ before the sync ends, the status bar says the layout was not added.
   shows the last error. Serial instruments reconnect on their own when the cable
   comes back.
 - *"Not switched on: … known only by its port"*: the layout or session you
-  opened lists an instrument without a serial number, under an id this computer
-  does not know. Add it in 🔌 Devices. For a colleague's layout that is all: its
+  opened lists an instrument without a serial number (or with one that two of its
+  instruments share), under an id this computer does not know. Add it in
+  🔌 Devices. For a colleague's layout that is all: its
   charts keep showing the colleague's instrument, yours gets its own channels.
   If it is your own instrument and your own session, this computer has lost its
   list of known devices (`registry.json`, in `%LOCALAPPDATA%\ferroDAC` on

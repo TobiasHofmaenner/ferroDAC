@@ -342,9 +342,20 @@ hub. The rule now (`DeviceManager.request_devices`):
 - An entry whose hardware id names only a port, and whose uuid this machine's registry
   does not know, is **left off**: not adopted, not aliased, not waited for, its options
   and saved outputs not applied. The layout's routes and charts keep its keys and show
-  the colleague's data from the hub. The user adds the local device, which gets this
+  the colleague's data from the hub, also when the layout was opened before the hub link
+  was up (`Dashboard._bind_appeared`). The user adds the local device, which gets this
   machine's own uuid. The open's status line names each such device and says why; the
-  log line also has the uuid.
+  log line also has the uuid. No later start says it again (the next autosave drops the
+  device from the session), so the line is kept on for 15 s in all: the hub client's
+  lines stand behind it, and it comes back after any other message
+  (`MainWindow._keep_left_off`).
+- **So is an id the session itself shows to be shared.** When it holds an id and its
+  port-scoped form (AVD-12: `TPG256A:0001` and `TPG256A:0001#tpg:/dev/ttyUSB1`), the
+  bench that saved it had two instruments with that id, and the plain one fits either:
+  adopted, it went to whichever was found first. A registry that knows the plain one's
+  uuid but not the scoped one's (an older copy of the file) switches the first
+  instrument on as ever and gives the second a uuid of its own at once, so that it does
+  not pass for the first.
 - **The driver says which ids those are.** `BaseDevice.port_identity` is what it knows
   of a device from the probe; `port_only_id(hardware_id)` reads an id in a saved
   session when no such device is here. A doubtful id counts as a port: one click on Add
@@ -374,14 +385,17 @@ hub. The rule now (`DeviceManager.request_devices`):
   not taken back silently, because nothing on disk tells this case from a second machine
   the data folder (`Documents/ferroDAC`, with its sessions and store) was copied to or is
   synced with, whose COM3 is another instrument. Restoring `registry.json` from a backup
-  brings the uuids back. Devices with a serial number are adopted again as ever.
+  brings the uuids back. Devices with a serial number are adopted again as ever. Because
+  a port-only device's uuid comes back from this file alone, a save that failed (a virus
+  scanner holding it) is made up for with the next autosave, or when the app closes
+  (`DeviceRegistry.save_pending`).
 - **Mixed versions:** a bench on 1.4.5 or older still adopts. Updating it does not undo
   that (records stay as they are): the two instruments share the uuid until the
   bench that took it over has the record removed from its `registry.json` by hand.
 - **Not covered:** ids that are no port and still do not tell which instrument it is. A
   constant (`shelly-cloud-account`; the simulated devices, on purpose alike everywhere),
-  an adapter with a factory serial number many share (`0001`), and an LSA3.1 whose
-  EEPROM is blank (`UNSET`) are adopted as before.
+  an adapter with a factory serial number many share (`0001`, unless the session shows
+  it, above), and an LSA3.1 whose EEPROM is blank (`UNSET`) are adopted as before.
 
 ---
 
