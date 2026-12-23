@@ -31,7 +31,7 @@ def git_isolated(tmp_path, monkeypatch):
 def _write(folder, rel, text):
     path = folder / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="")     # these bytes, on Windows too
 
 
 def _read(folder, rel):
@@ -568,7 +568,7 @@ def test_a_large_file_still_being_written_is_staged_once(pair, monkeypatch):
     _write(a, csv, "1,2\n" * 1000)
 
     def grow(n):
-        with open(a / csv, "a", encoding="utf-8") as fh:
+        with open(a / csv, "a", encoding="utf-8", newline="") as fh:
             fh.write(f"{n},{n}\n" * 1000)
     adds = _on_add(ra, monkeypatch, grow)
     assert ra.commit("export") and len(adds) == 1
@@ -797,7 +797,7 @@ def test_an_undo_with_nothing_written_restores_the_last_commit(pair, git_isolate
     ok = ra.sync().ok if how == "sync" else ra.pull()[0]
     assert not ok and not ra.in_conflict() and ra.head() == head and not ra.is_dirty()
     now = files()
-    if crlf == "true":                                  # git checks out CRLF there
+    if crlf != "false":                                 # git's own conversion of a checkout
         now, here = ({k: v.replace(b"\r\n", b"\n") for k, v in d.items()} for d in (now, here))
     assert now == here
 
