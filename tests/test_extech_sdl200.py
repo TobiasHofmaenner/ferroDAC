@@ -17,6 +17,7 @@ import importlib
 import itertools
 import math
 import os
+import sys
 import threading
 import time
 from types import SimpleNamespace
@@ -826,8 +827,10 @@ def pty_meter(monkeypatch):
     """A meter ten times as fast as the real one on a pseudo-terminal: ``shows`` (None:
     switched off) is sent until ``unplug()``; ``received()`` is all that was written to it."""
     pytest.importorskip("serial")
-    pty = pytest.importorskip("pty")
-    tty = pytest.importorskip("tty")
+    if sys.platform == "win32":
+        pytest.skip("a pseudo-terminal: POSIX only")
+    import pty
+    import tty
     monkeypatch.setattr(mod, "STALE_S", 0.6)
     monkeypatch.setattr(SDL200Device, "_cache", {})
     master, slave = pty.openpty()
