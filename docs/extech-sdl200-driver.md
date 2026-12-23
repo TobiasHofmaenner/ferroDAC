@@ -33,9 +33,9 @@ The driver has **no controls** and never writes to a port. It tags the moment th
 stops sending (a warning, with the reason) and the moment it sends again.
 
 **Accuracy**: the meter never says which sensor type it is set to, so choose it under
-**Configure…** ▸ *Sensor type set on the meter (tYPE)*. Until then the channels carry no
-uncertainty, and **Test read** says so. The figures (manual pp. 10–11, at 23 ± 5 °C
-ambient) are taken as bounds:
+**Configure…** ▸ *Sensor type set on the meter (tYPE)*, and change it there whenever it is
+changed on the meter. Until then the channels carry no uncertainty. The figures (manual
+pp. 10–11, at 23 ± 5 °C ambient) are taken as bounds:
 
 | Sensor | Accuracy used | Not modelled |
 |---|---|---|
@@ -133,7 +133,23 @@ held 0.7 s longer per 30 s than before.
 
 ## Tested, and not tested
 
-HARDWARE_PLACEHOLDER
+**On a real SDL200** (2026-12-23, Linux, an FTDI FT232R cable, one thermocouple on T1, °C):
+the driver found the meter in about 1 s, connected, and read T1 at 23.2–23.3 °C with "No
+sensor" on T2–T4, as a plain recording just before and after did. With the port set to
+115200 baud from outside, it lost two polls and recovered by itself. It also reads every
+recording made that day (about 3000 rounds, two of them with disturbances) without one
+value on a wrong channel or a step of more than 0.1 °C. The meter sent for 45 minutes
+without a break; how its `PoFF` was set was not noted.
+
+**Only against a simulated meter** built from this note: °F, temperatures below zero and
+from 1000 °C up, "Underrange", sensors on T2–T4, sensors coming and going, a meter
+switched off and on, an unplugged cable.
+
+**Not known at all**, because nobody has recorded it: what the meter sends in HOLD, MAX, MIN
+and T1–T2 and with its setup menu open; whether T3 and T4 are still sent in Pt mode (if
+not, the meter is not found while it is in Pt mode, see *Discovery*);
+whether it keeps sending while it logs to the card; what an over-range sends; whether the
+line is quiet or noisy when the meter is off; and the driver on Windows.
 
 ## Recording what the meter really sends
 
