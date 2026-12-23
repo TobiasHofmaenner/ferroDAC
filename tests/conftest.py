@@ -72,7 +72,11 @@ _REAL_PORT = re.compile(r"^(/dev/tty(USB|ACM|S|AMA|XRUSB)\d+|/dev/serial/|/dev/c
 
 @pytest.fixture(autouse=True)
 def _no_real_serial_ports(monkeypatch):
-    """No test enumerates or opens a real serial instrument port (see above)."""
+    """No test enumerates or opens a real serial instrument port (see above), and no
+    Python process it starts does: those inherit PYTHONPATH (tests/portguard)."""
+    guard = os.path.join(os.path.dirname(os.path.abspath(__file__)), "portguard")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(
+        p for p in (guard, os.environ.get("PYTHONPATH")) if p))
     try:
         import serial
         import serial.tools.list_ports as list_ports
