@@ -506,7 +506,7 @@ before the sync ends, the status bar says the layout was not added.
 - *A device shows NaN or an error badge*: open 🔌 Devices; the device's row
   shows the last error. Serial instruments reconnect on their own when the cable
   comes back.
-- *"Not switched on: … saved with its port only"*: the layout or session you
+- *"Not switched on: … known only by its port"*: the layout or session you
   opened lists an instrument without a serial number, under an id this computer
   does not know. Add it in 🔌 Devices. For a colleague's layout that is all: its
   charts keep showing the colleague's instrument, yours gets its own channels.

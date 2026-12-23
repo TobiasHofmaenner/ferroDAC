@@ -2662,9 +2662,9 @@ class MainWindow(QMainWindow):
         parts = []
         if off:
             parts.append(
-                f"Not switched on: {named(off)} — saved with its port only, and another "
-                "instrument may be on that port here. Add it with 🔌 Devices: it then "
-                "records under this computer's own id, not the one earlier data is under.")
+                f"Not switched on: {named(off)} — known only by its port, which may have "
+                "another instrument here. Add it with 🔌 Devices (it gets its own id; "
+                "earlier data keeps the old one).")
         if on:
             parts.append(f"{named(on)} runs here under this computer's own id, not the "
                          "one this layout's channels use.")
