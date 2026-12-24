@@ -38,6 +38,7 @@ from .ids import (
     renamed,
     renames,
     renumbered,
+    stands_on,
 )
 from .text import loose, read, same, strict
 from .types import (
@@ -222,9 +223,12 @@ def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names, gone: Na
                 out.update({k: left} if left else {})
         return {k: out[k] for k in _braid(base, base, value, out)}  # where they stood
     if isinstance(node, Keyed):
-        old = rows(node, base)
-        return [_filled(node.item, old.get(k, MISSING), v, side, kept, gone)
-                for k, v in rows(node, value).items()]
+        old, now = rows(node, base), rows(node, value)
+        out = {k: _filled(node.item, old.get(k, MISSING), v, side, kept, gone)
+               for k, v in now.items()}
+        back = {k: v for k, v in old.items() if k not in now and stands_on(node, v, kept)}
+        return [{**out, **back}[k] for k in _braid(old, old, now, {**out, **back})] \
+            if back else [*out.values()]
     if isinstance(node, Set) and kept:
         have = {loose(v) for v in value}
         return value + [v for v in _mentioning(node, base, kept) if loose(v) not in have]

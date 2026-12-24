@@ -84,7 +84,8 @@ class Counted:
     apart: a chart of N2 is not one of CO2.
 
     ``on``: the ``(space, key)`` of the item this one cannot be without: a reading, and
-    its camera view. Where the reading stays or is new, the view is not deleted unasked."""
+    its camera view. Where the reading stays or is new, the view is not deleted unasked,
+    and one that stays keeps all its readings."""
     space: str
     links: Callable[[dict], Mapping[str, Iterable[str]]] = lambda doc: {}
     kind: Callable[[dict], Any] = lambda item: item.get("kind")
@@ -357,7 +358,17 @@ def kept_items(schema: Node, base: dict, older: dict, newer: dict,
                 if its in gone[on] and (k not in b or k in out[i].get(space, ())
                                         or not equal(its, b[k].get(key))):
                     out[i][on][its] = its + _NEW
+            out[i].setdefault(space, {}).update({
+                k: k + _NEW for k, item in b.items() if k not in sides[i]
+                and stands_on(node, item, out[i])})
     return out
+
+
+def stands_on(node: Keyed, item: Any, kept: Names) -> bool:
+    """Whether an item is on one that is kept, and so comes back with it."""
+    space, key = node.ids.on if node.ids is not None and node.ids.on else ("", "")
+    return bool(kept.get(space)) and isinstance(item, dict) and \
+        isinstance(its := item.get(key), str) and its in kept[space]
 
 
 def _inputs(schema: Node, asked: set) -> list:
