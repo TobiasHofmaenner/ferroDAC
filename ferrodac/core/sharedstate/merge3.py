@@ -19,9 +19,9 @@ from __future__ import annotations
 import hashlib
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field, replace
+from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
+from functools import cached_property, partial
 from heapq import merge as merge_sorted
 from typing import Any, NamedTuple
 
@@ -37,7 +37,7 @@ from .ids import (
     renamed,
     renames,
 )
-from .text import loose, strict
+from .text import loose, read, strict
 from .types import (
     BOTH,
     MISSING,
@@ -61,21 +61,13 @@ from .types import (
 
 
 @dataclass(frozen=True)
-class Side:
-    """What the caller knows about one side of a merge.
-
-    ``at``: when the file was last changed there, in seconds since 1970 (UTC); not the
-    time of a merge that only brought both sides together. ``ref``: the commit id, or
-    the record's version: it decides between equal times. ``version``: the OLDEST
-    version of ferroDAC that wrote the file there since the base, None when unknown
-    (1.4.0 left no trace), which counts as old. ``record``: this side is a hub record,
-    which carries only part of a file (``Node.in_record``)."""
+class Author:
+    """Who changed the file, and when: ``at`` in seconds since 1970 (UTC), ``ref`` the
+    commit id or the record's version, which decides between equal times."""
     at: "float | None" = None
     ref: str = ""
     by: str = ""
     bench: str = ""
-    version: "str | None" = None
-    record: bool = False
 
     @property
     def stamp(self) -> str:
@@ -87,6 +79,43 @@ class Side:
             return ""
         return t.strftime("%Y-%m-%dT%H:%M:%SZ") if self.at else ""
 
+    def claim(self, value: Any) -> Claim:
+        return Claim(value, self.stamp, self.ref, self.by, self.bench)
+
+
+@dataclass(frozen=True)
+class Change(Author):
+    """One change of the file on a side: the file ``before`` and ``after`` it, None when
+    there was none; as bytes, or as documents."""
+    _: KW_ONLY
+    before: "bytes | dict | None" = None
+    after: "bytes | dict | None" = None
+
+    @cached_property
+    def docs(self) -> tuple:
+        return tuple(read(v)[0] if isinstance(v, bytes) else v
+                     for v in (self.before, self.after))
+
+
+@dataclass(frozen=True)
+class Side(Author):
+    """What the caller knows about one side of a merge; ``at`` and the others of its
+    newest change to the file (not of a merge that only brought both sides together).
+
+    ``version``: the OLDEST version of ferroDAC that wrote the file there since the
+    base, None when unknown (1.4.0 left no trace), which counts as old. ``record``: this
+    side is a hub record, which carries only part of a file (``Node.in_record``).
+
+    ``changes``: what happened to the file on this side since the base, change by
+    change, without the merges. It is only needed when there is a conflict, and may be
+    left out. But when several people changed the file on one side, this is the only way
+    to tell who changed the field in question: without it a mark names the last of them,
+    and the time of that change decides what is in force."""
+    version: "str | None" = None
+    _: KW_ONLY
+    record: bool = False
+    changes: "tuple[Change, ...]" = ()
+
     @property
     def rank(self) -> tuple:
         return (self.stamp, self.ref, self.by, self.bench, self.version or "", self.record)
@@ -95,6 +124,11 @@ class Side:
         """Whether every version that wrote this side had what came with ``since``."""
         return not since or (self.version is not None
                              and _numbers(self.version) >= _numbers(since))
+
+    def author(self, made: Callable[[Any, Any], bool]) -> Author:
+        """Who made the newest change that ``made(before, after)`` recognises."""
+        return max((c for c in self.changes if made(*c.docs)),
+                   key=lambda c: c.claim(None).rank, default=self)
 
 
 def _numbers(version: str) -> tuple:
@@ -242,6 +276,21 @@ class _Place:
         self.up, self.node, self.key, self.values = up, node, key, values
         self._path: str | None = "" if up is None else None
 
+    def find(self, doc: Any) -> Any:
+        """What another version of the document has here."""
+        if self.up is None:
+            return MISSING if doc is None else doc
+        within = self.up.find(doc)
+        return _parts(self.node, within).get(self.key, MISSING) \
+            if fits(self.node, within) else MISSING
+
+    def gone_with_item(self, doc: Any) -> bool:
+        """Whether the item this place is a part of is not in that version at all."""
+        item = self.up
+        while item is not None and not isinstance(item.node, (Map, Keyed)):
+            item = item.up
+        return item is not None and item.find(doc) is MISSING
+
     @property
     def path(self) -> str:
         if self._path is None:
@@ -324,7 +373,7 @@ class _Merge:
             if entry and MISSING in (o.value, n.value):
                 return MISSING if b.value is not MISSING else \
                     n.value if o.value is MISSING else o.value
-            return node.rule(b.value, o.value, n.value)
+            return node.rule(b.value, *self.by_age(o.value, n.value, at))
         if isinstance(node, Value):
             return self.leaf(b, o, n, at, entry)
         if isinstance(node, Set):
@@ -335,6 +384,13 @@ class _Merge:
         if entry or marks or isinstance(node, Record) and _removed(node, b, o, n):
             return self.entry(node, b, o, n, at)
         return self.container(node, b, o, n, at)
+
+    def by_age(self, o: Any, n: Any, at: _Place) -> tuple:
+        """The two sides' values, the one that was put there first in front."""
+        if any(s.changes for s in self.sides) and not equal(o, n) and \
+                self.claim(0, o, at).rank > self.claim(1, n, at).rank:
+            return n, o
+        return o, n
 
     def leaf(self, b: _Cell, o: _Cell, n: _Cell, at: _Place, entry: bool) -> Any:
         """One value."""
@@ -353,7 +409,7 @@ class _Merge:
             return None if damaged else m
         base = None if b.value is MISSING else Claim(b.value)
         base_mark = mark_of(b)
-        stands = [Stand(self.claim(i, c.value), not equal(c.value, b.value), mark_of(c),
+        stands = [Stand(self.claim(i, c.value, at), not equal(c.value, b.value), mark_of(c),
                         self.sides[i].knows(conflicts.SINCE)) for i, c in enumerate((o, n))]
         claims = conflicts.weigh(base, base_mark, *stands)
         if len(claims) < 2:
@@ -381,9 +437,15 @@ class _Merge:
             if m.in_force is MISSING:           # the file itself, see ``conflict``
                 return None if at.path in b.marks and changed(c) else m
             return None if edited(node, m.in_force, c.value) else m
-        stands = [Stand(self.claim(i, MISSING if c.value is MISSING else KEPT), changed(c),
-                        mark_of(c), self.sides[i].knows(conflicts.SINCE))
-                  for i, c in enumerate((o, n))]
+
+        def claim(i: int, c: _Cell) -> Claim:
+            if c.value is MISSING:
+                return self.claim(i, MISSING, at)
+            return self.sides[i].author(lambda before, after: at.find(after) is not MISSING
+                                        and edited(node, at.find(before), at.find(after))
+                                        ).claim(KEPT)
+        stands = [Stand(claim(i, c), changed(c), mark_of(c),
+                        self.sides[i].knows(conflicts.SINCE)) for i, c in enumerate((o, n))]
         base = None if b.value is MISSING else Claim(KEPT)
         claims = conflicts.weigh(base, mark_of(b), *stands)
         if not there and not any(c.value is KEPT for c in claims.values()):
@@ -427,9 +489,13 @@ class _Merge:
         groups = {_name(keys): keys for keys in node.together.values()}
         return {groups.get(name, name): None for name in self.asked.get(at.path, ())}
 
-    def claim(self, i: int, value: Any) -> Claim:
-        s = self.sides[i]
-        return Claim(value, s.stamp, s.ref, s.by, s.bench)
+    def claim(self, i: int, value: Any, at: _Place) -> Claim:
+        """A side's value, and who put it there. Who deleted a whole item did not clear
+        its fields."""
+        return self.sides[i].author(
+            lambda before, after: equal(at.find(after), value)
+            and not equal(at.find(before), value) and not at.gone_with_item(after)
+        ).claim(value)
 
     def conflict(self, at: _Place, claims: dict, in_force: Any, base: Any,
                  stands: list) -> None:
