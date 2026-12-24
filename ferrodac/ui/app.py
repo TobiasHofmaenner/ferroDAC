@@ -50,6 +50,7 @@ from ..core.projects import ProjectManager
 from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
+from ..datafolder import default_data_folder
 from ._common import (app_settings, color_for, colors_to_fix, export_theme, fmt,
                       recording_refusal)
 from .arrangement import Arranger
@@ -116,14 +117,6 @@ def _extensions_root() -> str:
     cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
     return (os.path.join(cfg, "extensions") if cfg else
             os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions"))
-
-
-def default_data_folder() -> str:
-    """<Documents>/ferroDAC: the store, the projects, the tags, the log, and the lock
-    that keeps it to one ferroDAC at a time (core/folderlock.py)."""
-    docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
-        or os.path.expanduser("~")
-    return os.path.join(docs, "ferroDAC")
 
 
 # The control API binds this port by default (stable address for a connector); overridable
