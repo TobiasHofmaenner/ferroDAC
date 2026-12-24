@@ -346,8 +346,10 @@ def test_screens_whose_panels_were_numbered_on_two_benches():
                 new = sources - fed(base).get(token, set())
                 if token in there and not any("[~>" in f for f in asked):
                     assert new <= fed(got).get(token, set()), "a channel is gone"
-        for p in got["panels"]:
-            assert p.get("group", p["id"]) in ids, "in a box that is not there"
+        deleted = {i for i in had for doc in (ours, theirs)
+                   if i not in {p["id"] for p in doc["panels"]}}
+        for p in got["panels"]:                 # (a chart that is kept, in a box that is not)
+            assert p.get("group", p["id"]) in ids | deleted, "in a box that was never there"
         for sinks in got["routes"].values():
             assert set(sinks) <= ids, "routed into nothing"
         # Not promised where a panel is asked to be in one of two boxes, and one of these

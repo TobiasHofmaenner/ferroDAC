@@ -65,7 +65,9 @@ class Counted:
 
     ``space`` names them, for ``ref``. ``links(document)`` gives, per id, what is
     connected to that item (the channels routed into a panel): something new there is
-    an edit of the item. ``kind`` and ``title`` read those two from an item; None when it
+    an edit of the item. (So where an item must stay because something that needs it was
+    edited, that something, content included, is a link: a camera panel and the readers
+    on it. Without it the kept reader would point to a panel that is gone.) ``kind`` and ``title`` read those two from an item; None when it
     has none, and two without a title are not alike for that. All three get content as
     found in a file, so they must cope with any."""
     space: str
