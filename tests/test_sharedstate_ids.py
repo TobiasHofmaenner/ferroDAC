@@ -175,6 +175,31 @@ def test_a_number_that_was_free_again_is_not_the_chart_that_had_it():
     assert asked(got) == {'Chart "Water"': ["deleted", "kept"]}
 
 
+def test_a_chart_that_stays_after_all_is_not_taken_for_another():
+    """On Bob's other side somebody made a chart-2 as well (it got a new id), somebody
+    deleted his, and somebody else had used it: so it stays, asking. That looks much like
+    a number that was used again, but the chart-2 in that file is his."""
+    first = merged(START, BOBS, ANNAS, (side(BOB_1), side(ANNA_1)))
+    hers = titled(first)["Chart"]
+    carol = commit(3, "Carol", BOBS, START)
+    without = merged(BOBS, START, first, (side(carol), side(ANNA_1)))
+    assert titled(without) == {"Pressure": "chart-1", "Chart": hers}
+    used, twice = (edited(d, lambda at: at["routes"].update({CH4: ["chart-2"]}))
+                   for d in (first, edited(first, lambda at: at["panels"][1].update(
+                       state={"ylabel": "sccm"}))))
+    named = edited(BOBS, retitle)
+    bob = side(commit(6, "Bob", BOBS, named))
+    # once as the last one left it, once as it is after two edits that met
+    for now, more in ((used, ()), (twice, (commit(5, "Dora", first, edited(
+            first, lambda at: at["panels"][1].update(state={"ylabel": "sccm"}))),))):
+        anna = commit(4, "Anna", first, used)
+        pushed = merged(first, now, without, (side(anna, *more), side(carol)))
+        assert asked(pushed) == {'Chart "Water"': ["deleted", "kept"]}
+        got = merged(BOBS, named, pushed, (bob, side(ANNA_1, carol, anna, *more)))
+        assert titled(got) == {"Pressure": "chart-1", "Nitrogen": "chart-2", "Chart": hers}
+        assert fed(got, "chart-2") == {CH2, CH4}
+
+
 # --- a third bench had deleted it ------------------------------------------------------------------
 
 def gauge_on(channel):

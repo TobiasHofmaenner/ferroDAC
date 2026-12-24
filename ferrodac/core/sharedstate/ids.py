@@ -307,23 +307,30 @@ class _Line:
         # it got its new id, which a merge made from what it was like then.
         steps = [(self.content(a, i=item_id), self.content(b, i=item_id))
                  for (a, b), *_ in self.changes]
-        contents = {was}
-        while more := {b for a, b in steps if a in contents and b} - contents:
-            contents |= more
+
+        def since(contents: set) -> set:
+            while more := {b for a, b in steps if a in contents and b} - contents:
+                contents = contents | more
+            return contents
+        contents = since({was})
         ids = {_new_id(item_id, c) for c in contents}
         for i in self.fresh:
             if i in ids:
                 return i
         if item_id not in self.ids:
             return item_id
+        if self.content(self.doc, i=item_id) in contents:
+            return item_id
         # It may have got the id from something older than the base, if two merges met.
-        if self.content(self.doc, i=item_id) not in contents:
-            for i in self.fresh:
-                if i not in self.brought and self.content(self.doc, i=i) in contents:
-                    return i
+        for i in self.fresh:
+            if i not in self.brought and self.content(self.doc, i=i) in contents:
+                return i
+        # Deleted, and the one with its number is another? Unless that one has a new id.
         gone = (None in (b for a, b in steps if a in contents)
                 or any(ids & (a - b) for _, a, b in self.changes))
-        return None if gone and item_id in self.brought else item_id
+        others = since({b for a, b in steps if a is None and b})
+        return None if gone and others and not self.ids & {
+            _new_id(item_id, c) for c in others} else item_id
 
 
 def kept_items(schema: Node, base: dict, older: dict, newer: dict,
