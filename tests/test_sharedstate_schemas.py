@@ -18,7 +18,6 @@ import pytest
 from sharedstate_files import (
     ANNA,
     BOB,
-    GASES,
     GAUGE,
     RGA,
     SUPPLY,
