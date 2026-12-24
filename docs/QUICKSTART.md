@@ -226,8 +226,9 @@ configuration and controls.
 **Two devices with the same name.** Two TPG 256 A, or yours and a colleague's, are two
 groups in **Sources**, each with its own **⚙**. As long as their names are the same,
 ferroDAC adds what tells them apart: the asset tag from the device's journal if both
-have one, else the computer they are connected to, the port, the instrument's serial
-number, or a number (*#1*, *#2*). The header then says *TPG 256 A · COM6*, and charts,
+have one, else the computer they are connected to, the instrument's own serial number
+if ferroDAC can read it (LSA3.1, LSC, Keithley 6221, Edwards), the port, or a number
+(*#1*, *#2*). The header then says *TPG 256 A · COM6*, and charts,
 readouts, the Timeline and exports say *Pirani · TPG 256 A (COM6)*. Hover the header
 for the driver, port and ids. To use your own words, rename one of the devices
 (**⚙** on its header ▸ *Name* ▸ **Rename**). A device you switch off, unplug or hide

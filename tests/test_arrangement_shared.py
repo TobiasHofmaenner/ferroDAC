@@ -935,6 +935,9 @@ def _tab_click(qapp, w):
     pos = bar.tabRect(1 - bar.currentIndex()).center()
     QTest.mouseClick(bar, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, pos)
     _pump(qapp, timeout=0.3)
+    # the click counts only once the arranger has polled the mouse as up, and a pause of
+    # the process (a garbage collection on a CI runner) can use up all of the time above
+    assert _pump(qapp, lambda: not w._arranger.busy, timeout=5.0)
     return bar.tabText(bar.currentIndex())
 
 

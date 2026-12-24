@@ -29,7 +29,7 @@ class _Thermometer(BaseDevice):
         return math.nan, STATUS_FAILED                  # stored: only what a test feeds
 
     def _on_option(self, key, value):
-        self.set_uncertainty("t1", Abs(float(value)))
+        self.set_uncertainty("t1", Abs(float(value)) if value else None)
 
 
 class _Bench:
@@ -58,7 +58,7 @@ class _Bench:
         done = []
         self.mgr.provenance_changed.connect(lambda: done.append(1))
         self.mgr.set_option(self.dev.instance_id, "bound", bound)
-        self.until(lambda: done and self._declared() == float(bound))
+        self.until(lambda: done and self._declared() == (float(bound) if bound else None))
 
     def reading_flushed(self):
         """The device delivers a reading and the writer stores it, model included."""
@@ -94,6 +94,26 @@ def test_a_changed_accuracy_reaches_the_band_whenever_the_store_logs_it(bench, s
     for _ in range(silent_ticks):
         bench.tick()
         assert bench.drawn() == 0.5
+    bench.reading_flushed()
+    bench.tick()
+    assert bench.drawn() == 3.0
+
+
+def test_an_accuracy_taken_back_ends_in_the_band_and_the_export(bench):
+    """The change-log held only accuracies that exist, so the end of one was never
+    written: charts and exports went on applying it to everything recorded later."""
+    from ferrodac.core.sourceid import uncertainty_at
+    store = bench.w.store_writer.store
+    bench.set_bound("0.5")
+    bench.reading_flushed()
+    before = bench.t
+    bench.set_bound("")
+    bench.reading_flushed()
+    bench.tick()
+    assert math.isnan(bench.drawn())
+    assert uncertainty_at(store, bench.key, bench.t) is None
+    assert uncertainty_at(store, bench.key, before) == Abs(0.5)     # what was recorded keeps it
+    bench.set_bound("3.0")
     bench.reading_flushed()
     bench.tick()
     assert bench.drawn() == 3.0

@@ -46,10 +46,9 @@ pp. 10–11, at 23 ± 5 °C ambient) are taken as bounds:
 They are for the **meter only**; the error of the probe comes on top.
 
 A change of the sensor type counts from the moment it is made, give or take two seconds; what
-was recorded before keeps the accuracy it was recorded with. **Known gap: going back to *Not set*.** The device
-then has no accuracy, but charts and exports go on using that of the type chosen before,
-because the store's change-log records a new accuracy and not yet the end of one. Set the
-type the meter is really set to instead.
+was recorded before keeps the accuracy it was recorded with. Going back to *Not set* ends it
+the same way. The one exception is the **first type ever chosen for a meter**: it also counts
+for what that meter recorded before, while it was *Not set*.
 
 ## The link
 

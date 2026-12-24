@@ -436,9 +436,16 @@ distinguish`), in this order:
 |---|---|---|
 | 1 | asset tag from the device's journal | not when two known devices share one journal entry: it is keyed by the raw hardware id, which two instruments behind one adapter have in common, and nothing says whose tag it is |
 | 2 | bench, by its host name | when they are on different benches (the hub's agent id; a device in the local store was on this one) |
-| 3 | port (`COM6`, `/dev/ttyUSB0`) | a viewer and the store know it only where the driver builds the instance id from it |
-| 4 | the instrument's own serial | only drivers with `BaseDevice.instrument_serial`: LSA3.1, LSC, Keithley 6221, Edwards. Any other hardware id is the USB adapter's serial, printed nowhere a user looks |
+| 3 | the instrument's own serial | only drivers with `BaseDevice.instrument_serial`: LSA3.1, LSC, Keithley 6221, Edwards. Any other hardware id is the USB adapter's serial, printed nowhere a user looks |
+| 4 | port (`COM6`, `/dev/ttyUSB0`) | a viewer and the store know it only where the driver builds the instance id from it |
 | 5 | `#1`, `#2` | in the order they were onboarded here (the registry), others after them by id |
+
+The serial was behind the port until 2026-12-24. It comes first because it stands on the
+instrument and stays when it is plugged in elsewhere, and because the instance id of an
+LSA3.1, LSC or Keithley 6221 holds its serial, so a viewer never learns its port: one
+pair of LSA3.1 read `COM5` / `COM6` on its own bench and `24-280` / `24-281` on every
+other, and on its own after a restart with one unplugged. The card in the Devices window
+adds the port of a device that is told apart by something else.
 
 A field counts when every device of the set has it and it splits the set. What it
 leaves together is split the same way, from the first field on: `durga, COM6` / `durga,
@@ -467,9 +474,10 @@ out is renamed by the next sync (`_shown_labels`).
 app closes.** What its bench says about it is not kept. The hub retires a bench's devices when it disconnects,
 and the local copy of their data has no device name. So with a namesake on another
 bench, this bench's own label and CSV column are `… (durga)` once that bench was seen,
-and plain after a restart while it is off. In the same way a pair of LSA3.1, LSC or
-Keithley 6221 reads `COM5` / `COM8` while both were seen, and by serial after a restart
-with one unplugged (its record has no port). Keeping a name fixed would need a stored
+and plain after a restart while it is off. In the same way a group in which only some
+have a serial goes by port while all were seen, and by serial and number after a restart
+with one of the LSA3.1, LSC or Keithley 6221 in it unplugged (its record has no port).
+Keeping a name fixed would need a stored
 field, which was ruled out: a script that reads columns by name needs renamed devices,
 or the manifest's keys.
 
@@ -5225,6 +5233,10 @@ procedure sinks fed by processor outputs.
   moment it is declared, so a chart re-reads its cached models when the log has grown
   (`StoreWriter.device_log_writes`), not when the device announces the change: read at
   that moment, the log still gave the old model, and the band kept it (2026-12-23).
+  An accuracy a source no longer declares is logged as `None`, "none from here on"
+  (2026-12-24). Only a driver that takes one back writes it: the SDL200, when its sensor
+  type goes back to *Not set*. Readers since 1.4.0 take it that way; without the entry
+  the last model went on applying to everything recorded later.
 - **Two compute modes stand** (§19.3): analytic scalar-σ live (cheap, independent-inputs)
   + exact `ufloat`/`unumpy` recompute on-demand over the window (correlation-correct;
   stateful chains fall back with a notice). Random/systematic split travels from source.

@@ -54,7 +54,7 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
-from ..core.devicenames import natural_key
+from ..core.devicenames import local_facts, natural_key
 from ..core.manager import DeviceManager
 from ..core.device import DeviceDescriptor, RateMode, SinkKind, is_simulated
 from ..core.reading import status_text
@@ -296,6 +296,9 @@ class DeviceCard(QFrame):
             bits.append(f"fw {desc.firmware}")
         if desc.hardware_id:
             bits.append(desc.hardware_id)
+        port = local_facts(desc, bench="").port if qual else ""
+        if port and port not in qual:       # told apart by something else, a serial say:
+            bits.append(port)               # which cable it is on is still asked here
         if desc.last_error:
             bits.append(f"⚠ {desc.last_error}")
         n = len(desc.sources)
