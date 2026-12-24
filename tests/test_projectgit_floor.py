@@ -719,10 +719,16 @@ def test_going_back_gives_the_project_as_it_was(tmp_path, git_isolated):
     shutil.copytree(note["copies"], new, dirs_exist_ok=True)
     assert _tree(new) == {k: v for k, v in before.items() if k != "media/run.mp4"}
 
-    # the folder is there: its files as they were, the clip untouched
+    # the folder is there: its files as they were, the clip untouched, and what nobody
+    # had committed yet in the history
+    _write(a, "docs/notes.md", "# Since then\n")
+    _write(a, "docs/idea.md", "since then\n")
+    assert _git(a, "tag", "-l", "ferrodac-pre-1.5.0-*") == note["tag"]
+    _git(a, "add", "-A")
+    _git(a, "commit", "-m", "Before going back")
     _git(a, "restore", f"--source={note['tag']}", "--staged", "--worktree", ":/")
     shutil.copytree(note["copies"], a, dirs_exist_ok=True)
-    assert _tree(a) == before
+    assert _tree(a) == before and _git(a, "show", "HEAD:docs/idea.md") == "since then"
     res = ra.sync(backup_dir=str(bk))
     assert res.ok and res.pushed and not res.backup and _tree(a) == before, res
     assert ro.sync().ok                                    # … and so it is for everybody

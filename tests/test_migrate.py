@@ -89,7 +89,7 @@ def make_lab(root):
     _git(merge, "commit", "-q", "-am", "ours")
     assert _git(merge, "merge", "other", check=False).returncode
     _project(hub / "fresh", "Furnace", commit=False)
-    _write(hub / "broken", {"project.json": "[1, 2]"})
+    _write(hub / "broken", {"project.json": '{"id": "broken", "na'})
     _project(hub / "ferrodac-lab", "Lab")
     _project(hub / "removed", "Old test bench")
     (hub / "removed.hidden").write_text("{}")
@@ -135,7 +135,7 @@ def test_the_report_on_a_data_folder_with_every_kind_of_project(lab, run):
     assert "on this PC only" in said and "Backup none needed: nobody else" in said
     said = _about(text, "Thesis plots")                  # nobody syncs it but its owner
     assert "on this PC, and connected to a shared repository" in said
-    assert "docs/notes.md. They are entered there before the first Pull (Project ▸ " \
+    assert "docs/notes.md. It is entered there before the first Pull (Project ▸ " \
         "History…)." in said and "Backup will be made before the first Pull" in said
     said = _about(text, "Bake-out cell 3")
     assert "Kind shared on the hub." in said
@@ -160,7 +160,7 @@ def test_the_report_on_a_data_folder_with_every_kind_of_project(lab, run):
     assert "! A merge was begun in this folder and never finished." in \
         _about(text, "Sputter chamber")
     said = _about(text, "Furnace")
-    assert "none yet. Before the first sync all its files go into one." in said
+    assert "none yet. It begins before the first sync, with all the files." in said
     assert "Backup will be made" in said
     said = _about(text, "broken")
     assert "! ferroDAC cannot open it: its project.json cannot be read" in said

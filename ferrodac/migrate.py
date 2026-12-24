@@ -288,8 +288,9 @@ def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
         return
     if not f.pid:
         f.todo.append((f"ferroDAC cannot open it: its project.json {broken}.",
-                       ("If the project is still on the hub, connect ferroDAC to it: the hub "
-                        "sends the file again. If not: " if hub else "") + _GOOD_COPY + "."))
+                       "Connect ferroDAC to the hub. If the project is still there, the hub "
+                       "sends the file again; if not, somebody who knows git can take a good "
+                       "copy from the project's history." if hub else f"{_GOOD_COPY}."))
         _shared_files(f)
         return
     if is_reserved_project_id(f.pid):
@@ -333,7 +334,7 @@ def _history(f: Found, repo: _Looker, size: int, first: str) -> int:
     """What git has to say; returns the bytes the backup will take, about."""
     if not repo.is_repo():
         if first:
-            f.say("History", f"none yet. Before {first} all its files go into one.")
+            f.say("History", f"none yet. It begins before {first}, with all the files.")
         return size
     stopped = repo.in_conflict()
     if stopped:
@@ -347,8 +348,8 @@ def _history(f: Found, repo: _Looker, size: int, first: str) -> int:
         more = f" and {len(changed) - NAMES} more" if len(changed) > NAMES else ""
         f.say("Changes", f"{_count(len(changed), 'file')} changed since the last entry in "
               f"the project's history: {names}{more}."
-              + (f" They are entered there before {first}." if first and not stopped
-                 else ""))
+              + (f" {'It is' if len(changed) == 1 else 'They are'} entered there before "
+                 f"{first}." if first and not stopped else ""))
     size = repo._bundle_estimate()
     for p in changed:
         try:
@@ -458,8 +459,8 @@ def report(data: str, git: "str | None" = None) -> tuple:
                  "project, ferroDAC puts both changes together; until now it kept one of "
                  "the two. Before it does so in a project for the first time, it makes a "
                  f"backup of that project by itself, in the folder {BACKUP_DIR} of the data "
-                 "folder. You do not have to do anything for that. Measured data is not "
-                 "touched by any of this.")
+                 "folder, so that there is a way back. You do not have to do anything for "
+                 "that. Measured data is not touched by any of this.")
     head = f"Projects ({len(found)})"
     out += ["", "", head, "-" * len(head)]
     for f in found:

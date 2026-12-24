@@ -850,9 +850,10 @@ def test_1_4_6_opens_a_clone_again_that_this_version_backed_up(world, fleet_cach
     assert old_again(st["session"])
     _sync(a)                                            # the files, for everybody
     assert old_again(_file(a, "Main")) and old_again(world.remote_layout("Main"))
-    # the hub keeps the layouts a second time, in the project's record. This bench does
-    # not take that one again, but one that is new to the project would: until the next
-    # change here publishes the record, which is why the instructions ask for one.
+    # The hub keeps the layouts a second time, in the project's record. This bench does
+    # not take that one again, but one that is new to the project would, and publish it
+    # over the files: until the next change here, which is why the instructions ask for
+    # one at once.
     a, st = _restart(world, a)
     assert old_again(st["session"]) and old_again(_file(a, "Main"))
     assert not old_again(world.record_layout("Main"))
