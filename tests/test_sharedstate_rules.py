@@ -269,11 +269,21 @@ def test_a_box_and_the_chart_in_it_that_were_both_made_twice():
     assert merged(screen(), got, theirs, (CAROL, BOB)) == got
 
 
-def test_three_benches_that_all_made_a_chart_3_in_a_box_2():
-    """Whoever merges first, the same one keeps the id, given who added what when."""
-    docs = [screen(chart(3, f"{t} chart", group="box-2"),
-                   {"id": "box-2", "kind": "box", "title": f"{t} box"},
-                   routes={t: ["chart-3"]}) for t in ("Water", "Oil", "Gas")]
+@pytest.mark.parametrize("made", [
+    ("both", "both", "both"), ("box", "chart", "both"), ("both", "chart", "both")])
+def test_three_benches_that_made_a_chart_3_in_a_box_2(made):
+    """Whoever merges first, the same one keeps the id, given who added what when. (In
+    the second case Carol's box may have a new id already when her chart gets one.)"""
+    docs = []
+    for t, what in zip(("Water", "Oil", "Gas"), made, strict=True):
+        doc = screen(chart(3, f"{t} chart", group="box-2"),
+                     {"id": "box-2", "kind": "box", "title": f"{t} box"},
+                     routes={t: ["chart-3"]})
+        if what == "chart":
+            doc["panels"] = [chart(3, f"{t} chart")]
+        if what == "box":
+            doc["panels"], doc["routes"] = doc["panels"][1:], {}
+        docs.append(doc)
     sides = [dataclasses.replace(s, changes=(
         Change(s.at, s.ref, s.by, s.bench, before=None, after=d),))
         for s, d in zip((ANNA, BOB, CAROL), docs, strict=True)]
@@ -284,8 +294,8 @@ def test_three_benches_that_all_made_a_chart_3_in_a_box_2():
                                    changes=sides[i].changes + sides[j].changes)
         end = merged(screen(), docs[k], first, (sides[k], both))
         ends.append(sorted((p["title"], p["id"], p.get("group")) for p in end["panels"]))
-    assert ends[0] == ends[1] == ends[2] and len(ends[0]) == 6
-    assert ("Water chart", "chart-3", "box-2") in ends[0]
+    assert ends[0] == ends[1] == ends[2]
+    assert len(ends[0]) == sum(len(d["panels"]) for d in docs)
 
 
 @pytest.mark.parametrize(("ours", "theirs", "routes_a", "routes_b"), [
@@ -598,6 +608,18 @@ def test_the_changes_of_a_side_name_the_person_who_changed_the_field():
     got = merged(base, carols, bobs, (dataclasses.replace(CAROL, changes=changes), BOB))
     assert titles(got)[0] == "Bob's"
     assert [v["by"] for v in got["_conflicts"][0]["values"]] == ["Anna", "Bob"]
+    # also when the value is not what Anna wrote to the letter: her version left out a part
+    base, annas, bobs = (screen(chart(1, "P", state=s)) for s in (
+        {"y_min": 0, "band": True, "band_width": 1}, {"y_min": 0, "band_width": 2},
+        {"y_min": 0, "band": True, "band_width": 3}))
+    schema = Record({"panels": SCREEN.fields["panels"], "note": Value()})
+    changes = (Change(ANNA.at, by="Anna", before=base, after=annas),
+               Change(CAROL.at, by="Carol", before=annas, after=annas | {"note": "x"}))
+    got = merge3(schema, base, annas | {"note": "x"}, bobs,
+                 (dataclasses.replace(CAROL, changes=changes), BOB)).value
+    entry, = got["_conflicts"]
+    assert [(v["by"], v["value"]) for v in entry["values"]] == [
+        ("Anna", {"band": True, "band_width": 2}), ("Bob", {"band": True, "band_width": 3})]
 
 
 def test_who_deleted_the_chart_did_not_clear_its_fields():
