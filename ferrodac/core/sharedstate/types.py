@@ -96,11 +96,16 @@ class Value(Node):
 class Silent(Node):
     """``rule(base, older, newer)`` gives the value; each of them may be MISSING, and
     the older side is the one whose newest change is older. ``why`` is required, as
-    this is the only type that drops a change without a word."""
+    this is the only type that drops a change without a word.
+
+    ``goes_with``: other fields of the same object this one only makes sense with (the
+    position of a slider, counted in steps of its range). If only one side has what
+    those fields end up as, its value is taken, whatever the rule says."""
     rule: Callable[[Any, Any, Any], Any]
     _: KW_ONLY
     why: str
     order: tuple = ()
+    goes_with: tuple = ()
 
 
 @dataclass(frozen=True, eq=False)
@@ -122,11 +127,19 @@ class Record(Node):
         for name, keys in self.together.items():
             if not all(isinstance(self.fields.get(k), Value) for k in keys):
                 raise TypeError(f"together {name!r}: every key of it must be a Value")
+        for name, keys in self.tied.items():
+            if not all(k in self.fields and k not in self.tied for k in keys):
+                raise TypeError(f"goes_with of {name!r}: not a field, or tied itself")
 
     @cached_property
     def defaults(self) -> dict:
         return {k: f.default for k, f in self.fields.items()
                 if isinstance(f, Value) and f.default is not MISSING}
+
+    @cached_property
+    def tied(self) -> dict:
+        return {k: f.goes_with for k, f in self.fields.items()
+                if isinstance(f, Silent) and f.goes_with}
 
     def node_of(self, key: str) -> Node:
         return self.fields.get(key) or self.fields.get(REST) or WHOLE
@@ -148,11 +161,20 @@ class Map(Node):
     member can stand in one entry only, as an input that takes one source. Which entry
     that is, is one value: two sides that connect different sources to it conflict,
     where taking both would only make the app drop one. An entry without members is
-    then left out."""
+    then left out.
+
+    ``sticky``: its writers also leave entries out that nobody deleted. An entry then
+    only goes with the item its key names (``follow``).
+
+    ``name(key, documents)`` is what a person calls an entry, or a ``single`` member:
+    for a map whose keys are ids. ``documents`` are those of the merge that are there,
+    the base first, to look up what else the file says about the key."""
     item: Node
     _: KW_ONLY
     ordered: bool = False
     single: "Callable[[str], bool] | None" = None
+    sticky: bool = False
+    name: "Callable[[str, tuple], str] | None" = None
 
     def __post_init__(self) -> None:
         if self.single and not isinstance(self.item, Set):
@@ -165,18 +187,30 @@ class Keyed(Node):
     conflicts: one side's new order is taken (both: the newer side's), and an added
     item follows the one it followed on its own side. ``name(item)`` is what a person
     calls an item (``titled``). ``ids`` says when an id added on both sides means two
-    different items (ids.py); without it the same id is the same item."""
+    different items (ids.py); without it the same id is the same item.
+
+    ``deletion_stands``: where one side deleted an item and the other edited it, the
+    item is gone while the question is open, and the mark holds it. For items that do
+    something by being there.
+
+    ``empty_is_all``: an empty list means "all", not "none". So to empty it is a choice
+    against every list, and two lists never merge to an empty one: both are a conflict
+    about the list as a whole."""
     key: str
     item: Node
     _: KW_ONLY
     name: "Callable[[dict], str] | None" = None
     ids: Any = None
+    deletion_stands: bool = False
+    empty_is_all: bool = False
 
 
 @dataclass(frozen=True, eq=False)
 class ByKind(Node):
-    """``kinds[value[key]]`` is the node; ``other`` for a kind that is not listed."""
-    key: str
+    """``kinds[value[key]]`` is the node; ``other`` for a kind that is not listed. Two
+    objects of different kinds are not merged field by field: each is one value.
+    ``key`` may be several keys: then every combination is a kind of its own."""
+    key: "str | tuple"
     kinds: Mapping[str, Node]
     other: Node
 
@@ -217,7 +251,9 @@ def pick(node: Node, *values: Any) -> Node:
     if isinstance(node, ByKind):
         if not all(isinstance(v, dict) for v in values):
             return WHOLE
-        kinds = {loose(v.get(node.key)): v.get(node.key) for v in values}
+        kinds = {loose(kind): kind for v in values for kind in (
+            [v.get(k) for k in node.key] if isinstance(node.key, tuple)
+            else v.get(node.key),)}
         if len(kinds) != 1:
             return WHOLE if kinds else node.other
         kind = next(iter(kinds.values()))

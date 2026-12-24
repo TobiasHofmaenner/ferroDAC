@@ -31,6 +31,7 @@ from .ids import (
     Names,
     follow,
     follow_item,
+    gone_items,
     kept_items,
     mentions,
     new_id,
@@ -178,10 +179,11 @@ def open_conflicts(schema: Node, doc: Any) -> list:
 
 # --- before the walk -------------------------------------------------------------------
 
-def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names) -> Any:
+def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names, gone: Names) -> Any:
     """``value`` with everything its side did not say as the base has it: what it could
     not know (types.py, "Two things can go missing"), and what it only took away
-    because it referred to an item it deleted and that is ``kept`` (ids.py)."""
+    because it referred to an item it deleted and that is ``kept`` (ids.py). ``gone``:
+    all it deleted, for the entries of a ``sticky`` map."""
     node = pick(node, value)
     if base is MISSING or not fits(node, base) or _equal(value, base):
         return value
@@ -190,23 +192,29 @@ def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names) -> Any:
         for k, v in base.items():
             child = node.node_of(k)
             if k in value:
-                out[k] = _filled(child, v, value[k], side, kept)
+                out[k] = _filled(child, v, value[k], side, kept, gone)
             elif not (k in node.fields and (child.optional or isinstance(child, Silent))
                       and side.knows(child.since) and (child.in_record or not side.record)
                       ) or mentions(child, v, kept):
+                if isinstance(child, Map) and child.sticky:
+                    v = _filled(child, v, {}, side, kept, gone)
+                    if not v:
+                        continue
                 out[k] = v
         return out
     if isinstance(node, Map):
-        out = {k: _filled(node.item, base.get(k, MISSING), v, side, kept)
+        out = {k: _filled(node.item, base.get(k, MISSING), v, side, kept, gone)
                for k, v in value.items()}
-        for k, v in base.items() if kept else ():
-            if k not in value:
+        for k, v in base.items() if kept or node.sticky else ():
+            if k not in value and node.sticky and not mentions(node, k, gone):
+                out[k] = v
+            elif k not in value:
                 left = v if mentions(node, k, kept) else _mentioning(node.item, v, kept)
                 out.update({k: left} if left else {})
         return {k: out[k] for k in _braid(base, base, value, out)}  # where they stood
     if isinstance(node, Keyed):
         old = rows(node, base)
-        return [_filled(node.item, old.get(k, MISSING), v, side, kept)
+        return [_filled(node.item, old.get(k, MISSING), v, side, kept, gone)
                 for k, v in rows(node, value).items()]
     if isinstance(node, Set) and kept:
         have = {loose(v) for v in value}
@@ -344,7 +352,14 @@ class _Place:
             return above if inner and not isinstance(child, Value) else \
                 [*above, child.label or _name(key)]
         item = next((v for v in self.values if isinstance(v, dict)), None)
-        name = node.name(item) if isinstance(node, Keyed) and node.name and item else ""
+        name = ""
+        if isinstance(node, Map) and node.name:
+            root = self
+            while root.up is not None:
+                root = root.up
+            name = node.name(_name(key), tuple(v for v in root.values if isinstance(v, dict)))
+        elif isinstance(node, Keyed) and node.name and item:
+            name = node.name(item)
         word = node.item.label if _is_single(node, key) else node.label
         return [*above, name or f'{word or "entry"} "{_name(key)}"']
 
@@ -360,7 +375,7 @@ class _Merge:
         self.marks: dict[str, Mark] = {}
         # About the marks the documents brought along, and only then:
         self.near: set[str] = set()     # the places they are on or below
-        self.asked: dict[str, set] = {}     # the fields they are on or in, by container
+        self.asked: dict[str, set] = {}     # the parts they are on or in, by container
         self.leaves: set[str] = set()       # the places near them: single values ...
         self.places: set[str] = set()       # ... and containers
 
@@ -382,12 +397,14 @@ class _Merge:
             self.near.update(conflicts.above(path))
             for container, name in conflicts.fields(path):
                 self.asked.setdefault(container, set()).add(name)
+            container, row = conflicts.last_entry(path)
+            self.asked.setdefault(container, set()).add(row)
         for i in (0, 1):
             if docs[i + 1] is not MISSING:
                 docs[i + 1] = _filled(self.schema, docs[0], docs[i + 1], self.sides[i],
-                                      self.kept[i])
+                                      self.kept[i], gone_items(self.schema, docs[0], docs[i + 1]))
         b, o, n = map(_Cell, docs, marks)
-        value = self.merge(self.schema, b, o, n, _Place(), entry=True)
+        value = self.merge(self.schema, b, o, n, _Place(values=tuple(docs)), entry=True)
         if value is MISSING:
             return Merged(None)
         self.carry_unknown(*marks)
@@ -422,9 +439,18 @@ class _Merge:
             marks = []
         if any(m.whole for m in marks):     # while two whole values of it stand against
             return self.leaf(b, o, n, at, entry)            # each other, it is one value
+        if entry and at.up is not None and isinstance(at.node, Keyed) and \
+                at.node.deletion_stands and MISSING in (o.value, n.value):
+            left = n if o.value is MISSING else o
+            return self.leaf(b, o, n, at, entry) if edited(node, b.value, left.value) else MISSING
         if entry or marks or MISSING in (o.value, n.value) and _goes_whole(node, b.value):
             return self.entry(node, b, o, n, at)
-        return self.container(node, b, o, n, at)
+        value = self.container(node, b, o, n, at)
+        if isinstance(node, Keyed) and node.empty_is_all and b.value and not (
+                o.value and n.value and value) and edited(node, b.value, o.value) \
+                and edited(node, b.value, n.value) and (o.value or n.value):
+            return self.leaf(b, o, n, at, entry)
+        return value
 
     def marks_on(self, at: _Place, *cells: _Cell) -> "list[Mark]":
         """The marks the three documents have on this very place."""
@@ -462,7 +488,8 @@ class _Merge:
         if len(claims) < 2:
             return got
         if got is BOTH or any(s.changed or base_mark and not s.mark for s in stands):
-            got = conflicts.in_force(claims, entry).value
+            got = conflicts.in_force(claims, entry, isinstance(at.node, Keyed)
+                                     and at.node.deletion_stands).value
         self.conflict(at, claims, got, b.value, stands)
         return got
 
@@ -521,7 +548,14 @@ class _Merge:
             if v is not MISSING:
                 out[key] = v
         value = _whole(node, out, pb, po, pn)
-        if isinstance(node, Record):    # a default that no side wrote is not written
+        if isinstance(node, Record):
+            for k, beside in node.tied.items():
+                sides = [c.value for c in (o, n) if isinstance(c.value, dict) and k in c.value
+                         and all(equal(_field(node, c.value, f), _field(node, value, f))
+                                 for f in beside)]
+                if k in value and len(sides) == 1:
+                    value[k] = sides[0][k]
+            # a default that no side wrote is not written
             for k, default in node.defaults.items():
                 if k in value and equal(value[k], default) and not any(
                         equal(_part(c.value, k), default) for c in (o, n)):
@@ -534,12 +568,16 @@ class _Merge:
         return value
 
     def asked_in(self, node: Node, at: _Place) -> dict:
-        """The fields of this object that carry a mark: a field may be cleared on both
-        sides, and still be asked about."""
-        if not self.near or not isinstance(node, Record):
+        """The parts of this object or list that carry a mark: one may be cleared, or
+        deleted, on both sides, and still be asked about."""
+        if not self.near or not (isinstance(node, Record)
+                                 or isinstance(node, Keyed) and node.deletion_stands):
             return {}
+        asked = self.asked.get(at.path, ())
+        if isinstance(node, Keyed):
+            return {row: None for row in sorted(a for a in asked if isinstance(a, tuple))}
         groups = {_name(keys): keys for keys in node.together.values()}
-        return {groups.get(name, name): None for name in self.asked.get(at.path, ())}
+        return {groups.get(name, name): None for name in asked if isinstance(name, str)}
 
     def claim(self, i: int, value: Any, at: _Place) -> Claim:
         """A side's value, and who put it there. That is not always whoever changed this
@@ -622,6 +660,11 @@ def _parts(node: Node, value: Any) -> dict:
             if group:
                 value[keys] = group
     return value
+
+
+def _field(node: Record, value: dict, key: str) -> Any:
+    """A field of an object, its default where it is not there."""
+    return value.get(key, node.defaults.get(key, MISSING))
 
 
 def _is_single(node: Any, key: Any) -> bool:

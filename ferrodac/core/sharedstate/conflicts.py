@@ -16,8 +16,10 @@ A marked file carries, under the reserved key ``_conflicts``, one entry per fiel
 the values. A field nobody has (cleared, or not there in the base) has no ``value`` /
 ``base`` / ``in_force`` key; its alternative says ``"deleted": true``. For an item one
 side deleted and the other edited, the other alternative says ``"kept": true``: the
-item is in the file, and in ``in_force``. The entry says nothing about the bench that
-merged, so every bench writes the same one.
+item is in the file, and in ``in_force``. (Not in a list with ``deletion_stands``,
+types.py: there the item is out of the file, and the alternative holds it as its
+``value``.) The entry says nothing about the bench that merged, so every bench writes
+the same one.
 
 A mark is **open** as long as the field still holds ``in_force``. Whoever edits the
 field has decided, also with a version that knows nothing of marks and carries the
@@ -139,9 +141,13 @@ def weigh(base: "Claim | None", base_mark: "Mark | None", older: Stand,
     return claims
 
 
-def in_force(claims: Mapping[str, Claim], entry: bool) -> Claim:
+def in_force(claims: Mapping[str, Claim], entry: bool, deletion_stands: bool = False) -> Claim:
     """The newest claim. For an ``entry`` (an item of a list or map) a deletion never
-    is: what somebody edited stays until it is decided."""
+    is: what somebody edited stays until it is decided. With ``deletion_stands``
+    (types.py) it always is."""
+    gone = [c for c in claims.values() if c.value is MISSING]
+    if gone and deletion_stands:
+        return gone[0]
     alive = [c for c in claims.values() if c.value is not MISSING] if entry else []
     return max(alive or claims.values(), key=lambda c: c.rank)
 
@@ -249,6 +255,17 @@ def split(path: str) -> list:
 def fields(path: str) -> list:
     """Every field a path goes through: ``(the path of the object it is in, name)``."""
     return [(path[:m.start()], _plain(m[1])) for m in _STEP.finditer(path) if m[1]]
+
+
+def last_entry(path: str) -> tuple:
+    """``(the path of the list it is in, (id, nth))`` of the path of an item. The path
+    of a field gives an id nobody has."""
+    found = list(_STEP.finditer(path))
+    if found and not found[-1][1]:
+        _, key, nth = split(found[-1][0])[0]
+        if isinstance(key, str):
+            return path[:found[-1].start()], (key, nth)
+    return "", ("", 0)
 
 
 def above(path: str) -> list:

@@ -32,9 +32,11 @@ BYTES = "bytes"                 # anything else
 class Kind:
     """A row of the table. For a typed file also its ``schema`` and how the app writes
     it: ``indent``, ``sort_keys`` (every object sorted: the schema's order is not used)
-    and ``final_newline``. ``label``: what a person calls such a file ("Layout").
-    ``empty``: for a file the app deletes with the last thing in it, what no file means
-    (``{"names": {}}``). Then nobody is asked whether such a file is to be deleted."""
+    and ``final_newline``. ``label``: what a person calls such a file ("Channel names");
+    ``{}`` in it is the file's name (``Layout "{}"``).
+    ``empty``: for a file that reads the same when it is not there, what no file means
+    (``{"names": {}}``). Then nobody is asked whether such a file is to be deleted, and
+    a merge that leaves nothing in it deletes it."""
     name: str
     schema: "Node | None" = None
     label: str = ""
@@ -133,7 +135,7 @@ def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
         return _as_written(kind, t if idle[0] else o)
     docs = [kind.empty if v.data is None else v.doc or {} for v in (b, o, t)]
     got = merge3(kind.schema, docs[0], docs[1], docs[2], sides,
-                 title=f'{kind.label or "File"} "{_stem(relpath)}"')
+                 title=(kind.label or 'File "{}"').replace("{}", _stem(relpath)))
     if got.value is None or kind.empty is not None and same(got.value, kind.empty):
         return FileMerge(kind, True)
     windows = all(text.crlf(v.data) for v in (o, t) if v.data is not None)

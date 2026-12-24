@@ -28,8 +28,17 @@ from sharedstate_screen import (
 
 from ferrodac.core.sharedstate import Change, Side, dump, merge3, open_conflicts
 from ferrodac.core.sharedstate.conflicts import entry_step, field_step, fields, split
-from ferrodac.core.sharedstate.ids import follow, is_unique, unique_id
-from ferrodac.core.sharedstate.types import Map, Record, Silent, Value, newer_wins
+from ferrodac.core.sharedstate.ids import Counted, follow, is_unique, ref, unique_id
+from ferrodac.core.sharedstate.types import (
+    ByKind,
+    Keyed,
+    Map,
+    Record,
+    Set,
+    Silent,
+    Value,
+    newer_wins,
+)
 
 
 def by(side, version):
@@ -683,3 +692,149 @@ def test_an_unknown_time_is_older_than_any():
     got = merged(screen(note="a"), screen(note="b"), screen(note="c"), (Side(), BOB))
     assert got["note"] == "c" and json.dumps(got["_conflicts"])
     assert Side(1e30).stamp == ""
+
+
+# --- what only some files need (types.py says why) -----------------------------------------
+
+def both_ways(schema, base, ours, theirs, sides=(ANNA, BOB)):
+    got = merge3(schema, base, ours, theirs, sides)
+    assert got == merge3(schema, base, theirs, ours, sides[::-1])
+    return got.value
+
+
+SLIDER = Record({
+    "pos": Silent(newer_wins, why="where it was left", goes_with=("min", "max")),
+    "min": Value(), "max": Value(default=1), "note": Value(),
+}, together={"range": ("min", "max")})
+
+
+def test_a_position_is_taken_from_the_side_whose_range_is_taken():
+    base = {"pos": 5, "min": 0, "max": 10}
+    anna, bob = {"pos": 40, "min": 0, "max": 100}, {"pos": 7, "min": 0, "max": 10}
+    assert both_ways(SLIDER, base, anna, bob) == anna, "Bob moved it last, in the old range"
+    assert both_ways(SLIDER, base, anna, {**anna, "pos": 8})["pos"] == 8, "one range: the newer"
+    ask = both_ways(SLIDER, base, anna, {"pos": 1, "min": 0, "max": 2})
+    assert (ask["pos"], ask["max"]) == (1, 2) and ask["_conflicts"], "that of the range in force"
+    filled = both_ways(SLIDER, {"pos": 5, "min": 0}, {"pos": 4, "min": 0, "max": 1},
+                       {"pos": 6, "min": 0, "note": "x"})
+    assert filled["pos"] == 6, "a default that is filled in is no other range"
+
+
+def test_goes_with_needs_fields_that_stand_for_themselves():
+    with pytest.raises(TypeError):
+        Record({"pos": Silent(newer_wins, why="", goes_with=("range",))})
+    with pytest.raises(TypeError):
+        Record({"a": Silent(newer_wins, why="", goes_with=("b",)),
+                "b": Silent(newer_wins, why="", goes_with=("a",))})
+
+
+ORDERS = Record({
+    "panels": Keyed("id", Record({"id": Value(), "title": Value()}), ids=Counted("panel")),
+    "order": Map(Silent(newer_wins, why="the order of the curves"), sticky=True,
+                 follow=(ref("panel"),)),
+})
+
+
+def test_an_entry_of_a_sticky_map_goes_with_its_item_only():
+    a, b, c = ({"id": i, "title": i} for i in ("p-1", "p-2", "p-3"))
+    base = {"panels": [a, b], "order": {"p-1": ["x", "y"], "p-2": ["z", "x"], "gone": []}}
+    left = {"panels": [a, b, c], "order": {"p-2": ["z", "x"]}}      # does not know p-1's
+    edit = {"panels": [a, {**b, "title": "B"}], "order": base["order"]}
+    assert both_ways(ORDERS, base, left, edit)["order"] == base["order"]
+    assert both_ways(ORDERS, base, {"panels": [a, b, c]}, edit)["order"] == base["order"]
+    gone = {"panels": [a], "order": {"p-1": ["x", "y"], "gone": []}}
+    assert set(both_ways(ORDERS, base, gone, {**base, "panels": [a, b, c]})["order"]) \
+        == {"p-1", "gone"}, "p-2 was deleted, and its order with it"
+    kept = both_ways(ORDERS, base, gone, edit)
+    assert kept["order"]["p-2"] == ["z", "x"], "edited there, so it stays, order and all"
+    nothing = {"panels": [a], "order": {}}
+    assert "order" not in both_ways(ORDERS, {"panels": [a, b], "order": {"p-2": []}},
+                                    {"panels": [a]}, {"panels": [a, b], "order": {"p-2": []},
+                                                      "x": 1}), "not an empty one either"
+    assert both_ways(ORDERS, None, nothing, {"panels": [a, b], "order": {}})["order"] == {}
+
+
+JOBS = Record({
+    "jobs": Keyed("id", ByKind(("file", "template"), {}, other=Record({
+        "id": Value(), "file": Value("script"), "template": Value(), "name": Value("name"),
+        "bindings": Map(Value("input")), "seen": Silent(newer_wins, why="a time"),
+    })), name=lambda job: f"Job {job.get('name')}", deletion_stands=True)})
+
+
+def job(**more):
+    return {"id": "j1", "file": "a.py", "template": "a", "name": "ramp",
+            "bindings": {"P": "ch1"}, **more}
+
+
+def jobs(*those, **more):
+    return {"jobs": list(those), **more}
+
+
+def test_an_item_whose_deletion_stands_is_out_of_the_list_while_it_is_asked_about():
+    base, edit = jobs(job()), jobs(job(name="ramp 2"))
+    got = both_ways(JOBS, base, jobs(), edit)
+    assert got["jobs"] == [] and asked(got) == {"Job ramp": ["deleted", job(name="ramp 2")]}
+    assert "in_force" not in got["_conflicts"][0]
+    late = both_ways(JOBS, base, jobs(), edit, (BOB, ANNA))
+    assert late["jobs"] == [], "also when the deletion is the older one"
+    # what the app does by itself is still no edit
+    assert both_ways(JOBS, base, jobs(), jobs(job(seen=9))) == jobs()
+
+    more = both_ways(JOBS, got, {**got, "x": 1}, {**got, "y": 2}, (CAROL, CAROL))
+    assert more["jobs"] == [] and asked(more) == asked(got), "nobody has answered yet"
+    assert open_conflicts(JOBS, got) == got["_conflicts"]
+    back = jobs(job(name="ramp 2"), _conflicts=got["_conflicts"])
+    assert not open_conflicts(JOBS, back), "putting it back is the answer"
+    assert both_ways(JOBS, got, back, {**got, "y": 2})["jobs"] == back["jobs"]
+    assert not asked(both_ways(JOBS, got, jobs(), {**got, "y": 2})), "so is taking the mark out"
+
+
+def test_of_two_edits_that_met_a_deletion_both_are_held():
+    base = jobs(job())
+    got = both_ways(JOBS, base, jobs(), jobs(job(name="ramp 2")))
+    third = both_ways(JOBS, base, got, jobs(job(name="ramp 3")), (BOB, CAROL))
+    assert third["jobs"] == [] and asked(third) == {
+        "Job ramp": ["deleted", job(name="ramp 2"), job(name="ramp 3")]}
+
+
+def test_another_kind_by_two_keys_is_another_item():
+    base = jobs(job())
+    got = both_ways(JOBS, base, jobs(job(bindings={"P": "ch2"})),
+                    jobs(job(bindings={"P": "ch1", "Q": "ch3"})))
+    assert got == jobs(job(bindings={"P": "ch2", "Q": "ch3"}))
+    ask = both_ways(JOBS, base, jobs(job(bindings={"P": "ch2"})), jobs(job(file="b.py")))
+    assert asked(ask) == {"Job ramp": [job(bindings={"P": "ch2"}), job(file="b.py")]}
+    assert ask["jobs"] == [job(file="b.py")], "not the inputs of one script for the other"
+
+
+CHANNELS = Record({"list": Keyed("key", Record({"key": Value()}), label="Channels",
+                                 empty_is_all=True)})
+
+
+def channels(*keys):
+    return {"list": [{"key": k} for k in keys]}
+
+
+def test_an_empty_list_that_means_all_never_comes_from_two_lists():
+    base = channels("a", "b")
+    assert both_ways(CHANNELS, base, channels("a"), channels("a", "b", "c")) == channels("a", "c")
+    ask = both_ways(CHANNELS, base, channels("a"), channels("b"))
+    assert ask["list"] == channels("b")["list"], "not all channels"
+    assert asked(ask) == {"Channels": [channels("a")["list"], channels("b")["list"]]}
+    ask = both_ways(CHANNELS, base, channels(), channels("a", "b", "c"))
+    assert asked(ask) == {"Channels": [[], channels("a", "b", "c")["list"]]}, "all, or these"
+    assert both_ways(CHANNELS, base, channels(), {**base, "x": 1})["list"] == [], "all again"
+    assert not asked(both_ways(CHANNELS, channels(), channels("a"), channels("b"))), \
+        "two first choices are both taken"
+
+
+def test_a_map_can_say_what_its_keys_and_inputs_are_called():
+    def name(key, docs):
+        return f"Input {key} ({len(docs)} documents, {docs[-1]['unit']})"
+    schema = Record({"unit": Value(), "names": Map(Value(), name=name),
+                     "into": Map(Set(), single=lambda sink: True, name=name)})
+    base = {"unit": "Pa", "names": {"k": "a"}, "into": {"ch1": ["g"]}}
+    got = both_ways(schema, base, {"unit": "Pa", "names": {"k": "b"}, "into": {"ch2": ["g"]}},
+                    {"unit": "Pa", "names": {"k": "c"}, "into": {"ch3": ["g"]}})
+    assert asked(got) == {"Input g (3 documents, Pa)": ["ch2", "ch3"],
+                          "Input k (3 documents, Pa)": ["b", "c"]}

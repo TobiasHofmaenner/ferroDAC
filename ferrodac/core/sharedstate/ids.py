@@ -187,6 +187,16 @@ def kept_items(schema: Node, base: dict, older: dict, newer: dict,
     return out
 
 
+def gone_items(schema: Node, base: dict, side: dict) -> Names:
+    """What a side deleted, as names for ``mentions``."""
+    out: dict = {}
+    for path, node in counted_lists(schema):
+        there = _first_rows(node, _at(side, path))
+        out.setdefault(node.ids.space, {}).update(
+            {i: i + "\0" for i in _first_rows(node, _at(base, path)) if i not in there})
+    return out
+
+
 def mentions(node: Node, text: Any, names: Names) -> bool:
     """Whether a text (a value, a member, a key: whatever ``node.follow`` is applied
     to) refers to one of the named items."""

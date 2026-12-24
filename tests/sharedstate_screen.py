@@ -83,7 +83,7 @@ SCREEN = Record({
                    follow=(_PANEL,)),
     "modified": Silent(newer_wins, why="the time of the last save on that bench"),
 })
-KIND = Kind("typed", SCREEN, "Screen")
+KIND = Kind("typed", SCREEN, 'Screen "{}"')
 
 ANNA = Side(1_765_792_323, "ab12", "Anna", "Durga", "1.5.0")
 BOB = Side(1_765_792_480, "9f8e", "Bob", "Apparatnix", "1.5.0")
