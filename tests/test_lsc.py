@@ -554,6 +554,30 @@ def test_timeout_desyncs_and_next_send_resyncs(fake):
         assert fake._buf.startswith(b"=")                 # …only the fresh MEAS? reply remains
 
 
+def test_a_board_that_keeps_printing_does_not_hold_up_discovery(fake, monkeypatch):
+    """Every other line started the wait for the reply again: a USB board that prints ten
+    lines a second kept the probe, and so the discovery of all devices, for 2000 s."""
+    from faults import fake_clock
+    clock = fake_clock(monkeypatch, mod)
+    monkeypatch.setattr(mod.time, "sleep", clock.advance)
+
+    def printing(term=b"\n"):
+        clock.advance(0.1)
+        return b"loop: 23.5 C\r\n"
+    monkeypatch.setattr(fake, "read_until", printing)
+    began = clock()
+    assert mod.probe_port("/dev/ttyACM0") is None
+    assert clock() - began < 6
+
+
+def test_lines_before_the_reply_are_skipped(fake):
+    with LSC("/dev/ttyUSB0") as lsc:
+        lsc.describe()
+        for i in range(300):
+            fake.inject(f"#{i},1,2,3,4")
+        assert lsc.meas()["p_loadlock"] == pytest.approx(8.4e-07)
+
+
 def test_query_err_surface_raises_with_code(fake):
     """describe/meas/state/stream errors surface as LSCError with the parsed code."""
     with LSC("/dev/ttyUSB0") as lsc:

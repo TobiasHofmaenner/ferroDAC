@@ -373,14 +373,19 @@ class LSC:
         """Return the next ``=`` reply's payload. In READER mode the reader thread owns
         reads and has already dispatched any interleaved ``#``/``!`` — the reply waits on
         ``_reply_q``. In synchronous mode we read directly, surfacing interleaved
-        ``#``/``!`` through the callbacks until the ``=`` arrives."""
+        ``#``/``!`` through the callbacks until the ``=`` arrives. Either way it is one
+        wait for the whole reply: other lines must not start it again, since a probe also
+        asks boards that are no LSC, and one that prints a line now and then would keep
+        it, and with it the discovery of every device, busy for good."""
+        patience = max(self.timeout * 2, 0.3)
         if self._reader is not None:
             try:
-                return self._reply_q.get(timeout=max(self.timeout * 2, 0.3))
+                return self._reply_q.get(timeout=patience)
             except queue.Empty:
                 self._resync_needed = True     # a late reply may be in-transit → hard-resync next txn,
                 raise LSCError("no reply (timeout)")   # so it can't be misread as the next command's
-        for _ in range(10000):
+        deadline = time.monotonic() + patience
+        while True:
             raw = self._readline()
             if raw is None:
                 self._desynced = True          # a late reply may still be in flight → resync next send
@@ -395,8 +400,10 @@ class LSC:
             elif c == "?":
                 self._dispatch_prompt(raw)         # ?ASK/?DONE → on_ask/on_done (manual §8)
             # else: bare/unknown line — skip
+            if time.monotonic() >= deadline:
+                break
         self._desynced = True
-        raise LSCError("no reply (too many interleaved frames)")
+        raise LSCError("no reply (only other lines)")
 
     @staticmethod
     def _dispatch(cb, msg) -> None:
