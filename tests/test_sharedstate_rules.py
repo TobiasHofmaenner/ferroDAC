@@ -27,7 +27,7 @@ from sharedstate_screen import (
 )
 
 from ferrodac.core.sharedstate import Change, Side, dump, merge3, open_conflicts
-from ferrodac.core.sharedstate.ids import is_unique, unique_id
+from ferrodac.core.sharedstate.ids import follow, is_unique, unique_id
 from ferrodac.core.sharedstate.types import Map, Record, Value
 
 
@@ -89,6 +89,8 @@ def test_a_number_that_was_only_rewritten_is_not_an_edit():
     theirs = screen(chart(1, "P", state={"y_min": 0, "y_max": 20}))
     got = merged(base, ours, theirs)
     assert panel(got, "chart-1")["state"]["y_max"] == 20 and not asked(got)
+    got = merged(base, ours, screen(chart(1, "P", state={"y_min": 0, "y_max": 18}), note="x"))
+    assert json.dumps(panel(got, "chart-1")["state"]) == '{"y_min": 0.0, "y_max": 18.0}'
     assert asked(merged(screen(note=1), screen(note=True), screen(note=2))), \
         "but true is not 1"
 
@@ -244,11 +246,34 @@ def test_the_new_id_comes_from_the_content_alone():
     assert merged(base, got, theirs, (CAROL, BOB)) == got
 
 
+def test_a_box_and_the_chart_in_it_that_were_both_made_twice():
+    """Whether two boxes are one must not depend on the ids of the charts in them, which
+    a merge may have changed already."""
+    def both(t):
+        return screen(chart(3, f"{t} chart", group="box-2"),
+                      {"id": "box-2", "kind": "box", "title": f"{t} box"},
+                      routes={t: ["chart-3"]})
+    got = merged(screen(), both("Water"), both("Oil"))
+    assert sorted(titles(got)) == ["Oil box", "Oil chart", "Water box", "Water chart"]
+    box, inside = (next(p for p in got["panels"] if p["title"] == t)
+                   for t in ("Oil box", "Oil chart"))
+    assert inside["group"] == box["id"] != "box-2"
+    for side in ("Water", "Oil"):
+        assert merged(screen(), got, both(side), (CAROL, BOB)) == got
+    # one that both sides made alike is one, whatever happened to the chart in it
+    ours, theirs = both("Water"), both("Oil")
+    theirs["panels"][1]["title"] = "Water box"
+    got = merged(screen(), ours, theirs)
+    assert sorted(titles(got)) == ["Oil chart", "Water box", "Water chart"]
+    assert merged(screen(), got, theirs, (CAROL, BOB)) == got
+
+
 @pytest.mark.parametrize(("ours", "theirs", "routes_a", "routes_b"), [
     (chart(3, "Water"), chart(3, "Water"), {"a": ["chart-3"]}, {"a": ["chart-3"]}),
     (chart(3, "Water"), chart(3, "Oil"), {"a": ["chart-3"]}, {"a": ["chart-3"], "b": ["chart-3"]}),
     (chart(3, "Water"), chart(3, "Water"), {"a": ["chart-3"]}, {}),
-], ids=["equal", "a channel in common", "same title, one has no channel"])
+    ({"id": "chart-3", "kind": "chart"}, {"id": "chart-3", "kind": "chart"}, {}, {}),
+], ids=["equal", "a channel in common", "same title, one has no channel", "equal, no title"])
 def test_the_same_chart_made_twice_is_one(ours, theirs, routes_a, routes_b):
     got = two_charts(ours, theirs, routes_a, routes_b)
     assert [p["id"] for p in got["panels"]] == ["chart-1", "chart-3"]
@@ -398,12 +423,13 @@ def test_somebody_who_edited_the_field_after_the_question_has_answered_it():
 def test_a_deletion_by_somebody_who_never_saw_the_question_does_not_answer_it():
     """The newer title counts for now, and it is that of the base: so the panel looks as
     if nobody had touched it, but the question holds what Anna made of it."""
-    early = screen(chart(1, "P"), chart(2, "Q"))
-    base = screen(chart(1, "P"), chart(2, "Water"))
-    marked = merged(early, screen(chart(1, "P"), chart(2, "Anna's")), base)
+    routes = {"a": ["chart-2"]}
+    early = screen(chart(1, "P"), chart(2, "Q"), routes=routes)
+    base = screen(chart(1, "P"), chart(2, "Water"), routes=routes)
+    marked = merged(early, screen(chart(1, "P"), chart(2, "Anna's"), routes=routes), base)
     assert titles(marked) == ["P", "Water"]
     got = merged(base, marked, screen(chart(1, "P")), (BOB, CAROL))
-    assert titles(got) == ["P", "Water"]
+    assert titles(got) == ["P", "Water"] and got["routes"] == routes
     assert list(asked(got).values()) == [["kept", "deleted"], ["Anna's", "Water"]]
     got = merged(marked, marked | {"note": "x"}, screen(chart(1, "P")), (BOB, CAROL))
     assert titles(got) == ["P"] and not asked(got), "this one saw it"
@@ -424,6 +450,31 @@ def test_keep_or_delete_ends_with_the_next_edit_and_with_the_deletion():
     assert open_conflicts(SCREEN, retitled(marked, "Pressure", n=0)), "another panel"
 
 
+def test_an_answer_stands_against_a_third_value():
+    """Bob's was in force, and whoever dropped the entry said: that is right. Carol did
+    not know, and her value is as good."""
+    base, marked = question()
+    answered = without_marks(marked)
+    carols = merged(base, marked, screen(chart(1, "Carol's"), chart(2, "Q")), (BOB, CAROL))
+    dora = Side(CAROL.at + 60, "d0", "Dora", "Lab", "1.5.0")
+    got = merged(marked, answered, carols, (dora, CAROL))
+    assert titles(got)[0] == "Bob's"
+    assert list(asked(got).values()) == [["Carol's", "Bob's"]]
+    # against an edit by somebody who saw the question, an old version that dropped the
+    # entry without knowing what it is says nothing
+    got = merged(marked, answered, retitled(marked, "Carol's"), (by(dora, "1.4.6"), CAROL))
+    assert titles(got)[0] == "Carol's" and not asked(got)
+
+
+def test_a_value_somebody_has_moved_on_from_is_no_answer_any_more():
+    """Bob's title was the base's; now he has another one."""
+    base, marked = question()
+    bobs = screen(chart(1, "Bob's"), chart(2, "Q"))
+    later = dataclasses.replace(BOB, at=CAROL.at)
+    got = merged(bobs, marked, screen(chart(1, "Bob's second"), chart(2, "Q")), (BOB, later))
+    assert list(asked(got).values()) == [["Anna's", "Bob's second"]]
+
+
 def test_a_question_survives_what_the_app_does_by_itself():
     base = screen(chart(1, "P", state={"y_min": 0, "y_max": 1}))
     ours, theirs = (screen(chart(1, "P", state={"y_min": 0, "y_max": n})) for n in (2, 3))
@@ -432,6 +483,21 @@ def test_a_question_survives_what_the_app_does_by_itself():
     opened["panels"][0]["state"] |= {"log": False, "y_min": 0.0}
     assert open_conflicts(SCREEN, opened)
     assert asked(merged(marked, opened, marked | {"note": "x"}, (CAROL, BOB)))
+
+
+def test_a_question_survives_a_default_that_is_filled_in():
+    """Also where the default belongs to the value the question is about."""
+    base, ours, theirs = (screen(chart(1, "P", state={"band_width": n})) for n in (1, 2, 3))
+    marked = merged(base, ours, theirs)
+    assert panel(marked, "chart-1")["state"] == {"band_width": 3}, "the default is not written"
+    opened = copy_of(marked)
+    opened["panels"][0]["state"]["band"] = False
+    assert open_conflicts(SCREEN, opened)
+    filled = copy_of(base)
+    filled["panels"][0]["state"]["band"] = False
+    got = merged(base, marked, filled, (BOB, CAROL))
+    assert panel(got, "chart-1")["state"] == {"band": False, "band_width": 3}
+    assert len(asked(got)) == 1
 
 
 def test_a_question_moves_with_a_panel_that_gets_a_new_id():
@@ -464,13 +530,16 @@ def test_a_question_below_a_field_this_schema_does_not_look_into_is_carried():
 
 
 def test_names_with_the_signs_of_a_path_in_them():
-    base, ours, theirs = (screen(names={"~a/b[1]~>": x, "": x}, **{"a/b~": x}) for x in "xyz")
+    odd = ("~a/b[1]~>", "", "~1", "~e", "~>gauge-1", "x~+1")
+    base, ours, theirs = (screen(names=dict.fromkeys(odd, x), **{"a/b~": x, "~1": x, "": x})
+                          for x in "xyz")
     marked = merged(base, ours, theirs)
-    assert len(asked(marked)) == 3
-    for key in ("~a/b[1]~>", ""):
+    assert len(marked["_conflicts"]) == 9
+    for key in odd:
         edited = marked | {"names": marked["names"] | {key: "w"}}
-        assert len(open_conflicts(SCREEN, edited)) == 2
-    assert len(open_conflicts(SCREEN, marked | {"a/b~": "w"})) == 2
+        assert len(open_conflicts(SCREEN, edited)) == 8, key
+    for key in ("a/b~", "~1", ""):
+        assert len(open_conflicts(SCREEN, marked | {key: "w"})) == 8, key
 
 
 # --- who did it --------------------------------------------------------------------------------------
@@ -490,6 +559,40 @@ def test_the_changes_of_a_side_name_the_person_who_changed_the_field():
     got = merged(base, carols, bobs, (dataclasses.replace(CAROL, changes=changes), BOB))
     assert titles(got)[0] == "Bob's"
     assert [v["by"] for v in got["_conflicts"][0]["values"]] == ["Anna", "Bob"]
+
+
+def test_who_deleted_the_chart_did_not_clear_its_fields():
+    """Anna cleared the group, and later Carol deleted the chart. Bob's group is newer
+    than what Anna did, so it counts."""
+    base = screen(chart(1, "P", group="g"))
+    annas = screen(chart(1, "Anna's"))
+    marked = merged(base, annas, screen(), (ANNA, CAROL))
+    side = dataclasses.replace(CAROL, changes=(
+        Change(ANNA.at, ANNA.ref, ANNA.by, ANNA.bench, before=base, after=annas),
+        Change(CAROL.at, CAROL.ref, CAROL.by, CAROL.bench, before=base, after=screen())))
+    got = merged(base, marked, screen(chart(1, "P", group="h")), (side, BOB))
+    entry = next(c for c in got["_conflicts"] if c["field"].endswith("/group"))
+    assert [v["by"] for v in entry["values"]] == ["Anna", "Bob"] and entry["in_force"] == "h"
+
+
+def test_of_two_silent_values_the_newer_is_the_one_that_was_written_later():
+    base, annas = screen(modified="1"), screen(modified="2")
+    side = dataclasses.replace(CAROL, changes=(
+        Change(ANNA.at, ANNA.ref, ANNA.by, ANNA.bench, before=base, after=annas),
+        Change(CAROL.at, CAROL.ref, CAROL.by, CAROL.bench, before=annas,
+               after=annas | {"note": "x"})))
+    theirs = screen(modified="3")
+    assert merged(base, annas | {"note": "x"}, theirs, (CAROL, BOB))["modified"] == "2"
+    assert merged(base, annas | {"note": "x"}, theirs, (side, BOB))["modified"] == "3"
+
+
+def test_a_new_id_never_replaces_an_entry_that_is_there():
+    """It cannot be there by accident; but if it is, nothing is lost."""
+    doc = {"ui/chart-3": ["a"], "ui/chart-9": ["b"]}
+    got = follow(SCREEN.fields["routes"], doc, {"panel": {"chart-3": "chart-9"}})
+    assert got == doc
+    assert follow(SCREEN.fields["routes"], {"ui/chart-3": ["chart-3"]},
+                  {"panel": {"chart-3": "chart-9"}}) == {"ui/chart-9": ["chart-9"]}
 
 
 # --- a schema that makes no sense -----------------------------------------------------------------------

@@ -61,10 +61,13 @@ SCREEN = Record({
     "panels": Keyed("id", ByKind("kind", {
         "chart": _panel(Record({
             "log": Value("log axis", default=False),
+            "band": Value(default=False),
+            "band_width": Value(),
             "y_min": Value(optional=True),
             "y_max": Value(optional=True),
             "traces": Map(Value("name of trace"), optional=True),
-        }, together={"y range": ("y_min", "y_max")}, optional=True)),
+        }, together={"y range": ("y_min", "y_max"), "error band": ("band", "band_width")},
+            optional=True)),
         "gauge": _panel(Record({"zones": Value("zones")}, optional=True)),
         "box": _panel(Record({"dock": Silent(newer_wins, why="what the window looked like")},
                              optional=True)),

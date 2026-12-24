@@ -126,14 +126,10 @@ class Side(Author):
         return not since or (self.version is not None
                              and _numbers(self.version) >= _numbers(since))
 
-    def author(self, *made: Callable[[Any, Any], bool]) -> Author:
-        """Who made the newest change that ``made(before, after)`` recognises; with
-        several of these, the first that recognises any counts."""
-        for ours in made if self.changes else ():
-            found = [c for c in self.changes if ours(*c.docs)]
-            if found:
-                return max(found, key=lambda c: c.claim(None).rank)
-        return self
+    def author(self, made: Callable[[Any, Any], bool]) -> Author:
+        """Who made the newest change that ``made(before, after)`` recognises."""
+        return max((c for c in self.changes if made(*c.docs)),
+                   key=lambda c: c.claim(None).rank, default=self)
 
 
 @lru_cache(maxsize=64)
@@ -542,15 +538,11 @@ class _Merge:
         return {groups.get(name, name): None for name in self.asked.get(at.path, ())}
 
     def claim(self, i: int, value: Any, at: _Place) -> Claim:
-        """A side's value, and who put it there: who wrote this very value, or, as parts
-        of it may have been filled in since, who changed it last. Who deleted a whole
-        item did not clear its fields."""
-        def changed(before: Any, after: Any) -> bool:
-            return not equal(at.find(before), at.find(after)) \
-                and not at.gone_with(before, after)
+        """A side's value, and who put it there: whoever changed this place last. Who
+        deleted a whole item did not clear its fields."""
         return self.sides[i].author(
-            lambda before, after: equal(at.find(after), value) and changed(before, after),
-            changed).claim(value)
+            lambda before, after: not equal(at.find(before), at.find(after))
+            and not at.gone_with(before, after)).claim(value)
 
     def conflict(self, at: _Place, claims: dict, in_force: Any, base: Any,
                  stands: list) -> None:

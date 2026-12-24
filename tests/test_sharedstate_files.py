@@ -121,6 +121,7 @@ def test_deleted_here_and_edited_there():
     got = merge(base, None, file(screen(chart(1, "Water"), modified="2")))
     entry, = got.conflicts
     assert entry["label"] == 'Screen "main"' and entry["field"] == ""
+    assert "in_force" not in entry, "that would be the file in the file"
     assert [sorted(v)[-1] for v in entry["values"]] == ["deleted", "kept"]
     assert titles(json.loads(got.data)) == ["Water"]
     assert merge(base, None, file(screen(chart(1, "P"), modified="2"))).data is None
@@ -304,6 +305,16 @@ def test_damaged_entries_never_stop_a_merge(marks):
     ours = screen(chart(1, "Water"), routes={"b": ["gauge-1"]}, _conflicts=marks)
     got = merge(file(base), file(ours), file({**base, "names": {"a": "1"}}))
     assert titles(json.loads(got.data)) == ["Water"]
+    assert json.loads(got.data)["routes"] == {"b": ["gauge-1"]}
+
+
+def test_a_question_whose_newest_answer_is_not_in_force():
+    """Nobody writes that; it must not cost the input its channel."""
+    doc = screen(routes={"a": ["gauge-1"]}, _conflicts=[
+        {"field": "routes[~>gauge-1]", "in_force": "a", "values": [
+            {"value": "a", "at": "2026"}, {"value": "elsewhere", "at": "2027"}]}])
+    got = merged(screen(), doc, doc | {"note": "x"})
+    assert sum(got["routes"].values(), []) == ["gauge-1"]
 
 
 @pytest.mark.parametrize("where", [
@@ -403,6 +414,16 @@ def test_the_entry_of_a_rule_lives_beside_the_questions_of_the_file():
     entry, = got.conflicts
     assert entry["rule"] == "campaign labels are unique"
     assert check({a: got.data}, [UNIQUE], TABLE) == {a: file({"id": "a2", "label": "Leak test"})}
+    # one that a side has taken away already does not come back with the other
+    done = file({"id": "a", "label": "Cool-down"})
+    assert not merge(marked, done, file({**json.loads(marked), "id": "a2"}), a).conflicts
+
+
+def test_a_rule_keeps_the_line_ends_of_a_file():
+    tree = {f"campaigns/{x}/campaign.json": file({"id": x, "label": "L"}).replace(b"\n", end)
+            for x, end in (("a", b"\r\n"), ("b", b"\n"))}
+    a, b = check(tree, [UNIQUE], TABLE).values()
+    assert a.count(b"\n") == a.count(b"\r\n") > 5 and b"\r" not in b
 
 
 # --- the package as others use it -------------------------------------------------------------------
