@@ -15,7 +15,7 @@ from posixpath import basename, splitext
 from typing import Any
 
 from . import conflicts, text
-from .ids import Names
+from .ids import Names, renumbered
 from .merge3 import Side, merge3, open_conflicts
 from .text import same
 from .types import WHOLE, Keyed, Map, Node, Record, pick, same_document
@@ -119,22 +119,27 @@ def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
     if kind.name != TYPED or kind.schema is None:
         return FileMerge(kind, False)
     b, o, t = map(_Version.of, (base, ours, theirs))
+
+    def as_written(v: _Version) -> FileMerge:
+        found = open_conflicts(kind.schema, v.doc) if conflicts.entries(v.doc) else []
+        return FileMerge(kind, True, v.data, found, renamed=renumbered(
+            kind.schema, tuple(w.doc or {} for w in (b, o, t)), sides))
     if ours == theirs:
-        return _as_written(kind, o)
+        return as_written(o)
     for mine, other in ((o, t), (t, o)):
         # One side changed the file. A side that broke it does not count as that, as
         # long as the version it broke can be read.
         if other.data == base and (not mine.why or other.why or base is None):
-            return _as_written(kind, mine)
+            return as_written(mine)
     broken = [Aside(side, v.data or b"", v.why)
               for v, side in zip((o, t), sides, strict=True) if v.why]
     if len(broken) == 2:
         return FileMerge(kind, False)
     if broken:
-        return replace(_as_written(kind, t if o.why else o), aside=tuple(broken))
+        return replace(as_written(t if o.why else o), aside=tuple(broken))
     idle = [b.doc is not None and same_document(kind.schema, v.doc, b.doc) for v in (o, t)]
     if idle[0] != idle[1]:              # one side only laid the file out differently
-        return _as_written(kind, t if idle[0] else o)
+        return as_written(t if idle[0] else o)
     docs = [kind.empty if v.data is None else v.doc or {} for v in (b, o, t)]
     got = merge3(kind.schema, docs[0], docs[1], docs[2], sides,
                  title=(kind.label or 'File "{}"').replace("{}", _stem(relpath)))
@@ -143,11 +148,6 @@ def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
     windows = all(text.crlf(v.data) for v in (o, t) if v.data is not None)
     return FileMerge(kind, True, dump(kind, got.value, crlf=windows), got.conflicts,
                      renamed=got.renamed)
-
-
-def _as_written(kind: Kind, v: _Version) -> FileMerge:
-    found = open_conflicts(kind.schema or WHOLE, v.doc) if conflicts.entries(v.doc) else []
-    return FileMerge(kind, True, v.data, found)
 
 
 def _stem(relpath: str) -> str:

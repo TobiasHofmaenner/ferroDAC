@@ -12,7 +12,7 @@ alone would mix two charts into one. So a Keyed list whose ids are counted says 
 
 Whoever made that other one goes on calling it ``chart-3``, until the bench has the
 merge. So the next merge first looks whether a side has an item of the base under a new
-id, and calls it that everywhere (``_renumbered``). Else what they did to their own chart
+id, and calls it that everywhere (``renumbered``). Else what they did to their own chart
 since would go to the one that has the id now.
 
 An item is more than its entry in the list: the channels routed into a chart stand
@@ -115,6 +115,12 @@ def counted_lists(node: Node) -> "list[tuple[tuple, Keyed]]":
     return [(path, n) for path, n in _below(node) if isinstance(n, Keyed) and n.ids is not None]
 
 
+def counted_ids(schema: Node, doc: dict) -> "list[tuple[str, str]]":
+    """``(space, id)`` of every item in those lists of a document."""
+    return [(node.ids.space, i) for path, node in counted_lists(schema)
+            for i in _first_rows(node, _at(doc, path))]
+
+
 def _below(node: Node, path: tuple = ()) -> Iterable[tuple[tuple, Node]]:
     if isinstance(node, Record):
         for key, child in node.fields.items():
@@ -196,7 +202,7 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: "tuple[dict, d
     """The new ids of the items of the base, of the older side and of the newer side;
     ``docs`` and ``marks`` (conflicts.py) in this order. ``sides``: the two ``Side``
     (merge3.py)."""
-    out = _renumbered(schema, docs, sides)
+    out = renumbered(schema, docs, sides)
     if any(out):
         docs = tuple(follow(schema, d, names) for d, names in zip(docs, out, strict=True))
     lists = [(path, node, *(_first_rows(node, _at(doc, path)) for doc in docs))
@@ -247,10 +253,11 @@ def _is_older(marks: dict, place: str, side: Any, added: list) -> bool:
         c.value is MISSING for c in marks[place].claims.values())
 
 
-def _renumbered(schema: Node, docs: tuple, sides: tuple) -> "tuple[dict, dict, dict]":
+def renumbered(schema: Node, docs: tuple, sides: tuple) -> "tuple[dict, dict, dict]":
     """The items of the base that a side does not have under their id any more, though
     there is one with it: somebody else had made one with the same number. The new id is
-    for the base, and for the side that does not know it yet."""
+    for the base, and for the side that does not know it yet. ``docs`` as in ``renames``,
+    but it does not matter here which side is the older one."""
     out: tuple[dict, dict, dict] = {}, {}, {}
     seen: dict[int, _Told] = {}
 

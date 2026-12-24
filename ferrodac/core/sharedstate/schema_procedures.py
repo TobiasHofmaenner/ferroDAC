@@ -21,6 +21,7 @@ import json
 from typing import Any
 
 from .files import TYPED, Kind
+from .schema_layout import source
 from .text import loose
 from .types import REST, ByKind, Keyed, Map, Record, Silent, Value, highest, titled
 
@@ -40,7 +41,7 @@ ENTRY = Record({
     "watch": Value("watch window", default="campaign", order=("t0", "t1")),
     "heading": Value("report heading", default=""),
     "doc": Value("report document", default=""),
-    "bindings": Map(Value(), name=_input),
+    "bindings": Map(Value(follow=(source,)), name=_input),
     REST: Value(),
 })
 

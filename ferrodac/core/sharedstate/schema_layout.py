@@ -62,8 +62,8 @@ def _made_by(source: str) -> "tuple[str, str] | None":
     return _ORIGINS.get(word, "processor"), rest.partition("/")[0]
 
 
-def _source(text: str, names: Names) -> str:
-    """``follow`` for a source key."""
+def source(text: str, names: Names) -> str:
+    """``follow`` for a source key. Other files name sources, too."""
     made = _made_by(text)
     new = names.get(made[0], {}).get(made[1]) if made else None
     if made is None or new is None:
@@ -379,7 +379,7 @@ def _processor(state: Node) -> Record:
         "kind": Value(),
         "id": Value(),
         # null when nothing is connected
-        "input": Silent(newer_wins, follow=(_source,), why=(
+        "input": Silent(newer_wins, follow=(source,), why=(
             "the route into procin/<id> says the same, and the app takes that one; so the "
             "question which channel it is, is asked there")),
         "state": state,
@@ -438,7 +438,7 @@ LAYOUT = Record({
         "detectors": READERS,
         "processors": PROCESSORS,
         "routes": Map(Set(follow=(_PANEL, _PROCESSOR_INPUT)), ordered=True,
-                      single=_takes_one, name=_sink_name, follow=(_source,)),
+                      single=_takes_one, name=_sink_name, follow=(source,)),
         "default_sink": Silent(newer_wins, follow=(_PANEL,), why=(
             "the app picks it itself, the first chart there is, and does nothing with it")),
         "export_default": EXPORT,
@@ -450,7 +450,7 @@ LAYOUT = Record({
     REST: Value(),                      # (and _conflicts)
     # The order of the channels in a panel. A bench leaves an entry out when it does not
     # know the order, or when fewer than two channels are left: nobody deletes one.
-    "panel_order": Map(Silent(newer_wins, follow=(_source,), why=(
+    "panel_order": Map(Silent(newer_wins, follow=(source,), why=(
         "the order of the curves: at worst they are drawn in the other bench's")),
         since="1.4.3", sticky=True, follow=(_PANEL,)),
     # DESIGN §8.5: one value, whoever shared last. Nobody clears it, but every bench up

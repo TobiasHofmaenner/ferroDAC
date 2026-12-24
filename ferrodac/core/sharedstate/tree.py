@@ -1,4 +1,4 @@
-"""Rules that span several files of one merged tree.
+"""What spans several files of one tree: rules, and the ids of a layout in other files.
 
 Some things only go wrong between files: two benches each add a campaign with the label
 "Bake-out", in two files, and each file merges cleanly. A ``Rule`` finds such a clash,
@@ -20,6 +20,11 @@ The contract:
   So such an entry closes by itself once somebody changed one of the values, and
   ``merge3`` only carries it along.
 * A file that cannot be read takes part in no rule.
+
+And a merge of a layout can give an item another id (ids.py). The name of a channel, its
+colour and the channels of a procedure stand in other files, and say ``cv/det1`` for a
+reading of that layout. ``follow_ids`` makes them follow, **before** they are merged:
+else what Anna called her reading is the name of Bob's, and her procedure runs on his.
 """
 
 from __future__ import annotations
@@ -30,6 +35,8 @@ from typing import Any
 
 from . import conflicts, text
 from .files import TYPED, Table, classify, dump, matches
+from .ids import Names, counted_ids, counted_lists
+from .merge3 import followed
 
 
 @dataclass(frozen=True)
@@ -77,3 +84,29 @@ def check(tree: Mapping[str, bytes], rules: Iterable[Rule],
         out[p] = dump(classify(p, table), {**doc, conflicts.KEY: new} if new else doc,
                       crlf=text.crlf(tree[p]))
     return out
+
+
+def follow_ids(files: Mapping[str, bytes], renamed: Mapping[str, Names],
+               table: "Table | None" = None) -> dict:
+    """``{relpath: new bytes}`` of the files that name an item which has a new id.
+
+    ``files`` is one of the three versions (the base, ours or theirs), with **all** its
+    layouts, and ``renamed`` what ``FileMerge.renamed`` says about that version, per
+    layout. An id that another layout has as well is left alone: the app takes it for
+    whichever layout is open, so nothing says which of the two is meant."""
+    ids: dict = {}                      # {space: {id: what it is called from now on}}
+    docs = {}
+    for p in sorted(files) if any(any(names.values()) for names in renamed.values()) else ():
+        kind = classify(p, table)
+        doc = text.read(files[p])[0] if kind.name == TYPED else None
+        if doc is None:
+            continue
+        for space, i in counted_ids(kind.schema, doc):
+            new = renamed.get(p, {}).get(space, {}).get(i, i)
+            ids.setdefault(space, {}).setdefault(i, set()).add(new)
+        if not counted_lists(kind.schema):
+            docs[p] = kind, doc
+    names = {space: {i: min(new) for i, new in said.items() if len(new) == 1 and i not in new}
+             for space, said in ids.items()}
+    return {p: dump(kind, new, crlf=text.crlf(files[p])) for p, (kind, doc) in docs.items()
+            if not text.same(new := followed(kind.schema, doc, names), doc)}

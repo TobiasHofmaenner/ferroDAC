@@ -37,8 +37,9 @@ from .ids import (
     new_id,
     renamed,
     renames,
+    renumbered,
 )
-from .text import loose, read, strict
+from .text import loose, read, same, strict
 from .types import (
     BOTH,
     MISSING,
@@ -163,10 +164,10 @@ def merge3(schema: Node, base: "dict | None", ours: "dict | None",
     """Merge ``ours`` and ``theirs``; ``sides`` in the same order. None is a file that
     is not there: a missing base means both sides added the file. ``title`` is what a
     person calls the file, for the conflict that one side deleted it."""
-    if same_document(schema, ours, theirs) or same_document(schema, theirs, base):
-        return Merged(ours, open_conflicts(schema, ours))
-    if same_document(schema, ours, base):
-        return Merged(theirs, open_conflicts(schema, theirs))
+    for one, other in ((ours, theirs), (theirs, ours)):
+        if same_document(schema, one, other) or same_document(schema, other, base):
+            return Merged(one, open_conflicts(schema, one), renumbered(
+                schema, tuple(d or {} for d in (base, ours, theirs)), sides))
     both = (sides[0], ours), (sides[1], theirs)
     first, last = sorted((0, 1), key=lambda i: (
         both[i][0].rank,
@@ -272,6 +273,18 @@ def _followed(schema: Node, doc: dict, marks: dict, names: Names) -> tuple:
         return doc, marks
     moved = [_follow_mark(schema, doc, m, names) for m in marks.values()]
     return follow(schema, doc, names), {m.path: m for m in moved}
+
+
+def followed(schema: Node, doc: dict, names: Names) -> dict:
+    """A whole document with those ids, its ``_conflicts`` included."""
+    out, found = follow(schema, _body(doc), names), []
+    for e in conflicts.entries(doc):
+        for mark in conflicts.read({conflicts.KEY: [e]}).values():
+            new = _follow_mark(schema, doc, mark, names)
+            if not same(conflicts.write(mark), conflicts.write(new)):
+                e = conflicts.write(new)
+        found.append(e)
+    return {**out, conflicts.KEY: found} if found else out
 
 
 def _followed_changes(schema: Node, side: Side, names: Names) -> Side:

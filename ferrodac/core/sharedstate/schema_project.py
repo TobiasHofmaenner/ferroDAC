@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from .files import TYPED, Kind
+from .schema_layout import source
 from .types import (
     REST,
     Keyed,
@@ -81,7 +82,7 @@ def _where(key: str) -> str:
 
 SOURCES = Record({
     "sources": Keyed("key", Record({
-        "key": Value(),
+        "key": Value(follow=(source,)),
         REST: Value(in_record=False),
     }), label="Channels of the project", name=lambda c: f"Channel {_where(c['key'])}"
         if isinstance(c.get("key"), str) else "", empty_is_all=True),
@@ -99,7 +100,8 @@ def _named_channel(key: str, docs: tuple) -> str:
         else f"Name of channel {_where(key)}"
 
 
-NAMES = Record({"names": Map(Value(), name=_named_channel), REST: Value()})
+NAMES = Record({"names": Map(Value(), name=_named_channel, follow=(source,)),
+                REST: Value()})
 
 # The app gives every channel that is shown its colour by itself, and a colour does not
 # say whether a person chose it. So asking would mostly be about edits nobody made. The
@@ -107,7 +109,8 @@ NAMES = Record({"names": Map(Value(), name=_named_channel), REST: Value()})
 # the newer change counts, where there it was the bench that merged.
 COLORS = Record({
     "colors": Map(Silent(newer_wins, why=(
-        "the app sets most colours by itself, and one can be picked again"))),
+        "the app sets most colours by itself, and one can be picked again")),
+        follow=(source,)),
     REST: Value(),
 })
 
