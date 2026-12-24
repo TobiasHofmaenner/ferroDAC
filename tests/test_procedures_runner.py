@@ -9,6 +9,7 @@ import json
 import os
 import textwrap
 import threading
+import time
 
 import numpy as np
 import procedures_fakes as F
@@ -258,6 +259,41 @@ def test_run_now_is_targeted_and_bypasses_dedupe(rig):
     assert len(calls()) == 3
     with pytest.raises(contract.ProcedureError):
         runner.run_now("nope", t=T0)
+
+
+def test_a_run_is_done_once_its_result_is_noted(rig, monkeypatch):
+    """Whoever waits for a run may ask for its result, or for the same run again, at
+    once. The run was done before the dispatcher had noted the result, so "run again"
+    could answer "nothing has run yet" (seen once on a loaded CI runner)."""
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)])
+    note = runner._job_done
+
+    def late(job):
+        time.sleep(0.2)                              # the dispatcher is busy
+        note(job)
+    monkeypatch.setattr(runner, "_job_done", late)
+    rid = runner.run_now("A", t=T0)
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+    assert runner.state("A").last_result["status"] == "done"
+
+
+def test_nobody_waits_for_ever_when_the_result_cannot_be_noted(rig, monkeypatch):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)])
+    monkeypatch.setattr(runner, "_note_result", lambda job: 1 / 0, raising=False)
+    rid = runner.run_now("A", t=T0)
+    assert runner.wait_run(rid, timeout=5)[0].status == "done"
+
+
+def test_a_run_ends_for_those_who_wait_when_the_app_closes(rig):
+    proj, svc, runner, path = rig
+    start(runner, [spec(proj, path)])
+    F.GATES["A"] = threading.Event()
+    rid = runner.run_now("A", t=T0)
+    assert wait_for(lambda: len(calls()) == 1)
+    runner.shutdown(timeout=2.0)
+    assert runner.wait_run(rid, timeout=5)[0].status in ("cancelled", "interrupted")
 
 
 def test_queue_and_cancel(rig):
