@@ -137,6 +137,24 @@ def test_the_own_chart_is_found_after_a_push_that_was_refused():
     assert items(got)["chart-2"]["state"] == {"ylabel": ""}
 
 
+def test_a_question_about_the_own_chart_names_who_changed_it():
+    """The changes of Anna's side say chart-2, the question is about the new id."""
+    first = merged(START, BOBS, ANNAS, (side(BOB_1), side(ANNA_1)))
+    hers = titled(first)["Chart"]
+    carols = edited(first, lambda at: next(p for p in at["panels"] if p["id"] == hers).update(
+        title="N2"))
+    named = edited(ANNAS, retitle)
+    now = edited(named, lambda at: at["panels"][0].update(title="Chamber"))
+    got = merged(ANNAS, now, carols, (
+        side(commit(7, "Anna", ANNAS, named), commit(9, "Dora", named, now)),
+        side(BOB_1, commit(8, "Carol", first, carols))))
+    entry, = got["_conflicts"]
+    assert entry["field"] == f"layout/panels[{hers}]/title"
+    assert [(v["value"], v["by"]) for v in entry["values"]] == [("Nitrogen", "Anna"),
+                                                                 ("N2", "Carol")]
+    assert titled(got) == {"Chamber": "chart-1", "Water": "chart-2", "N2": hers}
+
+
 def test_a_number_that_was_free_again_is_not_the_chart_that_had_it():
     """Anna removes chart-2, and after a restart the next new one is a chart-2 again."""
     removed = START

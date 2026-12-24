@@ -295,8 +295,21 @@ def followed(schema: Node, doc: dict, names: Names) -> dict:
 def _followed_changes(schema: Node, side: Side, names: Names) -> Side:
     """The side with those ids in its changes as well, which say who did what."""
     return side if not names else replace(side, changes=tuple(
-        replace(c, before=was, after=now) for c in side.changes
-        for was, now in [[follow(schema, doc, names) for doc in c.docs]]))
+        _Followed(c.at, c.ref, c.by, c.bench, was=c, schema=schema, names=names)
+        for c in side.changes))
+
+
+@dataclass(frozen=True)
+class _Followed(Change):
+    """A change with new ids. Its documents are made when somebody asks for them."""
+    _: KW_ONLY
+    was: Change
+    schema: Node
+    names: Names
+
+    @cached_property
+    def docs(self) -> tuple:
+        return tuple(follow(self.schema, doc, self.names) for doc in self.was.docs)
 
 
 def _follow_mark(schema: Node, doc: Any, mark: Mark, names: Names) -> Mark:

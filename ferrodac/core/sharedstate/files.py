@@ -116,14 +116,15 @@ def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
     loses against one that can (or that deleted the file), and its bytes are handed
     back in ``aside``."""
     kind = classify(relpath, table)
-    if kind.name != TYPED or kind.schema is None:
+    schema = kind.schema
+    if kind.name != TYPED or schema is None:
         return FileMerge(kind, False)
     b, o, t = map(_Version.of, (base, ours, theirs))
 
     def as_written(v: _Version) -> FileMerge:
-        found = open_conflicts(kind.schema, v.doc) if conflicts.entries(v.doc) else []
+        found = open_conflicts(schema, v.doc) if conflicts.entries(v.doc) else []
         return FileMerge(kind, True, v.data, found, renamed=renumbered(
-            kind.schema, tuple(w.doc or {} for w in (b, o, t)), sides))
+            schema, tuple(w.doc or {} for w in (b, o, t)), sides))
     if ours == theirs:
         return as_written(o)
     for mine, other in ((o, t), (t, o)):
@@ -137,11 +138,11 @@ def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
         return FileMerge(kind, False)
     if broken:
         return replace(as_written(t if o.why else o), aside=tuple(broken))
-    idle = [b.doc is not None and same_document(kind.schema, v.doc, b.doc) for v in (o, t)]
+    idle = [b.doc is not None and same_document(schema, v.doc, b.doc) for v in (o, t)]
     if idle[0] != idle[1]:              # one side only laid the file out differently
         return as_written(t if idle[0] else o)
     docs = [kind.empty if v.data is None else v.doc or {} for v in (b, o, t)]
-    got = merge3(kind.schema, docs[0], docs[1], docs[2], sides,
+    got = merge3(schema, docs[0], docs[1], docs[2], sides,
                  title=(kind.label or 'File "{}"').replace("{}", _stem(relpath)))
     if got.value is None or kind.empty is not None and same(got.value, kind.empty):
         return FileMerge(kind, True, renamed=got.renamed)

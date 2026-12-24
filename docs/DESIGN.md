@@ -4146,8 +4146,9 @@ changes that. But a merge could start a trusted script in a way nobody asked for
 - **Git sync.** Pass `Side.version` (from the commit; without it a side counts as
   older than everything with a `since`). For layouts always pass `Side.changes`, as they
   tell which item is which; for the other files it is enough to merge again with them when
-  a merge asks something. A side that could not be read comes back in `aside`, and has to
-  be kept.
+  a merge asks something. Each costs the reading of two versions of the file (2 ms for
+  200 KB), so hand over documents instead of bytes where a version is in two of them. A
+  side that could not be read comes back in `aside`, and has to be kept.
 - **The other files follow the new ids of a layout.** The name of a channel, its colour,
   the channel list and the channels of a procedure say `cv/det2` for a reading. If that is
   Bob's after the merge and Anna's is `cv/detu40af58c777`, her procedure would run on his
@@ -4197,7 +4198,7 @@ changes that. But a merge could start a trusted script in a way nobody asked for
 
 `test_sharedstate_rules.py` has one small case per rule,
 `test_sharedstate_files.py` the bytes, broken files, odd content and speed (200 KB in
-35 to 60 ms on the dev box), `test_sharedstate_properties.py` random schemas, screens and
+60 ms on the dev box), `test_sharedstate_properties.py` random schemas, screens and
 fleets with fixed seeds, against a checker that shares no code with the engine
 (`sharedstate_random.py`). `test_sharedstate_ids.py` goes on where the first merge of a
 counted id ends: the benches work on with the ids they have and merge again, pushes are

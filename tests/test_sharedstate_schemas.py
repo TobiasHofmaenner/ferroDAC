@@ -33,7 +33,7 @@ from sharedstate_files import (
 )
 
 from ferrodac.core import arrangement, channelcolors
-from ferrodac.core.sharedstate import merge_file, schema_layout, schema_project
+from ferrodac.core.sharedstate import follow_ids, merge_file, schema_layout, schema_project
 from ferrodac.core.sharedstate.schema_procedures import to_switch_off
 from ferrodac.core.sharedstate.types import MISSING, REST, Record, Silent, Value
 
@@ -629,6 +629,11 @@ def test_odd_content_never_fails(name):
                     and c["field"][len("instances["):-1].encode() in got.data.split(
                         b'\n "instances": ')[-1]]
             assert twin or again.conflicts == got.conflicts
+            whole = {"layouts/Main.json": bytes_of(layout(detectors=[{"id": "det1"}])),
+                     path: got.data}
+            names = {"reader": {"det1": "detu0123456789"}, "panel": {"slider-11": "slider-u1"}}
+            for new in follow_ids(whole, {"layouts/Main.json": names}).values():
+                assert json.loads(new)
 
 
 def test_a_big_layout_is_merged_quickly():

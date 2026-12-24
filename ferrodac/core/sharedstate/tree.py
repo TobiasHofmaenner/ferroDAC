@@ -98,15 +98,16 @@ def follow_ids(files: Mapping[str, bytes], renamed: Mapping[str, Names],
     docs = {}
     for p in sorted(files) if any(any(names.values()) for names in renamed.values()) else ():
         kind = classify(p, table)
-        doc = text.read(files[p])[0] if kind.name == TYPED else None
-        if doc is None:
+        schema, doc = kind.schema, text.read(files[p])[0] if kind.name == TYPED else None
+        if schema is None or doc is None:
             continue
-        for space, i in counted_ids(kind.schema, doc):
+        for space, i in counted_ids(schema, doc):
             new = renamed.get(p, {}).get(space, {}).get(i, i)
             ids.setdefault(space, {}).setdefault(i, set()).add(new)
-        if not counted_lists(kind.schema):
-            docs[p] = kind, doc
+        if not counted_lists(schema):
+            docs[p] = kind, schema, doc
     names = {space: {i: min(new) for i, new in said.items() if len(new) == 1 and i not in new}
              for space, said in ids.items()}
-    return {p: dump(kind, new, crlf=text.crlf(files[p])) for p, (kind, doc) in docs.items()
-            if not text.same(new := followed(kind.schema, doc, names), doc)}
+    return {p: dump(kind, new, crlf=text.crlf(files[p]))
+            for p, (kind, schema, doc) in docs.items()
+            if not text.same(new := followed(schema, doc, names), doc)}
