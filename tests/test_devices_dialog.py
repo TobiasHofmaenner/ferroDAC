@@ -433,3 +433,36 @@ def test_a_bench_does_not_offer_its_simulated_devices_to_other_clients():
     hc.set_share_devices(False)
     hc._advertise_now()
     assert hc._agent.calls[-1][1] == []
+
+
+# -- an added device in a project with a curated channel list --------------------------
+@pytest.mark.ui
+def test_an_added_device_joins_the_curated_list(qapp, make_window):
+    """Until 1.4.6 its channels were looked up in the dashboard before the dashboard had
+    them, so none was added and the project hid the device just added."""
+    from qtpy.QtCore import QEventLoop, Qt, QTimer
+
+    from ferrodac.devices.fake import FakeThermometer
+
+    def run(ms=50):                                   # a real event loop: its order counts
+        loop = QEventLoop()
+        QTimer.singleShot(ms, loop.quit)
+        loop.exec()
+    w = make_window()
+    proj = w._project_mgr.active
+    proj.set_sources([{"key": "other/ch1"}])
+    w._apply_source_lens()
+    dev = FakeThermometer.discover()[0]
+    ids = {s.id for s in dev.describe().sources}
+    for user in (False, True):                        # a restore adds nothing; the user does
+        w.manager._available[dev.instance_id] = dev
+        w.manager.add(dev.instance_id, user=user)
+        run()
+        assert proj.source_keys() == {"other/ch1"} | (
+            {f"{dev.uuid}/{i}" for i in ids} if user else set())
+        if not user:
+            w.manager.remove(dev.instance_id)
+            run()
+    assert w.dashboard.source_lens == proj.source_keys()
+    rows = w.navigator._tree.findItems(next(iter(ids)), Qt.MatchExactly | Qt.MatchRecursive)
+    assert not rows                                   # listed by name, not by a bare id
