@@ -99,7 +99,7 @@ def _stop(p: subprocess.Popen) -> None:
         if sys.platform == "win32":
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(p.pid)],
                            creationflags=CREATE_NO_WINDOW, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=_GONE_S)
+                           stderr=subprocess.DEVNULL, timeout=5)
         else:
             for pid in _tree(p.pid):      # asked to end, not killed: git then takes its
                 with suppress(OSError):   # lock files and a half clone with it

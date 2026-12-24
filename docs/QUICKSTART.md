@@ -544,8 +544,8 @@ before the sync ends, the status bar says the layout was not added.
   history, close ferroDAC and put a backup of that file back first.
 - *"ferroDAC is already running"*: another ferroDAC uses the same data folder. Go to
   its window, or close it and press **Try again**. If you just closed it, it may still be
-  saving; give it a moment. If there is no window, end ferroDAC in the Task Manager; the
-  message's details show its process id.
+  saving; give it a moment. If there is no window after some minutes, end ferroDAC in the
+  Task Manager; the message's details show its process id.
 - *The first device scan on Windows is slow*: known, and being worked on.
   Cameras appear at once (and the simulated devices, with **Show simulated
   devices** ticked); serial instruments follow.

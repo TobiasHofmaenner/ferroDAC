@@ -187,14 +187,13 @@ def test_a_file_of_another_account_is_locked_all_the_same(tmp_path, monkeypatch)
     path = tmp_path / FILE_NAME
     path.write_text('{"pc": "' + folderlock._pc_name() + '", "pid": 7, "closing": true}')
     path.chmod(0o444)
-    if os.access(path, os.W_OK):                   # root may write it all the same
-        real = os.open
+    real = os.open
 
-        def refuse(name, flags, *args, **kw):
-            if flags & os.O_RDWR:
-                raise PermissionError(errno.EACCES, "Permission denied", name)
-            return real(name, flags, *args, **kw)
-        monkeypatch.setattr(os, "open", refuse)
+    def refuse(name, flags, *args, **kw):          # (root may write it all the same)
+        if flags & os.O_RDWR:
+            raise PermissionError(errno.EACCES, "Permission denied", name)
+        return real(name, flags, *args, **kw)
+    monkeypatch.setattr(os, "open", refuse)
     before = path.read_bytes()
     lock = take(str(tmp_path))
     try:

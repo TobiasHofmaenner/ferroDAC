@@ -300,6 +300,7 @@ def test_a_sync_that_hangs_at_closing_does_not_keep_the_next_start_out(start):
     saved, but the process lived, and kept the folder locked, for the 120 s git is given
     (on Windows longer): the next start gave up after 10 s with a message."""
     with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(60)
         url = f"http://127.0.0.1:{server.getsockname()[1]}/x.git"
         first = start()
         first.expect("RUNNING")

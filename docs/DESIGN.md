@@ -4579,7 +4579,7 @@ data folder" as a fact.
   5 s after the window is gone the app ends every git that waits for a server (fetch,
   push, pull, clone, the backup bundle before a first sync), with its helpers, and starts
   no more of them (`ferrodac/core/proc.py`, `stoppable`). The next sync does it again.
-  Calls to the hub have limits of their own (30 s at most for a page of an export).
+  Calls to the hub itself end when the app disconnects, a step of its shutdown.
 - **Everything else is finished, however long it takes:** commits, merges, exports,
   backups, pinning into the store. A limit that ends the process as a whole was considered
   and rejected: it would leave a project in the middle of a merge, which refuses every
