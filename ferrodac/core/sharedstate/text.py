@@ -14,6 +14,7 @@ from json.encoder import encode_basestring_ascii as _quote
 from typing import Any
 
 _END = object()
+_SORTED = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
 
 
 class Ordered:
@@ -124,14 +125,15 @@ def dumps(value: Any, *, indent: "int | None" = None,
 def strict(value: Any) -> str:
     """The value as compact text with sorted keys: equal texts, the same content."""
     try:                                # the C encoder: about 30 times faster
-        return json.dumps(value, sort_keys=True, separators=(",", ":"))
+        return _SORTED.encode(value)
     except RecursionError:
         return dumps(Ordered(value))
 
 
 def loose(value: Any) -> str:
     """As ``strict``, with 1 and 1.0 the same."""
-    return dumps(Ordered(value), scalar=_loose_scalar)
+    return dumps(Ordered(value), scalar=_loose_scalar) \
+        if isinstance(value, (dict, list)) else _loose_scalar(value)
 
 
 def same(a: Any, b: Any, how: Callable[[Any], str] = strict) -> bool:
@@ -143,4 +145,4 @@ def same(a: Any, b: Any, how: Callable[[Any], str] = strict) -> bool:
         return a == b
     if isinstance(a, str) or isinstance(b, str) or a is None or b is None:
         return False
-    return how(a) == how(b)
+    return strict(a) == strict(b) or how is not strict and how(a) == how(b)

@@ -46,7 +46,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import KW_ONLY, dataclass, field
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import Any
 
 from .text import loose, same, strict
@@ -211,7 +211,9 @@ def pick(node: Node, *values: Any) -> Node:
     """The node for these values: a ByKind resolved, and WHOLE where the values do not
     fit the node (a hand edit, a foreign tool) or are of different kinds. So one odd
     item is one value that conflicts by itself, and never stops a merge."""
-    values = tuple(v for v in values if v is not MISSING)
+    if isinstance(node, (Value, Silent)):
+        return node
+    values = tuple([v for v in values if v is not MISSING])
     if isinstance(node, ByKind):
         if not all(isinstance(v, dict) for v in values):
             return WHOLE
@@ -220,7 +222,7 @@ def pick(node: Node, *values: Any) -> Node:
             return WHOLE if kinds else node.other
         kind = next(iter(kinds.values()))
         node = node.kinds.get(kind, node.other) if isinstance(kind, str) else node.other
-    return node if all(fits(node, v) for v in values) else WHOLE
+    return node if all([fits(node, v) for v in values]) else WHOLE
 
 
 def rows(node: Keyed, items: list) -> dict:
@@ -259,6 +261,8 @@ def essence(node: Node, value: Any) -> Any:
 
 def edited(node: Node, a: Any, b: Any) -> bool:
     """Whether a person changed something between ``a`` and ``b``."""
+    if equal(a, b, strict):             # the usual case, and much the fastest to tell
+        return False
     a, b = essence(node, a), essence(node, b)
     if a is MISSING or b is MISSING:
         return a is not b
@@ -268,6 +272,8 @@ def edited(node: Node, a: Any, b: Any) -> bool:
 def orders(node: Node, value: Any) -> list:
     """The key order of every Map whose order is content: the one thing in a document
     that comparing it with sorted keys does not see."""
+    if not _has_order(node):
+        return []
     node = pick(node, value)
     if isinstance(node, Record):
         return [found for k in sorted(value) if (found := orders(node.node_of(k), value[k]))]
@@ -279,11 +285,25 @@ def orders(node: Node, value: Any) -> list:
     return []
 
 
+@lru_cache(maxsize=4096)
+def _has_order(node: Node) -> bool:
+    """Whether there is an ordered Map in this part of a schema at all."""
+    if isinstance(node, Record):
+        return any(map(_has_order, node.fields.values()))
+    if isinstance(node, ByKind):
+        return any(map(_has_order, (*node.kinds.values(), node.other)))
+    return isinstance(node, Map) and node.ordered or \
+        isinstance(node, (Map, Keyed)) and _has_order(node.item)
+
+
 def same_document(schema: Node, a: Any, b: Any) -> bool:
     """Whether two documents (None: absent) say the same, however they are laid out."""
-    if a is None or b is None:
-        return a is b
-    return same(a, b) and orders(schema, a) == orders(schema, b)
+    return a is b if a is None or b is None else same_item(schema, a, b)
+
+
+def same_item(node: Node, a: Any, b: Any) -> bool:
+    """The same for a part of a document (MISSING: absent)."""
+    return equal(a, b, strict) and (a is MISSING or orders(node, a) == orders(node, b))
 
 
 # --- three-way, one value -------------------------------------------------------------

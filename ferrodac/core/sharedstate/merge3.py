@@ -21,7 +21,7 @@ import re
 from collections.abc import Callable, Iterable
 from dataclasses import KW_ONLY, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from functools import cached_property, partial
+from functools import cached_property, lru_cache, partial
 from heapq import merge as merge_sorted
 from typing import Any, NamedTuple
 
@@ -57,6 +57,7 @@ from .types import (
     pick,
     rows,
     same_document,
+    same_item,
 )
 
 
@@ -69,7 +70,7 @@ class Author:
     by: str = ""
     bench: str = ""
 
-    @property
+    @cached_property
     def stamp(self) -> str:
         """``at`` as a mark has it: to the second, so that sorting the texts sorts the
         times; "" (older than any) for none."""
@@ -135,6 +136,7 @@ class Side(Author):
         return self
 
 
+@lru_cache(maxsize=64)
 def _numbers(version: str) -> tuple:
     """(1, 5, 0) of "v1.5.0-rc1"; () of a text without a number."""
     m = re.match(r"\D*(\d+(?:\.\d+)*)", version)
@@ -181,7 +183,7 @@ def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names) -> Any:
     not know (types.py, "Two things can go missing"), and what it only took away
     because it referred to an item it deleted and that is ``kept`` (ids.py)."""
     node = pick(node, value)
-    if base is MISSING or not fits(node, base):
+    if base is MISSING or not fits(node, base) or _equal(value, base):
         return value
     if isinstance(node, Record):
         out = dict(value)
@@ -210,6 +212,15 @@ def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names) -> Any:
         have = {loose(v) for v in value}
         return value + [v for v in _mentioning(node, base, kept) if loose(v) not in have]
     return value
+
+
+def _equal(a: Any, b: Any) -> bool:
+    """Python's own ``==``: too lax to compare values, but quick to tell that ``a``
+    leaves nothing out that ``b`` has."""
+    try:
+        return a == b
+    except RecursionError:
+        return False
 
 
 def _mentioning(node: Node, members: Any, kept: Names) -> list:
@@ -277,20 +288,24 @@ class _Place:
     """A place in the document: a step below the place ``up``. ``node`` is the node of
     the container it is in, ``values`` what the three documents have here. From it a
     mark gets its path and its label, which are made only when one is needed."""
-    __slots__ = ("_path", "key", "node", "up", "values")
+    __slots__ = ("_parts_in", "_path", "key", "node", "up", "values")
 
     def __init__(self, up: "_Place | None" = None, node: Any = None, key: Any = "",
                  values: tuple = ()):
         self.up, self.node, self.key, self.values = up, node, key, values
         self._path: str | None = "" if up is None else None
+        self._parts_in: dict[int, dict] = {}
 
     def find(self, doc: Any) -> Any:
         """What another version of the document has here."""
         if self.up is None:
             return MISSING if doc is None else doc
-        within = self.up.find(doc)
-        return _parts(self.node, within).get(self.key, MISSING) \
-            if fits(self.node, within) else MISSING
+        parts = self.up._parts_in.get(id(doc))
+        if parts is None:
+            within = self.up.find(doc)
+            parts = _parts(self.node, within) if fits(self.node, within) else {}
+            self.up._parts_in[id(doc)] = parts
+        return parts.get(self.key, MISSING)
 
     def gone_with(self, before: Any, after: Any) -> bool:
         """Whether that change took away something this place was a part of: an item, the
@@ -342,10 +357,11 @@ class _Merge:
         self.title = title or schema.label or "This file"
         self.kept: tuple[Names, Names] = ({}, {})
         self.marks: dict[str, Mark] = {}
-        self.marked = False             # whether any document brought marks along; then:
+        # About the marks the documents brought along, and only then:
+        self.near: set[str] = set()     # the places they are on or below
         self.asked: dict[str, set] = {}     # the fields they are on or in, by container
-        self.leaves: set[str] = set()       # the places visited, of single values ...
-        self.places: dict[str, Any] = {}    # ... and of containers, with the result
+        self.leaves: set[str] = set()       # the places near them: single values ...
+        self.places: set[str] = set()       # ... and containers
 
     def run(self, base: Any, older: Any, newer: Any) -> Merged:
         docs, marks = [older, newer], [conflicts.read(d) for d in (older, newer)]
@@ -357,7 +373,7 @@ class _Merge:
         docs = [_body(d) for d in (base, *docs)]
         marks = [conflicts.read(base), *marks]
         for path in {p for side in marks for p in side}:
-            self.marked = True
+            self.near.update(conflicts.above(path))
             for container, name in conflicts.fields(path):
                 self.asked.setdefault(container, set()).add(name)
         for i in (0, 1):
@@ -392,12 +408,21 @@ class _Merge:
             return self.leaf(b, o, n, at, entry)
         if isinstance(node, Set):
             return _merged_set(b.value, o.value, n.value)
-        marks = [m for c in (b, o, n) if (m := c.marks.get(at.path))] if self.marked else []
+        if self.near and at.path in self.near:
+            marks = self.marks_on(at, b, o, n)
+        elif same_item(node, o.value, n.value):
+            return n.value              # not needed, but most of a file is like that
+        else:
+            marks = []
         if any(m.whole for m in marks):     # while two whole values of it stand against
             return self.leaf(b, o, n, at, entry)            # each other, it is one value
         if entry or marks or MISSING in (o.value, n.value) and _goes_whole(node, b.value):
             return self.entry(node, b, o, n, at)
         return self.container(node, b, o, n, at)
+
+    def marks_on(self, at: _Place, *cells: _Cell) -> "list[Mark]":
+        """The marks the three documents have on this very place."""
+        return [m for c in cells if (m := c.marks.get(at.path))] if self.near else []
 
     def by_age(self, o: Any, n: Any, at: _Place) -> tuple:
         """The two sides' values, the one that was put there first in front."""
@@ -409,9 +434,10 @@ class _Merge:
     def leaf(self, b: _Cell, o: _Cell, n: _Cell, at: _Place, entry: bool) -> Any:
         """One value."""
         got = one_sided(b.value, o.value, n.value)
-        if not self.marked and got is not BOTH:
+        if self.near and at.path in self.near:
+            self.leaves.add(at.path)
+        if got is not BOTH and not self.marks_on(at, b, o, n):
             return got
-        self.leaves.add(at.path)
 
         def mark_of(c: _Cell) -> "Mark | None":
             m = c.marks.get(at.path)
@@ -437,7 +463,7 @@ class _Merge:
     def entry(self, node: Node, b: _Cell, o: _Cell, n: _Cell, at: _Place) -> Any:
         """An item with parts of its own: first whether it stays, then its parts."""
         there = o.value is not MISSING and n.value is not MISSING
-        if there and not self.marked:
+        if there and not self.marks_on(at, b, o, n):
             return self.container(node, b, o, n, at)
 
         def changed(c: _Cell) -> bool:
@@ -497,14 +523,14 @@ class _Merge:
         was, in_o, in_n = (c.value is not MISSING for c in (b, o, n))
         if not value and not (in_n if in_o == was else in_o):
             return MISSING
-        if self.marked:
-            self.places[at.path] = value
+        if self.near:
+            self.places.add(at.path)
         return value
 
     def asked_in(self, node: Node, at: _Place) -> dict:
         """The fields of this object that carry a mark: a field may be cleared on both
         sides, and still be asked about."""
-        if not self.marked or not isinstance(node, Record):
+        if not self.near or not isinstance(node, Record):
             return {}
         groups = {_name(keys): keys for keys in node.together.values()}
         return {groups.get(name, name): None for name in self.asked.get(at.path, ())}
@@ -539,7 +565,7 @@ class _Merge:
                 continue                # looked at: marked again, or decided
             if path in base and not (path in older and path in newer):
                 continue
-            if any(path.startswith((p + "/", p + "[")) for p in self.leaves):
+            if any(p in self.leaves for p in conflicts.above(path)):
                 claims = dict(mark.claims)
                 for claim in newer[path].claims.values() if path in newer else ():
                     conflicts.add(claims, claim)

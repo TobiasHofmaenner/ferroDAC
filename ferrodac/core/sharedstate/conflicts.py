@@ -246,6 +246,12 @@ def fields(path: str) -> list:
     return [(path[:m.start()], _plain(m[1])) for m in _STEP.finditer(path) if m[1]]
 
 
+def above(path: str) -> list:
+    """The path itself and those of all the places it is in, the document (``""``)
+    included."""
+    return ["", *(path[:i] for i, ch in enumerate(path) if ch in "/["), path]
+
+
 def _plain(text: str) -> str:
     if text == "~e":
         return ""
