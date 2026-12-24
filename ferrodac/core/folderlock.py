@@ -45,8 +45,9 @@ FILE_NAME = "ferrodac.lock"
 # How long wait_and_take() stays quiet before it gives up. A ferroDAC that crashed or was
 # killed can take a moment to be gone (Windows collects its error report first), and
 # somebody who starts it twice by accident should not wonder for long: 3 s. One that says
-# it is closing is about to be gone, and writing the last data takes seconds (the store
-# writer gives each of its threads up to 10 s): 10 s, then it is worth a word.
+# it is closing is about to be gone, and its last work takes seconds (the store writer
+# gives each of its threads up to 10 s, main() a push or fetch 5 s): 10 s, then it is
+# worth a word.
 WAIT_S = 3.0
 CLOSING_WAIT_S = 10.0
 _POLL_S = 0.1
@@ -123,7 +124,7 @@ def take(folder: str) -> FolderLock:
     me = Holder(pc=_pc_name(), pid=os.getpid(), version=__version__,
                 started=time.strftime("%Y-%m-%d %H:%M:%S"))
     try:
-        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o666)
+        fd, writable = _open(path)
     except OSError as exc:
         return FolderLock(path, None, me, problem=str(exc))
     try:
@@ -132,7 +133,9 @@ def take(folder: str) -> FolderLock:
         os.close(fd)
         return FolderLock(path, None, me, problem=str(exc))
     if not ours:
-        holder = _read_holder(fd)
+        # (a file we may not write: the holder, most likely the same user, could not
+        # either, and what it says is about some earlier ferroDAC)
+        holder = _read_holder(fd) if writable else Holder()
         os.close(fd)
         raise InUse(path, holder)
     lock = FolderLock(path, fd, me)
@@ -155,6 +158,20 @@ def wait_and_take(folder: str) -> FolderLock:
             lock.waited_s = waited
             return lock
         time.sleep(_POLL_S)
+
+
+def _open(path: str) -> "tuple[int, bool]":
+    """The lock file, made if need be: (handle, may it be written)."""
+    binary = getattr(os, "O_BINARY", 0)
+    try:
+        return os.open(path, os.O_RDWR | os.O_CREAT | binary, 0o666), True
+    except PermissionError as exc:
+        # another account's file (ferroDAC ran once as root, say): it can be locked all
+        # the same, else every start from then on would go without the lock
+        try:
+            return os.open(path, os.O_RDONLY | binary), False
+        except OSError:
+            raise exc from None
 
 
 def _pc_name() -> str:

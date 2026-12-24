@@ -4555,7 +4555,7 @@ data folder" as a fact.
   held until the process has ended, not until the window closes: threads write after that.
 - **A second start** shows one message (ferroDAC is already running on this PC, or on
   PC X when the folder is shared; [Try again] [Close]) and touches nothing else. Closed,
-  it exits with code 3. It leaves one line in `<data folder>/second-starts.log` (and on
+  it exits with code 4. It leaves one line in `<data folder>/second-starts.log` (and on
   stderr), not in `ferrodac.log`, which belongs to the running app.
 - **Nobody is ever locked out.** The lock is the operating system's (`flock` on Linux and
   macOS, `LockFile` on Windows) and ends with the process, also after a crash, a kill or a
@@ -4564,12 +4564,26 @@ data folder" as a fact.
   cannot be locked (read-only, no permission, a network folder without locks) is used
   unlocked as before, with a warning in the log. Children (git, the web view) do not
   inherit the lock. What does keep it is a ferroDAC that hangs, also one without a window:
-  the message says to end that process, and its details name it.
+  the message says to end that process, and its details name it. It says so only from two
+  minutes after that ferroDAC's start on: before, it may still be loading, and the message
+  says that instead.
 - **Closing takes time.** A second start waits 3 s before it says anything, for a process
   that crashed or was killed and is not quite gone. Once the window is closed, the running
   app writes into the file that it is closing; then the wait is 10 s (the store writer
   gives each of its threads up to 10 s for the last data), and after that the message says
   "still closing".
+- **Closing does not wait for a hub that is gone.** The process, and with it the lock,
+  lasts until the last background task is done. A sync that hung at closing kept it for
+  the two minutes git is given, and on Windows for longer: `subprocess.run` ends git there
+  but not its `git-remote-https`, and then waits for that one's output without a limit. So
+  5 s after the window is gone the app ends every git that waits for a server (fetch,
+  push, pull, clone, the backup bundle before a first sync), with its helpers, and starts
+  no more of them (`ferrodac/core/proc.py`, `stoppable`). The next sync does it again.
+  Calls to the hub have limits of their own (30 s at most for a page of an export).
+- **Everything else is finished, however long it takes:** commits, merges, exports,
+  backups, pinning into the store. A limit that ends the process as a whole was considered
+  and rejected: it would leave a project in the middle of a merge, which refuses every
+  later sync until somebody uses git by hand, or take an export the user asked for.
 - **The text in the file** (PC, process id, version, start time, closing) serves the
   message only. If it cannot be read, the message names no PC. On Windows the locked byte
   lies 1 GiB into the file, where there is no text: a locked range cannot be read by

@@ -16,7 +16,13 @@ from qtpy.QtWidgets import QMessageBox
 
 from ..core.folderlock import FolderLock, Holder, InUse, take
 
-EXIT_IN_USE = 3                      # main()'s exit code: closed without having started
+# main()'s exit code: closed without having started. (3 is a forced exit, a device
+# thread that did not finish: core/manager.py.)
+EXIT_IN_USE = 4
+
+# So long after its start the first ferroDAC may well be loading still, without a window:
+# a cold start, a virus scanner, many extensions. Nobody is told to end it before that.
+_LOADING_S = 120
 
 # Second starts leave their line here, beside ferrodac.log and not in it: that file is
 # open in the running app, which may be about to roll it over.
@@ -68,13 +74,30 @@ def message(holder: Holder) -> tuple[str, str]:
            else "end the ferroDAC process")
     if holder.closing:
         return ("ferroDAC is still closing on this PC.",
-                "It is saving the last data. Wait a moment, then press Try again.\n\n"
-                f"If it does not finish, {end}, then press Try again.")
+                "It is finishing its last work: saving data, an export, or an exchange "
+                "with the hub. Wait a moment, then press Try again.\n\n"
+                f"If it has not finished after some minutes, {end}, then press "
+                "Try again.")
+    if 0 <= _age(holder) < _LOADING_S:
+        return ("ferroDAC is already running on this PC.",
+                f"It was started at {holder.started[11:16]} and may still be loading. "
+                "Give it a moment, then look for its window in the taskbar. Only one "
+                "ferroDAC at a time can use the data folder.\n\n"
+                "If there is no window after two minutes, press Try again.")
     return ("ferroDAC is already running on this PC.",
             "Look for its window in the taskbar. Only one ferroDAC at a time can use "
             "the data folder.\n\n"
             f"If there is no window, or it does not respond, {end}, then press "
             "Try again.")
+
+
+def _age(holder: Holder) -> float:
+    """Seconds since the holder was started; -1 if it does not say, or a clock was set."""
+    try:
+        began = time.mktime(time.strptime(holder.started, "%Y-%m-%d %H:%M:%S"))
+    except (ValueError, OverflowError):
+        return -1.0
+    return max(time.time() - began, -1.0)
 
 
 def details(holder: Holder, folder: str) -> str:

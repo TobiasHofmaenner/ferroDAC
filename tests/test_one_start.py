@@ -9,6 +9,7 @@ import json
 import os
 import queue
 import signal
+import socket
 import subprocess
 import sys
 import textwrap
@@ -56,6 +57,14 @@ _APP = textwrap.dedent("""
             for w in QApplication.topLevelWidgets():
                 if isinstance(w, MainWindow):
                     w.close()
+        elif what.startswith("sync with "):      # as a project's sync does it
+            def sync(repo):
+                repo.set_remote(what[10:], allow_local=False)
+                say("SYNCING")
+                return repo.sync()
+            win = next(w for w in QApplication.topLevelWidgets()
+                       if isinstance(w, MainWindow))
+            win._git_ops.run(win._project_mgr.active.path, sync, title="Syncing")
         elif what == "start children":
             sleep = [sys.executable, "-c", "import time; time.sleep(120)"]
             _ok, qt_child = QProcess.startDetached(sleep[0], sleep[1:])
@@ -226,8 +235,8 @@ def test_a_second_start_says_so_and_touches_nothing(tmp_path, start, folder):
     assert str(folder) in said["details"]
     assert str(first.proc.pid) not in said["text"] + said["info"]
     second.tell("press Close")
-    assert second.expect("ENDED") == 3
-    second.ended(3)
+    assert second.expect("ENDED") == 4            # (3: a device thread did not finish)
+    second.ended(4)
 
     after = _files(tmp_path / "home")
     _mtime, note = after.pop("Documents/ferroDAC/second-starts.log")
@@ -286,6 +295,38 @@ def test_a_start_while_the_first_is_closing_waits_and_starts(start, folder):
     second.ended(0)
 
 
+def test_a_sync_that_hangs_at_closing_does_not_keep_the_next_start_out(start):
+    """The hub's git server accepts and never answers. The window is gone and the data is
+    saved, but the process lived, and kept the folder locked, for the 120 s git is given
+    (on Windows longer): the next start gave up after 10 s with a message."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        url = f"http://127.0.0.1:{server.getsockname()[1]}/x.git"
+        first = start()
+        first.expect("RUNNING")
+        first.tell(f"sync with {url}")
+        first.expect("SYNCING")
+        connection, _addr = server.accept()       # it has asked, and waits
+        with connection:
+            helpers = _git_processes(url)
+            assert helpers
+            first.tell("close")
+            first.expect("ENDED")
+            second = start()
+            second.expect("RUNNING")              # without a message
+            first.ended(0)                        # by itself, not forced out
+            assert not _git_processes(url)
+    second.tell("close")
+    second.expect("ENDED")
+    second.ended(0)
+
+
+def _git_processes(url) -> list:
+    """The git processes (fetch's helpers) that were given `url`."""
+    out = subprocess.run(["ps", "-A", "-o", "args="], capture_output=True, text=True,
+                         check=True).stdout
+    return [line for line in out.splitlines() if url in line and "git" in line]
+
+
 def test_after_a_kill_the_next_start_works_at_once(start, folder):
     """…also while children of the killed one live on (a git, a web view)."""
     first = start()
@@ -325,7 +366,7 @@ def test_a_folder_that_cannot_be_locked_starts_with_a_warning(start, folder, why
         app.tell("close")
         app.expect("ENDED")
         app.ended(0)
-        (folder / "ferrodac.lock").chmod(0o444)
+        (folder / "ferrodac.lock").unlink()       # (that alone could be locked)
         folder.chmod(0o555)
     try:
         app = start(why)
@@ -343,7 +384,7 @@ def test_the_words():
     from ferrodac.core.folderlock import Holder, _pc_name
     from ferrodac.ui.onestart import details, message
     here = Holder(pc=_pc_name().upper(), pid=4711, version="1.5.0",
-                  started="2026-12-24 11:20:33")
+                  started="2026-12-23 11:20:33")
     there = Holder(pc="LAB-7", pid=4711)
     closing = Holder(pc=_pc_name(), pid=4711, closing=True)
     closing_there = Holder(pc="LAB-7", closing=True)
@@ -359,8 +400,32 @@ def test_the_words():
         assert "4711" not in what + advice
     assert details(here, "/data").splitlines() == [
         "Data folder: /data", "In use by: ferroDAC 1.5.0", f"PC: {here.pc}",
-        "Process id: 4711", "Started: 2026-12-24 11:20:33"]
+        "Process id: 4711", "Started: 2026-12-23 11:20:33"]
     assert "(unknown)" in details(Holder(), "/data")
+
+
+def test_nobody_is_told_to_end_a_ferrodac_that_is_still_loading():
+    """A slow start has no window yet, and somebody clicks again: "if there is no window,
+    end it" would kill it. That advice comes once it had the time to load."""
+    from ferrodac.core.folderlock import Holder, _pc_name
+    from ferrodac.ui.onestart import message
+
+    def advice(seconds_ago):
+        started = time.localtime(time.time() - seconds_ago)
+        what, how = message(Holder(pc=_pc_name(), started=time.strftime(
+            "%Y-%m-%d %H:%M:%S", started)))
+        assert what == "ferroDAC is already running on this PC."
+        return how, time.strftime("%H:%M", started)
+    how, at = advice(5)
+    assert f"started at {at} and may still be loading" in how
+    assert "end " not in how and "Try again" in how
+    for seconds_ago in (200, -3600):              # (or somebody set the clock)
+        how, _at = advice(seconds_ago)
+        assert "loading" not in how
+        assert "If there is no window" in how and "end " in how
+    assert "loading" not in message(Holder(pc=_pc_name(), started="yesterday"))[1]
+    assert "may still be loading" not in message(Holder(pc="LAB-7", started=time.strftime(
+        "%Y-%m-%d %H:%M:%S")))[1]
 
 
 def test_the_notes_of_second_starts_do_not_grow_for_ever(tmp_path, capfd):

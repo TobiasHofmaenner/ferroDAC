@@ -181,6 +181,32 @@ def test_a_folder_that_cannot_be_locked_is_used_unlocked(tmp_path, monkeypatch):
     assert lock.waited_s < 1
 
 
+def test_a_file_of_another_account_is_locked_all_the_same(tmp_path, monkeypatch):
+    """ferroDAC ran here once as root, say: every start after that by the usual user went
+    without the lock, for good."""
+    path = tmp_path / FILE_NAME
+    path.write_text('{"pc": "' + folderlock._pc_name() + '", "pid": 7, "closing": true}')
+    path.chmod(0o444)
+    if os.access(path, os.W_OK):                   # root may write it all the same
+        real = os.open
+
+        def refuse(name, flags, *args, **kw):
+            if flags & os.O_RDWR:
+                raise PermissionError(errno.EACCES, "Permission denied", name)
+            return real(name, flags, *args, **kw)
+        monkeypatch.setattr(os, "open", refuse)
+    before = path.read_bytes()
+    lock = take(str(tmp_path))
+    try:
+        assert not lock.problem
+        lock.say_closing()                         # nobody can write it: harmless
+        assert path.read_bytes() == before
+        assert _in_use(tmp_path) == Holder()       # not what the old text says
+    finally:
+        lock.release()
+        path.chmod(0o666)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="flock()'s errors")
 def test_eacces_means_somebody_has_it_only_on_a_windows_share(tmp_path, monkeypatch):
     """Linux on an SMB share reports a lock held elsewhere as EACCES, and then the file

@@ -184,9 +184,10 @@ class ExtensionManager:
 
     # -- git install (clone + pin) -------------------------------------------
     def _git(self, args, cwd=None) -> str:
-        try:
+        try:                    # (no time limit: closing the app must end a hung one)
             return run_hidden(["git", *args], cwd=cwd, check=True,
-                              capture_output=True, text=True).stdout
+                              capture_output=True, text=True,
+                              stoppable=args[0] in ("clone", "fetch")).stdout
         except FileNotFoundError as exc:
             raise ExtensionError("git is not installed") from exc
         except subprocess.CalledProcessError as exc:
@@ -207,7 +208,11 @@ class ExtensionManager:
         else:
             if os.path.exists(dest):
                 shutil.rmtree(dest, ignore_errors=True)
-            self._git(["clone", "--", url, dest])
+            try:
+                self._git(["clone", "--", url, dest])
+            except subprocess.TimeoutExpired:       # stopped: no half clone, which the
+                shutil.rmtree(dest, ignore_errors=True)     # next install would fetch into
+                raise
         if ref:
             self._git(["checkout", ref], cwd=dest)
         sha = self._git(["rev-parse", "HEAD"], cwd=dest).strip()

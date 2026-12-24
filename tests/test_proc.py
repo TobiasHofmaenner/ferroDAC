@@ -5,11 +5,18 @@ console-subsystem child it starts (git, tesseract, ffmpeg) would get a console
 window of its own that flashes up while it runs. run_hidden OR-s CREATE_NO_WINDOW
 into creationflags on win32 and is plain subprocess.run elsewhere; the AST scan
 keeps new raw subprocess launches from creeping back into ferrodac/.
+
+A "stoppable" child (a git that waits for a server) ends soon after the app is closed,
+with the helpers it started; test_one_start.py has that with the real app.
 """
 import ast
 import subprocess
 import sys
+import threading
+import time
 from pathlib import Path
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 PKG = ROOT / "ferrodac"
@@ -62,10 +69,114 @@ def test_run_hidden_passthrough_elsewhere(monkeypatch):
         assert r.returncode == 0 and r.stdout.strip() == "42"
 
 
+# A child that starts a helper, which holds the child's output open: git and its
+# git-remote-https. The helper says its process id and that it runs in `where`.
+_WITH_HELPER = """
+import subprocess, sys, time
+helper = ("import os, sys, time; f = open(sys.argv[1], 'w'); f.write(str(os.getpid()));"
+          " f.close(); time.sleep(60)")
+subprocess.Popen([sys.executable, "-c", helper, sys.argv[1]])
+time.sleep(60)
+"""
+
+
+def _run_with_helper(tmp_path, **kw):
+    """Start _WITH_HELPER through run_hidden on a thread; (thread, its result box, the
+    helper's process id) once the helper runs."""
+    from ferrodac.core import proc
+    where, box = tmp_path / "helper", {}
+
+    def run():
+        try:
+            box["done"] = proc.run_hidden(
+                [sys.executable, "-c", _WITH_HELPER, str(where)], capture_output=True,
+                text=True, **kw)
+        except Exception as exc:          # noqa: BLE001 — looked at by the test
+            box["raised"] = exc
+        box["at"] = time.monotonic()
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    deadline = time.monotonic() + 30
+    while not (where.exists() and where.read_text().strip()):
+        assert time.monotonic() < deadline and t.is_alive(), box
+        time.sleep(0.02)
+    return t, box, int(where.read_text())
+
+
+def _gone(pid: int) -> bool:
+    """The process has ended (within a few seconds)."""
+    for _ in range(100):
+        if sys.platform == "win32":
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                                 capture_output=True, text=True).stdout
+            alive = str(pid) in out.split()
+        else:
+            out = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)],
+                                 capture_output=True, text=True).stdout.strip()
+            alive = bool(out) and not out.startswith("Z")
+        if not alive:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+@pytest.fixture
+def leaving(monkeypatch):
+    """The app may be told to leave in here; the rest of the test run is not leaving."""
+    from ferrodac.core import proc
+    monkeypatch.setattr(proc, "_stop_at", None)
+    return proc
+
+
+def test_a_stoppable_child_is_run_like_any_other(leaving):
+    say = "import sys; print('out'); print('err', file=sys.stderr); sys.exit(%d)"
+    r = leaving.run_hidden([sys.executable, "-c", say % 3], capture_output=True,
+                           text=True, timeout=30, stoppable=True)
+    assert (r.returncode, r.stdout, r.stderr) == (3, "out\n", "err\n")
+    with pytest.raises(subprocess.CalledProcessError) as failed:
+        leaving.run_hidden([sys.executable, "-c", say % 3], capture_output=True,
+                           text=True, check=True, stoppable=True)
+    assert (failed.value.returncode, failed.value.stderr) == (3, "err\n")
+    with pytest.raises(FileNotFoundError):
+        leaving.run_hidden(["no-such-program-here"], stoppable=True)
+
+
+def test_time_up_ends_the_childs_helpers_too(leaving, tmp_path):
+    """On Windows subprocess.run's own timeout did not end at all here: it waits for the
+    end of the output, which the helper holds open."""
+    t, box, helper = _run_with_helper(tmp_path, timeout=3, stoppable=True)
+    t.join(20)
+    assert isinstance(box.get("raised"), subprocess.TimeoutExpired), box
+    assert box["raised"].timeout == 3
+    assert _gone(helper)
+
+
+def test_leaving_ends_a_stoppable_child_and_starts_no_more(leaving, tmp_path):
+    t, box, helper = _run_with_helper(tmp_path, stoppable=True)     # without a limit
+    time.sleep(0.6)
+    assert t.is_alive()
+    asked = time.monotonic()
+    leaving.stop_children_in(1.0)
+    t.join(20)
+    assert isinstance(box.get("raised"), subprocess.TimeoutExpired), box
+    assert box["at"] - asked >= 1.0       # it had its second
+    assert _gone(helper)
+
+    ran = tmp_path / "ran"
+    touch = [sys.executable, "-c", "import sys; open(sys.argv[1], 'w').close()", str(ran)]
+    with pytest.raises(subprocess.TimeoutExpired):
+        leaving.run_hidden(touch, timeout=30, stoppable=True)
+    assert not ran.exists()
+    leaving.run_hidden(touch, timeout=30, check=True)     # a commit or a merge still runs
+    assert ran.exists()
+
+
 # Raw process launches that are allowed to stay: (repo-relative path, call) -> why.
 _ALLOWED = {
     ("ferrodac/core/proc.py", "subprocess.run"):
-        "run_hidden itself",
+        "run_hidden itself (and what ends a stoppable child)",
+    ("ferrodac/core/proc.py", "subprocess.Popen"):
+        "run_hidden itself, for a stoppable child",
     ("ferrodac/__init__.py", "subprocess.run"):
         "dev-checkout git describe; a frozen exe returns before it runs",
     ("ferrodac/ui/app.py", "subprocess.Popen"):

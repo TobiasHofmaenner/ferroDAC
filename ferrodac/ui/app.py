@@ -8330,6 +8330,13 @@ def _configure_video_encoding() -> None:
         "using software H.264 — a prior run found no usable hardware encoder here")
 
 
+# How long a push or fetch may go on once the window is closed: enough for the usual one
+# (a second or two), so that what was just saved still reaches the others. With the rest
+# of the shutdown it stays inside the 10 s a next start waits without a word
+# (folderlock.CLOSING_WAIT_S). A longer one is done again by the next sync.
+GIT_GRACE_S = 5.0
+
+
 def _make_app(argv) -> QApplication:
     """The process's one QApplication: name, icon and theme."""
     import sys
@@ -8359,6 +8366,7 @@ def main(argv=None) -> int:
     from .. import __version__
     from ..core import folderlock
     from ..core.identity import DeviceRegistry
+    from ..core.proc import stop_children_in
     from ..core.secretstore import SecretStore
 
     # First of all, before the log below is rolled over: is a ferroDAC running on this
@@ -8444,4 +8452,8 @@ def main(argv=None) -> int:
     # per undescribed device, i.e. the project-load popup spam.
     manager.device_added.connect(win._maybe_prompt_device_meta)
     win.maybe_autoconnect()                # reconnect to the last hub if we were linked
-    return app.exec()
+    code = app.exec()
+    # the window is gone and the data is saved, but the process, and with it the folder's
+    # lock, lasts until its last background task is done: none may wait for a dead hub
+    stop_children_in(GIT_GRACE_S)
+    return code
