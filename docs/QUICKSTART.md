@@ -19,7 +19,8 @@ simulated devices, so you can try every step at your desk first.
 
 Your data (the always-on store, projects, tags, the saved session) lives in
 `Documents/ferroDAC`. Deleting the unzipped folder never touches it, so
-upgrading is: unzip the new version, start it.
+upgrading is: close ferroDAC, unzip the new version, start it. Only one ferroDAC at a
+time can use that data folder.
 
 ## 2. Add a device
 
@@ -541,6 +542,10 @@ before the sync ends, the status bar says the layout was not added.
   Windows, `~/.config/ferroDAC` on Linux). Added again, the instrument records
   as a new device, and its earlier data stays under the old one; to keep one
   history, close ferroDAC and put a backup of that file back first.
+- *"ferroDAC is already running"*: another ferroDAC uses the same data folder. Go to
+  its window, or close it and press **Try again**. If you just closed it, it may still be
+  saving; give it a moment. If there is no window, end ferroDAC in the Task Manager; the
+  message's details show its process id.
 - *The first device scan on Windows is slow*: known, and being worked on.
   Cameras appear at once (and the simulated devices, with **Show simulated
   devices** ticked); serial instruments follow.

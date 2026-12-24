@@ -319,7 +319,13 @@ def test_a_folder_that_cannot_be_locked_starts_with_a_warning(start, folder, why
     folder.mkdir(parents=True)
     if why == "something else has the name":
         (folder / "ferrodac.lock").mkdir()
-    if why == "read-only folder":
+    if why == "read-only folder":                 # (one that was in use: without any
+        app = start()                             # project the app never could start)
+        app.expect("RUNNING")
+        app.tell("close")
+        app.expect("ENDED")
+        app.ended(0)
+        (folder / "ferrodac.lock").chmod(0o444)
         folder.chmod(0o555)
     try:
         app = start(why)

@@ -4542,6 +4542,51 @@ annotations→notes, nudging); the Python SDK + scaffolded notebooks.
 - **Observability of ferroDAC itself:** structured logs + health from every
   driver process and the orchestrator.
 
+### 17.1 The start: one ferroDAC per data folder (decided 2026-12-22, built 2026-12-24, 1.5.0)
+
+Up to 1.4.6 nothing stopped a second start on the same data folder
+(`<Documents>/ferroDAC`). Both processes then wrote the same store, `tags.json`,
+`samples.json`, project folders and git clones, fought over the serial ports, and the
+second start renamed the running app's log away. The files engine needs "one writer per
+data folder" as a fact.
+
+- **The first thing `main()` does** is lock `<data folder>/ferrodac.lock`: before the log
+  is rolled over, before the registry, the secrets, the extensions and the drivers. It is
+  held until the process has ended, not until the window closes: threads write after that.
+- **A second start** shows one message (ferroDAC is already running on this PC, or on
+  PC X when the folder is shared; [Try again] [Close]) and touches nothing else. Closed,
+  it exits with code 3. It leaves one line in `<data folder>/second-starts.log` (and on
+  stderr), not in `ferrodac.log`, which belongs to the running app.
+- **Nobody is ever locked out.** The lock is the operating system's (`flock` on Linux and
+  macOS, `LockFile` on Windows) and ends with the process, also after a crash, a kill or a
+  power cut. Neither the existence of the file nor the process id in it decides anything:
+  ids are reused, which also ruled out `QLockFile` and its stale check. A folder that
+  cannot be locked (read-only, no permission, a network folder without locks) is used
+  unlocked as before, with a warning in the log. Children (git, the web view) do not
+  inherit the lock. What does keep it is a ferroDAC that hangs, also one without a window:
+  the message says to end that process, and its details name it.
+- **Closing takes time.** A second start waits 3 s before it says anything, for a process
+  that crashed or was killed and is not quite gone. Once the window is closed, the running
+  app writes into the file that it is closing; then the wait is 10 s (the store writer
+  gives each of its threads up to 10 s for the last data), and after that the message says
+  "still closing".
+- **The text in the file** (PC, process id, version, start time, closing) serves the
+  message only. If it cannot be read, the message names no PC. On Windows the locked byte
+  lies 1 GiB into the file, where there is no text: a locked range cannot be read by
+  others, and in a Documents folder kept by OneDrive the file has to stay readable. The
+  file is never deleted: deleting it while it is locked would let the next start lock a
+  new one.
+- **What it does not cover.** 1.4.x does not know the lock: a 1.4.6 that runs beside a
+  1.5.0 on the same folder is not noticed, by either. Two PCs that sync a data folder
+  through OneDrive or Nextcloud each have their own copy of the file and are not kept
+  apart. On a folder shared over the network, a PC that loses its power keeps the lock
+  until the file server gives it up.
+
+The lock is `ferrodac/core/folderlock.py` (no Qt, so a start without a window can take it
+as well), the message `ferrodac/ui/onestart.py`. Only `main()` takes it: the tests, the
+harness and `--self-check` build their windows without it. Two data folders on one PC do
+not meet.
+
 ---
 
 ## 18. Future modalities — semantic overlays (recorded 2026-06-20)
