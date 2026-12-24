@@ -1,9 +1,10 @@
-"""The 1.4.1 backup floor in ProjectRepo (DESIGN §8.2; R0 items 13 and 15 plus the
+"""The backup floor in ProjectRepo (DESIGN §8.2; R0 items 13 and 15 plus the
 commit trailers): the first sync of a clone by this version backs it up first (tag
-+ verified bundle, a watermark in .git/ferrodac/), a failed backup stops the sync
-with the reason, every sync removes a newer version's .git/info/attributes block,
-and every commit the app makes carries the version and bench trailers. Qt-free,
-offline (a bare repo stands in for the hub's)."""
++ verified bundle + the files git does not hold, a watermark in .git/ferrodac/), also
+where 1.4.1 took its own, a failed backup stops the sync with the reason, every sync
+removes a newer version's .git/info/attributes block, and every commit the app makes
+carries the version and bench trailers. Going back with a backup gives the project as
+it was. Qt-free, offline (a bare repo stands in for the hub's)."""
 
 import glob
 import json
@@ -217,7 +218,7 @@ def test_first_sync_of_a_folder_without_git_backs_it_up_once(tmp_path, git_isola
     _write(folder, "reports/run_1/data.csv", "t,v\n1,2\n")
     repo = ProjectRepo(str(folder))
     repo.set_remote(str(bare), allow_local=True)          # what the sync service does
-    backup_dir = tmp_path / "data" / "pre-1.4.1"
+    backup_dir = tmp_path / "data" / "pre-1.5.0"
     caplog.set_level(logging.INFO, logger="ferrodac.core.projectgit")
     res = repo.sync(backup_dir=str(backup_dir), backup_name="p1")
     assert res.ok, res
@@ -229,25 +230,25 @@ def test_first_sync_of_a_folder_without_git_backs_it_up_once(tmp_path, git_isola
                           capture_output=True).returncode == 0
     # the watermark: in .git/ferrodac/ (never tracked), with the residue
     state = json.loads((folder / ".git" / "ferrodac" / "backup.json").read_text())
-    f1 = state["f1"]
-    assert f1["bundle"] == bundle and f1["release"] == "1.4.1"
-    assert f1["version"] == "1.4.1+test"
-    assert sorted(f1["residue"]["files"]) == ["A\t.gitignore", "A\tREADME.md",
+    note = state["pre-1.5.0"]
+    assert note["bundle"] == bundle and note["release"] == "1.5.0"
+    assert note["version"] == "1.4.1+test"
+    assert sorted(note["residue"]["files"]) == ["A\t.gitignore", "A\tREADME.md",
                                               "A\tproject.json",
                                               "A\treports/run_1/data.csv"]
     assert "reports/run_1/data.csv" in caplog.text and "first sync of" in caplog.text
     # the tag marks the residue commit; it stays local
-    tag = f1["tag"]
-    assert tag.startswith("ferrodac-pre-1.4.1-")
-    assert _git(folder, "rev-parse", f"{tag}^{{commit}}") == f1["head"] \
-        == f1["residue"]["commit"]
+    tag = note["tag"]
+    assert tag.startswith("ferrodac-pre-1.5.0-")
+    assert _git(folder, "rev-parse", f"{tag}^{{commit}}") == note["head"] \
+        == note["residue"]["commit"]
     assert _git(bare, "tag", "--list") == ""
     assert "ferrodac" not in _git(folder, "ls-files")
     # restore: a clone of the bundle is the folder as it was before the merge
     restored = tmp_path / "restored"
     subprocess.run(["git", "clone", "-q", bundle, str(restored)], check=True,
                    capture_output=True)
-    assert _git(restored, "rev-parse", "HEAD") == f1["head"]
+    assert _git(restored, "rev-parse", "HEAD") == note["head"]
     assert (restored / "README.md").read_text() == "# my own notes\n"
     assert (restored / "reports/run_1/data.csv").read_text() == "t,v\n1,2\n"
     assert tag in _git(restored, "tag", "--list")
@@ -271,12 +272,12 @@ def test_first_sync_of_a_dirty_clone_backs_up_its_residue_commit(tmp_path,
     before = ra.head()
     res = ra.sync(backup_dir=str(tmp_path / "bk"), backup_name="p2")
     assert res.ok and res.pushed, res
-    f1 = ra.f1_backup()
-    assert f1["residue"]["files"] == ["M\tproject.json"] and f1["residue"]["count"] == 1
-    assert _git(a, "rev-parse", f"{f1['residue']['commit']}^") == before
+    note = ra.backup()
+    assert note["residue"]["files"] == ["M\tproject.json"] and note["residue"]["count"] == 1
+    assert _git(a, "rev-parse", f"{note['residue']['commit']}^") == before
     assert "1 file not committed before" in res.backup
     restored = tmp_path / "restored"
-    subprocess.run(["git", "clone", "-q", f1["bundle"], str(restored)], check=True,
+    subprocess.run(["git", "clone", "-q", note["bundle"], str(restored)], check=True,
                    capture_output=True)
     assert "re-applied" in (restored / "project.json").read_text()
 
@@ -290,8 +291,8 @@ def test_a_clean_clone_is_backed_up_without_a_residue(tmp_path, git_isolated):
     ra = ProjectRepo(str(a))
     res = ra.sync(backup_dir=str(tmp_path / "bk"), backup_name="p3")
     assert res.ok and res.backup.endswith(".bundle."), res
-    f1 = ra.f1_backup()
-    assert "residue" not in f1 and f1["head"] == ra.head() and os.path.isfile(f1["bundle"])
+    note = ra.backup()
+    assert "residue" not in note and note["head"] == ra.head() and os.path.isfile(note["bundle"])
 
 
 def test_without_a_backup_dir_a_sync_takes_no_backup(tmp_path, git_isolated):
@@ -303,7 +304,7 @@ def test_without_a_backup_dir_a_sync_takes_no_backup(tmp_path, git_isolated):
     ProjectRepo.clone(str(bare), str(a), allow_local=True)
     ra = ProjectRepo(str(a))
     res = ra.sync()
-    assert res.ok and res.backup == "" and ra.f1_backup() == {}
+    assert res.ok and res.backup == "" and ra.backup() == {}
     assert not (a / ".git" / "ferrodac").exists()
 
 
@@ -321,14 +322,14 @@ def test_a_failed_backup_stops_the_sync_and_the_next_sync_retries(tmp_path,
     _write(a, "mine.txt", "mine\n")
     blocker = tmp_path / "data"
     blocker.write_text("a file where the backup folder should be\n")
-    res = ra.sync(backup_dir=str(blocker / "pre-1.4.1"), backup_name="p4")
+    res = ra.sync(backup_dir=str(blocker / "pre-1.5.0"), backup_name="p4")
     assert not res.ok and not res.pushed and res.pulled == [], res
     assert res.message.startswith("Not synced: the backup before this version's first "
                                   "sync failed: cannot create "), res.message
     assert "nothing was fetched or pushed" in res.message
     assert not (a / "theirs.txt").exists()                # nothing merged
     assert _git(bare, "rev-parse", "main") == hub_head    # nothing published
-    assert ra.f1_backup() == {} and _git(a, "tag", "--list") == ""
+    assert ra.backup() == {} and _git(a, "tag", "--list") == ""
     # a bundle git cannot write: no tag and no partial bundle stay behind
     blocker.unlink()
     real = ra._git
@@ -339,28 +340,28 @@ def test_a_failed_backup_stops_the_sync_and_the_next_sync_retries(tmp_path,
             return subprocess.CompletedProcess(args, 128, "", "fatal: write error")
         return real(*args, **kw)
     ra._git = bad_bundle
-    res = ra.sync(backup_dir=str(blocker / "pre-1.4.1"), backup_name="p4")
+    res = ra.sync(backup_dir=str(blocker / "pre-1.5.0"), backup_name="p4")
     assert not res.ok and "fatal: write error" in res.message, res
-    assert _bundles(blocker / "pre-1.4.1") == [] and _git(a, "tag", "--list") == ""
-    assert ra.f1_backup() == {} and not (a / "theirs.txt").exists()
+    assert _bundles(blocker / "pre-1.5.0") == [] and _git(a, "tag", "--list") == ""
+    assert ra.backup() == {} and not (a / "theirs.txt").exists()
     # a bundle that does not verify is not a backup either
     def bad_verify(*args, **kw):
         if args[:2] == ("bundle", "verify"):
             return subprocess.CompletedProcess(args, 1, "", "error: bad bundle")
         return real(*args, **kw)
     ra._git = bad_verify
-    res = ra.sync(backup_dir=str(blocker / "pre-1.4.1"), backup_name="p4")
+    res = ra.sync(backup_dir=str(blocker / "pre-1.5.0"), backup_name="p4")
     assert not res.ok and "does not verify" in res.message, res
-    assert _bundles(blocker / "pre-1.4.1") == [] and ra.f1_backup() == {}
+    assert _bundles(blocker / "pre-1.5.0") == [] and ra.backup() == {}
     # the next sync takes the backup and goes on
     ra._git = real
-    res = ra.sync(backup_dir=str(blocker / "pre-1.4.1"), backup_name="p4")
+    res = ra.sync(backup_dir=str(blocker / "pre-1.5.0"), backup_name="p4")
     assert res.ok and res.pushed and res.backup, res
-    assert (a / "theirs.txt").exists() and len(_bundles(blocker / "pre-1.4.1")) == 1
-    assert ra.f1_backup()["residue"]["files"] == ["A\tmine.txt"]   # the 1st attempt's
+    assert (a / "theirs.txt").exists() and len(_bundles(blocker / "pre-1.5.0")) == 1
+    assert ra.backup()["residue"]["files"] == ["A\tmine.txt"]   # the 1st attempt's
     assert "1 file not committed before" in res.backup
     state = json.loads((a / ".git" / "ferrodac" / "backup.json").read_text())
-    assert set(state) == {"f1"}
+    assert set(state) == {"pre-1.5.0"}
 
 
 def test_an_empty_folder_needs_no_backup(tmp_path, git_isolated):
@@ -372,7 +373,7 @@ def test_an_empty_folder_needs_no_backup(tmp_path, git_isolated):
     repo.set_remote(str(bare), allow_local=True)
     res = repo.sync(backup_dir=str(tmp_path / "bk"), backup_name="p5")
     assert res.ok and res.backup == "" and (folder / "project.json").exists(), res
-    assert repo.f1_backup()["head"] == "" and not (tmp_path / "bk").exists()
+    assert repo.backup()["head"] == "" and not (tmp_path / "bk").exists()
 
 
 
@@ -392,7 +393,7 @@ def test_the_residue_is_listed_whatever_the_users_log_config(tmp_path, git_isola
     repo.set_remote(str(bare), allow_local=True)
     res = repo.sync(backup_dir=str(tmp_path / "bk"), backup_name="p7")
     assert res.ok, res
-    assert sorted(repo.f1_backup()["residue"]["files"]) == [
+    assert sorted(repo.backup()["residue"]["files"]) == [
         "A\t.gitignore", "A\tmine.txt", "A\tsub dir/ü.txt"]
     assert "3 files not committed before" in res.backup
 
@@ -422,7 +423,7 @@ def test_a_backup_that_times_out_says_so_and_leaves_nothing(tmp_path, git_isolat
     assert res.message.startswith("Not synced: the backup before this version's "
                                   "first sync failed: git timed out "), res.message
     assert os.listdir(bk) == [] and _git(a, "tag", "--list") == ""
-    assert ra.f1_backup() == {}
+    assert ra.backup() == {}
 
 
 def test_a_retry_keeps_the_first_attempts_residue(tmp_path, git_isolated):
@@ -439,13 +440,13 @@ def test_a_retry_keeps_the_first_attempts_residue(tmp_path, git_isolated):
     blocker = tmp_path / "data"
     blocker.write_text("not a folder\n")
     assert not ra.sync(backup_dir=str(blocker / "bk"), backup_name="p9").ok
-    first = ra._backup_state()["f1_residue"]
+    first = ra._backup_state()["pre-1.5.0 residue"]
     assert first["files"] == ["A\tleft-by-1.4.0.txt"]
     blocker.unlink()
     _write(a, "new-in-1.4.1.txt", "mine\n")
     res = ra.sync(backup_dir=str(blocker / "bk"), backup_name="p9")
     assert res.ok and res.backup, res
-    assert ra.f1_backup()["residue"] == first
+    assert ra.backup()["residue"] == first
     assert "1 file not committed before" in res.backup
 
 
@@ -489,10 +490,206 @@ def test_a_backup_that_would_eat_the_stores_free_space_floor_blocks_the_sync(
     assert res.message.startswith("Not synced: the backup before this version's "
                                   "first sync failed: not enough free space"), res
     assert _bundles(bk) == [] and _git(a, "tag", "--list") == ""
-    assert ra.f1_backup() == {} and not (a / "theirs.txt").exists()
+    assert ra.backup() == {} and not (a / "theirs.txt").exists()
     monkeypatch.setattr(projectgit, "_free_bytes", lambda path: floor + 10**9)
     res = ra.sync(backup_dir=str(bk), backup_name="p10", backup_keep_free=floor)
     assert res.ok and res.backup and len(_bundles(bk)) == 1, res
+
+# -- the backup of 1.5.0: beside 1.4.1's, with the files git does not hold -------------
+
+def _tree(folder, *without):
+    """{path: bytes} of a project folder, its .git and the paths ``without`` left out."""
+    return {rel: p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()
+            and (rel := p.relative_to(folder).as_posix()) not in without
+            and not rel.startswith(".git/")}
+
+
+def _bench_and_colleague(tmp_path, files):
+    """A bench's clone "a" of a project the colleague published, and the colleague's."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, files)
+    a = tmp_path / "a"
+    ProjectRepo.clone(str(bare), str(a), allow_local=True)
+    return a, ProjectRepo(str(a)), other, ro
+
+
+def test_a_clone_that_141_backed_up_gets_a_backup_of_this_release_too(
+        tmp_path, git_isolated, monkeypatch):
+    """1.5.0 merges what 1.4.x replaced, so the 1.4.1 backup does not count for it. What
+    1.4.1 left (its entry, a retry's note, tag and bundle) stays as it is: a 1.4.x that
+    opens the clone again finds its watermark and takes no second backup. And the
+    release after this one does not back everything up again."""
+    import ferrodac
+    a, ra, other, ro = _bench_and_colleague(tmp_path, {"project.json": '{"v": 1}\n'})
+    head = ra.head()
+    old = tmp_path / "pre-1.4.1" / "p1-20261216T101010Z.bundle"
+    old.parent.mkdir()
+    old.write_bytes(b"1.4.1's bundle\n")
+    _git(a, "tag", "ferrodac-pre-1.4.1-20261216T101010Z")
+    f1 = {"release": "1.4.1", "version": "1.4.6", "at": "2026-12-16T10:10:10Z",
+          "head": head, "tag": "ferrodac-pre-1.4.1-20261216T101010Z", "bundle": str(old)}
+    state = a / ".git" / "ferrodac" / "backup.json"
+    state.parent.mkdir()
+    state.write_text(json.dumps({"f1": f1, "f1_residue": {"commit": "x"}}))
+    assert ra.backup_due()
+    bk = tmp_path / "pre-1.5.0"
+    res = ra.sync(backup_dir=str(bk), backup_name="p1")
+    assert res.ok and res.backup and len(_bundles(bk)) == 1, res
+    data = json.loads(state.read_text())
+    assert data.pop("pre-1.5.0")["release"] == "1.5.0"
+    assert data == {"f1": f1, "f1_residue": {"commit": "x"}}
+    assert old.read_bytes() == b"1.4.1's bundle\n"
+    tags = _git(a, "tag", "--list").split()
+    assert len(tags) == 2 and _git(a, "rev-parse", f1["tag"]) == head
+    monkeypatch.setattr(ferrodac, "__version__", "1.5.1")
+    assert not ra.backup_due()
+    assert ra.sync(backup_dir=str(bk), backup_name="p1").backup == ""
+    assert len(_bundles(bk)) == 1 and _git(a, "tag", "--list").split() == tags
+
+
+def test_the_files_git_does_not_hold_are_copied_beside_the_bundle(tmp_path, git_isolated):
+    a, ra, _other, _ro = _bench_and_colleague(tmp_path, {"project.json": '{"v": 1}\n'})
+    _write(a, "working.json", '{"layout": {}}')
+    _write(a, "procedures/local.json", '{"enabled": {"leak": true}}')
+    _write(a, "procedures/local.json.corrupt-1", "not one of the two")
+    bk = tmp_path / "bk"
+    assert ra.sync(backup_dir=str(bk), backup_name="Bake-out: cell 3-p1").ok
+    [bundle] = _bundles(bk)
+    copies = bk / os.path.basename(bundle).removesuffix(".bundle")
+    assert copies.name.startswith("Bake-out-cell-3-p1-")      # whose they are
+    assert _tree(copies) == {"working.json": b'{"layout": {}}',
+                             "procedures/local.json": b'{"enabled": {"leak": true}}'}
+    note = ra.backup()
+    assert note["copies"] == str(copies)
+    assert note["copied"] == ["working.json", "procedures/local.json"]
+
+
+def test_a_copy_that_fails_leaves_nothing_and_stops_the_sync(tmp_path, git_isolated,
+                                                              monkeypatch):
+    from ferrodac.core import projectgit
+    a, ra, other, ro = _bench_and_colleague(tmp_path, {"project.json": '{"v": 1}\n'})
+    _write(other, "theirs.txt", "t\n")
+    assert ro.sync().ok
+    _write(a, "working.json", "{}")
+    _write(a, "procedures/local.json", "{}")
+    real = projectgit.shutil.copy2
+
+    def refused(src, dst):
+        if src.endswith("local.json"):
+            raise PermissionError(13, "used by another program")
+        return real(src, dst)
+    monkeypatch.setattr(projectgit.shutil, "copy2", refused)
+    bk = tmp_path / "bk"
+    res = ra.sync(backup_dir=str(bk), backup_name="p1")
+    assert not res.ok and "cannot copy procedures/local.json" in res.message, res
+    assert os.listdir(bk) == [] and _git(a, "tag", "--list") == ""
+    assert ra.backup_due() and not (a / "theirs.txt").exists()
+    monkeypatch.setattr(projectgit.shutil, "copy2", real)
+    res = ra.sync(backup_dir=str(bk), backup_name="p1")
+    assert res.ok and res.backup and (a / "theirs.txt").exists(), res
+
+
+def test_the_backup_can_be_taken_without_a_sync(tmp_path, git_isolated, monkeypatch):
+    """A hub record is merged into the files before any sync ran: whoever does that asks
+    ``backup_due`` (on the GUI thread, so without git) and calls ``back_up`` first."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bk = tmp_path / "bk"
+    assert not ProjectRepo(str(tmp_path / "not there")).backup_due()
+    assert ProjectRepo(str(tmp_path / "not there")).back_up(str(bk)) == (True, "")
+    assert not (tmp_path / "not there").exists()
+    (tmp_path / "empty").mkdir()
+    assert ProjectRepo(str(tmp_path / "empty")).back_up(str(bk)) == (True, "")
+    assert os.listdir(tmp_path / "empty") == []
+
+    folder = tmp_path / "hub copy"                 # what records made: never a git folder
+    _write(folder, "project.json", '{"v": 1}\n')
+    repo = ProjectRepo(str(folder))
+    with monkeypatch.context() as m:
+        m.setattr(repo, "_git", None)
+        assert repo.backup_due()
+    ok, line = repo.back_up(str(bk), "p1", author=("Ada", "ada@example.com"))
+    assert ok and line.startswith("backed up before this version's first sync: "), line
+    [bundle] = _bundles(bk)
+    assert _git(folder, "show", "HEAD:project.json") == '{"v": 1}'
+    assert _git(folder, "log", "-1", "--format=%an %s") == "Ada Before ferroDAC 1.5.0"
+    with monkeypatch.context() as m:
+        m.setattr(repo, "_git", None)
+        assert not repo.backup_due()
+        assert repo.back_up(str(bk), "p1") == (True, "")
+    assert _bundles(bk) == [bundle]
+
+
+def test_the_backup_says_why_it_cannot_be_taken_and_never_raises(tmp_path, git_isolated,
+                                                                 monkeypatch):
+    from ferrodac.core.projectgit import GIT_MISSING
+    a, ra, other, ro = _bench_and_colleague(tmp_path, {"f.txt": "1\n"})
+    _write(other, "f.txt", "theirs\n")
+    assert ro.sync().ok
+    _write(a, "f.txt", "mine\n")
+    assert ra.commit("mine")
+    _git(a, "fetch", "-q", "origin")
+    _git(a, "merge", "origin/main", check=False)          # stopped on the conflict
+    assert ra.back_up(str(tmp_path / "bk")) == (
+        False, "unresolved merge — resolve it with git first")
+    _git(a, "merge", "--abort")
+
+    def gone(*args, **kw):
+        raise FileNotFoundError(2, "git")
+    with monkeypatch.context() as m:
+        m.setattr(ra, "_git", gone)
+        assert ra.back_up(str(tmp_path / "bk")) == (False, GIT_MISSING)
+    assert ra.backup_due() and not (tmp_path / "bk").exists()
+
+
+def test_going_back_gives_the_project_as_it_was(tmp_path, git_isolated):
+    """DESIGN §8.2, "How to go back": the state before 1.5.0's first sync, uncommitted work
+    and the files git does not hold included, from the bundle alone and in the folder
+    itself; and there the next sync publishes it instead of undoing it."""
+    import shutil
+    clip = b"\x00clip"
+    a, ra, other, ro = _bench_and_colleague(tmp_path, {
+        "project.json": '{"v": 1}\n', "layouts/Main.json": '{"panels": []}',
+        "docs/notes.md": "# Notes\n", "docs/old.md": "old\n", "README.md": "# P\n"})
+    # the bench as 1.4.6 left it: changed, new, deleted and ignored files
+    _write(a, "layouts/Main.json", '{"panels": [1]}')
+    _write(a, "docs/Prüfbericht.md", "mine, never committed\n")
+    (a / "docs/old.md").unlink()
+    _write(a, "working.json", '{"mine": 1}')
+    _write(a, "procedures/local.json", '{"enabled": {}}')
+    (a / "media").mkdir()
+    (a / "media" / "run.mp4").write_bytes(clip)
+    before = _tree(a)
+    # a colleague's work arrives, and 1.5.0 goes on writing
+    _write(other, "docs/notes.md", "# Theirs\n")
+    _write(other, "docs/new.md", "new\n")
+    assert ro.sync().ok
+    bk = tmp_path / "bk"
+    res = ra.sync(backup_dir=str(bk), backup_name="p1")
+    assert res.ok and res.backup and "docs/new.md" in res.pulled, res
+    _write(a, "layouts/Main.json", '{"panels": [1, 2], "_conflicts": []}')
+    _write(a, "working.json", '{"format": "1.5.0"}')
+    _write(a, "procedures/local.json", '{"format": "1.5.0"}')
+    assert ra.sync(backup_dir=str(bk)).ok and _tree(a) != before
+    note = ra.backup()
+
+    # the folder is lost: the bundle, and the copies laid over it (no video clips)
+    new = tmp_path / "new"
+    subprocess.run(["git", "clone", "-q", note["bundle"], str(new)], check=True,
+                   capture_output=True)
+    shutil.copytree(note["copies"], new, dirs_exist_ok=True)
+    assert _tree(new) == {k: v for k, v in before.items() if k != "media/run.mp4"}
+
+    # the folder is there: its files as they were, the clip untouched
+    _git(a, "restore", f"--source={note['tag']}", "--staged", "--worktree", ":/")
+    shutil.copytree(note["copies"], a, dirs_exist_ok=True)
+    assert _tree(a) == before
+    res = ra.sync(backup_dir=str(bk))
+    assert res.ok and res.pushed and not res.backup and _tree(a) == before, res
+    assert ro.sync().ok                                    # … and so it is for everybody
+    assert _tree(other) == {k: v for k, v in before.items() if k not in (
+        "media/run.mp4", "working.json", "procedures/local.json")}
+
 
 # -- item 15: a newer version's .git/info/attributes block ----------------------------
 
@@ -572,7 +769,7 @@ def test_the_watermark_file_keeps_other_entries_and_never_loses_a_corrupt_one(
     res = ra.sync(backup_dir=str(tmp_path / "bk"), backup_name="p6")
     assert res.ok and res.backup, res
     data = json.loads(state.read_text())
-    assert set(data) == {"f1", *kept} and all(data[k] == v for k, v in kept.items())
+    assert set(data) == {"pre-1.5.0", *kept} and all(data[k] == v for k, v in kept.items())
     if not kept:
         [aside] = state.parent.glob("backup.json.corrupt*")
         assert aside.read_text() == content

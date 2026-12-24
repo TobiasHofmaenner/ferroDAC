@@ -23,7 +23,7 @@ def _ago(ts: int) -> str:
 class HistoryDialog(QDialog):
     def __init__(self, repo, project_name, parent=None, on_remote_changed=None,
                  author=None, cred=None, git_ops=None, sync_status=None,
-                 on_pulled=None):
+                 on_pulled=None, backup=None):
         super().__init__(parent)
         self.repo = repo
         self._on_remote_changed = on_remote_changed   # app: persist URL + share if on hub
@@ -36,6 +36,9 @@ class HistoryDialog(QDialog):
         #                                               checkpoint queue behind its commits
         self._sync_status = sync_status               # () -> one line on the automatic
         #                                               hub sync (ProjectSyncService.describe)
+        self._backup = backup                         # where the backup before this
+        #                                               version's first merge goes
+        #                                               (ProjectSyncService.backup_args)
         self.setWindowTitle(f"History · {project_name}")
         self.resize(620, 480)
         root = QVBoxLayout(self)
@@ -152,12 +155,21 @@ class HistoryDialog(QDialog):
             # record pending local work first, so the merge starts from a clean tree
             # and `merge --abort` (on a conflict) can't lose uncommitted edits; what is
             # written after that commit, while the pull fetches, joins it (recommit)
+            backed_up = ""
             if repo.remote_url():                    # (no remote → pull just says so)
+                if self._backup:                     # a pull merges like a sync: it must
+                    ok, backed_up = repo.back_up(    # not be the first to do so either
+                        **self._backup, author=self._author, message="Before pull")
+                    if not ok:
+                        return False, f"Not pulled: {backed_up}"
                 repo.commit("Before pull", author=self._author)
                 if repo.last_error:
                     return False, f"Not pulled: {repo.last_error}"
-            return repo.pull(self._git_cred(), recommit="Before pull",
-                             author=self._author)
+            ok, msg = repo.pull(self._git_cred(), recommit="Before pull",
+                                author=self._author)
+            if backed_up:                            # said once, like the sync's line
+                msg += f"\nThe project was {backed_up}"
+            return ok, msg
         self._sync(op, "Pulling…", after=self._on_pulled)
 
     def _git_cred(self):
