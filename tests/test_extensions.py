@@ -218,3 +218,36 @@ def test_clone_puts_double_dash_before_url_and_refuses_option_refs(tmp_path,
     dest, sha = mgr.clone(url, "v1.0")
     assert calls[0] == ["clone", "--", url, dest]
     assert calls[1] == ["checkout", "v1.0"] and sha == "f" * 40
+
+
+def test_closing_the_app_ends_a_clone_that_hangs_and_leaves_no_half_of_it(tmp_path,
+                                                                          monkeypatch):
+    """The clone has no time limit: with a server that never answers, a closed ferroDAC
+    lived on for ever and kept its data folder locked (DESIGN §17.1). The next install
+    would take half a clone for a whole one."""
+    import socket
+    import subprocess
+    import threading
+
+    from ferrodac.core import proc
+    from ferrodac.extensions import ExtensionManager
+    monkeypatch.setattr(proc, "_stop_at", None)        # (undone after the test)
+    mgr = ExtensionManager(str(tmp_path / "root"))
+    raised = []
+
+    def clone(url):
+        try:
+            mgr.clone(url)
+        except subprocess.TimeoutExpired as exc:
+            raised.append(exc)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        server.settimeout(60)
+        url = f"http://127.0.0.1:{server.getsockname()[1]}/ext.git"
+        t = threading.Thread(target=clone, args=(url,), daemon=True)
+        t.start()
+        connection, _addr = server.accept()            # it has asked, and waits
+        with connection:
+            proc.stop_children_in(0)
+            t.join(20)
+            assert raised and not t.is_alive()
+    assert os.listdir(tmp_path / "root" / "clones") == []

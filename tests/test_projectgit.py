@@ -668,7 +668,7 @@ def test_clone_rejects_dash_url_without_running_git(tmp_path, monkeypatch):
 
     def no_git(*a, **k):
         raise AssertionError(f"git ran: {a!r}")
-    monkeypatch.setattr(projectgit.subprocess, "run", no_git)
+    monkeypatch.setattr(projectgit.subprocess, "Popen", no_git)   # (run() uses it, too)
     dest = tmp_path / "dest"
     for url in ("--upload-pack=touch pwned", "ext::sh -c x"):
         with pytest.raises(ValueError):
@@ -687,13 +687,13 @@ def test_clone_and_set_remote_put_double_dash_before_url(tmp_path, monkeypatch):
     an option, whatever the git version), and the URL still round-trips."""
     from ferrodac.core import projectgit
     from ferrodac.core.projectgit import ProjectRepo
-    real_run = subprocess.run
+    real = subprocess.Popen
     argvs = []
 
-    def recording_run(argv, *a, **k):
+    def recording(argv, *a, **k):
         argvs.append(list(argv))
-        return real_run(argv, *a, **k)
-    monkeypatch.setattr(projectgit.subprocess, "run", recording_run)
+        return real(argv, *a, **k)
+    monkeypatch.setattr(projectgit.subprocess, "Popen", recording)  # (run() uses it, too)
 
     def argv_with(*words):
         hits = [a for a in argvs if all(w in a for w in words)]
@@ -722,10 +722,33 @@ def test_clone_and_set_remote_put_double_dash_before_url(tmp_path, monkeypatch):
     assert r.remote_url() == clean
 
     bare = tmp_path / "remote.git"
-    real_run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
     dest = str(tmp_path / "clone")
     assert ProjectRepo.clone(str(bare), dest, allow_local=True) == dest
     argv = argv_with("clone", str(bare))
     assert argv.index("clone") < argv.index("--") < argv.index(str(bare)) \
         < argv.index(dest)
     assert ProjectRepo(dest).remote_url() == str(bare)
+
+
+def test_a_pull_that_is_stopped_leaves_no_lock_behind(tmp_path, monkeypatch):
+    """Stopped (its time is up, or the app was closed) while it merges: on Windows git is
+    killed and leaves its index.lock, and then neither the undo nor a commit works for
+    the 15 minutes until such a lock counts as stale. A fetch takes no such lock: one
+    that is there belongs to somebody else."""
+    from ferrodac.core.projectgit import ProjectRepo
+    repo = ProjectRepo(str(tmp_path / "p"))
+    repo.set_remote("https://git.example.com/o/r.git")
+    lock = tmp_path / "p" / ".git" / "index.lock"
+    real = repo._git
+
+    def stopped(*args, **kw):
+        if not {"pull", "fetch"} & set(args):
+            return real(*args, **kw)
+        lock.write_text("")
+        raise subprocess.TimeoutExpired(args, 5)
+    monkeypatch.setattr(repo, "_git", stopped)
+    ok, msg = repo._remote_op("fetch", "origin")
+    assert not ok and "Timed out" in msg and lock.exists()
+    ok, msg = repo._remote_op("pull", "origin", "main")
+    assert not ok and "Timed out" in msg and not lock.exists()

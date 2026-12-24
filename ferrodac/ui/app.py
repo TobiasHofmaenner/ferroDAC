@@ -118,6 +118,14 @@ def _extensions_root() -> str:
             os.path.join(os.path.expanduser("~"), ".ferrodac", "extensions"))
 
 
+def default_data_folder() -> str:
+    """<Documents>/ferroDAC: the store, the projects, the tags, the log, and the lock
+    that keeps it to one ferroDAC at a time (core/folderlock.py)."""
+    docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
+        or os.path.expanduser("~")
+    return os.path.join(docs, "ferroDAC")
+
+
 # The control API binds this port by default (stable address for a connector); overridable
 # via FERRODAC_CONTROL_PORT / the 'control/port' setting, or set to 0 to force ephemeral. A
 # busy default falls back to an OS-assigned port at start (still discoverable via connector.json).
@@ -2174,12 +2182,7 @@ class MainWindow(QMainWindow):
     def _app_dir(self) -> str:
         """The data root: the ``app_dir`` this window was built with (tests isolate it
         that way), else <Documents>/ferroDAC."""
-        if getattr(self, "_app_dir_override", None):
-            return self._app_dir_override
-        from qtpy.QtCore import QStandardPaths
-        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
-            or os.path.expanduser("~")
-        return os.path.join(docs, "ferroDAC")
+        return getattr(self, "_app_dir_override", None) or default_data_folder()
 
     def _runs_dir(self) -> str:
         """Where recordings/exports are filed — the ACTIVE project's reports/."""
@@ -8166,6 +8169,8 @@ class MainWindow(QMainWindow):
                 self.store_writer.stop()    # deliver the backlog, flush, final rollups
 
         return [
+            # (set by main() only) a start from here on waits longer, and says why
+            ("data folder lock", optional("folder_lock", "say_closing")),
             # cancel runs (bounded join) before the render FIFO, the tags save and
             # git stop
             ("procedures", optional("procedures", "shutdown")),
@@ -8263,7 +8268,7 @@ def _setup_logging(log_dir: str | None = None) -> str:
     starts a fresh ferrodac.log; the previous run's file is kept as
     ferrodac.log.1 (.1 → .2 … up to .3), so a relaunch after a crash keeps the
     evidence. A run that outgrows 20 MB rolls over the same way. A refused rename
-    (Windows: a second instance holds the file open) falls back to appending to
+    (Windows: another program holds the file open) falls back to appending to
     the existing file for the rest of the run."""
     import logging
     import os
@@ -8279,10 +8284,7 @@ def _setup_logging(log_dir: str | None = None) -> str:
                     self.stream = self._open()
 
     if log_dir is None:
-        from qtpy.QtCore import QStandardPaths
-        docs = QStandardPaths.writableLocation(QStandardPaths.DocumentsLocation) \
-            or os.path.expanduser("~")
-        log_dir = os.path.join(docs, "ferroDAC")
+        log_dir = default_data_folder()
     handlers = [logging.StreamHandler()]
     path = ""
     try:
@@ -8328,6 +8330,33 @@ def _configure_video_encoding() -> None:
         "using software H.264 — a prior run found no usable hardware encoder here")
 
 
+# How long a push or fetch may go on once the window is closed: enough for the usual one
+# (a second or two), so that what was just saved still reaches the others. With the rest
+# of the shutdown it stays inside the 10 s a next start waits without a word
+# (folderlock.CLOSING_WAIT_S). A longer one is done again by the next sync.
+GIT_GRACE_S = 5.0
+
+
+def _make_app(argv) -> QApplication:
+    """The process's one QApplication: name, icon and theme."""
+    import sys
+    # QtWebEngine (the in-app Docs view) wants shared GL contexts set BEFORE the
+    # QApplication exists. Harmless when WebEngine isn't used.
+    try:
+        from qtpy.QtCore import Qt as _Qt
+        QApplication.setAttribute(_Qt.AA_ShareOpenGLContexts)
+    except Exception:                              # noqa: BLE001
+        pass
+    app = QApplication(sys.argv if argv is None else argv)
+    app.setApplicationName("ferroDAC")
+    icon_path = os.path.join(os.path.dirname(os.path.dirname(__file__)),
+                             "assets", "app.png")
+    if os.path.exists(icon_path):
+        app.setWindowIcon(QIcon(icon_path))
+    apply_dark_theme(app)
+    return app
+
+
 def main(argv=None) -> int:
     import logging
     import os
@@ -8335,13 +8364,37 @@ def main(argv=None) -> int:
 
     from qtpy.QtCore import QStandardPaths
     from .. import __version__
+    from ..core import folderlock
     from ..core.identity import DeviceRegistry
+    from ..core.proc import stop_children_in
     from ..core.secretstore import SecretStore
+
+    # First of all, before the log below is rolled over: is a ferroDAC running on this
+    # data folder? Then this start says so and touches nothing (DESIGN §17.1).
+    app = None
+    folder = default_data_folder()
+    try:
+        os.makedirs(folder, exist_ok=True)
+    except OSError:
+        pass                               # (the lock and the store say what is wrong)
+    try:
+        lock = folderlock.wait_and_take(folder)
+    except folderlock.InUse as in_use:
+        from .onestart import EXIT_IN_USE, ask_until_free
+        app = _make_app(argv)
+        lock = ask_until_free(in_use, folder)
+        if lock is None:
+            return EXIT_IN_USE
 
     logpath = _setup_logging()
     log = logging.getLogger("app")
     log.info("ferroDAC %s starting (frozen=%s); log → %s",
              __version__, getattr(sys, "frozen", False), logpath)
+    if lock.problem:
+        log.warning("the data folder %s could not be locked: a second ferroDAC on it "
+                    "would not be noticed (%s)", folder, lock.problem)
+    elif lock.waited_s >= 0.5:
+        log.info("waited %.1f s for the ferroDAC before this one to end", lock.waited_s)
 
     # crash + threading diagnostics: a segfault now prints a Python stack of every
     # thread, and a Qt call from the wrong thread is flagged with its origin stack.
@@ -8354,15 +8407,8 @@ def main(argv=None) -> int:
     # 'hardware H.264 is broken here' verdict from a prior run (§9.3).
     _configure_video_encoding()
 
-    # QtWebEngine (the in-app Docs view) wants shared GL contexts set BEFORE the
-    # QApplication exists. Harmless when WebEngine isn't used.
-    try:
-        from qtpy.QtCore import Qt as _Qt
-        QApplication.setAttribute(_Qt.AA_ShareOpenGLContexts)
-    except Exception:                              # noqa: BLE001
-        pass
-
-    app = QApplication(sys.argv if argv is None else argv)
+    if app is None:                        # (else the message above needed it already)
+        app = _make_app(argv)
     install_gui_thread_gc()                # collect garbage on the GUI thread only —
     #                                        prevents the zarr_io cross-thread-GC segfault
     _watchdog = install_gui_watchdog()     # log any GUI stall >0.5 s with its stack —
@@ -8370,12 +8416,6 @@ def main(argv=None) -> int:
     if os.environ.get("FERRODAC_UI_TRACE"):
         from ..diagnostics import install_ui_trace
         install_ui_trace()                 # log every top-level window Show/Hide
-    app.setApplicationName("ferroDAC")
-    icon_path = os.path.join(os.path.dirname(os.path.dirname(__file__)),
-                             "assets", "app.png")
-    if os.path.exists(icon_path):
-        app.setWindowIcon(QIcon(icon_path))
-    apply_dark_theme(app)
 
     cfg = QStandardPaths.writableLocation(QStandardPaths.AppConfigLocation)
     registry = DeviceRegistry(os.path.join(cfg, "registry.json") if cfg else None)
@@ -8400,6 +8440,7 @@ def main(argv=None) -> int:
     engine = Engine()
     manager = DeviceManager(drivers, engine=engine, registry=registry, secrets=secrets)
     win = MainWindow(manager, engine, extensions=ext_mgr)
+    win.folder_lock = lock                 # its shutdown says there that it is closing
     win.fit_to_screen()                    # the first run's 1320 x 840 on a laptop (a
     win.show()                             # restored session is fitted as it restores)
     # a disabled durable store gets its one critical dialog per launch, once the
@@ -8411,4 +8452,8 @@ def main(argv=None) -> int:
     # per undescribed device, i.e. the project-load popup spam.
     manager.device_added.connect(win._maybe_prompt_device_meta)
     win.maybe_autoconnect()                # reconnect to the last hub if we were linked
-    return app.exec()
+    code = app.exec()
+    # the window is gone and the data is saved, but the process, and with it the folder's
+    # lock, lasts until its last background task is done: none may wait for a dead hub
+    stop_children_in(GIT_GRACE_S)
+    return code
