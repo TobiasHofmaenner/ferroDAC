@@ -573,19 +573,19 @@ def test_a_copy_that_fails_leaves_nothing_and_stops_the_sync(tmp_path, git_isola
     assert ro.sync().ok
     _write(a, "working.json", "{}")
     _write(a, "procedures/local.json", "{}")
-    real = projectgit.shutil.copy2
+    real = projectgit.shutil.copyfile
 
     def refused(src, dst):
         if src.endswith("local.json"):
             raise PermissionError(13, "used by another program")
         return real(src, dst)
-    monkeypatch.setattr(projectgit.shutil, "copy2", refused)
+    monkeypatch.setattr(projectgit.shutil, "copyfile", refused)
     bk = tmp_path / "bk"
     res = ra.sync(backup_dir=str(bk), backup_name="p1")
     assert not res.ok and "cannot copy procedures/local.json" in res.message, res
     assert os.listdir(bk) == [] and _git(a, "tag", "--list") == ""
     assert ra.backup_due() and not (a / "theirs.txt").exists()
-    monkeypatch.setattr(projectgit.shutil, "copy2", real)
+    monkeypatch.setattr(projectgit.shutil, "copyfile", real)
     res = ra.sync(backup_dir=str(bk), backup_name="p1")
     assert res.ok and res.backup and (a / "theirs.txt").exists(), res
 
@@ -640,6 +640,45 @@ def test_the_backup_says_why_it_cannot_be_taken_and_never_raises(tmp_path, git_i
         m.setattr(ra, "_git", gone)
         assert ra.back_up(str(tmp_path / "bk")) == (False, GIT_MISSING)
     assert ra.backup_due() and not (tmp_path / "bk").exists()
+
+
+def test_no_backup_without_what_git_could_not_look_for(tmp_path, git_isolated,
+                                                       monkeypatch):
+    """A folder git does not answer for in time (a slow network drive) is not one without
+    pending work: a backup taken then would lack it, and count for ever."""
+    a, ra, _other, _ro = _bench_and_colleague(tmp_path, {"f.txt": "1\n"})
+    _write(a, "f.txt", "never committed\n")
+    bk, real = tmp_path / "bk", ra._git
+
+    def slow(*args, **kw):
+        if "status" in args:
+            raise subprocess.TimeoutExpired("git status", 30)
+        return real(*args, **kw)
+    with monkeypatch.context() as m:
+        m.setattr(ra, "_git", slow)
+        assert ra.back_up(str(bk)) == (False, "git timed out during the backup.")
+    assert ra.backup_due() and not bk.exists()
+    assert ra.back_up(str(bk))[0]
+    assert _git(a, "show", f"{ra.backup()['tag']}:f.txt") == "never committed"
+
+
+def test_the_backup_is_on_the_disk_before_it_counts(tmp_path, git_isolated, monkeypatch):
+    """The PC may crash right after: then what says that there is a backup must not have
+    outlived the backup, which was still in the system's cache."""
+    from ferrodac.core import projectgit
+    a, ra, _other, _ro = _bench_and_colleague(tmp_path, {"f.txt": "1\n"})
+    _write(a, "working.json", "{}")
+    flushed, real = [], os.fsync
+
+    def fsync(fd):
+        assert ra.backup_due()
+        real(fd)
+        flushed.append(os.fstat(fd).st_ino)
+    monkeypatch.setattr(projectgit.os, "fsync", fsync)
+    assert ra.back_up(str(tmp_path / "bk"))[0]
+    note = ra.backup()
+    for path in (note["bundle"], os.path.join(note["copies"], "working.json")):
+        assert os.stat(path).st_ino in flushed, path
 
 
 def test_going_back_gives_the_project_as_it_was(tmp_path, git_isolated):

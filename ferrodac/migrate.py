@@ -52,6 +52,8 @@ TITLE = f"What ferroDAC {BACKUP_RELEASE} will find in your data folder"
 WIDTH = 92
 NAMES = 10                      # file names listed per project, then only their number
 _CLIPS = (".mp4", ".mov", ".webm", ".mkv", ".tmp")     # what git never takes in
+_GOOD_COPY = ("Put a good copy in its place (somebody who knows git can take one from the "
+              "project's history)")
 
 
 # -- git, only looking ------------------------------------------------------------------
@@ -126,7 +128,8 @@ def _why(exc: BaseException) -> str:
 class Found:
     """One project folder, and what is to be said about it: ``facts`` ``(label, text)``,
     ``todo`` ``(what is wrong, what to do)`` for a person. ``backup`` is "due", "taken",
-    "none" (needed) or "" (not known), ``size`` about how much one that is due takes."""
+    "none" (needed) or "" (not known), ``size`` about how much one that is due takes and
+    ``first`` what it is made before."""
     path: str
     place: str                              # "list", "hub copy" or "projects folder"
     name: str = ""
@@ -135,6 +138,7 @@ class Found:
     todo: list = field(default_factory=list)
     backup: str = ""
     size: int = 0
+    first: str = ""
 
     def __post_init__(self) -> None:
         self.name = self.name or os.path.basename(os.path.normpath(self.path)) or self.path
@@ -239,9 +243,7 @@ def _shared_files(f: Found) -> int:
             bad += bool(why)
             if why and rel != "project.json":           # (that one is said already)
                 f.todo.append((f"{_line(rel)} cannot be read: {why}.",
-                               "Put a good copy in its place (somebody who knows git can "
-                               "take one from the project's history), or delete the file "
-                               "if nobody needs it."))
+                               f"{_GOOD_COPY}, or delete the file if nobody needs it."))
             if doc and (asked := [_question(e) for e in open_conflicts(kind.schema, doc)]):
                 f.todo.append((
                     f"{_line(rel)}: people changed the same thing differently, and "
@@ -260,7 +262,8 @@ def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
         f.say("Folder", _line(f.path))
         f.todo.append(("Its folder is not there.",
                        "If it lies on a drive or a network that is not connected: connect "
-                       "it, then start ferroDAC. If you deleted it yourself, all is well."))
+                       "it before you start ferroDAC, which otherwise takes the project off "
+                       "its list. If you deleted it yourself, all is well."))
         return
     away = os.stat(f.path).st_dev != os.stat(data).st_dev
     f.say("Folder", _line(f.path) + ("  (another disk than the data folder)" if away
@@ -270,7 +273,7 @@ def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
               "does not say which project it is")
     doc = doc or {}
     f.pid = doc["id"] if isinstance(doc.get("id"), str) else ""
-    f.name = _line(doc["name"]) if isinstance(doc.get("name"), str) else f.name
+    f.name = isinstance(doc.get("name"), str) and _line(doc["name"]) or f.name
     if f.pid:
         f.facts.insert(0, ("ID", _line(f.pid)))
     hub = f.place == "hub copy"
@@ -285,7 +288,8 @@ def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
         return
     if not f.pid:
         f.todo.append((f"ferroDAC cannot open it: its project.json {broken}.",
-                       "Put a good copy of project.json in its place."))
+                       ("If the project is still on the hub, connect ferroDAC to it: the hub "
+                        "sends the file again. If not: " if hub else "") + _GOOD_COPY + "."))
         _shared_files(f)
         return
     if is_reserved_project_id(f.pid):
@@ -308,26 +312,28 @@ def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
           "shared on the hub; this is your own copy of it." if f.pid in shared else
           "on this PC, and connected to a shared repository." if remote else
           "on this PC only.")
-    merged = hub or remote or f.pid in shared
+    # the first time something is merged into it, "" for never
+    first = ("the first sync" if hub or f.pid in shared else
+             "the first Pull (Project ▸ History…)" if remote else "")
     size = _shared_files(f)
     if repo is None:
         f.say("History", "not looked at, as git does not run.")
         return
     try:
-        size = _history(f, repo, size, merged)
+        size = _history(f, repo, size, first)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         f.todo.append((f"git cannot look into this folder: {_why(exc)}.",
                        "ferroDAC cannot sync this project like that. Ask somebody who "
                        "knows git."))
         return
-    _backup(f, repo.backup(), size, merged)
+    _backup(f, repo.backup(), size, first)
 
 
-def _history(f: Found, repo: _Looker, size: int, merged: bool) -> int:
+def _history(f: Found, repo: _Looker, size: int, first: str) -> int:
     """What git has to say; returns the bytes the backup will take, about."""
     if not repo.is_repo():
-        if merged:
-            f.say("History", "none yet. Before the first sync all its files go into one.")
+        if first:
+            f.say("History", f"none yet. Before {first} all its files go into one.")
         return size
     stopped = repo.in_conflict()
     if stopped:
@@ -341,7 +347,7 @@ def _history(f: Found, repo: _Looker, size: int, merged: bool) -> int:
         more = f" and {len(changed) - NAMES} more" if len(changed) > NAMES else ""
         f.say("Changes", f"{_count(len(changed), 'file')} changed since the last entry in "
               f"the project's history: {names}{more}."
-              + (" They are entered there before the first sync." if merged and not stopped
+              + (f" They are entered there before {first}." if first and not stopped
                  else ""))
     size = repo._bundle_estimate()
     for p in changed:
@@ -352,7 +358,7 @@ def _history(f: Found, repo: _Looker, size: int, merged: bool) -> int:
     return size
 
 
-def _backup(f: Found, note: dict, size: int, merged: bool) -> None:
+def _backup(f: Found, note: dict, size: int, first: str) -> None:
     at, bundle = _when(note.get("at")), note.get("bundle") or "?"
     if note and not note.get("head"):
         f.no_backup(f"the project was empty when it was first synced ({at}).")
@@ -363,8 +369,8 @@ def _backup(f: Found, note: dict, size: int, merged: bool) -> None:
             f.todo.append((f"Its backup is gone: {_line(bundle)}.",
                            "The project itself is fine, but ferroDAC makes no second "
                            "backup. If somebody moved the file, note where it is now."))
-    elif merged:
-        f.backup, f.size = "due", size          # (is there room: said for all together)
+    elif first:
+        f.backup, f.size, f.first = "due", size, first  # (is there room: for all together)
     else:
         f.no_backup("nobody else changes this project.")
 
@@ -380,7 +386,10 @@ def look(data: str, git: "str | None" = None) -> tuple:
     if why:
         todo.append((f"The list of your projects ({_line(os.path.join(data, 'projects.json'))}"
                      f") cannot be read: {why}. ferroDAC shows only those it finds in the "
-                     "data folder.", "Put a good copy of the file in its place."))
+                     "data folder.",
+                     "Put a good copy of the file in its place before you start ferroDAC, "
+                     "which then writes a new list. If you have none, add the folders of "
+                     "your projects to ferroDAC again."))
     if git:
         todo.append((f"{_line(git)}. ferroDAC needs git for the history of the projects "
                      "and for their sync.", "Install git, or use the Windows release, "
@@ -414,7 +423,7 @@ def _room(found: list, data: str, todo: list) -> None:
     free = free_bytes(data)
     fits = free - need >= FLOOR_BYTES
     for f in due:
-        f.say("Backup", f"will be made before the first sync, about {_fmt_bytes(f.size)}. "
+        f.say("Backup", f"will be made before {f.first}, about {_fmt_bytes(f.size)}. "
               + ("There is room for it." if fits or free - f.size >= FLOOR_BYTES else
                  "There is not enough room for it."))
     if due and not fits:
@@ -434,7 +443,7 @@ def report(data: str, git: "str | None" = None) -> tuple:
     found, todo = look(data, git) if os.path.isdir(data) else ([], [])
     names = [f.name for f in found]
     things = [("", *t) for t in todo] + [
-        (f.name + (f" ({_line(f.pid or f.path)})" if names.count(f.name) > 1 else "") + ": ",
+        (f.name + (f" ({_line(f.path)})" if names.count(f.name) > 1 else "") + ": ",
          *t) for f in found for t in f.todo]
     n = len(things)
     out = [TITLE, "=" * len(TITLE), "",
@@ -470,9 +479,10 @@ def report(data: str, git: "str | None" = None) -> tuple:
     due = [f for f in found if f.backup == "due"]
     taken, none = (sum(f.backup == k for f in found) for k in ("taken", "none"))
     if due:
-        out += _para(f"{_count(len(due), 'project gets its', 'projects get their')} backup "
-                     "before the first sync, together about "
-                     f"{_fmt_bytes(sum(f.size for f in due))}.", "- ", "  ")
+        size = _fmt_bytes(sum(f.size for f in due))
+        out += [f"- 1 project gets its backup by itself, about {size}." if len(due) == 1 else
+                f"- {len(due)} projects get their backup by themselves, together about "
+                f"{size}."]
     if taken:
         out += [f"- {_count(taken, 'project has its', 'projects have their')} backup "
                 "already."]

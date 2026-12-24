@@ -204,6 +204,12 @@ def _atomic_write(path: str, data: bytes) -> None:
         raise
 
 
+def _on_disk(path: str) -> None:
+    """Not only in the system's cache: the PC may crash the next moment."""
+    with open(path, "rb+") as fh:           # (Windows flushes only what may be written)
+        os.fsync(fh.fileno())
+
+
 def _free_bytes(path: str) -> int:
     """Free bytes on the filesystem holding ``path`` (which exists)."""
     return shutil.disk_usage(path).free
@@ -763,7 +769,9 @@ class ProjectRepo:
             if self.in_conflict():
                 return False, _UNRESOLVED
             before = self.head()
-            if self.is_dirty():
+            # (_status, not is_dirty: a git that cannot say what is pending is no "nothing")
+            pending = self._status() if self.is_repo() else os.listdir(self.path)
+            if pending:
                 if self.commit(message, author=author) is None and self.last_error:
                     return False, self.last_error
             elif not self.is_repo():
@@ -1000,10 +1008,15 @@ class ProjectRepo:
                     if os.path.isfile(src := os.path.join(self.path, rel)):
                         os.makedirs(os.path.dirname(dst := os.path.join(copies, rel)),
                                     exist_ok=True)
-                        shutil.copy2(src, dst)
+                        shutil.copyfile(src, dst)
+                        _on_disk(dst)
                         kept.append(rel)
                 except OSError as exc:
                     return failed(f"cannot copy {rel} into {copies}", exc=exc)
+            try:                                 # before the watermark: a crash must not
+                _on_disk(bundle)                 # leave one that stands for no backup
+            except OSError as exc:
+                return failed(f"cannot write {bundle}", exc=exc)
             entry.update(tag=tag, bundle=bundle)
             if kept:
                 entry.update(copies=copies, copied=kept)

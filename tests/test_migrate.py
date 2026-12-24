@@ -61,6 +61,9 @@ def make_lab(root):
     hub = data / "hub_cache"
     local = _project(else_where / "leak-test", "Leak test 2026", "leak")
     own = _project(else_where / "cryostat", "Cryostat", "cryo")
+    thesis = _project(else_where / "thesis", "Thesis plots")
+    ProjectRepo(str(thesis)).set_remote("https://git.invalid/thesis.git")
+    _write(thesis, {"docs/notes.md": "# Notes\nchanged\n"})
     _project(hub / "cryo", "Cryostat", commit=False)
     bake = _project(hub / "bake", "Bake-out cell 3")
     _write(bake, {"docs/notes.md": "# Notes\nchanged\n", "docs/Prüfbericht.md": "new\n"})
@@ -91,7 +94,7 @@ def make_lab(root):
     _project(hub / "removed", "Old test bench")
     (hub / "removed.hidden").write_text("{}")
     _write(data, {"projects.json": {"active": "leak", "projects": [
-        str(local), str(own), str(else_where / "usb-stick" / "beam-time")]}})
+        str(local), str(own), str(thesis), str(else_where / "usb-stick" / "beam-time")]}})
     return data, else_where
 
 
@@ -125,11 +128,15 @@ def test_the_report_on_a_data_folder_with_every_kind_of_project(lab, run):
     code, text = run(data)
     assert code == 1
     assert text.startswith("What ferroDAC 1.5.0 will find in your data folder\n")
-    assert "Projects (13)" in text
+    assert "Projects (14)" in text
 
     said = _about(text, "Leak test 2026")
     assert "ID leak" in said and str(else_where / "leak-test") in said
     assert "on this PC only" in said and "Backup none needed: nobody else" in said
+    said = _about(text, "Thesis plots")                  # nobody syncs it but its owner
+    assert "on this PC, and connected to a shared repository" in said
+    assert "docs/notes.md. They are entered there before the first Pull (Project ▸ " \
+        "History…)." in said and "Backup will be made before the first Pull" in said
     said = _about(text, "Bake-out cell 3")
     assert "Kind shared on the hub." in said
     assert "2 files changed since the last entry in the project's history: docs/notes.md, " \
@@ -173,8 +180,8 @@ def test_the_report_on_a_data_folder_with_every_kind_of_project(lab, run):
     for name in ("Vacuum oven", "Sputter chamber", "Mass spectrometer", "broken",
                  "beam-time"):
         assert f". {name}: " in todo, name
-    # (Cryostat, Bake-out, Furnace, Vacuum oven, Sputter)
-    assert rest[0].startswith("5 projects get their backup before the first sync"), rest
+    # (Cryostat, Thesis plots, Bake-out, Furnace, Vacuum oven, Sputter)
+    assert rest[0] == "6 projects get their backup by themselves, together about 6 MB."
     assert rest[1:] == ["2 projects have their backup already.",
                         "4 projects need no backup.\n"]
 
@@ -311,7 +318,7 @@ def test_a_file_that_is_being_written_is_read_again(tmp_path, gitconfig, run,
 
 @pytest.mark.parametrize("registry", [
     "", "{not json", "[]", '{"projects": 5}', '{"projects": [null, 7, [], {}]}',
-    '{"projects": ["", ".", "\\u0000", "C:\\\\Users\\\\Ben\\\\p", "//nas/share/p"]}'],
+    '{"projects": ["", ".", "\\u0000", "C:\\\\Users\\\\Ben\\\\p", "//localhost/none/p"]}'],
     ids=["empty", "broken", "list", "number", "no-paths", "odd-paths"])
 def test_any_list_of_projects(tmp_path, gitconfig, run, registry):
     data = tmp_path / "data"
@@ -370,7 +377,7 @@ def test_what_nobody_thought_of_is_a_line_too(lab, run, monkeypatch):
         return real(schema, doc)
     monkeypatch.setattr(migrate, "open_conflicts", fails)
     code, text = run(lab[0])
-    assert code == 1 and "Projects (13)" in text
+    assert code == 1 and "Projects (14)" in text
     assert "! It could not be looked at: RuntimeError: never seen." in \
         _about(text, "Vacuum oven")
 

@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 import math
 import os
+import shutil
+import subprocess
 
 import pytest
 
@@ -777,3 +779,86 @@ def test_records_applied_while_a_git_sync_runs_do_not_fail_it(world, fleet_cache
             assert here == record == repo and here["chart-2"] == f"Try {k}.2", tries
     st = p.reopen()
     assert fleet.titles(st)["chart-2"] == "Try 3.2", fleet.titles(st)
+
+
+# -- the backup floor (§8.2) -----------------------------------------------------------
+def test_1_4_6_opens_a_clone_again_that_this_version_backed_up(world, fleet_cache):
+    """One machine: 1.4.6, this checkout, 1.4.6 again, this checkout again. Each release
+    backs the clone up once, under its own name, and leaves the other's entry, tag and
+    bundle alone: 1.4.6 finds its own as it wrote it. Then the way back that DESIGN §8.2
+    ("How to go back") describes, step by step: the project as it was before this
+    version's first sync, opened by 1.4.6 and published again."""
+    _need(fleet_cache, "1.4.6")
+    world.seed({"Main": SEED})
+    a, _ = _start(world, "A", "1.4.6")
+    a.rename(panel="chart-3", title="Flow (1.4.6)")
+    a.autosave()
+    _sync(a)
+    repo = a.py("result = w._project_mgr.get(PID).path")
+    data = os.path.join(a.dir, "data")
+
+    def git(*args):
+        return subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True,
+                              encoding="utf-8", check=True).stdout.split()
+
+    def marks():
+        with open(os.path.join(repo, ".git", "ferrodac", "backup.json"),
+                  encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def kept():
+        return {sub: sorted(os.listdir(os.path.join(data, sub)))
+                for sub in ("pre-1.4.1", "pre-1.5.0")
+                if os.path.isdir(os.path.join(data, sub))}
+
+    old, had = marks(), kept()
+    assert list(old) == ["f1"] and list(had) == ["pre-1.4.1"], (old, had)
+
+    a, _ = _restart(world, a, fleet.CURRENT)            # the upgrade
+    _sync(a)
+    entry = marks()["pre-1.5.0"]
+    assert marks()["f1"] == old["f1"] and kept()["pre-1.4.1"] == had["pre-1.4.1"]
+    assert set(git("tag", "-l")) >= {old["f1"]["tag"], entry["tag"]}
+    assert os.path.isfile(entry["bundle"])
+    assert os.path.isfile(os.path.join(entry["copies"], "working.json"))
+    a.rename(panel="chart-3", title="Flow (1.5.0)")
+    a.autosave()
+    _sync(a)
+    new, both = marks(), kept()
+
+    a, st = _restart(world, a, "1.4.6")                 # only the program goes back
+    assert fleet.titles(st)["chart-3"] == "Flow (1.5.0)"
+    a.rename(panel="chart-2", title="Temperature (1.4.6)")
+    a.autosave()
+    _sync(a)
+    assert (marks(), kept()) == (new, both)             # no second backup of its own
+    assert fleet.titles({"session": world.remote_layout("Main")})["chart-2"] == \
+        "Temperature (1.4.6)"
+
+    a, _ = _restart(world, a, fleet.CURRENT)            # upgraded once more
+    _sync(a)
+    assert (marks(), kept()) == (new, both)
+    a.quit()
+
+    def old_again(got):
+        titles = fleet.titles({"session": got})
+        return (titles["chart-2"], titles["chart-3"]) == ("Temperature", "Flow (1.4.6)")
+
+    git("restore", f"--source={entry['tag']}", "--staged", "--worktree", ":/")
+    shutil.copytree(entry["copies"], repo, dirs_exist_ok=True)
+    a, st = _start(world, "A", "1.4.6")
+    assert old_again(st["session"])
+    _sync(a)                                            # the files, for everybody
+    assert old_again(_file(a, "Main")) and old_again(world.remote_layout("Main"))
+    # the hub keeps the layouts a second time, in the project's record. This bench does
+    # not take that one again, but one that is new to the project would: until the next
+    # change here publishes the record, which is why the instructions ask for one.
+    a, st = _restart(world, a)
+    assert old_again(st["session"]) and old_again(_file(a, "Main"))
+    assert not old_again(world.record_layout("Main"))
+    a.rename(panel="chart-1", title="Pressure, back on 1.4.6")
+    a.autosave()
+    _sync(a)
+    for got in (_file(a, "Main"), world.record_layout("Main"), world.remote_layout("Main")):
+        assert old_again(got)
+        assert fleet.titles({"session": got})["chart-1"] == "Pressure, back on 1.4.6"
