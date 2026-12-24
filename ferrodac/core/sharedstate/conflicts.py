@@ -230,6 +230,11 @@ def entry_step(key: "str | tuple", nth: int = 0) -> str:
     return f"[{key}~+{nth}]" if nth else f"[{key}]"
 
 
+def place(keys: Iterable[str], item: str) -> str:
+    """The path of an item of the list these ``keys`` lead to."""
+    return "".join(map(field_step, keys)).removeprefix("/") + entry_step(item)
+
+
 def split(path: str) -> list:
     """The steps of a path: ``(is an entry, name or key, nth)``."""
     out = []

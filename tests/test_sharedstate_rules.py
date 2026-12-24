@@ -203,6 +203,9 @@ def test_a_panel_that_is_kept_keeps_its_channels():
     theirs = screen(chart(1, "P"), chart(2, "Q"), routes={**base["routes"], "c": ["chart-2"]})
     got = merged(base, ours, theirs)
     assert got["routes"] == theirs["routes"] and list(asked(got)) == ['Chart "Q"']
+    # but one that is taken away from it says no more than the deletion
+    theirs = screen(chart(1, "P"), chart(2, "Q"), routes={"a": ["chart-1", "chart-2"]})
+    assert merged(base, ours, theirs) == ours
 
 
 # --- the same id on two benches -------------------------------------------------------------------
@@ -390,6 +393,21 @@ def test_somebody_who_edited_the_field_after_the_question_has_answered_it():
     _, marked = question()
     got = merged(marked, retitled(marked, "Carol's"), retitled(marked, "Dora's"), (CAROL, BOB))
     assert list(asked(got).values()) == [["Dora's", "Carol's"]], "a new question, of theirs"
+
+
+def test_a_deletion_by_somebody_who_never_saw_the_question_does_not_answer_it():
+    """The newer title counts for now, and it is that of the base: so the panel looks as
+    if nobody had touched it, but the question holds what Anna made of it."""
+    early = screen(chart(1, "P"), chart(2, "Q"))
+    base = screen(chart(1, "P"), chart(2, "Water"))
+    marked = merged(early, screen(chart(1, "P"), chart(2, "Anna's")), base)
+    assert titles(marked) == ["P", "Water"]
+    got = merged(base, marked, screen(chart(1, "P")), (BOB, CAROL))
+    assert titles(got) == ["P", "Water"]
+    assert list(asked(got).values()) == [["kept", "deleted"], ["Anna's", "Water"]]
+    got = merged(marked, marked | {"note": "x"}, screen(chart(1, "P")), (BOB, CAROL))
+    assert titles(got) == ["P"] and not asked(got), "this one saw it"
+    assert merged(base, None, marked, (CAROL, BOB)), "the same for the whole file"
 
 
 def test_keep_or_delete_ends_with_the_next_edit_and_with_the_deletion():

@@ -26,6 +26,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from . import conflicts
 from .text import loose
 from .types import (
     ByKind,
@@ -63,8 +64,8 @@ class Counted:
     """For ``Keyed(ids=...)``: the ids of this list are counted per bench.
 
     ``space`` names them, for ``ref``. ``links(document)`` gives, per id, what is
-    connected to that item (the channels routed into a panel): a change of it is an
-    edit of the item. ``kind`` and ``title`` read those two from an item; None when it
+    connected to that item (the channels routed into a panel): something new there is
+    an edit of the item. ``kind`` and ``title`` read those two from an item; None when it
     has none, and two without a title are not alike for that. All three get content as
     found in a file, so they must cope with any."""
     space: str
@@ -102,19 +103,33 @@ def counted_lists(node: Node, path: tuple = ()) -> Iterable[tuple[tuple, Keyed]]
 def renames(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Names, Names]:
     """The new ids of the older side's items and of the newer side's."""
     out: tuple[dict, dict] = {}, {}
-    for path, node in counted_lists(schema):
-        b, o, n = (_first_rows(node, _at(doc, path)) for doc in (base, older, newer))
-        twice = [i for i in o if i in n and i not in b and not is_unique(i)]
-        if not twice:
-            continue
-        links = [{k: frozenset(v) for k, v in node.ids.links(doc).items()}
-                 for doc in (older, newer)]
+    lists = [(node, *(_first_rows(node, _at(doc, path)) for doc in (base, older, newer)))
+             for path, node in counted_lists(schema)]
+    if not any(_twice(b, o, n) for _, b, o, n in lists):
+        return out
+    # An item may refer to others whose ids are in question as well (a box to the new
+    # charts in it). So those references count neither when two items are compared nor
+    # in an id made from content: they read differently before and after a merge.
+    blank: list[dict] = [{}, {}]
+    for node, b, *sides in lists:
+        for names, rows_ in zip(blank, sides, strict=True):
+            names.setdefault(node.ids.space, {}).update(
+                {i: _NEW + i for i in rows_ if i not in b})
+    docs = [follow(schema, doc, names)
+            for doc, names in zip((older, newer), blank, strict=True)]
+    for node, b, o, n in lists:
+        twice = _twice(b, o, n)
+        links = [node.ids.links(doc) for doc in docs] if twice else []
         for i in twice:
-            into = [side.get(i, frozenset()) for side in links]
-            if _one(node, o[i], n[i], *into):
+            into = [frozenset(s for s in side.get(_NEW + i, ()) if _NEW not in s)
+                    for side in links]
+            items = [follow(node.item, rows_[i], {space: dict.fromkeys(ids, _NEW) for space, ids
+                                                 in names.items()})
+                     for rows_, names in zip((o, n), blank, strict=True)]
+            if _one(node, *items, *into):
                 continue
             new_o, new_n = (_id_from_content(node, i, item, to)
-                            for item, to in zip((o[i], n[i]), into, strict=True))
+                            for item, to in zip(items, into, strict=True))
             # A side may hold the outcome of this very question already (a merge of a
             # merge, a hub record of what git brought before): then that one stands.
             side, new = (0, new_o) if new_o in n and new_n not in o else (1, new_n)
@@ -122,9 +137,20 @@ def renames(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Names, 
     return out
 
 
-def kept_items(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Names, Names]:
+#: in front of an id that is not in the base (no app writes it)
+_NEW = "\0"
+
+
+def _twice(base: dict, older: dict, newer: dict) -> list:
+    return [i for i in older if i in newer and i not in base and not is_unique(i)]
+
+
+def kept_items(schema: Node, base: dict, older: dict, newer: dict,
+               asked: "tuple[set, set]") -> tuple[Names, Names]:
     """What the older side, and what the newer side, deleted while the other changed
-    it. As names, so that ``mentions`` finds what refers to these items."""
+    it. As names, so that ``mentions`` finds what refers to these items. ``asked``: the
+    places in the older and in the newer side with a question the base did not have;
+    behind it is an edit that the item itself may not show."""
     out: tuple[dict, dict] = {}, {}
     for path, node in counted_lists(schema):
         b, *sides = (_first_rows(node, _at(doc, path)) for doc in (base, older, newer))
@@ -137,7 +163,8 @@ def kept_items(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Name
             out[i][node.ids.space] = {
                 k: k + "\0" for k in maybe
                 if edited(node.item, b[k], there[k])
-                or frozenset(was.get(k, ())) != frozenset(now.get(k, ()))}
+                or conflicts.place(path, k) in asked[1 - i]
+                or not frozenset(now.get(k, ())) <= frozenset(was.get(k, ()))}
     return out
 
 

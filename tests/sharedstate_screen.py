@@ -23,14 +23,17 @@ from ferrodac.core.sharedstate.types import (
 )
 
 
-def _fed(doc):
-    """{panel id: the channels routed into it}"""
+def _links(doc):
+    """{panel id: the channels routed into it, and the panels that are in it (a box)}"""
     out = {}
-    routes = doc.get("routes")
+    routes, panels = doc.get("routes"), doc.get("panels")
     for source, sinks in routes.items() if isinstance(routes, dict) else ():
         for sink in sinks if isinstance(sinks, list) else ():
             if isinstance(sink, str):
                 out.setdefault(sink, set()).add(source)
+    for p in panels if isinstance(panels, list) else ():
+        if isinstance(p, dict) and isinstance(p.get("group"), str):
+            out.setdefault(p["group"], set()).add(f"holds {p.get('id')}")
     return out
 
 
@@ -66,7 +69,7 @@ SCREEN = Record({
         "box": _panel(Record({"dock": Silent(newer_wins, why="what the window looked like")},
                              optional=True)),
     }, other=_panel(Value("settings", optional=True))),
-        name=titled("Panel", kind="kind"), ids=Counted("panel", _fed)),
+        name=titled("Panel", kind="kind"), ids=Counted("panel", _links)),
     "routes": Map(Set("Input of", follow=(_PANEL,)), ordered=True,
                   single=lambda sink: sink.startswith("gauge-"), follow=(_SLIDER,)),
     "names": Map(Value("Name of")),

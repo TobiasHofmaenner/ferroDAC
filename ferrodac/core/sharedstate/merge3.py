@@ -356,6 +356,7 @@ class _Merge:
         self.schema, self.sides = schema, sides
         self.title = title or schema.label or "This file"
         self.kept: tuple[Names, Names] = ({}, {})
+        self.asks: tuple[set, set] = (set(), set())     # where a side has new questions
         self.marks: dict[str, Mark] = {}
         # About the marks the documents brought along, and only then:
         self.near: set[str] = set()     # the places they are on or below
@@ -369,9 +370,14 @@ class _Merge:
             names = renames(self.schema, base or {}, older, newer)
             for i in (0, 1):
                 docs[i], marks[i] = _followed(self.schema, docs[i], marks[i], names[i])
-            self.kept = kept_items(self.schema, base or {}, *docs)
         docs = [_body(d) for d in (base, *docs)]
         marks = [conflicts.read(base), *marks]
+        for i in (0, 1):
+            for path, mark in marks[i + 1].items():
+                if path not in marks[0] or mark.claims.keys() - marks[0][path].claims.keys():
+                    self.asks[i].update(conflicts.above(path))
+        if MISSING not in docs[1:]:
+            self.kept = kept_items(self.schema, base or {}, docs[1], docs[2], self.asks)
         for path in {p for side in marks for p in side}:
             self.near.update(conflicts.above(path))
             for container, name in conflicts.fields(path):
@@ -466,17 +472,17 @@ class _Merge:
         if there and not self.marks_on(at, b, o, n):
             return self.container(node, b, o, n, at)
 
-        def changed(c: _Cell) -> bool:
+        def changed(i: int, c: _Cell) -> bool:
             return c.value is not b.value and (
                 MISSING in (b.value, c.value) or edited(node, b.value, c.value)
-                or self.is_kept(at))
+                or at.path in self.asks[i] or self.is_kept(at))
 
         def mark_of(c: _Cell) -> "Mark | None":
             m = c.marks.get(at.path)
             if m is None or c.value is MISSING:
                 return None
             if m.in_force is MISSING:           # the file itself, see ``conflict``
-                return None if at.path in b.marks and changed(c) else m
+                return None if at.path in b.marks and edited(node, b.value, c.value) else m
             return None if edited(node, m.in_force, c.value) else m
 
         def claim(i: int, c: _Cell) -> Claim:
@@ -485,7 +491,7 @@ class _Merge:
             return self.sides[i].author(lambda before, after: at.find(after) is not MISSING
                                         and edited(node, at.find(before), at.find(after))
                                         ).claim(KEPT)
-        stands = [Stand(claim(i, c), changed(c), mark_of(c),
+        stands = [Stand(claim(i, c), changed(i, c), mark_of(c),
                         self.sides[i].knows(conflicts.SINCE)) for i, c in enumerate((o, n))]
         base = None if b.value is MISSING else Claim(KEPT)
         claims = conflicts.weigh(base, mark_of(b), *stands)
