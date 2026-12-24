@@ -21,38 +21,43 @@ from ferrodac.core.folderlock import FILE_NAME, Holder, InUse, take, wait_and_ta
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
-# takes the lock, starts a child that outlives it, says both, waits to be killed
+# takes the lock, starts a child that outlives it, says so, waits to be killed. (Its own
+# pid: a virtual environment's python.exe on Windows is a launcher with another one.)
 _HOLDER = textwrap.dedent("""
-    import subprocess, sys, time
+    import os, subprocess, sys, time
     from ferrodac.core.folderlock import take
     lock = take(sys.argv[1])
     # close_fds=False: as Qt starts its helpers, which get every inheritable handle
     child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"],
                              close_fds=False, stdout=subprocess.DEVNULL)
-    print("locked" if not lock.problem else lock.problem, child.pid, flush=True)
+    print(os.getpid(), child.pid, lock.problem or "locked", flush=True)
     time.sleep(120)
 """)
 
 
 @pytest.fixture
 def holder(tmp_path):
-    """Another process that has the lock on tmp_path: (its Popen, its child's pid)."""
+    """Another process that has the lock on tmp_path: (its pid, kill it, its child's pid)."""
     env = {**os.environ, "PYTHONPATH": os.pathsep.join(
         p for p in (_ROOT, os.environ.get("PYTHONPATH")) if p)}
     proc = subprocess.Popen([sys.executable, "-c", _HOLDER, str(tmp_path)], env=env,
                             stdout=subprocess.PIPE, text=True)
-    child = 0
+    pid = child = 0
+
+    def kill():
+        _kill(pid)
+        proc.wait(30)
     try:
-        said, pid = proc.stdout.readline().rsplit(maxsplit=1)
-        child = int(pid)
-        assert said == "locked"
-        yield proc, child
+        said = proc.stdout.readline().split(maxsplit=2)
+        pid, child = int(said[0]), int(said[1])
+        assert said[2].strip() == "locked"
+        yield pid, kill, child
     finally:
+        for p in filter(None, (pid, child)):
+            _kill(p)
         proc.kill()
         proc.wait(30)
         proc.stdout.close()
-        if child:
-            _kill(child)
 
 
 def _kill(pid: int) -> None:
@@ -71,9 +76,9 @@ def _in_use(folder) -> Holder:
 
 def test_a_second_process_is_told_who_has_the_folder(tmp_path, holder):
     from ferrodac import __version__
-    proc, _child = holder
+    pid, _kill_it, _child = holder
     who = _in_use(tmp_path)
-    assert who.pid == proc.pid
+    assert who.pid == pid
     assert who.version == __version__
     assert who.here and who.pc
     assert not who.closing
@@ -83,14 +88,14 @@ def test_a_second_process_is_told_who_has_the_folder(tmp_path, holder):
 
 def test_a_killed_process_leaves_no_lock_and_neither_does_its_child(tmp_path, holder):
     """The file is still there and still names the dead process: neither may matter."""
-    proc, child = holder
+    _pid, kill, child = holder
     _in_use(tmp_path)
-    proc.kill()
-    proc.wait(30)
-    lock = take(str(tmp_path))                     # at once
+    kill()
+    lock = wait_and_take(str(tmp_path))
     try:
-        assert not lock.problem
-        os.kill(child, 0) if sys.platform != "win32" else None     # the child lives on
+        assert not lock.problem and lock.waited_s < 1
+        if sys.platform != "win32":                # (there, signal 0 is Ctrl+C)
+            os.kill(child, 0)                      # the child lives on
         assert _in_use(tmp_path).pid == os.getpid()                # ours now, and it says so
     finally:
         lock.release()
