@@ -1,0 +1,39 @@
+{
+ "instances": [
+  {
+   "bindings": {
+    "pressure": "a0000000000040008000000000000001/ch2"
+   },
+   "doc": "docs/pump down.md",
+   "file": "procedures/pumpdown.py",
+   "heading": "Pump-down \u00b5",
+   "id": "cddd705115294846bc04d6f01053ff9a",
+   "name": "Pump-down time",
+   "params": {
+    "threshold": 1e-05,
+    "timeout_s": 7200
+   },
+   "template": "pumpdown",
+   "watch": {
+    "t0": 1764570000.25,
+    "t1": null
+   }
+  },
+  {
+   "bindings": {
+    "pressure": "a0000000000040008000000000000001/ch1"
+   },
+   "doc": "",
+   "file": "procedures/pumpdown.py",
+   "heading": "",
+   "id": "3a3ebf6053d1431390c62ab8e4f07436",
+   "name": "Pump-down (coarse)",
+   "params": {
+    "threshold": 0.1
+   },
+   "template": "pumpdown",
+   "watch": "live"
+  }
+ ],
+ "version": 1
+}

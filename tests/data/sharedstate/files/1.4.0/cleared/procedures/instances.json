@@ -1,0 +1,16 @@
+{
+ "instances": [
+  {
+   "bindings": {},
+   "doc": "",
+   "file": "procedures/pumpdown.py",
+   "heading": "",
+   "id": "1b184878cf964a2fb2fa77c06ae810f5",
+   "name": "Pump-down time",
+   "params": {},
+   "template": "pumpdown",
+   "watch": "campaign"
+  }
+ ],
+ "version": 1
+}

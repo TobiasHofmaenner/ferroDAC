@@ -1,0 +1,369 @@
+{
+  "version": 1,
+  "devices": [
+    {
+      "uuid": "a0000000000040008000000000000001",
+      "driver": "fake_gauge",
+      "hardware_id": "SIM-GAUGE-A",
+      "friendly": "Gauge A",
+      "friendly_user": true,
+      "options": {},
+      "rate_hz": 2.0,
+      "sink_values": {
+        "setpoint": 1e-05,
+        "filter": "standard",
+        "emission": false
+      }
+    },
+    {
+      "uuid": "a0000000000040008000000000000002",
+      "driver": "fake_rga",
+      "hardware_id": "SIM-RGA-0001",
+      "friendly": "RGA",
+      "friendly_user": true,
+      "options": {},
+      "rate_hz": 2.0,
+      "sink_values": {
+        "emission": true
+      }
+    },
+    {
+      "uuid": "a0000000000040008000000000000003",
+      "driver": "fake_psu",
+      "hardware_id": "SIM-PSU-0001",
+      "friendly": "Supply",
+      "friendly_user": true,
+      "options": {},
+      "rate_hz": 2.0,
+      "sink_values": {
+        "enable": false,
+        "voltage": 5.0,
+        "current_limit": 1.0
+      }
+    }
+  ],
+  "layout": {
+    "panels": [
+      {
+        "id": "chart-1",
+        "kind": "chart",
+        "title": "Pressure",
+        "state": {
+          "ylabel": "p / mbar",
+          "show_sigma": true,
+          "sigma_k": 2.0,
+          "logy": false
+        },
+        "export_spec": {
+          "width": 1200,
+          "height": 600,
+          "dpi": 300
+        }
+      },
+      {
+        "id": "group-2",
+        "kind": "group",
+        "title": "Turbo",
+        "state": {
+          "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAAGjAAAC3vwBAAAAAvsAAAAgAHAAYQBuAGUAbAA6ADoAbgB1AG0AZQByAGkAYwAtADYBAAAAAAAAAQkAAAEJAP////sAAAAcAHAAYQBuAGUAbAA6ADoAZwBhAHUAZwBlAC0AOAEAAAEPAAAAlAAAAJQA////AAABowAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+        }
+      },
+      {
+        "id": "spectrum-3",
+        "kind": "spectrum",
+        "title": "Spectrum",
+        "state": {
+          "logy": false
+        }
+      },
+      {
+        "id": "waterfall-4",
+        "kind": "waterfall",
+        "title": "Waterfall",
+        "state": {
+          "rows": 800,
+          "hold": false
+        }
+      },
+      {
+        "id": "specwf-5",
+        "kind": "specwf",
+        "title": "Spectrum and waterfall",
+        "state": {
+          "logy": true,
+          "rows": 400,
+          "hold": true
+        }
+      },
+      {
+        "id": "bars-7",
+        "kind": "bars",
+        "title": "Residual gas"
+      },
+      {
+        "id": "composition-9",
+        "kind": "composition",
+        "title": "Composition",
+        "state": {
+          "mc": 64,
+          "sparsity": 0.0,
+          "gases": [
+            "H2",
+            "H2O",
+            "N2",
+            "O2",
+            "Ar",
+            "CO",
+            "CO2",
+            "CH4",
+            "He",
+            "Ne"
+          ],
+          "peak_fwhm": 0.7
+        }
+      },
+      {
+        "id": "image-10",
+        "kind": "image",
+        "title": "Flange camera"
+      },
+      {
+        "id": "slider-11",
+        "kind": "slider",
+        "title": "Voltage setpoint",
+        "state": {
+          "pos": 0,
+          "min": 0.0,
+          "max": 24.0,
+          "step": 0.5,
+          "unit": "V"
+        }
+      },
+      {
+        "id": "toggle-13",
+        "kind": "toggle",
+        "title": "Enable",
+        "state": {
+          "on": false,
+          "label": "Output on"
+        }
+      },
+      {
+        "id": "doc-14",
+        "kind": "doc",
+        "title": "Notes",
+        "state": {
+          "path": "/data/project/README.md"
+        }
+      },
+      {
+        "id": "imagetile-15",
+        "kind": "imagetile",
+        "title": "Photo"
+      },
+      {
+        "id": "chart-16",
+        "kind": "chart",
+        "title": "Supply",
+        "state": {
+          "ylabel": "",
+          "show_sigma": false,
+          "sigma_k": 1.0
+        }
+      },
+      {
+        "id": "numeric-6",
+        "kind": "numeric",
+        "title": "Readouts",
+        "group": "group-2"
+      },
+      {
+        "id": "gauge-8",
+        "kind": "gauge",
+        "title": "Chamber \u00b5bar",
+        "group": "group-2",
+        "state": {
+          "min": 0.0,
+          "max": 1000.0,
+          "step": 250.0,
+          "decimals": 1,
+          "zones": "0..100:green, 100..500:red",
+          "marker": 750.0
+        }
+      },
+      {
+        "id": "chart-17",
+        "kind": "chart",
+        "title": "Carbon dioxide",
+        "state": {
+          "ylabel": "",
+          "show_sigma": false,
+          "sigma_k": 1.0
+        }
+      },
+      {
+        "id": "group-18",
+        "kind": "group",
+        "title": "Foreline",
+        "state": {
+          "dock": "AAAA/wAAAAD9AAAAAQAAAAIAAACsAAAC3vwBAAAAAfsAAAAiAHAAYQBuAGUAbAA6ADoAbgB1AG0AZQByAGkAYwAtADEAOQEAAAAAAAAArAAAAKwA////AAAArAAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+        }
+      },
+      {
+        "id": "numeric-19",
+        "kind": "numeric",
+        "title": "Pirani",
+        "group": "group-18"
+      }
+    ],
+    "detectors": [
+      {
+        "id": "det1",
+        "name": "Display",
+        "sink": "image-10",
+        "roi": [
+          10,
+          20,
+          120,
+          40
+        ],
+        "engine": "general",
+        "parse_as": "float",
+        "on_fail": "nan",
+        "whitelist": "0123456789.,+-eE",
+        "decimal": "auto",
+        "min_conf": 0.7,
+        "unit": "mbar",
+        "scale": 3,
+        "invert": false,
+        "threshold": false,
+        "adaptive": false,
+        "thresh_value": 0,
+        "denoise": false,
+        "rotate": 0.0,
+        "gain": 2.0,
+        "offset": 0.0,
+        "vmin": 0.0,
+        "vmax": 5.0,
+        "smooth": 1,
+        "rate_hz": 5.0
+      }
+    ],
+    "processors": [
+      {
+        "kind": "cursor",
+        "id": "cur1",
+        "input": "a0000000000040008000000000000002/spectrum",
+        "state": {
+          "mz": 18.0,
+          "name": "Water",
+          "mode": "peak",
+          "width": 1.0
+        }
+      },
+      {
+        "kind": "gas",
+        "id": "gas1",
+        "input": "a0000000000040008000000000000002/spectrum",
+        "state": {
+          "gases": [
+            "H2",
+            "H2O",
+            "N2",
+            "O2",
+            "Ar",
+            "CO",
+            "CO2",
+            "CH4",
+            "He",
+            "Ne"
+          ],
+          "sparsity": 0.0,
+          "mc": 64,
+          "peak_fwhm": 0.7
+        }
+      },
+      {
+        "kind": "cursor",
+        "id": "cur2",
+        "input": "a0000000000040008000000000000002/spectrum",
+        "state": {
+          "mz": 44.0,
+          "name": "CO2",
+          "mode": "sum",
+          "width": 1.0
+        }
+      }
+    ],
+    "routes": {
+      "cv/det1": [
+        "numeric-6"
+      ],
+      "cur/cur1": [
+        "chart-1"
+      ],
+      "a0000000000040008000000000000002/spectrum": [
+        "composition-9",
+        "procin/cur1",
+        "procin/cur2",
+        "procin/gas1",
+        "spectrum-3",
+        "specwf-5",
+        "waterfall-4"
+      ],
+      "gas/gas1/H2": [
+        "bars-7"
+      ],
+      "gas/gas1/H2O": [
+        "bars-7"
+      ],
+      "gas/gas1/N2": [
+        "bars-7"
+      ],
+      "model/gas1": [
+        "spectrum-3"
+      ],
+      "a0000000000040008000000000000001/ch1": [
+        "chart-1",
+        "gauge-8",
+        "numeric-6"
+      ],
+      "a0000000000040008000000000000001/ch2": [
+        "chart-1"
+      ],
+      "a0000000000040008000000000000003/voltage": [
+        "chart-16"
+      ],
+      "a0000000000040008000000000000003/current": [
+        "numeric-6"
+      ],
+      "a0000000000040008000000000000004/frame": [
+        "image-10"
+      ],
+      "ui/slider-11": [
+        "a0000000000040008000000000000003#voltage"
+      ],
+      "ui/toggle-13": [
+        "a0000000000040008000000000000003#enable"
+      ],
+      "a0000000000040008000000000000001/ch3": [
+        "chart-1",
+        "numeric-19"
+      ],
+      "cur/cur2": [
+        "chart-17"
+      ]
+    },
+    "default_sink": "chart-1",
+    "export_default": {
+      "width": 1800,
+      "height": 900,
+      "dpi": 150
+    }
+  },
+  "dock": {
+    "geometry": "AdnQywADAAAAAAABAAAAGQAACzgAAAQAAAAAAQAAABkAAAs4AAAEAAAAAAAAAAAADwAAAAABAAAAGQAACzgAAAQA",
+    "window": "AAAA/wAAAAD9AAAAAwAAAAAAAADwAAAC+/wCAAAAAfsAAAAaAE4AYQB2AGkAZwBhAHQAbwByAEQAbwBjAGsBAAAANgAAAvsAAACeAP///wAAAAEAAAFDAAAC+/wCAAAAAfwAAAA2AAAC+wAAAPUBAAAc+gAAAAACAAAABvsAAAAWAFMAbwB1AHIAYwBlAHMARABvAGMAawEAAAAA/////wAAAIUA////+wAAABIAUwBpAG4AawBzAEQAbwBjAGsBAAAAAP////8AAACDAP////sAAAAUAEUAdgBlAG4AdABzAEQAbwBjAGsBAAAAAP////8AAADYAP////sAAAAYAFIAZQBxAHUAZQBzAHQAcwBEAG8AYwBrAQAAAAD/////AAAAfgD////7AAAAEABEAG8AYwBzAEQAbwBjAGsAAAAAAP////8AAAATAP////sAAAAcAFAAcgBvAGMAZQBkAHUAcgBlAHMARABvAGMAawEAAAAA/////wAAAIUA////AAAAAwAACzgAAACT/AEAAAAB/AAAAAAAAAs4AAABZwD////6AAAAAAEAAAAC+wAAABQAUABsAGEAeQBlAHIARABvAGMAawEAAAAA/////wAAAWcA////+wAAAA4ATABvAGcARABvAGMAawEAAAAA/////wAAASIA////AAAI+QAAAvsAAAAEAAAABAAAAAgAAAAI/AAAAAEAAAACAAAAAQAAABYATQBhAGkAbgBUAG8AbwBsAEIAYQByAQAAAAD/////AAAAAAAAAAA=",
+    "workspace": "AAAA/wAAAAD9AAAAAQAAAAIAAAj5AAAC+/wBAAAAEPsAAAAcAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQEAAAAAAAAARAAAAEQA////+wAAABwAcABhAG4AZQBsADoAOgBnAHIAbwB1AHAALQAyAQAAAEoAAAGxAAABsQD////7AAAAIgBwAGEAbgBlAGwAOgA6AHMAcABlAGMAdAByAHUAbQAtADMBAAACAQAAAEQAAABEAP////sAAAAkAHAAYQBuAGUAbAA6ADoAdwBhAHQAZQByAGYAYQBsAGwALQA0AQAAAksAAABEAAAARAD////7AAAAHgBwAGEAbgBlAGwAOgA6AHMAcABlAGMAdwBmAC0ANQEAAAKVAAAARAAAAEQA////+wAAABoAcABhAG4AZQBsADoAOgBiAGEAcgBzAC0ANwEAAALfAAAARAAAAEQA////+wAAACgAcABhAG4AZQBsADoAOgBjAG8AbQBwAG8AcwBpAHQAaQBvAG4ALQA5AQAAAykAAABaAAAAWgD////7AAAAHgBwAGEAbgBlAGwAOgA6AGkAbQBhAGcAZQAtADEAMAEAAAOJAAAAoAAAAKAA////+wAAACAAcABhAG4AZQBsADoAOgBzAGwAaQBkAGUAcgAtADEAMQEAAAQvAAAAmwAAAJsA////+wAAACAAcABhAG4AZQBsADoAOgBiAHUAdAB0AG8AbgAtADEAMgEAAATQAAAAZAAAAAAAAAAA+wAAACAAcABhAG4AZQBsADoAOgB0AG8AZwBnAGwAZQAtADEAMwEAAATQAAAAZgAAAGYA////+wAAABoAcABhAG4AZQBsADoAOgBkAG8AYwAtADEANAEAAAU8AAABvwAAAb8A////+wAAACYAcABhAG4AZQBsADoAOgBpAG0AYQBnAGUAdABpAGwAZQAtADEANQEAAAcBAAAApAAAAKQA////+wAAAB4AcABhAG4AZQBsADoAOgBjAGgAYQByAHQALQAxADYBAAAHqwAAAEQAAABEAP////sAAAAeAHAAYQBuAGUAbAA6ADoAYwBoAGEAcgB0AC0AMQA3AQAAB/UAAABEAAAARAD////7AAAAHgBwAGEAbgBlAGwAOgA6AGcAcgBvAHUAcAAtADEAOAEAAAg/AAAAugAAALoA////AAAI+QAAAAAAAAAEAAAABAAAAAgAAAAI/AAAAAA="
+  }
+}

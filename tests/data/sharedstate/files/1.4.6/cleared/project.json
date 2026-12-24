@@ -1,0 +1,18 @@
+{
+  "ferrodac_project": 1,
+  "id": "79693462-c9c0-4562-b699-db16ff7e4722",
+  "name": "Vakuumtest Kammer 2",
+  "description": "",
+  "created": "2026-12-24T08:57:07.032122+00:00",
+  "favorites": {
+    "sources": [],
+    "windows": []
+  },
+  "filters": {},
+  "span": {
+    "t0": 1764570000.25,
+    "t1": 1764700000.0
+  },
+  "modified": "2026-12-24T08:57:21.990931+00:00",
+  "git_remote": ""
+}
