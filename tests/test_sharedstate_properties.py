@@ -363,10 +363,8 @@ def test_screens_whose_panels_were_numbered_on_two_benches():
                 new = sources - fed(base).get(token, set())
                 if token in there and not any("[~>" in f for f in asked):
                     assert new <= fed(got).get(token, set()), "a channel is gone"
-        deleted = {i for i in had for doc in (ours, theirs)
-                   if i not in {p["id"] for p in doc["panels"]}}
-        for p in got["panels"]:                 # (a chart that is kept, in a box that is not)
-            assert p.get("group", p["id"]) in ids | deleted, "in a box that was never there"
+        for p in got["panels"]:
+            assert p.get("group", p["id"]) in ids, "in a box that is not there"
         for sinks in got["routes"].values():
             assert set(sinks) <= ids, "routed into nothing"
         # Not promised where a panel is asked to be in one of two boxes, and one of these
@@ -379,8 +377,11 @@ def test_screens_whose_panels_were_numbered_on_two_benches():
 
 def test_a_fleet_that_shares_one_history():
     """Three benches work, pull and push for a while, as with git and one hub: a bench
-    that is behind merges, on the last version it had in common. In the end every panel
-    somebody made is there, unless somebody who had it removed it."""
+    that is behind merges, on the last version it had in common, and sometimes somebody
+    else pushes first, so that it has to merge once more. In the end every panel somebody
+    made is there, unless somebody who had it removed it; and what somebody wrote into a
+    panel is in no other one."""
+    behind = 0
     for seed in each(range(60)):
         rng = random.Random(seed)
         hub = Bench(rng, "s").work(screen(), 4)
@@ -390,6 +391,8 @@ def test_a_fleet_that_shares_one_history():
         since: list = []                        # [(position in the hub's history, change)]
         seen = [0] * 3
         removed, made = set(), {p["made"] for p in hub["panels"]}
+        own: dict = {}                          # {what is written in a panel: its token}
+        one: dict = {}                          # {token: those of the same panel, made twice}
         for _ in range(25):
             i = rng.randrange(3)
             clock += 60
@@ -398,6 +401,8 @@ def test_a_fleet_that_shares_one_history():
                 mine[i] = benches[i].work(before, rng.randint(1, 3))
                 sides[i] += (Change(clock, f"c{clock}", "xyz"[i], f"bench {i}",
                                     before=before, after=mine[i]),)
+                for p in mine[i]["panels"]:
+                    own.setdefault(p["title"], p["made"])
                 was, now = ({p["id"]: p["made"] for p in d["panels"]} for d in (before, mine[i]))
                 made |= set(now.values())
                 for gone in {i for i in was if now.get(i) != was[i]}:   # its questions, too
@@ -413,6 +418,15 @@ def test_a_fleet_that_shares_one_history():
                 merge = merge3(SCREEN, last[i], mine[i], hub, (side(sides[i]), side(theirs)))
                 other = merge3(SCREEN, last[i], hub, mine[i], (side(theirs), side(sides[i])))
                 assert as_bytes(merge.value) == as_bytes(other.value)
+                for c in merge.conflicts:
+                    if c["field"].endswith("/made"):
+                        same = set().union(*(one.get(v["value"], {v["value"]})
+                                             for v in c["values"]))
+                        one.update(dict.fromkeys(same, same))
+                if rng.random() < .3:           # somebody else pushed in the meantime
+                    behind += 1
+                    mine[i], last[i], seen[i] = merge.value, hub, len(since)
+                    continue
                 hub = merge.value
             elif sides[i]:
                 hub = mine[i]
@@ -423,3 +437,8 @@ def test_a_fleet_that_shares_one_history():
         pushed = {t for c in since for t in tokens(canon(c.after["panels"]))}
         for token in (made & pushed) - removed:
             assert token in text, f"{token} is gone"
+        for p in hub["panels"]:
+            if tokens(canon(p["title"])):
+                assert own[p["title"]] in one.get(p["made"], {p["made"]}), \
+                    f"{p['title']} was written into another panel"
+    assert behind > 40
