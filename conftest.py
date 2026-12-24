@@ -63,6 +63,13 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 # Pin the SAME Qt binding the app uses (ferrodac._qtbinding prefers PySide6), so
 # tests exercise the real binding — and so QtWebEngine (PySide6-only here) is found.
 os.environ.setdefault("QT_API", "pyside6")
+# Keep the graphics card out of it. Every main window asks Qt which cameras there are;
+# that loads Qt's FFmpeg plugin, which tries out each hardware video codec and so starts
+# the vendor's compute stack (CUDA on NVIDIA). A run does that thousands of times, wakes
+# a sleeping card each time and is slower for it. Nothing here needs a hardware codec.
+# Both names have to be set: the plugin opens the card for either one.
+for _codec in ("ENCODING", "DECODING"):
+    os.environ.setdefault(f"QT_FFMPEG_{_codec}_HW_DEVICE_TYPES", "")
 
 # Isolate the ferrodac config dir (Python-device defs, connector/pairing tokens —
 # everything under default_config_dir()) into a throwaway tempdir for the whole run,
