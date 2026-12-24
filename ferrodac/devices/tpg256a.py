@@ -322,6 +322,7 @@ def probe_port(port: str, baudrates=PROBE_BAUDRATES) -> Optional[ProbeResult]:
 class TPG256ADevice(BaseDevice):
     driver = "tpg256a"
     discoverable = True
+    channels_follow_hardware = True
 
     _cache: dict = {}                # port -> ProbeResult | None
     _active_ports = PORTS_IN_USE     # SHARED across all serial drivers so a port
@@ -466,19 +467,20 @@ class TPG256ADevice(BaseDevice):
         no checksum, and a channel once made stays. An unanswered or refused TID
         changes nothing and leaves the link alone: the next pressure read judges it."""
         now = time.monotonic()
-        if now < self._next_ident or not self._ensure_link():
+        if now < self._next_ident or not self._ensure_link() or self._link is None:
             return
+        link = self._link
         self._next_ident = now + IDENT_INTERVAL_S
         try:
-            idents = self._link.read_identification()
+            idents = link.read_identification()
             self._link_works()
             gauges = self._with_new(idents)
-            if gauges == self._gauges or self._link.read_identification() != idents:
+            if gauges == self._gauges or link.read_identification() != idents:
                 return
-            states = self._link.read_states()
+            states = link.read_states()
         except ProtocolError:
             return
-        except Exception as exc:                # noqa: BLE001 — the port itself failed
+        except Exception as exc:    # noqa: BLE001  # silent-ok: shown as last_error
             self._drop_link(str(exc))
             return
         self._take_over(gauges, states)

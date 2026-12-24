@@ -75,9 +75,11 @@ cannot create a channel. On a change:
   through the hub.
 
 Keep a channel's `id` for good, and keep the channel when its sensor is unplugged (its
-readings then say `STATUS_NO_SENSOR`): charts, routes and recorded data go by the id. A
-channel the device never had before is shown in a project that shows the device; the app
-does that.
+readings then say `STATUS_NO_SENSOR`): charts, routes and recorded data go by the id. With
+`channels_follow_hardware = True` on the class, a channel that appears is also shown in a
+project that shows the device. Set it only when the channels are what is plugged in and are
+known by the time `_connect` returns, never for a list that fills up or changes as the device
+learns its configuration.
 
 ## Emitting tags (alarms / events) — `emit_tag`
 

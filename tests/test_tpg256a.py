@@ -12,6 +12,7 @@ import threading
 from types import SimpleNamespace
 
 import pytest
+from qtpy.QtCore import Qt
 
 from faults import fake_clock
 from pfeiffer_fake import FakePfeifferSerial, FakePort, TPGResponder
@@ -492,7 +493,7 @@ def test_the_running_device_finds_the_gauge_by_itself(tpg, monkeypatch):
 
 
 @pytest.mark.ui
-def test_the_app_shows_the_new_channel(tpg, make_window):
+def test_the_app_shows_the_new_channel(tpg, qapp, make_window):
     """Announced again, the channel is a source of its own, in no chart yet, also in a
     project with a curated list; one that somebody curated out stays out."""
     w = make_window()
@@ -509,53 +510,116 @@ def test_the_app_shows_the_new_channel(tpg, make_window):
         tpg.resp.idents[ch - 1] = ident
         _look(tpg, dev)
         w._refresh_dirty_sinks()                      # (the app's 2 s tick)
-        w.dashboard.refresh_ports()
+        qapp.processEvents()
     plug(3, "PKR")
     port = {p.key: p for p in w.dashboard.source_ports()}["u1/ch3"]
     assert port.online and port.name == "CH3 FullRange CC" and port.unit == "mbar"
     assert not w.dashboard._routes["u1/ch3"]
     assert proj.source_keys() == {"u1/ch1", "u1/ch4", "u1/ch3"} == w.dashboard.source_lens
     assert "new channel CH3 FullRange CC" in w.statusBar().currentMessage()
+    rows = w.navigator._tree.findItems("ch3", Qt.MatchContains | Qt.MatchRecursive)
+    assert [r.text(0) for r in rows] == ["CH3 FullRange CC · TPG 256 A"]  # not a bare id
     proj.set_sources([{"key": "u1/ch1"}])             # the user takes it out again
     plug(3, "TPR")                                    # another gauge there: no new channel
-    w._channels_seen = None                           # (a restart: read from the settings)
+    w._looks = None                                   # (a restart: read from the settings)
     w.manager.active_changed.emit()
+    qapp.processEvents()
     assert proj.source_keys() == {"u1/ch1"}
     w.manager._active.clear()
 
 
-@pytest.mark.ui
-def test_which_projects_get_a_new_channel(tpg, make_window):
-    from ferrodac.ui._common import app_settings
+@pytest.fixture
+def started(tpg, qapp, make_window):
+    """``started(uid, *idents)``: the app starts with this controller in its session and
+    these gauges plugged in; returns the active project's curated keys afterwards."""
     w = make_window()
-    proj = w._project_mgr.active
-    tpg.resp.idents = ["noSen"] * 6
 
-    def run(uid, *idents):
-        """The device as it is found when the app starts, with these gauges."""
-        tpg.resp.idents[:len(idents)] = idents
+    def run(uid, *idents, added=False, then=()):
+        tpg.resp.idents[:] = [*idents, *["noSen"] * (6 - len(idents))]
+        w._looks = None                               # read from the settings again
         dev = _device(tpg, connect=False)
         dev.set_uuid(uid)
         w.manager._active = {dev.instance_id: dev}
         w.manager.active_changed.emit()               # not connected yet: does not count
+        if added:
+            w.manager.device_added.emit(dev.instance_id)
+            qapp.processEvents()                      # (its connect runs on its lane)
         dev.connect()
+        if then:                                      # plugged in since it was found
+            tpg.resp.idents[:len(then)] = then
+            dev._before_cycle()
         w.manager.active_changed.emit()
+        qapp.processEvents()
         dev.disconnect()
-        w._channels_seen = None
-        return proj.source_keys()
-    assert run("u2", "TPR") == set()                  # met for the first time
-    assert run("u2", "TPR", "TPR") == set()           # no curated list: all are shown
+        return run.project.source_keys()
+    run.window, run.project = w, w._project_mgr.active
+    yield run
+    w.manager._active = {}
+
+
+@pytest.mark.ui
+def test_which_projects_get_a_new_channel(started):
+    proj, bar = started.project, started.window.statusBar()
+    assert started("u2", "TPR") == set()              # met for the first time
+    assert started("u2", "TPR", "TPR") == set()       # no curated list: all are shown
+    assert "new channel CH2 Pirani" in bar.currentMessage()
     proj.set_sources([{"key": "other/ch1"}])
-    assert run("u2", "TPR", "TPR", "TPR") == {"other/ch1"}       # not this project's device
+    assert started("u2", *["TPR"] * 3) == {"other/ch1"}          # not this project's device
     proj.set_sources([{"key": "u2/ch1"}])
-    assert run("u2", "TPR", "TPR", "TPR") == {"u2/ch1"}          # had it already
-    assert run("u2", *["TPR"] * 4) == {"u2/ch1", "u2/ch4"}       # plugged in meanwhile
-    tpg.resp.idents = ["noSen"] * 6
-    assert run("u3") == {"u2/ch1", "u2/ch4"}
-    assert run("u3", "PKR") == {"u2/ch1", "u2/ch4", "u3/ch1"}    # its first gauge
-    app_settings().setValue("devices/channels_seen", "[broken")
-    assert run("u3", "PKR", "PKR") == {"u2/ch1", "u2/ch4", "u3/ch1"}   # starts again
-    assert run("u3", *["PKR"] * 3) == {"u2/ch1", "u2/ch4", "u3/ch1", "u3/ch3"}
+    assert started("u2", *["TPR"] * 3) == {"u2/ch1"}             # nothing new since
+    assert started("u2", *["TPR"] * 4) == {"u2/ch1", "u2/ch4"}   # plugged in meanwhile
+    proj.set_sources([{"key": "u2/ch1"}])
+    assert started("u2", "TPR") == {"u2/ch1"}
+    assert started("u2", "TPR", "noSen", "TPR") == {"u2/ch1", "u2/ch3"}   # an input used
+    assert started("u3") == {"u2/ch1", "u2/ch3"}                 # before, free since
+    assert started("u3", "PKR") == {"u2/ch1", "u2/ch3", "u3/ch1"}         # its first gauge
+
+
+@pytest.mark.ui
+def test_a_gauge_plugged_in_between_discovery_and_add_is_shown(started):
+    """The controller is offered as it was found, maybe long ago; its first look finds
+    one more gauge before the app has seen it connected."""
+    started.project.set_sources([{"key": "other/ch1"}])
+    assert started("u5", "TPR", added=True, then=("TPR", "PKR")) == {
+        "other/ch1", "u5/ch1", "u5/ch2"}
+
+
+@pytest.mark.ui
+def test_unreadable_looks_start_again(started):
+    from ferrodac.ui._common import app_settings
+    started.project.set_sources([{"key": "u6/ch1"}])
+    for broken in ("[broken", '["u6"]', '{"u6": 3}'):
+        app_settings().setValue("devices/channel_looks", broken)
+        assert started("u6", "TPR", "TPR") == {"u6/ch1"}
+    assert started("u6", "TPR", "TPR", "TPR") == {"u6/ch1", "u6/ch3"}
+
+
+@pytest.mark.ui
+def test_a_device_that_learns_its_channels_as_it_connects_adds_nothing(qapp, make_window):
+    """Review of this change: a Shelly account has no channels until its server and key
+    are restored, a Python device shows a placeholder while its instrument is off. Taken
+    for new channels they put back what somebody had curated out, on every PC."""
+    from ferrodac.core.base import BaseDevice
+    from ferrodac.core.device import Interface, Source
+
+    class Late(BaseDevice):
+        driver = "latetest"
+
+        def _read(self, src):
+            return 1.0, 0
+    w = make_window()
+    proj = w._project_mgr.active
+    proj.set_sources([{"key": "u7/a"}])
+    dev = Late("late:1", "Late", Interface(kind="sim"))
+    dev.set_uuid("u7")
+    dev.connect()
+    w.manager._active = {"late:1": dev}
+    w.manager.active_changed.emit()
+    for ids in (["value"], ["a", "b", "c"]):
+        dev._sources = [Source(id=i, name=i) for i in ids]
+        w.manager.active_changed.emit()
+        qapp.processEvents()
+    assert proj.source_keys() == {"u7/a"}
     w.manager._active = {}
 
 

@@ -83,6 +83,11 @@ class BaseDevice(Device):
     #                         reopen a physical link with no destructive side effects — never
     #                         sims / cloud / software / camera / drivers that self-heal.
     reconnect_backoff = 2.0   # seconds between throttled auto-reconnect attempts (§21.1)
+    channels_follow_hardware = False   # the channels are what is plugged into the
+    #                         instrument (gauges at a controller), known when it is
+    #                         connected: one that appears later (_before_cycle), or since
+    #                         the app last ran, is shown in a project that shows the
+    #                         device (MainWindow._curate_new_channels)
     instrument_serial = ""    # which of its ids carries the instrument's OWN serial number,
     #                         as read from the instrument: "instance_id" or "hardware_id".
     #                         "" = neither: a USB adapter's serial tells a user nothing, so
