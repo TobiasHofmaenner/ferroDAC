@@ -191,6 +191,22 @@ def test_a_spectrum_has_one_gas_analysis():
     assert label == 'Gas analysis "gas1" > settings' and len(values) == 2
 
 
+def test_a_gas_analysis_that_only_the_app_made_is_no_answer():
+    """Anna only opened a gas composition, Bob set it up: nobody disagrees."""
+    def bench(*made):
+        return layout(panel("composition", 1, "Gases"), processors=made,
+                      routes={SPECTRUM: ["composition-1", *(["procin/gas1"] if made else [])]})
+    for ours, theirs in ((gas(1), gas(1, sparsity=0.5)), (gas(1, sparsity=0.5), gas(1))):
+        got = merged(bench(), bench(ours), bench(theirs))
+        assert [p["state"]["sparsity"] for p in got["layout"]["processors"]] == [0.5]
+        assert not asked(got)
+    got = merged(bench(), bench(gas(1, mc=128)), bench(gas(1, sparsity=0.5)))
+    assert len(asked(got)) == 1, "but two that people made are"
+    # settings that somebody put back to those of a new one are an edit all the same
+    got = merged(bench(gas(1, mc=128)), bench(gas(1)), bench(gas(1, mc=128)))
+    assert got["layout"]["processors"] == [gas(1)]
+
+
 def test_a_renamed_panel_is_renamed_in_the_window_state_the_old_versions_read():
     """1.4.0 to 1.4.2 know no arrangement: they put a panel where ``dock`` has its name."""
     def blob(*names):

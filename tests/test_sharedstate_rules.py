@@ -537,6 +537,62 @@ def test_a_value_somebody_has_moved_on_from_is_no_answer_any_more():
     assert list(asked(got).values()) == [["Anna's", "Bob's second"]]
 
 
+def test_two_benches_that_merge_at_once_lose_no_value():
+    """Carol's title is pushed, and Anna and Bob each merge with it. Bob's push is
+    refused, so he merges with Anna's merge: Carol's is the base's now, and still one of
+    the three that are asked about."""
+    base, annas, bobs, carols = (screen(chart(1, t)) for t in ("P", "Anna's", "Bob's", "Carol's"))
+    carol = dataclasses.replace(CAROL, at=ANNA.at - 60)
+    pushed, refused = (merged(base, d, carols, (s, carol)) for d, s in ((annas, ANNA), (bobs, BOB)))
+    got = merged(carols, refused, pushed, (BOB, ANNA))
+    assert list(asked(got).values()) == [["Carol's", "Anna's", "Bob's"]]
+    assert got == merged(base, bobs, pushed, (BOB, ANNA)), "as if he had merged only once"
+
+
+@pytest.mark.parametrize("known", ["Anna's", "Bob's"], ids=["the other value", "the one in force"])
+def test_an_answer_that_was_one_of_the_values_is_still_an_answer(known):
+    """Dora decides for a title that is there already. Bob, before he sees that, writes
+    another one: these two are asked about then, also after the next merge."""
+    base, marked = question()
+    dora = Side(CAROL.at + 60, "d0", "Dora", "Lab", "1.5.0")
+    later = dataclasses.replace(BOB, at=CAROL.at + 120, ref="b2")
+    answer = without_marks(retitled(marked, known))
+    second = merged(marked, answer, without_marks(retitled(marked, "Second")), (dora, later))
+    assert list(asked(second).values()) == [[known, "Second"]]
+    third = without_marks(retitled(marked, "Third"))
+    got = merged(marked, second, third, (later, dataclasses.replace(CAROL, at=CAROL.at + 180)))
+    assert list(asked(got).values()) == [[known, "Second", "Third"]]
+
+
+def test_delete_as_an_answer_is_not_forgotten_either():
+    base = screen(chart(1, "P"), chart(2, "Q"))
+    gone = screen(chart(1, "P"))
+    marked = merged(base, gone, screen(chart(1, "P"), chart(2, "Water")))
+    assert list(asked(marked).values()) == [["deleted", "kept"]]
+    dora = Side(CAROL.at + 60, "d0", "Dora", "Lab", "1.5.0")
+    later = dataclasses.replace(BOB, at=CAROL.at + 120, ref="b2")
+    second = merged(marked, gone, without_marks(retitled(marked, "Water 2", n=1)), (dora, later))
+    entry, = second["_conflicts"]
+    assert [v["by"] for v in entry["values"]] == ["Dora", "Bob"], "a new question"
+    got = merged(marked, second, without_marks(retitled(marked, "Water 3", n=1)),
+                 (later, dataclasses.replace(CAROL, at=CAROL.at + 180)))
+    assert asked(got) == {'Chart "Water"': ["deleted", "kept"],
+                          'Chart "Water" > title': ["Water 2", "Water 3"]}
+
+
+def test_keep_or_delete_stays_open_when_a_merge_fills_in_a_field():
+    """The question holds the chart as Anna left it. Bob's base has a setting that she
+    did not have: it is filled in, and that is no answer."""
+    base = screen(chart(1, "P", state={"y_min": 0}))
+    with_log = screen(chart(1, "P", state={"y_min": 0, "log": True}))
+    annas = screen(chart(1, "P", state={"y_min": 0, "band_width": 2}))
+    carol = dataclasses.replace(CAROL, at=ANNA.at - 60)
+    marked = merged(base, annas, screen(), (ANNA, carol))
+    assert list(asked(marked).values()) == [["deleted", "kept"]]
+    got = merged(with_log, with_log | {"note": "x"}, marked, (BOB, ANNA))
+    assert ["deleted", "kept"] in asked(got).values() and titles(got) == ["P"]
+
+
 def test_a_question_survives_what_the_app_does_by_itself():
     base = screen(chart(1, "P", state={"y_min": 0, "y_max": 1}))
     ours, theirs = (screen(chart(1, "P", state={"y_min": 0, "y_max": n})) for n in (2, 3))
