@@ -1,9 +1,8 @@
 """JSON text: reading a file, comparing two values, and the bytes the app writes.
 
-Nothing here recurses: a file can be nested deeper than Python's stack allows (the C
-reader takes far more levels than Python code can walk), and a merge must not fail on
-it. Everything above this module descends only as deep as a schema goes and hands
-whatever lies below to ``dumps``.
+Nothing here recurses: a file may be nested deeper than what is left of Python's stack,
+and a merge must not fail on it. Everything above this module descends only as deep as
+a schema goes and hands whatever lies below to ``dumps``.
 """
 
 from __future__ import annotations
@@ -14,6 +13,10 @@ from json.encoder import encode_basestring_ascii as _quote
 from typing import Any
 
 _END = object()
+#: More levels than this and a file counts as broken. The app's own files have about ten.
+#: Python's reader has a limit, too, but another one on every system; and written with
+#: indentation, a small file nested a hundred thousand times takes gigabytes.
+DEEPEST = 500
 _SORTED = json.JSONEncoder(sort_keys=True, separators=(",", ":"))
 
 
@@ -33,12 +36,25 @@ def read(data: bytes) -> "tuple[dict | None, str]":
     try:
         doc = json.loads(data.decode("utf-8-sig"))
     except RecursionError:
-        return None, "nested too deeply to be read"
+        return None, _TOO_DEEP
     except ValueError as exc:           # JSONDecodeError and UnicodeDecodeError are ones
         return None, f"not readable as JSON: {exc}"
     if not isinstance(doc, dict):
         return None, "not a JSON object"
-    return doc, ""
+    return (None, _TOO_DEEP) if _too_deep(doc) else (doc, "")
+
+
+_TOO_DEEP = "nested too deeply"
+
+
+def _too_deep(doc: Any) -> bool:
+    level = [doc]
+    for _ in range(DEEPEST):
+        level = [v for box in level for v in (box.values() if isinstance(box, dict) else box)
+                 if isinstance(v, (dict, list))]
+        if not level:
+            return False
+    return True
 
 
 def crlf(data: bytes) -> bool:
