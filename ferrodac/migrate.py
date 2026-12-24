@@ -40,6 +40,7 @@ from .core.projectgit import (
     BACKUP_DIR,
     BACKUP_RELEASE,
     ProjectRepo,
+    _complaints,
     _fmt_bytes,
 )
 from .core.projects import unsafe_project_dir
@@ -117,8 +118,8 @@ def _why(exc: BaseException) -> str:
     """An exception in a person's words, as far as it has any."""
     if isinstance(exc, subprocess.TimeoutExpired):
         return "git did not answer in time"
-    err = str(getattr(exc, "stderr", None) or "").strip().splitlines()
-    return _line(getattr(exc, "strerror", None) or (err[0] if err else "")
+    return _line(getattr(exc, "strerror", None)
+                 or "; ".join(_complaints(getattr(exc, "stderr", None)))
                  or f"{type(exc).__name__}: {exc}")
 
 
@@ -128,8 +129,8 @@ def _why(exc: BaseException) -> str:
 class Found:
     """One project folder, and what is to be said about it: ``facts`` ``(label, text)``,
     ``todo`` ``(what is wrong, what to do)`` for a person. ``backup`` is "due", "taken",
-    "none" (needed) or "" (not known), ``size`` about how much one that is due takes and
-    ``first`` what it is made before."""
+    "none" (needed) or "" (not known), ``size`` about how much one that is due takes,
+    ``first`` what it is made before and ``more`` what else there is to know about it."""
     path: str
     place: str                              # "list", "hub copy" or "projects folder"
     name: str = ""
@@ -139,6 +140,7 @@ class Found:
     backup: str = ""
     size: int = 0
     first: str = ""
+    more: str = ""
 
     def __post_init__(self) -> None:
         self.name = self.name or os.path.basename(os.path.normpath(self.path)) or self.path
@@ -177,20 +179,60 @@ def _json(path: str) -> tuple:
     return doc, why
 
 
+def _meta(folder: str) -> tuple:
+    """``_json`` of the folder's project.json, which ferroDAC reads more strictly than the
+    other files: one that an editor gave a byte order mark is a broken one to it."""
+    path = os.path.join(folder, "project.json")
+    doc, why = _json(path)
+    if doc is not None:
+        try:
+            with open(path, "rb") as fh:
+                if fh.read(3) == b"\xef\xbb\xbf":
+                    return None, ('an editor saved it as "UTF-8 with BOM", and it has to be '
+                                  'plain UTF-8')
+        except OSError:
+            pass                                # gone meanwhile
+    return doc, why
+
+
+def _id(folder: str) -> str:
+    doc, _why_not = _meta(folder)
+    return doc["id"] if doc and isinstance(doc.get("id"), str) else ""
+
+
+def _key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
 def _folders(data: str) -> tuple:
-    """The project folders ferroDAC knows, as ``(path, place)``, and why its list cannot
-    be read ("" when it can). As ``ProjectManager``: the list in ``projects.json``, the hub
-    copies, and without one local project whatever lies in ``projects/``."""
+    """``(folders, cached, opened, why)``: the project folders here as ``(path, place)``,
+    the ids of the hub copies in use, the folder ferroDAC works in per project
+    (``{id: _key(path)}``), and why its list cannot be read ("" when it can).
+
+    As ``ProjectManager`` (a test compares the two): the list in ``projects.json``, where
+    the last folder with an id counts, and the hub copies of what is not in there. Without
+    one project in the list also what lies in ``projects/``, except a folder of a project
+    that has a hub copy: sharing left it behind, and nobody works in it any more."""
     reg, why = _json(os.path.join(data, "projects.json"))
     listed = (reg or {}).get("projects")
     listed = [p for p in listed if isinstance(p, str)] if isinstance(listed, list) else []
+    copies = _below(os.path.join(data, "hub_cache"))
+    cached = {pid: _key(p) for p in copies if (pid := os.path.basename(p)) == _id(p)
+              and is_safe_id(pid) and contained(os.path.dirname(p), pid) is not None
+              and not os.path.lexists(p + ".hidden")}
     found = [(p, "list") for p in listed]
-    if not any(os.path.isfile(os.path.join(p, "project.json")) for p in listed):
-        found += [(p, "projects folder") for p in _below(os.path.join(data, "projects"))
-                  if os.path.isfile(os.path.join(p, "project.json"))]
-    found += [(p, "hub copy") for p in _below(os.path.join(data, "hub_cache"))]
-    once = {os.path.normcase(os.path.abspath(p)): (p, place) for p, place in reversed(found)}
-    return list(reversed(once.values())), why
+    opened = {pid: _key(p) for p in listed if not unsafe_project_dir(p) and (pid := _id(p))}
+    if all(is_reserved_project_id(pid) for pid in opened):
+        for p in _below(os.path.join(data, "projects")):
+            pid = _id(p)
+            if pid in cached and not is_reserved_project_id(pid):
+                continue
+            if os.path.isfile(os.path.join(p, "project.json")):
+                found.append((p, "projects folder"))
+                opened.update({pid: _key(p)} if pid else {})
+    found += [(p, "hub copy") for p in copies]
+    once = {_key(p): (p, place) for p, place in reversed(found)}
+    return list(reversed(once.values())), set(cached), {**cached, **opened}, why
 
 
 def _below(folder: str) -> list:
@@ -257,9 +299,9 @@ def _shared_files(f: Found) -> int:
     return max(size, _MIN_BUNDLE_ESTIMATE)
 
 
-def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
-    """Everything about one project. ``shared``: the ids with a hub copy here; ``own``:
-    those with a folder of their own in the list; ``git``: why git does not run."""
+def _look(f: Found, data: str, shared: set, opened: dict, git: str) -> None:
+    """Everything about one project. ``shared`` and ``opened``: see ``_folders``; ``git``:
+    why git does not run."""
     if not os.path.isdir(f.path):
         f.say("Folder", _line(f.path))
         f.todo.append(("Its folder is not there.",
@@ -270,7 +312,7 @@ def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
     away = os.stat(f.path).st_dev != os.stat(data).st_dev
     f.say("Folder", _line(f.path) + ("  (another disk than the data folder)" if away
                                      else ""))
-    doc, why = _json(os.path.join(f.path, "project.json"))
+    doc, why = _meta(f.path)
     broken = (f"cannot be read: {why}" if why else "is missing" if doc is None else
               "does not say which project it is")
     doc = doc or {}
@@ -304,10 +346,12 @@ def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
                       "here.")
         f.no_backup("it is not synced any more.")
         return
-    if hub and f.pid in own:
+    if (other := opened.get(f.pid, _key(f.path))) != _key(f.path):
         f.say("Kind", "the hub's copy of a project that you also have in a folder of your "
-                      "own.")
-        f.no_backup("ferroDAC works in your own folder.")
+                      "own." if hub else "not used by ferroDAC: its list has another folder "
+                                         "of the same project.")
+        f.no_backup("ferroDAC works in your own folder." if hub else
+                    f"ferroDAC works in {_line(other)}.")
         return
     repo = None if git else _Looker(f.path)
     remote = bool(doc.get("git_remote")) or bool(repo and repo.remote_url())
@@ -329,7 +373,7 @@ def _look(f: Found, data: str, shared: set, own: set, git: str) -> None:
                        "ferroDAC cannot sync this project like that. Ask somebody who "
                        "knows git."))
         return
-    _backup(f, repo.backup(), size, first)
+    _backup(f, repo, size, first)
 
 
 def _history(f: Found, repo: _Looker, size: int, first: str) -> int:
@@ -361,27 +405,43 @@ def _history(f: Found, repo: _Looker, size: int, first: str) -> int:
     return size
 
 
-def _backup(f: Found, note: dict, size: int, first: str) -> None:
+def _backup(f: Found, repo: _Looker, size: int, first: str) -> None:
+    note = repo.backup()
     at, bundle = _when(note.get("at")), note.get("bundle") or "?"
     if note and not note.get("head"):
         f.no_backup(f"the project was empty when it was first synced ({at}).")
     elif note:
         f.backup = "taken"
-        f.say("Backup", f"made on {at}: {_line(bundle)}")
+        f.say("Backup", f"made on {at}: {_line(bundle)}{_only_here(repo)}")
         if not (isinstance(bundle, str) and os.path.isfile(bundle)):
             f.todo.append((f"Its backup is gone: {_line(bundle)}.",
                            "The project itself is fine, but ferroDAC makes no second "
                            "backup. If somebody moved the file, note where it is now."))
+    elif first and (why := repo.damage() and repo.damage()):    # (twice: git may be at
+        # work in there, and only what stays is a complaint)
+        f.say("Backup", "cannot be made.")
+        f.todo.append((f"Part of its history is damaged on this PC: {_line(why)}. So its "
+                       "backup cannot be made, and without one the project is not synced.",
+                       "Ask somebody who knows git to repair it (git fsck in the folder "
+                       "lists what is damaged)."))
     elif first:
         f.backup, f.size, f.first = "due", size, first  # (is there room: for all together)
+        f.more = _only_here(repo)
     else:
         f.no_backup("nobody else changes this project.")
+
+
+def _only_here(repo: _Looker) -> str:
+    """What to add about the backup of a clone that cannot be made again from it."""
+    return ("" if not repo.is_shallow() else
+            " (It works only together with this folder, which holds just the newest part of "
+            "the project's history: a shallow clone.)")
 
 
 def look(data: str, git: "str | None" = None) -> tuple:
     """``(projects, things to do that belong to no project)`` of the data folder
     ``data``. ``git``: why git does not run ("" when it does; None: find out)."""
-    folders, why = _folders(data)
+    folders, shared, opened, why = _folders(data)
     if git is None:
         probe = probe_git()
         git = "" if probe.ok else probe.error
@@ -397,18 +457,11 @@ def look(data: str, git: "str | None" = None) -> tuple:
         todo.append((f"{_line(git)}. ferroDAC needs git for the history of the projects "
                      "and for their sync.", "Install git, or use the Windows release, "
                                             "which brings its own."))
-    ids = {}
-    for path, _place in folders:
-        doc, _why_not = _json(os.path.join(path, "project.json"))
-        ids[path] = doc.get("id") if doc else None
-    shared = {os.path.basename(p) for p, place in folders if place == "hub copy"}
-    own = {ids[p] for p, place in folders if place != "hub copy" and
-           isinstance(ids[p], str) and ids[p]}
     found = []
     for path, place in folders:
         f = Found(path, place)
         try:
-            _look(f, data, shared, own, git)
+            _look(f, data, shared, opened, git)
         except Exception as exc:                # noqa: BLE001 — a line in the report
             f.todo.append((f"It could not be looked at: {_why(exc)}.",
                            "Send this report to whoever looks after ferroDAC."))
@@ -428,7 +481,7 @@ def _room(found: list, data: str, todo: list) -> None:
     for f in due:
         f.say("Backup", f"will be made before {f.first}, about {_fmt_bytes(f.size)}. "
               + ("There is room for it." if fits or free - f.size >= FLOOR_BYTES else
-                 "There is not enough room for it."))
+                 "There is not enough room for it.") + f.more)
     if due and not fits:
         todo.append((
             f"There is not enough room for the backups on the disk of the data folder: "

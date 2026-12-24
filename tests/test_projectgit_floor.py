@@ -664,13 +664,23 @@ def test_no_backup_without_what_git_could_not_look_for(tmp_path, git_isolated,
 
 def test_the_backup_is_on_the_disk_before_it_counts(tmp_path, git_isolated, monkeypatch):
     """The PC may crash right after: then what says that there is a backup must not have
-    outlived the backup, which was still in the system's cache."""
+    outlived the backup, which was still in the system's cache. And backup.json itself is
+    flushed before it takes the old one's place: 1.4.1's entry is in there, too."""
     from ferrodac.core import projectgit
     a, ra, _other, _ro = _bench_and_colleague(tmp_path, {"f.txt": "1\n"})
     _write(a, "working.json", "{}")
-    flushed, real, fsync = [], projectgit._on_disk, os.fsync
+    flushed, real, fsync, replace = [], projectgit._on_disk, os.fsync, os.replace
     done = []
-    monkeypatch.setattr(projectgit.os, "fsync", lambda fd: done.append(fsync(fd)))
+
+    def note_flush(fd):
+        fsync(fd)
+        done.append("flushed")
+
+    def note_replace(src, dst):
+        replace(src, dst)
+        done.append(os.path.basename(dst))
+    monkeypatch.setattr(projectgit.os, "fsync", note_flush)
+    monkeypatch.setattr(projectgit.os, "replace", note_replace)
 
     def on_disk(path):
         real(path)
@@ -681,7 +691,84 @@ def test_the_backup_is_on_the_disk_before_it_counts(tmp_path, git_isolated, monk
     note = ra.backup()
     assert sorted(flushed) == sorted([
         note["bundle"], os.path.join(note["copies"], "working.json")])
-    assert len(done) == 2
+    assert done[-4:] == ["flushed", "flushed", "flushed", "backup.json"]
+
+
+def test_a_backup_that_damage_prevents_says_who_can_help(tmp_path, git_isolated):
+    """An object that a crash left empty stops every try from now on, though 1.4.6 went on
+    with it: git's words about an object file alone help nobody."""
+    a, ra, other, ro = _bench_and_colleague(tmp_path, {"f.txt": "1\n"})
+    _write(a, "f.txt", "2\n")
+    assert ra.commit("second") and ra.sync().ok
+    _write(other, "theirs.txt", "t\n")
+    assert ro.sync().ok
+    sha = _git(a, "rev-parse", "HEAD~1:f.txt")
+    lost = a / ".git" / "objects" / sha[:2] / sha[2:]
+    if not lost.exists():                                 # (git cloned it in a pack)
+        pack = next((a / ".git" / "objects" / "pack").glob("*.pack"))
+        data = pack.read_bytes()
+        for f in pack.parent.iterdir():
+            f.chmod(0o644)
+            f.unlink()
+        subprocess.run(["git", "-C", str(a), "unpack-objects", "-q"], input=data, check=True)
+    lost.chmod(0o644)
+    lost.write_bytes(b"")
+    bk = tmp_path / "bk"
+    res = ra.sync(backup_dir=str(bk), backup_name="p1")
+    assert not res.ok and not (a / "theirs.txt").exists(), res
+    assert "failed: git could not write " in res.message and "is empty" in res.message
+    assert res.message.endswith(
+        "; nothing was fetched or pushed. Part of the project's history is damaged on this "
+        f"PC. Ask somebody who knows git to repair it: git fsck in {a} lists what is "
+        "damaged."), res.message
+    # where the commit before the backup fails already
+    (a / ".git" / "refs" / "heads" / "main").write_bytes(b"\0" * 41)
+    res = ra.sync(backup_dir=str(bk), backup_name="p1")
+    assert not res.ok and "'refs/heads/main'" in res.message, res
+    assert ". Part of the project's history is damaged on this PC. " in res.message
+    assert ra.backup_due() and os.listdir(bk) == []
+
+
+def test_a_backup_that_fails_for_another_reason_blames_no_history(tmp_path, git_isolated,
+                                                                 monkeypatch):
+    a, ra, _other, _ro = _bench_and_colleague(tmp_path, {"f.txt": "1\n"})
+    real = ra._git
+
+    def full(*args, **kw):
+        if args[:2] == ("bundle", "create") and args[2] != "-":
+            return subprocess.CompletedProcess(args, 128, "", "fatal: No space left on device")
+        return real(*args, **kw)
+    monkeypatch.setattr(ra, "_git", full)
+    ok, line = ra.back_up(str(tmp_path / "bk"), "p1")
+    assert not ok and line.endswith("(fatal: No space left on device); nothing was fetched "
+                                    "or pushed."), line
+
+
+def test_a_damaged_index_is_reported_in_gits_words(tmp_path, git_isolated):
+    a, ra, _other, _ro = _bench_and_colleague(tmp_path, {"f.txt": "1\n"})
+    (a / ".git" / "index").write_bytes(b"\0" * 300)
+    res = ra.sync(backup_dir=str(tmp_path / "bk"), backup_name="p1")
+    assert not res.ok and res.message.startswith("Not synced: the backup failed: "), res
+    assert res.message.endswith("fatal: index file corrupt"), res.message
+
+
+def test_the_line_says_when_the_bundle_alone_is_not_enough(tmp_path, git_isolated):
+    """A folder somebody made with ``git clone --depth 1``: git writes and verifies the
+    bundle, but nobody can clone it."""
+    from ferrodac.core.projectgit import ProjectRepo
+    bare = _bare(tmp_path)
+    other, ro = _published(tmp_path, bare, {"f.txt": "1\n"})
+    _write(other, "f.txt", "2\n")
+    assert ro.sync().ok
+    a = tmp_path / "a"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", bare.as_uri(), str(a)], check=True)
+    ra = ProjectRepo(str(a))
+    ok, line = ra.back_up(str(tmp_path / "bk"), "p1")
+    assert ok and line.endswith("(a shallow clone), so the bundle is of use only in this "
+                                "folder."), line
+    assert subprocess.run(["git", "clone", "-q", ra.backup()["bundle"], str(tmp_path / "c")],
+                          capture_output=True).returncode != 0
+    assert "shallow" not in ro.back_up(str(tmp_path / "bk"), "p2")[1]
 
 
 def test_going_back_gives_the_project_as_it_was(tmp_path, git_isolated):

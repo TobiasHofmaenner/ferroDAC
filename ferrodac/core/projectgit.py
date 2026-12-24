@@ -190,11 +190,15 @@ def without_attributes_block(data: bytes):
 
 
 def _atomic_write(path: str, data: bytes) -> None:
-    """``data`` to ``path`` through a unique sibling and one rename."""
+    """``data`` to ``path`` through a unique sibling and one rename. On the disk before the
+    rename: a PC that loses power right after would otherwise come back with an empty file
+    under the old name, and backup.json holds what 1.4.1 noted as well."""
     tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
         with open(tmp, "xb") as fh:
             fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -208,6 +212,13 @@ def _on_disk(path: str) -> None:
     """Not only in the system's cache: the PC may crash the next moment."""
     with open(path, "rb+") as fh:           # (Windows flushes only what may be written)
         os.fsync(fh.fileno())
+
+
+def _complaints(said) -> list:
+    """The lines of git's output that say what is wrong ("fatal:", "error:"); without one,
+    all of its lines. ``said`` may be None."""
+    lines = [ln.strip() for ln in str(said or "").splitlines() if ln.strip()]
+    return [ln for ln in lines if ln.startswith(("fatal:", "error:"))] or lines
 
 
 def _free_bytes(path: str) -> int:
@@ -408,7 +419,7 @@ class ProjectRepo:
 
     # -- low-level -----------------------------------------------------------
     def _git(self, *args, check=True, timeout=30, extra_env=None, encoding=None,
-             errors=None, stoppable=False):
+             errors=None, stoppable=False, stdout=subprocess.PIPE):
         # GIT_TERMINAL_PROMPT=0 → never block on a credential prompt (fail fast instead);
         # a default 30 s ceiling so a local op (add/status/commit) can't hang the caller
         # forever (a huge repo, a slow disk). Network ops (push/pull) pass a larger
@@ -421,10 +432,12 @@ class ProjectRepo:
         # stoppable: the app ends it soon after its window is closed (core/proc.py),
         # and that reads as a timeout. For a git that waits for a server, not for one
         # that commits or merges here.
+        # stdout: DEVNULL for what nobody reads and may be gigabytes.
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
         return run_hidden(["git", "-C", self.path, *args], check=check,
-                          capture_output=True, text=True, encoding=encoding,
-                          errors=errors, env=env, timeout=timeout, stoppable=stoppable)
+                          stdout=stdout, stderr=subprocess.PIPE, text=True,
+                          encoding=encoding, errors=errors, env=env, timeout=timeout,
+                          stoppable=stoppable)
 
     def is_repo(self) -> bool:
         return os.path.isdir(os.path.join(self.path, ".git"))
@@ -617,10 +630,8 @@ class ProjectRepo:
             log.warning("project commit failed in %s: %s", self.path, exc)
             if getattr(exc, "returncode", 0) < 0:   # killed: its lock is left behind
                 self._drop_own_lock(t0)
-            lines = [ln.strip() for ln in str(getattr(exc, "stderr", None) or "")
-                     .splitlines() if ln.strip()]   # git's own reason, minus its hints
-            failed = [ln for ln in lines if ln.startswith(("fatal:", "error:"))]
-            self.last_error = (failed or lines or [str(exc)])[0]
+            # git's own reason, minus its hints
+            self.last_error = (_complaints(getattr(exc, "stderr", None)) or [str(exc)])[0]
             return None
 
     def _stage(self) -> bool:
@@ -773,7 +784,8 @@ class ProjectRepo:
             pending = self._status() if self.is_repo() else os.listdir(self.path)
             if pending:
                 if self.commit(message, author=author) is None and self.last_error:
-                    return False, self.last_error
+                    why, repair = self.last_error, self._repair()
+                    return False, f"{why.rstrip('.')}.{repair}" if repair else why
             elif not self.is_repo():
                 return True, ""                 # an empty folder, not a project yet
             return self.take_backup(backup_dir, backup_name, before,
@@ -783,8 +795,41 @@ class ProjectRepo:
         except subprocess.TimeoutExpired:
             return False, "git timed out during the backup."
         except Exception as exc:                # noqa: BLE001 — never break the app
-            log.warning("project backup failed in %s: %s", self.path, exc)
-            return False, f"the backup failed: {exc}"
+            # all of git's lines: the first of a damaged index is "bad signature", and only
+            # the last one says that it is about the index
+            why = "; ".join(_complaints(getattr(exc, "stderr", None))) or exc
+            log.warning("project backup failed in %s: %s", self.path, why)
+            return False, f"the backup failed: {why}"
+
+    def damage(self) -> str:
+        """Why git cannot read all of this folder's history, in its own words, "" when it
+        can. A crash often leaves an empty object or branch file behind, which nobody
+        notices for as long as no commit needs it: a backup needs all of them. So this
+        does what the backup does, and throws the bundle away. Writes nothing, and takes
+        as long as the backup."""
+        if not self.is_repo():
+            return ""
+        r = self._git("bundle", "create", "-", "--all", check=False, timeout=900,
+                      stoppable=True, extra_env=_ENGLISH, stdout=subprocess.DEVNULL)
+        if r.returncode == 0 or "empty bundle" in (r.stderr or ""):    # nothing committed
+            return ""
+        return (_complaints(r.stderr) or [f"git bundle: exit code {r.returncode}"])[0]
+
+    def _repair(self) -> str:
+        """What to add to the reason of a backup that failed: who can help, where the
+        folder's history is damaged. That does not pass, so every later try fails too."""
+        try:
+            damaged = self.damage()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return ("" if not damaged else
+                " Part of the project's history is damaged on this PC. Ask somebody who "
+                f"knows git to repair it: git fsck in {self.path} lists what is damaged.")
+
+    def is_shallow(self) -> bool:
+        """Whether this clone holds only the newest part of the history (made by hand with
+        ``git clone --depth``): a bundle of it cannot be cloned."""
+        return os.path.isfile(os.path.join(self.path, ".git", "shallow"))
 
     def _backup_state(self) -> dict:
         """backup.json as a dict: {} when there is none, or none readable."""
@@ -948,18 +993,16 @@ class ProjectRepo:
                     log.warning("could not drop tag %s in %s: %s",     # tag, no harm
                                 tag, self.path, exc)
 
-        def failed(what: str, r=None, exc=None) -> tuple:
+        def failed(what: str, r=None, exc=None, more: str = "") -> tuple:
             undo()
             why = ""
             if r is not None:
-                lines = [ln.strip() for ln in (r.stderr or r.stdout or "").splitlines()
-                         if ln.strip()]
-                bad = [ln for ln in lines if ln.startswith(("fatal:", "error:"))]
-                why = (bad or lines or [""])[0]
+                why = (_complaints(r.stderr or r.stdout) or [""])[0]
             elif exc is not None:
                 why = str(exc)
             msg = (f"the backup before this version's first sync failed: {what}"
-                   + (f" ({why})" if why else "") + "; nothing was fetched or pushed.")
+                   + (f" ({why})" if why else "") + "; nothing was fetched or pushed."
+                   + more)
             log.warning("project %s: %s", self.path, msg)
             return False, msg
 
@@ -994,7 +1037,7 @@ class ProjectRepo:
                 return failed(f"git timed out writing {bundle} "
                               f"(after {exc.timeout:g} s)")
             if r.returncode != 0 or not os.path.isfile(bundle):
-                return failed(f"git could not write {bundle}", r)
+                return failed(f"git could not write {bundle}", r, more=self._repair())
             try:
                 r = self._git("bundle", "verify", bundle, check=False, timeout=600,
                               stoppable=True)
@@ -1036,6 +1079,9 @@ class ProjectRepo:
             k = int(residue.get("count") or len(residue.get("files") or ()))
             line += (f"; {k} file{'s' if k != 1 else ''} not committed before "
                      "went into one commit first (the log lists them)")
+        if self.is_shallow():
+            line += ("; this folder holds only the newest part of the project's history "
+                     "(a shallow clone), so the bundle is of use only in this folder")
         return True, line + "."
 
     # -- remote (push / pull to any git URL — the "native" dial) -------------

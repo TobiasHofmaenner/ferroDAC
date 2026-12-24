@@ -227,6 +227,110 @@ def test_a_project_on_another_disk_is_said_to_be(tmp_path, gitconfig, run):
                                                                "Away")
 
 
+# -- the folders ferroDAC works in, and no others ----------------------------------------
+
+def _manager(data):
+    """What ferroDAC does with the data folder at a start (ui/app.py _setup_projects)."""
+    from ferrodac.core.projects import ProjectManager
+    mgr = ProjectManager(str(data / "projects.json"), hub_cache_dir=str(data / "hub_cache"))
+    mgr.ensure_default(default_dir=str(data / "projects" / "Default"),
+                       legacy_root=str(data / "projects"))
+    return mgr
+
+
+def test_the_folder_that_sharing_left_behind_is_not_the_one_to_look_at(tmp_path, gitconfig,
+                                                                       run):
+    """A bench shares its only project: ferroDAC works in the hub copy from then on, and
+    the folder in projects/ stays behind. What is wrong in the copy was not seen, and the
+    folder that nobody opens any more was promised a backup."""
+    data = tmp_path / "data"
+    mgr = _manager(data)
+    old = mgr.active
+    old.rename("Bake-out")
+    mgr.apply_hub_record(mgr.share_to_hub(old.id), optimistic=True)     # _share_project
+    mgr.untrack(old.id)
+    copy = data / "hub_cache" / old.id
+    _write(copy, {"docs/notes.md": "one\n"})
+    assert ProjectRepo(str(copy)).commit("first")
+    _write(copy, {"layouts/Main.json": '{"cut'})
+    code, text = run(data)
+    [there] = _manager(data).projects()
+    assert there.is_hub and os.path.isfile(old.path + "/project.json")
+    said = _about(text, "Bake-out")
+    assert code == 1 and "Projects (1)" in text and str(copy) in said
+    assert "Kind shared on the hub." in said and "! layouts/Main.json cannot be read" in said
+    assert "1 file changed" in said and "Backup will be made before the first sync" in said
+
+
+def _case_left_behind(data, listed):
+    _project(data / "hub_cache" / "p1", "Shared")
+    _project(data / "projects" / "Default", "Shared, before", "p1")
+
+
+def _case_left_behind_beside_others(data, listed):
+    _case_left_behind(data, listed)
+    _project(data / "projects" / "Two", "Never shared", "p2")
+
+
+def _case_left_behind_and_a_list(data, listed):
+    _case_left_behind(data, listed)
+    listed.append(_project(data.parent / "else" / "own", "Own", "p3"))
+
+
+def _case_removed_here(data, listed):                    # … so the old folder is back
+    _case_left_behind(data, listed)
+    (data / "hub_cache" / "p1.hidden").write_text("{}")
+
+
+def _case_own_folder_of_a_shared_one(data, listed):
+    _project(data / "hub_cache" / "p1", "Shared")
+    listed.append(_project(data.parent / "else" / "clone", "Shared, own", "p1"))
+
+
+def _case_twice_in_the_list(data, listed):
+    listed += [_project(data.parent / "else" / n, n, "p1") for n in ("one", "two")]
+
+
+def _case_none_in_the_list_can_be_opened(data, listed):
+    _project(data / "projects" / "Default", "Default", "p1")
+    listed += [_project(data.parent / "else" / "lab", "Lab", "ferrodac-lab"),
+               _project(data.parent / "else" / "broken", "Broken")]
+    _write(listed[-1], {"project.json": '{"id": "bro'})
+
+
+def _case_saved_with_a_byte_order_mark(data, listed):
+    listed += [_project(data.parent / "else" / n, n, n) for n in ("one", "two")]
+    mark = listed[0] / "project.json"
+    mark.write_bytes(b"\xef\xbb\xbf" + mark.read_bytes())
+
+
+def _case_copies_that_do_not_count(data, listed):
+    for name, pid in (("p1", "p9"), ("not safe!", "not safe!"), ("ferrodac-lab", ""),
+                      ("p2", "")):
+        _project(data / "hub_cache" / name, name, pid)
+    listed.append(_project(data.parent / "else" / "own", "Own", "p3"))
+
+
+@pytest.mark.parametrize("case", [
+    _case_left_behind, _case_left_behind_beside_others, _case_left_behind_and_a_list,
+    _case_removed_here, _case_own_folder_of_a_shared_one, _case_twice_in_the_list,
+    _case_none_in_the_list_can_be_opened, _case_saved_with_a_byte_order_mark,
+    _case_copies_that_do_not_count], ids=lambda case: case.__name__[6:])
+def test_it_looks_at_the_folders_that_ferrodac_opens(tmp_path, gitconfig, run, case):
+    data = tmp_path / "data"
+    listed = []
+    case(data, listed)
+    _write(data, {"projects.json": {"projects": [str(p) for p in listed]}})
+    _found, _shared, opened, _why = migrate._folders(str(data))
+    opened = {pid: p for pid, p in opened.items() if pid != "ferrodac-lab"}
+    unused = [f for f in migrate.look(str(data))[0]
+              if any(what == "Kind" and said.startswith(("not used", "the hub's copy", "a co"))
+                     for what, said in f.facts)]
+    really = {p.id: migrate._key(p.path) for p in _manager(data).projects()}
+    assert opened == really
+    assert not {migrate._key(f.path) for f in unused} & set(really.values())
+
+
 # -- it writes nothing but the report ----------------------------------------------------
 
 def _snapshot(folder):
@@ -383,6 +487,63 @@ def test_a_broken_clone_is_a_line_and_not_the_folder_above(tmp_path, gitconfig, 
     assert code == 1
     assert "! git cannot look into this folder: fatal: not a git repository" in \
         _about(text, "P")
+
+
+def _object(folder, name):
+    """The file of a loose object, which git makes read-only."""
+    sha = _git(folder, "rev-parse", name).stdout.strip()
+    path = folder / ".git" / "objects" / sha[:2] / sha[2:]
+    path.chmod(0o644)
+    return path
+
+
+@pytest.mark.parametrize("damage, why", [
+    (lambda p: _object(p, "HEAD~1:docs/notes.md").write_bytes(b""), "is empty"),
+    (lambda p: _object(p, "HEAD~1:docs/notes.md").unlink(), "fatal: unable to read"),
+    (lambda p: (p / ".git" / "refs" / "heads" / "main").write_bytes(b"\0" * 41),
+     "refs/heads/main")], ids=["empty-object", "lost-object", "empty-branch"])
+def test_a_damaged_history_is_said_before_it_stops_the_sync(tmp_path, gitconfig, run,
+                                                            damage, why):
+    """A crash leaves an empty file in .git, and 1.4.6 goes on: it does not need that
+    one. The backup needs all of them, so nothing would sync any more."""
+    data = tmp_path / "data"
+    folder = _project(data / "hub_cache" / "p1", "P")
+    _write(folder, {"docs/notes.md": "# Notes, second\n"})
+    repo = ProjectRepo(str(folder))
+    assert repo.commit("second") and run(data)[0] == 0
+    damage(folder)
+    before = _snapshot(folder)
+    code, text = run(data)
+    assert _snapshot(folder) == before
+    said = _about(text, "P")
+    assert code == 1 and "! Part of its history is damaged on this PC: " in said
+    assert why in said and "Backup cannot be made." in said
+    assert "git fsck" in text[text.index("Please see to this"):]
+    assert not repo.back_up(str(tmp_path / "bk"))[0]                 # it is as it says
+
+
+def test_a_damaged_index_is_said_in_words_that_name_it(tmp_path, gitconfig, run):
+    data = tmp_path / "data"
+    folder = _project(data / "hub_cache" / "p1", "P")
+    (folder / ".git" / "index").write_bytes(b"\0" * 300)
+    code, text = run(data)
+    assert code == 1 and "fatal: index file corrupt." in _about(text, "P")
+
+
+def test_a_clone_without_its_whole_history_is_said_to_be(tmp_path, gitconfig, run):
+    whole = _project(tmp_path / "whole", "P", "p1")
+    _write(whole, {"docs/notes.md": "# Notes, second\n"})
+    assert ProjectRepo(str(whole)).commit("second")
+    data = tmp_path / "data"
+    folder = data / "hub_cache" / "p1"
+    subprocess.run(["git", "clone", "-q", "--depth", "1", whole.as_uri(), str(folder)],
+                   check=True, capture_output=True)
+    note = "It works only together with this folder"
+    code, text = run(data)
+    assert code == 0 and note in _about(text, "P")
+    assert ProjectRepo(str(folder)).back_up(str(tmp_path / "bk"))[0]
+    code, text = run(data)
+    assert code == 0 and "Backup made on" in _about(text, "P") and note in _about(text, "P")
 
 
 def test_what_nobody_thought_of_is_a_line_too(lab, run, monkeypatch):
