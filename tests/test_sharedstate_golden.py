@@ -139,6 +139,9 @@ def test_who_only_opens_a_layout_has_no_say_and_drops_nothing():
     order of the curves, and the instruments that are not there."""
     for maker, a, b in PAIRS:
         base = json.loads(layout_of(maker))
+        gone = merged(layout_of(maker), None, layout_of(maker, "opened", b),
+                      (ANNA, by(BOB, b)), PATH)
+        assert gone is None, "nor against somebody who deleted it"
         both = merge(maker, ("opened", a), ("opened", b))
         assert not asked(both) and said(both) == said(base), (maker, a, b)
         for who in ("anna", "bob"):
@@ -146,6 +149,7 @@ def test_who_only_opens_a_layout_has_no_say_and_drops_nothing():
             got = merge(maker, (who, a), ("opened", b))
             assert not asked(got) and said(got) == said(edit), (maker, who, a, b)
             assert "doc-14" not in items(got) or who == "bob", "a deletion stands against it"
+            assert bool(got["devices"]) >= bool(edit["devices"]), "the instruments stay listed"
             # (Where the other side did not touch the file, it is as the one side wrote it:
             # an old version's edit then has no arrangement. The app deals with that, 8.5.)
             for key in ("arrangement", "panel_order"):
@@ -155,13 +159,14 @@ def test_who_only_opens_a_layout_has_no_say_and_drops_nothing():
 
 
 #: The merged bytes. Benches merge for themselves, and rely on every other one getting
-#: the same. That holds between benches of one version. When these change, two versions
-#: that are both in use merge differently: each then pushes its own, again and again.
-#: So a change here needs a reason, a line in DESIGN 8.6, and a thought for that.
+#: the same. That holds between benches that merge alike. When these change, two versions
+#: that are both in use make different files of the same two: that costs another merge,
+#: and can ask about something nobody did. So a change here needs a reason, a line in
+#: DESIGN 8.6, and a thought for the versions that are out.
 DIGESTS = os.path.join(DATA, "digests.json")
 
 
-def test_the_merged_bytes_stay_what_they_are():
+def digests() -> dict:
     got = {}
     for maker in MAKERS:
         for (a, x), (b, y) in itertools.product(itertools.product(
@@ -175,6 +180,11 @@ def test_the_merged_bytes_stay_what_they_are():
             data = merge_file(name, *(file_of("1.4.6", s, name) for s in ("rich", a, b)),
                               (ANNA, BOB)).data
             got[f"{name} {a} {b}"] = hashlib.sha256(data or b"").hexdigest()[:16]
+    return got
+
+
+def test_the_merged_bytes_stay_what_they_are():
+    got = digests()
     with open(DIGESTS, encoding="utf-8") as fh:
         want = json.load(fh)
     changed = {k: v for k, v in got.items() if want.get(k) != v}

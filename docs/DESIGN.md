@@ -3919,13 +3919,18 @@ where it differs from §8.5.11, and why:
   tests against the 1.4.2 tree show its drift instead); the real gRPC hub in the
   loop; a Share variant (14c) and the order checks (15).
 
-### 8.6 Merging a file two benches changed: the engine (decided 2026-12-24, 1.5.0)
+### 8.6 Files engine: merging a file two benches changed (decided 2026-12-24, 1.5.0)
 
 Until now one side's whole file won, or the sync stopped. `ferrodac/core/sharedstate/`
-merges the shared JSON files field by field instead. This is the engine alone: pure
-functions, no git, no disk, no clock, no Qt, and nothing in the app calls it yet. The git sync and the hub
-records will. How it is used stands in the package's docstring, what a schema can say in
-`types.py`, what a conflict entry looks like in `conflicts.py`. Here is why it is so.
+merges the shared JSON files field by field instead, and asks where two people changed
+the same field. It is pure functions: no git, no disk, no clock, no Qt. Nothing in the
+app calls it yet; the git sync and the hub records will. How it is used stands in the
+package's docstring, what a schema can say in `types.py`, what a conflict entry looks
+like in `conflicts.py`, which file is what in `table.py`. Here is why it is so: first the
+engine (8.6.1), then the files of a project (8.6.2 to 8.6.6), then what later steps must
+keep (8.6.7).
+
+#### 8.6.1 The engine
 
 - **Every bench merges for itself and gets the same bytes.** That is what makes a lock or
   an elected merger unnecessary. So the engine first puts the two sides in order of age
@@ -3963,6 +3968,11 @@ records will. How it is used stands in the package's docstring, what a schema ca
   work. `Side.changes` takes the single commits; without it an entry names the last
   person on that side, and the time of that change decides what is in force. The git
   sync should pass them whenever a merge asks something.
+- **A few files need more than the general rules**, as options of the node types: a value
+  that only makes sense with others (`goes_with`), a map whose writers leave entries out
+  by themselves (`sticky`), a list where a deletion stands while it is asked about
+  (`deletion_stands`), a list where empty means "all" (`empty_is_all`). Where each is
+  used stands below.
 - **Nested more than 500 levels, a file counts as broken.** Python's own limit differs
   between systems, and written with indentation a small file nested a hundred thousand
   times takes gigabytes.
@@ -3982,11 +3992,169 @@ questions, given `changes`. Not promised:
 
 With one shared branch this hardly shows, as the first merge pushed is everybody's.
 
-**Tests.** `test_sharedstate_rules.py` has one small case per rule,
+#### 8.6.2 The table: which file is what
+
+| Files | Kind |
+|---|---|
+| `project.json`, `sources.json`, `source_names.json`, `source_colors.json`, `procedures/instances.json`, `layouts/*.json` | typed: merged by a schema |
+| what the app put aside (`*.restore-failed-*`, `instances.json.bad-*`, `<name> (copy from <bench> <date>).json` outside `layouts/`, `procedures/**/*.bak`) | bytes |
+| `procedures/**`: the scripts, their texts and templates | code: never merged by itself |
+| `reports/procedures/**` | regenerable: every run writes it again |
+| other `reports/**`, `media/**`, `papers/**`, `docs/**` that is no text | bytes |
+| `**/*.md`, `**/*.txt` | document |
+| `.gitignore` | managed |
+
+- **The first row that matches counts, and there is none for "everything else".**
+  A file without a row is bytes, which is right for what a person puts into the folder.
+  For a file the app writes it has to be a decision. So `test_sharedstate_table.py` uses
+  the app and looks what is in the folder then, and also reads the file names in the
+  source; it fails when one has no row.
+- **A typed file is one at its own place only.** `layouts/old/Main.json` or a
+  `project.json` somebody put into `docs/` is just a file.
+- **The text of a procedure is code, not a document.** A bench trusts the script, the
+  text and the templates together, by their content.
+
+#### 8.6.3 What the schemas say, file by file
+
+What each version drops, fills in and rewrites by itself was measured with 1.4.0 to
+1.4.6, not read from the source. Two things decide most of it. 1.4.0 to 1.4.2 write a
+whole layout from their screen, some when it is only opened, without what they do not
+know. 1.4.3 and later write a shared layout only for an edit, but with everything the
+app has filled in since.
+
+- **Layouts.** Panels, readings from a camera view, trend cursors and gas analyses merge
+  item by item, and in an item field by field. One value together are: the range of a
+  gauge, its scale, the range, step and unit of a slider, the uncertainty band, the size
+  and resolution of an export, mass, width and mode of a cursor, the settings of a gas
+  analysis. Half of one person's with half of another's would be a state nobody chose.
+- **Kinds that are not known** (a plugin's, a later version's) keep their settings as one
+  value. 1.4.x writes unknown settings back, so nothing is lost there.
+- **The same counted id twice** (`chart-17` made on two benches) is one panel if the two
+  are equal, or if they are of one kind and have a channel in common, or the same title
+  while one of them has no channel yet. For three kinds of items that says too little or
+  too much, and something else decides:
+  a **cursor** by its mass, as all cursors of a bench share spectrum and chart;
+  a **gas analysis** by its spectrum, as the app makes one on every bench by itself;
+  a **reading** by the camera view and the region, and on a camera view that is new
+  itself by its whole content.
+- **A slider's position goes with its range.** It is stored as a number of steps, so
+  under the other person's range it would be another output value.
+- **`project.json`: start and end of the campaign are one value**, else the campaign
+  could end before it starts. The same holds for a bookmark.
+- **`sources.json`: an empty list means all channels.** To empty it and to edit it are
+  opposite choices, so that asks about the list as a whole. And two lists that would
+  merge to an empty one ask too: otherwise "only this one" and "only that one" would
+  become "all".
+- **No file and an empty file are the same** for the channel list, the names, the colours
+  and the procedures. So nobody is asked whether such a file is to be deleted.
+
+#### 8.6.4 Where nobody is asked
+
+Every `Silent` in the schemas, and why it loses nothing a person wants:
+
+| Field | Rule | Why |
+|---|---|---|
+| format numbers | the higher | a newer writer raises it |
+| layout: `devices` | what is there, else the newer | what was connected to the writing bench. Since 1.4.3 nothing is started from it; 1.4.2 and older empty it by only opening the layout |
+| layout: `dock`, a group box's `dock` | the newer; `dock` goes with the arrangement | the window of the bench that wrote it, in pixels. Only 1.4.0 to 1.4.2 read it |
+| layout: `arrangement` | the later Share (`shared_at`); one that is there before none | a Share is meant to replace everybody's (8.5). 1.4.0 to 1.4.2 drop it |
+| layout: `panel_order` | the newer, per panel; a missing entry is no deletion | the order of the curves; at worst they are drawn in the other bench's order |
+| layout: `default_sink` | the newer | the app picks it, and nothing uses it |
+| layout: a processor's `input` | the newer | the route into it says the same, and the app takes that one. The question is asked there |
+| slider position, toggle state | the newer | where a control stands: the last one to move it is right |
+| settings of a gas composition panel | the newer | a copy of the gas analysis behind it, where they are merged and asked about |
+| project: `id`, `created` | the first, the earlier | nobody changes them |
+| project: `version` | the higher, never more | the number of hub records. A bench that is ahead of the hub publishes over it |
+| project: `git_remote`, `origin_id` | what is there, else the newer | the hub hands the address out; 1.4.0 empties it by itself |
+| project: `modified` | the later | every applied record sets it |
+| a channel's colour | the newer, per channel | the app sets most by itself, and the file does not say which ones a person chose |
+
+Silent fields are also no edit: a deletion stands against them.
+
+#### 8.6.5 What the questions are called
+
+An entry's `label` is made for somebody at the instrument, with the words of the app's
+menus and the names on the screen:
+
+    Chart "Pressure" > title
+    Slider "Voltage setpoint" > range, step and unit
+    Gauge "Chamber" > channel
+    Trend cursor "N2" > mass, width and mode
+    Output "voltage" of Supply > controlled by
+    Name of channel "Ion" (ch1 of instrument a0000000)
+    Campaign start and end
+    Procedure "Pump-down" > settings
+
+The channel files hold only the id of an instrument, so its label can say no more. The
+dialog that shows the question knows the instruments, and should put the name there.
+
+#### 8.6.6 Procedures: a merge must not start anything
+
+A bench where a procedure is switched on arms it as soon as `instances.json` changes.
+Whether a script may run at all is decided per bench, by its content, and no merge
+changes that. But a merge could start a trusted script in a way nobody asked for. So:
+
+- **Script and settings come from one side.** The settings are one value. If the two
+  sides name different scripts (`file`, `template`), the whole entry is one question,
+  as the settings and channels are those of another script then.
+- **A deletion stands while it is asked about.** Everywhere else an item that one
+  deleted and another edited stays in the file. Here it would keep running on every
+  bench where it was switched on. The question holds the entry, so *Keep* can bring it
+  back.
+- **`to_switch_off(before, after)`** gives the entries that are new or name another
+  script after a sync. The switch is kept per bench and by id, also after a deletion.
+  Without this an entry that comes back runs at once. (The versions up to 1.4.6 do that.)
+
+#### 8.6.7 What later steps must keep
+
+- **The merged bytes are a contract between versions.** Two versions that merge
+  differently make different files of the same two edits. They still end with the same
+  content, but it costs another merge and can ask about something nobody did.
+  `tests/data/sharedstate/digests.json` holds the bytes of 47 merges. When it changes,
+  the reason belongs here.
+- **A new key** of a panel, a reading or a file gets a line in its schema with `since`,
+  so that an older version that drops it has not deleted it. A key without a line is
+  kept, as one value.
+- **A new file** gets a row in the table.
+- **Git sync.** Pass `Side.version` (from the commit; without it a side counts as
+  older than everything with a `since`) and, when a merge asks something, `Side.changes`.
+  A side that could not be read comes back in `aside`, and has to be kept.
+- **Procedures.** After every sync, switch off what `to_switch_off` names, before the
+  procedures are read again. `file` in an entry can be any text: that it stays inside
+  `procedures/` is for the app to check, not for the merge.
+- **Hub records** are merged with the same schemas: turn the record into the documents
+  of `project.json`, `sources.json` and the layouts, with `Side(record=True)`, and the
+  last record that was applied as the base, made the same way. What a record leaves out
+  because it is empty (description, bookmarks, channels) has to be written out as empty.
+  What it leaves out because it says nothing (`git_remote`, `created`, `span`) must stay
+  out. `record_documents` in `test_sharedstate_records.py` is the model. Fields a record
+  never carries (`in_record=False`) stay as they are in the file, and are never asked
+  about. A record carries the questions of the layouts only.
+- **1.4.0 to 1.4.2 drop open questions** when they only open a layout. That counts as an
+  answer (whoever drops the block closes it), and the value in force stays. The other
+  value is then only in the git history. As long as such benches are in use, the sync
+  may want to tell when a question went away without an edit.
+- **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
+  without the arrangement. The app deals with that as before (8.5).
+- **Unique ids for new panels** make the rules for counted ids unnecessary, but they have
+  to stay while 1.4.x is in use.
+
+#### 8.6.8 Tests
+
+`test_sharedstate_rules.py` has one small case per rule,
 `test_sharedstate_files.py` the bytes, broken files, odd content and speed (200 KB in
-35 to 60 ms on the dev box), `test_sharedstate_properties.py` random schemas, screens and fleets with
-fixed seeds, against a checker that shares no code with the engine
+35 to 60 ms on the dev box), `test_sharedstate_properties.py` random schemas, screens and
+fleets with fixed seeds, against a checker that shares no code with the engine
 (`sharedstate_random.py`).
+
+For the files of a project: `test_sharedstate_schemas.py` has the cases per field,
+`_table.py` the coverage of the table, `_records.py` the hub records, `_procedures.py` a
+real window whose procedures get a merged file. `test_sharedstate_golden.py` merges
+files that the released versions wrote: a layout with every kind of panel, edited by two
+people in every pair of versions from 1.4.0 to 1.4.6, gives the same content and the same
+three questions. `test_sharedstate_fleet.py` (opt-in, `-m fleet`) lets 1.4.0, 1.4.2,
+1.4.5 and the current app open, show and save merged files. The fixtures were made by
+`python -m tests.harness.sharedstate_fixtures <folder>`, which needs the release tags.
 
 ---
 

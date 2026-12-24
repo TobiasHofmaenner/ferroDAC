@@ -9,8 +9,10 @@ every bench, which is what lets every bench merge for itself without asking the 
     Side(at, ref, by, bench, version, changes=)    who changed the file on each side
     open_conflicts(schema, document)               what is still to be decided in it
     check(tree, rules)                             rules that span several files
+    to_switch_off(before, after)                   procedures a sync must not start
 
 Where to read on: types.py (what a schema says), table.py (which file has which),
+schema_layout.py, schema_project.py and schema_procedures.py (the files themselves),
 conflicts.py (what a mark looks like), ids.py (the same id made on two benches),
 tree.py (rules across files), merge3.py (the merge itself). DESIGN §8.6.
 """
@@ -31,10 +33,12 @@ from .files import (
     merge_file,
 )
 from .merge3 import Change, Merged, Side, merge3, open_conflicts
+from .schema_procedures import to_switch_off
 from .tree import Place, Rule, check
 
 __all__ = [
     "BYTES", "CODE", "CONFLICTS", "DOCUMENT", "MANAGED", "REGENERABLE", "TYPED",
     "Aside", "Change", "FileMerge", "Kind", "Merged", "Place", "Rule", "Side",
     "check", "classify", "dump", "merge3", "merge_file", "open_conflicts",
+    "to_switch_off",
 ]

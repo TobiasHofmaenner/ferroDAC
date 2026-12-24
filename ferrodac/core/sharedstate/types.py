@@ -25,6 +25,9 @@ Two things can go missing, and they differ:
   by being left out.
 * an **entry** of a Map or a Keyed list. Missing means deleted.
 
+What only some files need is an option of the node, described there: ``Silent.goes_with``,
+``Map.sticky``, ``Map.single``, ``Keyed.deletion_stands``, ``Keyed.empty_is_all``.
+
 A whole schema, of a file with named instruments::
 
     INSTRUMENTS = Record({
@@ -373,6 +376,13 @@ def newer_wins(base: Any, older: Any, newer: Any) -> Any:
     """One side's change is taken; of two, the newer side's."""
     got = one_sided(base, older, newer)
     return newer if got is BOTH else got
+
+
+def not_empty(base: Any, older: Any, newer: Any) -> Any:
+    """What is there counts more than nothing (an empty text or list, or no field), for
+    what the app empties by itself. Between two that are there as ``newer_wins``."""
+    there = [v for v in (older, newer) if v is not MISSING and v not in ("", [], None)]
+    return there[0] if len(there) == 1 else newer_wins(base, older, newer)
 
 
 def later(rank: Callable[[Any], Any]) -> Callable[[Any, Any, Any], Any]:

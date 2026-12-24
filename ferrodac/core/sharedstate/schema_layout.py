@@ -41,6 +41,7 @@ from .types import (
     essence,
     highest,
     newer_wins,
+    not_empty,
 )
 
 # --- the ids in a layout, and where they stand -----------------------------------------
@@ -429,12 +430,12 @@ def _later_share(base: Any, older: Any, newer: Any) -> Any:
 
 LAYOUT = Record({
     "version": Silent(highest, why="the format number: a newer writer raises it"),
-    "devices": Silent(newer_wins, order=(
+    "devices": Silent(not_empty, order=(
         "uuid", "driver", "hardware_id", "friendly", "friendly_user", "options", "rate_hz",
         "sink_values"), why=(
-        "what was connected to the bench that wrote the file; 1.4.2 and older empty it "
-        "when they only open the layout without the instruments, and since 1.4.3 opening "
-        "a shared layout starts none of them")),
+        "what was connected to the bench that wrote the file: since 1.4.3 opening a shared "
+        "layout starts none of them. 1.4.2 and older do start them, and empty the list "
+        "when they only open the layout without the instruments")),
     "layout": Record({
         "panels": PANELS,
         "detectors": READERS,
@@ -442,7 +443,7 @@ LAYOUT = Record({
         "routes": Map(Set(follow=(_PANEL, _PROCESSOR_INPUT)), ordered=True,
                       single=_takes_one, name=_sink_name, follow=(_source,)),
         "default_sink": Silent(newer_wins, follow=(_PANEL,), why=(
-            "the app picks it itself: the first chart there is")),
+            "the app picks it itself, the first chart there is, and does nothing with it")),
         "export_default": EXPORT,
         REST: Value(),
     }),

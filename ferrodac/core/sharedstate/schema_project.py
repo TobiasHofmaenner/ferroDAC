@@ -6,7 +6,7 @@ The first two are also what a hub record brings (``Project.to_record``), next to
 layouts. ``in_record=False`` is what it cannot say. Where it says "empty" by leaving
 something out (the description, all bookmarks, all channels), whoever turns a record
 into a document has to write the empty value: here a missing field is one nobody said
-anything about. ``record_document`` in tests/test_sharedstate_records.py does it.
+anything about. ``record_documents`` in tests/test_sharedstate_records.py does it.
 """
 
 from __future__ import annotations
@@ -24,14 +24,9 @@ from .types import (
     highest,
     lowest,
     newer_wins,
+    not_empty,
     titled,
 )
-
-
-def _there(base: Any, older: Any, newer: Any) -> Any:
-    """A text that is there counts more than none; of two, the newer change."""
-    texts = [v for v in (older, newer) if isinstance(v, str) and v]
-    return newer_wins(base, older, newer) if len(texts) != 1 else texts[0]
 
 
 def _first(base: Any, older: Any, newer: Any) -> Any:
@@ -54,11 +49,11 @@ PROJECT = Record({
     "id": Silent(_first, why="the identity of the project: nobody changes it"),
     "name": Value("Project name"),
     "description": Value("Project description", default=""),
-    "origin_id": Silent(_there, in_record=False, why="no version writes anything but \"\""),
+    "origin_id": Silent(not_empty, in_record=False, why="no version writes anything but \"\""),
     # Never more than the higher of the two sides: a bench whose file is ahead of the hub
     # takes the hub's record for an old one, and publishes its own content over it.
     "version": Silent(highest, why="how many records of the project the hub has had"),
-    "git_remote": Silent(_there, why=(
+    "git_remote": Silent(not_empty, why=(
         "the address of the shared repository, which the hub hands out. 1.4.0 empties it "
         "by itself when a record comes without one")),
     "created": Silent(lowest, why="a time nobody changes"),
