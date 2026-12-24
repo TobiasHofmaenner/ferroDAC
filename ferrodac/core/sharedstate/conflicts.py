@@ -220,8 +220,12 @@ def field_step(name: str) -> str:
     return "/" + (name or "~e")
 
 
-def entry_step(key: str, nth: int = 0) -> str:
-    """``nth``: this many entries before it have the same id (a damaged file)."""
+def entry_step(key: "str | tuple", nth: int = 0) -> str:
+    """``nth``: this many entries before it have the same id (a damaged file). A key
+    ``(member,)`` is the question in which entry of a Map a ``single`` member stands:
+    ``layout/routes[~>gauge-2]``."""
+    if isinstance(key, tuple):
+        return "[~>" + entry_step(key[0])[1:]
     key = key.replace("~", "~0").replace("]", "~3")
     return f"[{key}~+{nth}]" if nth else f"[{key}]"
 
@@ -231,7 +235,9 @@ def split(path: str) -> list:
     out = []
     for name, key in _STEP.findall(path):
         text, _, nth = (name or key).partition("~+")
-        out.append((not name, _plain(text), int(nth) if nth.isdecimal() else 0))
+        plain = _plain(text.removeprefix("~>"))
+        out.append((not name, (plain,) if text.startswith("~>") else plain,
+                    int(nth) if nth.isdecimal() else 0))
     return out
 
 
@@ -257,10 +263,11 @@ def renamed_mark(mark: Mark, path: str, change: Any) -> Mark:
                                   for c in mark.claims.values()))
 
 
-def with_values(mark: Mark) -> Mark:
-    """The mark with the item itself in place of "kept"."""
-    return replace(mark, claims=_claims(
-        replace(c, value=mark.in_force) if c.value is KEPT else c
+def with_values(mark: Mark, change: Any) -> Mark:
+    """The mark with the item itself in place of "kept", and ``change`` applied to every
+    value in it."""
+    return replace(mark, in_force=change(mark.in_force), claims=_claims(
+        replace(c, value=change(mark.in_force if c.value is KEPT else c.value))
         for c in mark.claims.values()))
 
 

@@ -46,6 +46,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import KW_ONLY, dataclass, field
+from functools import cached_property
 from typing import Any
 
 from .text import loose, same, strict
@@ -83,10 +84,12 @@ class Node:
 class Value(Node):
     """One value. ``order``: the keys of the objects inside it, at any depth, in the
     order the app writes them. ``follow`` is applied to every string in it, the keys
-    of its objects included."""
+    of its objects included. ``default``: what a missing field means, and what the app
+    writes there by itself sooner or later: not an edit, and no difference."""
     label: str = ""
     _: KW_ONLY
     order: tuple = ()
+    default: Any = MISSING
 
 
 @dataclass(frozen=True, eq=False)
@@ -120,6 +123,11 @@ class Record(Node):
             if not all(isinstance(self.fields.get(k), Value) for k in keys):
                 raise TypeError(f"together {name!r}: every key of it must be a Value")
 
+    @cached_property
+    def defaults(self) -> dict:
+        return {k: f.default for k, f in self.fields.items()
+                if isinstance(f, Value) and f.default is not MISSING}
+
     def node_of(self, key: str) -> Node:
         return self.fields.get(key) or self.fields.get(REST) or WHOLE
 
@@ -134,10 +142,21 @@ class Record(Node):
 class Map(Node):
     """An object whose keys are data. Written sorted, unless its order is content
     (``ordered``: the routes of a layout, whose order is that of the curves); then it
-    is merged like that of a Keyed list. ``follow`` is applied to its keys."""
+    is merged like that of a Keyed list. ``follow`` is applied to its keys.
+
+    ``single``, for a Map of Sets (source -> inputs): ``single(member)`` says that the
+    member can stand in one entry only, as an input that takes one source. Which entry
+    that is, is one value: two sides that connect different sources to it conflict,
+    where taking both would only make the app drop one. An entry without members is
+    then left out."""
     item: Node
     _: KW_ONLY
     ordered: bool = False
+    single: "Callable[[str], bool] | None" = None
+
+    def __post_init__(self) -> None:
+        if self.single and not isinstance(self.item, Set):
+            raise TypeError("single: only for a Map of Sets")
 
 
 @dataclass(frozen=True, eq=False)
@@ -183,6 +202,8 @@ _SHAPE = {Record: dict, Map: dict, Keyed: list, Set: list}
 
 def fits(node: Node, value: Any) -> bool:
     """Whether a value has the JSON type its node needs."""
+    if isinstance(node, Map) and node.single and isinstance(value, dict):
+        return all(isinstance(v, list) for v in value.values())
     return isinstance(value, _SHAPE.get(type(node), object))
 
 
@@ -217,8 +238,9 @@ def rows(node: Keyed, items: list) -> dict:
 
 
 def essence(node: Node, value: Any) -> Any:
-    """The value without anything Silent and without empty containers: what a person
-    put there. Two values with the same essence differ in churn only."""
+    """What a person put there: the value without anything Silent, defaults, empty
+    containers, and the order of entries (which the app changes by itself). Two values
+    with the same essence differ in churn only."""
     node = pick(node, value)
     if value is MISSING or isinstance(node, Silent):
         return MISSING
@@ -228,12 +250,10 @@ def essence(node: Node, value: Any) -> Any:
         parts = {k: essence(node.node_of(k), v) for k, v in value.items()}
     elif isinstance(node, Map):
         parts = {k: essence(node.item, v) for k, v in value.items()}
-        if node.ordered:
-            return [[k, v] for k, v in parts.items() if v is not MISSING] or MISSING
     elif isinstance(node, Keyed):
-        return [e for v in value if (e := essence(node.item, v)) is not MISSING] or MISSING
+        parts = {f"{n} {k}": essence(node.item, v) for (k, n), v in rows(node, value).items()}
     else:
-        return value
+        return MISSING if isinstance(node, Value) and equal(value, node.default) else value
     return {k: v for k, v in parts.items() if v is not MISSING} or MISSING
 
 

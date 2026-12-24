@@ -7,10 +7,11 @@ A schema is made twice from one plain description (``SPEC``): as the engine's no
     ("value", {options})   ("silent",)   ("set", {options})
     ("record", {key: spec}, {group name: keys}, {options})
     ("map", spec, {options})   ("keyed", spec, {options})
-    ("kind", {kind: spec})
+    ("kind", {kind: spec}, {options})
+    ("routes", {options})       {source: [inputs]}; an input "one..." takes one source
 
-Every value an edit writes is a new token ("o17"), so "nothing is lost" can be asked of
-the bytes alone.
+Every value an edit writes is a new token ("o17."), so "nothing is lost" can be asked of
+the bytes alone. Only the ids of entries, and the sources and inputs of routes, repeat.
 """
 
 from __future__ import annotations
@@ -34,13 +35,14 @@ from ferrodac.core.sharedstate.types import (
 GONE = object()
 NAMES = ["alpha", "beta", "gamma", "delta", "eps", "zeta"]
 IDS = ["k1", "k2", "k3", "ä/4", "k5", "k]6", "k7"]
+INPUTS = ["any1", "any2", "any3", "one1", "one~2", "one3"]
 
 
 # --- schemas ---------------------------------------------------------------------------
 
 def random_spec(rng, depth=3, top=True):
     """A Record at the top; below it anything."""
-    kinds = ["value"] * 4 + ["silent", "set"]
+    kinds = ["value"] * 4 + ["silent", "set", "routes"]
     if depth > 0:
         kinds += ["record", "map", "keyed", "kind"] * 2
     what = "record" if top else rng.choice(kinds)
@@ -49,8 +51,12 @@ def random_spec(rng, depth=3, top=True):
         options["optional"] = True
     if rng.random() < 0.3:
         options["since"] = "1.4.3"
+    if what == "value" and rng.random() < 0.2:
+        options["default"] = rng.choice([0, False, "", {"x": 1}])
     if what in ("value", "set"):
         return (what, options)
+    if what == "routes":
+        return (what, {"ordered": rng.random() < .5, **options})
     if what == "silent":
         return ("silent",)
     if what == "map":
@@ -82,6 +88,8 @@ def build(spec):
         return Silent(newer_wins, why="test")
     if what == "set":
         return Set(**spec[1])
+    if what == "routes":
+        return Map(Set(), single=lambda m: m.startswith("one"), **spec[1])
     if what == "map":
         return Map(build(spec[1]), **spec[2])
     if what == "keyed":
@@ -120,6 +128,9 @@ class Writer:
             return self.value(silent=True)
         if what == "set":
             return sorted(self.token() for _ in range(rng.randint(0, 3)))
+        if what == "routes":
+            return _routes({i: rng.sample(IDS, 1 if i.startswith("one") else 2)
+                            for i in rng.sample(INPUTS, rng.randint(0, 5))}, rng.sample(IDS, 7))
         if what == "map":
             return {k: self.make(spec[1]) for k in rng.sample(IDS, rng.randint(0, 4))}
         if what == "keyed":
@@ -143,6 +154,14 @@ class Writer:
         if what == "set":
             return sorted([v for v in value if rng.random() > p]
                           + ([self.token()] if rng.random() < p else []))
+        if what == "routes":
+            into = {i: [s for s in value if i in value[s] and rng.random() > p]
+                    for i in INPUTS}
+            for i in INPUTS:
+                if rng.random() < p:
+                    into[i] = [*(into[i] if i.startswith("any") else ()), rng.choice(IDS)]
+            order = list(value) + [s for s in IDS if s not in value]
+            return self.shuffled(_routes(into, order), p)
         if what == "kind":
             return self.edited(spec[1][value["kind"]], value, p, item)
         if what == "map":
@@ -166,8 +185,11 @@ class Writer:
             elif rng.random() > p / 2:
                 out[k] = self.edited(s or ("value",), v, p)
         for k, s in spec[1].items():
-            if k not in value and k not in ("id", "kind") and rng.random() < p:
-                out[k] = self.make(s)
+            if k not in value and k not in ("id", "kind"):
+                if default(s) is not GONE and rng.random() < .5:
+                    out[k] = default(s)             # as the app fills it in by itself
+                elif rng.random() < p:
+                    out[k] = self.make(s)
         return out
 
     def shuffled(self, out, p):
@@ -176,6 +198,16 @@ class Writer:
         items = list(out.items() if isinstance(out, dict) else out)
         self.rng.shuffle(items)
         return dict(items) if isinstance(out, dict) else items
+
+
+def _routes(into, order):
+    """{source: [inputs]} of {input: [sources]}, the sources in this order."""
+    out = {s: sorted(i for i in into if s in into[i]) for s in order}
+    return {s: inputs for s, inputs in out.items() if inputs}
+
+
+def default(spec):
+    return spec[1].get("default", GONE) if spec[0] == "value" else GONE
 
 
 def without_order(value, rng):
@@ -220,8 +252,8 @@ def _esc(key):
 def facts(spec, value, path=""):
     """Everything a document says, as {(path, what): text}: a value at a path, a member
     of a set, an entry that is there; and, only for what counts as a conflict, that a
-    container is there and the order of its entries. Nothing about what is Silent
-    (of a Silent entry only that it is there, and only outside other entries)."""
+    container is there and the order of its entries. Nothing about what is Silent, nor
+    about an empty entry inside another one."""
     what = spec[0]
     if what == "silent":
         return {}
@@ -231,11 +263,18 @@ def facts(spec, value, path=""):
         return {(path, "value"): canon(value)}
     if what == "set":
         return {(path, "member " + canon(v)): "" for v in value}
+    if what == "routes":
+        out = {(path, "here"): "", (path, "order"): "|".join(value)}
+        for source, inputs in value.items():
+            out.update({(f"{path}[~>{_esc(i)}]", "value") if i.startswith("one") else
+                        (f"{path}[{_esc(source)}]", "member " + canon(i)): canon(source)
+                        for i in inputs})
+        return out
     out = {(path, "here"): ""}
     if what in ("map", "keyed"):
         for k, v in (value.items() if what == "map" else [(v["id"], v) for v in value]):
             here = f"{path}[{_esc(k)}]"
-            if spec[1][0] != "set" and not (spec[1][0] == "silent" and "[" in path):
+            if spec[1][0] not in ("set", "silent") and (v or "[" not in path):
                 out[here, "there"] = ""
             out.update(facts(spec[1], v, here))
         if what == "keyed" or spec[2]["ordered"]:
@@ -272,14 +311,37 @@ def said(spec, base, side):
     return side
 
 
+def without_defaults(spec, base, value):
+    """``value`` without the defaults in fields the base (GONE: there is none) does not
+    have: the app fills those in, nobody edited them."""
+    what = spec[0]
+    if what == "kind":
+        same = base is not GONE and base["kind"] == value["kind"]
+        return without_defaults(spec[1][value["kind"]], base if same else GONE, value)
+    if what == "record":
+        was = {} if base is GONE else base
+        return {k: without_defaults(spec[1].get(k, ("value", {})), was.get(k, GONE), v)
+                for k, v in value.items()
+                if k in was or k not in spec[1] or default(spec[1][k]) is GONE
+                or canon(default(spec[1][k])) != canon(v)}
+    if what == "map":
+        was = {} if base is GONE else base
+        return {k: without_defaults(spec[1], was.get(k, GONE), v) for k, v in value.items()}
+    if what == "keyed":
+        was = {} if base is GONE else {v["id"]: v for v in base}
+        return [without_defaults(spec[1], was.get(v["id"], GONE), v) for v in value]
+    return value
+
+
 class Checker:
     """Asserts that a merge of plain documents (no marks yet, same versions) kept every
     change of both sides, invented nothing, and asked only where it had to."""
 
     def __init__(self, spec, base, sides, result):
         self.spec, self.sides = spec, sides
-        self.b, self.r = facts(spec, base), facts(spec, _body(result))
-        self.f = [facts(spec, said(spec, base, s)) for s in sides]
+        self.b, self.r, *self.f = (
+            facts(spec, without_defaults(spec, base, doc))
+            for doc in (base, _body(result), *(said(spec, base, s) for s in sides)))
         self.marks = {m["field"]: m for m in result.get(CONFLICTS, [])}
 
     def check(self):
@@ -307,13 +369,16 @@ class Checker:
 
     def claimed(self, path, text):
         """Whether a mark on this place, or on one it is in, holds this alternative
-        (None: a deletion)."""
+        (None: a deletion, which of a field with a default is the default)."""
         for above in _above(path):
             for v in self.marks.get(above, {"values": []})["values"]:
-                if text is None and "deleted" in v:
+                if text is None and ("deleted" in v or "[~>" not in above
+                                     and not tokens(canon(v.get("value", "k1.")))):
                     return True
                 if text and "value" in v and (
-                        text == "there" or tokens(text) <= tokens(canon(v["value"]))):
+                        text == "there" or canon(v["value"]) == text
+                        or (tokens(text) <= tokens(canon(v["value"])) if tokens(text)
+                            else above != path and text in canon(v["value"]))):
                     return True
         return False
 

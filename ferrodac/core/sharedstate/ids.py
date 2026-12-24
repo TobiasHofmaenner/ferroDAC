@@ -63,9 +63,10 @@ class Counted:
     """For ``Keyed(ids=...)``: the ids of this list are counted per bench.
 
     ``space`` names them, for ``ref``. ``links(document)`` gives, per id, what is
-    connected to that item (the channels routed into a panel). ``kind`` and ``title``
-    read those two from an item; None when it has none. All three get content as found
-    in a file, so they must cope with any."""
+    connected to that item (the channels routed into a panel): a change of it is an
+    edit of the item. ``kind`` and ``title`` read those two from an item; None when it
+    has none, and two without a title are not alike for that. All three get content as
+    found in a file, so they must cope with any."""
     space: str
     links: Callable[[dict], Mapping[str, Iterable[str]]] = lambda doc: {}
     kind: Callable[[dict], Any] = lambda item: item.get("kind")
@@ -168,7 +169,8 @@ def _one(node: Keyed, a: dict, b: dict, into_a: frozenset, into_b: frozenset) ->
     if loose(node.ids.kind(a)) != loose(node.ids.kind(b)):
         return False
     return bool(into_a & into_b) or (
-        loose(node.ids.title(a)) == loose(node.ids.title(b)) and not (into_a and into_b))
+        (title := node.ids.title(a)) is not None and not (into_a and into_b)
+        and loose(title) == loose(node.ids.title(b)))
 
 
 def _id_from_content(node: Keyed, item_id: str, item: dict, into: frozenset) -> str:

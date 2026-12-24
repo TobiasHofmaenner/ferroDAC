@@ -125,10 +125,14 @@ class Side(Author):
         return not since or (self.version is not None
                              and _numbers(self.version) >= _numbers(since))
 
-    def author(self, made: Callable[[Any, Any], bool]) -> Author:
-        """Who made the newest change that ``made(before, after)`` recognises."""
-        return max((c for c in self.changes if made(*c.docs)),
-                   key=lambda c: c.claim(None).rank, default=self)
+    def author(self, *made: Callable[[Any, Any], bool]) -> Author:
+        """Who made the newest change that ``made(before, after)`` recognises; with
+        several of these, the first that recognises any counts."""
+        for ours in made if self.changes else ():
+            found = [c for c in self.changes if ours(*c.docs)]
+            if found:
+                return max(found, key=lambda c: c.claim(None).rank)
+        return self
 
 
 def _numbers(version: str) -> tuple:
@@ -233,6 +237,10 @@ def _follow_mark(schema: Node, doc: Any, mark: Mark, names: Names) -> Mark:
             path += conflicts.field_step(key)
             node, value = node.node_of(key), _part(value, key)
             change = partial(follow, node, names=names)
+        elif isinstance(node, Map) and is_entry and isinstance(key, tuple):
+            path += conflicts.entry_step((renamed(node.item, key[0], names),))
+            change = partial(follow, Value(follow=node.follow), names=names)
+            node, value = WHOLE, MISSING
         elif isinstance(node, Map) and is_entry:
             path += conflicts.entry_step(renamed(node, key, names))
             node, value = node.item, _part(value, key)
@@ -284,12 +292,17 @@ class _Place:
         return _parts(self.node, within).get(self.key, MISSING) \
             if fits(self.node, within) else MISSING
 
-    def gone_with_item(self, doc: Any) -> bool:
-        """Whether the item this place is a part of is not in that version at all."""
-        item = self.up
-        while item is not None and not isinstance(item.node, (Map, Keyed)):
-            item = item.up
-        return item is not None and item.find(doc) is MISSING
+    def gone_with(self, before: Any, after: Any) -> bool:
+        """Whether that change took away something this place was a part of: an item, the
+        file, or an object that goes as a whole."""
+        above = self.up
+        while above is not None:
+            if above.find(after) is MISSING and (
+                    not isinstance(above.node, Record)
+                    or _goes_whole(_child(above.node, above.key), above.find(before))):
+                return True
+            above = above.up
+        return False
 
     @property
     def path(self) -> str:
@@ -317,7 +330,8 @@ class _Place:
                 [*above, child.label or _name(key)]
         item = next((v for v in self.values if isinstance(v, dict)), None)
         name = node.name(item) if isinstance(node, Keyed) and node.name and item else ""
-        return [*above, name or f'{node.label or "entry"} "{_name(key)}"']
+        word = node.item.label if _is_single(node, key) else node.label
+        return [*above, name or f'{word or "entry"} "{_name(key)}"']
 
 
 class _Merge:
@@ -381,7 +395,7 @@ class _Merge:
         marks = [m for c in (b, o, n) if (m := c.marks.get(at.path))] if self.marked else []
         if any(m.whole for m in marks):     # while two whole values of it stand against
             return self.leaf(b, o, n, at, entry)            # each other, it is one value
-        if entry or marks or isinstance(node, Record) and _removed(node, b, o, n):
+        if entry or marks or MISSING in (o.value, n.value) and _goes_whole(node, b.value):
             return self.entry(node, b, o, n, at)
         return self.container(node, b, o, n, at)
 
@@ -401,12 +415,13 @@ class _Merge:
 
         def mark_of(c: _Cell) -> "Mark | None":
             m = c.marks.get(at.path)
+            m = m and conflicts.with_values(m, partial(_with_defaults, at.node, at.key))
             if m is None or not equal(m.in_force, c.value):
                 return None             # decided: the field was edited since
-            m = conflicts.with_values(m)
-            damaged = isinstance(at.key, tuple) and isinstance(at.node, Record) and any(
-                not isinstance(v.value, (dict, type(MISSING))) for v in m.claims.values())
-            return None if damaged else m
+            needs = str if _is_single(at.node, at.key) else \
+                dict if isinstance(at.node, Record) and isinstance(at.key, tuple) else object
+            return m if all(v.value is MISSING or isinstance(v.value, needs)
+                            for v in m.claims.values()) else None       # damaged
         base = None if b.value is MISSING else Claim(b.value)
         base_mark = mark_of(b)
         stands = [Stand(self.claim(i, c.value, at), not equal(c.value, b.value), mark_of(c),
@@ -473,10 +488,15 @@ class _Merge:
                            entry=not isinstance(node, Record))
             if v is not MISSING:
                 out[key] = v
-        was, in_o, in_n = (c.value is not MISSING for c in (b, o, n))
-        if not out and not (in_n if in_o == was else in_o):
-            return MISSING
         value = _whole(node, out, pb, po, pn)
+        if isinstance(node, Record):    # a default that no side wrote is not written
+            for k, default in node.defaults.items():
+                if k in value and equal(value[k], default) and not any(
+                        equal(_part(c.value, k), default) for c in (o, n)):
+                    del value[k]
+        was, in_o, in_n = (c.value is not MISSING for c in (b, o, n))
+        if not value and not (in_n if in_o == was else in_o):
+            return MISSING
         if self.marked:
             self.places[at.path] = value
         return value
@@ -490,12 +510,15 @@ class _Merge:
         return {groups.get(name, name): None for name in self.asked.get(at.path, ())}
 
     def claim(self, i: int, value: Any, at: _Place) -> Claim:
-        """A side's value, and who put it there. Who deleted a whole item did not clear
-        its fields."""
+        """A side's value, and who put it there: who wrote this very value, or, as parts
+        of it may have been filled in since, who changed it last. Who deleted a whole
+        item did not clear its fields."""
+        def changed(before: Any, after: Any) -> bool:
+            return not equal(at.find(before), at.find(after)) \
+                and not at.gone_with(before, after)
         return self.sides[i].author(
-            lambda before, after: equal(at.find(after), value)
-            and not equal(at.find(before), value) and not at.gone_with_item(after)
-        ).claim(value)
+            lambda before, after: equal(at.find(after), value) and changed(before, after),
+            changed).claim(value)
 
     def conflict(self, at: _Place, claims: dict, in_force: Any, base: Any,
                  stands: list) -> None:
@@ -527,14 +550,15 @@ class _Merge:
 # A container as {key: part}: the fields of a Record (keys that belong together as one
 # part, under the tuple of their names), the entries of a Map, the rows of a Keyed list.
 
-def _removed(node: Record, b: _Cell, o: _Cell, n: _Cell) -> bool:
-    """Whether a side removed the object in a field as a whole. One that is left out
-    when all its fields are cleared (a panel's state) is only empty: its fields merge
-    one by one. But nobody clears a field that is always written, so without it that
-    object is gone, and that stands against an edit as with an entry."""
-    return b.value is not MISSING and MISSING in (o.value, n.value) and any(
+def _goes_whole(node: Node, value: Any) -> bool:
+    """Whether an object in a field can only go away as a whole. One that is left out
+    when all its fields are cleared (a panel's state) is only empty then: its fields
+    merge one by one. But nobody clears a field that is always written, so without it
+    that object is gone, and that stands against an edit as with an entry."""
+    node = pick(node, value)
+    return isinstance(node, Record) and value is not MISSING and any(
         k not in node.fields or not (node.fields[k].optional
-                                     or isinstance(node.fields[k], Silent)) for k in b.value)
+                                     or isinstance(node.fields[k], Silent)) for k in value)
 
 
 def _body(doc: Any) -> Any:
@@ -545,10 +569,19 @@ def _body(doc: Any) -> Any:
 
 
 def _parts(node: Node, value: Any) -> dict:
+    if isinstance(node, Record) and node.defaults:
+        value = {**node.defaults, **({} if value is MISSING else value)}
     if value is MISSING:
         return {}
     if isinstance(node, Keyed):
         return rows(node, value)
+    if isinstance(node, Map) and node.single:
+        out: dict = {}
+        for k, members in value.items():
+            alone = [m for m in members if isinstance(m, str) and node.single(m)]
+            out[k] = [m for m in members if not (isinstance(m, str) and node.single(m))]
+            out.update({(m,): k for m in alone})        # in two entries: the later counts
+        return out
     if isinstance(node, Record) and node.together:
         value = dict(value)
         for keys in node.together.values():
@@ -558,9 +591,26 @@ def _parts(node: Node, value: Any) -> dict:
     return value
 
 
+def _is_single(node: Any, key: Any) -> bool:
+    """Whether the part is the question in which entry of a Map a member stands."""
+    return isinstance(node, Map) and isinstance(key, tuple)
+
+
+def _with_defaults(node: Any, key: Any, value: Any) -> Any:
+    """A part as ``_parts`` gives it, of a value that may go without its defaults."""
+    if not isinstance(node, Record) or not node.defaults:
+        return value
+    if not isinstance(key, tuple):
+        return node.defaults.get(key, MISSING) if value is MISSING else value
+    if value is not MISSING and not isinstance(value, dict):
+        return value
+    return {**{k: v for k, v in node.defaults.items() if k in key},
+            **({} if value is MISSING else value)} or MISSING
+
+
 def _child(node: Any, key: Any) -> Node:
     if not isinstance(node, Record):
-        return node.item
+        return WHOLE if _is_single(node, key) else node.item
     if isinstance(key, tuple):
         return Value(next(name for name, keys in node.together.items() if keys == key))
     return node.node_of(key)
@@ -569,7 +619,7 @@ def _child(node: Any, key: Any) -> Node:
 def _name(key: Any) -> str:
     """The text of a key: of a group ``y_min+y_max``, of a row its id."""
     if isinstance(key, tuple):
-        return key[0] if isinstance(key[1], int) else "+".join(key)
+        return key[0] if isinstance(key[-1], int) else "+".join(key)
     return key
 
 
@@ -580,9 +630,16 @@ def _whole(node: Any, parts: dict, base: dict, older: dict, newer: dict) -> Any:
         for k, v in parts.items():
             out.update(v if isinstance(k, tuple) else {k: v})
         return node.arranged(out)
+    if isinstance(node, Map) and node.single:
+        parts, alone = ({k: v for k, v in parts.items() if _is_single(node, k) is single}
+                        for single in (False, True))
+        for (member,), k in alone.items():
+            parts[k] = [*parts.get(k, ()), member]
+        parts = {k: _sorted_set(v) for k, v in parts.items() if v}
     if isinstance(node, Map) and not node.ordered:
         return {k: parts[k] for k in sorted(parts)}
     order = _braid(base, older, newer, parts)
+    order += sorted(parts.keys() - set(order), key=str)
     return {k: parts[k] for k in order} if isinstance(node, Map) else \
         [parts[k] for k in order]
 
@@ -595,7 +652,11 @@ def _merged_set(base: Any, older: Any, newer: Any) -> Any:
     if not out and not (newer is not MISSING if (older is MISSING) == (base is MISSING)
                         else older is not MISSING):
         return MISSING
-    return sorted(out, key=lambda v: (0, v) if isinstance(v, str) else (1, loose(v)))
+    return _sorted_set(out)
+
+
+def _sorted_set(members: Iterable) -> list:
+    return sorted(members, key=lambda v: (0, v) if isinstance(v, str) else (1, loose(v)))
 
 
 def _braid(base: Iterable, older: Iterable, newer: Iterable, alive: Iterable) -> list:

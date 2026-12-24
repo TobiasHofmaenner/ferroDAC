@@ -16,6 +16,7 @@ from typing import Any
 
 from . import conflicts, text
 from .merge3 import Side, merge3, open_conflicts
+from .text import same
 from .types import WHOLE, Keyed, Map, Node, Record, pick, same_document
 
 #: the kinds of files: how a change on both sides is handled
@@ -31,13 +32,16 @@ BYTES = "bytes"                 # anything else
 class Kind:
     """A row of the table. For a typed file also its ``schema`` and how the app writes
     it: ``indent``, ``sort_keys`` (every object sorted: the schema's order is not used)
-    and ``final_newline``. ``label``: what a person calls such a file ("Layout")."""
+    and ``final_newline``. ``label``: what a person calls such a file ("Layout").
+    ``empty``: for a file the app deletes with the last thing in it, what no file means
+    (``{"names": {}}``). Then nobody is asked whether such a file is to be deleted."""
     name: str
     schema: "Node | None" = None
     label: str = ""
     indent: int = 2
     sort_keys: bool = False
     final_newline: bool = False
+    empty: "dict | None" = None
 
 
 Table = Iterable[tuple[str, Kind]]
@@ -127,9 +131,10 @@ def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
     idle = [b.doc is not None and same_document(kind.schema, v.doc, b.doc) for v in (o, t)]
     if idle[0] != idle[1]:              # one side only laid the file out differently
         return _as_written(kind, t if idle[0] else o)
-    got = merge3(kind.schema, b.doc or {} if base is not None else None, o.doc, t.doc,
-                 sides, title=f'{kind.label or "File"} "{_stem(relpath)}"')
-    if got.value is None:
+    docs = [kind.empty if v.data is None else v.doc or {} for v in (b, o, t)]
+    got = merge3(kind.schema, docs[0], docs[1], docs[2], sides,
+                 title=f'{kind.label or "File"} "{_stem(relpath)}"')
+    if got.value is None or kind.empty is not None and same(got.value, kind.empty):
         return FileMerge(kind, True)
     windows = all(text.crlf(v.data) for v in (o, t) if v.data is not None)
     return FileMerge(kind, True, dump(kind, got.value, crlf=windows), got.conflicts)

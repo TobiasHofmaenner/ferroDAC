@@ -6,6 +6,7 @@ every bench, which is what lets every bench merge for itself without asking the 
     classify(relpath)                              which kind of file it is
     merge_file(relpath, base, ours, theirs, sides) three versions of its bytes -> one
     merge3(schema, base, ours, theirs, sides)      the same on parsed documents
+    Side(at, ref, by, bench, version, changes=)    who changed the file on each side
     open_conflicts(schema, document)               what is still to be decided in it
     check(tree, rules)                             rules that span several files
 
@@ -29,11 +30,11 @@ from .files import (
     dump,
     merge_file,
 )
-from .merge3 import Merged, Side, merge3, open_conflicts
+from .merge3 import Change, Merged, Side, merge3, open_conflicts
 from .tree import Place, Rule, check
 
 __all__ = [
     "BYTES", "CODE", "CONFLICTS", "DOCUMENT", "MANAGED", "REGENERABLE", "TYPED",
-    "Aside", "FileMerge", "Kind", "Merged", "Place", "Rule", "Side",
+    "Aside", "Change", "FileMerge", "Kind", "Merged", "Place", "Rule", "Side",
     "check", "classify", "dump", "merge3", "merge_file", "open_conflicts",
 ]
