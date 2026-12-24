@@ -249,6 +249,19 @@ catalog, and permission checks are all generated from it. For a **camera**,
 gRPC — high-bandwidth media stays on its own plane (§9); the contract carries
 metadata + control only.
 
+**A device's channels may change while it runs** (decided 2026-12-24, field report: a gauge
+plugged into a running TPG 256 A had no channel until the device was removed and added
+again). The driver looks for it once per poll cycle (`BaseDevice._before_cycle`), replaces
+its channel lists and is announced again like after a changed control. Rules: a channel id
+means the same input for good; a channel is only ever added, never taken away while the
+device runs (a loose plug must not cost a chart its source); another kind of sensor on the
+same input keeps the id and changes name, σ model and controls. A project's curated list
+hides what it does not name, so the computer that runs the device adds a channel the device
+never had before to the active project's list, if that list shows the device already
+(`MainWindow._curate_new_channels`). What a device has had is remembered per computer in
+the app's settings, so a channel somebody curated out does not come back, and a gauge
+plugged in while the app was closed is noticed too.
+
 ### 5.4 Two tiers of driver authorship
 
 1. **Declarative (YAML).** A generic interpreter driver-server loads a YAML

@@ -17,10 +17,14 @@ Production notes
     interleave, so every exchange is guarded by a per-device lock.
   - **Self-healing**: a dropped link (USB yanked) yields NaN gaps and is
     transparently reopened (throttled) when the port returns.
+  - **Gauges come and go**: the controller is asked every ``IDENT_INTERVAL_S`` what is
+    plugged in, and a gauge added while the device runs gets its channel. A channel
+    never goes away (``_before_cycle``).
 """
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from dataclasses import dataclass, field
@@ -53,6 +57,8 @@ except Exception:  # pragma: no cover
     serial = None
     HAVE_SERIAL = False
 
+log = logging.getLogger(__name__)
+
 # --- control characters ----------------------------------------------------- #
 ETX = b"\x03"
 CR = b"\x0d"
@@ -73,6 +79,11 @@ GAUGE_TYPES = {
     "ACR": "Capacitance", "APR/CMR": "Linear", "IMR": "Pirani/High-p",
     "PBR": "FullRange BA",
 }
+UNIDENTIFIED = "Unidentified"      # plugged in, its type not (yet) recognised (noIdent)
+
+# How often a connected controller is asked which gauges are plugged in.
+IDENT_INTERVAL_S = 5.0
+
 # Gauge families whose emission can actually be switched on/off (SEN).
 SWITCHABLE = ("IKR", "PKR", "PBR", "IMR")
 
@@ -227,7 +238,7 @@ def _gauges_from_idents(idents: Sequence[str]) -> list:
         if low.startswith("nosensor") or low in ("", "nosen"):
             gauges.append(GaugeInfo(i, norm, False, "—"))
         elif low.startswith("noident"):
-            gauges.append(GaugeInfo(i, norm, True, "Unidentified"))
+            gauges.append(GaugeInfo(i, norm, True, UNIDENTIFIED))
         else:
             label = GAUGE_TYPES.get(norm.upper(), norm)
             switch = any(norm.upper().startswith(s) for s in SWITCHABLE)
@@ -320,22 +331,10 @@ class TPG256ADevice(BaseDevice):
         self._probe = probe
         self._port = probe.port
         self._baud = probe.baud
-        self._gauges = probe.gauges
-        present = [g for g in probe.gauges if g.present]
-
-        sources = [
-            Source(id=f"ch{g.channel}", name=f"CH{g.channel} {g.label}",
-                   unit=probe.unit, modality=Modality.SCALAR, prefer_log=True,
-                   uncertainty=gauge_uncertainty(g.label))     # gauge-type % of reading
-            for g in present
-        ]
-        sinks = [
-            Sink(id=f"sen{g.channel}", name=f"CH{g.channel} {g.label} on",
-                 kind=SinkKind.TOGGLE,
-                 value=(len(probe.states) >= g.channel
-                        and probe.states[g.channel - 1] >= 2))
-            for g in present if g.switchable
-        ]
+        self._unit = probe.unit
+        # channel -> the gauge its source stands for (replaced, never changed in place)
+        self._gauges = {g.channel: g for g in probe.gauges if g.present}
+        sources, sinks = self._channels(self._gauges, probe.states)
         super().__init__(
             instance_id=f"tpg:{probe.port}",
             name="TPG 256 A",
@@ -350,12 +349,30 @@ class TPG256ADevice(BaseDevice):
             port_identity=not usb_serial_is_own(probe.serial),
             model="Pfeiffer MaxiGauge TPG 256 A",
         )
-        self._unit = probe.unit
         self._link: Optional[_Link] = None
         self._link_error: Optional[str] = None   # the last_error the link code set
         self._port_claim = PortClaim(probe.port)   # held while connected (arbiter)
         # _io_lock is provided by BaseDevice (re-entrant, platform-serialized)
         self._last_reopen = 0.0
+        self._next_ident = 0.0         # monotonic time of the next look at the gauges
+
+    def _channels(self, gauges: dict, states: Sequence[int]) -> tuple[list, list]:
+        """The sources and sinks for ``gauges`` (channel -> GaugeInfo), in channel
+        order: a pressure per gauge, a toggle (``states``: SEN) per switchable one."""
+        fitted = [gauges[ch] for ch in sorted(gauges)]
+        sources = [
+            Source(id=f"ch{g.channel}", name=f"CH{g.channel} {g.label}",
+                   unit=self._unit, modality=Modality.SCALAR, prefer_log=True,
+                   uncertainty=gauge_uncertainty(g.label))     # gauge-type % of reading
+            for g in fitted
+        ]
+        sinks = [
+            Sink(id=f"sen{g.channel}", name=f"CH{g.channel} {g.label} on",
+                 kind=SinkKind.TOGGLE,
+                 value=(len(states) >= g.channel and states[g.channel - 1] >= 2))
+            for g in fitted if g.switchable
+        ]
+        return sources, sinks
 
     # -- discovery -----------------------------------------------------------
     @classmethod
@@ -434,6 +451,72 @@ class TPG256ADevice(BaseDevice):
         returns NaN instead of raising, so it would leave them standing."""
         self._last_error = self._link_error = msg
 
+    def _link_works(self) -> None:
+        """An exchange succeeded: clear the error the link code set, if it still shows."""
+        if self._link_error is not None:
+            if self._last_error == self._link_error:
+                self._last_error = None
+            self._link_error = None
+
+    # -- the gauges plugged in ------------------------------------------------
+    def _before_cycle(self) -> None:
+        """Every ``IDENT_INTERVAL_S`` (and in the first cycle after a connect: the probe
+        may be old) ask the controller which gauges are plugged in (TID) and take over
+        what is new. A change counts only when a second TID says the same: the line has
+        no checksum, and a channel once made stays. An unanswered or refused TID
+        changes nothing and leaves the link alone: the next pressure read judges it."""
+        now = time.monotonic()
+        if now < self._next_ident or not self._ensure_link():
+            return
+        self._next_ident = now + IDENT_INTERVAL_S
+        try:
+            idents = self._link.read_identification()
+            self._link_works()
+            gauges = self._with_new(idents)
+            if gauges == self._gauges or self._link.read_identification() != idents:
+                return
+            states = self._link.read_states()
+        except ProtocolError:
+            return
+        except Exception as exc:                # noqa: BLE001 — the port itself failed
+            self._drop_link(str(exc))
+            return
+        self._take_over(gauges, states)
+
+    def _with_new(self, idents: Sequence[str]) -> dict:
+        """The device's gauges after a TID reply: a gauge on a free channel is added, one
+        of another type replaces the channel's. Unplugged ("noSensor") or not recognised
+        ("noIdent", also for a moment while it is plugged in) keeps the channel as it
+        was, so a loose plug costs no chart its source; its readings say why there is no
+        value. A reply without six channels changes nothing."""
+        gauges = dict(self._gauges)
+        if len(idents) != 6:
+            return gauges
+        for g in _gauges_from_idents(idents):
+            old = gauges.get(g.channel)
+            if g.present and (old is None or (g.label != UNIDENTIFIED
+                                              and g.ident.upper() != old.ident.upper())):
+                gauges[g.channel] = g
+        return gauges
+
+    def _take_over(self, gauges: dict, states: Sequence[int]) -> None:
+        """Replace the channels with those for ``gauges`` and have the app announce them
+        again. The lists are swapped whole: describe() reads them on the GUI thread.
+        Toggles of gauges that did not change keep their value."""
+        changed = {ch for ch, g in gauges.items() if g != self._gauges.get(ch)}
+        sources, sinks = self._channels(gauges, states)
+        for ch in changed:
+            self.set_uncertainty(f"ch{ch}", gauge_uncertainty(gauges[ch].label))
+        self._sink_values = {
+            s.id: s.value if int(s.id[3:]) in changed else self._sink_values[s.id]
+            for s in sinks}
+        self._gauges, self._sources, self._sinks = gauges, sources, sinks
+        if self._primary_source is None and sources:
+            self._primary_source = sources[0].id
+        log.info("%s: gauges now %s", self._instance_id,
+                 ", ".join(s.name for s in sources))
+        self._mark_sink_dirty()
+
     # -- data plane ----------------------------------------------------------
     def _read(self, source: Source):
         channel = int(source.id[2:])
@@ -445,10 +528,7 @@ class TPG256ADevice(BaseDevice):
             except Exception as exc:
                 self._drop_link(str(exc))
                 return math.nan, STATUS_FAILED
-            if self._link_error is not None:    # the link works again: clear its error
-                if self._last_error == self._link_error:
-                    self._last_error = None
-                self._link_error = None
+            self._link_works()
         if status == 0:
             return value, STATUS_OK
         # the gauge answered but has no value: say why (underrange, sensor off, …)

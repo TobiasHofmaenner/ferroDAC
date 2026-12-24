@@ -363,8 +363,8 @@ class BaseDevice(Device):
     def _mark_sink_dirty(self) -> None:
         """A driver calls this when its poll thread changes a sink value: a control
         state read back that changed outside our writes (e.g. HV toggled on the front
-        panel), or a queued write the instrument has now acknowledged (QMS 200). The app
-        then re-announces the descriptor and the config UIs (local + remote) reflect
+        panel), or a queued write the instrument has now acknowledged (QMS 200); or when
+        it changes the channels themselves (``_before_cycle``). The app then re-announces the descriptor and the config UIs (local + remote) reflect
         the real state."""
         self._sink_dirty = True
 
@@ -562,6 +562,11 @@ class BaseDevice(Device):
             cycle = time.monotonic()
             now = time.time()
             emit = self._emit
+            try:
+                with self._guard():
+                    self._before_cycle()
+            except Exception:                   # noqa: BLE001 — the channels are read anyway
+                report(log, "poll cycle hook", key=self._instance_id)
             for src in self._sources:
                 try:
                     with self._guard():         # serialized with writes/reconnect
@@ -587,6 +592,14 @@ class BaseDevice(Device):
                 chunk = min(remaining, 0.05)
                 time.sleep(chunk)
                 remaining -= chunk
+
+    def _before_cycle(self) -> None:
+        """Hook: called once per poll cycle on the poll thread, under the io guard,
+        before the channels are read, also when the device has no channel at all. For
+        a driver whose channels can change while it runs (a gauge plugged into the
+        controller, TPG 256 A): look, at an interval of its own, and on a change
+        REPLACE ``_sources`` / ``_sinks`` (never mutate the lists: describe() reads
+        them on the GUI thread) and call ``_mark_sink_dirty``. Default: nothing."""
 
     def _poll_wake(self) -> bool:
         """Hook: True when the driver has work pending that its poll cycle does (a

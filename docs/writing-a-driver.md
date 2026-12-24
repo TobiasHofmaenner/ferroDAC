@@ -61,6 +61,24 @@ render fully; `string`/`enum`/`waveform` are recognised by the wire but not yet 
 in charts. (The processor pipeline's `plugin.DTYPES` — `float`/`bool`/`trace` — is a separate,
 narrower vocabulary for source→processor→widget ports.)
 
+### Channels that change while the device runs
+
+When what the instrument offers can change (gauges plugged into a controller), look for
+it in **`_before_cycle()`**: called once per poll cycle, on the poll thread under the
+device's lock, before the channels are read, also while there is no channel at all. Ask
+at an interval of your own (the TPG 256 A: every 5 s), and make sure a garbled reply
+cannot create a channel. On a change:
+
+- build new lists and **replace** `self._sources` / `self._sinks` whole (`describe()` reads
+  them on the GUI thread), set `_sink_values` and `set_uncertainty(...)` for what is new,
+- then call `_mark_sink_dirty()`: the app announces the device again within 2 s, here and
+  through the hub.
+
+Keep a channel's `id` for good, and keep the channel when its sensor is unplugged (its
+readings then say `STATUS_NO_SENSOR`): charts, routes and recorded data go by the id. A
+channel the device never had before is shown in a project that shows the device; the app
+does that.
+
 ## Emitting tags (alarms / events) — `emit_tag`
 
 A device raises an event (a leak, a gas-detected crossing, a FIB timeout) by building a

@@ -37,6 +37,7 @@ from qtpy.QtWidgets import (
 from ..core import channelcolors
 from ..core import arrangement as arr
 from ..core import panelorder
+from ..core.device import Status
 from ..core.engine import Engine
 from ..core.errors import report
 from ..core.history import HistoryBuffer
@@ -130,6 +131,10 @@ DEFAULT_CONTROL_PORT = 8765
 # down) is left to the next reopen: the dashboard is not rebuilt under a bench that
 # has been measuring for hours.
 CATCH_UP_WINDOW_S = 120.0
+
+# app_settings key: the channels each device has had on this computer, as JSON
+# {device uuid: [source id, ...]} (MainWindow._curate_new_channels).
+_CHANNELS_SEEN = "devices/channels_seen"
 
 # How long the status bar shows which devices an open left off, in all (_keep_left_off).
 LEFT_OFF_MS = 15000
@@ -576,6 +581,9 @@ class MainWindow(QMainWindow):
         # a device the USER adds → its channels join the active project's curated lens
         # (so a curated project doesn't silently hide a device you just plugged in)
         self.manager.device_added.connect(self._curate_new_device)
+        # …and so do the channels a device gains later (a gauge plugged into its controller)
+        self._channels_seen: dict | None = None      # read on first use
+        self.manager.active_changed.connect(self._curate_new_channels)
         # a hub device THIS client asked to onboard → auto-curate it too (the remote twin
         # of device_added). Not every hub device that appears: the catalog snapshot on
         # connect lists every bench's devices, and curating them all would undo the
@@ -2822,22 +2830,64 @@ class MainWindow(QMainWindow):
         """Append device `dev_id`'s channels to the active project's lens (so a curated
         project doesn't silently hide a just-arrived device). No-op for a show-all
         project or when every channel is already listed; never re-adds a curated-out one."""
+        self._curate_keys([sp.key for sp in self.dashboard.source_ports()
+                           if sp.key.split("/", 1)[0] == dev_id
+                           and getattr(sp, "kind", "") in ("device", "remote")])
+
+    def _curate_keys(self, keys) -> None:
+        """Append the channels ``keys`` to the active project's lens (_curate_dev_id)."""
         proj = self._project_mgr.active
-        if proj is None:
-            return
-        existing = proj.source_keys()
-        if not existing:
-            return
-        keys = [sp.key for sp in self.dashboard.source_ports()
-                if sp.key.split("/", 1)[0] == dev_id
-                and getattr(sp, "kind", "") in ("device", "remote")]
+        existing = proj.source_keys() if proj is not None else set()
         to_add = [k for k in keys if k not in existing]
-        if not to_add:
+        if not existing or not to_add:
             return
         proj.set_sources(list(proj.sources()) + [{"key": k} for k in to_add])
         self._apply_source_lens()
         self._refresh_explorer()
         self._republish_active_if_hub()
+
+    def _curate_new_channels(self) -> None:
+        """A device here has a channel it never had on this computer (a gauge plugged
+        into its controller, also while the app was closed): say so, and add the channel
+        to the active project's curated list if that shows the device, or the device had
+        no channel at all until now. Otherwise the project would hide it. Which channels
+        a device has had is kept in the app's settings, so one that is curated out stays
+        out. Only connected devices count (some learn their channels as they connect),
+        and one met for the first time adds nothing. Runs on every active_changed."""
+        if getattr(self, "_project_mgr", None) is None:      # still being built
+            return
+        seen = self._channels_seen
+        if seen is None:
+            try:
+                raw = json.loads(app_settings().value(_CHANNELS_SEEN, "") or "{}")
+                seen = {str(k): {str(c) for c in v} for k, v in raw.items()}
+            except (ValueError, TypeError, AttributeError):    # unreadable: start again
+                seen = {}
+            self._channels_seen = seen
+        shown = {k.split("/", 1)[0] for k in self._curated_source_keys()}
+        add, texts, changed = [], [], False
+        for d in self.manager.active_descriptors():
+            if not d.uuid or d.status != Status.CONNECTED:
+                continue
+            had = seen.get(d.uuid)
+            new = [s for s in d.sources if had is None or s.id not in had]
+            if had is not None and not new:
+                continue
+            seen[d.uuid] = (had or set()) | {s.id for s in new}
+            changed = True
+            if had is None:
+                continue
+            if d.uuid in shown or not had:
+                add += [f"{d.uuid}/{s.id}" for s in new]
+            texts.append(f"{self.dashboard.device_title(d.uuid, d.name)}: new channel"
+                         f"{'s' if len(new) > 1 else ''} {', '.join(s.name for s in new)}")
+        if not changed:
+            return
+        app_settings().setValue(_CHANNELS_SEEN,
+                                json.dumps({k: sorted(v) for k, v in seen.items()}))
+        if texts:
+            self._curate_keys(add)
+            self.statusBar().showMessage("; ".join(texts), 10000)
 
     def _curate_sources(self) -> None:
         """Pick which channels this project shows (a lens over the catalog)."""

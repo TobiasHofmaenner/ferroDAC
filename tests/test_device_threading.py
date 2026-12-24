@@ -567,6 +567,34 @@ def _poll_cycles(dev, n):
     return got
 
 
+def test_the_cycle_hook_runs_once_per_cycle_and_a_fault_in_it_costs_no_reading(caplog):
+    """BaseDevice._before_cycle: before the channels are read, under the io guard."""
+    class _Dev(BaseDevice):
+        driver = "hooktest"
+
+        def __init__(self):
+            super().__init__("hook:1", "H", Interface(kind="sim"),
+                             sources=[Source(id="a", name="a"), Source(id="b", name="b")])
+            self.log = []
+
+        def _before_cycle(self):
+            assert self._io_lock._is_owned()
+            self.log.append("hook")
+            if self.log.count("hook") == 2:
+                self._sources = [*self._sources, Source(id="c", name="c")]
+                raise ValueError("odd reply")
+
+        def _read(self, src):
+            self.log.append(src.id)
+            return 1.0, 0
+    dev = _Dev()
+    with caplog.at_level(logging.WARNING, logger="ferrodac.core.base"):
+        got = _poll_cycles(dev, 5)
+    assert dev.log == ["hook", "a", "b", "hook", "a", "b", "c"]   # new channel at once
+    assert len(got) == 5 and dev._last_error is None
+    assert [r.getMessage() for r in caplog.records if "odd reply" in r.getMessage()]
+
+
 def test_poll_read_error_clears_on_recovery_and_never_replaces_another_error():
     dev = _FailingReadDev()
     calls = []
