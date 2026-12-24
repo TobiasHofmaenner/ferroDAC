@@ -1,0 +1,222 @@
+"""Ids that every bench counts for itself, and what refers to them.
+
+Up to 1.4.6 a new panel is called ``chart-3`` because it is the third on this bench.
+Two benches that each add one both make a ``chart-3``, and a merge that goes by the id
+alone would mix two charts into one. So a Keyed list whose ids are counted says so
+(``ids=Counted(...)``), and ``renames`` looks at every id that both sides added:
+
+* the same item (``_one``): it merges field by field;
+* two items: both stay. The older side's keeps the id. The other gets a new one, made
+  from its own content, so that every bench makes the same, and everything on its side
+  that refers to it follows (``follow``: the nodes of the schema say where ids stand).
+
+The engine calls this once, before it merges, on the two whole documents.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from .text import loose
+from .types import (
+    ByKind,
+    Keyed,
+    Map,
+    Node,
+    Record,
+    Set,
+    edited,
+    essence,
+    pick,
+    rows,
+)
+
+#: {space: {id: its new id}}
+Names = Mapping[str, Mapping[str, str]]
+
+_UNIQUE = re.compile(r".*u[0-9a-f]{10}", re.DOTALL)
+
+
+def unique_id(prefix: str, seed: str) -> str:
+    """An id no other bench makes by accident: ``chart-`` -> ``chart-u4be1c0d2f9``. For
+    a new item the seed is random; a merge seeds it with the item's content. The tail
+    is not a number, so the counters of the versions up to 1.4.6 step over it."""
+    return f"{prefix}u{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:10]}"
+
+
+def is_unique(item_id: str) -> bool:
+    """Whether an id is of the form ``unique_id`` makes."""
+    return _UNIQUE.fullmatch(item_id) is not None
+
+
+@dataclass(frozen=True, eq=False)
+class Counted:
+    """For ``Keyed(ids=...)``: the ids of this list are counted per bench.
+
+    ``space`` names them, for ``ref``. ``links(document)`` gives, per id, what is
+    connected to that item (the channels routed into a panel). ``kind`` and ``title``
+    read those two from an item; None when it has none. All three get content as found
+    in a file, so they must cope with any."""
+    space: str
+    links: Callable[[dict], Mapping[str, Iterable[str]]] = lambda doc: {}
+    kind: Callable[[dict], Any] = lambda item: item.get("kind")
+    title: Callable[[dict], Any] = lambda item: item.get("title")
+
+
+def ref(space: str, *forms: str) -> Callable[[str, Names], str]:
+    """For ``follow=(...)``: the text holds an id of ``space`` in one of these forms.
+    ``{}`` is the id, a final ``*`` is anything: ``ref("panel", "{}", "{}#*")``. With
+    no form the text is the id itself."""
+    patterns = [re.compile(re.escape(f).replace(r"\{\}", "(.+?)").replace(r"\*", "(?:.*)"),
+                           re.DOTALL) for f in forms or ("{}",)]
+
+    def renamed(text: str, names: Names) -> str:
+        known = names.get(space, {})
+        for pattern in patterns if known else ():
+            m = pattern.fullmatch(text)
+            if m and m[1] in known:
+                return text[:m.start(1)] + known[m[1]] + text[m.end(1):]
+        return text
+    return renamed
+
+
+def counted_lists(node: Node, path: tuple = ()) -> Iterable[tuple[tuple, Keyed]]:
+    """Every list with counted ids, and the keys that lead to it."""
+    if isinstance(node, Record):
+        for key, child in node.fields.items():
+            yield from counted_lists(child, (*path, key))
+    elif isinstance(node, Keyed) and node.ids is not None:
+        yield path, node
+
+
+def renames(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Names, Names]:
+    """The new ids of the older side's items and of the newer side's."""
+    out: tuple[dict, dict] = {}, {}
+    for path, node in counted_lists(schema):
+        b, o, n = (_first_rows(node, _at(doc, path)) for doc in (base, older, newer))
+        twice = [i for i in o if i in n and i not in b and not is_unique(i)]
+        if not twice:
+            continue
+        links = [{k: frozenset(v) for k, v in node.ids.links(doc).items()}
+                 for doc in (older, newer)]
+        for i in twice:
+            into = [side.get(i, frozenset()) for side in links]
+            if _one(node, o[i], n[i], *into):
+                continue
+            new_o, new_n = (_id_from_content(node, i, item, to)
+                            for item, to in zip((o[i], n[i]), into, strict=True))
+            # A side may hold the outcome of this very question already (a merge of a
+            # merge, a hub record of what git brought before): then that one stands.
+            side, new = (0, new_o) if new_o in n and new_n not in o else (1, new_n)
+            out[side].setdefault(node.ids.space, {})[i] = new
+    return out
+
+
+def _at(doc: Any, path: tuple) -> Any:
+    for key in path:
+        doc = doc.get(key) if isinstance(doc, dict) else None
+    return doc
+
+
+def _first_rows(node: Keyed, items: Any) -> dict:
+    """{id: item}, the first of each id."""
+    if not isinstance(items, list):
+        return {}
+    return {k[0]: item for k, item in rows(node, items).items() if k[0] and k[1] == 0}
+
+
+def _one(node: Keyed, a: dict, b: dict, into_a: frozenset, into_b: frozenset) -> bool:
+    """Whether two items with the same id, added on two sides, are one and the same:
+    equal, links included; or of one kind and either linked to something in common, or
+    with the same title and at least one of them linked to nothing yet."""
+    if into_a == into_b and not edited(node.item, a, b):
+        return True
+    if loose(node.ids.kind(a)) != loose(node.ids.kind(b)):
+        return False
+    return bool(into_a & into_b) or (
+        loose(node.ids.title(a)) == loose(node.ids.title(b)) and not (into_a and into_b))
+
+
+def _id_from_content(node: Keyed, item_id: str, item: dict, into: frozenset) -> str:
+    seed = loose([item_id, essence(node.item, item), sorted(into)])
+    return unique_id(item_id.rstrip("0123456789"), seed)
+
+
+def follow(node: Node, value: Any, names: Names) -> Any:
+    """The value with every reference to a renamed id, and the ids themselves,
+    renamed: a copy where something changes, the value itself where nothing does."""
+    node = pick(node, value)
+    if isinstance(node, Record):
+        return _each(value, lambda k, v: (k, follow(node.node_of(k), v, names)))
+    if isinstance(node, Map):
+        return _each(value, lambda k, v: (renamed(node, k, names),
+                                          follow(node.item, v, names)))
+    if isinstance(node, Keyed):
+        return [follow_item(node, item, names) for item in value]
+    if isinstance(node, Set):
+        return [renamed(node, v, names) if isinstance(v, str) else v for v in value]
+    if isinstance(node, ByKind) or not node.follow:
+        return value
+    return _strings(value, lambda s: renamed(node, s, names))
+
+
+def follow_item(node: Keyed, item: Any, names: Names) -> Any:
+    """One item of a Keyed list, its own id included."""
+    old = item.get(node.key) if isinstance(item, dict) else None
+    new = new_id(node, old, names) if isinstance(old, str) else old
+    item = follow(node.item, item, names)
+    return item if new == old else {k: new if k == node.key else v
+                                    for k, v in item.items()}
+
+
+def new_id(node: Keyed, item_id: str, names: Names) -> str:
+    """The id of an item of this list after the renames."""
+    return item_id if node.ids is None else \
+        names.get(node.ids.space, {}).get(item_id, item_id)
+
+
+def renamed(node: Node, text: str, names: Names) -> str:
+    """A text that may name an id, after every ``follow`` of its node."""
+    for f in node.follow:
+        text = f(text, names)
+    return text
+
+
+def _each(value: dict, change: Callable) -> dict:
+    """``value`` with every (key, value) changed. A new key never replaces one that is
+    there already: then the entry keeps its old key, rather than be lost."""
+    out: dict = {}
+    for k, v in value.items():
+        new, v = change(k, v)
+        out[new if new == k or (new not in value and new not in out) else k] = v
+    return out
+
+
+def _strings(value: Any, change: Callable[[str], str]) -> Any:
+    """A copy of ``value`` with every string in it changed, object keys included.
+    Without recursion, as this is what lies below the schema (text.py)."""
+    if isinstance(value, str):
+        return change(value)
+    if not isinstance(value, (dict, list)):
+        return value
+    top: Any = type(value)()
+    todo: list[Any] = [(value, top)]
+    while todo:
+        old, new = todo.pop()
+        for k, v in (old.items() if isinstance(old, dict) else enumerate(old)):
+            if isinstance(v, (dict, list)):
+                copy: Any = type(v)()
+                todo.append((v, copy))
+                v = copy
+            elif isinstance(v, str):
+                v = change(v)
+            if isinstance(new, list):
+                new.append(v)
+            elif isinstance(k, str):
+                k2 = change(k)
+                new[k2 if k2 not in old and k2 not in new else k] = v
+    return top

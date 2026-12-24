@@ -1,0 +1,171 @@
+"""The merge of a file's bytes, and which file is what.
+
+``classify`` looks a path up in the table (table.py); ``merge_file`` parses the three
+versions of a typed file, merges them and writes them back as the app writes that file.
+What is not a typed file (a document, a picture) the caller merges its own way.
+"""
+
+from __future__ import annotations
+
+import functools
+import re
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from posixpath import basename, splitext
+from typing import Any
+
+from . import conflicts, text
+from .merge3 import Side, merge3, open_conflicts
+from .types import WHOLE, Keyed, Map, Node, Record, pick
+
+#: the kinds of files: how a change on both sides is handled
+TYPED = "typed"                 # JSON with a schema: merged here
+DOCUMENT = "document"           # text people write
+CODE = "code"                   # never merged by itself
+REGENERABLE = "regenerable"     # made by the app from something else: the newer one
+MANAGED = "managed"             # text the app keeps a block of (.gitignore)
+BYTES = "bytes"                 # anything else
+
+
+@dataclass(frozen=True, eq=False)
+class Kind:
+    """A row of the table. For a typed file also its ``schema`` and how the app writes
+    it: ``indent``, ``sort_keys`` (every object sorted: the schema's order is not used)
+    and ``final_newline``. ``label``: what a person calls such a file ("Layout")."""
+    name: str
+    schema: "Node | None" = None
+    label: str = ""
+    indent: int = 2
+    sort_keys: bool = False
+    final_newline: bool = False
+
+
+Table = Iterable[tuple[str, Kind]]
+
+
+def classify(relpath: str, table: "Table | None" = None) -> Kind:
+    """What the file at ``relpath`` ("/" between folders, on every system) is: the
+    first row whose pattern matches. In a pattern ``*`` stays within one folder and
+    ``**`` does not. A path without a row is BYTES."""
+    if table is None:
+        from .table import TABLE
+        table = TABLE
+    return next((kind for glob, kind in table if matches(glob, relpath)), _OTHER)
+
+
+_OTHER = Kind(BYTES)
+
+
+def matches(glob: str, relpath: str) -> bool:
+    return _pattern(glob).fullmatch(relpath) is not None
+
+
+@functools.lru_cache(maxsize=256)
+def _pattern(glob: str) -> "re.Pattern[str]":
+    parts = re.split(r"(\*\*/|\*\*|\*)", glob)
+    wild = {"**/": "(?:.*/)?", "**": ".*", "*": "[^/]*"}
+    return re.compile("".join(wild.get(p) or re.escape(p) for p in parts), re.DOTALL)
+
+
+@dataclass(frozen=True)
+class Aside:
+    """A version that could not be read: its bytes, for the caller to keep."""
+    side: Side
+    data: bytes
+    why: str
+
+
+@dataclass(frozen=True)
+class FileMerge:
+    """``merged`` False: not a typed file, or neither side of it can be read; then the
+    caller decides, and nothing else here means anything. ``data`` None: the file is
+    deleted."""
+    kind: Kind
+    merged: bool
+    data: "bytes | None" = None
+    conflicts: list = field(default_factory=list)
+    aside: "tuple[Aside, ...]" = ()
+
+
+@dataclass(frozen=True)
+class _Version:
+    """One of the three versions: ``doc`` None when it is absent or cannot be read,
+    and then ``why`` says why."""
+    data: "bytes | None"
+    doc: "dict | None"
+    why: str
+
+    @classmethod
+    def of(cls, data: "bytes | None") -> "_Version":
+        return cls(data, *((None, "") if data is None else text.read(data)))
+
+    def says(self, other: "_Version") -> bool:
+        """The same content, however it is laid out."""
+        return self.doc is not None and other.doc is not None \
+            and text.same(self.doc, other.doc)
+
+
+def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
+               theirs: "bytes | None", sides: "tuple[Side, Side]",
+               table: "Table | None" = None) -> FileMerge:
+    """Merge one file; None is a version that is not there. A file only one side
+    changed comes back as that side wrote it, to the byte. A side that cannot be read
+    loses against one that can (or that deleted the file), and its bytes are handed
+    back in ``aside``."""
+    kind = classify(relpath, table)
+    if kind.name != TYPED or kind.schema is None:
+        return FileMerge(kind, False)
+    b, o, t = map(_Version.of, (base, ours, theirs))
+    if ours == theirs:
+        return _as_written(kind, o)
+    for mine, other in ((o, t), (t, o)):
+        # One side changed the file. A side that broke it does not count as that, as
+        # long as the version it broke can be read.
+        if other.data == base and (not mine.why or other.why or base is None):
+            return _as_written(kind, mine)
+    broken = [Aside(side, v.data or b"", v.why)
+              for v, side in zip((o, t), sides, strict=True) if v.why]
+    if len(broken) == 2:
+        return FileMerge(kind, False)
+    if broken:
+        return replace(_as_written(kind, t if o.why else o), aside=tuple(broken))
+    if o.says(b) != t.says(b):          # one side only laid the file out differently
+        return _as_written(kind, t if o.says(b) else o)
+    got = merge3(kind.schema, b.doc or {} if base is not None else None, o.doc, t.doc,
+                 sides, title=f'{kind.label or "File"} "{_stem(relpath)}"')
+    if got.value is None:
+        return FileMerge(kind, True)
+    windows = all(text.crlf(v.data) for v in (o, t) if v.data is not None)
+    return FileMerge(kind, True, dump(kind, got.value, crlf=windows), got.conflicts)
+
+
+def _as_written(kind: Kind, v: _Version) -> FileMerge:
+    found = open_conflicts(kind.schema or WHOLE, v.doc) if conflicts.entries(v.doc) else []
+    return FileMerge(kind, True, v.data, found)
+
+
+def _stem(relpath: str) -> str:
+    return splitext(basename(relpath))[0]
+
+
+# --- the bytes -------------------------------------------------------------------------
+
+def dump(kind: Kind, value: dict, *, crlf: bool = False) -> bytes:
+    """The document as the app writes such a file."""
+    tidy = text.Ordered(value) if kind.sort_keys else _tidy(kind.schema or WHOLE, value)
+    out = text.dumps(tidy, indent=kind.indent) + ("\n" if kind.final_newline else "")
+    return (out.replace("\n", "\r\n") if crlf else out).encode("ascii")
+
+
+def _tidy(node: Node, value: Any) -> Any:
+    """``value`` with the keys of every object in the order they are written in."""
+    node = pick(node, value)
+    if isinstance(node, Record):
+        return {k: text.Ordered(v, conflicts.ORDER) if k == conflicts.KEY
+                else _tidy(node.node_of(k), v) for k, v in node.arranged(value).items()}
+    if isinstance(node, Map):
+        keys = value if node.ordered else sorted(value)
+        return {k: _tidy(node.item, value[k]) for k in keys}
+    if isinstance(node, Keyed):
+        return [_tidy(node.item, v) for v in value]
+    return text.Ordered(value, getattr(node, "order", ()))

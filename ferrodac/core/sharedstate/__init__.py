@@ -1,0 +1,39 @@
+"""The merge of a project's shared files, when two benches changed the same one.
+
+Pure functions: no git, no disk, no clock, no Qt. The same input gives the same bytes on
+every bench, which is what lets every bench merge for itself without asking the others.
+
+    classify(relpath)                              which kind of file it is
+    merge_file(relpath, base, ours, theirs, sides) three versions of its bytes -> one
+    merge3(schema, base, ours, theirs, sides)      the same on parsed documents
+    open_conflicts(schema, document)               what is still to be decided in it
+    check(tree, rules)                             rules that span several files
+
+Where to read on: types.py (what a schema says), table.py (which file has which),
+conflicts.py (what a mark looks like), ids.py (the same id made on two benches),
+tree.py (rules across files), merge3.py (the merge itself). DESIGN §8.6.
+"""
+
+from .conflicts import KEY as CONFLICTS
+from .files import (
+    BYTES,
+    CODE,
+    DOCUMENT,
+    MANAGED,
+    REGENERABLE,
+    TYPED,
+    Aside,
+    FileMerge,
+    Kind,
+    classify,
+    dump,
+    merge_file,
+)
+from .merge3 import Merged, Side, merge3, open_conflicts
+from .tree import Place, Rule, check
+
+__all__ = [
+    "BYTES", "CODE", "CONFLICTS", "DOCUMENT", "MANAGED", "REGENERABLE", "TYPED",
+    "Aside", "FileMerge", "Kind", "Merged", "Place", "Rule", "Side",
+    "check", "classify", "dump", "merge3", "merge_file", "open_conflicts",
+]
