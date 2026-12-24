@@ -786,8 +786,9 @@ def test_1_4_6_opens_a_clone_again_that_this_version_backed_up(world, fleet_cach
     """One machine: 1.4.6, this checkout, 1.4.6 again, this checkout again. Each release
     backs the clone up once, under its own name, and leaves the other's entry, tag and
     bundle alone: 1.4.6 finds its own as it wrote it. Then the way back that DESIGN §8.2
-    ("How to go back") describes, step by step: the project as it was before this
-    version's first sync, opened by 1.4.6 and published again."""
+    ("How to go back") describes, step by step, on a machine that was off when a
+    colleague published last: the project as it was before this version's first sync,
+    opened by 1.4.6 and published again, to the colleague too."""
     _need(fleet_cache, "1.4.6")
     world.seed({"Main": SEED})
     a, _ = _start(world, "A", "1.4.6")
@@ -839,14 +840,26 @@ def test_1_4_6_opens_a_clone_again_that_this_version_backed_up(world, fleet_cach
     _sync(a)
     assert (marks(), kept()) == (new, both)
     a.quit()
+    b, _ = _start(world, "B", fleet.CURRENT)
+    _sync(b)
+    b.rename(panel="chart-3", title="Flow (1.5.0, Ben)")
+    b.autosave()
+    _sync(b)
 
     def old_again(got):
         titles = fleet.titles({"session": got})
         return (titles["chart-2"], titles["chart-3"]) == ("Temperature", "Flow (1.4.6)")
 
+    b.quit()                                            # steps 1 to 3: this machine takes
+    a, st = _start(world, "A", fleet.CURRENT)           # in what it missed. Without that
+    _sync(a)                                            # the hub's record would come at
+    assert fleet.titles(st)["chart-3"] == "Flow (1.5.0, Ben)"     # 1.4.6's start, over
+    a.quit()                                            # the restored layouts
+    git("add", "-A")                                    # step 5 (nothing is pending)
     git("restore", f"--source={entry['tag']}", "--staged", "--worktree", ":/")
-    shutil.copytree(entry["copies"], repo, dirs_exist_ok=True)
-    a, st = _start(world, "A", "1.4.6")
+    shutil.copytree(entry["copies"], repo, dirs_exist_ok=True)              # step 6
+    os.remove(os.path.join(repo, ".git", "ferrodac", "backup.json"))
+    a, st = _start(world, "A", "1.4.6")                 # step 7
     assert old_again(st["session"])
     _sync(a)                                            # the files, for everybody
     assert old_again(_file(a, "Main")) and old_again(world.remote_layout("Main"))
@@ -863,3 +876,18 @@ def test_1_4_6_opens_a_clone_again_that_this_version_backed_up(world, fleet_cach
     for got in (_file(a, "Main"), world.record_layout("Main"), world.remote_layout("Main")):
         assert old_again(got)
         assert fleet.titles({"session": got})["chart-1"] == "Pressure, back on 1.4.6"
+    b, st = _start(world, "B", "1.4.6")                 # step 8
+    _sync(b)
+    for got in (st["session"], _file(b, "Main"), world.record_layout("Main"),
+                world.remote_layout("Main")):
+        assert old_again(got)
+    b.quit()
+    a, _ = _restart(world, a, fleet.CURRENT)            # and 1.5 installed once more: a new
+    _sync(a)                                            # backup, with 1.4.6's work in it
+    again = marks()["pre-1.5.0"]
+    assert again["tag"] != entry["tag"] and os.path.isfile(entry["bundle"])
+    main = json.loads(subprocess.run(
+        ["git", "-C", repo, "show", f"{again['tag']}:layouts/Main.json"], check=True,
+        capture_output=True, encoding="utf-8").stdout)
+    assert old_again(main)
+    assert fleet.titles({"session": main})["chart-1"] == "Pressure, back on 1.4.6"

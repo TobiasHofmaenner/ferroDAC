@@ -1465,20 +1465,31 @@ above, and this is what is new:
   `ProjectRepo.back_up` takes it, on a worker. If it fails, nothing may be merged.
 - *It counts only when it is there.* The bundle and the copies are flushed to the disk
   before the watermark is written, since a PC that crashes in between would keep a
-  watermark for an empty file. And when git cannot say what is not committed yet (a slow
-  network drive), no backup is taken: it would lack that work and count for ever.
+  watermark for an empty file, and so is `backup.json` before it takes the place of the old
+  one. And when git cannot say what is not committed yet (a slow network drive), no backup
+  is taken: it would lack that work and count for ever.
+- *A damaged history stops the sync.* A crash can leave an empty object in `.git`. 1.4.6
+  goes on for as long as no commit needs that object, but the bundle needs all of them, so
+  the backup fails at every try. There is no way around it: the message says that somebody
+  who knows git has to repair the folder, and the dry run below finds it beforehand.
 
 **How to go back.** Mostly it is enough to put the program back: close ferroDAC and start
 1.4.6 (not older than 1.4.1). It opens the projects as they are now. The backup is for the
 case that a project itself has to be again what it was before 1.5.0 first synced it. That
 takes back what everybody did in it since, on every PC; it stays in the project's history.
-1. Close ferroDAC on every PC that uses the project, and put 1.4.6 back on all of them.
-2. Choose one PC: each has a backup of its own, of the project as it was there. On that
-   one, open the data folder (`Documents/ferroDAC`) and in it `pre-1.5.0`. The project has a
-   file `<name>-<id>-<date and time>.bundle` there, and a folder of the same name. The
-   project's own folder is `hub_cache/<id>` in the data folder, or where you put it
-   yourself.
-3. Open a terminal in the project's own folder. (If Windows does not know `git`: it is in
+1. Choose one PC that uses the project: each has a backup of its own, of the project as it
+   was there. Close ferroDAC on all the others. (They should be connected to the hub
+   before: what was changed there without it comes back when they start again.)
+2. On the chosen PC leave ferroDAC running, connected to the hub and with the project open,
+   until Project ▸ History… gives a time for the last sync that is after you closed the
+   others. This PC has everything now. If it had missed something, the hub would send it as
+   soon as 1.4.6 starts, and it would replace the layouts you have just brought back.
+3. Close ferroDAC there too, and put 1.4.6 back on all PCs.
+4. On the chosen PC open the data folder (`Documents/ferroDAC`) and in it `pre-1.5.0`. The
+   project has a file `<name>-<id>-<date and time>.bundle` there, and a folder of the same
+   name. The project's own folder is `hub_cache/<id>` in the data folder, or where you put
+   it yourself.
+5. Open a terminal in the project's own folder. (If Windows does not know `git`: it is in
    the folder of ferroDAC, `_internal\mingit\cmd\git.exe`.) The first line shows the
    name of the backup, which goes into the last one:
 
@@ -1487,30 +1498,44 @@ takes back what everybody did in it since, on every PC; it stays in the project'
        git commit -m "Before going back"
        git restore --source=ferrodac-pre-1.5.0-<date and time> --staged --worktree :/
 
-4. Copy what is in the folder of step 2 into the project's own folder, over what is there.
-5. Start ferroDAC there, open the project and change something at once, for example the
+   If it shows several names, take the first one after the installation that you want to
+   undo. The time in it is UTC, and the file and the folder of step 4 have the same.
+6. Copy what is in the folder of step 4 into the project's own folder, over what is there.
+   Then delete the file `.git/ferrodac/backup.json` in the project's own folder: with it
+   gone, 1.5 makes a new backup when you install it again. (So does 1.4.6 now.)
+7. Start ferroDAC there, open the project and change something at once, for example the
    title of a chart. The files reach the others by themselves. But the hub keeps the
    layouts a second time, in the project's record, and that follows only with the next
    change: until then a PC that opens the project for the first time gets the newer ones,
    and brings them back for everybody.
-6. Now the others can start ferroDAC again.
+8. Now the others can start ferroDAC again.
+
+If only the program went back, 1.5 makes no new backup when it is installed again: the old
+one stays the state from before 1.5.0, and what was done on 1.4.6 in between is only in the
+project's history. ferroDAC does not make one by itself then, because a PC on which both
+versions are used in turn would make one at every change. If you want one, delete
+`.git/ferrodac/backup.json` in the project's own folder before you install 1.5 again.
 
 If the project's own folder is lost, or only one file of it is wanted,
 `git clone <file>.bundle <new folder>` makes the project as it was in a new folder,
-without its video clips. (Tested: `test_going_back_gives_the_project_as_it_was`, and with
-a real 1.4.6 `test_1_4_6_opens_a_clone_again_that_this_version_backed_up`.)
+without its video clips. That does not work with the backup of a folder that somebody made
+with `git clone --depth`; the status line and the report below say so. (Tested:
+`test_going_back_gives_the_project_as_it_was`, and with a real 1.4.6 and a colleague who
+published last `test_1_4_6_opens_a_clone_again_that_this_version_backed_up`.)
 
 **Looking beforehand: `ferroDAC --migrate --dry-run [--out FILE]` (built 2026-12-24).**
 Writes down for a person what 1.5.0 will find and do in this data folder: per project what
 kind it is, its backup, what is not committed, a merge that was never finished, the shared
-files that cannot be read and what is still to be decided in the others; at the end what
-somebody has to do something about. The Windows build has no console, so the report is a
-text file, without `--out` a new one in the data folder. Exit code 0, 1 when something
-needs attention, 2 for a wrong command line. There is no command that migrates, because
-the first sync does all of it; `--migrate` alone says so.
+files that cannot be read and what is still to be decided in the others, and whether git
+can read the whole history (it makes the bundle and throws it away, which takes as long as
+the backup itself); at the end what somebody has to do something about. The Windows build
+has no console, so the report is a text file, without `--out` a new one in the data folder.
+Exit code 0, 1 when something needs attention, 2 for a wrong command line. There is no
+command that migrates, because the first sync does all of it; `--migrate` alone says so.
 - *It writes nothing but the report*, or nobody could run it on a real project before
   deciding. `ProjectManager` and `Project` repair and rewrite files as they load, so
-  `ferrodac/migrate.py` reads the files itself, by the same rules. Even `git status` writes
+  `ferrodac/migrate.py` reads the files itself, by the same rules (a test compares the
+  folders it looks at with those `ProjectManager` opens). Even `git status` writes
   (it refreshes the index) and starts what the user's git settings name (a file monitor,
   hooks, filters): `_Looker` switches that off. A test compares every byte, time and mode
   of a data folder before and after, with git settings that start a program at each of
