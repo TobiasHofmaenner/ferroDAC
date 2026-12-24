@@ -15,6 +15,7 @@ from posixpath import basename, splitext
 from typing import Any
 
 from . import conflicts, text
+from .ids import Names
 from .merge3 import Side, merge3, open_conflicts
 from .text import same
 from .types import WHOLE, Keyed, Map, Node, Record, pick, same_document
@@ -85,12 +86,13 @@ class Aside:
 class FileMerge:
     """``merged`` False: not a typed file, or neither side of it can be read; then the
     caller decides, and nothing else here means anything. ``data`` None: the file is
-    deleted."""
+    deleted. ``renamed``: as in ``Merged`` (merge3.py)."""
     kind: Kind
     merged: bool
     data: "bytes | None" = None
     conflicts: list = field(default_factory=list)
     aside: "tuple[Aside, ...]" = ()
+    renamed: "tuple[Names, Names, Names]" = ({}, {}, {})
 
 
 @dataclass(frozen=True)
@@ -137,9 +139,10 @@ def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
     got = merge3(kind.schema, docs[0], docs[1], docs[2], sides,
                  title=(kind.label or 'File "{}"').replace("{}", _stem(relpath)))
     if got.value is None or kind.empty is not None and same(got.value, kind.empty):
-        return FileMerge(kind, True)
+        return FileMerge(kind, True, renamed=got.renamed)
     windows = all(text.crlf(v.data) for v in (o, t) if v.data is not None)
-    return FileMerge(kind, True, dump(kind, got.value, crlf=windows), got.conflicts)
+    return FileMerge(kind, True, dump(kind, got.value, crlf=windows), got.conflicts,
+                     renamed=got.renamed)
 
 
 def _as_written(kind: Kind, v: _Version) -> FileMerge:

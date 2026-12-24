@@ -123,9 +123,9 @@ def _routes(doc: Any) -> Iterator[tuple[str, str]]:
 
 def _panel_links(doc: Any) -> dict:
     """What is routed into a panel or, for a control, what it drives; the panels in a
-    group box; the document a panel shows; the readings taken from a camera view, and
-    the settings of the gas analysis behind a composition: whoever changed one of these
-    was working with that panel, so a deletion must not take it away unasked."""
+    group box; the document a panel shows, and the settings of the gas analysis behind a
+    composition: whoever changed one of these was working with that panel, so a deletion
+    must not take it away unasked."""
     out: dict[str, set] = {}
 
     def add(panel: Any, what: str) -> None:
@@ -133,7 +133,7 @@ def _panel_links(doc: Any) -> dict:
             out.setdefault(panel, set()).add(what)
     analyses: dict[str, list] = {}
     for p in _list(doc, "processors"):
-        if p.get("kind") == "gas" and loose(p.get("state")) != _NEW_GAS_ANALYSIS:
+        if p.get("kind") == "gas" and loose(p.get("state")) != loose(_NEW_GAS_ANALYSIS):
             analyses.setdefault(loose(p.get("input")), []).append(loose(p.get("state")))
     for source, sink in _routes(doc):
         add(sink, source)
@@ -148,15 +148,7 @@ def _panel_links(doc: Any) -> dict:
         state = p.get("state")
         if p.get("kind") == "doc" and isinstance(state, dict):
             add(p["id"], f"shows {loose(state.get('path'))}")
-    for r in _list(doc, "detectors"):
-        add(r.get("sink"), f"read by {r['id']}: {loose(_what_it_says(READER, r))}")
     return out
-
-
-def _what_it_says(node: Node, item: dict) -> Any:
-    """An item without its id and the item it is on, and without what is filled in."""
-    said = essence(node, {k: v for k, v in item.items() if k not in ("id", "sink")})
-    return None if said is MISSING else said
 
 
 def _which_reader(r: dict) -> list:
@@ -164,8 +156,10 @@ def _which_reader(r: dict) -> list:
     (ids.py passes such an id with a NUL in it) that says too little: the two views may
     be two. Then it has to be the same reading in everything."""
     sink = r.get("sink")
-    new = isinstance(sink, str) and "\0" in sink
-    return [sink, r.get("roi"), _what_it_says(READER, r) if new else None]
+    if not (isinstance(sink, str) and "\0" in sink):
+        return [sink, r.get("roi")]
+    said = essence(READER, {k: v for k, v in r.items() if k not in ("id", "sink")})
+    return [sink, r.get("roi"), None if said is MISSING else said]
 
 
 def _reader_links(doc: Any) -> dict:
@@ -374,7 +368,10 @@ READER = Record({
     "limits": ("vmin", "vmax")})
 
 READERS = Keyed("id", READER, label="Text detection", name=_reader_name, ids=Counted(
-    "reader", _reader_links, kind=_which_reader, title=lambda r: r.get("name")))
+    "reader", _reader_links, kind=_which_reader, title=lambda r: r.get("name"), tells=True,
+    # Kept without it, a reading would never read again. And the versions up to 1.4.6
+    # leave one without a panel on the screen, and write it into the next layout.
+    on=("panel", "sink")))
 
 
 def _processor(state: Node) -> Record:
@@ -392,9 +389,9 @@ def _processor(state: Node) -> Record:
 
 _GAS = ("gases", "sparsity", "mc", "peak_fwhm")
 #: what a composition panel creates by itself when it first sees a spectrum
-_NEW_GAS_ANALYSIS = loose({
+_NEW_GAS_ANALYSIS = {
     "gases": ["H2", "H2O", "N2", "O2", "Ar", "CO", "CO2", "CH4", "He", "Ne"],
-    "sparsity": 0.0, "mc": 64, "peak_fwhm": 0.7})
+    "sparsity": 0.0, "mc": 64, "peak_fwhm": 0.7}
 
 PROCESSORS = Keyed("id", ByKind("kind", {
     "cursor": _processor(Record({
@@ -402,9 +399,9 @@ PROCESSORS = Keyed("id", ByKind("kind", {
         "width": Value(default=1.0), REST: Value(),
     }, together={"mass, width and mode": ("mz", "mode", "width")})),
     # one model: half of one person's settings with half of another's fits nothing
-    "gas": _processor(Value("settings", order=_GAS)),
+    "gas": _processor(Value("settings", order=_GAS, default=_NEW_GAS_ANALYSIS)),
 }, other=_processor(Value("settings"))), label="Processor", name=_processor_name, ids=Counted(
-    "processor", _processor_links, kind=_which_processor, title=lambda p: None))
+    "processor", _processor_links, kind=_which_processor, title=lambda p: None, tells=True))
 
 
 # --- the file --------------------------------------------------------------------------

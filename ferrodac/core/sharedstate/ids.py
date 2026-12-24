@@ -10,12 +10,18 @@ alone would mix two charts into one. So a Keyed list whose ids are counted says 
   from its own content, so that every bench makes the same, and everything on its side
   that refers to it follows (``follow``: the nodes of the schema say where ids stand).
 
+Whoever made that other one goes on calling it ``chart-3``, until the bench has the
+merge. So the next merge first looks whether a side has an item of the base under a new
+id, and calls it that everywhere (``_renumbered``). Else what they did to their own chart
+since would go to the one that has the id now.
+
 An item is more than its entry in the list: the channels routed into a chart stand
 elsewhere in the file. So where one side deleted an item and the other edited it or its
 links, the item stays, and with it what the deleting side took away because it referred
 to it (``kept_items``, ``mentions``): a chart that is kept keeps its curves.
 
-The engine calls both once, before it merges, on the whole documents.
+The engine calls both once, before it merges, on the whole documents. Other files that
+name such ids are followed in tree.py.
 """
 
 from __future__ import annotations
@@ -24,11 +30,13 @@ import hashlib
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Any
 
 from . import conflicts
 from .text import loose
 from .types import (
+    MISSING,
     ByKind,
     Keyed,
     Map,
@@ -36,6 +44,7 @@ from .types import (
     Record,
     Set,
     edited,
+    equal,
     essence,
     pick,
     rows,
@@ -65,15 +74,23 @@ class Counted:
 
     ``space`` names them, for ``ref``. ``links(document)`` gives, per id, what is
     connected to that item (the channels routed into a panel): something new there is
-    an edit of the item. (So where an item must stay because something that needs it was
-    edited, that something, content included, is a link: a camera panel and the readers
-    on it. Without it the kept reader would point to a panel that is gone.) ``kind`` and ``title`` read those two from an item; None when it
-    has none, and two without a title are not alike for that. All three get content as
-    found in a file, so they must cope with any."""
+    an edit of the item. Ids stand in them as they are in the document. ``kind`` and
+    ``title`` read those two from an item; None when it has none, and two without a
+    title are not alike for that. All three get content as found in a file, so they must
+    cope with any.
+
+    ``tells``: ``kind`` says which one an item is, not only what sort of thing: a trend
+    cursor by its mass. Then a link to one that is new itself still tells two items
+    apart: a chart of N2 is not one of CO2.
+
+    ``on``: the ``(space, key)`` of the item this one cannot be without: a reading, and
+    its camera view. Where the reading stays or is new, the view is not deleted unasked."""
     space: str
     links: Callable[[dict], Mapping[str, Iterable[str]]] = lambda doc: {}
     kind: Callable[[dict], Any] = lambda item: item.get("kind")
     title: Callable[[dict], Any] = lambda item: item.get("title")
+    tells: bool = False
+    on: "tuple[str, str] | None" = None
 
 
 def ref(space: str, *forms: str) -> Callable[[str, Names], str]:
@@ -93,97 +110,222 @@ def ref(space: str, *forms: str) -> Callable[[str, Names], str]:
     return renamed
 
 
-def counted_lists(node: Node, path: tuple = ()) -> Iterable[tuple[tuple, Keyed]]:
+def counted_lists(node: Node) -> "list[tuple[tuple, Keyed]]":
     """Every list with counted ids, and the keys that lead to it."""
+    return [(path, n) for path, n in _below(node) if isinstance(n, Keyed) and n.ids is not None]
+
+
+def _below(node: Node, path: tuple = ()) -> Iterable[tuple[tuple, Node]]:
     if isinstance(node, Record):
         for key, child in node.fields.items():
-            yield from counted_lists(child, (*path, key))
-    elif isinstance(node, Keyed) and node.ids is not None:
+            yield from _below(child, (*path, key))
+    else:
         yield path, node
 
 
-def renames(schema: Node, base: dict, older: dict, newer: dict,
-            sides: tuple) -> tuple[Names, Names]:
-    """The new ids of the older side's items and of the newer side's. ``sides``: the two
-    ``Side`` (merge3.py)."""
-    out: tuple[dict, dict] = {}, {}
-    lists = [(path, node, *(_first_rows(node, _at(doc, path)) for doc in (base, older, newer)))
+#: in place of an id that is not said, and around one in a link (no app writes it)
+_NEW = "\0"
+#: how much of a new id is not its head: u and 10 digits
+_TAIL = 11
+_MARKED = re.compile("\0([^ \0]*) ([^\0]*)\0")
+
+
+def _head(item_id: str) -> str:
+    return item_id.rstrip("0123456789")
+
+
+class _Told:
+    """The items of a document without the ids in ``unsaid`` ({space: ids}): what such an
+    id stands for differs between two documents, or before and after a merge. So where an
+    item refers to one, the item it refers to counts instead if that one ``tells``, and
+    nothing else."""
+
+    def __init__(self, schema: Node, doc: dict, unsaid: Mapping[str, Iterable[str]]):
+        self.lists = {node.ids.space: (node, _first_rows(node, _at(doc, path)))
+                      for path, node in counted_lists(schema)}
+        self.unsaid = {space: dict.fromkeys(ids, _NEW) for space, ids in unsaid.items()}
+        self.marked = follow(schema, doc, {
+            space: {i: f"{_NEW}{space} {i}{_NEW}" for i in ids} for space, ids in unsaid.items()})
+
+    @cached_property
+    def links(self) -> dict:
+        return {space: node.ids.links(self.marked) for space, (node, _) in self.lists.items()}
+
+    def item(self, space: str, item_id: str) -> dict:
+        node, items = self.lists[space]
+        return follow(node.item, items[item_id], self.unsaid)
+
+    def into(self, space: str, item_id: str) -> frozenset:
+        """What is connected to an item."""
+        links = self.links[space].get(f"{_NEW}{space} {item_id}{_NEW}", ())
+        return frozenset(t for link in links if (t := self._told(link)) is not None)
+
+    def _told(self, link: str) -> "str | None":
+        parts = _MARKED.split(link)             # text, space, id, text, space, id, text ...
+        for n in range(1, len(parts), 3):
+            node, items = self.lists.get(parts[n], (None, {}))
+            if node is None or not node.ids.tells or parts[n + 1] not in items:
+                return None
+            parts[n + 1] = loose(node.ids.kind(self.item(parts[n], parts[n + 1])))
+        return "".join(parts)
+
+    def new_id(self, space: str, item_id: str) -> str:
+        """The id an item gets that has to give up its own."""
+        node = self.lists[space][0]
+        said = essence(node.item, self.item(space, item_id))
+        return unique_id(_head(item_id), loose([item_id, said, sorted(self.into(space, item_id))]))
+
+
+def _alone(schema: Node, doc: dict) -> _Told:
+    """A document with none of its ids said. So a new id comes from this document alone,
+    and any later merge finds it again (``_renumbered``)."""
+    return _Told(schema, doc, {node.ids.space: _first_rows(node, _at(doc, path))
+                               for path, node in counted_lists(schema)})
+
+
+def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: "tuple[dict, dict, dict]",
+            sides: tuple) -> "tuple[Names, Names, Names]":
+    """The new ids of the items of the base, of the older side and of the newer side;
+    ``docs`` and ``marks`` (conflicts.py) in this order. ``sides``: the two ``Side``
+    (merge3.py)."""
+    out = _renumbered(schema, docs, sides)
+    if any(out):
+        docs = tuple(follow(schema, d, names) for d, names in zip(docs, out, strict=True))
+    lists = [(path, node, *(_first_rows(node, _at(doc, path)) for doc in docs))
              for path, node in counted_lists(schema)]
-    if not any(_twice(b, o, n) for _, _, b, o, n in lists):
+    twice = [(path, node, i) for path, node, b, o, n in lists for i in o
+             if i in n and i not in b and not is_unique(i)
+             and not all(_was_deleted(m, conflicts.place(path, i)) for m in marks[1:])]
+    if not twice:
         return out
     # An item may refer to others whose ids are in question as well (a box to the new
-    # charts in it). So those references count neither when two items are compared nor
-    # in an id made from content: they read differently before and after a merge.
-    blank: list[dict] = [{}, {}]
-    for _, node, b, *both in lists:
-        for names, rows_ in zip(blank, both, strict=True):
-            names.setdefault(node.ids.space, {}).update(
-                {i: _NEW + i for i in rows_ if i not in b})
-    docs = [follow(schema, doc, names)
-            for doc, names in zip((older, newer), blank, strict=True)]
-    for path, node, b, o, n in lists:
-        twice = _twice(b, o, n)
-        links = [node.ids.links(doc) for doc in docs] if twice else []
-        added = [_added(node, path, side) for side in sides] if twice else []
-        for i in twice:
-            into = [frozenset(s for s in side.get(_NEW + i, ()) if _NEW not in s)
-                    for side in links]
-            items = [follow(node.item, rows_[i], {space: dict.fromkeys(ids, _NEW) for space, ids
-                                                 in names.items()})
-                     for rows_, names in zip((o, n), blank, strict=True)]
-            if _one(node, *items, *into):
-                continue
-            new = [_id_from_content(node, i, item, to)
-                   for item, to in zip(items, into, strict=True)]
-            # The one that was added first keeps the id. But a side may hold the outcome
-            # of this very question already (a merge of a merge, a hub record of what git
-            # brought before): then that one stands.
-            last = 0 if added[0](i) > added[1](i) else 1
-            if new[1 - last] in (o, n)[last] and new[last] not in (o, n)[1 - last]:
-                last = 1 - last
-            out[last].setdefault(node.ids.space, {})[i] = new[last]
+    # charts in it).
+    told = [_Told(schema, doc, {node.ids.space: rows_[side].keys() - rows_[0].keys()
+                                for _, node, *rows_ in lists})
+            for side, doc in ((1, docs[1]), (2, docs[2]))]
+    alone = [_alone(schema, doc) for doc in docs[1:]]
+    for path, node, i in twice:
+        space = node.ids.space
+        if _one(node, *(t.item(space, i) for t in told), *(t.into(space, i) for t in told)):
+            continue
+        new = [t.new_id(space, i) for t in alone]
+        # The one that was added first keeps the id. But a side may hold the outcome
+        # of this very question already (a merge of a merge, a hub record of what git
+        # brought before): then that one stands.
+        added = [_added(node, path, i, side) for side in sides]
+        last = 0 if added[0] > added[1] else 1
+        there = [t.lists[space][1] for t in told]
+        if new[1 - last] in there[last] and new[last] not in there[1 - last]:
+            last = 1 - last
+        out[1 + last].setdefault(space, {})[i] = new[last]
     return out
 
 
-def _added(node: Keyed, path: tuple, side: Any) -> Callable[[str], tuple]:
+def _added(node: Keyed, path: tuple, item_id: str, side: Any) -> tuple:
     """When a side added an item, as something to compare: of the side's changes the
     first that brought the id (of two it kept it, if they were merged on that side),
     else the side as a whole."""
-    ids = [(c.claim(None).rank, *(_first_rows(node, _at(doc, path)) for doc in c.docs))
-           for c in side.changes]
-    whole = side.claim(None).rank
-    return lambda i: min((at for at, was, now in ids if i in now and i not in was),
-                         default=whole)
+    return min((c.claim(None).rank for c in side.changes
+                for was, now in [[_first_rows(node, _at(doc, path)) for doc in c.docs]]
+                if item_id in now and item_id not in was), default=side.claim(None).rank)
 
 
-#: in front of an id that is not in the base (no app writes it)
-_NEW = "\0"
+def _was_deleted(marks: dict, place: str) -> bool:
+    """Whether a side asks to keep or delete this item. If both do, it is the item that a
+    third side deleted, and not one that was made twice."""
+    return place in marks and any(c.value is MISSING for c in marks[place].claims.values())
 
 
-def _twice(base: dict, older: dict, newer: dict) -> list:
-    return [i for i in older if i in newer and i not in base and not is_unique(i)]
+def _renumbered(schema: Node, docs: tuple, sides: tuple) -> "tuple[dict, dict, dict]":
+    """The items of the base that have a new id on a side, since somebody else had made
+    one with the same number before: that id for the base, and for the side that does not
+    know it yet (of two new ids, the older side's)."""
+    out: tuple[dict, dict, dict] = {}, {}, {}
+    alone: dict[int, _Told] = {}
+
+    def new_id(doc: Any, space: str, i: str) -> "str | None":
+        if id(doc) not in alone:
+            alone[id(doc)] = _alone(schema, doc)
+        told = alone[id(doc)]
+        return told.new_id(space, i) if i in told.lists[space][1] else None
+
+    for path, node in counted_lists(schema):
+        space = node.ids.space
+        base, *both = (_first_rows(node, _at(doc, path)).keys() for doc in docs)
+        fresh = [{i for i in ids - base if is_unique(i)} for ids in both]
+        heads = {i[:-_TAIL] for ids in fresh for i in ids}
+        maybe = [i for i in base if _head(i) in heads and not is_unique(i)]
+        changes = [_before_a_merge(path, node, side, ids) if maybe else []
+                   for side, ids in zip(sides, fresh, strict=True)]
+        for i in maybe:
+            found = []
+            for ids, docs_of in zip(fresh, changes, strict=True):
+                # What a merge calls the item as it is in the base, or as somebody left
+                # it who changed it before that merge.
+                its = {new_id(docs[0], space, i)}
+                steps = [(new_id(was, space, i), new_id(now, space, i)) for was, now in docs_of]
+                while more := {now for was, now in steps if was in its and now} - its:
+                    its |= more
+                found.append(next(iter(sorted(ids & its)), None))
+            new = found[0] or found[1]
+            for names, old in zip(out, (i, found[0] or i, found[1] or i), strict=True):
+                if new and old != new:
+                    names.setdefault(space, {})[old] = new
+    return out
+
+
+def _before_a_merge(path: tuple, node: Keyed, side: Any, fresh: set) -> list:
+    """The documents before and after each change of a side, if one of its ``fresh`` ids
+    came with none of them. Then a merge made that id, of an item as it was then."""
+    docs = [c.docs for c in side.changes] if fresh else []
+    was_now = [[_first_rows(node, _at(doc, path)).keys() for doc in pair] for pair in docs]
+    return docs if fresh.difference(*(now - was for was, now in was_now)) else []
 
 
 def kept_items(schema: Node, base: dict, older: dict, newer: dict,
-               asked: "tuple[set, set]") -> tuple[Names, Names]:
+               asked: "tuple[set, set]") -> "tuple[dict, dict]":
     """What the older side, and what the newer side, deleted while the other changed
     it. As names, so that ``mentions`` finds what refers to these items. ``asked``: the
     places in the older and in the newer side with a question the base did not have;
     behind it is an edit that the item itself may not show."""
     out: tuple[dict, dict] = {}, {}
-    for path, node in counted_lists(schema):
-        b, *sides = (_first_rows(node, _at(doc, path)) for doc in (base, older, newer))
-        for i, doc in ((0, newer), (1, older)):
-            gone, there = sides[i], sides[1 - i]
-            maybe = [k for k in b if k not in gone and k in there]
-            if not maybe:
+    lists = {node.ids.space: (path, node, *(_first_rows(node, _at(doc, path))
+                                            for doc in (base, older, newer)))
+             for path, node in counted_lists(schema)}
+    for i, doc in ((0, newer), (1, older)):
+        gone: dict[str, list] = {}              # on this side, and not on the other
+        for space, (path, node, b, *sides) in lists.items():
+            there = sides[1 - i]
+            gone[space] = [k for k in b if k not in sides[i] and k in there]
+            if not gone[space]:
                 continue
             was, now = (node.ids.links(d) for d in (base, doc))
-            out[i][node.ids.space] = {
-                k: k + "\0" for k in maybe
+            inputs = _inputs(schema, asked[1 - i])
+            out[i][space] = {
+                k: k + _NEW for k in gone[space]
                 if edited(node.item, b[k], there[k])
                 or conflicts.place(path, k) in asked[1 - i]
+                or any(mentions(sink, text, {space: {k: k + _NEW}}) for sink, text in inputs)
                 or not frozenset(now.get(k, ())) <= frozenset(was.get(k, ()))}
+        for space, (_, node, b, *sides) in lists.items():
+            on, key = node.ids.on or ("", "")
+            for k, item in sides[1 - i].items() if gone.get(on) else ():
+                its = item.get(key)
+                if its in gone[on] and (k not in b or k in out[i].get(space, ())
+                                        or not equal(its, b[k].get(key))):
+                    out[i][on][its] = its + _NEW
+    return out
+
+
+def _inputs(schema: Node, asked: set) -> list:
+    """The inputs that take one source and are among the ``asked`` places, each with the
+    node that says which item it belongs to."""
+    out = []
+    for path, node in _below(schema):
+        head = conflicts.place(path, "")[:-1] + "~>"
+        if isinstance(node, Map) and node.single:
+            out += [(node.item, conflicts.split(p)[-1][1][0]) for p in asked
+                    if p.startswith(head) and p.endswith("]")]
     return out
 
 
@@ -193,7 +335,7 @@ def gone_items(schema: Node, base: dict, side: dict) -> Names:
     for path, node in counted_lists(schema):
         there = _first_rows(node, _at(side, path))
         out.setdefault(node.ids.space, {}).update(
-            {i: i + "\0" for i in _first_rows(node, _at(base, path)) if i not in there})
+            {i: i + _NEW for i in _first_rows(node, _at(base, path)) if i not in there})
     return out
 
 
@@ -227,11 +369,6 @@ def _one(node: Keyed, a: dict, b: dict, into_a: frozenset, into_b: frozenset) ->
     return bool(into_a & into_b) or (
         (title := node.ids.title(a)) is not None and not (into_a and into_b)
         and loose(title) == loose(node.ids.title(b)))
-
-
-def _id_from_content(node: Keyed, item_id: str, item: dict, into: frozenset) -> str:
-    seed = loose([item_id, essence(node.item, item), sorted(into)])
-    return unique_id(item_id.rstrip("0123456789"), seed)
 
 
 def follow(node: Node, value: Any, names: Names) -> Any:

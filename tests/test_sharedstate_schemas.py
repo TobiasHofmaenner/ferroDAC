@@ -530,7 +530,7 @@ def test_a_new_gas_analysis_is_the_one_the_schema_knows(qapp):
     state = PROCESSOR_TYPES["gas"]("gas1", SPECTRUM, **comp.state()).state()
     comp.deleteLater()
     assert state == gas(1)["state"]
-    assert schema_layout.loose(state) == schema_layout._NEW_GAS_ANALYSIS
+    assert state == schema_layout._NEW_GAS_ANALYSIS
     known_kinds = schema_layout.PROCESSORS.item.kinds
     assert set(PROCESSOR_TYPES) == set(known_kinds), "another kind: give it a node"
     fields = known(known_kinds["cursor"].fields["state"])

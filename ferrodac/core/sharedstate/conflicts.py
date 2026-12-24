@@ -116,19 +116,22 @@ def weigh(base: "Claim | None", base_mark: "Mark | None", older: Stand,
     base's value, None when a claim equal to it says nothing.
 
     A mark merges like a set of claims: what a side added is added, and what a side
-    decided is decided for the claims it had before it. A side that decided, by an
-    edit or by dropping the mark, claims its value against whatever is new."""
+    decided is decided for the claims it had before it. (Not for the same value, claimed
+    again since: that is somebody's answer.) A side that decided, by an edit or by
+    dropping the mark, claims its value against whatever is new."""
     claims: dict[str, Claim] = {}
     settled = base_mark.claims if base_mark is not None else {}
     both_open = bool(older.mark and newer.mark)
     fresh = {}
     for side, other in ((older, newer), (newer, older)):
         for key, claim in (side.mark.claims.items() if side.mark else ()):
-            if key in settled:
+            again = key in settled and settled[key].rank != claim.rank
+            if key in settled and not again:
                 if both_open and other.mark and key in other.mark.claims:
                     add(claims, claim)
-            elif base is not None and key == base.key and other.changed \
-                    and not (claim.value is KEPT and side.changed):
+            elif base is not None and key == base.key and other.changed and not again \
+                    and not (claim.value is KEPT and side.changed) \
+                    and not (other.mark and key in other.mark.claims):
                 pass                    # the other side has moved on from this one
             else:
                 add(claims, claim)

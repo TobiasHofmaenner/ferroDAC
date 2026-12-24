@@ -149,9 +149,12 @@ def _numbers(version: str) -> tuple:
 class Merged:
     """``value``: the merged document, its open conflicts under ``_conflicts``; None:
     the file is deleted. It may share parts with the documents merged: change neither.
-    ``conflicts``: the same entries."""
+    ``conflicts``: the same entries. ``renamed``: which items have another id in it than
+    in the base, in ours and in theirs (ids.py), as ``{space: {id: new id}}`` for each of
+    the three; for whoever knows of other files that name them (tree.py, ``follow_ids``)."""
     value: Any
     conflicts: list = field(default_factory=list)
+    renamed: "tuple[Names, Names, Names]" = ({}, {}, {})
 
 
 def merge3(schema: Node, base: "dict | None", ours: "dict | None",
@@ -164,9 +167,13 @@ def merge3(schema: Node, base: "dict | None", ours: "dict | None",
         return Merged(ours, open_conflicts(schema, ours))
     if same_document(schema, ours, base):
         return Merged(theirs, open_conflicts(schema, theirs))
-    older, newer = sorted(((sides[0], ours), (sides[1], theirs)), key=lambda s: (
-        s[0].rank, "" if s[1] is None else strict([s[1], orders(schema, s[1])])))
-    return _Merge(schema, (older[0], newer[0]), title).run(base, older[1], newer[1])
+    both = (sides[0], ours), (sides[1], theirs)
+    first, last = sorted((0, 1), key=lambda i: (
+        both[i][0].rank,
+        "" if both[i][1] is None else strict([both[i][1], orders(schema, both[i][1])])))
+    got = _Merge(schema, (both[first][0], both[last][0]), title).run(
+        base, both[first][1], both[last][1])
+    return got if first == 0 else replace(got, renamed=tuple(got.renamed[i] for i in (0, 2, 1)))
 
 
 def open_conflicts(schema: Node, doc: Any) -> list:
@@ -309,9 +316,11 @@ def _unchanged(value: Any) -> Any:
 # --- the walk --------------------------------------------------------------------------
 
 class _Cell(NamedTuple):
-    """The same place in one of the three documents, and that document's marks."""
+    """The same place in one of the three documents, that document's marks, and the
+    document as its writer left it (nothing filled in)."""
     value: Any
     marks: dict
+    doc: Any
 
 
 class _Place:
@@ -393,6 +402,7 @@ class _Merge:
         self.schema, self.sides = schema, sides
         self.title = title or schema.label or "This file"
         self.kept: tuple[Names, Names] = ({}, {})
+        self.gone: list[Names] = [{}, {}]       # all that a side deleted
         self.asks: tuple[set, set] = (set(), set())     # where a side has new questions
         self.marks: dict[str, Mark] = {}
         # About the marks the documents brought along, and only then:
@@ -402,16 +412,17 @@ class _Merge:
         self.places: set[str] = set()       # ... and containers
 
     def run(self, base: Any, older: Any, newer: Any) -> Merged:
-        docs, marks = [older, newer], [conflicts.read(d) for d in (older, newer)]
+        docs, marks = [base, older, newer], [conflicts.read(d) for d in (base, older, newer)]
+        names: tuple[Names, Names, Names] = ({}, {}, {})
         if older is not None and newer is not None:
-            names = renames(self.schema, base or {}, older, newer, self.sides)
-            for i in (0, 1):
-                docs[i], marks[i] = _followed(self.schema, docs[i], marks[i], names[i])
-        docs = [_body(d) for d in (base, *docs)]
+            names = renames(self.schema, (base or {}, older, newer), tuple(marks), self.sides)
+            for i, new in enumerate(names):
+                docs[i], marks[i] = _followed(self.schema, docs[i], marks[i], new)
+        docs = [_body(d) for d in docs]
+        written = tuple(docs)
         for i in (0, 1):
             if self.sides[i].record and MISSING not in docs:
                 docs[0] = _unsaid(self.schema, docs[0], docs[2 - i])
-        marks = [conflicts.read(base), *marks]
         for i in (0, 1):
             for path, mark in marks[i + 1].items():
                 if path not in marks[0] or mark.claims.keys() - marks[0][path].claims.keys():
@@ -426,19 +437,20 @@ class _Merge:
             self.asked.setdefault(container, set()).add(row)
         for i in (0, 1):
             if docs[i + 1] is not MISSING:
+                self.gone[i] = gone_items(self.schema, docs[0], docs[i + 1])
                 docs[i + 1] = _filled(self.schema, docs[0], docs[i + 1], self.sides[i],
-                                      self.kept[i], gone_items(self.schema, docs[0], docs[i + 1]))
-        b, o, n = map(_Cell, docs, marks)
+                                      self.kept[i], self.gone[i])
+        b, o, n = map(_Cell, docs, marks, written)
         value = self.merge(self.schema, b, o, n, _Place(values=tuple(docs)), entry=True)
         if value is MISSING:
-            return Merged(None)
+            return Merged(None, renamed=names)
         self.carry_unknown(*marks)
         found = [conflicts.write(m) for _, m in sorted(self.marks.items())]
         found += conflicts.carried_rules(base, older, newer)
         if found and isinstance(value, dict):
             value = {**value, conflicts.KEY: found}
             value = self.schema.arranged(value) if isinstance(self.schema, Record) else value
-        return Merged(value, found)
+        return Merged(value, found, names)
 
     def merge(self, declared: Node, b: _Cell, o: _Cell, n: _Cell, at: _Place,
               entry: bool = False) -> Any:
@@ -499,7 +511,7 @@ class _Merge:
         def mark_of(c: _Cell) -> "Mark | None":
             m = c.marks.get(at.path)
             m = m and conflicts.with_values(m, partial(_with_defaults, at.node, at.key))
-            if m is None or not equal(m.in_force, c.value):
+            if m is None or not (equal(m.in_force, c.value) or equal(m.in_force, at.find(c.doc))):
                 return None             # decided: the field was edited since
             needs = str if _is_single(at.node, at.key) else \
                 dict if isinstance(at.node, Record) and isinstance(at.key, tuple) else object
@@ -535,7 +547,8 @@ class _Merge:
                 return None
             if m.in_force is MISSING:           # the file itself, see ``conflict``
                 return None if at.path in b.marks and edited(node, b.value, c.value) else m
-            return None if edited(node, m.in_force, c.value) else m
+            return m if any(not edited(node, m.in_force, v) for v in (c.value, at.find(c.doc))) \
+                else None
 
         def claim(i: int, c: _Cell) -> Claim:
             if c.value is MISSING:
@@ -552,9 +565,22 @@ class _Merge:
         # a side without the item says nothing about its parts: there it is as the base
         value = self.container(node, b, b if o.value is MISSING else o,
                                b if n.value is MISSING else n, at)
+        if not there:
+            value = self.apart(node, value, 0 if o.value is MISSING else 1, at)
         if len(claims) > 1:
             self.conflict(at, claims, value if at.up else MISSING, MISSING, stands)
         return value
+
+    def apart(self, node: Node, value: Any, i: int, at: _Place) -> Any:
+        """An item that side ``i`` deleted and that stays, without the fields that say it
+        belongs to one that goes (the box a chart was in). The app would drop them, too,
+        and report a damaged layout."""
+        gone = {space: {k: v for k, v in ids.items() if k not in self.kept[i].get(space, {})}
+                for space, ids in self.gone[i].items()}
+        return {k: v for k, v in value.items() if not (
+            isinstance(f := node.node_of(k), Value) and f.optional and mentions(f, v, gone)
+            and at.path + conflicts.field_step(k) not in self.marks)} \
+            if isinstance(node, Record) and value is not MISSING else value
 
     def is_kept(self, at: _Place) -> bool:
         """Whether one side deleted this item and the other edited its links."""
@@ -567,8 +593,8 @@ class _Merge:
         out = {}
         for key in {**po, **pn, **self.asked_in(node, at)}:
             vb, vo, vn = (p.get(key, MISSING) for p in (pb, po, pn))
-            v = self.merge(_child(node, key), _Cell(vb, b.marks), _Cell(vo, o.marks),
-                           _Cell(vn, n.marks), _Place(at, node, key, (vb, vo, vn)),
+            v = self.merge(_child(node, key), b._replace(value=vb), o._replace(value=vo),
+                           n._replace(value=vn), _Place(at, node, key, (vb, vo, vn)),
                            entry=not isinstance(node, Record))
             if v is not MISSING:
                 out[key] = v
