@@ -136,7 +136,7 @@ jobs:
 
   fleet:
     # The mixed-fleet harness and the arrangement fidelity measurement (DESIGN
-    # §8.5.11, PR 16). Benches of the released 1.4.0 to 1.4.5 (extracted from git
+    # §8.5.11, PR 16). Benches of the released 1.4.0 to 1.4.6 (extracted from git
     # by their pinned commits: tests/harness/fleet.py) and of this commit,
     # each a process of its own with its own data root and settings, take turns on
     # one hub project and its git repository; the fidelity measurement applies an
@@ -159,6 +159,7 @@ jobs:
           +refs/tags/v1.4.3:refs/tags/v1.4.3
           +refs/tags/v1.4.4:refs/tags/v1.4.4
           +refs/tags/v1.4.5:refs/tags/v1.4.5
+          +refs/tags/v1.4.6:refs/tags/v1.4.6
       - name: Qt runtime libs
         run: |
           sudo apt-get update

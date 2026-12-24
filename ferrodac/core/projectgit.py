@@ -394,7 +394,7 @@ class ProjectRepo:
 
     # -- low-level -----------------------------------------------------------
     def _git(self, *args, check=True, timeout=30, extra_env=None, encoding=None,
-             errors=None):
+             errors=None, stoppable=False):
         # GIT_TERMINAL_PROMPT=0 → never block on a credential prompt (fail fast instead);
         # a default 30 s ceiling so a local op (add/status/commit) can't hang the caller
         # forever (a huge repo, a slow disk). Network ops (push/pull) pass a larger
@@ -404,10 +404,13 @@ class ProjectRepo:
         # otherwise (the ANSI code page in the Windows build, which runs without UTF-8
         # mode); a caller that hands paths git printed back to git passes UTF-8.
         # run_hidden: no console window flashes up per git in the windowed build.
+        # stoppable: the app ends it soon after its window is closed (core/proc.py),
+        # and that reads as a timeout. For a git that waits for a server, not for one
+        # that commits or merges here.
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
         return run_hidden(["git", "-C", self.path, *args], check=check,
                           capture_output=True, text=True, encoding=encoding,
-                          errors=errors, env=env, timeout=timeout)
+                          errors=errors, env=env, timeout=timeout, stoppable=stoppable)
 
     def is_repo(self) -> bool:
         return os.path.isdir(os.path.join(self.path, ".git"))
@@ -926,16 +929,18 @@ class ProjectRepo:
             if r.returncode != 0:
                 return failed("git could not tag HEAD", r)
             tagged = True
+            # stoppable: undone then, and made again before the next sync
             try:
                 r = self._git("bundle", "create", bundle, "--all", check=False,
-                              timeout=900)
+                              timeout=900, stoppable=True)
             except subprocess.TimeoutExpired as exc:
                 return failed(f"git timed out writing {bundle} "
                               f"(after {exc.timeout:g} s)")
             if r.returncode != 0 or not os.path.isfile(bundle):
                 return failed(f"git could not write {bundle}", r)
             try:
-                r = self._git("bundle", "verify", bundle, check=False, timeout=600)
+                r = self._git("bundle", "verify", bundle, check=False, timeout=600,
+                              stoppable=True)
             except subprocess.TimeoutExpired as exc:
                 return failed(f"git timed out verifying {bundle} "
                               f"(after {exc.timeout:g} s)")
@@ -1708,12 +1713,15 @@ class ProjectRepo:
         if not self.remote_url():
             return False, "No remote set — add one first."
         cargs, cenv = _credential_helper(cred)
+        t0 = time.time()
         try:
-            r = self._git(*cargs, *args, check=False, timeout=120,
+            r = self._git(*cargs, *args, check=False, timeout=120, stoppable=True,
                           extra_env={**(extra_env or {}), **cenv})
         except FileNotFoundError:
             return False, GIT_MISSING
         except subprocess.TimeoutExpired:
+            if args[0] == "pull":               # it may have been at its merge already:
+                self._drop_own_lock(t0)         # pull() can undo that without the lock
             return False, "Timed out (network or credentials?)."
         out = (r.stderr or r.stdout or "").strip()
         return (r.returncode == 0, out or ok_msg)
@@ -1733,7 +1741,8 @@ class ProjectRepo:
         cargs, cenv = _credential_helper(cred)
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **cenv}
         r = run_hidden(["git", *cargs, "clone", "--", url, dest],
-                       capture_output=True, text=True, env=env, timeout=300)
+                       capture_output=True, text=True, env=env, timeout=300,
+                       stoppable=True)
         if r.returncode != 0:
             raise RuntimeError((r.stderr or r.stdout or "clone failed").strip())
         return dest

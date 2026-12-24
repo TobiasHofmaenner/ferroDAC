@@ -3942,6 +3942,307 @@ where it differs from §8.5.11, and why:
   tests against the 1.4.2 tree show its drift instead); the real gRPC hub in the
   loop; a Share variant (14c) and the order checks (15).
 
+### 8.6 Files engine: merging a file two benches changed (decided 2026-12-24, 1.5.0)
+
+Until now one side's whole file won, or the sync stopped. `ferrodac/core/sharedstate/`
+merges the shared JSON files field by field instead, and asks where two people changed
+the same field. It is pure functions: no git, no disk, no clock, no Qt. Nothing in the
+app calls it yet; the git sync and the hub records will. How it is used stands in the
+package's docstring, what a schema can say in `types.py`, what a conflict entry looks
+like in `conflicts.py`, which file is what in `table.py`. Here is why it is so: first the
+engine (8.6.1), then the files of a project (8.6.2 to 8.6.6), then what later steps must
+keep (8.6.7).
+
+#### 8.6.1 The engine
+
+- **Every bench merges for itself and gets the same bytes.** That is what makes a lock or
+  an elected merger unnecessary. So the engine first puts the two sides in order of age
+  (time, then commit id) and from there on does not know which one was "ours"; key order
+  comes from the schema, not from a side; new ids come from content. The file says
+  nothing about the bench that merged.
+- **Nothing is dropped silently.** A change is in the result, or in an entry under
+  `_conflicts` with the alternatives and who made them. The one node type that may drop
+  something is `Silent`, and it has to say why.
+- **A schema per file type, seven node types.** The first design had more: an atomic
+  object is a Value; advisory, derived, legacy and newer-wins are one `Silent` with a
+  rule; a window is a group of keys in a Record (`together`). A new file type is a schema
+  and a row in `table.py`.
+- **Missing is not deleted, for a field.** The versions up to 1.4.6 drop fields they do
+  not know, and a hub record carries only some. So a missing field counts as cleared only
+  if the writers express "cleared" that way (`optional`), the side's oldest writer knew
+  the field (`since`), and the side can carry it (`in_record`). For entries of maps and
+  lists missing is deleted.
+- **What the app does by itself is no edit**: `Silent` fields, a `default` that is filled
+  in, the order of a list, `1` for `1.0`. A deletion stands against that. Against an
+  edit the item stays, asking Keep or Delete, and gets back what the deletion took along
+  elsewhere in the file: its routes, and the readings of a camera view. Open questions on
+  an item count as an edit, too, also the one which channel it shows: whoever deleted it
+  without having seen them has not answered them. What does go is not named any more: a
+  chart that stays is no longer in the box that goes, else every version reports a
+  damaged layout.
+- **An input that takes one source** (a gauge) is one value, though the file stores it
+  the other way round, as members of the source's list (`Map(single=...)`). The union of
+  two edits would look merged, and the app would drop one of them at the next save.
+- **An entry is a set of alternatives, merged like one.** So it can hold three, and two
+  benches that merged the same edits write the same entry. It is open while the field
+  holds `in_force`; whoever edits the field has decided, also with a version that knows
+  no entries and carries them along (1.4.x does that in `project.json`). An alternative
+  that somebody claims again after the question is an answer, and stands against others
+  like any new value. And what a merge fills in is no edit: it does not close a question.
+- **Ids counted per bench** (`chart-3`, up to 1.4.6): `ids.py` decides whether two are
+  one chart, and gives the later one a new id of the form `chart-u` + 10 hex digits. The
+  `u` is there because the old counters read a tail of digits as a number.
+- **An item with a new id is found again.** Whoever made it goes on calling it `chart-3`
+  until the bench has the merge, and `chart-3` is somebody else's in the file it gets then.
+  So the next merge first looks what became of the items of the base (`renumbered`); else
+  what Anna does to her own chart would be done to Bob's. That is why a new id is made
+  from the document of its own side and nothing else: then it can be made again from the
+  base. Where somebody had changed the chart before it got the id, `Side.changes` lead
+  there; they also tell a chart from a later one that got the same number after it was
+  deleted. An item that both sides have and the base has not, because a third bench had
+  deleted it, is one item, not two new ones with the same number. What it was like is not
+  known then, so whatever differs is asked about, also against a default.
+- **Who changed the field, not who was there last.** A side is often several people's
+  work. `Side.changes` takes the single commits; without it an entry names the last
+  person on that side, and the time of that change decides what is in force.
+- **A few files need more than the general rules**, as options of the node types: a value
+  that only makes sense with others (`goes_with`), a map whose writers leave entries out
+  by themselves (`sticky`), a list where a deletion stands while it is asked about
+  (`deletion_stands`), a list where empty means "all" (`empty_is_all`). Where each is
+  used stands below.
+- **Nested more than 500 levels, a file counts as broken.** Python's own limit differs
+  between systems, and written with indentation a small file nested a hundred thousand
+  times takes gigabytes.
+
+**Three benches, merged in different orders,** end with the same content and the same
+questions, given `changes`. Not promised:
+
+- the order of lists, and `Silent` values;
+- which bench is named for a deletion;
+- when one of the three gave an object another `kind`: there it is one value, and the
+  parts the other two changed may have been put together before or not;
+- when all three made the same counted id: "the same chart" is not transitive (A looks
+  like B and B like C, but A not like C). Nothing is lost, but there may be one chart
+  more. Unique ids for new panels end that;
+- when benches pull from each other without one shared branch: a chart that two merges give
+  a new id at the same time, after different edits, can end up there twice;
+- a channel that one bench took out of a chart, or a chart out of a box, while another
+  bench deleted that chart or box: it can be back in it, as taking something out says no
+  more than the deletion;
+- a panel asked to be in one of two boxes, one of which was deleted: the box may go in one
+  order and ask Keep or Delete in the other;
+- Keep or Delete on a panel in a box, when somebody removes the box and keeps its panels:
+  that changes the panel, so it counts as an answer. The panel stays.
+
+With one shared branch this hardly shows, as the first merge pushed is everybody's.
+
+#### 8.6.2 The table: which file is what
+
+| Files | Kind |
+|---|---|
+| `project.json`, `sources.json`, `source_names.json`, `source_colors.json`, `procedures/instances.json`, `layouts/*.json` | typed: merged by a schema |
+| what the app put aside (`*.restore-failed-*`, `instances.json.bad-*`, `<name> (copy from <bench> <date>).json` outside `layouts/`, `procedures/**/*.bak`) | bytes |
+| `procedures/**`: the scripts, their texts and templates | code: never merged by itself |
+| `reports/procedures/**` | regenerable: every run writes it again |
+| other `reports/**`, `media/**`, `papers/**`, `docs/**` that is no text | bytes |
+| `**/*.md`, `**/*.txt` | document |
+| `.gitignore` | managed |
+
+- **The first row that matches counts, and there is none for "everything else".**
+  A file without a row is bytes, which is right for what a person puts into the folder.
+  For a file the app writes it has to be a decision. So `test_sharedstate_table.py` uses
+  the app and looks what is in the folder then, and also reads the file names in the
+  source; it fails when one has no row.
+- **A typed file is one at its own place only.** `layouts/old/Main.json` or a
+  `project.json` somebody put into `docs/` is just a file.
+- **The text of a procedure is code, not a document.** A bench trusts the script, the
+  text and the templates together, by their content.
+
+#### 8.6.3 What the schemas say, file by file
+
+What each version drops, fills in and rewrites by itself was measured with 1.4.0 to
+1.4.6, not read from the source. Two things decide most of it. 1.4.0 to 1.4.2 write a
+whole layout from their screen, some when it is only opened, without what they do not
+know. 1.4.3 and later write a shared layout only for an edit, but with everything the
+app has filled in since.
+
+- **Layouts.** Panels, readings from a camera view, trend cursors and gas analyses merge
+  item by item, and in an item field by field. One value together are: the range of a
+  gauge, its scale, the range, step and unit of a slider, the uncertainty band, the size
+  and resolution of an export, mass, width and mode of a cursor, the settings of a gas
+  analysis. Half of one person's with half of another's would be a state nobody chose.
+- **Kinds that are not known** (a plugin's, a later version's) keep their settings as one
+  value. 1.4.x writes unknown settings back, so nothing is lost there.
+- **The same counted id twice** (`chart-17` made on two benches) is one panel if the two
+  are equal, or if they are of one kind and have a channel in common, or the same title
+  while one of them has no channel yet. A cursor or a reading that is new itself counts
+  there by what it measures, not by its id: a chart of `cur/cur2` that is N2 on one bench
+  and CO2 on the other has no channel in common, and is not "without a channel" either.
+  Otherwise the two would be one, as most charts have the title the app gave them.
+  That title counts as one: a new chart without a channel is taken for the other bench's
+  with the same number, and of two group boxes that the app named alike there is one after
+  the merge, with the panels of both in it. (Not to count it would double a panel that a
+  bench gets twice, from the hub and through git, while somebody works on it.)
+  For three kinds of items all this says too little or too much, and something else decides:
+  a **cursor** by its mass, as all cursors of a bench share spectrum and chart;
+  a **gas analysis** by its spectrum, as the app makes one on every bench by itself;
+  a **reading** by the camera view and the region, and on a camera view that is new
+  itself by its whole content.
+- **A slider's position goes with its range.** It is stored as a number of steps, so
+  under the other person's range it would be another output value.
+- **`project.json`: start and end of the campaign are one value**, else the campaign
+  could end before it starts. The same holds for a bookmark.
+- **`sources.json`: an empty list means all channels.** To empty it and to edit it are
+  opposite choices, so that asks about the list as a whole. And two lists that would
+  merge to an empty one ask too: otherwise "only this one" and "only that one" would
+  become "all".
+- **A gas analysis as the app makes it** for a new gas composition is the default, so it
+  never stands against settings that a person chose.
+- **No file and an empty file are the same** for the channel list, the names, the colours
+  and the procedures. So nobody is asked whether such a file is to be deleted.
+
+#### 8.6.4 Where nobody is asked
+
+Every `Silent` in the schemas, and why it loses nothing a person wants:
+
+| Field | Rule | Why |
+|---|---|---|
+| format numbers | the higher | a newer writer raises it |
+| layout: `devices` | what is there, else the newer | what was connected to the writing bench. Since 1.4.3 nothing is started from it; 1.4.2 and older empty it by only opening the layout |
+| layout: `dock`, a group box's `dock` | the newer; `dock` goes with the arrangement | the window of the bench that wrote it, in pixels. Only 1.4.0 to 1.4.2 read it |
+| layout: `arrangement` | the later Share (`shared_at`); one that is there before none | a Share is meant to replace everybody's (8.5). 1.4.0 to 1.4.2 drop it |
+| layout: `panel_order` | the newer, per panel; a missing entry is no deletion | the order of the curves; at worst they are drawn in the other bench's order |
+| layout: `default_sink` | the newer | the app picks it, and nothing uses it |
+| layout: a processor's `input` | the newer | the route into it says the same, and the app takes that one. The question is asked there |
+| slider position, toggle state | the newer | where a control stands: the last one to move it is right |
+| settings of a gas composition panel | the newer | a copy of the gas analysis behind it, where they are merged and asked about |
+| project: `id`, `created` | the first, the earlier | nobody changes them |
+| project: `version` | the higher, never more | the number of hub records. A bench that is ahead of the hub publishes over it |
+| project: `git_remote`, `origin_id` | what is there, else the newer | the hub hands the address out; 1.4.0 empties it by itself |
+| project: `modified` | the later | every applied record sets it |
+| a channel's colour | the newer, per channel | the app sets most by itself, and the file does not say which ones a person chose |
+
+Silent fields are also no edit: a deletion stands against them.
+
+#### 8.6.5 What the questions are called
+
+An entry's `label` is made for somebody at the instrument, with the words of the app's
+menus and the names on the screen:
+
+    Chart "Pressure" > title
+    Slider "Voltage setpoint" > range, step and unit
+    Gauge "Chamber" > channel
+    Trend cursor "N2" > mass, width and mode
+    Output "voltage" of Supply > controlled by
+    Name of channel "Ion" (ch1 of instrument a0000000)
+    Campaign start and end
+    Procedure "Pump-down" > settings
+
+The channel files hold only the id of an instrument, so its label can say no more. The
+dialog that shows the question knows the instruments, and should put the name there.
+
+#### 8.6.6 Procedures: a merge must not start anything
+
+A bench where a procedure is switched on arms it as soon as `instances.json` changes.
+Whether a script may run at all is decided per bench, by its content, and no merge
+changes that. But a merge could start a trusted script in a way nobody asked for. So:
+
+- **Script and settings come from one side.** The settings are one value. If the two
+  sides name different scripts (`file`, `template`), the whole entry is one question,
+  as the settings and channels are those of another script then.
+- **A deletion stands while it is asked about.** Everywhere else an item that one
+  deleted and another edited stays in the file. Here it would keep running on every
+  bench where it was switched on. The question holds the entry, so *Keep* can bring it
+  back.
+- **`to_switch_off(before, after)`** gives the entries that are new or name another
+  script after a sync. The switch is kept per bench and by id, also after a deletion.
+  Without this an entry that comes back runs at once. (The versions up to 1.4.6 do that.)
+
+#### 8.6.7 What later steps must keep
+
+- **The merged bytes are a contract between versions.** Two versions that merge
+  differently make different files of the same two edits. They still end with the same
+  content, but it costs another merge and can ask about something nobody did.
+  `tests/data/sharedstate/digests.json` holds the bytes of 47 merges. When it changes,
+  the reason belongs here. (Until 1.5.0 is out, nobody has merged anything, and it may.)
+- **A new key** of a panel, a reading or a file gets a line in its schema with `since`,
+  so that an older version that drops it has not deleted it. A key without a line is
+  kept, as one value.
+- **A new file** gets a row in the table.
+- **Git sync.** Pass `Side.version` (from the commit; without it a side counts as
+  older than everything with a `since`). For layouts always pass `Side.changes`, as they
+  tell which item is which; for the other files it is enough to merge again with them when
+  a merge asks something. Each costs the reading of two versions of the file (2 ms for
+  200 KB), so hand over documents instead of bytes where a version is in two of them. A
+  side that could not be read comes back in `aside`, and has to be kept.
+- **The other files follow the new ids of a layout.** The name of a channel, its colour,
+  the channel list and the channels of a procedure say `cv/det2` for a reading. If that is
+  Bob's after the merge and Anna's is `cv/detu40af58c777`, her procedure would run on his
+  reading, and nobody would see it. So the layouts are merged first, all that differ
+  between any two of the three versions. `FileMerge.renamed` then says for each version
+  what is called otherwise now, and `follow_ids` gives the other files of that version with
+  the new ids. That is for all three versions, the base included, and also for files that
+  only one side has or changed. With a hub record, the bench's own files are ours, and the
+  same holds for those a record does not carry. An id that a second layout has as well is
+  left alone, as nothing says which one is meant (the app takes the layout that is open).
+- **What was recorded** under `cv/det2` stays there. After a merge that renumbered the
+  reading, the bench that made it records under the new id, and its chart shows nothing of
+  the time before. The sync has to deal with that, or at least say it.
+- **The app's own writers have to keep `_conflicts`** before a sync writes any.
+  `Project.set_source_name`, `Project.set_sources` (every applied hub record calls it) and
+  the procedures' `_save_entries` write the file from what they know. So to name one
+  channel drops the question about another, and of a 1.5.0 that counts as an answer. All
+  versions of 1.4.x do the same in these three files. (A layout and `project.json` keep
+  theirs: a layout since 1.4.3.)
+- **A chart with two quantities.** Anna routes a pressure into an empty chart, Bob a
+  voltage. Nobody's edit is lost, so nobody is asked. But a chart shows one quantity, so
+  every bench that opens the layout makes a new chart for the other one by itself
+  (`_migrate_refused_route`), and the next merge finds two or three of them. The merge does
+  not know quantities. When new panels get unique ids, this one should get
+  `unique_id("chart-", chart + source)`: then all benches make the same.
+- **The dialog.** An alternative can name an item that is gone by now: a gauge asked
+  whether it shows `cur/cur1` or a channel, and a third bench has deleted that cursor. The
+  question stays, as nobody has answered it, but that alternative has to be shown as one
+  that is not there any more.
+- **Procedures.** After every sync, switch off what `to_switch_off` names, before the
+  procedures are read again. `file` in an entry can be any text: that it stays inside
+  `procedures/` is for the app to check, not for the merge.
+- **Hub records** are merged with the same schemas: turn the record into the documents
+  of `project.json`, `sources.json` and the layouts, with `Side(record=True)`, and the
+  last record that was applied as the base, made the same way. What a record leaves out
+  because it is empty (description, bookmarks, channels) has to be written out as empty.
+  What it leaves out because it says nothing (`git_remote`, `created`, `span`) must stay
+  out. `record_documents` in `test_sharedstate_records.py` is the model. Fields a record
+  never carries (`in_record=False`) stay as they are in the file, and are never asked
+  about. A record carries the questions of the layouts only.
+- **1.4.0 to 1.4.2 drop open questions** when they only open a layout. That counts as an
+  answer (whoever drops the block closes it), and the value in force stays. The other
+  value is then only in the git history. As long as such benches are in use, the sync
+  may want to tell when a question went away without an edit.
+- **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
+  without the arrangement. The app deals with that as before (8.5).
+- **Unique ids for new panels** make the rules for counted ids unnecessary, but they have
+  to stay while 1.4.x is in use.
+
+#### 8.6.8 Tests
+
+`test_sharedstate_rules.py` has one small case per rule,
+`test_sharedstate_files.py` the bytes, broken files, odd content and speed (200 KB in
+60 ms on the dev box), `test_sharedstate_properties.py` random schemas, screens and
+fleets with fixed seeds, against a checker that shares no code with the engine
+(`sharedstate_random.py`). `test_sharedstate_ids.py` goes on where the first merge of a
+counted id ends: the benches work on with the ids they have and merge again, pushes are
+refused, and the other files follow.
+
+For the files of a project: `test_sharedstate_schemas.py` has the cases per field,
+`_table.py` the coverage of the table, `_records.py` the hub records, `_procedures.py` a
+real window whose procedures get a merged file. `test_sharedstate_golden.py` merges
+files that the released versions wrote: a layout with every kind of panel, edited by two
+people in every pair of versions from 1.4.0 to 1.4.6, gives the same content and the same
+three questions. `test_sharedstate_fleet.py` (opt-in, `-m fleet`) lets 1.4.0, 1.4.2,
+1.4.5 and the current app open, show and save merged files. The fixtures were made by
+`python -m tests.harness.sharedstate_fixtures <folder>`, which needs the release tags.
+
 ---
 
 ## 9. Multimodal sources & the media plane
@@ -4564,6 +4865,65 @@ annotations→notes, nudging); the Python SDK + scaffolded notebooks.
   versioned; old folders remain readable.
 - **Observability of ferroDAC itself:** structured logs + health from every
   driver process and the orchestrator.
+
+### 17.1 The start: one ferroDAC per data folder (decided 2026-12-22, built 2026-12-24, 1.5.0)
+
+Up to 1.4.6 nothing stopped a second start on the same data folder
+(`<Documents>/ferroDAC`). Both processes then wrote the same store, `tags.json`,
+`samples.json`, project folders and git clones, fought over the serial ports, and the
+second start renamed the running app's log away. The files engine needs "one writer per
+data folder" as a fact.
+
+- **The first thing `main()` does** is lock `<data folder>/ferrodac.lock`: before the log
+  is rolled over, before the registry, the secrets, the extensions and the drivers. It is
+  held until the process has ended, not until the window closes: threads write after that.
+- **A second start** shows one message (ferroDAC is already running on this PC, or on
+  PC X when the folder is shared; [Try again] [Close]) and touches nothing else. Closed,
+  it exits with code 4. It leaves one line in `<data folder>/second-starts.log` (and on
+  stderr), not in `ferrodac.log`, which belongs to the running app.
+- **Nobody is ever locked out.** The lock is the operating system's (`flock` on Linux and
+  macOS, `LockFile` on Windows) and ends with the process, also after a crash, a kill or a
+  power cut. Neither the existence of the file nor the process id in it decides anything:
+  ids are reused, which also ruled out `QLockFile` and its stale check. A folder that
+  cannot be locked (read-only, no permission, a network folder without locks) is used
+  unlocked as before, with a warning in the log. Children (git, the web view) do not
+  inherit the lock. What does keep it is a ferroDAC that hangs, also one without a window:
+  the message says to end that process, and its details name it. It says so only from two
+  minutes after that ferroDAC's start on: before, it may still be loading, and the message
+  says that instead.
+- **Closing takes time.** A second start waits 3 s before it says anything, for a process
+  that crashed or was killed and is not quite gone. Once the window is closed, the running
+  app writes into the file that it is closing; then the wait is 10 s (the store writer
+  gives each of its threads up to 10 s for the last data), and after that the message says
+  "still closing".
+- **Closing does not wait for a hub that is gone.** The process, and with it the lock,
+  lasts until the last background task is done. A sync that hung at closing kept it for
+  the two minutes git is given, and on Windows for longer: `subprocess.run` ends git there
+  but not its `git-remote-https`, and then waits for that one's output without a limit. So
+  5 s after the window is gone the app ends every git that waits for a server (fetch,
+  push, pull, clone, the backup bundle before a first sync), with its helpers, and starts
+  no more of them (`ferrodac/core/proc.py`, `stoppable`). The next sync does it again.
+  Calls to the hub itself end when the app disconnects, a step of its shutdown.
+- **Everything else is finished, however long it takes:** commits, merges, exports,
+  backups, pinning into the store. A limit that ends the process as a whole was considered
+  and rejected: it would leave a project in the middle of a merge, which refuses every
+  later sync until somebody uses git by hand, or take an export the user asked for.
+- **The text in the file** (PC, process id, version, start time, closing) serves the
+  message only. If it cannot be read, the message names no PC. On Windows the locked byte
+  lies 1 GiB into the file, where there is no text: a locked range cannot be read by
+  others, and in a Documents folder kept by OneDrive the file has to stay readable. The
+  file is never deleted: deleting it while it is locked would let the next start lock a
+  new one.
+- **What it does not cover.** 1.4.x does not know the lock: a 1.4.6 that runs beside a
+  1.5.0 on the same folder is not noticed, by either. Two PCs that sync a data folder
+  through OneDrive or Nextcloud each have their own copy of the file and are not kept
+  apart. On a folder shared over the network, a PC that loses its power keeps the lock
+  until the file server gives it up.
+
+The lock is `ferrodac/core/folderlock.py` (no Qt, so a start without a window can take it
+as well), the message `ferrodac/ui/onestart.py`. Only `main()` takes it: the tests, the
+harness and `--self-check` build their windows without it. Two data folders on one PC do
+not meet.
 
 ---
 

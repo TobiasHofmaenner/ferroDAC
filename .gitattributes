@@ -11,5 +11,9 @@ server/gen/** linguist-generated
 *.png binary
 *.ico binary
 
+# Files as the released versions wrote them: the tests compare them to the byte, so a
+# checkout on Windows must not convert their line endings.
+tests/data/sharedstate/** -text linguist-generated
+
 # Deliberately no `* text=auto`: line endings stay exactly as committed, so adding
 # this file renormalises nothing.

@@ -134,7 +134,8 @@ class GitOpQueue:
     def shutdown(self) -> None:
         """Window closing: drop every op not yet started (their callbacks never
         fire) and ignore later requests. An op in flight still finishes and
-        reports."""
+        reports; if it waits for a server, main() ends that wait a few seconds later
+        (core/proc.stop_children_in)."""
         self._closed = True
         self._queues.clear()
 
