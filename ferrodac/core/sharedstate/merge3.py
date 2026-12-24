@@ -112,10 +112,11 @@ class Side(Author):
     the base is the record that was applied before it.
 
     ``changes``: what happened to the file on this side since the base, change by
-    change, without the merges. It is only needed when there is a conflict, and may be
-    left out. But when several people changed the file on one side, this is the only way
-    to tell who changed the field in question: without it a mark names the last of them,
-    and the time of that change decides what is in force."""
+    change, without the merges. It may be left out. But when several people changed the
+    file on one side, this is the only way to tell who changed the field in question:
+    without it a mark names the last of them, and the time of that change decides what is
+    in force. And where ids are counted (ids.py) it tells which item is which, if one was
+    changed before a merge gave it a new id, or its number was used again."""
     version: "str | None" = None
     _: KW_ONLY
     record: bool = False

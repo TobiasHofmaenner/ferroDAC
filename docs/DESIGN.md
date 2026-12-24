@@ -3952,22 +3952,35 @@ keep (8.6.7).
 - **What the app does by itself is no edit**: `Silent` fields, a `default` that is filled
   in, the order of a list, `1` for `1.0`. A deletion stands against that. Against an
   edit the item stays, asking Keep or Delete, and gets back what the deletion took along
-  elsewhere in the file (its routes). Open questions on an item count as an edit, too:
-  whoever deleted it without having seen them has not answered them.
+  elsewhere in the file: its routes, and the readings of a camera view. Open questions on
+  an item count as an edit, too, also the one which channel it shows: whoever deleted it
+  without having seen them has not answered them. What does go is not named any more: a
+  chart that stays is no longer in the box that goes, else every version reports a
+  damaged layout.
 - **An input that takes one source** (a gauge) is one value, though the file stores it
   the other way round, as members of the source's list (`Map(single=...)`). The union of
   two edits would look merged, and the app would drop one of them at the next save.
 - **An entry is a set of alternatives, merged like one.** So it can hold three, and two
   benches that merged the same edits write the same entry. It is open while the field
   holds `in_force`; whoever edits the field has decided, also with a version that knows
-  no entries and carries them along (1.4.x does that in `project.json`).
+  no entries and carries them along (1.4.x does that in `project.json`). An alternative
+  that somebody claims again after the question is an answer, and stands against others
+  like any new value. And what a merge fills in is no edit: it does not close a question.
 - **Ids counted per bench** (`chart-3`, up to 1.4.6): `ids.py` decides whether two are
   one chart, and gives the later one a new id of the form `chart-u` + 10 hex digits. The
   `u` is there because the old counters read a tail of digits as a number.
+- **An item with a new id is found again.** Whoever made it goes on calling it `chart-3`
+  until the bench has the merge, and `chart-3` is somebody else's in the file it gets then.
+  So the next merge first looks what became of the items of the base (`renumbered`); else
+  what Anna does to her own chart would be done to Bob's. That is why a new id is made
+  from the document of its own side and nothing else: then it can be made again from the
+  base. Where somebody had changed the chart before it got the id, `Side.changes` lead
+  there; they also tell a chart from a later one that got the same number after it was
+  deleted. An item that both sides have and the base has not, because a third bench had
+  deleted it, is one item, not two new ones with the same number.
 - **Who changed the field, not who was there last.** A side is often several people's
   work. `Side.changes` takes the single commits; without it an entry names the last
-  person on that side, and the time of that change decides what is in force. The git
-  sync should pass them whenever a merge asks something.
+  person on that side, and the time of that change decides what is in force.
 - **A few files need more than the general rules**, as options of the node types: a value
   that only makes sense with others (`goes_with`), a map whose writers leave entries out
   by themselves (`sticky`), a list where a deletion stands while it is asked about
@@ -3987,6 +4000,11 @@ questions, given `changes`. Not promised:
 - when all three made the same counted id: "the same chart" is not transitive (A looks
   like B and B like C, but A not like C). Nothing is lost, but there may be one chart
   more. Unique ids for new panels end that;
+- when benches pull from each other without one shared branch: a chart that two merges give
+  a new id at the same time, after different edits, can end up there twice;
+- a channel that one bench took out of a chart, or a chart out of a box, while another
+  bench deleted that chart or box: it can be back in it, as taking something out says no
+  more than the deletion;
 - a panel asked to be in one of two boxes, one of which was deleted: the box may go in one
   order and ask Keep or Delete in the other.
 
@@ -4031,8 +4049,15 @@ app has filled in since.
   value. 1.4.x writes unknown settings back, so nothing is lost there.
 - **The same counted id twice** (`chart-17` made on two benches) is one panel if the two
   are equal, or if they are of one kind and have a channel in common, or the same title
-  while one of them has no channel yet. For three kinds of items that says too little or
-  too much, and something else decides:
+  while one of them has no channel yet. A cursor or a reading that is new itself counts
+  there by what it measures, not by its id: a chart of `cur/cur2` that is N2 on one bench
+  and CO2 on the other has no channel in common, and is not "without a channel" either.
+  Otherwise the two would be one, as most charts have the title the app gave them.
+  That title counts as one: a new chart without a channel is taken for the other bench's
+  with the same number, and of two group boxes that the app named alike there is one after
+  the merge, with the panels of both in it. (Not to count it would double a panel that a
+  bench gets twice, from the hub and through git, while somebody works on it.)
+  For three kinds of items all this says too little or too much, and something else decides:
   a **cursor** by its mass, as all cursors of a bench share spectrum and chart;
   a **gas analysis** by its spectrum, as the app makes one on every bench by itself;
   a **reading** by the camera view and the region, and on a camera view that is new
@@ -4045,6 +4070,8 @@ app has filled in since.
   opposite choices, so that asks about the list as a whole. And two lists that would
   merge to an empty one ask too: otherwise "only this one" and "only that one" would
   become "all".
+- **A gas analysis as the app makes it** for a new gas composition is the default, so it
+  never stands against settings that a person chose.
 - **No file and an empty file are the same** for the channel list, the names, the colours
   and the procedures. So nobody is asked whether such a file is to be deleted.
 
@@ -4111,14 +4138,41 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   differently make different files of the same two edits. They still end with the same
   content, but it costs another merge and can ask about something nobody did.
   `tests/data/sharedstate/digests.json` holds the bytes of 47 merges. When it changes,
-  the reason belongs here.
+  the reason belongs here. (Until 1.5.0 is out, nobody has merged anything, and it may.)
 - **A new key** of a panel, a reading or a file gets a line in its schema with `since`,
   so that an older version that drops it has not deleted it. A key without a line is
   kept, as one value.
 - **A new file** gets a row in the table.
 - **Git sync.** Pass `Side.version` (from the commit; without it a side counts as
-  older than everything with a `since`) and, when a merge asks something, `Side.changes`.
-  A side that could not be read comes back in `aside`, and has to be kept.
+  older than everything with a `since`). For layouts always pass `Side.changes`, as they
+  tell which item is which; for the other files it is enough to merge again with them when
+  a merge asks something. A side that could not be read comes back in `aside`, and has to
+  be kept.
+- **The other files follow the new ids of a layout.** The name of a channel, its colour,
+  the channel list and the channels of a procedure say `cv/det2` for a reading. If that is
+  Bob's after the merge and Anna's is `cv/detu40af58c777`, her procedure would run on his
+  reading, and nobody would see it. So the layouts are merged first, all that differ
+  between any two of the three versions. `FileMerge.renamed` then says for each version
+  what is called otherwise now, and `follow_ids` gives the other files of that version with
+  the new ids. That is for all three versions, the base included, and also for files that
+  only one side has or changed. With a hub record, the bench's own files are ours, and the
+  same holds for those a record does not carry. An id that a second layout has as well is
+  left alone, as nothing says which one is meant (the app takes the layout that is open).
+- **What was recorded** under `cv/det2` stays there. After a merge that renumbered the
+  reading, the bench that made it records under the new id, and its chart shows nothing of
+  the time before. The sync has to deal with that, or at least say it.
+- **The app's own writers have to keep `_conflicts`** before a sync writes any.
+  `Project.set_source_name`, `Project.set_sources` (every applied hub record calls it) and
+  the procedures' `_save_entries` write the file from what they know. So to name one
+  channel drops the question about another, and of a 1.5.0 that counts as an answer. All
+  versions of 1.4.x do the same in these three files. (A layout and `project.json` keep
+  theirs: a layout since 1.4.3.)
+- **A chart with two quantities.** Anna routes a pressure into an empty chart, Bob a
+  voltage. Nobody's edit is lost, so nobody is asked. But a chart shows one quantity, so
+  every bench that opens the layout makes a new chart for the other one by itself
+  (`_migrate_refused_route`), and the next merge finds two or three of them. The merge does
+  not know quantities. When new panels get unique ids, this one should get
+  `unique_id("chart-", chart + source)`: then all benches make the same.
 - **Procedures.** After every sync, switch off what `to_switch_off` names, before the
   procedures are read again. `file` in an entry can be any text: that it stays inside
   `procedures/` is for the app to check, not for the merge.
@@ -4145,7 +4199,9 @@ changes that. But a merge could start a trusted script in a way nobody asked for
 `test_sharedstate_files.py` the bytes, broken files, odd content and speed (200 KB in
 35 to 60 ms on the dev box), `test_sharedstate_properties.py` random schemas, screens and
 fleets with fixed seeds, against a checker that shares no code with the engine
-(`sharedstate_random.py`).
+(`sharedstate_random.py`). `test_sharedstate_ids.py` goes on where the first merge of a
+counted id ends: the benches work on with the ids they have and merge again, pushes are
+refused, and the other files follow.
 
 For the files of a project: `test_sharedstate_schemas.py` has the cases per field,
 `_table.py` the coverage of the table, `_records.py` the hub records, `_procedures.py` a
