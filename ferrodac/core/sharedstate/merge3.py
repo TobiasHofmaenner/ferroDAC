@@ -274,6 +274,13 @@ def _followed(schema: Node, doc: dict, marks: dict, names: Names) -> tuple:
     return follow(schema, doc, names), {m.path: m for m in moved}
 
 
+def _followed_changes(schema: Node, side: Side, names: Names) -> Side:
+    """The side with those ids in its changes as well, which say who did what."""
+    return side if not names else replace(side, changes=tuple(
+        replace(c, before=was, after=now) for c in side.changes
+        for was, now in [[follow(schema, doc, names) for doc in c.docs]]))
+
+
 def _follow_mark(schema: Node, doc: Any, mark: Mark, names: Names) -> Mark:
     """The mark as it reads once its side has its new ids: they may stand in its path
     (``panels[chart-3]/title``) and in its values."""
@@ -418,6 +425,8 @@ class _Merge:
             names = renames(self.schema, (base or {}, older, newer), tuple(marks), self.sides)
             for i, new in enumerate(names):
                 docs[i], marks[i] = _followed(self.schema, docs[i], marks[i], new)
+            self.sides = tuple(_followed_changes(self.schema, side, new)
+                               for side, new in zip(self.sides, names[1:], strict=True))
         docs = [_body(d) for d in docs]
         written = tuple(docs)
         for i in (0, 1):

@@ -30,7 +30,7 @@ import hashlib
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from functools import cached_property
+from functools import cached_property, partial
 from typing import Any
 
 from . import conflicts
@@ -169,16 +169,24 @@ class _Told:
             parts[n + 1] = loose(node.ids.kind(self.item(parts[n], parts[n + 1])))
         return "".join(parts)
 
-    def new_id(self, space: str, item_id: str) -> str:
-        """The id an item gets that has to give up its own."""
-        node = self.lists[space][0]
-        said = essence(node.item, self.item(space, item_id))
-        return unique_id(_head(item_id), loose([item_id, said, sorted(self.into(space, item_id))]))
+    def content(self, space: str, item_id: str) -> "str | None":
+        """All an item says but its id, as text; None where it is not there."""
+        node, items = self.lists[space]
+        if item_id not in items:
+            return None
+        said = essence(node.item, {k: v for k, v in self.item(space, item_id).items()
+                                   if k != node.key})
+        return loose([None if said is MISSING else said, sorted(self.into(space, item_id))])
 
 
-def _alone(schema: Node, doc: dict) -> _Told:
-    """A document with none of its ids said. So a new id comes from this document alone,
-    and any later merge finds it again (``_renumbered``)."""
+def _new_id(item_id: str, content: str) -> str:
+    """The id an item gets that has to give up its own."""
+    return unique_id(_head(item_id), loose([item_id, content]))
+
+
+def _alone(schema: Node, doc: Any) -> _Told:
+    """A document with none of its ids said. So the content of an item, and the id made
+    from it, come from this document alone, and a later merge finds them again."""
     return _Told(schema, doc, {node.ids.space: _first_rows(node, _at(doc, path))
                                for path, node in counted_lists(schema)})
 
@@ -194,8 +202,7 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: "tuple[dict, d
     lists = [(path, node, *(_first_rows(node, _at(doc, path)) for doc in docs))
              for path, node in counted_lists(schema)]
     twice = [(path, node, i) for path, node, b, o, n in lists for i in o
-             if i in n and i not in b and not is_unique(i)
-             and not all(_was_deleted(m, conflicts.place(path, i)) for m in marks[1:])]
+             if i in n and i not in b and not is_unique(i)]
     if not twice:
         return out
     # An item may refer to others whose ids are in question as well (a box to the new
@@ -206,14 +213,18 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: "tuple[dict, d
     alone = [_alone(schema, doc) for doc in docs[1:]]
     for path, node, i in twice:
         space = node.ids.space
-        if _one(node, *(t.item(space, i) for t in told), *(t.into(space, i) for t in told)):
+        added = [_added(node, path, i, side) for side in sides]
+        if all(_is_older(m, conflicts.place(path, i), side, when)
+               for m, side, when in zip(marks[1:], sides, added, strict=True)) or \
+                _one(node, *(t.item(space, i) for t in told), *(t.into(space, i) for t in told)):
             continue
-        new = [t.new_id(space, i) for t in alone]
+        new = [_new_id(i, t.content(space, i) or "") for t in alone]
         # The one that was added first keeps the id. But a side may hold the outcome
         # of this very question already (a merge of a merge, a hub record of what git
         # brought before): then that one stands.
-        added = [_added(node, path, i, side) for side in sides]
-        last = 0 if added[0] > added[1] else 1
+        first, second = (min(when, default=side.claim(None).rank)
+                         for when, side in zip(added, sides, strict=True))
+        last = 0 if first > second else 1
         there = [t.lists[space][1] for t in told]
         if new[1 - last] in there[last] and new[last] not in there[1 - last]:
             last = 1 - last
@@ -221,65 +232,90 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: "tuple[dict, d
     return out
 
 
-def _added(node: Keyed, path: tuple, item_id: str, side: Any) -> tuple:
-    """When a side added an item, as something to compare: of the side's changes the
-    first that brought the id (of two it kept it, if they were merged on that side),
-    else the side as a whole."""
-    return min((c.claim(None).rank for c in side.changes
-                for was, now in [[_first_rows(node, _at(doc, path)) for doc in c.docs]]
-                if item_id in now and item_id not in was), default=side.claim(None).rank)
+def _added(node: Keyed, path: tuple, item_id: str, side: Any) -> list:
+    """When a side added an item, as something to compare: each of its changes that
+    brought the id. (Of two, it kept the first, if they were merged on that side.)"""
+    return [c.claim(None).rank for c in side.changes
+            for was, now in [[_first_rows(node, _at(doc, path)) for doc in c.docs]]
+            if item_id in now and item_id not in was]
 
 
-def _was_deleted(marks: dict, place: str) -> bool:
-    """Whether a side asks to keep or delete this item. If both do, it is the item that a
-    third side deleted, and not one that was made twice."""
-    return place in marks and any(c.value is MISSING for c in marks[place].claims.values())
+def _is_older(marks: dict, place: str, side: Any, added: list) -> bool:
+    """Whether an item that is not in the base is older than the base all the same: a
+    third side deleted it, and this one asks whether to keep it, or never added it."""
+    return (bool(side.changes) and not added) or place in marks and any(
+        c.value is MISSING for c in marks[place].claims.values())
 
 
 def _renumbered(schema: Node, docs: tuple, sides: tuple) -> "tuple[dict, dict, dict]":
-    """The items of the base that have a new id on a side, since somebody else had made
-    one with the same number before: that id for the base, and for the side that does not
-    know it yet (of two new ids, the older side's)."""
+    """The items of the base that a side does not have under their id any more, though
+    there is one with it: somebody else had made one with the same number. The new id is
+    for the base, and for the side that does not know it yet."""
     out: tuple[dict, dict, dict] = {}, {}, {}
-    alone: dict[int, _Told] = {}
+    seen: dict[int, _Told] = {}
 
-    def new_id(doc: Any, space: str, i: str) -> "str | None":
-        if id(doc) not in alone:
-            alone[id(doc)] = _alone(schema, doc)
-        told = alone[id(doc)]
-        return told.new_id(space, i) if i in told.lists[space][1] else None
+    def content(doc: Any, space: str, i: str) -> "str | None":
+        if id(doc) not in seen:
+            seen[id(doc)] = _alone(schema, doc)
+        return seen[id(doc)].content(space, i)
 
     for path, node in counted_lists(schema):
         space = node.ids.space
-        base, *both = (_first_rows(node, _at(doc, path)).keys() for doc in docs)
-        fresh = [{i for i in ids - base if is_unique(i)} for ids in both]
-        heads = {i[:-_TAIL] for ids in fresh for i in ids}
-        maybe = [i for i in base if _head(i) in heads and not is_unique(i)]
-        changes = [_before_a_merge(path, node, side, ids) if maybe else []
-                   for side, ids in zip(sides, fresh, strict=True)]
-        for i in maybe:
-            found = []
-            for ids, docs_of in zip(fresh, changes, strict=True):
-                # What a merge calls the item as it is in the base, or as somebody left
-                # it who changed it before that merge.
-                its = {new_id(docs[0], space, i)}
-                steps = [(new_id(was, space, i), new_id(now, space, i)) for was, now in docs_of]
-                while more := {now for was, now in steps if was in its and now} - its:
-                    its |= more
-                found.append(next(iter(sorted(ids & its)), None))
-            new = found[0] or found[1]
-            for names, old in zip(out, (i, found[0] or i, found[1] or i), strict=True):
-                if new and old != new:
+        base = _first_rows(node, _at(docs[0], path)).keys()
+        lines = [_Line(node, path, base, doc, side.changes, partial(content, space=space))
+                 for doc, side in zip(docs[1:], sides, strict=True)]
+        for i in base:
+            if is_unique(i) or not any(line.may_have_lost(i) for line in lines):
+                continue
+            was = content(docs[0], space, i) or ""
+            now = [line.id_of(i, was) for line in lines]
+            new = next((n for n in now if n not in (None, i)), _new_id(i, was))
+            for names, old in zip(out, (i, *now), strict=True):
+                if now != [i, i] and old not in (None, new):
                     names.setdefault(space, {})[old] = new
     return out
 
 
-def _before_a_merge(path: tuple, node: Keyed, side: Any, fresh: set) -> list:
-    """The documents before and after each change of a side, if one of its ``fresh`` ids
-    came with none of them. Then a merge made that id, of an item as it was then."""
-    docs = [c.docs for c in side.changes] if fresh else []
-    was_now = [[_first_rows(node, _at(doc, path)).keys() for doc in pair] for pair in docs]
-    return docs if fresh.difference(*(now - was for was, now in was_now)) else []
+class _Line:
+    """What became of the items of one list on one side."""
+
+    def __init__(self, node: Keyed, path: tuple, base: Any, doc: Any, changes: Iterable,
+                 content: Callable):
+        def ids(doc: Any) -> Any:
+            return _first_rows(node, _at(doc, path)).keys()
+        self.doc, self.content, self.ids = doc, content, ids(doc)
+        self.changes = [(c.docs, ids(c.docs[0]), ids(c.docs[1])) for c in changes]
+        self.brought = {i for _, was, now in self.changes for i in now - was}
+        self.fresh = sorted(i for i in self.ids - base if is_unique(i))
+        self.heads = {i[:-_TAIL] for i in self.fresh}
+
+    def may_have_lost(self, item_id: str) -> bool:
+        return _head(item_id) in self.heads or item_id in self.brought and item_id in self.ids
+
+    def id_of(self, item_id: str, was: str) -> "str | None":
+        """The id an item of the base has here (``was``: its content there); None where it
+        was deleted, and the one that has its id is another."""
+        # What it was like: as in the base, and as somebody left it who changed it before
+        # it got its new id, which a merge made from what it was like then.
+        steps = [(self.content(a, i=item_id), self.content(b, i=item_id))
+                 for (a, b), *_ in self.changes]
+        contents = {was}
+        while more := {b for a, b in steps if a in contents and b} - contents:
+            contents |= more
+        ids = {_new_id(item_id, c) for c in contents}
+        for i in self.fresh:
+            if i in ids:
+                return i
+        if item_id not in self.ids:
+            return item_id
+        # It may have got the id from something older than the base, if two merges met.
+        if self.content(self.doc, i=item_id) not in contents:
+            for i in self.fresh:
+                if i not in self.brought and self.content(self.doc, i=i) in contents:
+                    return i
+        gone = (None in (b for a, b in steps if a in contents)
+                or any(ids & (a - b) for _, a, b in self.changes))
+        return None if gone and item_id in self.brought else item_id
 
 
 def kept_items(schema: Node, base: dict, older: dict, newer: dict,
