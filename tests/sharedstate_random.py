@@ -28,7 +28,6 @@ from ferrodac.core.sharedstate.types import (
     Set,
     Silent,
     Value,
-    highest,
     newer_wins,
 )
 

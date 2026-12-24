@@ -151,8 +151,9 @@ def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names) -> Any:
             child = node.node_of(k)
             if k in value:
                 out[k] = _filled(child, v, value[k], side, kept)
-            elif not (k in node.fields and child.optional and side.knows(child.since)
-                      and (child.in_record or not side.record)) or mentions(child, v, kept):
+            elif not (k in node.fields and (child.optional or isinstance(child, Silent))
+                      and side.knows(child.since) and (child.in_record or not side.record)
+                      ) or mentions(child, v, kept):
                 out[k] = v
         return out
     if isinstance(node, Map):
@@ -230,22 +231,61 @@ class _Cell(NamedTuple):
     marks: dict
 
 
+class _Place:
+    """A place in the document: a step below the place ``up``. ``node`` is the node of
+    the container it is in, ``values`` what the three documents have here. From it a
+    mark gets its path and its label, which are made only when one is needed."""
+    __slots__ = ("_path", "key", "node", "up", "values")
+
+    def __init__(self, up: "_Place | None" = None, node: Any = None, key: Any = "",
+                 values: tuple = ()):
+        self.up, self.node, self.key, self.values = up, node, key, values
+        self._path: str | None = "" if up is None else None
+
+    @property
+    def path(self) -> str:
+        if self._path is None:
+            up, node, key = self.up.path if self.up else "", self.node, self.key
+            if isinstance(node, Record):
+                self._path = (up + conflicts.field_step(_name(key))).removeprefix("/")
+            elif isinstance(node, Map):
+                self._path = up + conflicts.entry_step(key)
+            elif key[0]:
+                self._path = up + conflicts.entry_step(*key)
+            else:                       # an item without an id
+                self._path = up + f"[~={hashlib.sha256(key[1].encode()).hexdigest()[:10]}]"
+        return self._path
+
+    def words(self, inner: bool = False) -> list:
+        """What a person calls it, step by step. A container that something ``inner`` is
+        named in goes without: ``Chart "Pressure" > title``, not ``panels > ...``."""
+        if self.up is None:
+            return []
+        node, key, above = self.node, self.key, self.up.words(inner=True)
+        if isinstance(node, Record):
+            child = _child(node, key)
+            return above if inner and not isinstance(child, Value) else \
+                [*above, child.label or _name(key)]
+        item = next((v for v in self.values if isinstance(v, dict)), None)
+        name = node.name(item) if isinstance(node, Keyed) and node.name and item else ""
+        return [*above, name or f'{node.label or "entry"} "{_name(key)}"']
+
+
 class _Merge:
-    """One merge. The walk goes down the schema; a place is known by its ``trail``, the
-    (node, key, values) of every step to it, from which a mark gets its path and label
-    (only when one is needed)."""
+    """One merge: the walk down the schema, and the marks it leaves."""
 
     def __init__(self, schema: Node, sides: "tuple[Side, Side]", title: str):
-        self.schema, self.sides, self.title = schema, sides, title
+        self.schema, self.sides = schema, sides
+        self.title = title or schema.label or "This file"
         self.kept: tuple[Names, Names] = ({}, {})
         self.marks: dict[str, Mark] = {}
-        self.marked = False             # whether any document brought marks along
-        self.leaves: set[str] = set()   # then: the places visited, of single values ...
+        self.marked = False             # whether any document brought marks along; then:
+        self.asked: dict[str, set] = {}     # the fields they are on or in, by container
+        self.leaves: set[str] = set()       # the places visited, of single values ...
         self.places: dict[str, Any] = {}    # ... and of containers, with the result
 
     def run(self, base: Any, older: Any, newer: Any) -> Merged:
-        docs = [older, newer]
-        marks = [conflicts.read(d) for d in docs]
+        docs, marks = [older, newer], [conflicts.read(d) for d in (older, newer)]
         if older is not None and newer is not None:
             names = renames(self.schema, base or {}, older, newer)
             for i in (0, 1):
@@ -253,13 +293,16 @@ class _Merge:
             self.kept = kept_items(self.schema, base or {}, *docs)
         docs = [_body(d) for d in (base, *docs)]
         marks = [conflicts.read(base), *marks]
-        self.marked = any(marks)
+        for path in {p for side in marks for p in side}:
+            self.marked = True
+            for container, name in conflicts.fields(path):
+                self.asked.setdefault(container, set()).add(name)
         for i in (0, 1):
             if docs[i + 1] is not MISSING:
                 docs[i + 1] = _filled(self.schema, docs[0], docs[i + 1], self.sides[i],
                                       self.kept[i])
         b, o, n = map(_Cell, docs, marks)
-        value = self.merge(self.schema, b, o, n, (), entry=True)
+        value = self.merge(self.schema, b, o, n, _Place(), entry=True)
         if value is MISSING:
             return Merged(None)
         self.carry_unknown(*marks)
@@ -270,7 +313,7 @@ class _Merge:
             value = self.schema.arranged(value) if isinstance(self.schema, Record) else value
         return Merged(value, found)
 
-    def merge(self, declared: Node, b: _Cell, o: _Cell, n: _Cell, trail: tuple,
+    def merge(self, declared: Node, b: _Cell, o: _Cell, n: _Cell, at: _Place,
               entry: bool = False) -> Any:
         """The merged value of one place, MISSING for none. ``entry``: it is an item of
         a map or a list (or the file), so missing means deleted."""
@@ -282,45 +325,32 @@ class _Merge:
                 return MISSING if b.value is not MISSING else \
                     n.value if o.value is MISSING else o.value
             return node.rule(b.value, o.value, n.value)
-        if isinstance(node, Value) or self.marked and self.whole_question(b, o, n, trail):
-            return self.leaf(b, o, n, trail, entry)
+        if isinstance(node, Value):
+            return self.leaf(b, o, n, at, entry)
         if isinstance(node, Set):
             return _merged_set(b.value, o.value, n.value)
-        if entry or isinstance(node, Record) and self.as_entry(node, b, o, n, trail):
-            return self.entry(node, b, o, n, trail)
-        return self.container(node, b, o, n, trail)
+        marks = [m for c in (b, o, n) if (m := c.marks.get(at.path))] if self.marked else []
+        if any(m.whole for m in marks):     # while two whole values of it stand against
+            return self.leaf(b, o, n, at, entry)            # each other, it is one value
+        if entry or marks or isinstance(node, Record) and _removed(node, b, o, n):
+            return self.entry(node, b, o, n, at)
+        return self.container(node, b, o, n, at)
 
-    def as_entry(self, node: Record, b: _Cell, o: _Cell, n: _Cell, trail: tuple) -> bool:
-        """Whether an object in a field was removed as a whole. One that is left out
-        when all its fields are cleared (a panel's state) is an empty one: its fields
-        merge one by one. But nobody clears a field that is always written, so without
-        it that object is gone, and that stands against an edit as with an entry."""
-        if b.value is not MISSING and MISSING in (o.value, n.value) and any(
-                k not in node.fields or not node.fields[k].optional
-                for k in b.value if not isinstance(node.node_of(k), Silent)):
-            return True
-        return self.marked and any(_path(trail) in c.marks for c in (b, o, n))
-
-    def whole_question(self, *cells_and_trail: Any) -> bool:
-        """Whether two whole values of a container stand against each other here: while
-        that is open, it is one value."""
-        *cells, trail = cells_and_trail
-        path = _path(trail)
-        return any(path in c.marks and c.marks[path].whole for c in cells)
-
-    def leaf(self, b: _Cell, o: _Cell, n: _Cell, trail: tuple, entry: bool) -> Any:
+    def leaf(self, b: _Cell, o: _Cell, n: _Cell, at: _Place, entry: bool) -> Any:
         """One value."""
         got = one_sided(b.value, o.value, n.value)
         if not self.marked and got is not BOTH:
             return got
-        path = _path(trail)
-        self.leaves.add(path)
+        self.leaves.add(at.path)
 
         def mark_of(c: _Cell) -> "Mark | None":
-            m = c.marks.get(path)
+            m = c.marks.get(at.path)
             if m is None or not equal(m.in_force, c.value):
-                return None
-            return conflicts.with_values(m)
+                return None             # decided: the field was edited since
+            m = conflicts.with_values(m)
+            damaged = isinstance(at.key, tuple) and isinstance(at.node, Record) and any(
+                not isinstance(v.value, (dict, type(MISSING))) for v in m.claims.values())
+            return None if damaged else m
         base = None if b.value is MISSING else Claim(b.value)
         base_mark = mark_of(b)
         stands = [Stand(self.claim(i, c.value), not equal(c.value, b.value), mark_of(c),
@@ -330,61 +360,55 @@ class _Merge:
             return got
         if got is BOTH or any(s.changed or base_mark and not s.mark for s in stands):
             got = conflicts.in_force(claims, entry).value
-        self.conflict(path, trail, claims, got, b.value, stands)
+        self.conflict(at, claims, got, b.value, stands)
         return got
 
-    def entry(self, node: Node, b: _Cell, o: _Cell, n: _Cell, trail: tuple) -> Any:
+    def entry(self, node: Node, b: _Cell, o: _Cell, n: _Cell, at: _Place) -> Any:
         """An item with parts of its own: first whether it stays, then its parts."""
         there = o.value is not MISSING and n.value is not MISSING
         if there and not self.marked:
-            return self.container(node, b, o, n, trail)
-        path = _path(trail)
-        self.leaves.discard(path)
+            return self.container(node, b, o, n, at)
 
         def changed(c: _Cell) -> bool:
             return c.value is not b.value and (
                 MISSING in (b.value, c.value) or edited(node, b.value, c.value)
-                or self.is_kept(trail))
+                or self.is_kept(at))
 
         def mark_of(c: _Cell) -> "Mark | None":
-            m = c.marks.get(path)
+            m = c.marks.get(at.path)
             if m is None or c.value is MISSING:
                 return None
             if m.in_force is MISSING:           # the file itself, see ``conflict``
-                return None if path in b.marks and changed(c) else m
+                return None if at.path in b.marks and changed(c) else m
             return None if edited(node, m.in_force, c.value) else m
-        base_mark = mark_of(b)
         stands = [Stand(self.claim(i, MISSING if c.value is MISSING else KEPT), changed(c),
                         mark_of(c), self.sides[i].knows(conflicts.SINCE))
                   for i, c in enumerate((o, n))]
         base = None if b.value is MISSING else Claim(KEPT)
-        claims = conflicts.weigh(base, base_mark, *stands)
+        claims = conflicts.weigh(base, mark_of(b), *stands)
         if not there and not any(c.value is KEPT for c in claims.values()):
             return MISSING
         # a side without the item says nothing about its parts: there it is as the base
         value = self.container(node, b, b if o.value is MISSING else o,
-                               b if n.value is MISSING else n, trail)
+                               b if n.value is MISSING else n, at)
         if len(claims) > 1:
-            self.conflict(path, trail, claims, value if trail else MISSING, MISSING, stands)
+            self.conflict(at, claims, value if at.up else MISSING, MISSING, stands)
         return value
 
-    def is_kept(self, trail: tuple) -> bool:
+    def is_kept(self, at: _Place) -> bool:
         """Whether one side deleted this item and the other edited its links."""
-        if not trail:
-            return False
-        parent, key, _ = trail[-1]
-        return isinstance(parent, Keyed) and parent.ids is not None and any(
-            key[0] in names.get(parent.ids.space, {}) for names in self.kept)
+        return isinstance(at.node, Keyed) and at.node.ids is not None and any(
+            at.key[0] in names.get(at.node.ids.space, {}) for names in self.kept)
 
-    def container(self, node: Node, b: _Cell, o: _Cell, n: _Cell, trail: tuple) -> Any:
+    def container(self, node: Node, b: _Cell, o: _Cell, n: _Cell, at: _Place) -> Any:
         """The parts of an object or a list. A missing container is an empty one."""
         pb, po, pn = (_parts(node, c.value) for c in (b, o, n))
         out = {}
-        for key in {**po, **pn}:
+        for key in {**po, **pn, **self.asked_in(node, at)}:
             vb, vo, vn = (p.get(key, MISSING) for p in (pb, po, pn))
-            child = _child(node, key)
-            v = self.merge(child, _Cell(vb, b.marks), _Cell(vo, o.marks), _Cell(vn, n.marks),
-                           (*trail, (node, key, (vb, vo, vn))), not isinstance(node, Record))
+            v = self.merge(_child(node, key), _Cell(vb, b.marks), _Cell(vo, o.marks),
+                           _Cell(vn, n.marks), _Place(at, node, key, (vb, vo, vn)),
+                           entry=not isinstance(node, Record))
             if v is not MISSING:
                 out[key] = v
         was, in_o, in_n = (c.value is not MISSING for c in (b, o, n))
@@ -392,61 +416,60 @@ class _Merge:
             return MISSING
         value = _whole(node, out, pb, po, pn)
         if self.marked:
-            self.places[_path(trail)] = value
+            self.places[at.path] = value
         return value
+
+    def asked_in(self, node: Node, at: _Place) -> dict:
+        """The fields of this object that carry a mark: a field may be cleared on both
+        sides, and still be asked about."""
+        if not self.marked or not isinstance(node, Record):
+            return {}
+        groups = {_name(keys): keys for keys in node.together.values()}
+        return {groups.get(name, name): None for name in self.asked.get(at.path, ())}
 
     def claim(self, i: int, value: Any) -> Claim:
         s = self.sides[i]
         return Claim(value, s.stamp, s.ref, s.by, s.bench)
 
-    def conflict(self, path: str, trail: tuple, claims: dict, in_force: Any, base: Any,
+    def conflict(self, at: _Place, claims: dict, in_force: Any, base: Any,
                  stands: list) -> None:
         """Mark a place. A mark that was there keeps its label and its base, so benches
         that merge the same edits in another order write the same. (The mark on a file
         as a whole has no ``in_force``: that would be a copy of the file in the file.)"""
         old = next((s.mark for s in stands if s.mark is not None), None)
-        self.marks[path] = Mark(path, old.label if old else self.label(trail),
-                                old.base if old else base, in_force, claims)
-
-    def label(self, trail: tuple) -> str:
-        """``Chart "Pressure" > title``."""
-        words = []
-        for i, (node, key, values) in enumerate(trail):
-            child = _child(node, key)
-            if isinstance(node, Record):
-                if i == len(trail) - 1 or isinstance(child, (Value, Set)):
-                    words.append(child.label or _name(key))
-            elif isinstance(node, Keyed):
-                item = next((v for v in values if isinstance(v, dict)), None)
-                words.append((item and node.name and node.name(item))
-                             or f'{node.label or "entry"} "{key[0]}"')
-            else:
-                words.append(f'{node.label or "entry"} "{key}"')
-        return " > ".join(words) or self.title or self.schema.label or "This file"
+        label = old.label if old else " > ".join(at.words()) or self.title
+        self.marks[at.path] = Mark(at.path, label, old.base if old else base, in_force,
+                                   claims)
 
     def carry_unknown(self, base: dict, older: dict, newer: dict) -> None:
         """The marks on places this schema does not know: a later version's, below what
         is one value here. They stay, unless a side dropped them. (A mark on an item
         that is gone is gone with it.)"""
         for path, mark in {**newer, **older}.items():
-            if path in self.marks or path in self.leaves:
-                continue
+            if path in self.leaves or path in self.places:
+                continue                # looked at: marked again, or decided
             if path in base and not (path in older and path in newer):
                 continue
-            if path in self.places:
-                if not equal(mark.in_force, self.places[path]):
-                    continue
-            elif not any(path.startswith((p + "/", p + "[")) for p in self.leaves):
-                continue
-            claims = dict(mark.claims)
-            for claim in newer[path].claims.values() if path in newer else ():
-                conflicts.add(claims, claim)
-            self.marks[path] = replace(mark, claims=claims)
+            if any(path.startswith((p + "/", p + "[")) for p in self.leaves):
+                claims = dict(mark.claims)
+                for claim in newer[path].claims.values() if path in newer else ():
+                    conflicts.add(claims, claim)
+                self.marks[path] = replace(mark, claims=claims)
 
 
 # --- parts and wholes ------------------------------------------------------------------
 # A container as {key: part}: the fields of a Record (keys that belong together as one
 # part, under the tuple of their names), the entries of a Map, the rows of a Keyed list.
+
+def _removed(node: Record, b: _Cell, o: _Cell, n: _Cell) -> bool:
+    """Whether a side removed the object in a field as a whole. One that is left out
+    when all its fields are cleared (a panel's state) is only empty: its fields merge
+    one by one. But nobody clears a field that is always written, so without it that
+    object is gone, and that stands against an edit as with an entry."""
+    return b.value is not MISSING and MISSING in (o.value, n.value) and any(
+        k not in node.fields or not (node.fields[k].optional
+                                     or isinstance(node.fields[k], Silent)) for k in b.value)
+
 
 def _body(doc: Any) -> Any:
     if doc is None:
@@ -478,7 +501,10 @@ def _child(node: Any, key: Any) -> Node:
 
 
 def _name(key: Any) -> str:
-    return "+".join(key) if isinstance(key, tuple) else key
+    """The text of a key: of a group ``y_min+y_max``, of a row its id."""
+    if isinstance(key, tuple):
+        return key[0] if isinstance(key[1], int) else "+".join(key)
+    return key
 
 
 def _whole(node: Any, parts: dict, base: dict, older: dict, newer: dict) -> Any:
@@ -495,20 +521,6 @@ def _whole(node: Any, parts: dict, base: dict, older: dict, newer: dict) -> Any:
         [parts[k] for k in order]
 
 
-def _path(trail: tuple) -> str:
-    out = []
-    for node, key, _ in trail:
-        if isinstance(node, Record):
-            out.append(conflicts.field_step(_name(key)))
-        elif isinstance(node, Map):
-            out.append(conflicts.entry_step(key))
-        elif key[0]:
-            out.append(conflicts.entry_step(*key))
-        else:                           # an item without an id
-            out.append(f"[~={hashlib.sha256(key[1].encode('utf-8')).hexdigest()[:10]}]")
-    return "".join(out).removeprefix("/")
-
-
 def _merged_set(base: Any, older: Any, newer: Any) -> Any:
     """Every member both sides have, or one of them added."""
     was, o, n = ({loose(v): v for v in side} if side is not MISSING else {}
@@ -522,27 +534,25 @@ def _merged_set(base: Any, older: Any, newer: Any) -> Any:
 
 def _braid(base: Iterable, older: Iterable, newer: Iterable, alive: Iterable) -> list:
     """The order of the ``alive`` keys. Those both sides have come in the order of the
-    side that changed it (both did: the newer side's). One that only one side has comes
-    after the one it followed there. Where both added something in the same place, the
-    additions are woven together by key: so it does not matter which bench's were
-    merged first."""
+    side that changed it (both did, or neither: the newer side's). One that only one
+    side has comes after the one it followed there. Where both added something in the
+    same place, the additions are woven together by key: so it does not matter which
+    bench's were merged first."""
     alive = dict.fromkeys(alive)
-    o, n = ([k for k in side if k in alive] for side in (older, newer))
-    both = dict.fromkeys(k for k in o if k in dict.fromkeys(n))
-    was = [k for k in base if k in both]
-    known = dict.fromkeys(was)
-    lead = o if [k for k in n if k in known] == was else n
+    b, o, n = (dict.fromkeys(k for k in side if k in alive) for side in (base, older, newer))
+    moved_o, moved_n = ([k for k in side if k in b] != [k for k in b if k in side]
+                        for side in (o, n))
+    lead = o if moved_o and not moved_n else n
     added: dict = {}                    # {the key before, None at the start: two runs}
-    for i, side in enumerate((o, n)):
+    for i, (side, other) in enumerate(((o, n), (n, o))):
         before = None
         for k in side:
-            if k in both:
+            if k in other:
                 before = k
             else:
                 added.setdefault(before, ([], []))[i].append(k)
-    out = []
-    for k in (None, *(k for k in lead if k in both)):
-        if k is not None:
-            out.append(k)
-        out += merge_sorted(*added.get(k, ((), ())))
+    out = list(merge_sorted(*added.get(None, ())))
+    for k in lead:
+        if k in o and k in n:
+            out += [k, *merge_sorted(*added.get(k, ()))]
     return out

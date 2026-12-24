@@ -209,8 +209,8 @@ def rows(node: Keyed, items: list) -> dict:
     for item in items:
         rid = item.get(node.key) if isinstance(item, dict) else None
         n = 0
-        while ((k := (rid, n) if isinstance(rid, str) else ("", f"{loose(item)} {n}"))
-               in out):
+        while ((k := (rid, n) if isinstance(rid, str) and rid
+                else ("", f"{loose(item)} {n}")) in out):
             n += 1
         out[k] = item
     return out

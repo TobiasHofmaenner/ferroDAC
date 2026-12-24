@@ -231,11 +231,21 @@ def split(path: str) -> list:
     out = []
     for name, key in _STEP.findall(path):
         text, _, nth = (name or key).partition("~+")
-        text = "" if text == "~e" else text
-        for ch, esc in reversed(_ESCAPES):
-            text = text.replace(esc, ch)
-        out.append((not name, text, int(nth) if nth.isdecimal() else 0))
+        out.append((not name, _plain(text), int(nth) if nth.isdecimal() else 0))
     return out
+
+
+def fields(path: str) -> list:
+    """Every field a path goes through: ``(the path of the object it is in, name)``."""
+    return [(path[:m.start()], _plain(m[1])) for m in _STEP.finditer(path) if m[1]]
+
+
+def _plain(text: str) -> str:
+    if text == "~e":
+        return ""
+    for ch, esc in reversed(_ESCAPES):
+        text = text.replace(esc, ch)
+    return text
 
 
 def renamed_mark(mark: Mark, path: str, change: Any) -> Mark:
