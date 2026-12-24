@@ -160,6 +160,21 @@ def test_a_hub_record_does_not_clear_what_it_cannot_carry():
 
 # --- what nobody did on purpose ----------------------------------------------------------------
 
+def test_what_a_hub_record_cannot_carry_is_no_edit_against_it():
+    """The base is a record, too. That it lacks a field does not mean the file got it since."""
+    schema = Record({"marks": Keyed("id", Record({
+        "id": Value(), "t": Value(), "colour": Value(in_record=False)}))})
+    base = {"marks": [{"id": "a", "t": 1}, {"id": "b", "t": 1}]}
+    file = {"marks": [{"id": "a", "t": 1, "colour": "red"}, {"id": "b", "t": 2, "colour": "red"}]}
+    bob = dataclasses.replace(BOB, record=True)
+    got = both_ways(schema, base, file, {"marks": []}, (ANNA, bob))
+    assert got["marks"] == file["marks"][1:], "a goes; b was moved here, and asks"
+    assert len(got["_conflicts"]) == 1
+    got = both_ways(schema, base, file, {"marks": [{"id": "a", "t": 5}, {"id": "b", "t": 1}]},
+                    (ANNA, bob))
+    assert got == {"marks": [{"id": "a", "t": 5, "colour": "red"}, file["marks"][1]]}
+
+
 def test_what_the_app_rewrites_by_itself_never_conflicts():
     base = screen(chart(1, "P"), {"id": "box-2", "kind": "box", "title": "Box"}, modified="1")
     ours = screen(chart(1, "P", state={"log": False}), modified="3", format=2,

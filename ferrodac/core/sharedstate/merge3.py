@@ -106,7 +106,8 @@ class Side(Author):
 
     ``version``: the OLDEST version of ferroDAC that wrote the file there since the
     base, None when unknown (1.4.0 left no trace), which counts as old. ``record``: this
-    side is a hub record, which carries only part of a file (``Node.in_record``).
+    side is a hub record, which carries only part of a file (``Node.in_record``), and
+    the base is the record that was applied before it.
 
     ``changes``: what happened to the file on this side since the base, change by
     change, without the merges. It is only needed when there is a conflict, and may be
@@ -220,6 +221,27 @@ def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names, gone: Na
         have = {loose(v) for v in value}
         return value + [v for v in _mentioning(node, base, kept) if loose(v) not in have]
     return value
+
+
+def _unsaid(node: Node, base: Any, value: Any) -> Any:
+    """``base`` with what a hub record cannot carry as ``value``, the side that is no
+    record, has it. For the base is a record then as well, and that it lacks such a field
+    does not make the field an edit: else every bookmark with one, when a colleague
+    deletes it, would ask Keep or Delete."""
+    node = pick(node, base, value)
+    if isinstance(node, Record):
+        out = {k: _unsaid(node.node_of(k), v, value[k]) if k in value else v
+               for k, v in base.items()}
+        return {**out, **{k: v for k, v in value.items()
+                          if k not in base and not node.node_of(k).in_record}}
+    if isinstance(node, Map):
+        return {k: _unsaid(node.item, v, value[k]) if k in value else v
+                for k, v in base.items()}
+    if isinstance(node, Keyed):
+        now = rows(node, value)
+        return [_unsaid(node.item, v, now[k]) if k in now else v
+                for k, v in rows(node, base).items()]
+    return base
 
 
 def _equal(a: Any, b: Any) -> bool:
@@ -386,6 +408,9 @@ class _Merge:
             for i in (0, 1):
                 docs[i], marks[i] = _followed(self.schema, docs[i], marks[i], names[i])
         docs = [_body(d) for d in (base, *docs)]
+        for i in (0, 1):
+            if self.sides[i].record and MISSING not in docs:
+                docs[0] = _unsaid(self.schema, docs[0], docs[2 - i])
         marks = [conflicts.read(base), *marks]
         for i in (0, 1):
             for path, mark in marks[i + 1].items():
