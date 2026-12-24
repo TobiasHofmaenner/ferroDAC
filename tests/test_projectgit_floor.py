@@ -668,17 +668,20 @@ def test_the_backup_is_on_the_disk_before_it_counts(tmp_path, git_isolated, monk
     from ferrodac.core import projectgit
     a, ra, _other, _ro = _bench_and_colleague(tmp_path, {"f.txt": "1\n"})
     _write(a, "working.json", "{}")
-    flushed, real = [], os.fsync
+    flushed, real, fsync = [], projectgit._on_disk, os.fsync
+    done = []
+    monkeypatch.setattr(projectgit.os, "fsync", lambda fd: done.append(fsync(fd)))
 
-    def fsync(fd):
+    def on_disk(path):
+        real(path)
         assert ra.backup_due()
-        real(fd)
-        flushed.append(os.fstat(fd).st_ino)
-    monkeypatch.setattr(projectgit.os, "fsync", fsync)
+        flushed.append(path)
+    monkeypatch.setattr(projectgit, "_on_disk", on_disk)
     assert ra.back_up(str(tmp_path / "bk"))[0]
     note = ra.backup()
-    for path in (note["bundle"], os.path.join(note["copies"], "working.json")):
-        assert os.stat(path).st_ino in flushed, path
+    assert sorted(flushed) == sorted([
+        note["bundle"], os.path.join(note["copies"], "working.json")])
+    assert len(done) == 2
 
 
 def test_going_back_gives_the_project_as_it_was(tmp_path, git_isolated):
