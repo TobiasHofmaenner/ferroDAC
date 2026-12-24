@@ -59,15 +59,18 @@ def test_history_skips_unconvertible_reals_without_dropping_the_batch():
 
 
 # -- StoreWriter: a backward clock step rolls the key's epoch ----------------------
-def _raw_epochs(path, key) -> dict:
+def _raw_epochs(store, key) -> dict:
     """{epoch: (attrs, committed t)} of ``key`` through a fresh raw zarr root (no
-    store caches), in the order the source lists its epochs."""
-    g = zarr.open_group(store=str(path), mode="r")[ZarrStore._gname(key)]
+    store caches), in the order the source lists its epochs. Under the store's lock,
+    like every read of the app: the rollup worker may be writing the epoch a roll just
+    closed, and Windows does not open a file that is being replaced."""
     out = {}
-    for ep in g.attrs.get("epochs", []):
-        eg = g[ep]
-        a = dict(eg.attrs)
-        out[ep] = (a, np.asarray(eg["t"][:int(a.get("n", 0))]))
+    with store._lock:
+        g = zarr.open_group(store=store.path, mode="r")[ZarrStore._gname(key)]
+        for ep in g.attrs.get("epochs", []):
+            eg = g[ep]
+            a = dict(eg.attrs)
+            out[ep] = (a, np.asarray(eg["t"][:int(a.get("n", 0))]))
     return out
 
 
@@ -94,7 +97,7 @@ def test_writer_rolls_epoch_on_backward_step(tmp_path):
     _feed(w, key, ta, va)
     _feed(w, key, tb, vb)
     assert w.flush_all() == []
-    eps = _raw_epochs(path, key)
+    eps = _raw_epochs(store, key)
     assert list(eps) == [w._epoch, f"{w._epoch}-c1"]
     for ep, (a, t) in eps.items():
         assert np.all(np.diff(t) >= 0), ep
@@ -129,7 +132,7 @@ def test_equal_timestamps_do_not_roll(tmp_path):
     w = StoreWriter(store, clock=FakeClock())
     w.feed([Reading("d", "p", T0, 1.0), Reading("d", "p", T0, 2.0)])
     assert w.flush_all() == []
-    eps = _raw_epochs(path, "d/p")
+    eps = _raw_epochs(store, "d/p")
     assert list(eps) == [w._epoch]
     t, v = store.read_raw("d/p", T0 - 1, T0 + 1)
     assert t.tolist() == [T0, T0] and v.tolist() == [1.0, 2.0]
@@ -149,7 +152,7 @@ def test_roll_cap_then_drop(tmp_path):
         ts += [T0 + 100 + k, T0 + k]
     w.feed([Reading("d", "p", t, float(i)) for i, t in enumerate(ts)])
     assert w.flush_all() == []
-    eps = _raw_epochs(path, "d/p")
+    eps = _raw_epochs(store, "d/p")
     assert list(eps) == [w._epoch, f"{w._epoch}-c1", f"{w._epoch}-c2"]
     for ep, (a, t) in eps.items():
         assert np.all(np.diff(t) >= 0) and not a.get("nonmono"), ep
@@ -170,7 +173,7 @@ def test_rolled_epochs_finalized_on_stop(tmp_path):
     _feed(w, "d/p", T0 + np.arange(1000.0), np.arange(1000.0))
     _feed(w, "d/p", T0 + 500.5 + np.arange(1000.0), np.arange(1000.0))
     w.stop()
-    eps = _raw_epochs(path, "d/p")
+    eps = _raw_epochs(store, "d/p")
     assert list(eps) == [w._epoch, f"{w._epoch}-c1"]
     for ep, (a, _t) in eps.items():
         assert a["dirty"] is False, ep
@@ -217,7 +220,7 @@ def test_trace_backward_step_rolls_trace_epoch(tmp_path):
     for t, y in zip(tb, yb, strict=True):
         w.feed([Reading("d", "spec", float(t), Trace(x=x, y=y))])
     assert w.flush_all() == []
-    eps = _raw_epochs(path, "d/spec")
+    eps = _raw_epochs(store, "d/spec")
     assert list(eps) == [f"{w._epoch}__t0", f"{w._epoch}-c1__t0"]
     for ep, (a, _t) in eps.items():
         assert not a.get("nonmono"), ep
@@ -288,13 +291,13 @@ def test_non_finite_timestamp_never_poisons_the_clock_check(tmp_path):
     assert w.flush_all() == []
     st = w.stats()
     assert st["errors"] == 3 and st["clock_steps"] == 2 and st["ooo_dropped"] == 0
-    eps = _raw_epochs(path, "d/p")
+    eps = _raw_epochs(store, "d/p")
     assert list(eps) == [w._epoch, f"{w._epoch}-c1"]
     assert eps[w._epoch][1].tolist() == [T0 + 5.0]
     assert eps[f"{w._epoch}-c1"][1].tolist() == [T0]
     t, v = store.read_raw("d/p", T0 - 1, T0 + 10)
     assert t.tolist() == [T0, T0 + 5.0] and v.tolist() == [4.0, 1.0]
-    teps = _raw_epochs(path, "d/spec")
+    teps = _raw_epochs(store, "d/spec")
     assert list(teps) == [f"{w._epoch}__t0", f"{w._epoch}-c1__t0"]
     assert sum(len(b[0]) for b in store.read_raw_trace("d/spec", T0 - 1, T0 + 10)) == 2
     w.stop()
