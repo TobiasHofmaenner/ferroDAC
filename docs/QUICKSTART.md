@@ -58,6 +58,8 @@ A gauge you plug into a running TPG 256 A gets its channel by itself within abou
 seconds; the status bar says so. If the project shows that controller, the channel
 appears in **Sources**; route it to a chart as usual. When you unplug a gauge its channel
 stays and reads *No sensor*.
+If somebody changes the unit at the controller, ferroDAC notices within about five seconds
+and keeps showing the unit it started with, converted.
 
 ## 3. Put a signal on a chart
 

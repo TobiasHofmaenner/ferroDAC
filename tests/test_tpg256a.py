@@ -2,9 +2,10 @@
 
 Identification (TID tokens -> gauges), probing (unit / firmware / states, retries,
 baud fallback), the read path (status mapping, retry, link drop and the throttled
-reopen), the SEN write, gauges plugged in or swapped while it runs, and discovery. The instrument is ``TPGResponder`` behind
-``FakePfeifferSerial`` (tests/pfeiffer_fake.py); the driver's clock is a
-``faults.FakeClock`` and its sleeps advance it instantly.
+reopen), the SEN write, gauges plugged in or swapped and the unit changed while it
+runs, and discovery. The instrument is ``TPGResponder`` behind ``FakePfeifferSerial``
+(tests/pfeiffer_fake.py); the driver's clock is a ``faults.FakeClock`` and its sleeps
+advance it instantly.
 """
 
 import math
@@ -451,18 +452,117 @@ def test_a_reply_that_does_not_repeat_makes_no_channel(tpg):
     assert _ids(dev)[0] == ["ch1", "ch2", "ch4", "ch5", "ch6"] and dev._link is not None
 
 
-@pytest.mark.parametrize("hurt", [
-    lambda t: t.resp.fail_next("TID"), lambda t: t.fake.drop_next_reply(),
-    lambda t: t.fake.fragment_next(4, skip=1)], ids=["refused", "silent", "cut"])
-def test_a_failed_look_costs_nothing(tpg, hurt):
+# How an exchange fails: refused at once, no data after the ACK, a data line cut short.
+HURT = {
+    "refused": lambda t, cmd: t.resp.fail_next(cmd),
+    "silent": lambda t, cmd: t.resp.after(cmd, 1, t.fake.drop_next_reply),
+    "cut": lambda t, cmd: t.resp.after(cmd, 1, lambda: t.fake.fragment_next(1, skip=1)),
+}
+
+
+@pytest.mark.parametrize("cmd", ["TID", "UNI"])
+@pytest.mark.parametrize("how", HURT)
+def test_a_failed_look_costs_nothing(tpg, how, cmd):
     dev = _device(tpg)
     tpg.resp.idents[2] = "PKR"
-    hurt(tpg)
+    HURT[how](tpg, cmd)
     _look(tpg, dev)
     assert dev._link is not None and dev._last_error is None and not dev.take_sink_dirty()
     assert dev._read(_src(dev, "ch1")) == (8.4e-07, 0)
     _look(tpg, dev)
     assert "ch3" in _ids(dev)[0]
+
+
+@pytest.mark.parametrize("how", HURT)
+def test_a_new_gauge_never_shows_off_while_its_high_voltage_is_on(tpg, how):
+    """Without a clear answer to "which are on" the gauge waits for the next look."""
+    dev = _device(tpg)
+    dev._before_cycle()
+    tpg.resp.idents[2], tpg.resp.states[2] = "PKR", 2
+    HURT[how](tpg, "SEN")
+    _look(tpg, dev)
+    assert "ch3" not in _ids(dev)[0] and dev._link is not None
+    _look(tpg, dev)
+    assert "ch3" in _ids(dev)[0] and dev._sink_values["sen3"] is True
+
+
+def test_a_gauge_without_a_switch_needs_no_answer_about_switches(tpg):
+    dev = _device(tpg)
+    dev._before_cycle()
+    tpg.resp.idents[2] = "TPR"
+    tpg.resp.fail_next("SEN", 99)
+    _look(tpg, dev)
+    assert "ch3" in _ids(dev)[0]
+
+
+def test_an_error_of_the_old_gauge_goes_with_it(tpg):
+    dev = _device(tpg)
+    dev.note_op_error("sink:sen2", "NAK")
+    dev.note_op_error("sink:sen5", "NAK")
+    tpg.resp.idents[1] = "CMR"                        # was a cold cathode: no toggle now
+    _look(tpg, dev)
+    assert dev.describe().last_error == "CH5 FullRange CC on write failed: NAK"
+
+
+def test_a_late_poll_cycle_never_opens_the_port_again(tpg):
+    """The poll thread outlives stop() while the controller does not answer; the port it
+    opened then stayed open, unclaimed, with nobody left to close it."""
+    dev = _device(tpg)
+    dev.stop()
+    dev.disconnect()
+    opened = len(tpg.port.opens)
+    tpg.clock.advance(60)
+    dev._before_cycle()
+    value, status = dev._read(_src(dev, "ch1"))
+    assert dev._link is None and math.isnan(value) and status == rd.STATUS_FAILED
+    assert len(tpg.port.opens) == opened
+    dev.connect()                                     # added again: works as before
+    assert dev._read(_src(dev, "ch1")) == (8.4e-07, 0)
+
+
+def test_a_unit_changed_at_the_controller_is_converted(tpg):
+    """The controller sends bare numbers: after a change to Pa on its front panel every
+    value was 100 times too high under the old unit."""
+    dev = _device(tpg)
+    dev._before_cycle()
+    tpg.resp.unit, tpg.resp.readings[1] = 2, (0, 8.4e-05)              # the same pressure
+    _look(tpg, dev)
+    value, status = dev._read(_src(dev, "ch1"))
+    assert value == pytest.approx(8.4e-07) and status == rd.STATUS_OK
+    assert _src(dev, "ch1").unit == "mbar" and not dev.take_sink_dirty()
+    tpg.resp.idents[2], tpg.resp.readings[3] = "TPR", (0, 100.0)
+    _look(tpg, dev)                                   # a new gauge: the device's unit too
+    assert _src(dev, "ch3").unit == "mbar"
+    assert dev._read(_src(dev, "ch3"))[0] == pytest.approx(1.0)
+    tpg.resp.unit, tpg.resp.readings[1] = 1, (0, 7.5e-07)
+    _look(tpg, dev)
+    assert dev._read(_src(dev, "ch1"))[0] == pytest.approx(1e-06, rel=1e-3)       # Torr
+    tpg.resp.unit = 0                                                             # and back
+    _look(tpg, dev)
+    assert dev._read(_src(dev, "ch1")) == (7.5e-07, 0)
+
+
+def test_a_unit_reply_that_does_not_repeat_changes_nothing(tpg):
+    dev = _device(tpg)
+    dev._before_cycle()
+    tpg.resp.unit = 2
+    tpg.resp.after("UNI", 1, lambda: setattr(tpg.resp, "unit", 0))     # seen once
+    _look(tpg, dev)
+    assert dev._read(_src(dev, "ch1")) == (8.4e-07, 0)
+    tpg.resp.unit = 7                                                  # no such unit
+    _look(tpg, dev)
+    assert dev._read(_src(dev, "ch1")) == (8.4e-07, 0) and dev._link is not None
+
+
+def test_a_unit_that_could_not_be_read_at_discovery_is_found_at_the_first_look(tpg):
+    """The probe takes mbar when the controller does not say; the values were in Pa."""
+    tpg.resp.unit = 2
+    tpg.resp.readings[1] = (0, 8.4e-05)
+    tpg.resp.fail_next("UNI")
+    dev = _device(tpg)
+    assert _src(dev, "ch1").unit == "mbar"
+    dev._before_cycle()
+    assert dev._read(_src(dev, "ch1"))[0] == pytest.approx(8.4e-07)
 
 
 def test_a_controller_without_gauges_reopens_a_lost_port(tpg):

@@ -266,6 +266,12 @@ plugged in; a gauge plugged into an empty input is shown again. Only for drivers
 cloud account or a Python device has no channels, or a placeholder, until it has connected,
 and taking those for new put every curated-out channel back (found in review).
 
+The TPG 256 A is asked for its **unit** at the same looks: it sends bare numbers in the unit
+set at its front panel, so a change from mbar to Pa made every value 100 times too high under
+the old unit. The channels keep the unit they were announced with, because charts and stored
+data name it, and the driver converts. Values read in the at most five seconds until the look
+are still wrong; asking before every value would cost a reading in ten.
+
 ### 5.4 Two tiers of driver authorship
 
 1. **Declarative (YAML).** A generic interpreter driver-server loads a YAML

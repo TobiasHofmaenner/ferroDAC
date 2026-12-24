@@ -19,7 +19,8 @@ Production notes
     transparently reopened (throttled) when the port returns.
   - **Gauges come and go**: the controller is asked every ``IDENT_INTERVAL_S`` what is
     plugged in, and a gauge added while the device runs gets its channel. A channel
-    never goes away (``_before_cycle``).
+    never goes away (``_before_cycle``). The unit set at the controller is followed the
+    same way, by converting.
 """
 
 from __future__ import annotations
@@ -30,6 +31,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
+from ..core import units
 from ..core.base import BaseDevice
 from ..core.identity import usb_serial_is_own
 from ..core.reading import (STATUS_FAILED, STATUS_IDENT_ERROR, STATUS_INVALID,
@@ -192,9 +194,18 @@ class _Link:
     def read_identification(self) -> list[str]:
         return [t.strip() for t in self.query("TID").split(",")]
 
+    def query_unit(self) -> str:
+        """The unit the controller sends pressures in; ``ProtocolError`` without a clear
+        answer."""
+        reply = self.query("UNI").strip()
+        try:
+            return UNIT_TEXT[int(reply)]
+        except (ValueError, KeyError) as exc:
+            raise ProtocolError(f"unexpected reply to 'UNI': {reply!r}") from exc
+
     def read_unit(self) -> str:
         try:
-            return UNIT_TEXT.get(int(self.query("UNI").strip()), "mbar")
+            return self.query_unit()
         except Exception:
             return "mbar"
 
@@ -204,9 +215,21 @@ class _Link:
         except Exception:
             return ""
 
+    def query_states(self) -> list[int]:
+        """On/off per channel (SEN: 0 cannot be switched, 1 off, 2 on); ``ProtocolError``
+        without a clear answer."""
+        reply = self.query("SEN")
+        try:
+            states = [int(x) for x in reply.split(",")]
+        except ValueError as exc:
+            raise ProtocolError(f"unexpected reply to 'SEN': {reply!r}") from exc
+        if len(states) != 6:
+            raise ProtocolError(f"unexpected reply to 'SEN': {reply!r}")
+        return states
+
     def read_states(self) -> list[int]:
         try:
-            return [int(x) for x in self.query("SEN").split(",")[:6]]
+            return self.query_states()
         except Exception:
             return []
 
@@ -356,6 +379,8 @@ class TPG256ADevice(BaseDevice):
         # _io_lock is provided by BaseDevice (re-entrant, platform-serialized)
         self._last_reopen = 0.0
         self._next_ident = 0.0         # monotonic time of the next look at the gauges
+        self._sent_unit = probe.unit   # what the controller sends now; the channels keep
+        #                                self._unit, _read converts
 
     def _channels(self, gauges: dict, states: Sequence[int]) -> tuple[list, list]:
         """The sources and sinks for ``gauges`` (channel -> GaugeInfo), in channel
@@ -417,6 +442,7 @@ class TPG256ADevice(BaseDevice):
             raise
         self._firmware = self._probe.firmware
         self._link_error = None
+        self._next_ident = 0.0        # look in the first cycle: the probe may be old
         with type(self)._cls_lock:
             type(self)._cache.pop(self._port, None)   # we hold it now
 
@@ -432,9 +458,13 @@ class TPG256ADevice(BaseDevice):
         self._link = _Link(ser, self._port, self._baud)
 
     def _ensure_link(self) -> bool:
-        """(Re)open the link if needed, throttled — returns True if usable."""
+        """(Re)open the link if needed, throttled — returns True if usable. Never once the
+        device is being stopped: a poll cycle that outlives stop() would open the port
+        again after _disconnect gave it back, and nobody would close it."""
         if self._link is not None:
             return True
+        if self._stop_requested:
+            return False
         now = time.monotonic()
         if now - self._last_reopen < 2.0:
             return False
@@ -459,31 +489,53 @@ class TPG256ADevice(BaseDevice):
                 self._last_error = None
             self._link_error = None
 
-    # -- the gauges plugged in ------------------------------------------------
+    # -- the gauges plugged in, and the unit ------------------------------------
     def _before_cycle(self) -> None:
         """Every ``IDENT_INTERVAL_S`` (and in the first cycle after a connect: the probe
-        may be old) ask the controller which gauges are plugged in (TID) and take over
-        what is new. A change counts only when a second TID says the same: the line has
-        no checksum, and a channel once made stays. An unanswered or refused TID
-        changes nothing and leaves the link alone: the next pressure read judges it."""
+        may be old) ask the controller what somebody may have changed at it: the gauges
+        plugged in and the unit. An unanswered or refused question changes nothing, is
+        asked again at the next look and leaves the link alone: the next pressure read
+        judges it."""
         now = time.monotonic()
-        if now < self._next_ident or not self._ensure_link() or self._link is None:
+        if (now < self._next_ident or self._stop_requested or not self._ensure_link()
+                or self._link is None):
             return
         link = self._link
         self._next_ident = now + IDENT_INTERVAL_S
         try:
-            idents = link.read_identification()
-            self._link_works()
-            gauges = self._with_new(idents)
-            if gauges == self._gauges or link.read_identification() != idents:
-                return
-            states = link.read_states()
+            self._look_at_unit(link)
+            self._look_at_gauges(link)
         except ProtocolError:
             return
         except Exception as exc:    # noqa: BLE001  # silent-ok: shown as last_error
             self._drop_link(str(exc))
+
+    def _look_at_unit(self, link: _Link) -> None:
+        """Follow the unit set at the controller (UNI): it sends bare numbers, so after a
+        change from mbar to Pa every value would be 100 times too high. The channels keep
+        the unit they were announced with, since charts and stored data name it, and
+        _read converts. A change counts only when a second reply says the same: the line
+        has no checksum."""
+        unit = link.query_unit()
+        self._link_works()
+        if unit == self._sent_unit or link.query_unit() != unit:
             return
-        self._take_over(gauges, states)
+        log.warning("%s: the controller sends %s now (was %s); converted to %s",
+                    self._instance_id, unit, self._sent_unit, self._unit)
+        self._sent_unit = unit
+
+    def _look_at_gauges(self, link: _Link) -> None:
+        """Take over the gauges that are new (TID). As with the unit, a change counts only
+        when a second TID says the same: a channel once made stays. Without a clear
+        answer on whether a new gauge is on (SEN), it waits for the next look: a toggle
+        that shows "off" for a cold cathode under high voltage is worse than a late one."""
+        idents = link.read_identification()
+        gauges = self._with_new(idents)
+        if gauges == self._gauges or link.read_identification() != idents:
+            return
+        switchable = any(g.switchable for ch, g in gauges.items()
+                         if g != self._gauges.get(ch))
+        self._take_over(gauges, link.query_states() if switchable else [])
 
     def _with_new(self, idents: Sequence[str]) -> dict:
         """The device's gauges after a TID reply: a gauge on a free channel is added, one
@@ -509,6 +561,7 @@ class TPG256ADevice(BaseDevice):
         sources, sinks = self._channels(gauges, states)
         for ch in changed:
             self.set_uncertainty(f"ch{ch}", gauge_uncertainty(gauges[ch].label))
+            self.note_op_error(f"sink:sen{ch}", None)     # it was about the old gauge
         self._sink_values = {
             s.id: s.value if int(s.id[3:]) in changed else self._sink_values[s.id]
             for s in sinks}
@@ -532,6 +585,8 @@ class TPG256ADevice(BaseDevice):
                 return math.nan, STATUS_FAILED
             self._link_works()
         if status == 0:
+            if self._sent_unit != self._unit:
+                value = units.convert(value, self._sent_unit, self._unit)
             return value, STATUS_OK
         # the gauge answered but has no value: say why (underrange, sensor off, …)
         return math.nan, PR_STATUS.get(status, STATUS_INVALID)

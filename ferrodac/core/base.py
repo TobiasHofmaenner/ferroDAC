@@ -369,8 +369,9 @@ class BaseDevice(Device):
         """A driver calls this when its poll thread changes a sink value: a control
         state read back that changed outside our writes (e.g. HV toggled on the front
         panel), or a queued write the instrument has now acknowledged (QMS 200); or when
-        it changes the channels themselves (``_before_cycle``). The app then re-announces the descriptor and the config UIs (local + remote) reflect
-        the real state."""
+        it changes the channels themselves (``_before_cycle``). The app then
+        re-announces the descriptor and the config UIs (local + remote) reflect the real
+        state."""
         self._sink_dirty = True
 
     def take_sink_dirty(self) -> bool:
