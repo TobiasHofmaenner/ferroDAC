@@ -125,8 +125,11 @@ def weigh(base: "Claim | None", base_mark: "Mark | None", older: Stand,
             if key in settled:
                 if both_open and other.mark and key in other.mark.claims:
                     add(claims, claim)
-            elif not (base is not None and key == base.key and other.changed):
-                add(claims, claim)      # not one the other side has moved on from
+            elif base is not None and key == base.key and other.changed \
+                    and not (claim.value is KEPT and side.changed):
+                pass                    # the other side has moved on from this one
+            else:
+                add(claims, claim)
                 fresh[id(side)] = True
     for side, other in ((older, newer), (newer, older)):
         closed = base_mark is not None and side.mark is None

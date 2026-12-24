@@ -27,8 +27,17 @@ from typing import Any, NamedTuple
 
 from . import conflicts
 from .conflicts import KEPT, Claim, Mark, Stand
-from .ids import Names, follow, follow_item, new_id, renamed, renames
-from .text import loose, same, strict
+from .ids import (
+    Names,
+    follow,
+    follow_item,
+    kept_items,
+    mentions,
+    new_id,
+    renamed,
+    renames,
+)
+from .text import loose, strict
 from .types import (
     BOTH,
     MISSING,
@@ -44,8 +53,10 @@ from .types import (
     equal,
     fits,
     one_sided,
+    orders,
     pick,
     rows,
+    same_document,
 )
 
 
@@ -107,12 +118,12 @@ def merge3(schema: Node, base: "dict | None", ours: "dict | None",
     """Merge ``ours`` and ``theirs``; ``sides`` in the same order. None is a file that
     is not there: a missing base means both sides added the file. ``title`` is what a
     person calls the file, for the conflict that one side deleted it."""
-    if _same_doc(ours, theirs) or _same_doc(theirs, base):
+    if same_document(schema, ours, theirs) or same_document(schema, theirs, base):
         return Merged(ours, open_conflicts(schema, ours))
-    if _same_doc(ours, base):
+    if same_document(schema, ours, base):
         return Merged(theirs, open_conflicts(schema, theirs))
-    older, newer = sorted(((sides[0], ours), (sides[1], theirs)),
-                          key=lambda s: (s[0].rank, "" if s[1] is None else strict(s[1])))
+    older, newer = sorted(((sides[0], ours), (sides[1], theirs)), key=lambda s: (
+        s[0].rank, "" if s[1] is None else strict([s[1], orders(schema, s[1])])))
     return _Merge(schema, (older[0], newer[0]), title).run(base, older[1], newer[1])
 
 
@@ -125,15 +136,12 @@ def open_conflicts(schema: Node, doc: Any) -> list:
     return merge.run(doc, doc, doc).conflicts
 
 
-def _same_doc(a: Any, b: Any) -> bool:
-    return a is b if a is None or b is None else same(a, b)
-
-
 # --- before the walk -------------------------------------------------------------------
 
-def _filled(node: Node, base: Any, value: Any, side: Side) -> Any:
-    """``value`` with everything its side could not say, or did not know, as the base
-    has it (types.py, "Two things can go missing")."""
+def _filled(node: Node, base: Any, value: Any, side: Side, kept: Names) -> Any:
+    """``value`` with everything its side did not say as the base has it: what it could
+    not know (types.py, "Two things can go missing"), and what it only took away
+    because it referred to an item it deleted and that is ``kept`` (ids.py)."""
     node = pick(node, value)
     if base is MISSING or not fits(node, base):
         return value
@@ -142,19 +150,33 @@ def _filled(node: Node, base: Any, value: Any, side: Side) -> Any:
         for k, v in base.items():
             child = node.node_of(k)
             if k in value:
-                out[k] = _filled(child, v, value[k], side)
+                out[k] = _filled(child, v, value[k], side, kept)
             elif not (k in node.fields and child.optional and side.knows(child.since)
-                      and (child.in_record or not side.record)):
+                      and (child.in_record or not side.record)) or mentions(child, v, kept):
                 out[k] = v
         return out
     if isinstance(node, Map):
-        return {k: _filled(node.item, base.get(k, MISSING), v, side)
-                for k, v in value.items()}
+        out = {k: _filled(node.item, base.get(k, MISSING), v, side, kept)
+               for k, v in value.items()}
+        for k, v in base.items() if kept else ():
+            if k not in value:
+                left = v if mentions(node, k, kept) else _mentioning(node.item, v, kept)
+                out.update({k: left} if left else {})
+        return {k: out[k] for k in _braid(base, base, value, out)}  # where they stood
     if isinstance(node, Keyed):
         old = rows(node, base)
-        return [_filled(node.item, old.get(k, MISSING), v, side)
+        return [_filled(node.item, old.get(k, MISSING), v, side, kept)
                 for k, v in rows(node, value).items()]
+    if isinstance(node, Set) and kept:
+        have = {loose(v) for v in value}
+        return value + [v for v in _mentioning(node, base, kept) if loose(v) not in have]
     return value
+
+
+def _mentioning(node: Node, members: Any, kept: Names) -> list:
+    """The members of a Set that refer to a kept item."""
+    return [v for v in members if mentions(node, v, kept)] \
+        if isinstance(node, Set) and isinstance(members, list) else []
 
 
 def _followed(schema: Node, doc: dict, marks: dict, names: Names) -> tuple:
@@ -215,6 +237,7 @@ class _Merge:
 
     def __init__(self, schema: Node, sides: "tuple[Side, Side]", title: str):
         self.schema, self.sides, self.title = schema, sides, title
+        self.kept: tuple[Names, Names] = ({}, {})
         self.marks: dict[str, Mark] = {}
         self.marked = False             # whether any document brought marks along
         self.leaves: set[str] = set()   # then: the places visited, of single values ...
@@ -227,12 +250,14 @@ class _Merge:
             names = renames(self.schema, base or {}, older, newer)
             for i in (0, 1):
                 docs[i], marks[i] = _followed(self.schema, docs[i], marks[i], names[i])
+            self.kept = kept_items(self.schema, base or {}, *docs)
         docs = [_body(d) for d in (base, *docs)]
         marks = [conflicts.read(base), *marks]
         self.marked = any(marks)
-        for i in (1, 2):
-            if docs[i] is not MISSING:
-                docs[i] = _filled(self.schema, docs[0], docs[i], self.sides[i - 1])
+        for i in (0, 1):
+            if docs[i + 1] is not MISSING:
+                docs[i + 1] = _filled(self.schema, docs[0], docs[i + 1], self.sides[i],
+                                      self.kept[i])
         b, o, n = map(_Cell, docs, marks)
         value = self.merge(self.schema, b, o, n, (), entry=True)
         if value is MISSING:
@@ -261,7 +286,20 @@ class _Merge:
             return self.leaf(b, o, n, trail, entry)
         if isinstance(node, Set):
             return _merged_set(b.value, o.value, n.value)
-        return (self.entry if entry else self.container)(node, b, o, n, trail)
+        if entry or isinstance(node, Record) and self.as_entry(node, b, o, n, trail):
+            return self.entry(node, b, o, n, trail)
+        return self.container(node, b, o, n, trail)
+
+    def as_entry(self, node: Record, b: _Cell, o: _Cell, n: _Cell, trail: tuple) -> bool:
+        """Whether an object in a field was removed as a whole. One that is left out
+        when all its fields are cleared (a panel's state) is an empty one: its fields
+        merge one by one. But nobody clears a field that is always written, so without
+        it that object is gone, and that stands against an edit as with an entry."""
+        if b.value is not MISSING and MISSING in (o.value, n.value) and any(
+                k not in node.fields or not node.fields[k].optional
+                for k in b.value if not isinstance(node.node_of(k), Silent)):
+            return True
+        return self.marked and any(_path(trail) in c.marks for c in (b, o, n))
 
     def whole_question(self, *cells_and_trail: Any) -> bool:
         """Whether two whole values of a container stand against each other here: while
@@ -305,7 +343,8 @@ class _Merge:
 
         def changed(c: _Cell) -> bool:
             return c.value is not b.value and (
-                MISSING in (b.value, c.value) or edited(node, b.value, c.value))
+                MISSING in (b.value, c.value) or edited(node, b.value, c.value)
+                or self.is_kept(trail))
 
         def mark_of(c: _Cell) -> "Mark | None":
             m = c.marks.get(path)
@@ -318,7 +357,8 @@ class _Merge:
         stands = [Stand(self.claim(i, MISSING if c.value is MISSING else KEPT), changed(c),
                         mark_of(c), self.sides[i].knows(conflicts.SINCE))
                   for i, c in enumerate((o, n))]
-        claims = conflicts.weigh(None, base_mark, *stands)
+        base = None if b.value is MISSING else Claim(KEPT)
+        claims = conflicts.weigh(base, base_mark, *stands)
         if not there and not any(c.value is KEPT for c in claims.values()):
             return MISSING
         # a side without the item says nothing about its parts: there it is as the base
@@ -327,6 +367,14 @@ class _Merge:
         if len(claims) > 1:
             self.conflict(path, trail, claims, value if trail else MISSING, MISSING, stands)
         return value
+
+    def is_kept(self, trail: tuple) -> bool:
+        """Whether one side deleted this item and the other edited its links."""
+        if not trail:
+            return False
+        parent, key, _ = trail[-1]
+        return isinstance(parent, Keyed) and parent.ids is not None and any(
+            key[0] in names.get(parent.ids.space, {}) for names in self.kept)
 
     def container(self, node: Node, b: _Cell, o: _Cell, n: _Cell, trail: tuple) -> Any:
         """The parts of an object or a list. A missing container is an empty one."""

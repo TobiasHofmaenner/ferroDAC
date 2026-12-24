@@ -245,6 +245,27 @@ def edited(node: Node, a: Any, b: Any) -> bool:
     return not same(a, b, loose)
 
 
+def orders(node: Node, value: Any) -> list:
+    """The key order of every Map whose order is content: the one thing in a document
+    that comparing it with sorted keys does not see."""
+    node = pick(node, value)
+    if isinstance(node, Record):
+        return [found for k in sorted(value) if (found := orders(node.node_of(k), value[k]))]
+    if isinstance(node, Map):
+        below = [found for k in sorted(value) if (found := orders(node.item, value[k]))]
+        return [list(value), below] if node.ordered else below
+    if isinstance(node, Keyed):
+        return [found for v in value if (found := orders(node.item, v))]
+    return []
+
+
+def same_document(schema: Node, a: Any, b: Any) -> bool:
+    """Whether two documents (None: absent) say the same, however they are laid out."""
+    if a is None or b is None:
+        return a is b
+    return same(a, b) and orders(schema, a) == orders(schema, b)
+
+
 # --- three-way, one value -------------------------------------------------------------
 
 #: ``one_sided`` when both sides changed the value, and not to the same

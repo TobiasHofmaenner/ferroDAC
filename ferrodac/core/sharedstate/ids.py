@@ -10,7 +10,12 @@ alone would mix two charts into one. So a Keyed list whose ids are counted says 
   from its own content, so that every bench makes the same, and everything on its side
   that refers to it follows (``follow``: the nodes of the schema say where ids stand).
 
-The engine calls this once, before it merges, on the two whole documents.
+An item is more than its entry in the list: the channels routed into a chart stand
+elsewhere in the file. So where one side deleted an item and the other edited it or its
+links, the item stays, and with it what the deleting side took away because it referred
+to it (``kept_items``, ``mentions``): a chart that is kept keeps its curves.
+
+The engine calls both once, before it merges, on the whole documents.
 """
 
 from __future__ import annotations
@@ -114,6 +119,31 @@ def renames(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Names, 
             side, new = (0, new_o) if new_o in n and new_n not in o else (1, new_n)
             out[side].setdefault(node.ids.space, {})[i] = new
     return out
+
+
+def kept_items(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Names, Names]:
+    """What the older side, and what the newer side, deleted while the other changed
+    it. As names, so that ``mentions`` finds what refers to these items."""
+    out: tuple[dict, dict] = {}, {}
+    for path, node in counted_lists(schema):
+        b, *sides = (_first_rows(node, _at(doc, path)) for doc in (base, older, newer))
+        for i, doc in ((0, newer), (1, older)):
+            gone, there = sides[i], sides[1 - i]
+            maybe = [k for k in b if k not in gone and k in there]
+            if not maybe:
+                continue
+            was, now = (node.ids.links(d) for d in (base, doc))
+            out[i][node.ids.space] = {
+                k: k + "\0" for k in maybe
+                if edited(node.item, b[k], there[k])
+                or frozenset(was.get(k, ())) != frozenset(now.get(k, ()))}
+    return out
+
+
+def mentions(node: Node, text: Any, names: Names) -> bool:
+    """Whether a text (a value, a member, a key: whatever ``node.follow`` is applied
+    to) refers to one of the named items."""
+    return isinstance(text, str) and renamed(node, text, names) != text
 
 
 def _at(doc: Any, path: tuple) -> Any:

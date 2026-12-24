@@ -16,7 +16,7 @@ from typing import Any
 
 from . import conflicts, text
 from .merge3 import Side, merge3, open_conflicts
-from .types import WHOLE, Keyed, Map, Node, Record, pick
+from .types import WHOLE, Keyed, Map, Node, Record, pick, same_document
 
 #: the kinds of files: how a change on both sides is handled
 TYPED = "typed"                 # JSON with a schema: merged here
@@ -99,11 +99,6 @@ class _Version:
     def of(cls, data: "bytes | None") -> "_Version":
         return cls(data, *((None, "") if data is None else text.read(data)))
 
-    def says(self, other: "_Version") -> bool:
-        """The same content, however it is laid out."""
-        return self.doc is not None and other.doc is not None \
-            and text.same(self.doc, other.doc)
-
 
 def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
                theirs: "bytes | None", sides: "tuple[Side, Side]",
@@ -129,8 +124,9 @@ def merge_file(relpath: str, base: "bytes | None", ours: "bytes | None",
         return FileMerge(kind, False)
     if broken:
         return replace(_as_written(kind, t if o.why else o), aside=tuple(broken))
-    if o.says(b) != t.says(b):          # one side only laid the file out differently
-        return _as_written(kind, t if o.says(b) else o)
+    idle = [b.doc is not None and same_document(kind.schema, v.doc, b.doc) for v in (o, t)]
+    if idle[0] != idle[1]:              # one side only laid the file out differently
+        return _as_written(kind, t if idle[0] else o)
     got = merge3(kind.schema, b.doc or {} if base is not None else None, o.doc, t.doc,
                  sides, title=f'{kind.label or "File"} "{_stem(relpath)}"')
     if got.value is None:
