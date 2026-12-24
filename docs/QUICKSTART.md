@@ -55,6 +55,13 @@ after 10 minutes, and choose its sensor type under **Configure…** to see its a
 A device that is plugged in but missing from *Available* is usually on a port
 another program holds open.
 
+A gauge you plug into a running TPG 256 A gets its channel by itself within about ten
+seconds; the status bar says so. If the project shows that controller, the channel
+appears in **Sources**; route it to a chart as usual. When you unplug a gauge its channel
+stays and reads *No sensor*.
+If somebody changes the unit at the controller, ferroDAC notices within about five seconds
+and keeps showing the unit it started with, converted.
+
 ## 3. Put a signal on a chart
 
 1. In the **Add** menu choose **Add Chart** (there are also *7-seg display*,

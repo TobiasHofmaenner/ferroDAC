@@ -468,26 +468,11 @@ class ConfigDialog(QDialog):
                     orow.addWidget(combo, 1)
                 root.addLayout(orow)
 
-        if desc and desc.sinks:
-            hdr = QLabel("Sinks")
-            hdr.setStyleSheet("font-weight:700; margin-top:2px;")
-            root.addWidget(hdr)
-            card = QFrame()
-            card.setObjectName("SinkCard")
-            card.setStyleSheet(
-                "#SinkCard { background:#171c26; border:1px solid #232a38;"
-                " border-radius:8px; }"
-            )
-            grid = QGridLayout(card)
-            grid.setContentsMargins(10, 8, 10, 8)
-            grid.setHorizontalSpacing(10)
-            grid.setVerticalSpacing(8)
-            for r, s in enumerate(desc.sinks):
-                lbl = QLabel(s.name)
-                lbl.setStyleSheet("font-weight:600;")
-                grid.addWidget(lbl, r, 0)
-                grid.addWidget(self._sink_widget(s), r, 1)
-            root.addWidget(card)
+        self._sinks_box = QVBoxLayout()     # the sink section, rebuilt by _show_sinks
+        self._sinks_box.setSpacing(root.spacing())
+        root.addLayout(self._sinks_box)
+        self._sinks_shown: tuple = ()
+        self._show_sinks(desc.sinks if desc else [])
 
         if self.manager.saved_outputs(self.instance_id):
             root.addWidget(self._build_saved_card())
@@ -536,6 +521,42 @@ class ConfigDialog(QDialog):
         win = self.parent()
         if win is not None and hasattr(win, "_open_device_meta"):
             win._open_device_meta(self.instance_id)
+
+    def _show_sinks(self, sinks) -> None:
+        """(Re)build the sink section when the device's sinks are not the ones it shows:
+        a driver may add some while the dialog is open (a gauge plugged into a TPG 256 A).
+        Their values are _refresh's; unchanged sinks keep their widgets."""
+        shown = tuple((s.id, s.name, s.kind, s.params) for s in sinks)
+        if shown == self._sinks_shown:
+            return
+        self._sinks_shown = shown
+        for known in (self._sink_widgets, self._setpoint_labels, self._setpoint_edits):
+            known.clear()
+        while self._sinks_box.count():
+            old = self._sinks_box.takeAt(0).widget()
+            old.hide()
+            old.deleteLater()
+        if not sinks:
+            return
+        hdr = QLabel("Sinks")
+        hdr.setStyleSheet("font-weight:700; margin-top:2px;")
+        self._sinks_box.addWidget(hdr)
+        card = QFrame()
+        card.setObjectName("SinkCard")
+        card.setStyleSheet(
+            "#SinkCard { background:#171c26; border:1px solid #232a38;"
+            " border-radius:8px; }"
+        )
+        grid = QGridLayout(card)
+        grid.setContentsMargins(10, 8, 10, 8)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
+        for r, s in enumerate(sinks):
+            lbl = QLabel(s.name)
+            lbl.setStyleSheet("font-weight:600;")
+            grid.addWidget(lbl, r, 0)
+            grid.addWidget(self._sink_widget(s), r, 1)
+        self._sinks_box.addWidget(card)
 
     def _sink_widget(self, s) -> QWidget:
         iid = self.instance_id
@@ -730,6 +751,7 @@ class ConfigDialog(QDialog):
                 edit.blockSignals(True)
                 edit.setText(text)
                 edit.blockSignals(False)
+        self._show_sinks(desc.sinks)
         for s in desc.sinks:
             w = self._sink_widgets.get(s.id)
             if s.kind == SinkKind.SETPOINT and s.id in self._setpoint_labels:
