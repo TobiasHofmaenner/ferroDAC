@@ -223,6 +223,8 @@ def _shared_files(f: Found) -> int:
     size = seen = bad = 0
 
     def closed(exc: OSError) -> None:
+        if isinstance(exc, FileNotFoundError):      # gone since its name was read
+            return
         f.todo.append((f"The folder {_line(exc.filename)} cannot be opened: {_why(exc)}.",
                        "See to it that your Windows or Linux user may read it."))
     for folder, dirs, files in os.walk(f.path, onerror=closed):

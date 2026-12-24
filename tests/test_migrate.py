@@ -314,6 +314,23 @@ def test_a_file_that_is_being_written_is_read_again(tmp_path, gitconfig, run,
     assert migrate._json(str(folder / "gone.json")) == (None, "")
 
 
+def test_a_folder_that_goes_while_it_looks_is_no_complaint(tmp_path, gitconfig, run,
+                                                           monkeypatch):
+    data = tmp_path / "data"
+    folder = _project(data / "hub_cache" / "p1", "P")
+    (folder / "reports" / "run_1").mkdir(parents=True)
+    real = os.walk
+
+    def walk(top, onerror=None):
+        for root, dirs, files in real(top, onerror=onerror):
+            yield root, dirs, files                      # its folders are read by now …
+            if "run_1" in dirs:
+                os.rmdir(os.path.join(root, "run_1"))    # … and opened only next
+    monkeypatch.setattr(migrate.os, "walk", walk)
+    code, text = run(data)
+    assert code == 0 and not (folder / "reports" / "run_1").exists(), text
+
+
 # -- whatever lies there -----------------------------------------------------------------
 
 @pytest.mark.parametrize("registry", [

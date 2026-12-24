@@ -1473,10 +1473,11 @@ above, and this is what is new:
 case that a project itself has to be again what it was before 1.5.0 first synced it. That
 takes back what everybody did in it since, on every PC; it stays in the project's history.
 1. Close ferroDAC on every PC that uses the project, and put 1.4.6 back on all of them.
-2. On one PC, open the data folder (`Documents/ferroDAC`) and in it `pre-1.5.0`. The
-   project has a file `<name>-<id>-<date and time>.bundle` there, and a folder of the same
-   name. The project's own folder is `hub_cache/<id>` in the data folder, or where you put
-   it yourself.
+2. Choose one PC: each has a backup of its own, of the project as it was there. On that
+   one, open the data folder (`Documents/ferroDAC`) and in it `pre-1.5.0`. The project has a
+   file `<name>-<id>-<date and time>.bundle` there, and a folder of the same name. The
+   project's own folder is `hub_cache/<id>` in the data folder, or where you put it
+   yourself.
 3. Open a terminal in the project's own folder. (If Windows does not know `git`: it is in
    the folder of ferroDAC, `_internal\mingit\cmd\git.exe`.) The first line shows the
    name of the backup, which goes into the last one:
