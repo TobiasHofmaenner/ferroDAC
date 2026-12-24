@@ -437,7 +437,8 @@ class _Merge:
                 if path not in marks[0] or mark.claims.keys() - marks[0][path].claims.keys():
                     self.asks[i].update(conflicts.above(path))
         if MISSING not in docs[1:]:
-            self.kept = kept_items(self.schema, base or {}, docs[1], docs[2], self.asks)
+            self.kept = kept_items(self.schema, {} if docs[0] is MISSING else docs[0],
+                                   docs[1], docs[2], self.asks)
         for path in {p for side in marks for p in side}:
             self.near.update(conflicts.above(path))
             for container, name in conflicts.fields(path):
