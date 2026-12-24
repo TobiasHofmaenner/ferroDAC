@@ -3919,6 +3919,75 @@ where it differs from §8.5.11, and why:
   tests against the 1.4.2 tree show its drift instead); the real gRPC hub in the
   loop; a Share variant (14c) and the order checks (15).
 
+### 8.6 Merging a file two benches changed: the engine (decided 2026-12-24, 1.5.0)
+
+Until now one side's whole file won, or the sync stopped. `ferrodac/core/sharedstate/`
+merges the shared JSON files field by field instead. This is the engine alone: pure
+functions, no git, no disk, no clock, no Qt, and nothing in the app calls it yet. The git sync and the hub
+records will. How it is used stands in the package's docstring, what a schema can say in
+`types.py`, what a conflict entry looks like in `conflicts.py`. Here is why it is so.
+
+- **Every bench merges for itself and gets the same bytes.** That is what makes a lock or
+  an elected merger unnecessary. So the engine first puts the two sides in order of age
+  (time, then commit id) and from there on does not know which one was "ours"; key order
+  comes from the schema, not from a side; new ids come from content. The file says
+  nothing about the bench that merged.
+- **Nothing is dropped silently.** A change is in the result, or in an entry under
+  `_conflicts` with the alternatives and who made them. The one node type that may drop
+  something is `Silent`, and it has to say why.
+- **A schema per file type, seven node types.** The first design had more: an atomic
+  object is a Value; advisory, derived, legacy and newer-wins are one `Silent` with a
+  rule; a window is a group of keys in a Record (`together`). A new file type is a schema
+  and a row in `table.py`.
+- **Missing is not deleted, for a field.** The versions up to 1.4.6 drop fields they do
+  not know, and a hub record carries only some. So a missing field counts as cleared only
+  if the writers express "cleared" that way (`optional`), the side's oldest writer knew
+  the field (`since`), and the side can carry it (`in_record`). For entries of maps and
+  lists missing is deleted.
+- **What the app does by itself is no edit**: `Silent` fields, a `default` that is filled
+  in, the order of a list, `1` for `1.0`. A deletion stands against that. Against an
+  edit the item stays, asking Keep or Delete, and gets back what the deletion took along
+  elsewhere in the file (its routes). Open questions on an item count as an edit, too:
+  whoever deleted it without having seen them has not answered them.
+- **An input that takes one source** (a gauge) is one value, though the file stores it
+  the other way round, as members of the source's list (`Map(single=...)`). The union of
+  two edits would look merged, and the app would drop one of them at the next save.
+- **An entry is a set of alternatives, merged like one.** So it can hold three, and two
+  benches that merged the same edits write the same entry. It is open while the field
+  holds `in_force`; whoever edits the field has decided, also with a version that knows
+  no entries and carries them along (1.4.x does that in `project.json`).
+- **Ids counted per bench** (`chart-3`, up to 1.4.6): `ids.py` decides whether two are
+  one chart, and gives the later one a new id of the form `chart-u` + 10 hex digits. The
+  `u` is there because the old counters read a tail of digits as a number.
+- **Who changed the field, not who was there last.** A side is often several people's
+  work. `Side.changes` takes the single commits; without it an entry names the last
+  person on that side, and the time of that change decides what is in force. The git
+  sync should pass them whenever a merge asks something.
+- **Nested more than 500 levels, a file counts as broken.** Python's own limit differs
+  between systems, and written with indentation a small file nested a hundred thousand
+  times takes gigabytes.
+
+**Three benches, merged in different orders,** end with the same content and the same
+questions, given `changes`. Not promised:
+
+- the order of lists, and `Silent` values;
+- which bench is named for a deletion;
+- when one of the three gave an object another `kind`: there it is one value, and the
+  parts the other two changed may have been put together before or not;
+- when all three made the same counted id: "the same chart" is not transitive (A looks
+  like B and B like C, but A not like C). Nothing is lost, but there may be one chart
+  more. Unique ids for new panels end that;
+- a panel asked to be in one of two boxes, one of which was deleted: the box may go in one
+  order and ask Keep or Delete in the other.
+
+With one shared branch this hardly shows, as the first merge pushed is everybody's.
+
+**Tests.** `test_sharedstate_rules.py` has one small case per rule,
+`test_sharedstate_files.py` the bytes, broken files, odd content and speed (200 KB in
+35 to 60 ms on the dev box), `test_sharedstate_properties.py` random schemas, screens and fleets with
+fixed seeds, against a checker that shares no code with the engine
+(`sharedstate_random.py`).
+
 ---
 
 ## 9. Multimodal sources & the media plane

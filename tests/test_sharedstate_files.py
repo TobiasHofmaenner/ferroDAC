@@ -338,8 +338,8 @@ def test_a_deeply_nested_value_with_little_of_the_stack_left(where):
 
 
 def test_a_large_layout_is_fast_enough_for_a_sync():
-    """A layout of 200 KB: about 40 ms on the developer's machine, 100 allowed; the
-    test allows for a slow and busy one."""
+    """A file of 200 KB may take 100 ms, and takes about half of that here. The test
+    allows for a slow and busy machine."""
     def doc(who, every):
         panels = [chart(n, f"Channel {n}" if n % every else f"{who} {n}",
                         state={"log": False, "y_min": 0.0, "y_max": float(n),
