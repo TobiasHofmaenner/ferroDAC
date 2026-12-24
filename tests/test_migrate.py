@@ -225,7 +225,7 @@ def test_a_project_on_another_disk_is_said_to_be(tmp_path, gitconfig, run):
 def _snapshot(folder):
     """{path: (mode, size, times, bytes)} of everything under ``folder``, .git included."""
     seen = {}
-    for root, dirs, files in os.walk(folder):
+    for root, _dirs, files in os.walk(folder):
         for path in [root, *(os.path.join(root, n) for n in files)]:
             st = os.lstat(path)
             content = b""
