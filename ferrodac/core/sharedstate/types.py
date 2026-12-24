@@ -385,19 +385,6 @@ def not_empty(base: Any, older: Any, newer: Any) -> Any:
     return there[0] if len(there) == 1 else newer_wins(base, older, newer)
 
 
-def later(rank: Callable[[Any], Any]) -> Callable[[Any, Any, Any], Any]:
-    """One side's change is taken; of two, the one that ranks higher (a stamp inside
-    the value), and of equals the newer side's. ``rank`` must cope with any value."""
-    def rule(base: Any, older: Any, newer: Any) -> Any:
-        got = one_sided(base, older, newer)
-        if got is not BOTH:
-            return got
-        if older is MISSING or newer is MISSING:
-            return older if newer is MISSING else newer
-        return older if rank(older) > rank(newer) else newer
-    return rule
-
-
 def highest(base: Any, older: Any, newer: Any) -> Any:
     """The higher of two numbers, or of two texts (time stamps of one format)."""
     return _outer(older, newer, max)

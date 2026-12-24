@@ -199,32 +199,35 @@ def _alone(schema: Node, doc: Any) -> _Told:
 
 
 def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: tuple,
-            sides: tuple) -> "tuple[Names, Names, Names]":
+            sides: tuple) -> "tuple[tuple[Names, Names, Names], set]":
     """The new ids of the items of the base, of the older side and of the newer side;
     ``docs`` and ``marks`` (conflicts.py) in this order. ``sides``: the two ``Side``
-    (merge3.py)."""
+    (merge3.py). And the places of the items that both sides have and the base has not,
+    though they are older than the base (``_is_older``)."""
     out = renumbered(schema, docs, sides)
     if any(out):
         docs = tuple(follow(schema, d, names) for d, names in zip(docs, out, strict=True))
     lists = [(path, node, *(_first_rows(node, _at(doc, path)) for doc in docs))
              for path, node in counted_lists(schema)]
-    twice = [(path, node, i) for path, node, b, o, n in lists for i in o
-             if i in n and i not in b and not is_unique(i)]
+    both = [(path, node, i, [_added(node, path, i, side) for side in sides])
+            for path, node, b, o, n in lists for i in o if i in n and i not in b]
+    older = {conflicts.place(path, i) for path, _, i, added in both if all(
+        _is_older(i, m, conflicts.place(path, i), side, when)
+        for m, side, when in zip(marks[1:], sides, added, strict=True))}
+    twice = [(path, node, i, added) for path, node, i, added in both
+             if not is_unique(i) and conflicts.place(path, i) not in older]
     if not twice:
-        return out
+        return out, older
     # An item may refer to others whose ids are in question as well (a box to the new
     # charts in it).
     told = [_Told(schema, doc, {node.ids.space: rows_[side].keys() - rows_[0].keys()
                                 for _, node, *rows_ in lists})
             for side, doc in ((1, docs[1]), (2, docs[2]))]
     alone = [_alone(schema, doc) for doc in docs[1:]]
-    for path, node, i in twice:
+    for _, node, i, added in twice:
         space = node.ids.space
-        added = [_added(node, path, i, side) for side in sides]
         (a, into_a), (b, into_b) = ((t.item(space, i), t.into(space, i)) for t in told)
-        if _one(node, a, b, into_a, into_b) or all(
-                _is_older(m, conflicts.place(path, i), side, when)
-                for m, side, when in zip(marks[1:], sides, added, strict=True)):
+        if _one(node, a, b, into_a, into_b):
             continue
         new = [_new_id(i, t.content(space, i) or "") for t in alone]
         # The one that was added first keeps the id. But a side may hold the outcome
@@ -237,7 +240,7 @@ def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: tuple,
         if new[1 - last] in there[last] and new[last] not in there[1 - last]:
             last = 1 - last
         out[1 + last].setdefault(space, {})[i] = new[last]
-    return out
+    return out, older
 
 
 def _added(node: Keyed, path: tuple, item_id: str, side: Any) -> list:
@@ -248,10 +251,12 @@ def _added(node: Keyed, path: tuple, item_id: str, side: Any) -> list:
             if item_id in now and item_id not in was]
 
 
-def _is_older(marks: dict, place: str, side: Any, added: list) -> bool:
+def _is_older(item_id: str, marks: dict, place: str, side: Any, added: list) -> bool:
     """Whether an item that is not in the base is older than the base all the same: a
-    third side deleted it, and this one asks whether to keep it, or never added it."""
-    return (bool(side.changes) and not added) or place in marks and any(
+    third side deleted it, and this one asks whether to keep it, or never added it. (One
+    with a new id was added under another.)"""
+    return (bool(side.changes) and not added and not is_unique(item_id)) or \
+        place in marks and any(
         c.value is MISSING for c in marks[place].claims.values())
 
 

@@ -442,6 +442,7 @@ class _Merge:
         self.kept: tuple[Names, Names] = ({}, {})
         self.gone: list[Names] = [{}, {}]       # all that a side deleted
         self.asks: tuple[set, set] = (set(), set())     # where a side has new questions
+        self.older: set[str] = set()    # items older than a base that lacks them (ids.py)
         self.marks: dict[str, Mark] = {}
         # About the marks the documents brought along, and only then:
         self.near: set[str] = set()     # the places they are on or below
@@ -453,7 +454,8 @@ class _Merge:
         docs, marks = [base, older, newer], [conflicts.read(d) for d in (base, older, newer)]
         names: tuple[Names, Names, Names] = ({}, {}, {})
         if older is not None and newer is not None:
-            names = renames(self.schema, (base or {}, older, newer), tuple(marks), self.sides)
+            names, self.older = renames(
+                self.schema, (base or {}, older, newer), tuple(marks), self.sides)
             for i, new in enumerate(names):
                 docs[i], marks[i] = _followed(self.schema, docs[i], marks[i], new)
             self.sides = tuple(_followed_changes(self.schema, side, new)
@@ -631,6 +633,8 @@ class _Merge:
     def container(self, node: Node, b: _Cell, o: _Cell, n: _Cell, at: _Place) -> Any:
         """The parts of an object or a list. A missing container is an empty one."""
         pb, po, pn = (_parts(node, c.value) for c in (b, o, n))
+        if b.value is MISSING and self.older.intersection(conflicts.above(at.path)):
+            pb = {}                     # what it was like is not known: not "the defaults"
         out = {}
         for key in {**po, **pn, **self.asked_in(node, at)}:
             vb, vo, vn = (p.get(key, MISSING) for p in (pb, po, pn))

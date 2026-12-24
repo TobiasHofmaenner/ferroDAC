@@ -31,6 +31,7 @@ from ferrodac.core.sharedstate import Change, Side, merge_file
 
 CH1, CH2, CH3, CH4 = (f"{GAUGE}/ch{n}" for n in (1, 2, 3, 4))
 SPECTRUM = RGA + "/spectrum"
+LAYOUT = sharedstate.classify(PATH).schema
 NOON = 1_765_800_000
 
 
@@ -237,6 +238,36 @@ def test_one_that_a_third_deleted_and_two_edited_is_still_one(base, annas, bobs,
             list(items(base, what))
 
 
+@pytest.mark.parametrize("told", [True, False], ids=["with changes", "without"])
+def test_a_setting_put_back_to_its_default_is_not_lost_to_an_older_one(told):
+    """As above. Nobody but Anna touched the axis: she made it logarithmic again, which is
+    how the app makes it. The base that Bob merges on cannot say that it was not. So his
+    file has the older value, and it must not win unasked."""
+    base = layout(panel("spectrum", 1, "RGA", {"logy": False}))
+    annas = layout(panel("spectrum", 1, "RGA", {"logy": True}))
+    bobs = layout(panel("spectrum", 1, "Residual gas", {"logy": False}))
+    carol, anna, bob = (side(commit(n, who, base, doc), told=told) for n, (who, doc) in
+                        enumerate((("Carol", layout()), ("Anna", annas), ("Bob", bobs))))
+    pushed, refused = (merged(base, d, layout(), (s, carol)) for d, s in ((annas, anna), (bobs, bob)))
+    got = merged(layout(), refused, pushed, (bob, anna))
+    assert asked(got) == {'Spectrum "RGA"': ["deleted", "kept"],
+                          'Spectrum "RGA" > title': ["RGA", "Residual gas"],
+                          'Spectrum "RGA" > logarithmic Y': [True, False]}
+
+
+def test_a_chart_that_got_its_new_id_on_both_sides_is_not_an_older_one():
+    """Both have the merge that gave it the id, and the changes know it as chart-2. That it
+    was never added under this id does not mean that somebody deleted it."""
+    first = merged(START, BOBS, ANNAS, (side(BOB_1), side(ANNA_1)))
+    hers = titled(first)["Chart"]
+    now = edited(first, lambda at: next(p for p in at["panels"] if p["id"] == hers)[
+        "state"].update(ylabel="N2 / mbar"))
+    noted = first | {"note": 1}
+    got = merged(BOBS, now, noted, (side(ANNA_1, commit(9, "Anna", first, now)),
+                                    side(ANNA_1, commit(10, "Bob", first, noted))))
+    assert items(got)[hers]["state"]["ylabel"] == "N2 / mbar" and not asked(got)
+
+
 # --- what goes, and what stays with it ----------------------------------------------------------
 
 @pytest.mark.parametrize("item, sink, what, label", [
@@ -297,6 +328,34 @@ def test_a_chart_that_is_kept_leaves_the_box_that_goes():
     # somebody who put it into the box used the box: that stays as well
     got = merged(layout(box, panel("gauge", 2, "P")), layout(), layout(box, gauge))
     assert items(got)["gauge-2"]["group"] == "group-1" and "group-1" in items(got)
+
+
+def test_the_question_which_box_a_panel_is_in_outlasts_the_box():
+    """Carol put the gauge into her box, Anna into another, or into none. Bob deletes a box
+    and has seen nothing of this: he has not answered it."""
+    boxes = [panel("group", n, f"Box {n}") for n in (1, 2, 3)]
+
+    def doc(group, *without, title="Box 1"):
+        said = {} if group is None else {"group": group}
+        those = [boxes[0] | {"title": title}, *boxes[1:], panel("gauge", 4, "P", **said)]
+        return layout(*(p for p in those if p["id"] not in without))
+    start = doc("group-1")
+    carol = side(commit(1, "Carol", start, doc("group-2")))
+    # Anna's box is in force, and Bob deletes both that and the gauge
+    in_hers = doc("group-3")
+    question = merged(start, doc("group-2"), in_hers, (carol, side(commit(2, "Anna", start, in_hers))))
+    without = doc("group-3", "group-3", "gauge-4")
+    got = merged(in_hers, without, question, (side(commit(3, "Bob", in_hers, without)), carol))
+    assert asked(got) == {'Gauge "P"': ["kept", "deleted"],
+                          'Gauge "P" > group box': ["group-2", "group-3"]}
+    assert "group-3" not in items(got) and sharedstate.open_conflicts(LAYOUT, got) == got["_conflicts"]
+    # Anna's "none" is in force, and the box it was in stays because Bob changed it
+    alone = doc(None)
+    question = merged(start, doc("group-2"), alone, (carol, side(commit(2, "Anna", start, alone))))
+    question["layout"]["panels"] = [p for p in question["layout"]["panels"] if p["id"] != "group-1"]
+    retitled = doc("group-1", title="Pumps")
+    got = merged(start, retitled, question, (side(commit(3, "Bob", start, retitled)), carol))
+    assert asked(got)['Gauge "P" > group box'] == ["group-2", "deleted"]
 
 
 # --- charts that look alike because the app named them ------------------------------------------
@@ -440,3 +499,5 @@ def test_only_what_names_the_item_and_no_other_is_changed():
     assert not sharedstate.follow_ids(files, renamed)
     again = renamed | {"layouts/Second.json": renamed[PATH]}
     assert set(sharedstate.follow_ids(files, again)) == {NAMES, PROCEDURES}, "a copy of it"
+    again["layouts/Second.json"] = {"reader": {"det1": "detu9876543210"}}
+    assert not sharedstate.follow_ids(files, again), "two that got two new ids"

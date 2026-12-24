@@ -3977,7 +3977,8 @@ keep (8.6.7).
   base. Where somebody had changed the chart before it got the id, `Side.changes` lead
   there; they also tell a chart from a later one that got the same number after it was
   deleted. An item that both sides have and the base has not, because a third bench had
-  deleted it, is one item, not two new ones with the same number.
+  deleted it, is one item, not two new ones with the same number. What it was like is not
+  known then, so whatever differs is asked about, also against a default.
 - **Who changed the field, not who was there last.** A side is often several people's
   work. `Side.changes` takes the single commits; without it an entry names the last
   person on that side, and the time of that change decides what is in force.
@@ -4006,7 +4007,9 @@ questions, given `changes`. Not promised:
   bench deleted that chart or box: it can be back in it, as taking something out says no
   more than the deletion;
 - a panel asked to be in one of two boxes, one of which was deleted: the box may go in one
-  order and ask Keep or Delete in the other.
+  order and ask Keep or Delete in the other;
+- Keep or Delete on a panel in a box, when somebody removes the box and keeps its panels:
+  that changes the panel, so it counts as an answer. The panel stays.
 
 With one shared branch this hardly shows, as the first merge pushed is everybody's.
 
@@ -4174,6 +4177,10 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   (`_migrate_refused_route`), and the next merge finds two or three of them. The merge does
   not know quantities. When new panels get unique ids, this one should get
   `unique_id("chart-", chart + source)`: then all benches make the same.
+- **The dialog.** An alternative can name an item that is gone by now: a gauge asked
+  whether it shows `cur/cur1` or a channel, and a third bench has deleted that cursor. The
+  question stays, as nobody has answered it, but that alternative has to be shown as one
+  that is not there any more.
 - **Procedures.** After every sync, switch off what `to_switch_off` names, before the
   procedures are read again. `file` in an entry can be any text: that it stays inside
   `procedures/` is for the app to check, not for the merge.

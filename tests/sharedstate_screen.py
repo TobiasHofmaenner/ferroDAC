@@ -8,6 +8,8 @@ import json
 from ferrodac.core.sharedstate import Kind, Side, dump, merge3
 from ferrodac.core.sharedstate.ids import Counted, ref
 from ferrodac.core.sharedstate.types import (
+    BOTH,
+    MISSING,
     REST,
     ByKind,
     Keyed,
@@ -17,8 +19,8 @@ from ferrodac.core.sharedstate.types import (
     Silent,
     Value,
     highest,
-    later,
     newer_wins,
+    one_sided,
     titled,
 )
 
@@ -40,6 +42,16 @@ def _links(doc):
 def _shared_at(tree):
     at = tree.get("shared_at") if isinstance(tree, dict) else None
     return at if isinstance(at, str) else ""
+
+
+def _later_share(base, older, newer):
+    """A rule that looks into the value: of two changes, the one with the later stamp."""
+    got = one_sided(base, older, newer)
+    if got is not BOTH:
+        return got
+    if older is MISSING or newer is MISSING:
+        return older if newer is MISSING else newer
+    return older if _shared_at(older) > _shared_at(newer) else newer
 
 
 _PANEL = ref("panel")
@@ -79,7 +91,7 @@ SCREEN = Record({
     "notes": Value("notes", optional=True, in_record=False),
     "unit": Value("unit", since="1.5.1", optional=True),
     REST: Value(),
-    "tree": Silent(later(_shared_at), why="DESIGN 8.5: the later Share wins",
+    "tree": Silent(_later_share, why="DESIGN 8.5: the later Share wins",
                    follow=(_PANEL,)),
     "modified": Silent(newer_wins, why="the time of the last save on that bench"),
 })
