@@ -198,7 +198,8 @@ def _alone(schema: Node, doc: Any) -> _Told:
                                for path, node in counted_lists(schema)})
 
 
-def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: tuple, sides: tuple) -> "tuple[Names, Names, Names]":
+def renames(schema: Node, docs: "tuple[dict, dict, dict]", marks: tuple,
+            sides: tuple) -> "tuple[Names, Names, Names]":
     """The new ids of the items of the base, of the older side and of the newer side;
     ``docs`` and ``marks`` (conflicts.py) in this order. ``sides``: the two ``Side``
     (merge3.py)."""
