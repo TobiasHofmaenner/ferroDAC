@@ -316,6 +316,20 @@ def test_what_an_old_version_does_not_know_is_not_deleted():
         assert list(items(got)) == ["chart-1", "chart-3"] and not asked(got)
 
 
+def test_the_instruments_of_a_layout_outlast_a_bench_that_has_none_of_them():
+    """1.4.2 empties the list when it opens the layout without them. That is the newer
+    change here, against somebody whose instrument was only set to another rate."""
+    def doc(*devices, **more):
+        return {**layout(panel("chart", 1, "P")), "devices": list(devices), **more}
+    supply = {"uuid": SUPPLY, "friendly": "Supply", "rate_hz": 1.0}
+    faster = {**supply, "rate_hz": 2.0}
+    assert merged(doc(supply), doc(faster), doc())["devices"] == [faster]
+    assert merged(doc(supply), doc(), doc(faster))["devices"] == [faster]
+    slower = {**supply, "rate_hz": 0.5}
+    assert merged(doc(supply), doc(faster), doc(slower))["devices"] == [slower], "the newer"
+    assert merged(doc(supply), doc(supply, later=1), doc())["devices"] == [supply]
+
+
 def test_the_window_state_is_that_of_the_arrangement_in_the_file():
     """An old version shows a layout by ``dock`` alone, a new one by the arrangement."""
     base = layout(dock={"workspace": "old"}, arrangement=shared("2026-12-24T09:00:00Z"))
