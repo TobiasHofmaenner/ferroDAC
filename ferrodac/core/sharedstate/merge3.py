@@ -126,10 +126,14 @@ class Side(Author):
         return not since or (self.version is not None
                              and _numbers(self.version) >= _numbers(since))
 
-    def author(self, made: Callable[[Any, Any], bool]) -> Author:
-        """Who made the newest change that ``made(before, after)`` recognises."""
-        return max((c for c in self.changes if made(*c.docs)),
-                   key=lambda c: c.claim(None).rank, default=self)
+    def author(self, *made: Callable[[Any, Any], bool]) -> Author:
+        """Who made the newest change that ``made(before, after)`` recognises; of
+        several such questions the first that finds any counts."""
+        for ours in made if self.changes else ():
+            found = [c for c in self.changes if ours(*c.docs)]
+            if found:
+                return max(found, key=lambda c: c.claim(None).rank)
+        return self
 
 
 @lru_cache(maxsize=64)
@@ -363,7 +367,7 @@ class _Merge:
     def run(self, base: Any, older: Any, newer: Any) -> Merged:
         docs, marks = [older, newer], [conflicts.read(d) for d in (older, newer)]
         if older is not None and newer is not None:
-            names = renames(self.schema, base or {}, older, newer)
+            names = renames(self.schema, base or {}, older, newer, self.sides)
             for i in (0, 1):
                 docs[i], marks[i] = _followed(self.schema, docs[i], marks[i], names[i])
         docs = [_body(d) for d in (base, *docs)]
@@ -538,11 +542,16 @@ class _Merge:
         return {groups.get(name, name): None for name in self.asked.get(at.path, ())}
 
     def claim(self, i: int, value: Any, at: _Place) -> Claim:
-        """A side's value, and who put it there: whoever changed this place last. Who
-        deleted a whole item did not clear its fields."""
+        """A side's value, and who put it there. That is not always whoever changed this
+        place last: who deletes a panel takes its routes along, and does not clear its
+        fields. Only a value nobody wrote like this (parts of it were filled in) is of
+        whoever was there last."""
+        def changed(before: Any, after: Any) -> bool:
+            return not equal(at.find(before), at.find(after)) \
+                and not at.gone_with(before, after)
         return self.sides[i].author(
-            lambda before, after: not equal(at.find(before), at.find(after))
-            and not at.gone_with(before, after)).claim(value)
+            lambda before, after: equal(at.find(after), value) and changed(before, after),
+            changed).claim(value)
 
     def conflict(self, at: _Place, claims: dict, in_force: Any, base: Any,
                  stands: list) -> None:

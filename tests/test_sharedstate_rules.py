@@ -27,8 +27,9 @@ from sharedstate_screen import (
 )
 
 from ferrodac.core.sharedstate import Change, Side, dump, merge3, open_conflicts
+from ferrodac.core.sharedstate.conflicts import entry_step, field_step, fields, split
 from ferrodac.core.sharedstate.ids import follow, is_unique, unique_id
-from ferrodac.core.sharedstate.types import Map, Record, Value
+from ferrodac.core.sharedstate.types import Map, Record, Silent, Value, newer_wins
 
 
 def by(side, version):
@@ -215,7 +216,7 @@ def test_a_panel_that_is_kept_keeps_its_channels():
 def two_charts(ours, theirs, routes_a=None, routes_b=None):
     base = screen(chart(1, "P"))
     return merged(base, screen(chart(1, "P"), ours, routes=routes_a),
-                  screen(chart(1, "P"), theirs, routes=routes_b))
+                  screen(chart(1, "P"), theirs, routes=routes_b, note="x"))
 
 
 def test_two_new_charts_with_one_id_both_stay_and_everything_follows():
@@ -266,6 +267,25 @@ def test_a_box_and_the_chart_in_it_that_were_both_made_twice():
     got = merged(screen(), ours, theirs)
     assert sorted(titles(got)) == ["Oil chart", "Water box", "Water chart"]
     assert merged(screen(), got, theirs, (CAROL, BOB)) == got
+
+
+def test_three_benches_that_all_made_a_chart_3_in_a_box_2():
+    """Whoever merges first, the same one keeps the id, given who added what when."""
+    docs = [screen(chart(3, f"{t} chart", group="box-2"),
+                   {"id": "box-2", "kind": "box", "title": f"{t} box"},
+                   routes={t: ["chart-3"]}) for t in ("Water", "Oil", "Gas")]
+    sides = [dataclasses.replace(s, changes=(
+        Change(s.at, s.ref, s.by, s.bench, before=None, after=d),))
+        for s, d in zip((ANNA, BOB, CAROL), docs, strict=True)]
+    ends = []
+    for i, j, k in ((0, 1, 2), (0, 2, 1), (1, 2, 0)):
+        first = merged(screen(), docs[i], docs[j], (sides[i], sides[j]))
+        both = dataclasses.replace(max(sides[i], sides[j], key=lambda s: s.at),
+                                   changes=sides[i].changes + sides[j].changes)
+        end = merged(screen(), docs[k], first, (sides[k], both))
+        ends.append(sorted((p["title"], p["id"], p.get("group")) for p in end["panels"]))
+    assert ends[0] == ends[1] == ends[2] and len(ends[0]) == 6
+    assert ("Water chart", "chart-3", "box-2") in ends[0]
 
 
 @pytest.mark.parametrize(("ours", "theirs", "routes_a", "routes_b"), [
@@ -340,6 +360,14 @@ def test_an_input_with_room_for_one_channel():
     assert merged(base, base, ours) == ours
     same = screen(gauge(1, "G"), chart(2, "P"), routes={"a": ["chart-2"], "b": ["gauge-1"]})
     assert not asked(merged(base, ours, same)), "both routed b into it"
+
+
+def test_a_silent_entry_is_deleted_without_a_question():
+    colours = Record({"colours": Map(Silent(newer_wins, why="the app picks most of them"))})
+    base, ours, theirs = ({"colours": c} for c in (
+        {"a": "red", "b": "red"}, {"b": "blue", "c": "red"}, {"a": "green", "b": "green"}))
+    for docs, sides in (((ours, theirs), (ANNA, BOB)), ((theirs, ours), (BOB, ANNA))):
+        assert merge3(colours, base, *docs, sides).value == {"colours": {"b": "green", "c": "red"}}
 
 
 def test_the_later_share_wins_and_nobody_is_asked():
@@ -498,6 +526,11 @@ def test_a_question_survives_a_default_that_is_filled_in():
     got = merged(base, marked, filled, (BOB, CAROL))
     assert panel(got, "chart-1")["state"] == {"band": False, "band_width": 3}
     assert len(asked(got)) == 1
+    # a version whose schema had no default there yet wrote the entry without it
+    entry, = opened["_conflicts"]
+    for value in (entry["base"], entry["in_force"], *(v["value"] for v in entry["values"])):
+        del value["band"]
+    assert open_conflicts(SCREEN, opened)
 
 
 def test_a_question_moves_with_a_panel_that_gets_a_new_id():
@@ -540,6 +573,12 @@ def test_names_with_the_signs_of_a_path_in_them():
         assert len(open_conflicts(SCREEN, edited)) == 8, key
     for key in ("a/b~", "~1", ""):
         assert len(open_conflicts(SCREEN, marked | {key: "w"})) == 8, key
+    for name in (*odd, "a/b~", "~0", "~3]"):
+        path = "x" + field_step(name) + entry_step(name) + entry_step(name, 2) \
+            + entry_step((name,))
+        assert split(path) == [(False, "x", 0), (False, name, 0), (True, name, 0),
+                               (True, name, 2), (True, (name,), 0)]
+        assert fields(path) == [("", "x"), ("x", name)]
 
 
 # --- who did it --------------------------------------------------------------------------------------
@@ -573,6 +612,20 @@ def test_who_deleted_the_chart_did_not_clear_its_fields():
     got = merged(base, marked, screen(chart(1, "P", group="h")), (side, BOB))
     entry = next(c for c in got["_conflicts"] if c["field"].endswith("/group"))
     assert [v["by"] for v in entry["values"]] == ["Anna", "Bob"] and entry["in_force"] == "h"
+
+
+def test_who_deleted_the_gauge_did_not_choose_its_channel():
+    """Anna chose channel b, and later Carol deleted the gauge, with its route."""
+    base = screen(gauge(1, "G"), routes={"a": ["gauge-1"]})
+    annas = screen(gauge(1, "G"), routes={"b": ["gauge-1"]})
+    marked = merged(base, annas, screen(), (ANNA, CAROL))
+    side = dataclasses.replace(CAROL, changes=(
+        Change(ANNA.at, ANNA.ref, ANNA.by, ANNA.bench, before=base, after=annas),
+        Change(CAROL.at, CAROL.ref, CAROL.by, CAROL.bench, before=base, after=screen())))
+    got = merged(base, marked, screen(gauge(1, "G"), routes={"c": ["gauge-1"]}), (side, BOB))
+    entry = next(c for c in got["_conflicts"] if c["field"].startswith("routes"))
+    assert [(v["value"], v["by"]) for v in entry["values"]] == [("b", "Anna"), ("c", "Bob")]
+    assert got["routes"] == {"c": ["gauge-1"]}
 
 
 def test_of_two_silent_values_the_newer_is_the_one_that_was_written_later():

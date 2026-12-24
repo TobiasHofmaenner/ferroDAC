@@ -82,6 +82,23 @@ def test_a_side_that_changed_nothing_has_no_say():
             assert merge3(schema, *docs, (ANNA, BOB)).value == result
 
 
+def test_a_file_deleted_on_one_side_goes_or_comes_back_whole():
+    gone = 0
+    for seed in each():
+        _, spec, base, _, theirs = case(seed, (.02, .1))
+        kind = kind_of(spec)
+        theirs = said(spec, base, theirs)
+        got = merge3(kind.schema, base, None, theirs, (ANNA, BOB)).value
+        assert got == merge3(kind.schema, base, theirs, None, (BOB, ANNA)).value
+        if got is None:
+            gone += 1
+            assert not tokens(canon(theirs)) - tokens(canon(base))
+        else:
+            assert dump(kind, body(got)) == dump(kind, theirs)
+            assert [c["field"] for c in got[CONFLICTS]] == [""]
+    assert 20 < gone < 400
+
+
 def test_merging_a_merge_again_changes_nothing():
     """Two benches merge the same two versions; then each meets the other's merge, and
     also the versions it was made of."""

@@ -102,26 +102,29 @@ def counted_lists(node: Node, path: tuple = ()) -> Iterable[tuple[tuple, Keyed]]
         yield path, node
 
 
-def renames(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Names, Names]:
-    """The new ids of the older side's items and of the newer side's."""
+def renames(schema: Node, base: dict, older: dict, newer: dict,
+            sides: tuple) -> tuple[Names, Names]:
+    """The new ids of the older side's items and of the newer side's. ``sides``: the two
+    ``Side`` (merge3.py)."""
     out: tuple[dict, dict] = {}, {}
-    lists = [(node, *(_first_rows(node, _at(doc, path)) for doc in (base, older, newer)))
+    lists = [(path, node, *(_first_rows(node, _at(doc, path)) for doc in (base, older, newer)))
              for path, node in counted_lists(schema)]
-    if not any(_twice(b, o, n) for _, b, o, n in lists):
+    if not any(_twice(b, o, n) for _, _, b, o, n in lists):
         return out
     # An item may refer to others whose ids are in question as well (a box to the new
     # charts in it). So those references count neither when two items are compared nor
     # in an id made from content: they read differently before and after a merge.
     blank: list[dict] = [{}, {}]
-    for node, b, *sides in lists:
-        for names, rows_ in zip(blank, sides, strict=True):
+    for _, node, b, *both in lists:
+        for names, rows_ in zip(blank, both, strict=True):
             names.setdefault(node.ids.space, {}).update(
                 {i: _NEW + i for i in rows_ if i not in b})
     docs = [follow(schema, doc, names)
             for doc, names in zip((older, newer), blank, strict=True)]
-    for node, b, o, n in lists:
+    for path, node, b, o, n in lists:
         twice = _twice(b, o, n)
         links = [node.ids.links(doc) for doc in docs] if twice else []
+        added = [_added(node, path, side) for side in sides] if twice else []
         for i in twice:
             into = [frozenset(s for s in side.get(_NEW + i, ()) if _NEW not in s)
                     for side in links]
@@ -130,13 +133,27 @@ def renames(schema: Node, base: dict, older: dict, newer: dict) -> tuple[Names, 
                      for rows_, names in zip((o, n), blank, strict=True)]
             if _one(node, *items, *into):
                 continue
-            new_o, new_n = (_id_from_content(node, i, item, to)
-                            for item, to in zip(items, into, strict=True))
-            # A side may hold the outcome of this very question already (a merge of a
-            # merge, a hub record of what git brought before): then that one stands.
-            side, new = (0, new_o) if new_o in n and new_n not in o else (1, new_n)
-            out[side].setdefault(node.ids.space, {})[i] = new
+            new = [_id_from_content(node, i, item, to)
+                   for item, to in zip(items, into, strict=True)]
+            # The one that was added first keeps the id. But a side may hold the outcome
+            # of this very question already (a merge of a merge, a hub record of what git
+            # brought before): then that one stands.
+            last = 0 if added[0](i) > added[1](i) else 1
+            if new[1 - last] in (o, n)[last] and new[last] not in (o, n)[1 - last]:
+                last = 1 - last
+            out[last].setdefault(node.ids.space, {})[i] = new[last]
     return out
+
+
+def _added(node: Keyed, path: tuple, side: Any) -> Callable[[str], tuple]:
+    """When a side added an item, as something to compare: of the side's changes the
+    first that brought the id (of two it kept it, if they were merged on that side),
+    else the side as a whole."""
+    ids = [(c.claim(None).rank, *(_first_rows(node, _at(doc, path)) for doc in c.docs))
+           for c in side.changes]
+    whole = side.claim(None).rank
+    return lambda i: min((at for at, was, now in ids if i in now and i not in was),
+                         default=whole)
 
 
 #: in front of an id that is not in the base (no app writes it)
