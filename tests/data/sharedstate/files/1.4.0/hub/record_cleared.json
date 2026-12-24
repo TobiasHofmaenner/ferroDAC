@@ -1,0 +1,10 @@
+{
+ "id": "b4edba29-a863-4e84-83e5-2cebc542c940",
+ "name": "Vakuumtest Kammer 2",
+ "created": "2026-12-24T08:57:24.023843+00:00",
+ "modified": "2026-12-24T08:57:35.998544+00:00",
+ "version": 1,
+ "span_t0": 1764570000.25,
+ "span_t1": 1764700000.0,
+ "deleted": false
+}

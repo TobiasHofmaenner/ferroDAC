@@ -158,6 +158,15 @@ def _what_it_says(node: Node, item: dict) -> Any:
     return None if said is MISSING else said
 
 
+def _which_reader(r: dict) -> list:
+    """A reading is told by the place it reads. On a camera view that is new itself
+    (ids.py passes such an id with a NUL in it) that says too little: the two views may
+    be two. Then it has to be the same reading in everything."""
+    sink = r.get("sink")
+    new = isinstance(sink, str) and "\0" in sink
+    return [sink, r.get("roi"), _what_it_says(READER, r) if new else None]
+
+
 def _reader_links(doc: Any) -> dict:
     out = {r["id"]: {f"at {loose(r.get('roi'))}"} for r in _list(doc, "detectors")}
     for source, sink in _routes(doc):
@@ -305,8 +314,9 @@ PANELS = Keyed("id", ByKind("kind", {
         marker=Value("limit marker", default=None),
         together={"range": ("min", "max"), "scale": ("step", "decimals")})),
     "composition": _panel(Silent(newer_wins, optional=True, why=(
-        "a copy of the settings of its gas analysis (in processors), which is what the "
-        "app takes when it opens the layout; merged there"),
+        "a copy of the settings of its gas analysis (in processors): the app takes those "
+        "when it opens the layout, so they are merged, and asked about, there. Only a "
+        "panel that never had a spectrum has its settings here alone"),
         order=("mc", "sparsity", "gases", "peak_fwhm"))),
     "slider": _panel(_state(
         # pos counts steps from min: under another range it is another output value
@@ -363,8 +373,7 @@ READER = Record({
     "limits": ("vmin", "vmax")})
 
 READERS = Keyed("id", READER, label="Text detection", name=_reader_name, ids=Counted(
-    "reader", _reader_links, kind=lambda r: [r.get("sink"), r.get("roi")],
-    title=lambda r: r.get("name")))
+    "reader", _reader_links, kind=_which_reader, title=lambda r: r.get("name")))
 
 
 def _processor(state: Node) -> Record:

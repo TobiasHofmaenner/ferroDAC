@@ -1,0 +1,34 @@
+{
+  "ferrodac_project": 1,
+  "id": "79693462-c9c0-4562-b699-db16ff7e4722",
+  "name": "Vakuumtest Kammer 2",
+  "description": "Bake-out at 120 \u00b0C.\nSecond line, \"quoted\" \\ and a tab\t.",
+  "origin_id": "",
+  "version": 1,
+  "git_remote": "https://git.example.invalid/lab/vacuum-bench.git",
+  "created": "2026-12-24T08:57:07.032122+00:00",
+  "favorites": {
+    "windows": [
+      {
+        "name": "Pump-down 1",
+        "t0": 1764570000.0,
+        "t1": 1764573600.5
+      },
+      {
+        "name": "Night",
+        "t0": 1764590000.125,
+        "t1": 1764620000.0
+      },
+      {
+        "name": "Leak test",
+        "t0": 1764630000.0,
+        "t1": 1764630900.0
+      }
+    ]
+  },
+  "span": {
+    "t0": 1764570000.25,
+    "t1": 1764700000.0
+  },
+  "modified": "2026-12-24T08:57:12.302613+00:00"
+}
