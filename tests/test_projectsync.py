@@ -786,7 +786,7 @@ def test_the_window_probes_git_and_keeps_the_chip_up_while_it_is_missing(
     w.close()
 
 
-# -- the 1.4.1 backup floor: the first sync of a clone backs it up first -------------
+# -- the backup floor: the first sync of a clone backs it up first -------------
 
 def _bundles(folder):
     import glob
@@ -797,12 +797,13 @@ def _bundles(folder):
 def test_the_first_sync_backs_the_clone_up_and_says_so_once(qapp, tmp_path, monkeypatch,
                                                             git_isolated):
     import json
-    backup_dir = tmp_path / "data" / "pre-1.4.1"
+    backup_dir = tmp_path / "data" / "pre-1.5.0"
     r = _rig(qapp, tmp_path, monkeypatch, backup_dir=backup_dir)
     [bundle] = _bundles(backup_dir)                       # the connect-time sync
     assert bundle.endswith(".bundle") and "p1-" in bundle
-    f1 = json.loads((r.folder / ".git" / "ferrodac" / "backup.json").read_text())["f1"]
-    assert f1["bundle"] == bundle
+    assert bundle.startswith(str(backup_dir / "Project-One-p1-"))      # a person's words
+    state = json.loads((r.folder / ".git" / "ferrodac" / "backup.json").read_text())
+    assert state["pre-1.5.0"]["bundle"] == bundle
     said = [m for m in r.statuses if "backed up before this version's first sync" in m]
     assert len(said) == 1 and said[0].startswith("Project One: synced with the hub "
                                                  "(changes published); backed up "), said
@@ -821,7 +822,7 @@ def test_a_failed_first_sync_backup_blocks_the_sync_and_the_chip_says_why(
     from ferrodac.ui.projectsync import ProjectSyncChip
     blocker = tmp_path / "data"
     blocker.write_text("a file where the data root's backup folder should be\n")
-    r = _rig(qapp, tmp_path, monkeypatch, backup_dir=blocker / "pre-1.4.1")
+    r = _rig(qapp, tmp_path, monkeypatch, backup_dir=blocker / "pre-1.5.0")
     out = subprocess.run(["git", "-C", str(r.bare), "rev-parse", "-q", "--verify", "main"],
                          capture_output=True, text=True)
     assert out.returncode != 0                            # nothing reached the hub
@@ -842,17 +843,17 @@ def test_a_failed_first_sync_backup_blocks_the_sync_and_the_chip_says_why(
     r.svc.set_connected(False)
     r.svc.set_connected(True)
     r.runner.complete_all()
-    assert len(_bundles(blocker / "pre-1.4.1")) == 1 and r.svc.last_error("p1") == ""
+    assert len(_bundles(blocker / "pre-1.5.0")) == 1 and r.svc.last_error("p1") == ""
     assert chip.isHidden()
     out = subprocess.run(["git", "-C", str(r.bare), "rev-parse", "-q", "--verify", "main"],
                          capture_output=True, text=True)
     assert out.returncode == 0                            # published now
 
 
-def test_the_window_backs_up_into_the_data_roots_pre_1_4_1_folder(qapp, make_window):
+def test_the_window_backs_up_into_the_data_roots_pre_1_5_0_folder(qapp, make_window):
     import os
     w = make_window()
-    assert w._project_sync._backup_dir == os.path.join(w._app_dir(), "pre-1.4.1")
+    assert w._project_sync._backup_dir == os.path.join(w._app_dir(), "pre-1.5.0")
     w.close()
 
 
@@ -862,7 +863,7 @@ def test_a_backup_taken_before_a_failing_sync_is_still_said_once(
     one status line says both (the backup was taken, then the sync failed — the
     failure is not overwritten by a second line), and the retry takes no second
     backup."""
-    backup_dir = tmp_path / "data" / "pre-1.4.1"
+    backup_dir = tmp_path / "data" / "pre-1.5.0"
     r = _rig(qapp, tmp_path, monkeypatch, connected=False, backup_dir=backup_dir)
     r.mgr._remote["p1"] = str(tmp_path / "gone.git")      # unreachable
     n = len(r.statuses)
@@ -896,7 +897,7 @@ def test_the_first_sync_backup_keeps_the_stores_free_space_floor(
         seen.append(path)
         return retention.FLOOR_BYTES               # (the rig sets it to 1 byte)
     monkeypatch.setattr(projectgit, "_free_bytes", free)
-    backup_dir = tmp_path / "data" / "pre-1.4.1"
+    backup_dir = tmp_path / "data" / "pre-1.5.0"
     r = _rig(qapp, tmp_path, monkeypatch, backup_dir=backup_dir)
     assert seen == [str(backup_dir)]
     assert r.svc.last_error("p1").startswith(

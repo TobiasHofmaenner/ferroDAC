@@ -45,7 +45,7 @@ def test_selfcheck_core_checks_pass_in_dev_env(tmp_path):
     assert not failed
     names = [c["name"] for c in report["checks"]]
     assert names == ["imports", "units", "contract", "store", "drivers", "assets", "git",
-                     "ocr"]
+                     "preview", "ocr"]
     assert _check(report, "ocr")["required"] is False      # OCR never blocks a release
     git = _check(report, "git")                            # required only where the
     assert git["required"] is False and git["ok"], git     # build bundles it (Windows)

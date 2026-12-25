@@ -227,6 +227,8 @@ class Project:
                 self.meta = json.load(fh)
         except Exception:
             self.meta = {}
+        if not isinstance(self.meta, dict):      # JSON, but not a project's: as broken as
+            self.meta = {}                       # the rest, and it must not stop the start
         self._scrub_credentials()
 
     def _scrub_credentials(self) -> None:
