@@ -811,11 +811,13 @@ def _edit(bench, **titles):
 def _meet(*benches, sync=True):
     """What everybody has done reaches everybody, by the hub and by git, until nobody has
     anything to say any more."""
-    for _ in range(2):
-        for b in benches:
-            b.deliver()
+    for n in range(12):
+        came = sum([b.deliver() for b in benches])
+        if n > 1 and not came:
+            return
         for b in benches if sync else ():
             _sync(b)
+    raise AssertionError("they go on answering each other")
 
 
 def _in_record(world):
