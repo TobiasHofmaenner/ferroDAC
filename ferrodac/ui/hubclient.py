@@ -149,8 +149,9 @@ class HubController(QObject):
         self._catalog.connect(self._on_catalog_gui, Qt.QueuedConnection)
         self._tag.connect(self._on_tag_gui, Qt.QueuedConnection)
         self._sample.connect(self._on_sample_gui, Qt.ConnectionType.QueuedConnection)
-        self._project.connect(self._on_project_came, Qt.QueuedConnection)
-        self._project_link.connect(self._on_project_link, Qt.QueuedConnection)
+        self._project.connect(self._on_project_came, Qt.ConnectionType.QueuedConnection)
+        self._project_link.connect(self._on_project_link,
+                                   Qt.ConnectionType.QueuedConnection)
         self._doc_seed.connect(self._on_doc_seed_gui, Qt.QueuedConnection)
         self._doc_update.connect(self._on_doc_update_gui, Qt.QueuedConnection)
         self._doc_awareness.connect(self._on_doc_awareness_gui, Qt.QueuedConnection)

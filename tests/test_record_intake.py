@@ -584,6 +584,34 @@ def test_a_project_changes_over_with_its_first_commit(qapp, pc, hub, tmp_path):
     assert titles(json.loads(rec["layouts"]["Main"]))[0] == "by a colleague"
 
 
+def test_the_history_is_gone_while_the_app_runs(qapp, pc, hub):
+    """Somebody has deleted ``.git``: nothing could be put back any more, so records replace
+    again. The one that could not be merged is not forgotten, nor is the edit."""
+    it = connected(qapp, hub, pc())
+    os.rename(os.path.join(it.folder, ".git"), it.folder + "-git")
+    hub.colleague(PID, retitle(0, "by a colleague"))
+    assert pump(qapp, lambda: titles(read(it, MAIN))[0] == "by a colleague")
+    assert not it.r.merges(PID) and not it.mgr.hub_copy(PID).merged
+    bookmark(it, "mine")
+    assert pump(qapp, lambda: "mine" in bookmarks(hub.record(PID)))
+
+
+def test_the_address_of_the_repository_comes_later(qapp, pc, hub):
+    """The deployed hub sends it at the version the project has already."""
+    it = connected(qapp, hub, pc())
+    url = "https://git.example/org/p0.git"
+    wire = next(p for p in hub.table.project_snapshot() if p.id == PID)
+    late = type(wire)()
+    late.CopyFrom(wire)
+    late.git_remote = url
+    n = len(hub.came)
+    for q in hub._links:
+        q.put(late)
+    assert pump(qapp, lambda: it.mgr.hub_git_remote(PID) == url)
+    assert read(it, "project.json")["git_remote"] == url
+    assert it.settled() and len(hub.came) == n
+
+
 def test_the_lab_is_never_merged(qapp, pc, hub):
     """Its folder is the newer version's, even where it looks like any project."""
     lab = {**first_record(), "id": LAB_PROJECT_ID, "git_remote": ""}

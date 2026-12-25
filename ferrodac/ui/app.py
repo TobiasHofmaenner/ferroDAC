@@ -1280,28 +1280,26 @@ class MainWindow(QMainWindow):
 
     def _on_project_synced(self, pid: str, files: list) -> None:
         """A sync brought other machines' commits into project ``pid``: show them, and
-        let the hub have what its record does not say yet."""
+        let the hub have what its record does not say yet. A pulled project.json is
+        read into the project first: the rest shows, and publishes, what it says."""
         self._hub_records.synced(pid, files)
+        if "project.json" in files:
+            self._project_mgr.reread_meta(pid)
+        self._refresh_explorer()
         self._on_project_files(pid, files)
 
     def _on_project_files(self, pid: str, files: list) -> None:
         """Colleagues' changes are in ``files`` of project ``pid``, by git or from the
-        hub's record: refresh what shows its files — the navigator (layouts, reports,
-        procedures) and, for the active project, its title, an open History dialog (it
-        shows that project only), the documents' images (a plot that was a broken
-        picture a moment ago appears) and the procedure instances when theirs changed.
-        A changed project.json is read into the project first: the rest shows, and
-        publishes, what it says."""
+        hub's record: when it is the active one, refresh what shows its files — the
+        title, an open History dialog (it shows that project only), the documents'
+        images (a plot that was a broken picture a moment ago appears) and the procedure
+        instances when theirs changed. (The navigator is refreshed by the caller, or
+        with the hub's list: _on_hub_projects_changed.)"""
         mgr = self._project_mgr
-        shown = mgr.active is not None and mgr.active.id == pid
-        if "project.json" in files:
-            mgr.reread_meta(pid)
-        if shown and "project.json" in files:         # its name, its campaign
-            self._update_project_title()              # (and the navigator)
-        else:
-            self._refresh_explorer()
-        if not shown:
+        if mgr.active is None or mgr.active.id != pid:
             return
+        if "project.json" in files:                   # its name, its campaign
+            self._update_project_title()
         acts = getattr(self, "_arr_actions", None)
         if acts is not None:                          # a Share that arrived by git:
             acts.on_arrival(pid)                      # the chip (shown at the next open)

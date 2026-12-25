@@ -69,7 +69,7 @@ class _Project:
         self.why = ""                   # what holds it up, and since when
         self.since = 0.0
         self.no_backup = ""             # why the backup could not be made
-        self.told = ("", False)         # what ``changed`` was last sent for: why, busy
+        self.told: tuple = ("", False)  # what ``changed`` was last sent for: why, busy
         self.said: set = set()          # what the user was told already
 
 
@@ -108,6 +108,8 @@ class _Turn:
                 self._hand_over(r, *self.events[0])
                 del self.events[0]
             self.done = r.work()
+            if self.done.why and is_project(p.store.folder):    # is its history still there?
+                self.usable = p.store.usable()
             self.heard = self.heard or bool(self.done.version)
             self.settled = r.new is None and not r.busy
             self.listed, self.busy = r.up and r.listed, r.busy
@@ -264,7 +266,7 @@ class RecordIntake(QObject):
                 p.inbox.append(_EDITED)
                 self._queue(p)
             return
-        if self._running is not None and self._running.p is p:
+        if p is not None and self._running is not None and self._running.p is p:
             p.edited_before = True
         rec = self._mgr.bump_hub(project)
         if rec:
@@ -351,21 +353,24 @@ class RecordIntake(QObject):
     # -- which way ------------------------------------------------------------------------
     def _of(self, pid: str) -> "_Project | None":
         """The project ``pid`` if its records are merged, else None: then it is as if this had
-        never known it."""
+        never known it. (Hundreds of records come at once: the disk is asked for little
+        here, and the turn finds out the rest.)"""
         p = self._projects.get(pid)
-        folder = None
-        if self._git_runs is not False and not is_reserved_project_id(pid) \
-                and not self._hub.holds(pid):
-            folder = self._mgr.hub_folder(pid)
-        # (that the note can be read is for the look to find out)
-        if folder is None or not (is_project(folder) and os.path.exists(f"{folder}.applied")
-                                  and os.path.isdir(os.path.join(folder, ".git"))):
-            if p is not None:
-                self._as_before(p)
-            return None
-        if p is None:
-            p = self._projects[pid] = _Project(pid, RecordStore(folder), self._so_far(pid))
-        return p
+        if self._git_runs is False or is_reserved_project_id(pid) or self._hub.holds(pid):
+            merges = False
+        elif p is not None:
+            merges = is_project(p.store.folder)
+        else:
+            folder = self._mgr.hub_folder(pid) or ""
+            merges = bool(folder) and is_project(folder) and \
+                os.path.exists(f"{folder}.applied") and \
+                os.path.isdir(os.path.join(folder, ".git"))
+            if merges:
+                p = self._projects[pid] = _Project(pid, RecordStore(folder),
+                                                   self._so_far(pid))
+        if p is not None and not merges:
+            self._as_before(p)
+        return p if merges else None
 
     def _so_far(self, pid: str) -> list:
         """What a new ``ProjectRecords`` is told first: the link, and what came over it."""
@@ -487,7 +492,7 @@ class RecordIntake(QObject):
             self._git.commit(p.store.folder, f"Taken in from the hub (v{done.version})",
                              author=self._identity())
             self.files_changed.emit(p.pid, done.changed)
-        if t.heard and here:
+        if t.heard:
             # (one that waits does not count as in: an open that waits for it goes on waiting)
             self._tell[p.pid if t.settled else ""] = None
             if not self._tell_timer.isActive():

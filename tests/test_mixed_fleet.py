@@ -380,6 +380,7 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, upgr
             titles[panel] = f"{base} A{i}"           # round 6: two edits, two publishes
             a.rename(panel=panel, title=titles[panel])
             a.autosave()
+            a.deliver()                              # the hub's answer (offline: none)
         copies["A"].wrote_content(titles)
         if i == 7:
             a.online()                               # the edit goes up at reconnect
@@ -671,10 +672,10 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     """Two 1.4.3 benches each give the layout a shared arrangement (File ▸ Add
     Layout, replacing it: A's first, then C's, stamped later); a 1.4.2 bench drops
     the key. A takes in both records: C's later key, and one without a key, which only
-    says that its author does not know keys. So A keeps C's in the file, and its next
-    content write puts it back into the record. At A's next reopen A shows C's
-    arrangement. Both end on it, and so do the file, the record and the repository, with
-    Legacy blobs (the group box's too) that hold it."""
+    says that its author does not know keys. So A keeps C's in the file, shows it at its
+    reopen, and its next content write puts it back into the record. Both end on it, and
+    so do the file, the record and the repository, with Legacy blobs (the group box's
+    too) that hold it."""
     _need(fleet_cache, "1.4.2")
     world.seed({"Main": SEED})
     a, st_a0, key_a = _keyed_layout(world)
@@ -703,7 +704,9 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     assert _key_of(world.record_layout("Bake-out")) is None
     a.deliver()
     _sync(a)
-    a.reopen()
+    st_a = a.reopen()                                # …and shows it
+    assert _same(_intent(st_a), _key_tree(key_c), tol=0.01)
+    assert any("bench-C" in m and "with the arrangement" in m for m in st_a["messages"])
     a.rename(panel="chart-3", title="Flow (A)")
     a.autosave()                                     # restores what A knows: C's
     _sync(a)
@@ -722,7 +725,6 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     _sync(a)
     st_a = a.reopen()
     assert _same(_intent(st_a), _key_tree(key_c), tol=0.01)
-    assert any("bench-C" in m and "with the arrangement" in m for m in st_a["messages"])
     a.rename(panel="chart-3", title="Flow (A again)")
     a.autosave()
     _sync(a)

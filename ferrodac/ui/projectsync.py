@@ -77,6 +77,7 @@ import os
 import re
 import time
 from dataclasses import dataclass
+from typing import Any
 
 from qtpy.QtCore import QObject, QTimer
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
@@ -334,7 +335,7 @@ class ProjectSyncService(QObject):
         self._ok_at: dict = {}                 # pid -> wall time of its last good sync
         self._ok_msg: dict = {}                # pid -> what that sync said
         self._git = None                       # GitProbe once probed (None: assume git runs)
-        self.records = None                    # RecordIntake: the hub's records (the app)
+        self.records: Any = None               # RecordIntake: the hub's records (the app)
         self._period = QTimer(self)
         self._period.setInterval(self.PERIOD_MS)
         self._period.timeout.connect(self._tick)
