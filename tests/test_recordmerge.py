@@ -474,3 +474,39 @@ def test_the_same_input_gives_the_same_bytes():
         for rel, raw in one.files.items():
             if R.is_layout(rel) and b"_conflicts" in raw:
                 assert open_conflicts(R._schema(rel), json.loads(raw)) is not None
+
+
+# --- what it costs ---------------------------------------------------------------------------------
+
+def test_a_layout_that_is_the_same_everywhere_is_not_merged(monkeypatch):
+    """Most are, and to read one of 200 KB takes a millisecond of the only thread that Python
+    runs at a time: the user interface waits for it."""
+    base = {f"L{i}": text(f"t{i}", "u") for i in range(8)}
+    base["Q"] = take({"X": A}, {"X": B}, {"X": C}).files[X].decode()    # it has a question
+    merged = []
+    real = R.merge_file
+    monkeypatch.setattr(R, "merge_file", lambda rel, *a: (merged.append(rel), real(rel, *a))[1])
+    got = take(base, {**base, "L3": text("new", "u")}, {**base, "L5": text("t5", "mine")})
+    assert [r for r in merged if R.is_layout(r)] == [f"layouts/{n}.json" for n in ("L3", "L5", "Q")]
+    assert [rel for rel, _entry in got.asked] == ["layouts/Q.json"]
+    want = R.documents(record(layouts={**base, "L3": text("new", "u"), "L5": text("t5", "mine")}))
+    assert {r: v for r, v in got.files.items() if R.is_layout(r)} == \
+        {r: v for r, v in want.items() if R.is_layout(r)}
+
+
+def test_a_big_record_goes_on_the_wire_without_a_search_through_its_layouts(monkeypatch):
+    """The user's edit is published on the thread of the user interface. The message is the one
+    that json_format makes, for any record."""
+    from ferrodac_contract.v1 import data_plane_pb2 as pb
+    from google.protobuf import json_format
+    real, seen = json_format.ParseDict, []
+    monkeypatch.setattr(json_format, "ParseDict", lambda js, *a, **k: (
+        seen.append(js), real(js, *a, **k))[1])
+    for rec in (record(layouts={"X": A, "Größe": '{"a": "\u00e9 \U0001f321"}'}), record(layouts={}),
+                {"id": "p", "version": 3, "deleted": True}, {**record(), "unknown": 1}):
+        got = convert.project_to_proto(rec)
+        assert "layouts" not in seen.pop()
+        assert got == real(rec, pb.Project(), ignore_unknown_fields=True)
+        assert convert.project_from_proto(got).get("layouts", {}) == rec.get("layouts", {})
+    with pytest.raises(UnicodeEncodeError):             # half a character is still refused
+        convert.project_to_proto(record(layouts={"X": '"\ud800"'}))

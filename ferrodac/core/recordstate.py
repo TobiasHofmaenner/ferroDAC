@@ -541,14 +541,14 @@ class ProjectRecords:
         docs, last = documents(rec), self.note["version"]
         base, newer = self.base, rec["version"] > last
         # (the deployed hub sends the address of a new repository at the same version)
-        same = not merging.news(docs, {**self.note, "git_remote": _remote(rec)}, own=True)
-        if same and not newer and (
-                rec["version"] < last or _remote(rec) == _remote(self.note)):
+        same = not newer and not merging.news(
+            docs, {**self.note, "git_remote": _remote(rec)}, own=True)
+        if same and (rec["version"] < last or _remote(rec) == _remote(self.note)):
             self._noted(rec, base, self.absent)     # sent again, or as it was before
             self._sent_until(rec)
             self.new = None
             return
-        if not same and not newer:
+        if not (newer or same):
             # The hub was restored from a backup: this record does not come after ours. The
             # base is the one it was made from: of those before it the closest, else the
             # record itself (then everything that differs here counts as ours).

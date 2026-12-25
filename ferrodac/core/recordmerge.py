@@ -94,7 +94,7 @@ def record_of(files: Files, last: dict, version: int, modified: str = "") -> dic
     layouts, known = {}, {_safe(n): t for n, t in (last.get("layouts") or {}).items()}
     for rel in sorted(filter(is_layout, files)):
         name = rel[len("layouts/"):-len(".json")]
-        if _doc(files[rel]) is not None:
+        if _readable(files[rel]):
             layouts[name] = files[rel].decode("utf-8-sig").replace("\r\n", "\n")
         elif name in known:
             layouts[name] = known[name]
@@ -110,6 +110,11 @@ def record_of(files: Files, last: dict, version: int, modified: str = "") -> dic
             "sources": sorted({str(k) for k in keys if k}),
             "windows": _bookmarks(favorites.get("windows")), "layouts": layouts,
             "span_t0": t0, "span_t1": (span_time(span.get("t1")) or 0.0) if t0 else 0.0}
+
+
+@functools.lru_cache(maxsize=32)
+def _readable(raw: bytes) -> bool:
+    return _doc(raw) is not None
 
 
 def _bookmarks(windows: Any) -> list:
@@ -243,6 +248,9 @@ def merge_trees(base: Files, ours: Files, theirs: Files,
 
     def merge(rel: str) -> None:
         b, o, t = (v.get(rel) for v in trees)
+        if o is not None and b == o == t and b"_conflicts" not in o:
+            out.files[rel] = o              # most layouts: not worth reading
+            return
         got = merge_file(rel, b, o, t, of(rel))
         out.aside.extend((rel, a.data, a.why) for a in got.aside)
         data = got.data
