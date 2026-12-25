@@ -411,6 +411,8 @@ class ProjectRecords:
         self.own_at = (offline or {}).get("at")
         if "app" not in got:
             self._first_start(docs)
+        if not docs and self.sent:          # Made or shared here, and no hub has answered:
+            self.base = documents(self.sent)        # what it has can only come from this
         self.taking: "dict | None" = store.note("taking")
         # -- in memory only
         self.up = self.listed = False       # the hub has sent the project on this link
@@ -477,8 +479,10 @@ class ProjectRecords:
                 # (the hub's stamp is another one after a restart)
                 or not merging.news(documents(rec), sent, own=True)):
             self.waiting = None
-            if self._try(self._accepted, rec):
-                self.new, self.due = None, self._soon()
+            noted = self._try(self._accepted, rec)
+            self.due = self._soon()
+            if noted:
+                self.new = None
                 return
         elif sent and rec["version"] >= sent["version"]:
             self.waiting = None             # somebody was faster
@@ -539,6 +543,7 @@ class ProjectRecords:
         if same and not newer and (
                 rec["version"] < last or _remote(rec) == _remote(self.note)):
             self._noted(rec, base, self.absent)     # sent again, or as it was before
+            self._sent_until(rec)
             self.new = None
             return
         if not same and not newer:
@@ -627,8 +632,7 @@ class ProjectRecords:
         base = {**docs, **job["base"]}
         self._noted(rec, {r: v for r, v in base.items() if v is not None},
                     still.union(done.absent))
-        if self.sent and rec["version"] >= self.sent["version"]:
-            self._drop_sent()
+        self._sent_until(rec)
         self._drop_taking()
         done.version, done.renamed = rec["version"], job["renamed"]
         done.changed = sorted({*job["changed"], *job["files"]}.difference(done.absent))
@@ -702,6 +706,11 @@ class ProjectRecords:
                       (rec["version"], docs)][-self.REMEMBER - 1:]
         if not (apart or absent):
             self.store.drop("base")
+
+    def _sent_until(self, rec: dict) -> None:
+        """What became of our last publish is known, once a record of its version is noted."""
+        if self.sent and rec["version"] >= self.sent["version"]:
+            self._drop_sent()
 
     def _drop_sent(self) -> None:
         self.store.drop("sent")
