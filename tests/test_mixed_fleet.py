@@ -674,8 +674,9 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     the key. A takes in both records: C's later key, and one without a key, which only
     says that its author does not know keys. So A keeps C's in the file, shows it at its
     reopen, and its next content write puts it back into the record. Both end on it, and
-    so do the file, the record and the repository, with Legacy blobs (the group box's
-    too) that hold it."""
+    so do the file, the record and the repository, with the Legacy blob of the workspace.
+    (A group box's own is the last bench's that wrote it, DESIGN §8.6.3: only 1.4.0 to
+    1.4.2 read it.)"""
     _need(fleet_cache, "1.4.2")
     world.seed({"Main": SEED})
     a, st_a0, key_a = _keyed_layout(world)
@@ -729,9 +730,10 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     a.autosave()
     _sync(a)
     for got in (_file(a, "Bake-out"), world.record_layout("Bake-out"),
-                world.remote_layout("Bake-out")):    # C's key, and blobs that hold it
-        assert _key_of(got) == key_c                 # (the group box's too)
-        assert _same(_blob_tree(got, fleet.rows(st_a)), _key_tree(key_c))
+                world.remote_layout("Bake-out")):    # C's key, and a blob that holds it
+        assert _key_of(got) == key_c
+        blob, want = _blob_tree(got, fleet.rows(st_a)), _key_tree(key_c)
+        assert _same({**blob, "groups": want["groups"]}, want)
     for path in _kept_aside(world):                 # 1.4.2's content rule only: what
         with open(path, encoding="utf-8") as fh:    # a bench wrote itself and a
             held = {p["id"]: p["title"]               # colleague's later content
