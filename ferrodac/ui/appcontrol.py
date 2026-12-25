@@ -1906,6 +1906,7 @@ def build_control_surface(app) -> ControlSurface:
             raise ControlError("project.set_description needs 'description'")
         proj = _target_project(app, p)
         proj.set_meta(description=str(p["description"]))   # updates meta + saves to disk
+        app._republish_if_hub(proj)
         return _project_dict(proj)
     s.register("project.set_description", gui(_project_set_description),
                description="Set a project's description / notes. Defaults to the active "

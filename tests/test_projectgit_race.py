@@ -592,6 +592,113 @@ def test_a_large_file_still_being_written_is_staged_once(pair, monkeypatch):
 
 
 # -- a file written during the merge itself ------------------------------------------
+def _colleague_and(pair, kind):
+    """The colleague changed the layout and ``a slow.txt``; ``real merge``: something else
+    was committed here as well."""
+    a, ra, b, rb = pair
+    _write(a, "a slow.txt", "base\n")
+    assert ra.sync().ok and rb.sync().ok
+    _write(b, LAYOUT, "theirs\n")
+    _write(b, "a slow.txt", "theirs\n")
+    assert rb.sync().ok
+    if kind == "real merge":
+        _write(a, "other.txt", "changed here\n")
+        assert ra.commit("mine")
+
+
+def _git_pauses_in_its_merge(folder):
+    """git stops for a moment when it writes ``a slow.txt``: it has looked at every file
+    by then, and the layout, the next one, is not written yet. Whatever is written into
+    the layout now, git overwrites without a word. Returns the file it makes there."""
+    _out(folder, "config", "filter.slow.smudge", "touch .git/merging; sleep 0.4; cat")
+    _write(folder, ".git/info/attributes", '"a slow.txt" filter=slow\n')
+    return folder / ".git" / "merging"
+
+
+@pytest.mark.parametrize("kind", ["fast-forward", "real merge"])
+@pytest.mark.parametrize("how", ["sync", "pull"])
+def test_a_record_written_while_git_merges_is_not_lost(pair, how, kind):
+    """The hub's next record arrives when git has begun to merge, and is put into the
+    folder by a worker. git overwrote it: the sync was fine, the record was noted as taken
+    in, and its content was gone. Now it waits for the end of the merge."""
+    from ferrodac.core.projectlock import project_lock
+    from ferrodac.core.projects import put_file
+    a, ra, b, rb = pair
+    _colleague_and(pair, kind)
+    merging = _git_pauses_in_its_merge(a)
+    seen = []
+
+    def record():
+        end = time.monotonic() + 30
+        while not merging.exists() and time.monotonic() < end:
+            time.sleep(0.002)
+        seen.append(merging.exists())
+        with project_lock(str(a)).hold("record 2", timeout=30):
+            put_file(str(a / LAYOUT), b"record 2\n")
+    worker = threading.Thread(target=record)
+    worker.start()
+    ok, msg = (lambda r: (r.ok, r.message))(ra.sync()) if how == "sync" else ra.pull()
+    worker.join()
+    assert ok and seen == [True], msg
+    assert _read(a, LAYOUT) == "record 2\n" and _read(a, "a slow.txt") == "theirs\n"
+    assert ra.sync().ok and rb.sync().ok and _read(b, LAYOUT) == "record 2\n"
+
+
+def test_the_first_merge_into_an_empty_folder_is_locked_too(pair, tmp_path):
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.core.projectlock import LockTimeout, project_lock
+    c = tmp_path / "c"
+    rc = ProjectRepo(str(c))
+    rc.set_remote(str(tmp_path / "hub.git"))
+    merging, held = _git_pauses_in_its_merge(c), []
+    a, ra, _b, _rb = pair
+    _write(a, "a slow.txt", "1\n")
+    assert ra.sync().ok
+
+    def look():
+        while not merging.exists():
+            time.sleep(0.002)
+        try:
+            with project_lock(str(c)).hold("look", timeout=0):
+                held.append(False)
+        except LockTimeout:
+            held.append(True)
+    worker = threading.Thread(target=look, daemon=True)
+    worker.start()
+    res = rc.sync()
+    worker.join(20)
+    assert res.ok and held == [True] and "a slow.txt" in res.pulled, res
+    assert rc.head() == ra.head() and rc.current_branch() == "main" and not rc.is_dirty()
+
+
+@pytest.mark.parametrize("how", ["sync", "pull"])
+def test_nobody_waits_for_the_network_or_for_a_quiet_folder(pair, monkeypatch, how):
+    """The folder is free while git talks to the server, and while a sync waits for a file
+    to be written to its end: whoever writes it may want the folder."""
+    from ferrodac.core.projectlock import project_lock
+    a, ra, b, rb = pair
+    _write(b, LAYOUT, "theirs\n")
+    assert rb.sync().ok
+    asked = []
+
+    def ask(what):
+        def take():
+            with project_lock(str(a)).hold("somebody", timeout=0):
+                asked.append(what)
+        t = threading.Thread(target=take)
+        t.start()
+        t.join()
+    op, settle = ra._remote_op, ra._settle
+    monkeypatch.setattr(ra, "_remote_op", lambda *args, **kw: (ask(args[0]), op(*args, **kw))[1])
+    monkeypatch.setattr(ra, "_settle", lambda: (ask("quiet"), settle())[1])
+    _hook(ra, monkeypatch, before=lambda n: n == 1 and _write(a, LAYOUT, "mine\n"))
+    if how == "sync":
+        assert ra.sync().ok and asked == ["fetch", "quiet", "push"]
+    else:
+        assert not ra.pull(recommit="Before pull")[0]         # both changed the layout
+        assert asked == ["fetch", "quiet"] and _read(a, LAYOUT) == "mine\n"
+
+
 def test_a_record_written_while_a_conflict_is_resolved_is_kept(pair, monkeypatch):
     """The merge conflicts on a record's layout (keep ours); the next record rewrites
     the file before "ours" is put back. Old code put the committed copy over it: the
@@ -687,18 +794,11 @@ def test_a_write_next_to_a_conflict_leaves_no_merge_behind(pair, monkeypatch, wh
     base, ours, theirs, late = BESIDE[what]
     _conflict_beside(pair, rel, base, ours, theirs)
     a, ra, b, rb = pair
+    _hook(ra, monkeypatch, after=lambda n: _put(a, rel, late))
     if how == "sync":
-        _hook(ra, monkeypatch, after=lambda n: _put(a, rel, late))
         res = ra.sync()
         ok, msg = res.ok, res.message
     else:
-        real = ra._remote_op
-
-        def op(*args, **kw):
-            r = real(*args, **kw)
-            _put(a, rel, late)
-            return r
-        monkeypatch.setattr(ra, "_remote_op", op)
         assert ra.commit("Before pull")
         ok, msg = ra.pull(recommit="Before pull")
     assert not ok and "notes.txt" in msg and "Nothing was changed" in msg, msg
@@ -814,7 +914,7 @@ def test_pull_merges_again_what_was_written_since_the_commit(pair, monkeypatch, 
     real, done = ra._remote_op, []
 
     def op(*args, **kw):
-        if args[0] == "pull" and not done:
+        if args[0] == "fetch" and not done:
             done.append(1)
             _write(a, "source_names.json", "{}\n")          # not in the way
             _write(a, "from_b.txt", "written here\n")       # in the way, both new
@@ -841,7 +941,7 @@ def test_pull_succeeds_after_a_write_in_the_middle(pair, monkeypatch, kind):
     real, done = ra._remote_op, []
 
     def op(*args, **kw):
-        if args[0] == "pull" and not done:
+        if args[0] == "fetch" and not done:
             done.append(1)
             _write(a, "notes.txt", "base\ntheirs\n")        # the same edit, made here too
         return real(*args, **kw)
@@ -861,7 +961,7 @@ def test_pull_says_when_the_folder_keeps_changing(pair, monkeypatch):
     real, done = ra._remote_op, []
 
     def op(*args, **kw):
-        if args[0] == "pull" and not done:
+        if args[0] == "fetch" and not done:
             done.append(1)
             _write(a, LAYOUT, "mine 0\n")
         return real(*args, **kw)
@@ -870,6 +970,30 @@ def test_pull_says_when_the_folder_keeps_changing(pair, monkeypatch):
     ok, msg = ra.pull(recommit="Before pull")
     assert not ok and msg == f"Not pulled: {LAYOUT} is still being written here."
     assert _read(a, LAYOUT) == "mine 3\n" and not ra.in_conflict()
+
+
+@pytest.mark.parametrize("how", ["pull", "first sync"])
+def test_a_merge_that_is_stopped_leaves_no_lock_behind(pair, tmp_path, monkeypatch, how):
+    """Its time is up: the killed git leaves its index.lock, and then neither the undo nor
+    a commit works for the 15 minutes until such a lock counts as stale."""
+    from ferrodac.core.projectgit import ProjectRepo
+    a, ra, b, rb = pair
+    _write(b, LAYOUT, "theirs\n")
+    assert rb.sync().ok
+    if how == "first sync":
+        a = tmp_path / "c"
+        ra = ProjectRepo(str(a))
+        ra.set_remote(str(tmp_path / "hub.git"))
+    lock = a / ".git" / "index.lock"
+
+    def stopped(_n):
+        lock.write_text("")
+        raise subprocess.TimeoutExpired("git", 120)
+    _hook(ra, monkeypatch, before=stopped)
+    ok, msg = ra.pull() if how == "pull" else (lambda r: (r.ok, r.message))(ra.sync())
+    assert not ok and "timed out after 120 s" in msg and not lock.exists(), msg
+    monkeypatch.undo()
+    assert ra.sync().ok and _read(a, LAYOUT) == "theirs\n"
 
 
 # -- the record's layouts are written whole ---------------------------------------------

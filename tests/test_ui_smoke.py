@@ -269,6 +269,27 @@ def test_project_sets_source_lens(qapp, make_window):
 
 
 @pytest.mark.ui
+def test_channels_a_colleague_curates_while_the_dialog_is_open_stay(qapp, make_window,
+                                                                    monkeypatch):
+    from ferrodac.ui.app import _SourceCurateDialog
+    from ferrodac.ui.workspace import SourcePort
+    w = make_window()
+    for key in ("a/x", "a/y", "a/z"):
+        w.dashboard._sources[key] = SourcePort(key, key, "float", "V", "A", "device")
+    p = w._project_mgr.active
+    p.set_sources([{"key": "a/x"}, {"key": "a/y"}])
+
+    def exec_(dlg):
+        p.set_sources([{"key": k} for k in ("a/x", "a/y", "c/new")])    # by a sync
+        dlg._checks["a/x"].setChecked(False)
+        dlg._checks["a/z"].setChecked(True)
+        return 1
+    monkeypatch.setattr(_SourceCurateDialog, "exec", exec_)
+    w._curate_sources()
+    assert p.source_keys() == {"a/y", "a/z", "c/new"}
+
+
+@pytest.mark.ui
 def test_layout_add_and_autosave(qapp, make_window):
     import os
     import tempfile

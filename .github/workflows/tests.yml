@@ -171,13 +171,13 @@ jobs:
       - name: Install locked environment
         run: uv sync --locked --group dev
       - name: Run the mixed fleet and the fidelity measurement
-        # -n 0: one process on purpose; the benches take turns on one hub project
-        # and repository, and the fidelity runs measure one screen at a time
+        # in parallel: the benches of one test take turns, but every test has a hub, a
+        # repository and data folders of its own (one after another: over 30 min)
         env:
           QT_QPA_PLATFORM: offscreen
           FERRODAC_FLEET_REQUIRE: "1"
           FERRODAC_FIDELITY_OUT: fidelity-report
-        run: uv run pytest -n 0 -m "fleet or fidelity" -ra
+        run: uv run pytest -n logical -m "fleet or fidelity" -ra
       - name: Upload the fidelity report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2

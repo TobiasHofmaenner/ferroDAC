@@ -731,11 +731,9 @@ def test_clone_and_set_remote_put_double_dash_before_url(tmp_path, monkeypatch):
     assert ProjectRepo(dest).remote_url() == str(bare)
 
 
-def test_a_pull_that_is_stopped_leaves_no_lock_behind(tmp_path, monkeypatch):
-    """Stopped (its time is up, or the app was closed) while it merges: on Windows git is
-    killed and leaves its index.lock, and then neither the undo nor a commit works for
-    the 15 minutes until such a lock counts as stale. A fetch takes no such lock: one
-    that is there belongs to somebody else."""
+def test_a_fetch_that_is_stopped_touches_no_lock(tmp_path, monkeypatch):
+    """Stopped: its time is up, or the app was closed. A fetch takes no index.lock: one
+    that is there belongs to somebody else. (A merge: test_projectgit_race.py.)"""
     from ferrodac.core.projectgit import ProjectRepo
     repo = ProjectRepo(str(tmp_path / "p"))
     repo.set_remote("https://git.example.com/o/r.git")
@@ -743,12 +741,10 @@ def test_a_pull_that_is_stopped_leaves_no_lock_behind(tmp_path, monkeypatch):
     real = repo._git
 
     def stopped(*args, **kw):
-        if not {"pull", "fetch"} & set(args):
+        if "fetch" not in args:
             return real(*args, **kw)
         lock.write_text("")
         raise subprocess.TimeoutExpired(args, 5)
     monkeypatch.setattr(repo, "_git", stopped)
-    ok, msg = repo._remote_op("fetch", "origin")
+    ok, msg = repo.pull()
     assert not ok and "Timed out" in msg and lock.exists()
-    ok, msg = repo._remote_op("pull", "origin", "main")
-    assert not ok and "Timed out" in msg and not lock.exists()

@@ -49,6 +49,7 @@ from qtpy.QtWidgets import QMenu, QMessageBox, QPushButton, QToolBar
 from ..core import arrangement as A
 from ..core.errors import report
 from ..core.layoutbase import bench_label
+from ..core.projects import json_bytes, layout_lock, put_layout
 from . import arrangement_chip as T
 from ._common import app_settings
 from .arrangement_chip import (CHANGED, CHANGED_NEWER, PILL_MS, PILL_TEXT, SAME, UPDATED,
@@ -600,22 +601,22 @@ class ArrangementActions(QObject):
         if w._autosave_timer.isActive() and getattr(w, "_autosave_on", False):
             w._autosave_timer.stop()               # content first, under its own rules
             w._do_autosave()
-        data = self._read_file(path, stem)         # (read-modify-write: read again)
-        tree = w._intent_now()
-        status, fkey = A.file_key(data)
-        known = [fkey.get("shared_at")] if status == "valid" else []
-        have = store.shared_info(stem)
-        if have is not None:
-            known.append(have.get("shared_at"))
-        key = A.new_key(tree, bench_label(), A.stamp(known))
-        blobs = self._live_blobs()
-        out = A.share_write(data, key, blobs)
-        try:
-            w._atomic_json(path, out)
-        except OSError as exc:
-            report(log, "Share arrangement", key=path)
-            raise Refused(f"The arrangement of “{stem}” could not be written ({exc}): "
-                          "nothing was shared.") from exc
+        tree, blobs = w._intent_now(), self._live_blobs()
+        with layout_lock(path).brief():
+            data = self._read_file(path, stem)     # (read-modify-write: read again)
+            status, fkey = A.file_key(data)
+            known = [fkey.get("shared_at")] if status == "valid" else []
+            have = store.shared_info(stem)
+            if have is not None:
+                known.append(have.get("shared_at"))
+            key = A.new_key(tree, bench_label(), A.stamp(known))
+            out = A.share_write(data, key, blobs)
+            try:
+                put_layout(path, json_bytes(out))
+            except OSError as exc:
+                report(log, "Share arrangement", key=path)
+                raise Refused(f"The arrangement of “{stem}” could not be written ({exc}): "
+                              "nothing was shared.") from exc
         w._note_layout_file(path, out)             # (not _layout_on_disk: the content
         try:                                       # note keeps its values, §8.5.6)
             store.pin(stem, A.key_info(key, blobs), w._arranger.kinds())
@@ -700,11 +701,12 @@ class ArrangementActions(QObject):
     def _put_back(self, p, path: str, r: dict) -> None:
         w = self._w
         try:
-            data = w._read_session_data(path)
-            if not self._lacks(data, r):
-                return
-            out = A.share_write(data, r["key"], r["blobs"])
-            w._atomic_json(path, out)
+            with layout_lock(path).brief():
+                data = w._read_session_data(path)
+                if not self._lacks(data, r):
+                    return
+                out = A.share_write(data, r["key"], r["blobs"])
+                put_layout(path, json_bytes(out))
         except Exception:                          # noqa: BLE001 — reported; the restore
             report(log, "Share arrangement retry", key=path)   # of the next content
             return                                             # publish puts it back
