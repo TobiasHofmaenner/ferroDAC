@@ -1143,6 +1143,12 @@ class ProcedureRunner:
         th.start()
 
     def _job_done(self, job: _Job) -> None:
+        try:
+            self._note_result(job)
+        finally:
+            job.done.set()
+
+    def _note_result(self, job: _Job) -> None:
         self._threads = {th for th in self._threads if th.is_alive()}
         det = self._detached.get(job.pid)
         if det is not None and det.current is job:
@@ -1307,9 +1313,11 @@ class ProcedureRunner:
         except Exception:
             log.exception("procedure run %s failed outside its handler", job.run_id)
         finally:
-            job.done.set()
-        if not self._closing:
+            # done once its result is noted: who waited for the run may ask for the
+            # result, or for the same run again, at once
             self._post(lambda: self._job_done(job))
+            if self._closing:                   # (then nobody notes it any more)
+                job.done.set()
 
     def _context(self, spec: InstanceSpec, meta: ProcedureMeta, event, cancel,
                  window_end) -> Context:

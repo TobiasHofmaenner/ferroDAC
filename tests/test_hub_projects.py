@@ -283,7 +283,20 @@ def test_publish_provisions_once_off_loop_on_failure(tmp_path):
 def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, monkeypatch):
     """A slow Gitea bounds the RPC at PROVISION_DEADLINE_S and never stalls the event
     loop; the URL lands later on the stored record (persisted + fanned out as UPDATED
-    at the SAME version, which clients accept)."""
+    at the SAME version, which clients accept).
+
+    A stall of the loop is measured up to three times: a hub that blocks it does so
+    every time (for the 0.2 s deadline at least), a CI machine that stands still for a
+    moment does not (0.40 s on a Windows runner, 2026-12-24)."""
+    stalls: list = []
+    while len(stalls) < 3 and (not stalls or stalls[-1] >= 0.1):
+        stalls.append(_publish_against_a_slow_gitea(tmp_path / f"try{len(stalls)}",
+                                                    monkeypatch))
+    assert stalls[-1] < 0.1, stalls                     # the loop never stalled
+
+
+def _publish_against_a_slow_gitea(tmp_path, monkeypatch) -> float:
+    """The test above, once; returns the longest pause of the event loop meanwhile."""
     import asyncio
     import threading
     import time
@@ -301,11 +314,11 @@ def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, mon
     gitea = SlowGitea()
     hub = Hub(projects_dir=str(tmp_path / "p"), gitea=gitea)
     svc = ProjectsServicer(hub)
+    gaps: list = []
 
     async def run():
         q: asyncio.Queue = asyncio.Queue()
         hub.add_project_watcher(q)
-        gaps = []
         running = True
 
         async def ticker():
@@ -332,8 +345,7 @@ def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, mon
         # RPC returning at all shows it did not wait. 1.5 s leaves room for a busy
         # Windows runner (0.59 s seen, 2026-12-17)
         assert elapsed < 1.5, elapsed
-        assert stored_remote == ""                      # published without a remote …
-        assert max(gaps) < 0.1, max(gaps)               # … and the loop never stalled
+        assert stored_remote == ""                      # published without a remote
         first = await asyncio.wait_for(q.get(), 1.0)
         assert first.type == pb.ProjectEvent.ADDED and first.project.git_remote == ""
 
@@ -361,6 +373,7 @@ def test_publish_returns_within_deadline_and_attaches_remote_later(tmp_path, mon
     assert gitea.calls == ["P1"]
     assert hub._projects["P1"].git_remote == "https://git/P1.git"
     assert Project(str(tmp_path / "p" / "P1")).git_remote == "https://git/P1.git"
+    return max(gaps)
 
 
 def test_the_deadline_test_leaves_automatic_gc_off_when_it_found_it_off(tmp_path,

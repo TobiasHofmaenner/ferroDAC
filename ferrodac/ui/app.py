@@ -37,6 +37,7 @@ from qtpy.QtWidgets import (
 from ..core import channelcolors
 from ..core import arrangement as arr
 from ..core import panelorder
+from ..core.device import Status
 from ..core.engine import Engine
 from ..core.errors import report
 from ..core.history import HistoryBuffer
@@ -131,6 +132,9 @@ DEFAULT_CONTROL_PORT = 8765
 # down) is left to the next reopen: the dashboard is not rebuilt under a bench that
 # has been measuring for hours.
 CATCH_UP_WINDOW_S = 120.0
+
+# app_settings key of MainWindow._channel_looks, as JSON {device uuid: [source id, ...]}.
+_CHANNEL_LOOKS = "devices/channel_looks"
 
 # How long the status bar shows which devices an open left off, in all (_keep_left_off).
 LEFT_OFF_MS = 15000
@@ -577,6 +581,9 @@ class MainWindow(QMainWindow):
         # a device the USER adds → its channels join the active project's curated lens
         # (so a curated project doesn't silently hide a device you just plugged in)
         self.manager.device_added.connect(self._curate_new_device)
+        # …and so do the channels a device gains later (a gauge plugged into its controller)
+        self._looks: dict | None = None              # _channel_looks, read on first use
+        self.manager.active_changed.connect(self._curate_new_channels)
         # a hub device THIS client asked to onboard → auto-curate it too (the remote twin
         # of device_added). Not every hub device that appears: the catalog snapshot on
         # connect lists every bench's devices, and curating them all would undo the
@@ -2795,17 +2802,30 @@ class MainWindow(QMainWindow):
         that already has a lens — a show-all project already shows the new channels.
         Never re-adds a channel that's still in the list (curated-out ones stay out;
         this only appends the device's channels not already present)."""
-        p = self._project_mgr.active
-        if p is None or not p.source_keys():          # no project / show-all → nothing to do
+        dev = next((d for d in self.manager.active_devices()
+                    if d.instance_id == instance_id), None)
+        if dev is None:
             return
+        d = dev.describe()
+        ids = [s.id for s in d.sources]
+        if d.uuid and getattr(dev, "channels_follow_hardware", False):
+            # as offered, before it connects: a gauge its first look finds is new then
+            self._note_channels(d.uuid, set(ids))
+        self._curate_soon([f"{d.uuid or d.instance_id}/{i}" for i in ids])
 
-        def apply(iid=instance_id):
-            desc = next((d for d in self.manager.active_descriptors()
-                         if d.instance_id == iid), None)
-            if desc is not None:
-                self._curate_dev_id(getattr(desc, "uuid", "") or iid)
-        # defer one tick so the dashboard has rebuilt its ports for the new device
-        QTimer.singleShot(0, apply)
+    def _curate_soon(self, keys) -> None:
+        """Add channels a device here just got to the active project's curated list, one
+        tick later (not in the middle of the add), if it has one: a show-all project
+        shows them already. The dashboard learns of them first, so the Workspace lists
+        them by name; its own rebuild is queued and comes too late for that (until
+        1.4.6 the channels were looked up there, so an added device's were never
+        found, and a curated project hid the device)."""
+        def apply():
+            if self._curated_source_keys():
+                self.dashboard.refresh_ports()
+                self._curate_keys(keys)
+        if keys:
+            QTimer.singleShot(0, self, apply)
 
     def _curate_remote_device(self, uuid: str) -> None:
         """A hub device this client asked to onboard (Devices ▸ another client's device,
@@ -2818,22 +2838,76 @@ class MainWindow(QMainWindow):
         """Append device `dev_id`'s channels to the active project's lens (so a curated
         project doesn't silently hide a just-arrived device). No-op for a show-all
         project or when every channel is already listed; never re-adds a curated-out one."""
+        self._curate_keys([sp.key for sp in self.dashboard.source_ports()
+                           if sp.key.split("/", 1)[0] == dev_id
+                           and getattr(sp, "kind", "") in ("device", "remote")])
+
+    def _curate_keys(self, keys) -> None:
+        """Append the channels ``keys`` to the active project's lens (_curate_dev_id)."""
         proj = self._project_mgr.active
-        if proj is None:
-            return
-        existing = proj.source_keys()
-        if not existing:
-            return
-        keys = [sp.key for sp in self.dashboard.source_ports()
-                if sp.key.split("/", 1)[0] == dev_id
-                and getattr(sp, "kind", "") in ("device", "remote")]
+        existing = proj.source_keys() if proj is not None else set()
         to_add = [k for k in keys if k not in existing]
-        if not to_add:
+        if not existing or not to_add:
             return
         proj.set_sources(list(proj.sources()) + [{"key": k} for k in to_add])
         self._apply_source_lens()
         self._refresh_explorer()
         self._republish_active_if_hub()
+
+    def _channel_looks(self) -> dict:
+        """{device uuid: the source ids it had when last looked at}, for the devices
+        whose channels are what is plugged in (_curate_new_channels); kept in the app's
+        settings, so a gauge plugged in while the app was closed is noticed."""
+        if self._looks is None:
+            try:
+                raw = json.loads(app_settings().value(_CHANNEL_LOOKS, "") or "{}")
+                self._looks = {str(k): {str(c) for c in v} for k, v in raw.items()}
+            except (ValueError, TypeError, AttributeError):    # unreadable: start again
+                self._looks = {}
+        return self._looks
+
+    def _note_channels(self, uuid: str, ids: set) -> "set | None":
+        """Remember that the device has the channels ``ids``; what is new since the last
+        look, or None at the first one."""
+        looks = self._channel_looks()
+        last = looks.get(uuid)
+        if ids != last:
+            looks[uuid] = set(ids)
+            app_settings().setValue(_CHANNEL_LOOKS, json.dumps(
+                {k: sorted(v) for k, v in looks.items()}))
+        return None if last is None else ids - last
+
+    def _curate_new_channels(self) -> None:
+        """A gauge was plugged into a controller here since the last look: say so, and
+        add its channel to the active project's curated list if that shows the
+        controller, or the controller had no channel at all. Otherwise the project would
+        hide it. Only for drivers whose channels are what is plugged in
+        (``channels_follow_hardware``): others learn their channels as they connect, or
+        show a placeholder until they do, and a new one there says nothing about what
+        somebody curated out. A device met for the first time adds nothing. Runs on
+        every active_changed."""
+        if getattr(self, "_project_mgr", None) is None:      # still being built
+            return
+        shown = {k.split("/", 1)[0] for k in self._curated_source_keys()}
+        add, texts = [], []
+        for dev in self.manager.active_devices():
+            if not getattr(dev, "channels_follow_hardware", False):
+                continue
+            d = dev.describe()
+            if not d.uuid or d.status != Status.CONNECTED:
+                continue
+            ids = {s.id for s in d.sources}
+            new = self._note_channels(d.uuid, ids)
+            if not new:
+                continue
+            if d.uuid in shown or new == ids:
+                add += [f"{d.uuid}/{s.id}" for s in d.sources if s.id in new]
+            names = [s.name for s in d.sources if s.id in new]
+            texts.append(f"{self.dashboard.device_title(d.uuid, d.name)}: new channel"
+                         f"{'s' if len(names) > 1 else ''} {', '.join(names)}")
+        if texts:
+            self.statusBar().showMessage("; ".join(texts), 10000)
+        self._curate_soon(add)
 
     def _curate_sources(self) -> None:
         """Pick which channels this project shows (a lens over the catalog)."""

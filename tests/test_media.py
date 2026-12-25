@@ -5,6 +5,8 @@ project-relative path, refusals (stale/missing/non-image) never write, and the
 tag survives tags.json persistence. Marked `ui` (needs QtGui for QImage)."""
 import math
 import os
+import subprocess
+import sys
 import time
 import types
 
@@ -801,7 +803,6 @@ def test_video_encoding_uses_hardware_until_a_run_proves_it_broken(monkeypatch):
     """Startup is graceful, not blanket-software: try HARDWARE by default; steer to
     software only once a prior run persisted a 'no usable hw encoder' verdict (from
     Qt's real recorder error). Never override an explicit user choice or non-Linux."""
-    import sys
     import ferrodac.ui.app as appmod
     import ferrodac.core.videostore as vsmod
     KEY = "QT_FFMPEG_ENCODING_HW_DEVICE_TYPES"
@@ -825,6 +826,28 @@ def test_video_encoding_uses_hardware_until_a_run_proves_it_broken(monkeypatch):
     monkeypatch.delenv(KEY, raising=False)
     appmod._configure_video_encoding()
     assert KEY not in os.environ
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_the_tests_leave_the_graphics_card_alone():
+    """Listing the cameras (every main window does) with the environment of the tests
+    opens no graphics device: conftest.py switches the hardware codecs off."""
+    code = (
+        "import os\n"
+        "from qtpy.QtWidgets import QApplication\n"
+        "from qtpy.QtMultimedia import QMediaDevices\n"
+        "app = QApplication([])\n"
+        "QMediaDevices.videoInputs()\n"
+        "opened = set()\n"
+        "for fd in os.listdir('/proc/self/fd'):\n"
+        "    try:\n"
+        "        opened.add(os.readlink('/proc/self/fd/' + fd))\n"
+        "    except OSError:\n"
+        "        pass\n"
+        "print('CARD', sorted(p for p in opened if p.startswith(('/dev/nvidia', '/dev/dri'))))\n")
+    out = subprocess.run([sys.executable, "-c", code], env=dict(os.environ),
+                         capture_output=True, text=True, timeout=120)
+    assert "CARD []" in out.stdout, out.stdout + out.stderr
 
 
 def test_camera_record_error_triggers_software_fallback(monkeypatch):

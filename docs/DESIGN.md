@@ -249,6 +249,29 @@ catalog, and permission checks are all generated from it. For a **camera**,
 gRPC — high-bandwidth media stays on its own plane (§9); the contract carries
 metadata + control only.
 
+**A device's channels may change while it runs** (decided 2026-12-24, field report: a gauge
+plugged into a running TPG 256 A had no channel until the device was removed and added
+again). The driver looks for it once per poll cycle (`BaseDevice._before_cycle`), replaces
+its channel lists and is announced again like after a changed control. Rules: a channel id
+means the same input for good; a channel is only ever added, never taken away while the
+device runs (a loose plug must not cost a chart its source); another kind of sensor on the
+same input keeps the id and changes name, σ model and controls. A project's curated list
+hides what it does not name, so the computer that runs the device adds the new channel to
+the active project's list, if that list shows the device already
+(`MainWindow._curate_new_channels`). New means: not there at the last look, which is kept per
+device in the app's settings, so a gauge plugged in while the app was closed counts too; at
+the first look nothing does. A channel somebody curated out stays out while its gauge stays
+plugged in; a gauge plugged into an empty input is shown again. Only for drivers that say so
+(`channels_follow_hardware`). Elsewhere a longer channel list says nothing about hardware: a
+cloud account or a Python device has no channels, or a placeholder, until it has connected,
+and taking those for new put every curated-out channel back (found in review).
+
+The TPG 256 A is asked for its **unit** at the same looks: it sends bare numbers in the unit
+set at its front panel, so a change from mbar to Pa made every value 100 times too high under
+the old unit. The channels keep the unit they were announced with, because charts and stored
+data name it, and the driver converts. Values read in the at most five seconds until the look
+are still wrong; asking before every value would cost a reading in ten.
+
 ### 5.4 Two tiers of driver authorship
 
 1. **Declarative (YAML).** A generic interpreter driver-server loads a YAML

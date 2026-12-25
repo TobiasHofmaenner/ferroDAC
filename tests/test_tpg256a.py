@@ -2,15 +2,18 @@
 
 Identification (TID tokens -> gauges), probing (unit / firmware / states, retries,
 baud fallback), the read path (status mapping, retry, link drop and the throttled
-reopen), the SEN write, and discovery. The instrument is ``TPGResponder`` behind
-``FakePfeifferSerial`` (tests/pfeiffer_fake.py); the driver's clock is a
-``faults.FakeClock`` and its sleeps advance it instantly.
+reopen), the SEN write, gauges plugged in or swapped and the unit changed while it
+runs, and discovery. The instrument is ``TPGResponder`` behind ``FakePfeifferSerial``
+(tests/pfeiffer_fake.py); the driver's clock is a ``faults.FakeClock`` and its sleeps
+advance it instantly.
 """
 
 import math
+import threading
 from types import SimpleNamespace
 
 import pytest
+from qtpy.QtCore import Qt
 
 from faults import fake_clock
 from pfeiffer_fake import FakePfeifferSerial, FakePort, TPGResponder
@@ -346,6 +349,407 @@ def test_write_nak_raises_and_keeps_state(tpg):
         dev.write("sen2", True)
     assert dev._sink_values["sen2"] is False
     assert tpg.resp.states[1] == 1
+
+
+# -- gauges plugged in while it runs --------------------------------------------- #
+
+def _look(env, dev):
+    """The next poll cycle that asks what is plugged in."""
+    env.clock.advance(mod.IDENT_INTERVAL_S)
+    dev._before_cycle()
+
+
+def _ids(dev):
+    d = dev.describe()
+    return [s.id for s in d.sources], [s.id for s in d.sinks]
+
+
+def test_a_gauge_plugged_in_later_gets_its_channel(tpg):
+    """Field report 2026-12-24: the device had to be removed and added again."""
+    dev = _device(tpg)
+    dev._before_cycle()
+    assert not dev.take_sink_dirty()                  # nothing new: not announced again
+    before = dev._sources, dev._sinks
+    tpg.resp.idents[2], tpg.resp.states[2] = "PKR", 2
+    dev._before_cycle()
+    assert dev._sources is before[0]                  # not asked again yet
+    _look(tpg, dev)
+    assert _ids(dev) == (["ch1", "ch2", "ch3", "ch4", "ch5", "ch6"],
+                         ["sen2", "sen3", "sen5"])
+    ch3 = _src(dev, "ch3")
+    assert (ch3.name, ch3.unit, ch3.prefer_log) == ("CH3 FullRange CC", "mbar", True)
+    assert dev.describe().sources[2].uncertainty == mod.gauge_uncertainty("FullRange CC")
+    assert dev._sink_values == {"sen2": False, "sen3": True, "sen5": True}
+    assert dev.take_sink_dirty()                      # the app announces it again
+    assert dev._read(ch3) == (8.4e-07, 0)
+    dev.write("sen3", False)
+    assert tpg.resp.states[2] == 1
+    assert [len(x) for x in before] == [5, 2]         # replaced, never changed in place
+
+
+def test_the_first_cycle_looks_so_an_old_probe_does_not_matter(tpg):
+    """Discovery keeps its probe: a gauge plugged in between that and Add."""
+    dev = _device(tpg, connect=False)
+    tpg.resp.idents[2] = "TPR"
+    dev.connect()
+    dev._before_cycle()
+    assert _ids(dev)[0] == ["ch1", "ch2", "ch3", "ch4", "ch5", "ch6"]
+
+
+def test_a_controller_without_any_gauge_gets_its_first_one(tpg):
+    tpg.resp.idents = ["noSen"] * 6
+    dev = _device(tpg)
+    dev._before_cycle()
+    assert _ids(dev) == ([], []) and dev.describe().primary_source is None
+    tpg.resp.idents[3] = "CMR"
+    _look(tpg, dev)
+    assert _ids(dev) == (["ch4"], [])
+    assert dev.describe().primary_source == "ch4"
+
+
+def test_an_unplugged_gauge_keeps_its_channel(tpg):
+    dev = _device(tpg)
+    dev.write("sen2", True)
+    ids = _ids(dev)
+    names = [s.name for s in dev._sources]
+    for seen in ("noSen", "noIdent"):                 # unplugged; half plugged in
+        tpg.resp.idents[1] = seen
+        _look(tpg, dev)
+        assert _ids(dev) == ids and [s.name for s in dev._sources] == names
+        assert dev._sink_values["sen2"] is True and not dev.take_sink_dirty()
+    tpg.resp.idents[1] = "IKR9"                       # and back
+    _look(tpg, dev)
+    assert _ids(dev) == ids and not dev.take_sink_dirty()
+
+
+def test_another_type_on_a_channel_keeps_the_id(tpg):
+    dev = _device(tpg)
+    tpg.resp.idents[0], tpg.resp.states[0] = "PKR", 1     # was a Pirani
+    tpg.resp.idents[1] = "CMR"                            # was a cold cathode: no toggle
+    tpg.resp.idents[5] = "TPR"                            # was not recognised
+    tpg.resp.states[4] = 1        # (CH5 switched on the front panel: not ours to follow)
+    _look(tpg, dev)
+    assert _ids(dev) == (["ch1", "ch2", "ch4", "ch5", "ch6"], ["sen1", "sen5"])
+    assert [s.name for s in dev._sources] == [
+        "CH1 FullRange CC", "CH2 Capacitance", "CH4 Capacitance", "CH5 FullRange CC",
+        "CH6 Pirani"]
+    assert dev._sink_values == {"sen1": False, "sen5": True}
+    models = {s.id: s.uncertainty for s in dev.describe().sources}
+    assert models["ch1"] == mod.gauge_uncertainty("FullRange CC") != mod.gauge_uncertainty(
+        "Pirani")
+    assert models["ch2"] == mod.gauge_uncertainty("Capacitance")
+
+
+def test_a_reply_that_does_not_repeat_makes_no_channel(tpg):
+    """The line has no checksum: a garbled TID is seen once, a gauge every time."""
+    dev = _device(tpg)
+    tpg.resp.idents[2] = "n#Sen"
+    tpg.resp.after("TID", 1, lambda: tpg.resp.idents.__setitem__(2, "noSen"))
+    _look(tpg, dev)
+    assert _ids(dev)[0] == ["ch1", "ch2", "ch4", "ch5", "ch6"]
+    tpg.resp.idents = ["TPR", "IKR9", "PKR"]          # cut short
+    _look(tpg, dev)
+    assert _ids(dev)[0] == ["ch1", "ch2", "ch4", "ch5", "ch6"] and dev._link is not None
+
+
+# How an exchange fails: refused at once, no data after the ACK, a data line cut short.
+HURT = {
+    "refused": lambda t, cmd: t.resp.fail_next(cmd),
+    "silent": lambda t, cmd: t.resp.after(cmd, 1, t.fake.drop_next_reply),
+    "cut": lambda t, cmd: t.resp.after(cmd, 1, lambda: t.fake.fragment_next(1, skip=1)),
+}
+
+
+@pytest.mark.parametrize("cmd", ["TID", "UNI"])
+@pytest.mark.parametrize("how", HURT)
+def test_a_failed_look_costs_nothing(tpg, how, cmd):
+    dev = _device(tpg)
+    tpg.resp.idents[2] = "PKR"
+    HURT[how](tpg, cmd)
+    _look(tpg, dev)
+    assert dev._link is not None and dev._last_error is None and not dev.take_sink_dirty()
+    assert dev._read(_src(dev, "ch1")) == (8.4e-07, 0)
+    _look(tpg, dev)
+    assert "ch3" in _ids(dev)[0]
+
+
+@pytest.mark.parametrize("how", HURT)
+def test_a_new_gauge_never_shows_off_while_its_high_voltage_is_on(tpg, how):
+    """Without a clear answer to "which are on" the gauge waits for the next look."""
+    dev = _device(tpg)
+    dev._before_cycle()
+    tpg.resp.idents[2], tpg.resp.states[2] = "PKR", 2
+    HURT[how](tpg, "SEN")
+    _look(tpg, dev)
+    assert "ch3" not in _ids(dev)[0] and dev._link is not None
+    _look(tpg, dev)
+    assert "ch3" in _ids(dev)[0] and dev._sink_values["sen3"] is True
+
+
+def test_a_gauge_without_a_switch_needs_no_answer_about_switches(tpg):
+    dev = _device(tpg)
+    dev._before_cycle()
+    tpg.resp.idents[2] = "TPR"
+    tpg.resp.fail_next("SEN", 99)
+    _look(tpg, dev)
+    assert "ch3" in _ids(dev)[0]
+
+
+def test_an_error_of_the_old_gauge_goes_with_it(tpg):
+    dev = _device(tpg)
+    dev.note_op_error("sink:sen2", "NAK")
+    dev.note_op_error("sink:sen5", "NAK")
+    tpg.resp.idents[1] = "CMR"                        # was a cold cathode: no toggle now
+    _look(tpg, dev)
+    assert dev.describe().last_error == "CH5 FullRange CC on write failed: NAK"
+
+
+def test_a_late_poll_cycle_never_opens_the_port_again(tpg):
+    """The poll thread outlives stop() while the controller does not answer; the port it
+    opened then stayed open, unclaimed, with nobody left to close it."""
+    dev = _device(tpg)
+    dev.stop()
+    dev.disconnect()
+    opened = len(tpg.port.opens)
+    tpg.clock.advance(60)
+    dev._before_cycle()
+    value, status = dev._read(_src(dev, "ch1"))
+    assert dev._link is None and math.isnan(value) and status == rd.STATUS_FAILED
+    assert len(tpg.port.opens) == opened
+    dev.connect()                                     # added again: works as before
+    assert dev._read(_src(dev, "ch1")) == (8.4e-07, 0)
+
+
+def test_a_unit_changed_at_the_controller_is_converted(tpg):
+    """The controller sends bare numbers: after a change to Pa on its front panel every
+    value was 100 times too high under the old unit."""
+    dev = _device(tpg)
+    dev._before_cycle()
+    tpg.resp.unit, tpg.resp.readings[1] = 2, (0, 8.4e-05)              # the same pressure
+    _look(tpg, dev)
+    value, status = dev._read(_src(dev, "ch1"))
+    assert value == pytest.approx(8.4e-07) and status == rd.STATUS_OK
+    assert _src(dev, "ch1").unit == "mbar" and not dev.take_sink_dirty()
+    tpg.resp.idents[2], tpg.resp.readings[3] = "TPR", (0, 100.0)
+    _look(tpg, dev)                                   # a new gauge: the device's unit too
+    assert _src(dev, "ch3").unit == "mbar"
+    assert dev._read(_src(dev, "ch3"))[0] == pytest.approx(1.0)
+    tpg.resp.unit, tpg.resp.readings[1] = 1, (0, 7.5e-07)
+    _look(tpg, dev)
+    assert dev._read(_src(dev, "ch1"))[0] == pytest.approx(1e-06, rel=1e-3)       # Torr
+    tpg.resp.unit = 0                                                             # and back
+    _look(tpg, dev)
+    assert dev._read(_src(dev, "ch1")) == (7.5e-07, 0)
+
+
+def test_a_unit_reply_that_does_not_repeat_changes_nothing(tpg):
+    dev = _device(tpg)
+    dev._before_cycle()
+    tpg.resp.unit = 2
+    tpg.resp.after("UNI", 1, lambda: setattr(tpg.resp, "unit", 0))     # seen once
+    _look(tpg, dev)
+    assert dev._read(_src(dev, "ch1")) == (8.4e-07, 0)
+    tpg.resp.unit = 7                                                  # no such unit
+    _look(tpg, dev)
+    assert dev._read(_src(dev, "ch1")) == (8.4e-07, 0) and dev._link is not None
+
+
+def test_a_unit_that_could_not_be_read_at_discovery_is_found_at_the_first_look(tpg):
+    """The probe takes mbar when the controller does not say; the values were in Pa."""
+    tpg.resp.unit = 2
+    tpg.resp.readings[1] = (0, 8.4e-05)
+    tpg.resp.fail_next("UNI")
+    dev = _device(tpg)
+    assert _src(dev, "ch1").unit == "mbar"
+    dev._before_cycle()
+    assert dev._read(_src(dev, "ch1"))[0] == pytest.approx(8.4e-07)
+
+
+def test_a_controller_without_gauges_reopens_a_lost_port(tpg):
+    """No channel to read, so nothing else notices the port has gone."""
+    tpg.resp.idents = ["noSen"] * 6
+    dev = _device(tpg)
+    tpg.fake.is_open = False                          # USB pulled: the write raises
+    dev._before_cycle()
+    assert dev._link is None and "closed port" in dev._last_error
+    tpg.resp.idents[0] = "TPR"
+    _look(tpg, dev)
+    assert _ids(dev)[0] == ["ch1"] and dev._last_error is None
+
+
+def test_the_running_device_finds_the_gauge_by_itself(tpg, monkeypatch):
+    """The real poll thread, from no gauge at all to a reading."""
+    monkeypatch.setattr(mod, "IDENT_INTERVAL_S", 0.0)
+    tpg.resp.idents = ["noSen"] * 6
+    dev = _device(tpg)
+    got, came = [], threading.Event()
+    dev._rate_hz = 200.0
+    dev.start(lambda r: (got.append(r), came.set()))
+    assert not came.wait(0.05)
+    tpg.resp.idents[4] = "PKR"
+    assert came.wait(5.0)
+    dev.stop()
+    assert (got[0].source, got[0].value, got[0].status) == ("ch5", 8.4e-07, 0)
+
+
+@pytest.mark.ui
+def test_the_app_shows_the_new_channel(tpg, qapp, make_window):
+    """Announced again, the channel is a source of its own, in no chart yet, also in a
+    project with a curated list; one that somebody curated out stays out."""
+    w = make_window()
+    proj = w._project_mgr.active
+    dev = _device(tpg)
+    w.manager._active[dev.instance_id] = dev
+    dev.set_uuid("u1")
+    w.manager.active_changed.emit()
+    w.dashboard.refresh_ports()
+    proj.set_sources([{"key": "u1/ch1"}, {"key": "u1/ch4"}])     # ch2, 5, 6 curated out
+    w._apply_source_lens()
+
+    def plug(ch, ident):
+        tpg.resp.idents[ch - 1] = ident
+        _look(tpg, dev)
+        w._refresh_dirty_sinks()                      # (the app's 2 s tick)
+        qapp.processEvents()
+    plug(3, "PKR")
+    port = {p.key: p for p in w.dashboard.source_ports()}["u1/ch3"]
+    assert port.online and port.name == "CH3 FullRange CC" and port.unit == "mbar"
+    assert not w.dashboard._routes["u1/ch3"]
+    assert proj.source_keys() == {"u1/ch1", "u1/ch4", "u1/ch3"} == w.dashboard.source_lens
+    assert "new channel CH3 FullRange CC" in w.statusBar().currentMessage()
+    rows = w.navigator._tree.findItems("ch3", Qt.MatchContains | Qt.MatchRecursive)
+    assert [r.text(0) for r in rows] == ["CH3 FullRange CC · TPG 256 A"]  # not a bare id
+    proj.set_sources([{"key": "u1/ch1"}])             # the user takes it out again
+    plug(3, "TPR")                                    # another gauge there: no new channel
+    w._looks = None                                   # (a restart: read from the settings)
+    w.manager.active_changed.emit()
+    qapp.processEvents()
+    assert proj.source_keys() == {"u1/ch1"}
+    w.manager._active.clear()
+
+
+@pytest.fixture
+def started(tpg, qapp, make_window):
+    """``started(uid, *idents)``: the app starts with this controller in its session and
+    these gauges plugged in; returns the active project's curated keys afterwards."""
+    w = make_window()
+
+    def run(uid, *idents, added=False, then=()):
+        tpg.resp.idents[:] = [*idents, *["noSen"] * (6 - len(idents))]
+        w._looks = None                               # read from the settings again
+        dev = _device(tpg, connect=False)
+        dev.set_uuid(uid)
+        w.manager._active = {dev.instance_id: dev}
+        w.manager.active_changed.emit()               # not connected yet: does not count
+        if added:
+            w.manager.device_added.emit(dev.instance_id)
+            qapp.processEvents()                      # (its connect runs on its lane)
+        dev.connect()
+        if then:                                      # plugged in since it was found
+            tpg.resp.idents[:len(then)] = then
+            dev._before_cycle()
+        w.manager.active_changed.emit()
+        qapp.processEvents()
+        dev.disconnect()
+        return run.project.source_keys()
+    run.window, run.project = w, w._project_mgr.active
+    yield run
+    w.manager._active = {}
+
+
+@pytest.mark.ui
+def test_which_projects_get_a_new_channel(started):
+    proj, bar = started.project, started.window.statusBar()
+    assert started("u2", "TPR") == set()              # met for the first time
+    assert started("u2", "TPR", "TPR") == set()       # no curated list: all are shown
+    assert "new channel CH2 Pirani" in bar.currentMessage()
+    proj.set_sources([{"key": "other/ch1"}])
+    assert started("u2", *["TPR"] * 3) == {"other/ch1"}          # not this project's device
+    proj.set_sources([{"key": "u2/ch1"}])
+    assert started("u2", *["TPR"] * 3) == {"u2/ch1"}             # nothing new since
+    assert started("u2", *["TPR"] * 4) == {"u2/ch1", "u2/ch4"}   # plugged in meanwhile
+    proj.set_sources([{"key": "u2/ch1"}])
+    assert started("u2", "TPR") == {"u2/ch1"}
+    assert started("u2", "TPR", "noSen", "TPR") == {"u2/ch1", "u2/ch3"}   # an input used
+    assert started("u3") == {"u2/ch1", "u2/ch3"}                 # before, free since
+    assert started("u3", "PKR") == {"u2/ch1", "u2/ch3", "u3/ch1"}         # its first gauge
+
+
+@pytest.mark.ui
+def test_a_gauge_plugged_in_between_discovery_and_add_is_shown(started):
+    """The controller is offered as it was found, maybe long ago; its first look finds
+    one more gauge before the app has seen it connected."""
+    started.project.set_sources([{"key": "other/ch1"}])
+    assert started("u5", "TPR", added=True, then=("TPR", "PKR")) == {
+        "other/ch1", "u5/ch1", "u5/ch2"}
+
+
+@pytest.mark.ui
+def test_unreadable_looks_start_again(started):
+    from ferrodac.ui._common import app_settings
+    started.project.set_sources([{"key": "u6/ch1"}])
+    for broken in ("[broken", '["u6"]', '{"u6": 3}'):
+        app_settings().setValue("devices/channel_looks", broken)
+        assert started("u6", "TPR", "TPR") == {"u6/ch1"}
+    assert started("u6", "TPR", "TPR", "TPR") == {"u6/ch1", "u6/ch3"}
+
+
+@pytest.mark.ui
+def test_a_device_that_learns_its_channels_as_it_connects_adds_nothing(qapp, make_window):
+    """Review of this change: a Shelly account has no channels until its server and key
+    are restored, a Python device shows a placeholder while its instrument is off. Taken
+    for new channels they put back what somebody had curated out, on every PC."""
+    from ferrodac.core.base import BaseDevice
+    from ferrodac.core.device import Interface, Source
+
+    class Late(BaseDevice):
+        driver = "latetest"
+
+        def _read(self, src):
+            return 1.0, 0
+    w = make_window()
+    proj = w._project_mgr.active
+    proj.set_sources([{"key": "u7/a"}])
+    dev = Late("late:1", "Late", Interface(kind="sim"))
+    dev.set_uuid("u7")
+    dev.connect()
+    w.manager._active = {"late:1": dev}
+    w.manager.active_changed.emit()
+    for ids in (["value"], ["a", "b", "c"]):
+        dev._sources = [Source(id=i, name=i) for i in ids]
+        w.manager.active_changed.emit()
+        qapp.processEvents()
+    assert proj.source_keys() == {"u7/a"}
+    w.manager._active = {}
+
+
+@pytest.mark.ui
+def test_an_open_configure_dialog_and_a_colleague_get_the_new_channel(tpg, make_window):
+    from ferrodac.net import convert
+    from ferrodac.ui.docks import ConfigDialog
+    w, theirs = make_window(), make_window()
+    dev = _device(tpg)
+    dev.set_uuid("u4")
+    w.manager._active[dev.instance_id] = dev
+    dlg = ConfigDialog(w.manager, dev.instance_id)
+    old = dlg._sink_widgets["sen5"]
+    theirs.hub._on_catalog_gui("ADDED", convert.descriptor_to_proto(dev.describe()))
+    w.manager.active_changed.emit()
+    assert dlg._sink_widgets["sen5"] is old           # nothing changed: kept
+    tpg.resp.idents[2], tpg.resp.states[2] = "PKR", 2
+    _look(tpg, dev)
+    w._refresh_dirty_sinks()
+    assert {k: b.isChecked() for k, b in dlg._sink_widgets.items()} == {
+        "sen2": False, "sen3": True, "sen5": True}
+    assert [dlg._sinks_box.itemAt(i).widget().isHidden()
+            for i in range(dlg._sinks_box.count())] == [False, False]
+    theirs.hub._on_catalog_gui("UPDATED", convert.descriptor_to_proto(dev.describe()))
+    ports = {p.key: p.name for p in theirs.dashboard.source_ports()}
+    assert ports["u4/ch3"] == "CH3 FullRange CC"
+    assert "u4#sen3" in theirs.dashboard._sinks
+    dlg.close()
+    dlg.deleteLater()
+    w.manager._active.clear()
 
 
 # -- discovery ------------------------------------------------------------------- #
