@@ -973,7 +973,7 @@ def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache)
         for x in (a, b):
             said = [m for m in x.state()["messages"] if any(t in m for t in TOLD)]
             assert said == ["Project “Shared bench”: 1 change meets a colleague's and needs "
-                            "a decision"], (x.name, said)
+                            "a decision (see the Log)"], (x.name, said)
         sent = len(world.hub.published())
         _meet(a, b, *others, sync=False)    # and that was that
         assert len(world.hub.published()) == sent
@@ -1124,7 +1124,7 @@ def test_killed_while_a_record_is_half_in_the_folder(world, fleet_cache, then):
 import os, threading, time
 real, done, stuck = os.replace, [], threading.Event()
 def replace(src, dst):
-    if os.sep + "taking" + os.sep in str(src):
+    if os.sep + "taking-" in str(src):
         done.append(dst)
         if len(done) == 2:
             stuck.set()
