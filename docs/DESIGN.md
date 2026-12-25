@@ -1393,7 +1393,7 @@ on a screen. This version is not released before the first two of these limits a
 - *An open layout of this version puts a colleague's changes back*, as in 1.4.6. The record
   is merged into the file, and the screen shows it at the next reopen (1.4.3). An autosave
   before that writes the whole screen: the title that a colleague gave a chart is the old
-  one again, for everybody, and a chart that he added is gone. He is told that changes made
+  one again, for everybody, and a chart that they added is gone. They are told that changes made
   here were put back, if the bench can tell (not when both had added a chart with the same
   id). That is the normal case, two people with the same layout open, so saves have to merge
   as well (`test_an_open_layout_leaves_a_colleague_s_changes` is expected to fail until
@@ -1413,7 +1413,7 @@ on a screen. This version is not released before the first two of these limits a
   without having heard of ours, and its version overtakes. With an edit every 2 s about one
   in five is lost, with one every 20 s one in 500. A fleet of 1.4.6 loses 44 % there.
 - *A lost answer.* The link breaks after the hub took our record and before we hear of it.
-  What a colleague deleted in the same minute can come back, and a new chart that he
+  What a colleague deleted in the same minute can come back, and a new chart that they
   changed at once can stand there twice.
 - *A hub that was restored from a backup* counts its versions again. The bench sees it by
   the last 20 records, and what the hub lacks goes up again. If the hub is back at one of

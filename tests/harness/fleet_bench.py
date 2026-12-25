@@ -461,12 +461,24 @@ class Bench:
         s = self._sync()
         if s is None:
             return {"ok": False, "error": "no sync service"}
-        _settle(self.app, cond=self._idle, timeout=30.0)
-        started = s.sync(PID, "fleet")
-        self.settle(0.1)
         last_error = getattr(s, "last_error", None)          # 1.4.0 has none
+        if last_error is not None:
+            _settle(self.app, cond=self._idle, timeout=30.0)
+            started = s.sync(PID, "fleet")
+            self.settle(0.1)
+            return {"started": bool(started), "error": last_error(PID)}
+        # 1.4.0 gives up when a file is written while it merges, and then leaves the
+        # project alone for five minutes. So a sync of its own that failed a moment ago
+        # is no reason not to start this one, and it may take a second try.
+        for _ in range(3):
+            _settle(self.app, cond=self._idle, timeout=30.0)
+            s._fail_until.pop(PID, None)
+            started = s.sync(PID, "fleet")
+            self.settle(0.1)
+            if started and PID not in s._fail_until:
+                break
         return {"started": bool(started),
-                "error": last_error(PID) if last_error is not None else ""}
+                "error": "failed three times" if PID in s._fail_until else ""}
 
     def op_add_layout(self, name):
         """File ▸ Add Layout… with ``name`` typed into its dialog."""

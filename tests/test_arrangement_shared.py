@@ -86,6 +86,9 @@ class _Hub:
         from ferrodac.net import convert
         from tests.test_shared_layout_binding import _inert
         w.hub._viewer = _inert()
+        w.hub._intake = None        # A record is in the folder when deliver() returns: the
+        #                             way without git. (Else the project went over to the
+        #                             worker with its first commit, whenever that was done.)
         self.benches.append(w)
         self.published[w] = []
 

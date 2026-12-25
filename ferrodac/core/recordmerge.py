@@ -293,7 +293,7 @@ def _when(rec: dict) -> "float | None":
 def take_in(files: Files, base: Files, rec: dict, me: Side,
             sent: "dict | None" = None) -> Merge:
     """``rec`` arrives. ``base``: what the last record taken in said (``next_base``); ``me``:
-    who works here, and when he last changed something.
+    who works here, and when something was last changed here.
 
     ``sent``: our last publish, if the hub may have taken it although its answer never came
     (a crash, a broken link). Then it may be in ``rec``, with a colleague's changes on top.
