@@ -47,7 +47,7 @@ from ..core.layoutbase import (BASE_KEY, base_note, bench_label, read_base,
 from ..core.layoutbase import signature as layout_signature
 from ..core.manager import DeviceManager
 from ..core.markers import ORIGIN_DEVICE, RECORDING
-from ..core.projects import ProjectManager
+from ..core.projects import ProjectManager, json_bytes, layout_lock, put_layout
 from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from ..core.tag import curated_device_ids
@@ -2849,7 +2849,7 @@ class MainWindow(QMainWindow):
         to_add = [k for k in keys if k not in existing]
         if not existing or not to_add:
             return
-        proj.set_sources(list(proj.sources()) + [{"key": k} for k in to_add])
+        proj.curate(add=to_add)
         self._apply_source_lens()
         self._refresh_explorer()
         self._republish_active_if_hub()
@@ -2914,9 +2914,11 @@ class MainWindow(QMainWindow):
         p = self._project_mgr.active
         if p is None:
             return
-        dlg = _SourceCurateDialog(self.dashboard.source_ports(), p.source_keys(), self)
-        if dlg.exec():
-            p.set_sources([{"key": k} for k in dlg.selected_keys()])
+        was = p.source_keys()
+        dlg = _SourceCurateDialog(self.dashboard.source_ports(), was, self)
+        if dlg.exec():                             # (what a colleague curated while it was
+            picked = dlg.selected_keys()           # open stays)
+            p.curate(add=[k for k in picked if k not in was], remove=was - set(picked))
             self._apply_source_lens()
             self._refresh_explorer()               # the Channels group reflects it
             self._republish_active_if_hub()        # sync the lens if it's a hub project
@@ -3494,11 +3496,7 @@ class MainWindow(QMainWindow):
         out = arr.new_layout_write(None, layout, dock.get("workspace"),
                                    arr.new_key(tree, bench_label(), arr.stamp()),
                                    order=order)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(out, fh, indent=2)
-        os.replace(tmp, path)
+        put_layout(path, json_bytes(out))
 
     def _move_binding_to_hub_copy(self, pid: str, old_path, stem) -> None:
         """Project ``pid`` was just shared: its ☁ copy is the one worked in from now
@@ -3966,10 +3964,7 @@ class MainWindow(QMainWindow):
                 self._refresh_explorer()
                 self._republish_active_if_hub()
         elif verb == "uncurate":
-            key = pay.get("key")
-            kept = [s for s in p.sources()
-                    if (s.get("key") if isinstance(s, dict) else s) != key]
-            p.set_sources(kept)
+            p.curate(remove=[pay.get("key")])
             self._apply_source_lens()
             self._refresh_explorer()
             self._republish_active_if_hub()
@@ -5676,7 +5671,8 @@ class MainWindow(QMainWindow):
         if working and hold and self._norm_dir(path) == self._norm_dir(hold):
             return                                 # unreadable at the open: left alone
         if not working:
-            self._write_layout_file_now(path)
+            with layout_lock(path).brief():
+                self._write_layout_file_now(path)
             return
         data = self._session_data()
         stem = self._active_layout_stem()
@@ -5769,22 +5765,6 @@ class MainWindow(QMainWindow):
             why, kept)
         return None
 
-    def _atomic_json(self, path: str, data: dict) -> bool:
-        """Write ``data`` to ``path`` atomically with indent 2, with this system's
-        line endings, as a text-mode write gives them (1.4.2's layout writes and the
-        hub's delivery, Project.apply_record: CRLF on Windows), so a git diff of a
-        layout shows only what changed. False (nothing written) when the file
-        already holds exactly these bytes."""
-        raw = json.dumps(data, indent=2).replace("\n", os.linesep).encode("utf-8")
-        if self._file_bytes(path) == raw:
-            return False
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(raw)
-        os.replace(tmp, path)
-        return True
-
     def _intent_now(self) -> dict:
         """The arrangement on screen, fitted to the panels (the intent)."""
         return arr.fit(self._arranger.tree(), self._arranger.panel_rows())
@@ -5818,7 +5798,7 @@ class MainWindow(QMainWindow):
             session = self._session_data()
             data = arr.solo_write(old, session, key,
                                   order=self._order_to_write(old, session["layout"]))
-        self._atomic_json(path, data)
+        put_layout(path, json_bytes(data))
         self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
         self._layout_wrote = True
         self._note_layout_file(path, data)         # …and the blobs this bench wrote
@@ -5855,7 +5835,7 @@ class MainWindow(QMainWindow):
         layout = self.dashboard.export_layout()
         data = arr.content_write(old, layout, restore,
                                  order=self._order_to_write(old, layout))
-        self._atomic_json(path, data)
+        put_layout(path, json_bytes(data))
         self._layout_on_disk = (path, self._canonical_layout(data["layout"]))
         self._layout_wrote = True
         self._note_layout_file(path, data)
@@ -7318,7 +7298,8 @@ class MainWindow(QMainWindow):
                 return False
             before = self._file_bytes(path)
             unshared = self._layout_baseline is None     # never shared / unknown
-            self._write_layout_content(path)
+            with layout_lock(path).brief():
+                self._write_layout_content(path)
             self._layout_baseline = key
             return unshared or self._file_bytes(path) != before
         if (key is not None and key == self._layout_baseline

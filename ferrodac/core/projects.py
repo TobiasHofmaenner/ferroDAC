@@ -13,6 +13,7 @@ them into the json (no sync burden). Qt-free + testable.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -23,6 +24,7 @@ import uuid
 from datetime import datetime, timezone
 
 from .errors import report
+from .projectlock import project_lock
 from .reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
 from .wirecheck import contained, is_safe_id
 
@@ -70,6 +72,38 @@ def put_file(path: str, raw: bytes) -> bool:
         except OSError:
             pass
     return True
+
+
+def read_json(path: str) -> dict:
+    """The JSON object in ``path`` as it is now, for a write that changes a part of it:
+    {} when there is none yet, or something else (as broken as none). OSError when it is
+    there but cannot be read now: then it must not be written over either."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (FileNotFoundError, ValueError, RecursionError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def json_bytes(doc: dict, **kw) -> bytes:
+    """``doc`` as every version writes it: indented, with this system's line ends, so a
+    git diff shows only what changed."""
+    return json.dumps(doc, indent=2, **kw).replace("\n", os.linesep).encode("utf-8")
+
+
+def layout_lock(path: str):
+    """The lock of the project folder the layout file ``path`` is in: ``with
+    layout_lock(path).brief():`` around a write that keeps a part of the file."""
+    return project_lock(os.path.dirname(os.path.dirname(path)))
+
+
+def put_layout(path: str, raw: bytes) -> bool:
+    """How the app writes a layout file (``put_file``: False when it holds these bytes
+    already), with the folder's lock, so that git's merge cannot overwrite it unseen."""
+    with layout_lock(path).brief():
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        return put_file(path, raw)
 
 
 def _day(t: float) -> str:
@@ -202,8 +236,7 @@ class Project:
         name = (name or "").strip()
         if not name:
             return False
-        self.meta["name"] = name
-        self.save()
+        self.set_meta(name=name)
         return True
 
     @property
@@ -218,8 +251,7 @@ class Project:
 
     def set_git_remote(self, url: str) -> None:
         from .projectgit import strip_credentials
-        self.meta["git_remote"] = strip_credentials(url or "")   # never persist a secret
-        self.save()
+        self.set_meta(git_remote=strip_credentials(url or ""))   # never persist a secret
 
     def _load(self) -> None:
         try:
@@ -242,12 +274,15 @@ class Project:
         if raw and clean != raw:
             self.meta["git_remote"] = clean
             try:
-                with open(os.path.join(self.path, _META), "w", encoding="utf-8") as fh:
-                    json.dump(self.meta, fh, indent=2)
+                with project_lock(self.path).brief():
+                    self.meta = self._meta_now()
+                    put_file(self.file_path(_META), json_bytes(self.meta))
             except Exception:                    # noqa: BLE001 — best-effort scrub
                 pass
 
     def save(self) -> None:
+        """All of ``self.meta`` as the file: for a project made or rendered from a record
+        just now. An edit goes through ``_change_meta``."""
         os.makedirs(self.path, exist_ok=True)
         self.meta["modified"] = _now()
         path = os.path.join(self.path, _META)
@@ -256,9 +291,43 @@ class Project:
             json.dump(self.meta, fh, indent=2)         # set_sources / global-tags siblings)
         os.replace(tmp, path)
 
+    def _meta_now(self) -> dict:
+        """project.json as it is now: a git merge may have changed it since it was read
+        (a colleague's project name, bookmarks, campaign span …). Two keys are this
+        machine's bookkeeping and stay as they are in memory: the version (set by the
+        hub's records; a skipped record may have raised it in memory only) and git_remote
+        (the hub's URL for this copy, never a pulled one). A file that cannot be read, or
+        that names another project, leaves what is loaded."""
+        try:
+            doc = read_json(self.file_path(_META))
+        except OSError:
+            doc = {}
+        if not doc or doc.get("id") != self.meta.get("id"):
+            return copy.deepcopy(self.meta)
+        for key in ("version", "git_remote"):
+            if key in self.meta:
+                doc[key] = self.meta[key]
+            else:
+                doc.pop(key, None)
+        return doc
+
+    def _change_meta(self, change) -> bool:
+        """Save one edit: ``change(doc)`` gets project.json as it is now and touches only
+        its own keys. The copy in memory may be older than a git merge: saved as a whole,
+        it put the old name, bookmarks and span back, for every bench. False, and
+        nothing written, when ``change`` returns False."""
+        with project_lock(self.path).brief():
+            doc = self._meta_now()
+            if change(doc) is False:
+                return False
+            doc["modified"] = _now()
+            os.makedirs(self.path, exist_ok=True)
+            put_file(self.file_path(_META), json_bytes(doc))
+            self.meta = doc
+        return True
+
     def set_meta(self, **fields) -> None:
-        self.meta.update(fields)
-        self.save()
+        self._change_meta(lambda doc: doc.update(fields))
 
     # -- folders (scanned; the folder IS the list) ---------------------------
     def subdir(self, name: str) -> str:
@@ -291,31 +360,31 @@ class Project:
             return 0
 
     def delete_layout(self, name: str) -> None:
-        try:
-            os.remove(self.layout_path(name))
-        except OSError:
-            pass
+        with project_lock(self.path).brief():
+            try:
+                os.remove(self.layout_path(name))
+            except OSError:
+                pass
 
     def rename_layout(self, old: str, new: str) -> bool:
         new = (new or "").strip()
         src, dst = self.layout_path(old), self.layout_path(new)
-        if not new or os.path.exists(dst) or not os.path.exists(src):
-            return False
-        os.rename(src, dst)
+        with project_lock(self.path).brief():
+            if not new or os.path.exists(dst) or not os.path.exists(src):
+                return False
+            os.rename(src, dst)
         return True
 
     def duplicate_layout(self, name: str) -> "str | None":
         """Copy a layout to a fresh unique name ('<name> copy'); returns the new name."""
-        import shutil
-        if not os.path.exists(self.layout_path(name)):
-            return None
-        base, new, i = f"{name} copy", f"{name} copy", 2
-        while os.path.exists(self.layout_path(new)):
-            new = f"{base} {i}"; i += 1
-        dest = self.layout_path(new)                 # whole at once: a git sync may be
-        tmp = f"{dest}.tmp"                          # committing the folder right now
-        shutil.copy2(self.layout_path(name), tmp)
-        os.replace(tmp, dest)
+        with project_lock(self.path).brief():
+            if not os.path.exists(self.layout_path(name)):
+                return None
+            base, new, i = f"{name} copy", f"{name} copy", 2
+            while os.path.exists(self.layout_path(new)):
+                new = f"{base} {i}"; i += 1
+            with open(self.layout_path(name), "rb") as fh:
+                put_layout(self.layout_path(new), fh.read())
         return new
 
     @property
@@ -402,14 +471,39 @@ class Project:
     def source_keys(self) -> set:
         return {s.get("key") if isinstance(s, dict) else s for s in self.sources()}
 
-    def set_sources(self, sources: list) -> None:
+    def set_sources(self, sources: list, keep: bool = True) -> None:
+        """Make ``sources`` the project's curated channels. What else the file holds
+        stays: an open question of a merge (``_conflicts``), a later version's keys, and
+        what a channel's entry says beyond what ``sources`` says about it. ``keep``
+        False: the file holds the list and nothing else, as the hub writes the folders
+        it makes from records."""
+        self._change_sources(lambda _now: sources, keep)
+
+    def curate(self, add=(), remove=()) -> None:
+        """List the channels ``add`` as well and ``remove`` no more, in the list as it is
+        now: what a colleague curated meanwhile stays."""
+        def key(s):
+            return s.get("key") if isinstance(s, dict) else s
+
+        def change(now):
+            have = {key(s) for s in now}
+            return ([s for s in now if key(s) not in remove]
+                    + [{"key": k} for k in add if k not in have])
+        self._change_sources(change)
+
+    def _change_sources(self, change, keep: bool = True) -> None:
         try:
-            tmp = self.sources_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"sources": list(sources)}, fh, indent=2)
-            os.replace(tmp, self.sources_path)       # atomic
-        except Exception:
-            pass
+            with project_lock(self.path).brief():
+                doc = read_json(self.sources_path) if keep else {}
+                now = doc.get("sources")
+                now = now if isinstance(now, list) else []
+                had = {str(s.get("key")): s for s in now if isinstance(s, dict)}
+                doc["sources"] = [{**had.get(str(s.get("key")), {}), **s}
+                                  if isinstance(s, dict) else s for s in change(now)]
+                put_file(self.sources_path, json_bytes(doc))
+        except OSError as exc:
+            logging.getLogger("ferrodac").warning(
+                "project %s: could not save the curated channels: %s", self.name, exc)
 
     # -- display names: the project's relabel of its channels ------------------
     @property
@@ -434,27 +528,27 @@ class Project:
 
     def set_source_name(self, key: str, name: str) -> dict:
         """Give channel ``key`` the display name ``name``; blank = back to the name
-        the device gives it. Returns the names in force afterwards. The file goes
-        when the last name does, so an unused project stays as it was."""
-        names = self.source_names()
+        the device gives it. Returns the names in force afterwards. The file goes when
+        nothing is left in it, so an unused project stays as it was; an open question
+        of a merge (``_conflicts``) and what a later version wrote count and stay."""
         name = (name or "").strip()
-        if name:
-            names[key] = name
-        else:
-            names.pop(key, None)
         try:
-            if not names:
-                if os.path.exists(self.source_names_path):
+            with project_lock(self.path).brief():
+                doc = read_json(self.source_names_path)
+                was = doc.get("names")
+                names = dict(was) if isinstance(was, dict) else {}
+                names.pop(key, None)
+                if name:
+                    names[key] = name
+                doc["names"] = names
+                if names or len(doc) > 1:
+                    put_file(self.source_names_path, json_bytes(doc, sort_keys=True))
+                elif os.path.exists(self.source_names_path):
                     os.remove(self.source_names_path)
-                return names
-            tmp = self.source_names_path + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump({"names": names}, fh, indent=2, sort_keys=True)
-            os.replace(tmp, self.source_names_path)  # atomic
         except OSError as exc:
             logging.getLogger("ferrodac").warning(
                 "project %s: could not save the channel names: %s", self.name, exc)
-        return names
+        return self.source_names()
 
     @property
     def reports_dir(self) -> str:
@@ -557,30 +651,32 @@ class Project:
         span so you can jump back to it without re-finding it on the timeline."""
         return list((self.meta.get("favorites") or {}).get("windows") or [])
 
+    def _change_windows(self, change) -> bool:
+        """Save ``change(windows)``, the bookmarks as they are now → as they shall be
+        (None: nothing to save)."""
+        def edit(doc):
+            fav = doc.setdefault("favorites", {})
+            fav["windows"] = change(list(fav.get("windows") or []))
+            return fav["windows"] is not None
+        return self._change_meta(edit)
+
     def add_window(self, name: str, t0: float, t1: float) -> None:
-        fav = self.meta.setdefault("favorites", {})
-        wins = [w for w in (fav.get("windows") or []) if w.get("name") != name]
-        wins.append({"name": name, "t0": float(t0), "t1": float(t1)})
-        fav["windows"] = wins
-        self.save()
+        self._change_windows(lambda wins: [w for w in wins if w.get("name") != name]
+                             + [{"name": name, "t0": float(t0), "t1": float(t1)}])
 
     def remove_window(self, name: str) -> None:
-        fav = self.meta.setdefault("favorites", {})
-        fav["windows"] = [w for w in (fav.get("windows") or []) if w.get("name") != name]
-        self.save()
+        self._change_windows(lambda wins: [w for w in wins if w.get("name") != name])
 
     def rename_window(self, old: str, new: str) -> bool:
         new = (new or "").strip()
-        fav = self.meta.setdefault("favorites", {})
-        wins = fav.get("windows") or []
-        if not new or any(w.get("name") == new for w in wins):
-            return False
-        for w in wins:
-            if w.get("name") == old:
-                w["name"] = new
-                self.save()
-                return True
-        return False
+
+        def change(wins):
+            names = [w.get("name") for w in wins]
+            if not new or new in names or old not in names:
+                return None
+            wins[names.index(old)]["name"] = new
+            return wins
+        return self._change_windows(change)
 
     # -- campaign span: WHEN this project's measurements happened (DESIGN §8.3) --
     # A project is a lens over the global store; the span says which stretch of
@@ -619,16 +715,17 @@ class Project:
                 return False
             if b < a:
                 a, b = b, a
-        self.meta["span"] = {"t0": a, "t1": b}
-        self.save()
+        self.set_meta(span={"t0": a, "t1": b})
         return True
 
     def close_span(self, t=None) -> bool:
         """End the campaign at `t` (default now). False if no span is set."""
-        t0, _t1 = self.span
-        if t0 is None:
-            return False
-        return self.set_span(t0, float(t) if t else time.time())
+        with project_lock(self.path).brief():
+            self.meta = self._meta_now()
+            t0, _t1 = self.span
+            if t0 is None:
+                return False
+            return self.set_span(t0, float(t) if t else time.time())
 
     @property
     def version(self) -> int:
@@ -683,7 +780,7 @@ class Project:
         self.meta.setdefault("favorites", {})["windows"] = [
             {"name": w.get("name", ""), "t0": w.get("t0"), "t1": w.get("t1")}
             for w in (rec.get("windows") or [])]
-        self.set_sources([{"key": k} for k in (rec.get("sources") or [])])
+        self.set_sources([{"key": k} for k in (rec.get("sources") or [])], keep=self.is_hub)
         # the campaign span: a record that carries one sets it (t1 absent/0 = open);
         # a record from before the field (an older hub re-echoing this project)
         # has no span_t0 and leaves the local span alone rather than wiping it
@@ -876,11 +973,10 @@ class HubProject(Project):
         record that only renames the project must not look like an edit of every
         layout to a merge (DESIGN §8.2, "Written during a sync")."""
         raw = blob.replace("\n", os.linesep).encode("utf-8")   # as text mode writes it
-        put_file(self.layout_path(name), raw)
+        put_layout(self.layout_path(name), raw)
 
     def bump(self) -> dict:
-        self.meta["version"] = self.version + 1
-        self.save()
+        self.set_meta(version=self.version + 1)
         return self.to_record()
 
 
@@ -1164,24 +1260,10 @@ class ProjectManager:
 
     @staticmethod
     def _reread_meta(p) -> None:
-        """Read copy ``p``'s project.json into ``p.meta`` again: a git pull may have
-        changed it since it was loaded (a colleague's project name, bookmarks,
-        campaign span …), and every edit here saves ``p.meta`` whole — a stale one
-        puts the old values back in the file, the git sync pushes them, and the
-        next record publishes them over everyone's (DESIGN §8.2). Nothing is
-        written. The record's bookkeeping stays as this machine has it: the
-        version (set by the hub's records; a skipped record may have raised it in
-        memory only) and git_remote (the hub's URL for this copy, never a pulled
-        one). A file that cannot be read, or that names another project, leaves
-        the loaded copy as it is."""
-        try:
-            with open(os.path.join(p.path, _META), encoding="utf-8") as fh:
-                disk = json.load(fh)
-        except (OSError, ValueError, RecursionError):
-            return                                   # the copy loaded here stands
-        if not isinstance(disk, dict) or disk.get("id") != p.id:
-            return
-        p.meta = {**disk, "version": p.version, "git_remote": p.git_remote}
+        """Read copy ``p``'s project.json into ``p.meta`` again (``_meta_now``: with this
+        machine's version and git_remote), so that what is shown and published is what a
+        git pull brought (DESIGN §8.2). Nothing is written."""
+        p.meta = p._meta_now()
 
     def reread_meta(self, pid: str) -> None:
         """A git pull changed ``pid``'s project.json: read it again into the copy the
@@ -1416,19 +1498,22 @@ class ProjectManager:
                     "ignoring hub project %r: cache folder outside %s", pid, self._hub_cache)
                 return None
             p = HubProject(folder)
-        keep = self._layouts_to_keep(p, rec, note)
-        if keep:
-            logging.getLogger("ferrodac").info(
-                "project %s: keeping layout(s) %s, changed here after the last hub "
-                "record; version %d does not list them", pid, ", ".join(sorted(keep)),
-                version)
-            p.apply_record({**rec, "layouts": {
-                **(rec.get("layouts") or {}),
-                **{n: raw.decode("utf-8", "replace") for n, raw in keep.items()}}})
-            self._restore_layouts(p, keep)
-            self._kept_layouts[pid] = sorted(keep)
-        else:
-            p.apply_record(rec)
+        with project_lock(p.path).brief():
+            if cur is not None:                      # what the record does not set stays as
+                self._reread_meta(p)                 # the file has it, not as loaded once
+            keep = self._layouts_to_keep(p, rec, note)
+            if keep:
+                logging.getLogger("ferrodac").info(
+                    "project %s: keeping layout(s) %s, changed here after the last hub "
+                    "record; version %d does not list them", pid, ", ".join(sorted(keep)),
+                    version)
+                p.apply_record({**rec, "layouts": {
+                    **(rec.get("layouts") or {}),
+                    **{n: raw.decode("utf-8", "replace") for n, raw in keep.items()}}})
+                self._restore_layouts(p, keep)
+                self._kept_layouts[pid] = sorted(keep)
+            else:
+                p.apply_record(rec)
         self._hub_by_id[pid] = p
         self._hub_live.add(pid)
         self._drop_note(pid, self.OFFLINE_NOTE)      # this copy IS the hub's version now
@@ -1446,13 +1531,7 @@ class ProjectManager:
         for name, raw in keep.items():
             path = p.layout_path(name)
             try:
-                with open(path, "rb") as fh:
-                    if fh.read() == raw:
-                        continue
-                tmp = path + ".tmp"                  # not *.json: never a layout
-                with open(tmp, "wb") as fh:
-                    fh.write(raw)
-                os.replace(tmp, path)                # atomic
+                put_layout(path, raw)
             except OSError:
                 report(logging.getLogger("ferrodac"), "kept layout restore", key=path)
 

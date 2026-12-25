@@ -21,6 +21,7 @@ pytest.importorskip("qtpy")
 pytest.importorskip("ferrodac_contract.v1.data_plane_pb2")
 
 from ferrodac.core import arrangement as A  # noqa: E402
+from ferrodac.core.projects import json_bytes, put_layout  # noqa: E402
 
 pytestmark = pytest.mark.ui
 
@@ -1168,7 +1169,8 @@ def test_a_layout_write_uses_this_systems_line_endings_as_142_did(
     assert b"\r\n" in raw and raw.count(b"\n") == raw.count(b"\r\n")
     assert _read(p.layout_path("Main"))["layout"]["panels"][0]["title"] == \
         "Pressure (calibrated)"
-    assert w._atomic_json(p.layout_path("Main"), _read(p.layout_path("Main"))) is False
+    assert put_layout(p.layout_path("Main"),
+                      json_bytes(_read(p.layout_path("Main")))) is False
 
 
 @pytest.mark.parametrize("kind", ["hub", "git-remote"])

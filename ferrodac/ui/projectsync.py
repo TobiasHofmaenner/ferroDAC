@@ -89,6 +89,7 @@ from ..core.channelcolors import FILE_NAME as COLOURS_FILE
 from ..core.gitbin import GIT_MISSING
 from ..core.proc import run_hidden
 from ..core.projectgit import SyncResult, keep_ours
+from ..core.projectlock import project_lock
 from ..core.reserved import is_reserved_project_id, lab_refusal
 
 log = logging.getLogger("ferrodac.projectsync")
@@ -206,9 +207,10 @@ def sync_project(repo, cred=None, **kw) -> SyncResult:
     for _ in range(2):
         if not (noted.seen and getattr(res, "ok", False)):
             break
-        cur = channelcolors.read(repo.path)
-        done = (channelcolors.replace_entries(repo.path, noted.merged(cur.entries))
-                if cur.writable else None)
+        with project_lock(repo.path).hold("the channel colours"):
+            cur = channelcolors.read(repo.path)
+            done = (channelcolors.replace_entries(repo.path, noted.merged(cur.entries))
+                    if cur.writable else None)
         if done is None or not done.wrote:
             break
         pulled = list(dict.fromkeys([*res.pulled, COLOURS_FILE]))

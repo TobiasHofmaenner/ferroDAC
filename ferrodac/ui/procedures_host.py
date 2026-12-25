@@ -30,6 +30,7 @@ over this object; all its public methods run on the GUI thread unless noted.
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import math
@@ -44,6 +45,8 @@ from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — 
 from qtpy.QtWidgets import QMessageBox
 
 from ..core import units
+from ..core.channelcolors import merge3             # (key by key, whatever the values)
+from ..core.projectlock import project_lock
 from ..core.reserved import (READ_ONLY_TAG, RESERVED_KIND, is_reserved_project_id,
                              is_reserved_tag, is_reserved_tag_kind, lab_refusal)
 from ..core.tag import (ORIGIN_PROCEDURE, SEVERITIES, Marker, color_for, is_movable,
@@ -142,6 +145,7 @@ class ProcedureHost(QObject):
         self._closed = False
         self._project = None
         self._entries: list = []           # instances.json entries (dicts), in order
+        self._saved: dict = {}             # id -> entry, as last read from or written to it
         self._metas: dict = {}             # pid -> ProcedureMeta (ast, never exec'd)
         self._states: dict = {}            # pid -> InstanceState (GUI copy)
         self._lib_differs: dict = {}       # pid -> bool
@@ -204,6 +208,7 @@ class ProcedureHost(QObject):
             self.app.dashboard.remove_procedure_ports(e["id"])
         self._project = project
         self._entries = entries
+        self._note_saved()
         self._metas = {}
         self._states = {pid: st for pid, st in self._states.items()
                         if any(e["id"] == pid for e in self._entries)}
@@ -247,14 +252,17 @@ class ProcedureHost(QObject):
             problems.append("it holds no instance list")
         out = []
         for e in raw if isinstance(raw, list) else []:
-            if not isinstance(e, dict) or not e.get("id") \
-                    or not isinstance(e["id"], (str, int)):
+            if not self._has_id(e):
                 problems.append("an entry without an id was skipped")
                 continue
             out.append(self._clean_entry(e, problems))
         if problems:
             self._set_aside(path, problems)
         return out
+
+    @staticmethod
+    def _has_id(e) -> bool:
+        return isinstance(e, dict) and bool(e.get("id")) and isinstance(e["id"], (str, int))
 
     @staticmethod
     def _clean_entry(e: dict, problems: list) -> dict:
@@ -311,15 +319,55 @@ class ProcedureHost(QObject):
             bar().showMessage(msg, ms)
 
     def _save_entries(self) -> None:
+        """Write what was changed HERE since the file was last read or written into the
+        file as it is now. A sync may have brought a colleague's procedures and settings
+        since, which are not loaded before the project is opened again; they stay, and so
+        do an open question of a merge (``_conflicts``) and what a later version wrote. A
+        file that cannot be read now is left as it is, and the next save tries again."""
         if self._project is None:
             return
-        data = {"version": 1, "instances": [dict(e) for e in self._entries]}
+        path = self.instances_path()
         try:
-            atomic_write(self.instances_path(),
-                         json.dumps(data, indent=1, sort_keys=True) + "\n")
+            with project_lock(self._project.path).brief():
+                doc = self._merged_with_file(path)
+                atomic_write(path, json.dumps(doc, indent=1, sort_keys=True) + "\n")
         except OSError:
-            log.warning("procedures: could not write %s", self.instances_path(),
-                        exc_info=True)
+            log.warning("procedures: could not write %s", path, exc_info=True)
+        else:
+            self._note_saved()
+
+    def _note_saved(self) -> None:
+        self._saved = {e["id"]: copy.deepcopy(e) for e in self._entries}
+
+    def _merged_with_file(self, path: str) -> dict:
+        """``self._entries`` merged into what ``path`` holds, against what it held when we
+        last read or wrote it (``_saved``); without such a file all of ours."""
+        try:
+            with open(path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (FileNotFoundError, ValueError):
+            doc = {}
+        doc = doc if isinstance(doc, dict) else {"instances": doc}
+        there, last = doc.get("instances"), self._saved
+        if not isinstance(there, list):
+            there, last = [], {}
+        ours, out = {e["id"]: e for e in self._entries}, []
+        for raw in there:
+            if not self._has_id(raw):
+                continue
+            pid = str(raw["id"])
+            mine, was = ours.pop(pid, None), last.get(pid, {})
+            if mine is not None:
+                theirs = {**raw, **self._clean_entry(raw, [])}
+                raw = {**merge3(was, mine, theirs),
+                       **{k: merge3(was.get(k, {}), mine[k], theirs[k])
+                          for k in ("params", "bindings")}}
+            elif was:
+                continue                      # removed here
+            out.append(raw)
+        # not in the file: added here, or removed by a colleague (unless changed here)
+        out += [e for pid, e in ours.items() if e != last.get(pid)]
+        return {"version": 1, **doc, "instances": out}
 
     def _abs(self, entry: dict) -> str:
         """The absolute path of the procedure file an instance runs."""
