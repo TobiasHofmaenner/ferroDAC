@@ -1372,7 +1372,7 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
   repository it is with the next commit or the sync every two minutes, as in 1.4.6.
 - *What the window's thread pays.* 50 projects of 2 MB, one layout of each changed, come in
   at one connect (the dev box, 2026-12-25): the longest time without an answer of the
-  window is 56 ms, against 0.8 s in 1.4.6. All are in after 3.4 s (1.2 s in 1.4.6). With a
+  window is 52 to 84 ms (eight runs), against 0.8 s in 1.4.6. All are in after 3.4 s (1.2 s in 1.4.6). With a
   small edit every 50 ms meanwhile it is 80 ms, and such an edit takes 1 ms, 75 ms at
   worst (3 ms in 1.4.6). With an edit of ours in each of the 50 as well it is 76 to 97 ms
   and 5 s, and all edits are there. The aim was 50 and 10 ms. What is left is Python: the
