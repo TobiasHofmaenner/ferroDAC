@@ -51,7 +51,9 @@ for n, rec in enumerate(RECORDS):
     if n == 1:                                            # somebody was in the mounted folder
         for name in ("project.json", "sources.json"):
             doc = json.load(open("hub/p1/" + name))
-            json.dump({**doc, "_conflicts": [1], "more": 2}, open("hub/p1/" + name, "w"))
+            with open("hub/p1/" + name, "w") as fh:       # (a token: taken out when read)
+                json.dump({**doc, "_conflicts": [1], "more": 2,
+                           "git_remote": "https://u:token@git.example/p1.git"}, fh)
     p = projects.Project("hub/p1")
     out[f"record {n}"] = [tree("hub/p1"), p.to_record(), projects.is_project("hub/p1")]
 
