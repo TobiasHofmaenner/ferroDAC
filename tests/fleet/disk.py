@@ -63,6 +63,7 @@ class Disk:
 
     def put(self, path, data):
         """Somebody else writes a file, or deletes it (None), and has made sure of it."""
+        path = os.path.normpath(path)
         if data is None:
             self._real[os, "remove"](path)
         else:
@@ -245,8 +246,8 @@ class DiskStore(S.RecordStore):
         if self.before_put:
             fn, self.before_put = self.before_put, None
             fn()
-        self.disk.held = {os.path.join(self.folder, rel) for rel, until in self.held.items()
-                          if until > self.sim.now}
+        self.disk.held = {os.path.normpath(os.path.join(self.folder, rel))
+                          for rel, until in self.held.items() if until > self.sim.now}
         try:
             got = super().put(changes)
         finally:
