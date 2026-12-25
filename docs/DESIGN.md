@@ -1337,8 +1337,16 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
   to keep, `offline_loss` and the commit before a replacement have no part any more.
 - *Changing over* is a turn of its own, the look: it finishes what a crash has
   interrupted, and finds out what 1.4.x has left behind. An edit made before the look is
-  done still goes the old way, because a layout that is missing without a noted edit counts
-  as one that 1.4.x could not write, and is not deleted for everybody.
+  done still goes the old way, and the look is made again.
+- *A layout that is missing is only a deletion when somebody deleted it:* there is an edit
+  here that the hub has not got, or a git sync brought it. Else a virus scanner took it, or
+  somebody has tidied up the folder, or 1.4.x could not write it and says nothing. Everybody
+  would lose it, so it does not go up. What is missing at the start of the app is noted
+  (`.base`, before the next edit would make a deletion of it) and written again as soon as
+  the hub says that it still has it, which is before the first git sync can commit the gap.
+  What goes while the app runs is back after the next start, unless something is edited
+  before that: then it counts as deleted, as in 1.4.6. And a layout that was deleted in the
+  moment before the power went comes back.
 - *The notes* beside the folder: `.applied` as before (and `app`, the version that wrote
   it), `.offline` for an edit the hub has not got, `.sent` for the last publish until it
   is answered. Create and share write `.sent` before the note, as all that a colleague adds
@@ -1348,13 +1356,15 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
   records that meet none are taken in before that. One at a time: all projects at once
   would keep every worker busy, and an export waiting. If it fails nothing is merged, it is
   tried again after five minutes, and the chip says why, also for a project that is not
-  open.
+  open. While a record waits, edits of ours wait too: they would go up over a record that
+  they do not contain. The chip says so.
 - *What the user reads.* Nothing for a merge without a question. Once in the status bar:
   how many changes meet a colleague's and need a decision, and how many changes made here a
   record has put back (the Log lists both). A notice for a damaged file that was set aside,
   with its path, for a layout this PC cannot store, and for a hub that is back at an older
   state. That the hub had another record when ours came is no news any more: it is merged,
-  and goes up again.
+  and goes up again. The status bar has room for one line, so what comes within a moment
+  is said together, and of several projects their number and names.
 - *Closing* gives the last edits one second to go up. Else they are noted as unsent.
 - *No git sync* while a merge is half in the folder (on Windows another program can hold
   one of the files open).
@@ -1378,13 +1388,21 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
 
 *What stays open.* Between benches of this version, on a normal link or with outages, the
 hub loses next to nothing: 3 of 11,600 edits in the simulated fleets (`tests/fleet`; three
-benches of 1.4.6 lose 12 % of theirs). These are the limits:
+benches of 1.4.6 lose 12 % of theirs). There a bench edits what is in the file, not what is
+on a screen. This version is not released before the first two of these limits are gone:
+- *An open layout of this version puts a colleague's changes back*, as in 1.4.6. The record
+  is merged into the file, and the screen shows it at the next reopen (1.4.3). An autosave
+  before that writes the whole screen: the title that a colleague gave a chart is the old
+  one again, for everybody, and a chart that he added is gone. He is told that changes made
+  here were put back, if the bench can tell (not when both had added a chart with the same
+  id). That is the normal case, two people with the same layout open, so saves have to merge
+  as well (`test_an_open_layout_leaves_a_colleague_s_changes` is expected to fail until
+  then). They need to know which panels got a new id in a merge (`Done.renamed`).
 - *Git still takes one side's whole file.* Its sync does not merge with the library yet, and
   what it takes goes on to the hub. In the same fleets with a repository that is 7 of 2,600
-  edits, and 1 in 10 where everything goes wrong at once. So this is not released without
-  the merge of the git sync.
-- *Old screens.* 1.4.0 and 1.4.1 write their whole screen over a layout when they open it,
-  and any 1.4.x whose screen is older than the file does it with its next edit. That puts
+  edits, and 1 in 10 where everything goes wrong at once.
+- *Old screens of 1.4.x.* 1.4.0 and 1.4.1 write their whole screen over a layout when they
+  open it, and any 1.4.x whose screen is older than the file does it with its next edit. That puts
   old values back over what came meanwhile, for everybody. The benches of this version then
   say that a colleague's version has put changes back, the Log lists them, and `.gone`
   beside the folder keeps them; about three of four are noticed. They are not put in again
@@ -1398,7 +1416,8 @@ benches of 1.4.6 lose 12 % of theirs). These are the limits:
   What a colleague deleted in the same minute can come back, and a new chart that he
   changed at once can stand there twice.
 - *A hub that was restored from a backup* counts its versions again. The bench sees it by
-  the last 20 records, and what the hub lacks goes up again. After a restart of the app
+  the last 20 records, and what the hub lacks goes up again. If the hub is back at one of
+  those 20, that is the base, else the closest one before it. After a restart of the app
   those 20 are gone and it has to guess (up to 1 edit in 20 in rough fleets). When the hub
   has passed our version before we connect, nobody can see it.
 - *A damaged layout file.* It is set aside and the hub's takes its place. What was edited in

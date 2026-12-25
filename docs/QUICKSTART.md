@@ -513,9 +513,15 @@ program keeps writing for longer holds the sync up; the status bar then names it
 A project's name, channels, bookmarks and layouts also come over the hub itself, within
 a moment. When you and a colleague change different things at the same time, both changes stay,
 also when one of you was offline. If you both changed the same thing, the status bar says that
-it needs a decision; until then everybody shows the newer one. Whoever sets it again decides
-for all. If a message in the status bar says that changes from the hub are waiting, it also
-says why. Nothing is lost then, and ferroDAC tries again on its own.
+it needs a decision, and the **Log** what it is about; until then everybody shows the newer one.
+Whoever sets it again decides for all. If a message in the status bar says that changes from the
+hub are waiting, it also says why. Nothing is lost then, but what you change in that project
+waits as well, until the cause is gone. ferroDAC tries again on its own.
+
+**A layout that is open is the exception.** It does not show a colleague's change until you open
+it again. If you change something in it before that, your screen is saved as it is, and what he
+changed in this layout since you opened it is undone for everybody. So when several people work
+on one layout, open it again before you change it.
 
 This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
 colleague's 1.4 still loses changes of his own, and now and then puts an old title or panel

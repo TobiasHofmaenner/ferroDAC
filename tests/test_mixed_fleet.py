@@ -917,6 +917,34 @@ def test_a_1_4_x_bench_is_no_worse_off_beside_this_version(world, fleet_cache, t
     assert v == world.hub.record()["version"]
 
 
+@pytest.mark.xfail(raises=AssertionError, strict=True, reason=(
+    "an autosave writes the whole screen over the file, also what a colleague has changed "
+    "since the layout was opened: until saves are merged (DESIGN §8.2, What stays open)"))
+@pytest.mark.parametrize("what", ["a title", "a new chart"])
+def test_an_open_layout_leaves_a_colleague_s_changes(world, fleet_cache, what):
+    """A and B, both of this version, have the same layout open, and nobody opens it again. B
+    edits another chart than A did."""
+    world.seed({"Main": SEED})
+    a, b = (_start(world, name, fleet.CURRENT)[0] for name in "AB")
+    _meet(a, b, sync=False)
+    a.reopen(), b.reopen()
+    _meet(a, b, sync=False)
+    if what == "a title":
+        _edit(a, chart_1="by A")
+    else:                                   # both at the same time: with the same id
+        for bench in (a, b):
+            bench.add_panel(kind="chart", title=f"new, by {bench.name}")
+            bench.autosave()
+    _meet(a, b, sync=False)
+    before = set(_in_record(world).values())
+    if not {"by A"} <= before and not {"new, by A", "new, by B"} <= before:
+        pytest.fail(f"not even merged: {before}")       # (that is not the expected failure)
+    _edit(b, chart_2="by B")
+    _meet(a, b, sync=False)
+    after = set(_in_record(world).values())
+    assert after == before - {"Temperature"} | {"by B"}
+
+
 def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache):
     """Two benches of this version give the same chart another title at the same time. The
     newer one is in force everywhere, a 1.4.6 included, both of them say once that it needs

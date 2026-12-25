@@ -658,6 +658,7 @@ def test_a_layout_that_goes_while_the_app_runs(pc, how):
         pc.records.edited()
     elif how != "taken away":
         pc.records.synced([SECOND] if how == "by a git sync" else None)
+    assert pc.records.unsent() == (how != "taken away")
     pc.settle()
     pc.records.link(False)
     pc.connect()
@@ -668,6 +669,20 @@ def test_a_layout_that_goes_while_the_app_runs(pc, how):
     pc.start()
     pc.connect()                            # and at the next start it is back
     assert (SECOND in pc.files()) == ("Second" in pc.hub["layouts"]) == (how == "taken away")
+
+
+def test_a_deletion_by_git_that_the_hub_did_not_answer(pc):
+    """The app was closed before that. What we have sent says that it was meant."""
+    pc.start()
+    pc.connect()
+    pc.write({SECOND: None})
+    pc.records.synced([SECOND])
+    pc.now += 5
+    assert list(pc.records.work().send["layouts"]) == ["Main"]     # (the hub never gets it)
+    pc.start()
+    pc.hub = by_colleague(pc.hub, name="another record")
+    pc.connect()
+    assert list(pc.hub["layouts"]) == ["Main"] and SECOND not in pc.files()
 
 
 def test_nothing_is_replaced_in_a_project_that_was_removed(pc):
@@ -848,7 +863,8 @@ def test_a_refused_publish_and_an_edit_of_what_was_new_in_it(pc):
     pc.store.write("sent", R.record_of(pc.files(), pc.hub, 6, iso(T0)))
     pc.store.write("applied", {"version": 5, "record": pc.hub, "app": R.VERSION})
     own_edit(pc, lambda ps: ps[-1].update(title="renamed here"))
-    pc.hub = by_colleague(pc.hub, lambda ps: ps.append(panel("chart-9", "bThere", "new there")))
+    pc.hub = by_colleague(pc.hub, lambda ps: ps.append(panel("chart-9", "bThere", "new there")),
+                          modified=iso(T0 - 100))       # (the later one gets the new id: ours)
     pc.start()
     pc.connect()
     assert not open_marks(pc.files()) and titles(pc.files()) == titles(pc.hub)
