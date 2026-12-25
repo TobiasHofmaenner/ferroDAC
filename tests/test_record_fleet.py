@@ -9,8 +9,9 @@ import pytest
 from tests.fleet import situations as T
 from tests.fleet.faults import FAULTS
 
-#: Seeds in which an edit is lost, and why. The hub's record is then as if it had not been made,
-#: but the bench that made it says so.
+#: Seeds in which an edit is lost, and why; the bench that made it says so. About one edit in
+#: 2,500 meets such a limit. A change in the code moves everything a little, and then it may be
+#: another seed: look at it first (``python -m tests.fleet trace``).
 KNOWN = {("outages", 16): "a layout is deleted while there is still the question whether an "
                           "earlier deletion of it should stand; an edit answers that one"}
 
