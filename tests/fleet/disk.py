@@ -2,11 +2,10 @@
 
 ``Disk`` stands between the code and ``os`` for everything below one folder. It can
 
-* cut the power before any step (a write, a flush, a rename, a deletion), and then leave on
-  the disk only what must be there: what was flushed, of the rest nothing, everything, or
-  any part of it;
+* cut the power before any step (a write, a flush, a rename, a deletion), and then leave
+  there what was flushed, and of the rest anything;
+* refuse a step, once or from then on, as a full disk does;
 * refuse to replace a file that another program holds open, as Windows does;
-* be full;
 * not tell "main" from "Main", as Windows does not.
 
 Nothing in the code under test knows about it.
@@ -16,6 +15,7 @@ from __future__ import annotations
 
 import builtins
 import errno
+import itertools
 import os
 
 from ferrodac.core import recordstate as S
@@ -24,12 +24,14 @@ from .sim import PowerCut
 
 
 class Disk:
-    """``with Disk(root) as d:`` patches ``os`` and ``open``. Counts the steps in ``steps``;
-    ``cut_at``: the power goes before that one (0 is the next)."""
+    """``with Disk(root) as d:`` patches ``os`` and ``open``. ``steps`` is what was done;
+    ``cut_at``: the power goes before that one (0 is the next), ``refuse_at``: a range of
+    steps that fail; ``before_step`` is called before each."""
 
     def __init__(self, root, fold=False):
         self.root, self.fold = os.path.realpath(root) + os.sep, fold
-        self.steps, self.cut_at, self.full = [], None, False
+        self.steps, self.cut_at, self.refuse_at, self.off = [], None, range(0), False
+        self.before_step = lambda: None
         self.held: set = set()              # these cannot be replaced or deleted
         self._real = {(m, n): getattr(m, n) for m, n in (
             (builtins, "open"), (os, "open"), (os, "fsync"), (os, "replace"), (os, "remove"),
@@ -88,19 +90,20 @@ class Disk:
         return path
 
     def _step(self, what, path):
-        if self.cut_at is not None and self.cut_at <= 0:
-            self.cut_at = None
-            raise PowerCut
-        self.steps.append((what, os.path.relpath(path, self.root)))
+        if self.off or self.cut_at is not None and self.cut_at <= 0:
+            self.cut_at, self.off = None, True
+            raise PowerCut                  # and again for whatever wants to tidy up
         if self.cut_at is not None:
             self.cut_at -= 1
+        self.before_step()
+        self.steps.append((what, os.path.relpath(path, self.root)))
+        if len(self.steps) - 1 in self.refuse_at:
+            raise OSError(errno.ENOSPC, "No space left on device", path)
 
     # -- the patched calls
     def _open(self, path, mode="r", *a, **k):
         p = self._ours(path)
         if p and any(c in mode for c in "wxa+"):
-            if self.full:
-                raise OSError(errno.ENOSPC, "No space left on device", p)
             self._step("write", p)
             if "+" not in mode:             # what is in it is safe only after a flush
                 self.unsafe[p] = True
@@ -160,24 +163,42 @@ class Disk:
         return self._real[os, "lstat"](self.fold and self._ours(path) or path, **k)
 
     # -- after a power cut
-    def power_back(self, kept="nothing", rng=None):
-        """What is there when the PC starts again. ``kept``: what became of the steps that
-        nobody had made sure of: "nothing", "everything", or "some", any of them (``rng``).
-        Files that were being written are cut off."""
+    def _left(self, done, torn):
+        """``done``: for each rename and deletion that nobody has made sure of, whether it is
+        on the disk; ``torn``: whether half of each file that was being written is."""
         after = dict(self.safe)
-        for _folder, change in self.pending:
-            if kept == "everything" or kept == "some" and rng.random() < .5:
+        for (_folder, change), there in zip(self.pending, done, strict=True):
+            if there:
                 after.update(change)
-        for path in self.unsafe:
-            if kept != "nothing" and os.path.exists(path):
+        for path in self.unsafe if torn else ():
+            if os.path.exists(path):
                 with self._real[builtins, "open"](path, "rb") as fh:
                     raw = fh.read()
                 after[path] = raw[:len(raw) // 2]
+        return {path: raw for path, raw in after.items() if raw is not None}
+
+    def outcomes(self):
+        """All that can be there when the PC starts again, {path: bytes} each. Windows keeps
+        the order, and a folder cannot be flushed there."""
+        n = len(self.pending)
+        for done in ([[i < k for i in range(n)] for k in range(n + 1)] if os.name == "nt"
+                     else itertools.product((False, True), repeat=n)):
+            for torn in (False, True) if self.unsafe else (False,):
+                yield self._left(done, torn)
+
+    def power_back(self, files):
+        """The PC starts again and finds ``files``."""
         there = dict(self._files())
-        for path in there.keys() | after.keys():
-            if there.get(path) != after.get(path):
-                self.put(path, after.get(path))
+        for path in there.keys() | files.keys():
+            if there.get(path) != files.get(path):
+                self.put(path, files.get(path))
+        self.off = False
         self.watch()
+
+    def power_back_somehow(self, rng):
+        k, n = rng.randrange(len(self.pending) + 1), len(self.pending)
+        self.power_back(self._left([i < k if os.name == "nt" else rng.random() < .5
+                                    for i in range(n)], rng.random() < .5))
 
 
 # --- the store of a simulated bench ------------------------------------------------------------
@@ -216,7 +237,7 @@ class DiskStore(S.RecordStore):
         self.disk.cut_at = n
 
     def power_back(self) -> None:
-        self.disk.power_back("some", self.sim.rng)
+        self.disk.power_back_somehow(self.sim.rng)
 
     def put(self, changes):
         if self.before_put:

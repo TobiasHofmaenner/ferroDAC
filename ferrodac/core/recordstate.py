@@ -167,8 +167,8 @@ class RecordStore:
                     _on_disk(new_file[rel])
             with self._alone("putting a hub record into the project"):
                 got = self._replace(changes, new_file)
-            for folder in {os.path.dirname(os.path.join(self.folder, rel)) for rel in changes}:
-                _names_on_disk(folder)
+            for parent in {"", *map(os.path.dirname, changes)}:
+                _names_on_disk(os.path.join(self.folder, parent))
             return got
         finally:
             shutil.rmtree(ready, ignore_errors=True)
@@ -227,10 +227,13 @@ class RecordStore:
         """Bytes of a file that cannot be read, before they are replaced; the path they are
         kept at. The same bytes again: the same file."""
         name, ext = os.path.splitext(rel.replace("/", "-"))
-        path = os.path.join(self._own_dir("aside"),
-                            f"{name[:40]}-{hashlib.sha256(data).hexdigest()[:8]}{ext}")
+        folder = self._own_dir("aside")
+        path = os.path.join(folder, f"{name[:40]}-{hashlib.sha256(data).hexdigest()[:8]}{ext}")
         if not os.path.exists(path):
             _atomic_write(path, data)
+        for _ in range(3):                  # it, and the folders up to .git: they may be new
+            _names_on_disk(folder)
+            folder = os.path.dirname(folder)
         return path
 
     # -- the notes ---------------------------------------------------------------------------
