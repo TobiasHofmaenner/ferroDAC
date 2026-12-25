@@ -1,0 +1,490 @@
+"""A hub record merged into the files of a project folder, and the record made from them.
+
+A record is what the hub keeps of a project: its name, description, channels, bookmarks,
+campaign, the address of its repository and every layout as text, all under one version
+number. Up to 1.4.6 an arriving record replaced the files of the folder. Here it is one
+side of a merge: the base is the last record this bench had, the other side the files as
+they are. The merge of a single file is ``core/sharedstate``; this module knows how a
+record and a folder fit together.
+
+    documents(rec)                         a record as the files it speaks of
+    record_of(files, last, version)        the files as a record
+    news(files, rec, own)                  what the files say and the record does not
+    take_in(files, base, rec, me, sent)    the merge of an arriving record
+    next_base(base, now, got)              the base of the merge after that one
+    unanswered(before, after)              questions that went away, and nobody edited
+    changes(before, after)                 what somebody did, one entry per value or thing
+    taken_back(mine, docs, files)          what of our published changes a record has undone
+
+``files`` is always ``{relpath: bytes}`` of all typed files of the folder ("/" between
+folders, on every system). A file that is there but cannot be read as JSON says nothing:
+it is neither an edit nor a deletion.
+
+Pure: no Qt, no git, no disk, no clock. The same input gives the same bytes on every bench,
+which is why two benches that merge the same things do not publish at each other for ever.
+"""
+
+from __future__ import annotations
+
+import functools
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+from .projectgit import strip_credentials
+from .projects import _safe, canonical_layout, span_time
+from .sharedstate import Side, classify, dump, follow_ids, merge_file, open_conflicts
+from .sharedstate.merge3 import followed
+from .sharedstate.text import loose, read
+from .sharedstate.types import edited, essence
+
+#: what this code writes, for a merge to know which fields it can have left out on purpose.
+#: Not ``ferrodac.__version__``: a checkout calls itself 1.4.6-12-gabc12 or 0.0.0+dev.
+VERSION = "1.5.0"
+
+PROJECT, SOURCES = "project.json", "sources.json"
+#: typed files a record does not carry. They come by git, and only follow the new ids that
+#: the merge of a layout gives (``follow_ids``).
+FOLLOWERS = ("source_names.json", "source_colors.json", "procedures/instances.json")
+
+Files = dict[str, bytes]
+
+
+def is_layout(rel: str) -> bool:
+    return rel.startswith("layouts/") and rel.endswith(".json") and rel.count("/") == 1
+
+
+def _doc(raw: "bytes | None") -> "dict | None":
+    return None if raw is None else read(raw)[0]
+
+
+# --- a record as files, and files as a record --------------------------------------------
+
+def documents(rec: dict) -> Files:
+    """The files a record speaks of; {} for the empty record of a project that no hub has
+    confirmed yet. The wire leaves out what is empty. For the fields every version sends,
+    that is written out here as empty; the others say nothing and stay out (DESIGN 8.6.7)."""
+    if not rec.get("id"):
+        return {}
+    project = {k: rec[k] for k in ("id", "name", "created", "version", "git_remote")
+               if rec.get(k)}
+    project["description"] = rec.get("description", "")
+    project["favorites"] = {"windows": _bookmarks(rec.get("windows"))}
+    if rec.get("span_t0"):
+        project["span"] = {"t0": rec["span_t0"], "t1": rec.get("span_t1") or None}
+    out = {PROJECT: dump(classify(PROJECT), project),
+           # (their order in a record is random)
+           SOURCES: dump(classify(SOURCES), {"sources": [
+               {"key": k} for k in sorted(set(map(str, rec.get("sources") or ())))]})}
+    for name, text in (rec.get("layouts") or {}).items():
+        out[f"layouts/{_safe(name)}.json"] = text.replace("\r\n", "\n").encode("utf-8")
+    return out
+
+
+def record_of(files: Files, last: dict, version: int, modified: str = "") -> dict:
+    """The record the files make, as ``Project.to_record`` makes it. A file that says nothing
+    leaves what ``last``, the hub's record, has of it."""
+    meta = _doc(files.get(PROJECT)) or _doc(documents(last).get(PROJECT)) or {}
+    # (no such file is an empty list; one that holds something else says nothing)
+    rows = (_doc(files[SOURCES]) or {}).get("sources") if SOURCES in files else []
+    keys = [r.get("key") if isinstance(r, dict) else r for r in rows] \
+        if isinstance(rows, list) else last.get("sources") or ()
+    layouts, known = {}, {_safe(n): t for n, t in (last.get("layouts") or {}).items()}
+    for rel in sorted(filter(is_layout, files)):
+        name = rel[len("layouts/"):-len(".json")]
+        if _doc(files[rel]) is not None:
+            layouts[name] = files[rel].decode("utf-8-sig").replace("\r\n", "\n")
+        elif name in known:
+            layouts[name] = known[name]
+    favorites, span = (v if isinstance(v, dict) else {}
+                       for v in (meta.get("favorites"), meta.get("span")))
+    t0 = span_time(span.get("t0")) or 0.0
+    return {"id": _text(meta.get("id")), "name": _text(meta.get("name")),
+            "description": _text(meta.get("description")),
+            "created": _text(meta.get("created")),
+            "modified": modified, "origin_id": "", "version": version, "deleted": False,
+            "git_remote": strip_credentials(_text(meta.get("git_remote")))
+            or last.get("git_remote", ""),
+            "sources": sorted({str(k) for k in keys if k}),
+            "windows": _bookmarks(favorites.get("windows")), "layouts": layouts,
+            "span_t0": t0, "span_t1": (span_time(span.get("t1")) or 0.0) if t0 else 0.0}
+
+
+def _bookmarks(windows: Any) -> list:
+    return [{"name": _text(w.get("name")), "t0": _number(w.get("t0")),
+             "t1": _number(w.get("t1"))} for w in _list(windows) if isinstance(w, dict)]
+
+
+def _list(v: Any) -> list:
+    return v if isinstance(v, list) else []
+
+
+def _text(v: Any) -> str:
+    return "" if v is None else str(v)
+
+
+def _number(v: Any) -> float:
+    try:
+        return float(v or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def news(files: Files, rec: dict, own: bool = False) -> list:
+    """The files that say something the record does not: [] when there is no reason to
+    publish. Compared by what a person put there (``edited``): not the order of keys, line
+    ends, 1 for 1.0, time stamps, or what the app fills in by itself.
+
+    ``own``: an edit of this bench has not reached the hub yet. Then a layout also counts
+    where 1.4.x would see a difference (``canonical_layout``: a slider moved, a toggle
+    switched, the panels in another order), and so do a shared arrangement and the address
+    of the repository. No exchange can come of it: the flag goes with the publish, and only
+    a person sets it again."""
+    mine, theirs = documents(record_of(files, rec, 0)), documents(rec)
+    return [rel for rel in sorted(mine.keys() | theirs.keys())
+            if mine.get(rel) != theirs.get(rel)
+            and _says_more(rel, _doc(mine.get(rel)), _doc(theirs.get(rel)), own)]
+
+
+def _says_more(rel: str, x: "dict | None", y: "dict | None", own: bool) -> bool:
+    if x is None or y is None:              # only one has it, or the record's is damaged
+        return True
+    if edited(_schema(rel), x, y):
+        return True
+    if not own:
+        return False
+    if rel == PROJECT:
+        return bool(x.get("git_remote")) and x["git_remote"] != y.get("git_remote")
+    return is_layout(rel) and bool(
+        canonical_layout(x.get("layout")) != canonical_layout(y.get("layout"))
+        or x.get("arrangement") and loose(x["arrangement"]) != loose(y.get("arrangement")))
+
+
+def _schema(rel: str) -> Any:
+    return classify(rel).schema
+
+
+# --- single values -----------------------------------------------------------------------
+# Remembered, because a take-in asks for the same file several times. Only a few: a big
+# layout is some 200 KB, and what is made of it here is more.
+
+@functools.lru_cache(maxsize=32)
+def facts(rel: str, raw: bytes) -> dict:
+    """What a person put into a file, ``{path: text}``, one entry per value. An item of a
+    list has its number among equal ids before its id:
+    ``("layout", "panels", "0 chart-3", "title")``. Without open questions."""
+    out: dict = {}
+
+    def walk(path: tuple, value: Any) -> None:
+        if isinstance(value, dict) and value:
+            for k, v in value.items():
+                walk((*path, k), v)
+        else:
+            out[path] = loose(value)
+    doc = _doc(raw)
+    said = None if doc is None else essence(
+        _schema(rel), {k: v for k, v in doc.items() if k != "_conflicts"})
+    if isinstance(said, dict):              # (else there is nothing of a person in it)
+        walk((), said)
+    return out
+
+
+def questions(rel: str, raw: bytes) -> dict:
+    """The entries under ``_conflicts``: ``{("_conflicts", field): text}``."""
+    return {("_conflicts", m["field"]): loose(m) for m in _entries(raw)}
+
+
+def _entries(raw: "bytes | None") -> list:
+    if raw is None or b"_conflicts" not in raw:
+        return []
+    return [m for m in _list((_doc(raw) or {}).get("_conflicts"))
+            if isinstance(m, dict) and isinstance(m.get("field"), str)]
+
+
+def differences(files: Files, other: Files) -> set:
+    """Every value that differs, as (file, path, what ``files`` says; None: nothing). Finer
+    than ``news``, and with the open questions."""
+    out = set()
+    for rel in files.keys() | other.keys():
+        if files.get(rel) != other.get(rel):
+            x, y = ({("",): "there", **facts(rel, v), **questions(rel, v)}
+                    if v is not None else {} for v in (files.get(rel), other.get(rel)))
+            out |= {(rel, k, x.get(k)) for k in x.keys() | y.keys() if x.get(k) != y.get(k)}
+    return out
+
+
+# --- the merge ---------------------------------------------------------------------------
+
+@dataclass
+class Merge:
+    """``asked``: (file, entry) of the questions open in the result. ``aside``: (file, bytes,
+    why) of a version that could not be read and is not in the result. ``renamed``: what the
+    ids of our files are called from now on, {file: {space: {old: new}}}."""
+    files: Files
+    asked: list = field(default_factory=list)
+    aside: list = field(default_factory=list)
+    renamed: dict = field(default_factory=dict)
+
+
+Sides = tuple[Side, Side]
+
+
+def merge_trees(base: Files, ours: Files, theirs: Files,
+                sides: "Sides | Callable[[str], Sides]") -> Merge:
+    """Three versions of the typed files -> one. The layouts first. What names an item that
+    got a new id there follows it, in all three versions, before it is merged itself.
+    ``sides``: who changed the files, or a function that says it per file."""
+    of = sides if callable(sides) else lambda _rel: sides
+    out = Merge({})
+    trees = [dict(v) for v in (base, ours, theirs)]
+    names: tuple = ({}, {}, {})
+
+    def merge(rel: str) -> None:
+        b, o, t = (v.get(rel) for v in trees)
+        got = merge_file(rel, b, o, t, of(rel))
+        out.aside.extend((rel, a.data, a.why) for a in got.aside)
+        data = got.data
+        if got.merged:
+            out.asked.extend((rel, c) for c in got.conflicts)
+        else:                               # neither can be read: theirs, which is what
+            data = o if t is None else t    # everybody else has
+            if None not in (o, t):
+                out.aside.append((rel, o, "neither version can be read"))
+        if data is not None:
+            out.files[rel] = data
+        for mine, new in zip(names, got.renamed, strict=True):
+            if any(new.values()):
+                mine[rel] = new
+
+    every = sorted({rel for v in trees for rel in v})
+    for rel in filter(is_layout, every):
+        merge(rel)
+    out.renamed = names[1]
+    if any(names):
+        trees = [{**v, **follow_ids(v, n)} if n else v for v, n in zip(trees, names, strict=True)]
+    for rel in every:
+        if not is_layout(rel):
+            merge(rel)
+    return out
+
+
+def hub_side(rec: dict) -> Side:
+    """A record names no author, and any version may have written it."""
+    return Side(_when(rec), str(rec.get("version", "")), version=None, record=True)
+
+
+def _when(rec: dict) -> "float | None":
+    try:
+        return datetime.fromisoformat(rec.get("modified") or "").timestamp()
+    except ValueError:
+        return None
+
+
+def take_in(files: Files, base: Files, rec: dict, me: Side,
+            sent: "dict | None" = None) -> Merge:
+    """``rec`` arrives. ``base``: what the last record taken in said (``next_base``); ``me``:
+    who works here, and when he last changed something.
+
+    ``sent``: our last publish, if the hub may have taken it although its answer never came
+    (a crash, a broken link). Then it may be in ``rec``, with a colleague's changes on top.
+    So what we did is put onto ``rec`` in two steps, base -> sent and sent -> files. In one
+    step a chart of ours that comes back would look like a second new one."""
+    files = _channels_once(files)
+    rest = {rel: files[rel] for rel in FOLLOWERS if rel in files}   # the same on all sides
+    base, theirs, first = {**base, **rest}, {**documents(rec), **rest}, None
+    if sent is not None:
+        ours = {**documents(sent), **rest}
+        first = merge_trees(base, ours, theirs, (
+            Side(_when(sent), str(sent["version"]), me.by, me.bench, VERSION, record=True),
+            hub_side(rec)))
+        base, theirs = ours, first.files
+        for rel, names in first.renamed.items():    # the rest of our edits is about those
+            base, files = ({**v, rel: _with_new_ids(rel, v[rel], names)} if rel in v else v
+                           for v in (base, files))
+    got = merge_trees(base, files, theirs, (me, hub_side(rec)))
+    if first is not None:
+        got.renamed = _one_after_the_other(first.renamed, got.renamed)
+        got.aside[:0] = first.aside
+    return got
+
+
+def _with_new_ids(rel: str, raw: bytes, names: dict) -> bytes:
+    doc = _doc(raw)
+    return raw if doc is None else dump(classify(rel), followed(_schema(rel), doc, names))
+
+
+def _one_after_the_other(first: dict, then: dict) -> dict:
+    """Two renamings {file: {space: {old: new}}} as one."""
+    out = {}
+    for rel in first.keys() | then.keys():
+        a, b = first.get(rel, {}), then.get(rel, {})
+        out[rel] = {space: {**b.get(space, {}), **{
+            old: b.get(space, {}).get(new, new) for old, new in a.get(space, {}).items()}}
+            for space in a.keys() | b.keys()}
+    return out
+
+
+def _channels_once(files: Files) -> Files:
+    """A channel that stands twice in sources.json (git's line merge makes that of two equal
+    additions) only once: a record names it once, and to delete it would take only one."""
+    doc = _doc(files.get(SOURCES))
+    rows = _list(doc.get("sources")) if doc else []
+    seen: dict = {}
+    for r in rows:
+        seen.setdefault(str(r.get("key") if isinstance(r, dict) else r), r)
+    if len(seen) == len(rows):
+        return files
+    return {**files, SOURCES: dump(classify(SOURCES), {**(doc or {}), "sources": list(seen.values())})}
+
+
+# --- the base of the next merge ------------------------------------------------------------
+
+_ITEM = re.compile(r"layout/(panels|detectors|processors)\[([^\]]+)\]")
+
+
+def next_base(base: Files, now: Files, got: Files) -> Files:
+    """The base of the merge after this one: ``now``, what the record says, with two
+    corrections. Both are about an item that was deleted there and changed here, which stays
+    and asks (``got``, the merge's result).
+
+    What we kept stays in the base, as both sides last had it. Else two benches that kept the
+    same chart seem to have made a new one each, and then there are two.
+
+    And the question about it is not in the base of a layout in which we have something
+    unsent: whoever changes the item *after* the question was put has answered it, and our
+    change is from before."""
+    out = dict(now)
+    for rel in filter(is_layout, got):
+        if rel not in now:
+            if rel in base:
+                out[rel] = base[rel]
+            continue
+        doc = _doc(now[rel])
+        if doc is None:
+            continue
+        if any(map(_keeps_an_item, _entries(now[rel]))) and differences(
+                {rel: got[rel]}, {rel: now[rel]}):
+            doc["_conflicts"] = [m for m in _entries(now[rel]) if not _keeps_an_item(m)]
+            out[rel] = dump(classify(rel), doc)
+        kept = [m["field"] for m in _entries(got[rel]) if _keeps_an_item(m)]
+        had = _doc(base.get(rel)) if kept else None
+        if had is None:
+            continue
+        for found in filter(None, map(_ITEM.fullmatch, kept)):
+            part, key = found.groups()
+            mine, there = ([i for i in _list(_part(d, part)) if isinstance(i, dict)
+                            and i.get("id") == key] for d in (had, doc))
+            if mine and not there and isinstance(_part(doc, part), list):
+                _part(doc, part).extend(mine)
+        out[rel] = dump(classify(rel), doc)
+    return out
+
+
+def _part(doc: dict, name: str) -> Any:
+    layout = doc.get("layout")
+    return layout.get(name) if isinstance(layout, dict) else None
+
+
+def _keeps_an_item(entry: dict) -> bool:
+    """Whether a question is "deleted on one side, changed on the other"."""
+    return any(isinstance(v, dict) and v.get("kept") for v in _list(entry.get("values")))
+
+
+# --- what went away without anybody here having done it ---------------------------------------
+
+def unanswered(before: Files, after: Files) -> list:
+    """(file, entry) of the questions that were open in ``before`` and are gone in ``after``
+    although the field still holds the same, so nobody has edited it. Either somebody has
+    decided for the value in force, or a 1.4.0-1.4.2 has written the layout without its
+    questions, which counts as an answer (DESIGN 8.6.7). Nothing in the files tells the two
+    apart, so the bench only says so and keeps the other values where they can be found."""
+    out = []
+    for rel, raw in before.items():
+        was, now = _doc(raw), _doc(after.get(rel))
+        if raw == after.get(rel) or not _entries(raw) or was is None or now is None:
+            continue
+        still = [m["field"] for m in _entries(after[rel])]
+        rest = {k: v for k, v in now.items() if k != "_conflicts"}
+        touched = facts(rel, raw) != facts(rel, after[rel])
+        for m in open_conflicts(_schema(rel), was):
+            f = m.get("field", "")
+            if _keeps_an_item(m) and touched:
+                continue                    # an edit of that item is the answer
+            asked_above = any(f == s or f.startswith(s + "/") or s == "" for s in still)
+            # open again if put into what is there now: the field holds the same as before
+            if not asked_above and open_conflicts(_schema(rel), {**rest, "_conflicts": [m]}):
+                out.append((rel, m))
+    return out
+
+
+_NTH = re.compile(r"\d+ ")                  # an item of a list, in a path of ``facts``
+
+
+def _is_item(path: tuple) -> bool:
+    return bool(path) and bool(_NTH.match(str(path[-1])))
+
+
+@functools.lru_cache(maxsize=32)
+def _things(rel: str, raw: bytes) -> dict:
+    """``facts``, and one entry more for each item of a list and for the file itself: the
+    name it goes by."""
+    out: dict = {(): "there"}
+    for path, text in facts(rel, raw).items():
+        for i in range(1, len(path) + 1):
+            if _is_item(path[:i]):
+                out.setdefault(path[:i], str(path[i - 1]).partition(" ")[2])
+                if path[i:] in (("title",), ("name",)):
+                    out[path[:i]] = text
+        out[path] = text
+    return out
+
+
+def value(docs: Files, rel: str, path: tuple) -> "str | None":
+    """What stands at ``path`` (``changes``) in a file; None: nothing, or no file."""
+    return _things(rel, docs[rel]).get(path) if rel in docs else None
+
+
+def changes(before: Files, after: Files) -> dict:
+    """``{(file, path): (old, new)}``: what somebody did, None for nothing. A chart, a
+    bookmark, a channel or a layout that came or went is one entry, whatever is in it."""
+    out = {}
+    for rel in sorted(before.keys() | after.keys()):
+        a, b = (_things(rel, t[rel]) if rel in t else {} for t in (before, after))
+        whole = set()
+        for path in sorted((k for k in a.keys() | b.keys() if a.get(k) != b.get(k)),
+                           key=lambda p: (len(p), str(p))):
+            if any(path[:n] in whole for n in range(len(path))):
+                continue
+            if path not in a or path not in b:
+                whole.add(path)             # what is below came or went with it
+            elif _is_item(path):
+                continue                    # its name differs, which is a value of its own
+            out[rel, path] = a.get(path), b.get(path)
+    return out
+
+
+def taken_back(mine: list, docs: Files, files: Files) -> "tuple[list, list]":
+    """What of our own published changes a record has undone.
+
+    ``mine``: rows (file, path, value, the values it had before, when). A change is undone
+    when the record (``docs``) and with it the merged folder (``files``) have one of those
+    older values again, or no longer have the thing that was added. Somebody had not seen the
+    change, or an old screen of a 1.4.x was saved, or somebody meant it. The record does not
+    say which, so nothing is repaired: the bench only notes it down.
+
+    -> (the rows still in force, the undone ones as (file, path, value, what is there now)).
+    A row whose value is simply another one by now, an ordinary next edit, is in neither."""
+    left, undone = [], []
+    for row in mine:
+        rel, path, new, was, _at = row
+        said = value(docs, rel, path)
+        if path and new is None and rel not in docs:
+            continue                        # the layout has gone, and that with it
+        there = _is_item(path) and said is not None and new is not None    # by any name
+        if said == new or there:
+            left.append(row)
+        elif (_is_item(path) or said in was) and value(files, rel, path) == said:
+            undone.append((rel, path, new, said))
+    return left, undone
