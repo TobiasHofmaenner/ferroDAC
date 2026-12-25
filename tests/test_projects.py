@@ -162,6 +162,22 @@ def test_legacy_root_migration():
     assert {p.name for p in mgr.projects()} == {"Old 1", "Old 2"}
 
 
+@pytest.mark.parametrize("text", ["[1, 2]", "null", "7", '"x"', "{", ""])
+def test_a_project_json_that_is_none_does_not_stop_the_start(tmp_path, text):
+    """One damaged file in a cached hub project or in a folder of the list: that project
+    is left out, and the others open. A list or a number used to end the start of the app."""
+    good = Project.create(str(tmp_path / "good"), "Good")
+    for bad in ("hub_cache/abc", "projects/x"):
+        (tmp_path / bad).mkdir(parents=True)
+        (tmp_path / bad / "project.json").write_text(text, encoding="utf-8")
+    reg = tmp_path / "projects.json"
+    reg.write_text(json.dumps({"projects": [str(tmp_path / "projects" / "x"), good.path],
+                               "active": good.id}), encoding="utf-8")
+    mgr = ProjectManager(str(reg))
+    assert [p.name for p in mgr.projects()] == ["Good"] and mgr.active.id == good.id
+    assert (tmp_path / "hub_cache/abc/project.json").read_text(encoding="utf-8") == text
+
+
 def test_missing_folder_is_dropped():
     d = tempfile.mkdtemp()
     reg = os.path.join(d, "projects.json")
