@@ -237,13 +237,16 @@ class MemStore:
     def backed_up(self):
         return self.backup
 
+    def power_back(self):
+        """The PC starts again: here every step was on the disk at once."""
+
 
 class Bench15:
     """``ProjectRecords`` and what the app will put around it: an inbox, one worker job at a
-    time, timers. ``disk``: a folder for the real store, else it is in memory."""
+    time, timers."""
     version = "1.5"
 
-    def __init__(self, world, name, rec, opts, disk=None):
+    def __init__(self, world, name, rec, opts):
         self.w, self.sim, self.name, self.o = world, world.sim, name, opts
         files = R.documents(rec)
         doc = json.loads(files[R.PROJECT])
@@ -251,11 +254,12 @@ class Bench15:
             **doc, "ferrodac_project": 1, "modified": rec["modified"], "filters": {}})
         # (as 1.4.x has written it: without the key "app")
         notes = {"applied": {"version": rec["version"], "record": wire(rec)}}
-        if disk is None:
+        if opts["disk"] is None:
             self.store = MemStore(self.sim, files, notes)
         else:
             from .disk import DiskStore
-            self.store = DiskStore(self.sim, disk, files, notes)
+            self.store = DiskStore(self.sim, world.disk, os.path.join(opts["disk"], name, PID),
+                                   files, notes)
         self.store.backup = opts["backup"] is None
         self.backup_at = None
         self.link, self.questions, self.gone, self.undone = None, {}, [], []
@@ -303,6 +307,7 @@ class Bench15:
         except PowerCut:
             self.crashes += 1
             self.busy = False
+            self.store.power_back()
             self.w.restart(self)
             return
         finally:
@@ -496,7 +501,8 @@ OPTS = dict(
     fe6=False,                              # an edit is a commit at once
     closed=None,                            # (open for, closed for): only an open one syncs
     stale=False, hot=False,                 # 1.4.x saves old screens; all work on one layout
-    disk=None,                              # a folder: 1.5 benches on the real store
+    disk=None,                              # a folder: 1.5 benches have the real store there
+    fold=False,                             # and that one takes "main" for "Main"
     settle=7200.0)                          # how long it may take to end
 
 
@@ -522,11 +528,14 @@ class World:
         self.count: Counter = Counter()
         self.events: list = []
         self.benches: list = []
+        self.disk = None
+        if self.o["disk"] is not None:
+            from .disk import Disk
+            self.disk = Disk(self.o["disk"], self.o["fold"]).__enter__()
         for i, v in enumerate(fleet):
             name = f"{'N' if v == '1.5' else 'S' if v == '1.4.6' else 'Z'}{i}"
             if v == "1.5":
-                b = Bench15(self, name, rec, self.o, self.o["disk"] and os.path.join(
-                    self.o["disk"], name, PID))
+                b = Bench15(self, name, rec, self.o)
             else:
                 self.dir = self.dir or tempfile.mkdtemp(prefix="sim-")
                 b = BenchOld(self, name, v, self.o, os.path.join(self.dir, name))
@@ -551,6 +560,8 @@ class World:
         self.hub.refuse = self.o["refuse"]
 
     def close(self):
+        if self.disk:
+            self.disk.__exit__()
         if self.dir:
             shutil.rmtree(self.dir, ignore_errors=True)
 
