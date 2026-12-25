@@ -9,6 +9,7 @@ import json
 import pytest
 
 from ferrodac.core import recordmerge as R
+from ferrodac.core import recordstate as S
 from tests.fleet.contents import (
     charts,
     first_record,
@@ -158,9 +159,13 @@ def test_a_question_that_is_taken_out_is_answered_and_the_others_say_so(fleet):
 
 # --- a file changes while a record is put in ---------------------------------------------------------
 
-@pytest.mark.parametrize("how", ["held open", "power cut", "during the merge"])
-def test_an_edit_while_a_record_is_taken_in(fleet, how):
+@pytest.mark.parametrize("how", ["held open", "power cut", "power cut on Windows",
+                                 "during the merge"])
+def test_an_edit_while_a_record_is_taken_in(fleet, how, monkeypatch):
     w, a, b = fleet(2)
+    if how == "power cut on Windows":
+        monkeypatch.setattr(S, "_names_on_disk", lambda folder: None)
+        w.disk.ordered = True
     title(a, 0, "ours")
     w.sim.wait(30)
     a.link.drop()
@@ -172,7 +177,7 @@ def test_an_edit_while_a_record_is_taken_in(fleet, how):
         a.link.connect()
         w.sim.wait(3)
         title(a, 2, "ours, meanwhile")
-    elif how == "power cut":
+    elif how.startswith("power cut"):
         put = a.store.put
 
         def cut(changes):
@@ -184,7 +189,8 @@ def test_an_edit_while_a_record_is_taken_in(fleet, how):
         a.link.connect()
         while not a.crashes:
             w.sim.step()
-        assert a.records.busy
+        # (Windows may have lost the journal too: then nothing has happened yet)
+        assert a.records.busy or w.disk.ordered
         title(a, 2, "ours, meanwhile")
     else:
         put = a.store.put

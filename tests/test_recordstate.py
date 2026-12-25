@@ -785,6 +785,7 @@ def test_nor_when_there_was_an_edit_as_well(tmp_path):
     rec["layouts"]["main"] = rec["layouts"]["Second"]
     pc = Pc(tmp_path, rec)
     pc.write({SECOND: None, "layouts/main.json": None})
+    pc.write({MAIN: R.documents(pc.hub)[MAIN]})     # (on Windows that has just gone, too)
     pc.store.write("offline", {"base": 5, "at": 0})
     with Disk(tmp_path, fold=True):
         pc.start()

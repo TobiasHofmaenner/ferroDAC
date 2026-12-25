@@ -167,8 +167,12 @@ def some_files(rng):
 def test_a_record_is_the_same_after_the_network_and_after_the_hub(tmp_path):
     """No news in what comes back, else every bench would answer it."""
     rng = random.Random(1)
+    (tmp_path / "a").touch()
+    one_file = (tmp_path / "A").exists()            # as on Windows; the hub runs on Linux
     for i in range(200):
         files = some_files(rng)
+        if one_file and "layouts/Main.json" in files:
+            files.pop("layouts/main.json", None)
         rec = R.record_of(files, {"git_remote": ""}, 4)
         back = wire(rec)
         hub = Project(str(tmp_path / str(i)))       # as the hub stores a record
