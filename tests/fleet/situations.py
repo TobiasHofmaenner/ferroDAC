@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import os
+import logging
+import multiprocessing
 import random
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 
+from .faults import planted
 from .sim import run
 
 # An edit every 1.5 s is far more than people do: it finds in an hour what else takes months.
@@ -65,15 +67,19 @@ def worst(o: dict) -> str:
 
 
 def one(job: tuple) -> dict:
+    """``job``: (seed, benches, options), and "fault" in the options a planted one."""
     seed, benches, o = job
-    got = run(seed, benches, **o)
-    return {**got, "seed": seed}
+    o = dict(o)
+    with planted(o.pop("fault", None)) as more:
+        return {**run(seed, benches, **{**o, **more}), "seed": seed}
 
 
 def many(jobs, processes: int = 1) -> list:
     if processes < 2:
         return [one(j) for j in jobs]
-    with ProcessPoolExecutor(processes) as pool:
+    # (spawned: pytest has threads, and a process with threads must not be forked)
+    with ProcessPoolExecutor(processes, multiprocessing.get_context("spawn"),
+                             logging.disable, (logging.CRITICAL,)) as pool:
         return list(pool.map(one, jobs, chunksize=1))
 
 
@@ -104,5 +110,5 @@ def line(title: str, rows: list) -> str:
 
 def why(rows: list) -> str:
     """Every edit that is lost, with its seed: ``python -m tests.fleet trace`` follows one."""
-    return os.linesep.join(f"seed {r['seed']}: {r['why']}" for r in rows
-                           if r["lost_new"] or r["differ"] or r["endless"] or r["twice"])
+    return "\n".join(f"seed {r['seed']}: {r['why']}" for r in rows
+                     if r["lost_new"] or r["differ"] or r["endless"] or r["twice"])
