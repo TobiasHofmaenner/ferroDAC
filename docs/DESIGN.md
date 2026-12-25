@@ -1364,14 +1364,17 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
   at one connect (the dev box, 2026-12-25): the longest time without an answer of the
   window is 56 ms, against 0.8 s in 1.4.6. All are in after 3.4 s (1.2 s in 1.4.6). With a
   small edit every 50 ms meanwhile it is 80 ms, and such an edit takes 1 ms, 75 ms at
-  worst (3 ms in 1.4.6). The aim was 50 and 10 ms. What is left is Python: the window waits
-  until the worker or a commit lets go of the interpreter. `sys.setswitchinterval(0.001)`
-  brings it to 57 and 50 ms; that is a setting for the whole app and not made. For the
-  same reason a layout that is the same in all three versions is not even parsed, and the
-  layouts go into the message to the hub as they are (`project_to_proto`): the search
-  through 2 MB of text for its field names held the window for 60 to 85 ms per publish.
+  worst (3 ms in 1.4.6). With an edit of ours in each of the 50 as well it is 76 to 97 ms
+  and 5 s, and all edits are there. The aim was 50 and 10 ms. What is left is Python: the
+  window waits until the worker or a commit lets go of the interpreter.
+  `sys.setswitchinterval(0.001)` brings it to 57 and 50 ms; that is a setting for the whole
+  app and not made. For the same reason a layout that is the same in all three versions is
+  not even parsed, and the layouts go into the message to the hub as they are
+  (`project_to_proto`): the search through 2 MB of text for its field names held the window
+  for 60 to 85 ms per publish.
 - *New on this PC.* A project that has no folder here yet is written as in 1.4.6, on the
-  window's thread, and so are all of them when a new PC connects for the first time.
+  window's thread. When a new PC connects for the first time, 50 of 2 MB stop the window
+  once for half a second.
 
 *What stays open.* Between benches of this version, on a normal link or with outages, the
 hub loses next to nothing: 3 of 11,600 edits in the simulated fleets (`tests/fleet`; three
