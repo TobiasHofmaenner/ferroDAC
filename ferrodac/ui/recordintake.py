@@ -41,7 +41,7 @@ from ..core.errors import report
 from ..core.projectlock import LockTimeout
 from ..core.projects import is_project
 from ..core.recordmerge import FOLLOWERS, PROJECT, SOURCES, is_layout
-from ..core.recordstate import Closed, Done, ProjectRecords, RecordStore
+from ..core.recordstate import Closed, Done, ProjectRecords, RecordStore, reason
 from ..core.reserved import is_reserved_project_id
 from ..core.sharedstate import Side
 
@@ -117,10 +117,11 @@ class _Turn:
         except Closed:                          # removed; nobody waits for the result
             return
         except LockTimeout as exc:
-            self.done = Done(why=str(exc), again=time.monotonic() + ProjectRecords.RETRY[0])
+            log.info("hub record: %s", exc)
+            self.done = Done(why=reason(exc), again=time.monotonic() + ProjectRecords.RETRY[0])
         except OSError as exc:
             report(log, "hub record", key=p.store.folder)
-            self.done = Done(why=str(exc), again=time.monotonic() + ProjectRecords.RETRY[1])
+            self.done = Done(why=reason(exc), again=time.monotonic() + ProjectRecords.RETRY[1])
         except Exception as exc:                # noqa: BLE001 — the lane must go on
             log.exception("project %s: a hub record could not be handled", p.pid)
             self.broken, p.records = True, None
@@ -137,10 +138,10 @@ class _Turn:
             r.link(r.up)                        # not listed any more: nothing goes up
             r.new = None
             self.deleted = arg
-        elif arg is None:
-            getattr(r, what)()                  # edited, synced
+        elif what == "edited":
+            r.edited()
         else:
-            getattr(r, what)(arg)               # link, backed_up
+            getattr(r, what)(arg)               # link, synced, backed_up
 
 
 def _records(store: RecordStore, me: Side) -> ProjectRecords:
@@ -173,7 +174,8 @@ class RecordIntake(QObject):
     files_changed = Signal(str, list)   # (project id, files): what a record has changed
 
     TOGETHER_MS = 100                   # the lists follow at most this often
-    QUIET_S = 5.0                       # what holds a project up is no news before that
+    QUIET_S = 5.0                       # what holds a project up is no news before that, and
+    #                                     as long the news of many projects are collected
 
     def __init__(self, tasks, git_ops, manager, hub, *, me: "Callable[[], Side]",
                  on_listed: Callable[..., None], identity: "Callable[[], Any]" = lambda: None,
@@ -194,11 +196,15 @@ class RecordIntake(QObject):
         self._last: dict = {}                   # id -> its newest record on this link
         self._backups: list = []                # projects waiting for a backup
         self._backing_up: "_Project | None" = None
+        self._backups_since: "float | None" = None      # None: the user knows of them
         self._tell: dict = {}                   # ids ``on_listed`` is still to hear of
+        self._news: dict = {}                   # for the user: {what: {project: its lines}}
+        self._news_since = 0.0
         self._closing = self._closed = False
         self._timer = self._one_shot(self._due)
         self._tell_timer = self._one_shot(self._tell_now)
         self._why_timer = self._one_shot(self._say_problems)
+        self._news_timer = self._one_shot(self._say_news)
 
     def _one_shot(self, fn: Callable) -> QTimer:
         t = QTimer(self)
@@ -281,7 +287,7 @@ class RecordIntake(QObject):
             if p is not None:
                 self._queue(p)
         elif files is None or any(f in _TYPED or is_layout(f) for f in files):
-            p.inbox.append(("synced",))
+            p.inbox.append(("synced", files))
             self._queue(p)
 
     def removed(self, pid: str) -> None:
@@ -334,7 +340,7 @@ class RecordIntake(QObject):
                 break
             self._settle(turn)
         self._closed = True
-        for t in (self._timer, self._tell_timer, self._why_timer):
+        for t in (self._timer, self._tell_timer, self._why_timer, self._news_timer):
             t.stop()
         cut_off = self._running
         for p in self._projects.values():
@@ -500,7 +506,8 @@ class RecordIntake(QObject):
         if done.backup:
             self._want_backup(p)
         self._say(p, done)
-        self._hold_up(p, done.why)
+        # (one that only waits for its turn at the backup is not held up)
+        self._hold_up(p, "" if done.backup and not p.no_backup else done.why)
 
     def _more(self, p: _Project) -> None:
         """Back into the line, when there is something left for ``p``."""
@@ -529,6 +536,8 @@ class RecordIntake(QObject):
     def _want_backup(self, p: _Project) -> None:
         """Runs in the git queue like all git work, one at a time: all projects at once would
         keep every worker busy, and an export waiting."""
+        if self._backing_up is None and not self._backups:
+            self._backups_since = time.monotonic()
         if p is not self._backing_up and p not in self._backups:
             self._backups.append(p)
         self._next_backup()
@@ -579,9 +588,9 @@ class RecordIntake(QObject):
         if asked:
             for rel, entry in asked:
                 log.info("%s: open question in %s: %s", head, rel, entry.get("field"))
-            self.status.emit(f"{head}: {_n(len(asked), 'change meets', 'changes meet')} a "
-                             f"colleague's and {'needs' if len(asked) == 1 else 'need'} a "
-                             "decision")
+            self._tell_user(p, _ASKED, f"{_n(len(asked), 'change meets', 'changes meet')} a "
+                            f"colleague's and {'needs' if len(asked) == 1 else 'need'} a "
+                            "decision (see the Log)")
         for rel, path, ours, now in done.undone:
             log.info("%s: a record has put back %s in %s: %s, was %s here", head,
                      "/".join(map(str, path)), rel, now, ours)
@@ -589,24 +598,49 @@ class RecordIntake(QObject):
             log.info("%s: the question about %s in %s is closed: %s", head,
                      entry.get("field"), rel, entry)
         if done.undone:
-            self.status.emit(f"{head}: a colleague's version has put back "
-                             f"{_n(len(done.undone), 'change', 'changes')} made here (the "
-                             "Log lists them)")
+            self._tell_user(p, _UNDONE, "a colleague's version has put back "
+                            f"{_n(len(done.undone), 'change', 'changes')} made here (see the "
+                            "Log)")
         elif done.gone:
-            self.status.emit(f"{head}: a colleague's version has closed "
-                             f"{_n(len(done.gone), 'open question', 'open questions')} (the "
-                             "Log lists them)")
-        for rel, path, why in done.aside:
-            log.warning("%s: %s: %s; kept at %s", head, rel, why, path)
-            self.notice.emit(f"{head}: a damaged version of {rel} was set aside: {path}")
+            self._tell_user(p, _GONE, "a colleague's version has closed "
+                            f"{_n(len(done.gone), 'open question', 'open questions')} (see "
+                            "the Log)")
+        if done.went_back and new([["the hub went back", self._link]]):
+            self._tell_user(p, _BACK, "the hub is back at an older state. What it lacks goes "
+                            "up again from here")
         absent = new(done.absent)
         if absent:
-            self.notice.emit(f"{head}: this PC cannot store {', '.join(absent)} (the name is "
-                             "too long, or differs from another only in upper and lower "
-                             "case). Colleagues keep it.")
-        if done.went_back and new([["the hub went back", self._link]]):
-            self.notice.emit(f"{head}: the hub is back at an older state. What it lacks goes "
-                             "up again from here.")
+            log.warning("%s: this PC cannot store %s", head, ", ".join(absent))
+            self._tell_user(p, _ABSENT, f"this PC cannot store {', '.join(absent)} (the name "
+                            "is too long, or differs from another only in upper and lower "
+                            "case). Colleagues keep it")
+        for rel, path, why in done.aside:
+            log.warning("%s: %s: %s; kept at %s", head, rel, why, path)
+            self._tell_user(p, _ASIDE, f"a damaged version of {rel} was set aside: {path}")
+
+    def _tell_user(self, p: _Project, what: str, line: str) -> None:
+        """``line`` for the status bar, which has room for one: what comes within a moment is
+        said together, and of several projects ``what``, with their names."""
+        if not self._news:
+            self._news_since = time.monotonic()
+        self._news.setdefault(what, {}).setdefault(p, []).append(line)
+        if not self._news_timer.isActive():
+            self._news_timer.start(self.TOGETHER_MS)
+
+    def _say_news(self) -> None:
+        more = self._running is not None or self._backups or self._backing_up is not None \
+            or any(map(self._may_run, self._line))
+        if more and time.monotonic() - self._news_since < self.QUIET_S:
+            self._news_timer.start(self.TOGETHER_MS)
+            return
+        news, self._news = self._news, {}
+        lines = []
+        for what in filter(news.get, _KINDS):
+            names = [self._name(p) for p in news[what]]
+            lines.append(f"{len(names)} projects: {what}: {_some(names)}" if len(names) > 1 else
+                         f"Project “{names[0]}”: {'; '.join(*news[what].values())}")
+        (self.notice if news.keys() & {_BACK, _ABSENT, _ASIDE} else self.status).emit(
+            ". ".join(lines))
 
     def _hold_up(self, p: _Project, why: str) -> None:
         if not why:
@@ -621,17 +655,45 @@ class RecordIntake(QObject):
         self._say_problems()
 
     def _say_problems(self) -> None:
-        """Once per reason, when it has lasted for more than a moment."""
+        """What holds projects up, once per reason, when it has lasted for more than a moment.
+        And that backups are made, when that takes longer."""
+        new: dict = {}
         for p in list(self._projects.values()):
             if not p.why:
                 continue
             name, why = self.problem(p.pid)
             if why and ("why", why) not in p.said:
                 p.said.add(("why", why))
-                self.status.emit(f"Project “{name}”: {WAITING}: {why}")
+                new.setdefault(why, []).append(name)
                 self.changed.emit(p.pid)
             elif not why and not self._why_timer.isActive():
                 self._why_timer.start(int(self.QUIET_S * 1000))
+        n = len(self._backups) + (self._backing_up is not None)
+        if n and self._backups_since is not None:
+            if time.monotonic() - self._backups_since >= self.QUIET_S:
+                self._backups_since = None
+                self.status.emit(f"Backing up {_n(n, 'project', 'projects')} before changes "
+                                 "from the hub are merged")
+            elif not self._why_timer.isActive():
+                self._why_timer.start(int(self.QUIET_S * 1000))
+        for why, names in new.items():
+            self.status.emit(f"Project “{names[0]}”: {WAITING}: {why}" if len(names) == 1 else
+                             f"{len(names)} projects: {WAITING}: {why}: {_some(names)}")
+
+
+#: what is said of several projects at once; the last three must not be missed
+_ASKED = "changes meet a colleague's and need a decision (see the Log)"
+_UNDONE = "a colleague's version has put back changes made here (see the Log)"
+_GONE = "a colleague's version has closed open questions (see the Log)"
+_BACK = "the hub is back at an older state. What it lacks goes up again from here"
+_ABSENT = "this PC cannot store some layouts, colleagues keep them (see the Log)"
+_ASIDE = "damaged files were set aside (see the Log)"
+_KINDS = (_ASKED, _UNDONE, _GONE, _BACK, _ABSENT, _ASIDE)
+
+
+def _some(names: list, most: int = 5) -> str:
+    more = len(names) - most
+    return ", ".join(names[:most]) + (f" and {more} more" if more > 0 else "")
 
 
 def _n(n: int, one: str, many: str) -> str:

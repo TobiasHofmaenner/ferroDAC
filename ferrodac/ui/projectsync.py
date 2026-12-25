@@ -461,8 +461,9 @@ class ProjectSyncService(QObject):
         name, why = self.records.problem(pid) if self.records is not None else ("", "")
         return (f"Project “{name}”: {WAITING}: {_short(why)}",
                 f"{why}\n\nWhat colleagues changed in this project is not merged into it "
-                "here yet. Nothing is lost, and what you change still reaches them. "
-                "ferroDAC tries again on its own.") if why else ("", "")
+                "here yet. Nothing is lost, but what you change in it waits too: it reaches "
+                "them as soon as this works. ferroDAC tries again on its own."
+                ) if why else ("", "")
 
     # -- triggers --------------------------------------------------------------
     def set_connected(self, on: bool) -> None:

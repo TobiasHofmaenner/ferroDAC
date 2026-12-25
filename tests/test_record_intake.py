@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import subprocess
 import threading
 import time
@@ -289,6 +290,28 @@ def test_nothing_waits_for_a_folder_that_is_taken(qapp, pc, hub):
     assert pump(qapp, lambda: titles(read(it, MAIN))[0] == "late")
 
 
+def test_what_a_turn_did_not_get_to_is_not_forgotten(qapp, pc, hub):
+    """The deletion of the project comes while git has the folder. Only the bench that is told
+    can take it out of its list; the hub says it once."""
+    it = connected(qapp, hub, pc())
+    held, done = threading.Event(), threading.Event()
+
+    def merge():
+        with project_lock(it.folder).hold("a merge", slow=True):
+            held.set()
+            done.wait(20.0)
+    t = threading.Thread(target=merge)
+    t.start()
+    assert held.wait(5.0)
+    try:
+        hub.delete(PID)
+        assert not pump(qapp, lambda: it.mgr.hub_copy(PID) is None, timeout=1.0)
+    finally:
+        done.set()
+        t.join()
+    assert pump(qapp, lambda: it.mgr.hub_copy(PID) is None)
+
+
 def test_disconnected_while_a_merge_runs(qapp, pc, hub, monkeypatch):
     """What it brings back is not sent to the hub that is gone, nor to the next one before that
     has said what it has, and the project is not called listed. Records still on their way when
@@ -379,6 +402,16 @@ def test_deleted_by_a_colleague_while_a_merge_runs(qapp, pc, hub, monkeypatch, u
     else:
         assert not it.r._projects
         assert len(hub.came) == n
+
+
+def test_deleted_with_work_in_it_that_nobody_has_noted(qapp, pc, hub):
+    """Its note was lost, or another program did it: the files say it."""
+    it = connected(qapp, hub, pc())
+    it.mgr.hub_copy(PID).add_window("nobody was told", 1.0, 2.0)
+    hub.delete(PID)
+    assert pump(qapp, lambda: any("was deleted on the hub" in m for m in it.said))
+    assert "nobody was told" in bookmarks(it.mgr.hub_copy(PID).to_record())
+    assert os.path.exists(note(it, "offline"))
 
 
 def test_listed_again_after_it_was_deleted(qapp, pc, hub):
@@ -494,6 +527,37 @@ def test_the_first_edit_after_the_update_deletes_a_layout(qapp, pc, hub, monkeyp
     connected(qapp, hub, it)
     assert pump(qapp, lambda: "Second" not in hub.record(PID)["layouts"])
     assert it.settled() and not os.path.exists(it.mgr.active.layout_path("Second"))
+
+
+def test_an_edit_while_the_project_is_looked_at(qapp, pc, hub, monkeypatch):
+    """The look may have read the files before it: they are looked at again."""
+    gate = Gate(monkeypatch, ProjectRecords, "work")
+    looks = []
+    real = RecordStore.usable
+    monkeypatch.setattr(RecordStore, "usable", lambda s: (looks.append(1), real(s))[1])
+    it = pc()
+    assert pump(qapp, gate.there.is_set)
+    bookmark(it, "early")
+    gate.open.set()
+    assert it.settled() and len(looks) == 2 and it.r.merges(PID)
+    connected(qapp, hub, it)
+    assert pump(qapp, lambda: "early" in bookmarks(hub.record(PID)))
+
+
+def test_layouts_that_went_while_the_app_was_closed_are_back(qapp, pc, hub):
+    """Not deleted by anybody here: tidied up, or a virus scanner. No colleague loses them,
+    and the history has them before a git sync could say that they are deleted."""
+    it = connected(qapp, hub, pc())
+    it.w.close()
+    shutil.rmtree(os.path.join(it.folder, "layouts"))
+    it = connected(qapp, hub, pc())
+    assert pump(qapp, lambda: os.path.exists(os.path.join(it.folder, "layouts/Second.json")))
+    assert it.settled() and not hub.came
+    assert titles(read(it, MAIN)) == titles(json.loads(hub.record(PID)["layouts"]["Main"]))
+    status = lambda: subprocess.run(                    # noqa: E731
+        ["git", "-C", it.folder, "status", "--porcelain", "layouts"], capture_output=True,
+        text=True).stdout
+    assert pump(qapp, lambda: not status())
 
 
 @pytest.mark.parametrize("taken", [False, True])
@@ -728,14 +792,13 @@ def test_one_backup_at_a_time_and_the_open_project_first(qapp, pc, hub, monkeypa
 
 
 def test_no_backup_no_merge_and_the_user_is_told(qapp, pc, hub, monkeypatch):
-    """The disk for the backups is full. Nothing of either side is touched, own edits still go
-    up elsewhere, the chip speaks also of a project that is not open, and one line per reason
-    is enough. It goes on by itself."""
+    """The disk for the backups is full. Nothing of either side is touched, the chip speaks
+    also of a project that is not open, and one line per reason is enough. What is edited now
+    cannot go up either, and the chip does not promise it. It goes on by itself."""
     monkeypatch.setattr(RecordIntake, "QUIET_S", 0.2)
     it = pc(backed_up=False)
     assert it.settled()
     both_changed(qapp, hub, it, [PID])
-    here = it.mgr.hub_copy(PID).to_record()
     full = [True]
     real = ProjectRepo.back_up
     monkeypatch.setattr(ProjectRepo, "back_up", lambda repo, *a, **k: (
@@ -745,7 +808,10 @@ def test_no_backup_no_merge_and_the_user_is_told(qapp, pc, hub, monkeypatch):
     assert pump(qapp, lambda: text in it.said)
     assert it.mgr.active.id != PID
     assert it.w._sync_chip.text() == f"⚠ {text}" and it.w._sync_chip.isVisibleTo(it.w)
-    assert "Nothing is lost" in it.w._sync_chip.toolTip()
+    assert "Nothing is lost, but what you change in it waits too" in it.w._sync_chip.toolTip()
+    bookmark(it, "and later")
+    assert it.settled() and not hub.came
+    here = it.mgr.hub_copy(PID).to_record()
     p = it.r._projects[PID]
     for _ in range(3):
         n = p.again
@@ -759,9 +825,29 @@ def test_no_backup_no_merge_and_the_user_is_told(qapp, pc, hub, monkeypatch):
     full.clear()
     p.again = p.records.no_backup = 0.0
     it.r._due()
-    assert pump(qapp, lambda: "mine" in bookmarks(hub.record(PID)))
+    assert pump(qapp, lambda: bookmarks(hub.record(PID))[3:] == ["mine", "and later"])
     assert titles(read(it, MAIN))[0] == "by a colleague"
     assert it.settled() and not it.w._sync_chip.text()
+
+
+def test_waiting_for_the_backup_of_others_is_no_problem(qapp, pc, hub, monkeypatch):
+    """The first connect after the update, and each project needs one: they are made one after
+    the other. One line says so, and no chip steps through the names of all."""
+    monkeypatch.setattr(RecordIntake, "QUIET_S", 0.2)
+    pids = [PID, OTHER, "p2", "p3"]
+    for pid in pids[1:]:
+        hub.new({**first_record(), "id": pid, "name": pid, "git_remote": ""})
+    it = pc(pids=pids, backed_up=False)
+    assert it.settled()
+    both_changed(qapp, hub, it, pids)
+    real, chips = ProjectRepo.back_up, []
+    monkeypatch.setattr(ProjectRepo, "back_up", lambda *a, **k: (time.sleep(0.4), real(*a, **k))[1])
+    it.w._project_sync.changed.connect(lambda _pid: chips.append(it.w._sync_chip.text()))
+    hub.connect(it.w)
+    assert pump(qapp, lambda: all("mine" in bookmarks(hub.record(p)) for p in pids))
+    said = [m for m in it.said if "acking up" in m or WAITING in m]
+    assert len(said) == 1 and said[0].endswith("projects before changes from the hub are merged")
+    assert not any(chips)
 
 
 def test_no_git_sync_while_a_merge_is_half_in_the_folder(qapp, pc, hub, monkeypatch):
@@ -780,6 +866,7 @@ def test_no_git_sync_while_a_merge_is_half_in_the_folder(qapp, pc, hub, monkeypa
     hub.colleague(PID, retitle(0, "by a colleague"))
     assert pump(qapp, lambda: it.r.busy(PID))
     assert "half in the folder" in sync.eligible(PID).reason and not sync.touch(PID)
+    assert it.r._projects[PID].why == "Main.json is open"       # (and no error numbers)
     held.clear()
     assert pump(qapp, lambda: titles(read(it, MAIN))[0] == "by a colleague")
     assert pump(qapp, lambda: bool(sync.eligible(PID)))
@@ -793,12 +880,34 @@ def test_a_question_is_said_once(qapp, pc, hub):
     it.w.hub.disconnect()
     retitle_here(it, 0, "mine")
     hub.colleague(PID, retitle(0, "by a colleague"))
-    text = "Project “n0”: 1 change meets a colleague's and needs a decision"
+    text = "Project “n0”: 1 change meets a colleague's and needs a decision (see the Log)"
     connected(qapp, hub, it)
     assert pump(qapp, lambda: text in it.said)
     hub.colleague(PID, retitle(1, "something else"))
     assert pump(qapp, lambda: titles(read(it, MAIN))[1] == "something else")
     assert it.settled() and it.said.count(text) == 1
+
+
+def test_what_there_is_to_say_of_many_projects_is_one_line(qapp, pc, hub):
+    """After a weekend without a link. The status bar has room for one: of five lines within a
+    tenth of a second only the last could be read."""
+    pids = [PID, *(f"p{i}" for i in range(1, 7))]
+    for pid in pids[1:]:
+        hub.new({**first_record(), "id": pid, "name": f"n{pid[1]}", "git_remote": ""})
+    it = pc(pids=pids)
+    assert it.settled()
+    for pid in pids:
+        retitle_here(it, 0, "mine", pid)
+        hub.colleague(pid, retitle(0, "by a colleague"))
+    with open(os.path.join(it.folder, "layouts/Second.json"), "w") as fh:
+        fh.write("{ half")
+    connected(qapp, hub, it)
+    assert pump(qapp, lambda: any("decision" in m for m in it.said))
+    pump(qapp, lambda: False, timeout=0.5)
+    (line,) = [m for m in it.said if "decision" in m or "set aside" in m]
+    assert line.startswith("7 projects: changes meet a colleague's and need a decision (see the "
+                           "Log): ")
+    assert " and 2 more. Project “n0”: a damaged version of layouts/Second.json" in line
 
 
 def test_a_damaged_file_is_set_aside_and_the_path_said(qapp, pc, hub):

@@ -195,6 +195,12 @@ class MemStore:
     def read(self):
         return dict(self.files)
 
+    def layouts(self):
+        return set(filter(R.is_layout, self.files))
+
+    def can_have(self, _rel):
+        return True
+
     def put(self, changes):
         if self.before_put:
             fn, self.before_put = self.before_put, None
@@ -393,8 +399,9 @@ class Bench15:
         """A git sync put ``files`` there."""
         self._look(files)
         self.gone += R.unanswered(self.store.files, files)
+        was = self.store.files
         self.put(files)
-        self._post("synced")
+        self._post("synced", [r for r in was.keys() | files.keys() if was.get(r) != files.get(r)])
 
     def api(self, kind, *a):
         """An edit of something that is not in a layout: read, change, write the file."""

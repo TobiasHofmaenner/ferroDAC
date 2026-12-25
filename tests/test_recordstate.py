@@ -415,6 +415,33 @@ def test_all_notes_are_beside_the_folder_and_old_versions_read_theirs(tmp_path):
 
 # --- the files -------------------------------------------------------------------------------------
 
+def test_two_at_a_time_do_not_get_each_other_s_content(pc):
+    """The lane puts a record into the folder, and a git worker something else."""
+    import threading
+    wrong = []
+
+    def work(rel, tag):
+        store = S.RecordStore(pc.folder)
+        now = store.read()[rel]
+        for i in range(60):
+            new = f"{tag}{i}".encode()
+            got = store.put({rel: (now, new)})
+            now = store.read()[rel]
+            if got != S.Put() or now != new:
+                wrong.append((rel, new, now, got))
+    threads = [threading.Thread(target=work, args=a) for a in ((MAIN, "main"), (SECOND, "2nd"))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not wrong, wrong[:3]
+    # and what an app left there that was killed goes with the next one
+    left = os.path.join(pc.folder, ".git", "ferrodac", "taking-1-x")
+    os.makedirs(left)
+    pc.store.put({MAIN: (pc.files()[MAIN], b"new")})
+    assert os.listdir(os.path.dirname(left)) == []
+
+
 def test_only_what_the_merge_has_seen_is_replaced(pc):
     files = pc.files()
     pc.write({SECOND: b"edited since"})
@@ -547,7 +574,8 @@ def test_an_open_file_waits_alone(pc, tmp_path):
         pc.records.link(True)
         pc.records.heard(pc.hub)
         done = pc.records.work()
-        assert "project.json" in done.why and done.again == T0 + 1 and pc.records.busy
+        assert done.why == "project.json is open in another program, or write-protected"
+        assert done.again == T0 + 1 and pc.records.busy
         assert "bNew" in titles(pc.files())
         pc.layout(lambda ps: ps.pop())
         pc.records.edited()
@@ -588,6 +616,60 @@ def test_a_folder_that_was_wiped_is_not_a_deletion(pc):
     assert not pc.store.usable() and not pc.store.note("sent")
 
 
+@pytest.mark.parametrize("then", ["", "edit", "edit, start", "colleague"])
+@pytest.mark.parametrize("gone", [(MAIN, SECOND), (SECOND,)])
+def test_layouts_that_something_else_took_away_are_no_deletion(pc, gone, then):
+    """While the app was closed a virus scanner took one, or somebody has tidied up. Nobody
+    here deleted them, so everybody else keeps them, and here they are written again."""
+    pc.start()
+    pc.connect()
+    before = pc.files()
+    pc.write(dict.fromkeys(gone))
+    if len(gone) == 2:
+        os.rmdir(os.path.join(pc.folder, "layouts"))
+    pc.start()
+    if then.startswith("edit"):             # of something else, before there is a link
+        meta = json.loads(pc.files()["project.json"])
+        pc.write({"project.json": json.dumps({**meta, "name": "mine"}).encode()})
+        pc.records.edited()
+        pc.records.work()
+    if "start" in then:
+        pc.start()
+    if then == "colleague":
+        pc.hub = by_colleague(pc.hub, lambda ps: ps[0].update(title="theirs"))
+    v = pc.hub["version"]
+    pc.connect()
+    assert sorted(pc.hub["layouts"]) == ["Main", "Second"] and not open_marks(pc.files())
+    assert pc.hub["version"] == v + then.startswith("edit")
+    assert set(pc.files()) == set(before) and pc.files()[SECOND] == before[SECOND]
+    assert titles(pc.files()) == titles(pc.hub)
+    if not then:
+        assert set(pc.done[-1].changed + pc.done[-2].changed) == set(gone) and not pc.records.absent
+
+
+@pytest.mark.parametrize("how", ["taken away", "by a git sync", "by some pull", "by the user"])
+def test_a_layout_that_goes_while_the_app_runs(pc, how):
+    """By whoever deleted it, that goes up. If it was nobody, it does not: with a new link the
+    files are compared again, whatever is noted."""
+    pc.start()
+    pc.connect()
+    pc.write({SECOND: None})
+    if how == "by the user":
+        pc.records.edited()
+    elif how != "taken away":
+        pc.records.synced([SECOND] if how == "by a git sync" else None)
+    pc.settle()
+    pc.records.link(False)
+    pc.connect()
+    pc.hub = by_colleague(pc.hub, name="another record")
+    pc.records.heard(pc.hub)
+    pc.settle()
+    assert ("Second" in pc.hub["layouts"]) == (how == "taken away")
+    pc.start()
+    pc.connect()                            # and at the next start it is back
+    assert (SECOND in pc.files()) == ("Second" in pc.hub["layouts"]) == (how == "taken away")
+
+
 def test_nothing_is_replaced_in_a_project_that_was_removed(pc):
     pc.hub = by_colleague(pc.hub, name="x")
     pc.start()
@@ -619,7 +701,8 @@ def test_it_waits_for_the_lock_and_comes_again(pc):
     has.wait(10)
     try:
         done = pc.records.work()
-        assert "a git merge" in done.why and done.again == T0 + 1
+        assert done.why == "another job is at work in the project (a git merge)"
+        assert done.again == T0 + 1
         with pytest.raises(LockTimeout):
             S.ProjectRecords(pc.store, Side(), lambda: 0.0, random.Random(1), lambda: 0.0)
     finally:
@@ -669,12 +752,48 @@ def test_a_publish_of_the_old_version_is_known(pc):
     assert pc.hub["version"] == 7 and pc.store.note("applied")["app"] == R.VERSION
 
 
-def test_a_layout_the_old_version_could_not_write_is_not_deleted(pc):
+@pytest.mark.parametrize("again", [False, True])
+def test_a_layout_the_old_version_could_not_write_is_not_deleted(pc, again):
     pc.write({SECOND: None})
     pc.start()
     pc.records.edited()
+    if again:                               # and the app is closed before there is a link
+        pc.start()
     pc.connect()
-    assert "Second" in pc.hub["layouts"]
+    assert "Second" in pc.hub["layouts"] and SECOND in pc.files()
+
+
+def test_nor_when_there_was_an_edit_as_well(tmp_path):
+    """An edit that 1.4.6 could not send could be the deletion of a layout, but not of one that
+    this PC cannot have: on Windows "Main" and "main" are one file."""
+    rec = first_record()
+    rec["layouts"]["main"] = rec["layouts"]["Second"]
+    pc = Pc(tmp_path, rec)
+    pc.write({SECOND: None, "layouts/main.json": None})
+    pc.store.write("offline", {"base": 5, "at": 0})
+    with Disk(tmp_path, fold=True):
+        pc.start()
+        pc.start()
+        pc.connect()
+        assert sorted(pc.hub["layouts"]) == ["Main", "main"]
+        assert titles(pc.hub, "layouts/main.json") == titles(wire(rec), "layouts/main.json")
+
+
+def test_the_note_of_a_publish_that_was_answered_long_ago(pc):
+    """A project made here had no history yet, so its records came in the way of 1.4.x, which
+    leaves the note of the first publish. It must not hide that the last one is unanswered:
+    else the chart that was new in it is there twice."""
+    pc.store.write("sent", {**pc.hub, "version": 1})
+    pc.layout(lambda ps: ps.append(panel("chart-9", "bNew", "new")))
+    doc = json.loads(pc.files()["project.json"])
+    pc.write({"project.json": json.dumps({**doc, "version": 6}).encode()})
+    pc.hub = wire(R.record_of(pc.files(), pc.hub, 6, "2026-12-25T09:00:00+00:00"))
+    pc.start()
+    pc.layout(lambda ps: ps[-1].update(title="renamed before the link was up"))
+    pc.records.edited()
+    pc.connect()
+    panels = json.loads(pc.hub["layouts"]["Main"])["layout"]["panels"]
+    assert [p["title"] for p in panels[4:]] == ["renamed before the link was up"]
 
 
 def test_a_layout_the_user_deleted_offline_is(pc):
@@ -701,8 +820,39 @@ def test_an_older_app_took_records_while_a_journal_was_open(pc):
     pc.store.write("applied", {"version": 7, "at": T0, "record": pc.hub})
     files = pc.files()
     pc.start()
+    pc.records.work()
+    assert pc.files() == files and pc.store.note("applied")["version"] == 7
     pc.connect()
     assert pc.files() == files and pc.hub["version"] == 7 and not pc.notes() & {"taking"}
+
+
+def test_an_edit_while_the_answer_is_on_its_way(pc):
+    """The answer is to the edit before it."""
+    pc.start()
+    pc.connect()
+    pc.layout(lambda ps: ps[0].update(title="first"))
+    pc.records.edited()
+    pc.hub = wire(pc.records.work().send)
+    pc.write({SECOND: None})
+    pc.records.edited()
+    pc.records.heard(pc.hub)
+    assert pc.store.note("offline")
+    pc.settle()
+    assert titles(pc.hub)["bMain1"] == "first" and list(pc.hub["layouts"]) == ["Main"]
+
+
+def test_a_refused_publish_and_an_edit_of_what_was_new_in_it(pc):
+    """A colleague was faster, with a new chart of the same id. Ours gets another id, and what
+    was edited in it since is about that one."""
+    pc.layout(lambda ps: ps.append(panel("chart-9", "bHere", "new here")))
+    pc.store.write("sent", R.record_of(pc.files(), pc.hub, 6, iso(T0)))
+    pc.store.write("applied", {"version": 5, "record": pc.hub, "app": R.VERSION})
+    own_edit(pc, lambda ps: ps[-1].update(title="renamed here"))
+    pc.hub = by_colleague(pc.hub, lambda ps: ps.append(panel("chart-9", "bThere", "new there")))
+    pc.start()
+    pc.connect()
+    assert not open_marks(pc.files()) and titles(pc.files()) == titles(pc.hub)
+    assert (titles(pc.hub)["bHere"], titles(pc.hub)["bThere"]) == ("renamed here", "new there")
 
 
 def test_a_hub_that_is_back_at_an_older_state(pc):
@@ -724,3 +874,28 @@ def test_a_hub_that_is_back_at_an_older_state(pc):
     assert titles(pc.hub) == {"bMain1": "ours", "bMain2": "since the backup", "bMain3": "tMain3",
                               "bMain4": "theirs, lost there"}
     assert titles(pc.files()) == titles(pc.hub) and not open_marks(pc.files())
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_a_hub_that_is_back_at_a_state_we_know(pc, ours):
+    """A chart is new in version 6 and edited in version 7, then the hub is back at 6: that is
+    the same chart, whoever made it."""
+    def change(do):
+        if ours:
+            pc.layout(do)
+            pc.records.edited()
+        else:
+            pc.hub = by_colleague(pc.hub, do)
+            pc.records.heard(pc.hub)
+        pc.settle()
+    pc.start()
+    pc.connect()
+    change(lambda ps: ps.append(panel("chart-9", "bNew", "new")))
+    six = pc.hub
+    change(lambda ps: ps[-1].update(title="its new title"))
+    assert (six["version"], pc.hub["version"]) == (6, 7)
+    pc.records.link(False)
+    pc.hub = six
+    pc.connect()
+    panels = json.loads(pc.hub["layouts"]["Main"])["layout"]["panels"]
+    assert [p["title"] for p in panels[4:]] == ["its new title"] and not open_marks(pc.files())

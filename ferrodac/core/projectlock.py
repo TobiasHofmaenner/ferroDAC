@@ -29,7 +29,12 @@ _GUARD = threading.Lock()
 
 
 class LockTimeout(Exception):
-    """The folder is held by somebody else, and the caller did not want to wait longer."""
+    """The folder is held by somebody else (``why``: for what), and the caller did not want to
+    wait longer."""
+
+    def __init__(self, path: str, why: str):
+        super().__init__(f"{path} is held by: {why}")
+        self.why = why
 
 
 def project_lock(path: str) -> "ProjectLock":
@@ -66,7 +71,7 @@ class ProjectLock:
         ``timeout`` in seconds, None waits as long as it takes; ``slow``: it may take longer
         than a few milliseconds, so the GUI must not wait for it."""
         if not self._take(-1 if timeout is None else timeout):
-            raise LockTimeout(f"{self.path} is held by: {self.why or 'the user interface'}")
+            raise LockTimeout(self.path, self.why or "the user interface")
         was = self.slow, self.why
         self.slow, self.why = slow or self.slow, why
         try:

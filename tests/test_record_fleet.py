@@ -29,6 +29,7 @@ def test_no_edit_is_lost(name, seeds):
     total = T.total(rows)
     assert not total["differ"] and not total["endless"] and not total["untold_new"], T.why(rows)
     assert not [r for r in rows if r["lost_new"] and (name, r["seed"]) not in KNOWN], T.why(rows)
+    assert not total["twice"], T.why(rows)      # (what the base of the next merge is for)
     assert total["edits"] > 200 and total["crashes"] and total["moved"], T.line(name, rows)
     # and it is quiet: hardly more records than edits, and a few after the last one
     assert total["sent"] < total["edits"] and total["most_after_end"] <= 4, T.line(name, rows)
@@ -51,7 +52,11 @@ def test_no_edit_is_lost_when_the_power_goes_in_every_third_job(tmp_path):
     rows = [r for name in ("busy", "outages")
             for r in three(name, range(2), crash=.3, disk=tmp_path)]
     total = T.total(rows)
-    assert not total["lost_new"] and not total["differ"] and not total["endless"], T.why(rows)
+    # A layout that was deleted in the moment before can come back: without a note of the edit
+    # nobody can tell that from one that something else has taken away.
+    lost = [op for r in rows for op in r["why"]["lost"]
+            if not (op[0][0] == "lay" and op[1].startswith("DEL"))]
+    assert not lost and not total["differ"] and not total["endless"], T.why(rows)
     assert total["crashes"] > 50
 
 
