@@ -1108,8 +1108,7 @@ edited meanwhile. Instead the sync takes in what was written:
   again after 5 s; three in a row are reported ("… is still being written here", the
   chip) and tried every 30 s. What such a sync, or one whose push failed, had merged
   before it stopped is announced to the app like any other (`SyncResult.pulled`, the
-  service's `synced`): the files are in the folder, no later sync names them again,
-  and a project.json the app does not read again is overwritten by its next edit.
+  service's `synced`): the files are in the folder, and no later sync names them again.
 - *No half-written file.* A record's layouts were truncated and rewritten in place;
   the sync could commit one empty or cut off (measured: 0.4 to 8 % of the commits
   made under constant rewriting), and a layout over 32 KB, which git maps, killed git and
@@ -1131,17 +1130,35 @@ edited meanwhile. Instead the sync takes in what was written:
   itself conflicted, the undo threw the write away. What was written since the merge
   is staged and remembered first and put back after the undo; git then refuses only
   for a still later write, and the same is done again once the folder is quiet.
-- *Open.* `git merge` itself is not safe against a write in the same moment. It looks
-  at the files once, at its start, and overwrites what is written from then until it
-  puts its own version there; and refusing a real merge, a newer git (seen with
-  2.53) resets the folder to the last commit and puts back only what it had stashed
-  before. The window is about 5 ms per merge that brings a change to the same file
-  (Linux; longer where starting a process is slow, as git starts one in between:
-  Windows is not measured), and it is as old as the automatic sync. `merge --abort`
-  has the same window over the files it resets. Committing first
-  and waiting for quiet keeps most writes out of it. Closing it means merging
-  outside the folder and then taking the result in with one checked step: the files
-  engine's work.
+- *git's own gap, and the lock (2026-12-25).* `git merge` is not safe against a write in
+  the same moment. It looks at the files once, at its start, and overwrites what is
+  written from then until it puts its own version there; and refusing a real merge, a
+  newer git (seen with 2.53) resets the folder to the last commit and puts back only
+  what it had stashed before. The gap is about 5 ms per merge that brings a change to the
+  same file (Linux; Windows is not measured). `merge --abort` has it over the files it
+  resets. Committing first and waiting for quiet keeps most writes out of it; the rest
+  needs the folder to itself. So each project folder has one lock inside the process
+  (`core/projectlock.py`; a second app on the same data is kept out by the data folder's
+  own lock). git holds it from the last look at the files to the commit of the merge
+  (`_merge_fetched`, `_merge_pulled`), never over the network, and lets it go while it
+  waits for a quiet folder. *History ▸ Pull* is a fetch and then a merge for that reason.
+  A worker that writes a record takes it (`hold`) and is before the merge or after it:
+  with real git and a record 0 to 20 ms after the start of the merge, 134 of 499 were
+  lost without the lock and 0 of 777 with it. The user never waits for git: what the GUI
+  writes (`brief`) goes in at once beside a merge, which is as safe as in 1.4.6 and no
+  safer. Hub records are still among that until a worker applies them (the next step
+  of the records engine). Commits take no lock.
+- *Setters change their own keys (2026-12-25).* A setter saved the `project.json` in memory
+  as a whole, and a copy older than the last sync put a colleague's name, bookmarks and
+  span back for every bench. Every setter now reads the file, changes its keys and
+  writes it, under the lock (`Project._change_meta`); version and git_remote stay this
+  machine's. The same for `sources.json` (`curate`), `source_names.json`,
+  `source_colors.json` and `procedures/instances.json`, where a save is what was changed
+  here since the file was read. An open question of a merge (`_conflicts`) and keys of a
+  later version stay in all of them, and a file that cannot be read at the moment is not
+  written over (`project.json` is, from memory, as before). A layout file is written through `put_layout`, and who keeps a part of it
+  holds the lock from the read to the write. The hub's folders are written as in 1.4.6
+  (`tests/test_hub_as_released.py` compares the two).
 
 **Channel colours (1.4.3, §8.5.13 Q-A5).** Up to 1.4.2 every bench coloured a
 channel in the order its process first met it (`ui/_common.color_for`, a round
@@ -1292,12 +1309,12 @@ yet — is undone once this bench publishes its next record (the layout is back
 everywhere, nothing is lost; deleting it again sticks). Losing a colleague's layout
 for everyone is the worse error.
 
-*project.json as pulled.* A copy's fields live in memory and every edit saves them
-whole, so a git pull of `project.json` is read into the copy (`reread_meta`, after
-the automatic sync and the History dialog's Pull; also when a re-sent record is
-skipped): the next edit no longer writes the values loaded before over a colleague's
-name or bookmarks and publishes them. The version and `git_remote` stay this
-machine's (the records own them).
+*project.json as pulled.* A copy's fields live in memory, so a git pull of
+`project.json` is read into the copy (`reread_meta`, after the automatic sync and the
+History dialog's Pull; also when a re-sent record is skipped): the next record from
+here no longer publishes the values loaded before over a colleague's name or bookmarks.
+(Since 2026-12-25 an edit reads the file itself and changes its own keys only, §8.2.)
+The version and `git_remote` stay this machine's (the records own them).
 
 **The working layout is bound to a shared layout (1.4.2, bug #20 cause 1).** A
 hub project's dashboard lived only in this machine's `working.json` (per machine,

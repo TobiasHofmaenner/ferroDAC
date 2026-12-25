@@ -1283,8 +1283,7 @@ class MainWindow(QMainWindow):
         active project, an open History dialog (it shows that project only), the
         documents' images (a plot that was a broken picture a moment ago appears)
         and the procedure instances when theirs changed. A pulled project.json is
-        read into the project first: the next edit here saves the whole of it, so
-        what was loaded before would put a colleague's name or bookmarks back."""
+        read into the project first: the rest shows, and publishes, what it says."""
         mgr = self._project_mgr
         if "project.json" in files:
             mgr.reread_meta(pid)

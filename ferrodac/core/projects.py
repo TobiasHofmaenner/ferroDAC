@@ -780,7 +780,8 @@ class Project:
         self.meta.setdefault("favorites", {})["windows"] = [
             {"name": w.get("name", ""), "t0": w.get("t0"), "t1": w.get("t1")}
             for w in (rec.get("windows") or [])]
-        self.set_sources([{"key": k} for k in (rec.get("sources") or [])], keep=self.is_hub)
+        self.set_sources([{"key": k} for k in (rec.get("sources") or [])],
+                         keep=self.is_hub)           # (a client's copy; the hub's own is not)
         # the campaign span: a record that carries one sets it (t1 absent/0 = open);
         # a record from before the field (an older hub re-echoing this project)
         # has no span_t0 and leaves the local span alone rather than wiping it
@@ -1268,8 +1269,7 @@ class ProjectManager:
     def reread_meta(self, pid: str) -> None:
         """A git pull changed ``pid``'s project.json: read it again into the copy the
         sync works on (``get``: a local working copy, else the ☁ copy), so the
-        next edit here saves — and publishes — what the pull brought
-        (``_reread_meta``)."""
+        next record from here publishes what the pull brought (``_reread_meta``)."""
         p = self.get(pid)
         if p is not None:
             self._reread_meta(p)

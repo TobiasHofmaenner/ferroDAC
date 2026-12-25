@@ -320,10 +320,11 @@ class ProcedureHost(QObject):
 
     def _save_entries(self) -> None:
         """Write what was changed HERE since the file was last read or written into the
-        file as it is now. A sync may have brought a colleague's procedures and settings
-        since, which are not loaded before the project is opened again; they stay, and so
-        do an open question of a merge (``_conflicts``) and what a later version wrote. A
-        file that cannot be read now is left as it is, and the next save tries again."""
+        file as it is now. A colleague's procedures and settings that git brought and we
+        have not read yet (History ▸ Pull: not before the project is opened again) stay,
+        and so do an open question of a merge (``_conflicts``) and what a later version
+        wrote. A file that cannot be read now is left as it is, and the next save tries
+        again."""
         if self._project is None:
             return
         path = self.instances_path()
