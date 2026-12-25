@@ -501,7 +501,7 @@ OPTS = dict(
     fe6=False,                              # an edit is a commit at once
     closed=None,                            # (open for, closed for): only an open one syncs
     stale=False, hot=False,                 # 1.4.x saves old screens; all work on one layout
-    disk=None,                              # a folder: 1.5 benches have the real store there
+    disk=None,                              # a folder: 1.5 benches have the real store in it
     fold=False,                             # and that one takes "main" for "Main"
     settle=7200.0)                          # how long it may take to end
 
@@ -531,6 +531,8 @@ class World:
         self.disk = None
         if self.o["disk"] is not None:
             from .disk import Disk
+            os.makedirs(self.o["disk"], exist_ok=True)
+            self.o["disk"] = tempfile.mkdtemp(prefix=f"{seed}-", dir=self.o["disk"])
             self.disk = Disk(self.o["disk"], self.o["fold"]).__enter__()
         for i, v in enumerate(fleet):
             name = f"{'N' if v == '1.5' else 'S' if v == '1.4.6' else 'Z'}{i}"

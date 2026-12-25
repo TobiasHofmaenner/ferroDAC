@@ -30,7 +30,7 @@ def fleet(tmp_path):
 
     def make(n=3, seed=3, **o):
         w = World(seed, ["1.5"] * n, **{
-            "gap": 1, "crash": 0, "midedit": 0, "disk": tmp_path / str(len(worlds)), **o})
+            "gap": 1, "crash": 0, "midedit": 0, "disk": tmp_path, **o})
         worlds.append(w)
         return w, *w.benches
     yield make

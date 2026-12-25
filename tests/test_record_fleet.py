@@ -41,16 +41,14 @@ def test_no_edit_is_lost(name, seeds):
 ])
 def test_the_store_in_memory_behaves_as_the_real_one(tmp_path, name, more):
     """The fleets above run on ``MemStore``. The same ones on the disk, event by event."""
-    for seed in (1, 2):
-        rows = [three(name, [seed], crash=0, **more, disk=disk)
-                for disk in (None, tmp_path / str(seed))]
-        assert rows[0] == rows[1]
+    memory, disk = (three(name, (1, 2), crash=0, **more, disk=d) for d in (None, tmp_path))
+    assert memory == disk
 
 
 def test_no_edit_is_lost_when_the_power_goes_in_every_third_job(tmp_path):
     """On the disk, where a part of what was not flushed may be there and the rest not."""
-    rows = three("busy", range(2), crash=.3, disk=tmp_path / "a") + \
-        three("outages", range(2), crash=.3, disk=tmp_path / "b")
+    rows = [r for name in ("busy", "outages")
+            for r in three(name, range(2), crash=.3, disk=tmp_path)]
     total = T.total(rows)
     assert not total["lost_new"] and not total["differ"] and not total["endless"], T.why(rows)
     assert total["crashes"] > 50

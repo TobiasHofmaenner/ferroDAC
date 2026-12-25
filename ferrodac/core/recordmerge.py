@@ -364,6 +364,8 @@ def next_base(base: Files, now: Files, got: Files) -> Files:
             if rel in base:
                 out[rel] = base[rel]
             continue
+        if b"_conflicts" not in now[rel] + got[rel]:
+            continue
         doc = _doc(now[rel])
         if doc is None:
             continue
@@ -405,8 +407,10 @@ def unanswered(before: Files, after: Files) -> list:
     apart, so the bench only says so and keeps the other values where they can be found."""
     out = []
     for rel, raw in before.items():
+        if raw == after.get(rel) or not _entries(raw):
+            continue
         was, now = _doc(raw), _doc(after.get(rel))
-        if raw == after.get(rel) or not _entries(raw) or was is None or now is None:
+        if was is None or now is None:
             continue
         still = [m["field"] for m in _entries(after[rel])]
         rest = {k: v for k, v in now.items() if k != "_conflicts"}

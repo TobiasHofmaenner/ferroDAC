@@ -26,10 +26,14 @@ from .sim import PowerCut
 class Disk:
     """``with Disk(root) as d:`` patches ``os`` and ``open``. ``steps`` is what was done;
     ``cut_at``: the power goes before that one (0 is the next), ``refuse_at``: a range of
-    steps that fail; ``before_step`` is called before each."""
+    steps that fail; ``before_step`` is called before each.
 
-    def __init__(self, root, fold=False):
-        self.root, self.fold = os.path.realpath(root) + os.sep, fold
+    ``ordered``: as on Windows, where a folder cannot be flushed, but no later rename or
+    deletion is there without the earlier ones, nor what a file holds that was flushed
+    after them (NTFS has one log for all of it)."""
+
+    def __init__(self, root, fold=False, ordered=os.name == "nt"):
+        self.root, self.fold, self.ordered = os.path.abspath(root) + os.sep, fold, ordered
         self.steps, self.cut_at, self.refuse_at, self.off = [], None, range(0), False
         self.before_step = lambda: None
         self.held: set = set()              # these cannot be replaced or deleted
@@ -80,7 +84,7 @@ class Disk:
     def _ours(self, path):
         """The path as a file system without upper and lower case finds it; "" for one that
         is none of our business."""
-        if isinstance(path, int) or not os.path.abspath(path).startswith(self.root):
+        if isinstance(path, (int, bytes)) or not os.path.abspath(path).startswith(self.root):
             return ""
         path = os.path.abspath(path)
         folder, name = os.path.split(path)
@@ -121,11 +125,10 @@ class Disk:
         if not path:
             return self._real[os, "fsync"](fd)
         self._step("flush", path)
-        if os.path.isdir(path):
-            for p in [p for p in self.pending if p[0] == path]:
-                self.safe.update(p[1])
-                self.pending.remove(p)
-        else:
+        for p in [p for p in self.pending if p[0] == path or self.ordered]:
+            self.safe.update(p[1])
+            self.pending.remove(p)
+        if not os.path.isdir(path):
             self.unsafe.pop(path, None)
             with self._real[builtins, "open"](path, "rb") as fh:
                 self.safe[path] = fh.read()
@@ -178,10 +181,9 @@ class Disk:
         return {path: raw for path, raw in after.items() if raw is not None}
 
     def outcomes(self):
-        """All that can be there when the PC starts again, {path: bytes} each. Windows keeps
-        the order, and a folder cannot be flushed there."""
+        """All that can be there when the PC starts again, {path: bytes} each."""
         n = len(self.pending)
-        for done in ([[i < k for i in range(n)] for k in range(n + 1)] if os.name == "nt"
+        for done in ([[i < k for i in range(n)] for k in range(n + 1)] if self.ordered
                      else itertools.product((False, True), repeat=n)):
             for torn in (False, True) if self.unsafe else (False,):
                 yield self._left(done, torn)
@@ -197,7 +199,7 @@ class Disk:
 
     def power_back_somehow(self, rng):
         k, n = rng.randrange(len(self.pending) + 1), len(self.pending)
-        self.power_back(self._left([i < k if os.name == "nt" else rng.random() < .5
+        self.power_back(self._left([i < k if self.ordered else rng.random() < .5
                                     for i in range(n)], rng.random() < .5))
 
 

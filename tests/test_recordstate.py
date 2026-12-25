@@ -185,13 +185,13 @@ def check_both_changed(pc):
     assert not pc.records.busy
 
 
-def cut_everywhere(root):
+def cut_everywhere(root, **like):
     """The power goes before every step on the disk, and again before every step of what
     follows, as often as one likes: every state the disk can be left in is started from once.
     The hub may have our publish by then, or not. Returns how many states there are."""
     pc = both_changed(root)
     result, states = None, 0
-    with Disk(root) as disk:
+    with Disk(root, **like) as disk:
         todo, seen = [(dict(disk.safe), pc.hub)], set()
 
         def left_like_this():
@@ -219,6 +219,11 @@ def cut_everywhere(root):
 
 def test_the_same_comes_out_wherever_the_power_goes(tmp_path):
     assert cut_everywhere(tmp_path) > 30
+
+
+def test_and_so_it_does_on_windows(tmp_path, monkeypatch):
+    monkeypatch.setattr(S, "_names_on_disk", lambda folder: None)
+    assert cut_everywhere(tmp_path, ordered=True) > 30
 
 
 @pytest.mark.parametrize("what", ["the files", "the folders", "the journal", "what is put aside"])
