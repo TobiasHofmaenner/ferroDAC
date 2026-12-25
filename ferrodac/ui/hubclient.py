@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import socket
+import time
 
 from qtpy.QtCore import QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import (QCheckBox, QDialog, QDialogButtonBox, QFormLayout,
@@ -41,7 +42,8 @@ class HubController(QObject):
     _catalog = Signal(str, object)        # event_type, pb.DeviceDescriptor
     _tag = Signal(object)                 # an incoming Marker from the hub
     _sample = Signal(object)              # an incoming Sample from the hub (§18.2)
-    _project = Signal(object)             # an incoming project record (dict) from the hub
+    _project = Signal(object, object)     # (link, record): an incoming project record (dict)
+    _project_link = Signal(object, bool)  # (link, up): the project channel's connection
     _doc_seed = Signal(str, bool, str)    # doc_id, should_seed, text — collab session start
     _doc_update = Signal(str, str)        # doc_id, update_b64 — an incoming Yjs update
     _doc_awareness = Signal(str, str)     # doc_id, state_b64 — an incoming awareness update
@@ -119,7 +121,10 @@ class HubController(QObject):
         self._aid = ""                   # this client's agent id (ferrodac@host)
         self._collab_actor = ""          # collab presence name (display name or aid)
         self._project_mgr = None         # set post-construction (after _setup_projects)
-        self._on_projects = None         # (pid="") -> refresh the Projects dock
+        self._on_projects = None         # (*pids) -> refresh the Projects dock
+        self._intake = None              # RecordIntake: merges the records (the app)
+        self._projects_from = None       # which connection records are taken from: one
+        #                                  that is over may still have some in the queue
         self._sync = None                # store-and-forward SyncRunner (agent role)
         self._videosync = None           # ambient-video segment sync (§9.3 phase 3)
         self._video_backfill = None      # hub-backed VideoSyncEngine for scrub pulls
@@ -144,7 +149,8 @@ class HubController(QObject):
         self._catalog.connect(self._on_catalog_gui, Qt.QueuedConnection)
         self._tag.connect(self._on_tag_gui, Qt.QueuedConnection)
         self._sample.connect(self._on_sample_gui, Qt.ConnectionType.QueuedConnection)
-        self._project.connect(self._on_project_gui, Qt.QueuedConnection)
+        self._project.connect(self._on_project_came, Qt.QueuedConnection)
+        self._project_link.connect(self._on_project_link, Qt.QueuedConnection)
         self._doc_seed.connect(self._on_doc_seed_gui, Qt.QueuedConnection)
         self._doc_update.connect(self._on_doc_update_gui, Qt.QueuedConnection)
         self._doc_awareness.connect(self._on_doc_awareness_gui, Qt.QueuedConnection)
@@ -168,16 +174,19 @@ class HubController(QObject):
         self._catalog_timer.setInterval(5000)
         self._catalog_timer.timeout.connect(self._refresh_catalog)
 
-    def set_projects(self, project_mgr, on_change, keep_offline=None) -> None:
+    def set_projects(self, project_mgr, on_change, keep_offline=None, intake=None) -> None:
         """Wire hub-project sync to the client ProjectManager (called by the app
-        after it builds the manager). `on_change(pid="")` refreshes the Projects
-        UI; `pid` names the project whose record arrived ("" on a disconnect).
-        `keep_offline(path, done)` commits a project folder to its history and then
-        calls `done(kept: bool)`: run before the hub's version replaces offline
-        edits (``_on_project_gui``)."""
+        after it builds the manager). `on_change(*pids)` refreshes the Projects
+        UI; `pids` names the projects whose record arrived (none on a disconnect).
+        `intake` (ui/recordintake.py) merges the records. Those it does not want
+        replace what is here, as in 1.4.6 (``take_in_as_before``), and for them there
+        is `keep_offline(path, done)`: it commits a project folder to its history and
+        then calls `done(kept: bool)`, before the hub's version replaces offline
+        edits."""
         self._project_mgr = project_mgr
         self._on_projects = on_change
         self._keep_offline = keep_offline
+        self._intake = intake
 
     def set_samples(self, store) -> None:
         """Wire hub sample sync to the app's SampleStore (core.samples). Samples
@@ -195,7 +204,7 @@ class HubController(QObject):
     def publish_project(self, record: dict) -> None:
         """Push a project record up (opt-in: an 'on hub' create / edit / share).
         With no link it is not sent (nor held): the edit stays in the folder, and
-        the record goes up when the hub lists the project again (_on_project_gui).
+        the record goes up when the hub lists the project again.
         A record of the Lab (``core.reserved``) is never published from this
         version: a newer ferroDAC owns it, and ours would replace its content."""
         pid = str((record or {}).get("id") or "")
@@ -394,10 +403,17 @@ class HubController(QObject):
         # publish on demand; we never auto-push local projects (DESIGN §8.1).
         if self._project_mgr is not None:
             from ..net.projects import HubProjectSync
+            link = self._projects_from = object()
+            say = self._state_cb("projects")
+
+            def on_state(connected, detail):
+                say(connected, detail)
+                self._project_link.emit(link, bool(connected))
             self._projsync = HubProjectSync(
                 addr, agent_id=aid,
-                on_project=lambda rec: self._project.emit(rec),
-                on_state=self._state_cb("projects"), on_refused=self._refused_cb)
+                on_project=lambda rec: self._project.emit(link, rec),
+                on_state=on_state, on_refused=self._refused_cb,
+                merges=self._intake.merges if self._intake is not None else None)
             self._projsync.start()
         # Docs ride their own channel too (role-independent, opt-in): the relay is
         # always available while connected; a DocView joins a room only when the
@@ -533,6 +549,9 @@ class HubController(QObject):
             stop_all(clients, timeout=2.0)
         self._agent = self._viewer = self._promptwatch = None
         self._tagsync = self._projsync = self._docsync = None
+        self._projects_from = None
+        if self._intake is not None:
+            self._intake.linked(False)
         self._project_sent.clear()               # its pending records went with it
         self._held.clear()                       # the next link delivers them again
         self._samplesync = None
@@ -540,7 +559,7 @@ class HubController(QObject):
         if self._project_mgr is not None:
             # hub projects STAY, as offline copies: each folder is a complete local
             # copy (DESIGN §20.1); edits are git commits, and the record goes up
-            # when the hub delivers the project again (_on_project_gui)
+            # when the hub delivers the project again
             self._project_mgr.set_hub_offline()
             if self._on_projects is not None:
                 self._on_projects()
@@ -678,9 +697,26 @@ class HubController(QObject):
                 f"The hub did not keep {len(msgs)} of your edits (newer or colliding "
                 f"versions from other benches) — see the Log for which.")
 
+    def _on_project_came(self, link, record) -> None:
+        if link is self._projects_from:          # (else: of a connection that is over)
+            self._on_project_gui(record)
+
+    def _on_project_link(self, link, up: bool) -> None:
+        if link is self._projects_from and self._intake is not None:
+            self._intake.linked(up)
+
     def _on_project_gui(self, record) -> None:
-        """An incoming project record from the hub (GUI thread). Materialise it into
-        the ProjectManager cache (LWW); the manager applies each version once — a
+        """An incoming project record from the hub (GUI thread): merged beside the user
+        interface (ui/recordintake.py) where that is possible, else as before."""
+        if self._project_mgr is None:
+            return
+        if self._intake is None or not self._intake.arrived(record):
+            self.take_in_as_before(record)
+
+    def take_in_as_before(self, record) -> None:
+        """The way of 1.4.6, for a project whose records cannot be merged here (no git on
+        this PC, a folder without a history yet) and for the Lab. Materialise the record
+        into the ProjectManager cache (LWW); the manager applies each version once — a
         re-sent record (every (re)connect) leaves the git edits made since alone.
 
         A record OLDER than our copy means edits the hub never got — made offline,
@@ -721,6 +757,18 @@ class HubController(QObject):
             return
         self._apply_project(record, None)
 
+    def holds(self, pid: str) -> bool:
+        """Whether a record of ``pid`` waits here for the commit of what it replaces."""
+        return pid in self._held
+
+    def await_projects_sent(self, timeout: float) -> None:
+        """At the end of the app: wait until the hub has answered what was published, for
+        no longer than ``timeout`` seconds."""
+        end = time.monotonic() + timeout
+        while (self._projsync is not None and self._projsync.unanswered()
+               and time.monotonic() < end):
+            time.sleep(0.01)
+
     def _release_held(self, pid: str, token, kept: bool) -> None:
         held = self._held.get(pid)
         if held is None or held[0] is not token:
@@ -729,7 +777,7 @@ class HubController(QObject):
         self._apply_project(held[1], kept)
 
     def _apply_project(self, record, kept) -> None:
-        """Apply one hub record (see ``_on_project_gui``). ``kept``: whether the
+        """Apply one hub record (see ``take_in_as_before``). ``kept``: whether the
         offline copy was committed first (None: no commit was attempted)."""
         mgr = self._project_mgr
         if mgr is None:

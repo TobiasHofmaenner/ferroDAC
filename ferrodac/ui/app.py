@@ -50,6 +50,7 @@ from ..core.markers import ORIGIN_DEVICE, RECORDING
 from ..core.projects import ProjectManager, json_bytes, layout_lock, put_layout
 from ..core.registry import load_builtin_drivers
 from ..core.reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
+from ..core.sharedstate import Side
 from ..core.tag import curated_device_ids
 from ..datafolder import default_data_folder
 from ._common import (app_settings, color_for, colors_to_fix, export_theme, fmt,
@@ -1278,18 +1279,27 @@ class MainWindow(QMainWindow):
         return views
 
     def _on_project_synced(self, pid: str, files: list) -> None:
-        """A sync brought other machines' commits into project ``pid``: refresh what
-        shows its files — the navigator (layouts, reports, procedures) and, for the
-        active project, an open History dialog (it shows that project only), the
-        documents' images (a plot that was a broken picture a moment ago appears)
-        and the procedure instances when theirs changed. A pulled project.json is
-        read into the project first: the rest shows, and publishes, what it says."""
+        """A sync brought other machines' commits into project ``pid``: show them, and
+        let the hub have what its record does not say yet."""
+        self._hub_records.synced(pid, files)
+        self._on_project_files(pid, files)
+
+    def _on_project_files(self, pid: str, files: list) -> None:
+        """Colleagues' changes are in ``files`` of project ``pid``, by git or from the
+        hub's record: refresh what shows its files — the navigator (layouts, reports,
+        procedures) and, for the active project, its title, an open History dialog (it
+        shows that project only), the documents' images (a plot that was a broken
+        picture a moment ago appears) and the procedure instances when theirs changed.
+        A changed project.json is read into the project first: the rest shows, and
+        publishes, what it says."""
         mgr = self._project_mgr
         if "project.json" in files:
             mgr.reread_meta(pid)
         self._refresh_explorer()
         if mgr.active is None or mgr.active.id != pid:
             return
+        if "project.json" in files:                   # its name, its campaign
+            self._update_project_title()
         acts = getattr(self, "_arr_actions", None)
         if acts is not None:                          # a Share that arrived by git:
             acts.on_arrival(pid)                      # the chip (shown at the next open)
@@ -2193,16 +2203,15 @@ class MainWindow(QMainWindow):
         # a REGISTRY of tracked project folders (anywhere on disk); the active id
         # lives in it too. Migrates Phase-1 projects from the old scanned root.
         reg = os.path.join(self._app_dir(), "projects.json")
-        self._project_mgr = ProjectManager(
-            reg, hub_cache_dir=os.path.join(self._app_dir(), "hub_cache"))
+        hub_cache = os.path.join(self._app_dir(), "hub_cache")
+        from .recordintake import RecordIntake, finish_open_merges
+        finish_open_merges(hub_cache, self._this_side())    # before anything reads there
+        self._project_mgr = ProjectManager(reg, hub_cache_dir=hub_cache)
         self._project_mgr.ensure_default(
             default_dir=os.path.join(self._app_dir(), "projects", "Default"),
             legacy_root=os.path.join(self._app_dir(), "projects"))
         self._say_lab_not_restored()
-        # hub projects sync through this manager (opt-in; the hub is authoritative)
-        self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed,
-                              keep_offline=self._keep_offline_copy)
-        # …and their FILES travel by git: this keeps a hub project's folder in step
+        # a hub project's FILES travel by git: this keeps its folder in step
         # with its shared repo without anyone pressing Push or Pull (DESIGN §8.2).
         # The first sync of each clone by this version backs it up into
         # <data root>/pre-1.5.0/ first (DESIGN §8.2, the backup floor).
@@ -2220,10 +2229,25 @@ class MainWindow(QMainWindow):
         bar = self.statusBar()
         if bar is not None:
             bar.addPermanentWidget(self._sync_chip)
+        # …and its record comes from the hub, beside that (opt-in): merged into the
+        # folder by a worker, which publishes what the hub's lacks (DESIGN §8.2)
+        self._hub_records = RecordIntake(
+            self._tasks, self._git_ops, self._project_mgr, self.hub, me=self._this_side,
+            on_listed=self._on_hub_projects_changed, identity=self._git_identity,
+            backup_args=self._project_sync.backup_args, parent=self)
+        self._hub_records.files_changed.connect(self._on_project_files)
+        self._hub_records.status.connect(lambda m: self.statusBar().showMessage(m, 10000))
+        self._hub_records.notice.connect(self._on_hub_notice)
+        self._hub_records.changed.connect(self._project_sync.changed)
+        self._project_sync.records = self._hub_records
+        self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed,
+                              keep_offline=self._keep_offline_copy,
+                              intake=self._hub_records)
         self._project_sync.changed.connect(self._on_project_sync_changed)
         self._project_sync.changed.connect(self._schedule_colour_pins)
         self._project_sync.changed.connect(self._on_sync_state)   # waiting layout writes
         self._probe_git()
+        self._hub_records.start()
         self._migrate_legacy_session()
         # new tags file under the active project; tags themselves stay GLOBAL
         self.dashboard.markers.default_projects = [self._project_mgr.active.id]
@@ -2279,6 +2303,7 @@ class MainWindow(QMainWindow):
                 log.warning("project history and the hub file sync are off: %s%s",
                             probe.error, f" ({probe.path})" if probe.path else "")
             sync.set_git(probe)
+            self._hub_records.set_git(probe.ok)
 
         self._tasks.run(lambda _ctx: probe_git(), title="Checking for git",
                         why="Project history and the hub file sync need git",
@@ -3419,6 +3444,7 @@ class MainWindow(QMainWindow):
             if not rec:
                 return
             # now a ☁ project (same id); optimistic: the hub's answer is applied
+            self._hub_records.removed(pid)                # (shared before: a new start)
             self._project_mgr.apply_hub_record(rec, optimistic=True)
             self._project_mgr.untrack(pid)                # drop the local entry
             self._move_binding_to_hub_copy(pid, path, stem)
@@ -3574,16 +3600,13 @@ class MainWindow(QMainWindow):
 
     def _republish_if_hub(self, p) -> None:
         """A local edit to project ``p`` (active or not): when it is a hub project,
-        bump its version and push THAT record up. Without it an edit to a
-        non-active hub project stays in its hub_cache folder, never reaches the
-        hub's record, and the hub's next version replaces it. Only to a hub that
-        LISTS the project (``bump_hub``): an offline copy — another hub's project, one
-        deleted there, or one not delivered yet — keeps the edit in its folder,
-        and its record goes up once the hub lists it (HubController)."""
+        push ITS record up. Without it an edit to a non-active hub project stays in
+        its hub_cache folder until the next connect. Only to a hub that LISTS the
+        project: an offline copy — another hub's project, one deleted there, or one not
+        delivered yet — keeps the edit in its folder, and its record goes up once the
+        hub lists it (RecordIntake)."""
         if p is not None and getattr(p, "is_hub", False):
-            rec = self._project_mgr.bump_hub(p)
-            if rec:
-                self.hub.publish_project(rec)
+            self._hub_records.edited(p)
 
     def _keep_offline_copy(self, path: str, done) -> None:
         """The hub's newer version is about to replace a hub project's offline
@@ -3654,25 +3677,22 @@ class MainWindow(QMainWindow):
         if nav is not None:
             nav.refresh()
 
-    def _on_hub_projects_changed(self, pid: str = "") -> None:
+    def _on_hub_projects_changed(self, *pids: str) -> None:
         """Hub projects arrived / changed / went offline (sync or disconnect) —
-        refresh the Projects views. ``pid`` is the project whose record arrived
-        ("" for a disconnect). Runs on the GUI thread (queued from the sync)."""
+        refresh the Projects views. ``pids`` are the projects whose records are in now
+        (none for a disconnect). Runs on the GUI thread."""
         self._land_elsewhere()                            # the active one was deleted?
         self._push_pending_shares()                       # a provisioned repo just echoed back?
         self._restore_pending_hub_project()               # land on the last-active hub project
-        self._finish_open_on_delivery(pid)                # opened before its record came?
+        for pid in pids:
+            self._finish_open_on_delivery(pid)            # opened before its record came?
         self._refresh_explorer()
         self._refresh_doc_collab()                        # the hub listed (or left) its doc
         self._follow_curation()                           # its curation may have changed
         # the OPEN project's record (and repo URL) may have just arrived: sync it (a
         # nudge inside the cooldown is deferred, not dropped). Only the open one: the
-        # hub re-sends EVERY record at each (re)connect; a re-sent version is no
-        # longer applied (apply_hub_record), but a newer one rewrites the cache's
-        # project.json/layouts, so syncing projects nobody has open would push
-        # those rewrites over a collaborator's git-only edits from every bench
-        # (the record/git one-owner fix comes first). The others catch up when
-        # activated.
+        # hub re-sends EVERY record at each (re)connect, and what a newer one changes
+        # here every other bench has too. The others catch up when activated.
         mgr = self._project_mgr
         sync = getattr(self, "_project_sync", None)
         if sync is not None and mgr.active is not None:
@@ -3686,11 +3706,12 @@ class MainWindow(QMainWindow):
             just_live = live[1] and (was is None or was == (active, False))
             if just_live:
                 sync.touch(active, "connect")
-            elif pid in ("", active):
+            elif not pids or active in pids:
                 sync.touch(active, "records")
         acts = getattr(self, "_arr_actions", None)
         if acts is not None:                              # a Share that arrived (the
-            acts.on_arrival(pid)                          # chip), and the Share's retry
+            for pid in pids or ("",):                     # chip), and the Share's retry
+                acts.on_arrival(pid)
 
     def _land_elsewhere(self) -> None:
         """The active project left the workspace (deleted on the hub, or removed):
@@ -3882,6 +3903,7 @@ class MainWindow(QMainWindow):
                         + f"Its folder is kept ({proj.path}); it comes back when a "
                         "hub lists the project again."):
                     return
+                self._hub_records.removed(proj.id)
                 mgr.forget_hub(proj.id)
             else:
                 if not self._confirm(
@@ -7693,6 +7715,12 @@ class MainWindow(QMainWindow):
         email = (s.value("git/email", "", type=str) or "").strip()
         return (name, email) if name and email else None
 
+    def _this_side(self) -> Side:
+        """Who works here, on which bench, as the marks a merge leaves name them."""
+        ident = self._git_identity()
+        name = ident[0] if ident else app_settings().value("collab/name", "", type=str)
+        return Side(by=(name or "").strip(), bench=bench_label())
+
     def _set_git_identity(self) -> None:
         """Project ▸ Git identity… — who project-history commits are attributed to."""
         s = app_settings()
@@ -7782,7 +7810,8 @@ class MainWindow(QMainWindow):
                 return None
             return hub_credential_for(url, p.id, c)  # never the hub's token elsewhere
         def pulled():                               # a manual Pull: read what it changed
-            self._project_mgr.reread_meta(pid)      # (project.json) like the auto sync
+            self._hub_records.synced(pid)           # (project.json) like the auto sync
+            self._project_mgr.reread_meta(pid)
             self._refresh_explorer()
             if self._active_project_id() == pid:    # …and the channel names and colours
                 self._apply_source_names()          # a colleague's commits may carry
@@ -8231,6 +8260,8 @@ class MainWindow(QMainWindow):
             ("tag catalog", when_autosaving(lambda: self._save_global_tags())),
             ("sample catalog", when_autosaving(lambda: self._save_samples())),
             ("tag view", tag_view),
+            # the last edits still go up (bounded), or are noted as unsent
+            ("hub records", optional("_hub_records", "close")),
             ("hub", lambda: self.hub.disconnect()),
             ("plot render", plot_render),
             # unsubscribe the playback bus (+ cancel any in-flight re-stream)

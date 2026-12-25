@@ -216,6 +216,9 @@ class Project:
     """One project folder: `project.json` (meta) + layouts/ docs/ reports/."""
 
     is_hub = False                    # a LOCAL folder project (vs HubProject)
+    #: a worker merges the hub's records into this folder (ui/recordintake.py) and keeps
+    #: the version and the repository's address in project.json, so the file is right
+    merged = False
 
     def __init__(self, path: str):
         self.path = os.path.abspath(path)
@@ -297,7 +300,10 @@ class Project:
         machine's bookkeeping and stay as they are in memory: the version (set by the
         hub's records; a skipped record may have raised it in memory only) and git_remote
         (the hub's URL for this copy, never a pulled one). A file that cannot be read, or
-        that names another project, leaves what is loaded."""
+        that names another project, leaves what is loaded.
+
+        In a folder that records are merged into (``merged``) the file is right about the
+        version, and about an address that is not known here yet."""
         try:
             doc = read_json(self.file_path(_META))
         except OSError:
@@ -305,6 +311,8 @@ class Project:
         if not doc or doc.get("id") != self.meta.get("id"):
             return copy.deepcopy(self.meta)
         for key in ("version", "git_remote"):
+            if self.merged and (key == "version" or not self.meta.get(key)):
+                continue
             if key in self.meta:
                 doc[key] = self.meta[key]
             else:
@@ -1151,6 +1159,35 @@ class ProjectManager:
         working copy of the same id hides it (``get`` returns that one) — or None."""
         return self._hub_by_id.get(pid)
 
+    # -- a hub project whose records a worker merges (ui/recordintake.py) ----------
+    def hub_folder(self, pid: str) -> "str | None":
+        """Where the ☁ copy of ``pid`` is kept, whether there is one or not. None for an
+        id that is not safe, or a folder that is a link out of the cache."""
+        return contained(self._hub_cache, pid) if is_safe_id(pid) else None
+
+    def took_in(self, pid: str, git_remote: str = "", listed: bool = False):
+        """The worker is done with ``pid``'s folder for now: read project.json again.
+        ``git_remote``: the address the hub has for it, for a folder that has none (a
+        pulled project.json of a 1.4.0 comes without). ``listed``: the hub has sent the
+        project over the link that is up now, so it is not hidden any more, and listed if
+        it was not. Returns the ☁ copy, None when there is none."""
+        p = self._hub_by_id.get(pid)
+        if p is None:
+            folder = self.hub_folder(pid) if listed else None
+            p = HubProject(folder) if folder and is_project(folder) else None
+            if p is None or p.id != pid:
+                return None
+            self._hub_by_id[pid] = p
+        p.merged = True
+        known = p.meta.pop("git_remote", "")
+        p.meta = p._meta_now()
+        if not p.meta.get("git_remote"):
+            p.meta["git_remote"] = git_remote or known
+        if listed:
+            self._drop_note(pid, self.HIDDEN_NOTE)
+            self._hub_live.add(pid)
+        return p
+
     # -- client-local notes next to a hub project's cache folder ------------------
     def _note_path(self, pid: str, kind: str) -> str:
         return os.path.join(self._hub_cache, pid + kind)
@@ -1442,7 +1479,9 @@ class ProjectManager:
 
         ``optimistic``: the app's own record, rendered before the hub echoes it
         (create, share). It does not count as taken in from the hub: the hub's
-        next record of the project is applied whatever it holds.
+        next record of the project is applied whatever it holds. ``rec`` must be
+        exactly what is published then: it is noted as sent (core/recordstate.py), since
+        all that a colleague adds before the answer is made from it.
 
         A tombstone hides the copy for good (``HIDDEN_NOTE``; its folder stays) —
         unless it holds offline edits no hub received: then it stays listed,
@@ -1518,7 +1557,12 @@ class ProjectManager:
         self._hub_live.add(pid)
         self._drop_note(pid, self.OFFLINE_NOTE)      # this copy IS the hub's version now
         if optimistic:                               # ours, not the hub's: its next
-            self._write_note(pid, self.APPLIED_NOTE,  # record applies whatever it holds
+            from .recordstate import RecordStore     # record applies whatever it holds
+            try:                                     # (first: the note below is about it)
+                RecordStore(p.path).write("sent", rec)
+            except OSError:
+                report(logging.getLogger("ferrodac"), "hub project note save", key=pid)
+            self._write_note(pid, self.APPLIED_NOTE,
                              {"version": 0, "at": time.time(), "record": {}})
         else:
             self._note_applied(pid, rec)

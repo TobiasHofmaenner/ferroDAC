@@ -91,6 +91,7 @@ from ..core.proc import run_hidden
 from ..core.projectgit import SyncResult, keep_ours
 from ..core.projectlock import project_lock
 from ..core.reserved import is_reserved_project_id, lab_refusal
+from .recordintake import WAITING
 
 log = logging.getLogger("ferrodac.projectsync")
 
@@ -289,6 +290,12 @@ def _sentence(msg: str) -> str:
     return msg if msg.endswith(("…", "?", "!")) else msg.rstrip(".") + "."
 
 
+def _short(msg: str) -> str:
+    """The first line of a failure, for the chip."""
+    first = (msg.strip().splitlines() or [""])[0].removeprefix("Not synced: ")
+    return first if len(first) <= 70 else first[:69].rstrip(" ,;:") + "…"
+
+
 class ProjectSyncService(QObject):
     synced = Signal(str, list)      # (project id, paths origin's commits changed here)
     status = Signal(str)            # one line for the status bar: changes + failures only
@@ -329,6 +336,7 @@ class ProjectSyncService(QObject):
         self._ok_at: dict = {}                 # pid -> wall time of its last good sync
         self._ok_msg: dict = {}                # pid -> what that sync said
         self._git = None                       # GitProbe once probed (None: assume git runs)
+        self.records = None                    # RecordIntake: the hub's records (the app)
         self._period = QTimer(self)
         self._period.setInterval(self.PERIOD_MS)
         self._period.timeout.connect(self._tick)
@@ -358,6 +366,9 @@ class ProjectSyncService(QObject):
             return self._git.error or GIT_MISSING
         if not self._connected:
             return "not connected to the hub"
+        if self.records is not None and self.records.busy(pid):
+            return ("a change from the hub is only half in the folder (another program "
+                    "has one of the files open)")
         return ""
 
     @property
@@ -425,8 +436,9 @@ class ProjectSyncService(QObject):
 
     def attention(self, pid: str) -> tuple:
         """``(text, tooltip)`` for the status-bar chip while project file sync needs
-        the user's eye — git does not run (whatever project is open), or project
-        ``pid``'s automatic sync is failing (until one succeeds) — else
+        the user's eye — git does not run (whatever project is open), project ``pid``'s
+        records from the hub cannot be merged, or its automatic sync is failing (until
+        one succeeds), or the records of a project that is not open wait — else
         ``("", "")``."""
         if self.git_problem:
             path = getattr(self._git, "path", "")
@@ -434,14 +446,24 @@ class ProjectSyncService(QObject):
             return (f"Project file sync is off: {self.git_problem}",
                     f"{_GIT_HELP}{where}")
         msg = self._failed_msg.get(pid, "") if pid else ""
+        failing = ("", "")
         if msg and self.eligible(pid):
-            first = (msg.strip().splitlines() or [""])[0].removeprefix("Not synced: ")
-            short = first if len(first) <= 70 else first[:69].rstrip(" ,;:") + "…"
-            return (f"Project sync failing: {short}",
-                    f"{msg}\n\nThis project's files are not reaching the hub's repo "
-                    "(and the others' are not arriving). ferroDAC retries on its "
-                    "own; Project ▸ History… shows the details.")
+            failing = (f"Project sync failing: {_short(msg)}",
+                       f"{msg}\n\nThis project's files are not reaching the hub's repo "
+                       "(and the others' are not arriving). ferroDAC retries on its "
+                       "own; Project ▸ History… shows the details.")
+        for tell in (pid and self._held_up(pid), failing, self._held_up("")):
+            if tell and tell[0]:
+                return tell
         return ("", "")
+
+    def _held_up(self, pid: str) -> tuple:
+        """``attention`` for the records of ``pid``, or of any project without one."""
+        name, why = self.records.problem(pid) if self.records is not None else ("", "")
+        return (f"Project “{name}”: {WAITING}: {_short(why)}",
+                f"{why}\n\nWhat colleagues changed in this project is not merged into it "
+                "here yet. Nothing is lost, and what you change still reaches them. "
+                "ferroDAC tries again on its own.") if why else ("", "")
 
     # -- triggers --------------------------------------------------------------
     def set_connected(self, on: bool) -> None:
@@ -747,8 +769,9 @@ class ProjectSyncService(QObject):
 
 class ProjectSyncChip(QLabel):
     """A status-bar chip that keeps a project-sync problem on screen until it is
-    gone — git does not run here, or the active project's automatic sync is
-    failing (``ProjectSyncService.attention``). Hidden while there is none."""
+    gone — git does not run here, the active project's automatic sync is failing, or
+    the hub's records of a project wait (``ProjectSyncService.attention``). Hidden
+    while there is none."""
 
     def __init__(self, service: ProjectSyncService, active_id, parent=None):
         super().__init__(parent)
