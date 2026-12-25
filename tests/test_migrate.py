@@ -8,6 +8,8 @@ import os
 import shutil
 import subprocess
 import sys
+import time
+import types
 
 import pytest
 
@@ -412,7 +414,9 @@ def test_a_file_that_is_being_written_is_read_again(tmp_path, gitconfig, run,
     def written(seconds):
         waited.append(seconds)
         layout.write_text(whole)
-    monkeypatch.setattr(migrate.time, "sleep", written)
+    # (only its own: waiting for a git to end sleeps too, on a busy PC)
+    monkeypatch.setattr(migrate, "time", types.SimpleNamespace(**{**vars(time),
+                                                                  "sleep": written}))
     code, text = run(data)
     assert code == 0 and len(waited) == 1, text
     assert migrate._json(str(folder / "gone.json")) == (None, "")
