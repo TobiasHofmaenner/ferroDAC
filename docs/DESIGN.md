@@ -1146,8 +1146,8 @@ edited meanwhile. Instead the sync takes in what was written:
   with real git and a record 0 to 20 ms after the start of the merge, 134 of 499 were
   lost without the lock and 0 of 777 with it. The user never waits for git: what the GUI
   writes (`brief`) goes in at once beside a merge, which is as safe as in 1.4.6 and no
-  safer. Hub records are still among that until a worker applies them (the next step
-  of the records engine). Commits take no lock.
+  safer. Hub records are not among that any more, where a worker merges them (below).
+  Commits take no lock.
 - *Setters change their own keys (2026-12-25).* A setter saved the `project.json` in memory
   as a whole, and a copy older than the last sync put a colleague's name, bookmarks and
   span back for every bench. Every setter now reads the file, changes its keys and
@@ -1315,6 +1315,48 @@ History dialog's Pull; also when a re-sent record is skipped): the next record f
 here no longer publishes the values loaded before over a colleague's name or bookmarks.
 (Since 2026-12-25 an edit reads the file itself and changes its own keys only, §8.2.)
 The version and `git_remote` stay this machine's (the records own them).
+
+**Hub records are merged, by a worker (2026-12-25, 1.5.0).** Up to 1.4.6 the record of a
+newer version replaced the project here, on the GUI thread, and what was edited here in
+the meantime was gone, or in the history at best. Now a record is merged into the files
+with the engine of §8.6, and a bench publishes when its files say something that the
+hub's last record does not say, and only then. `core/recordstate.py` decides that, and is
+where the rules are; `ui/recordintake.py` is the Qt part around it.
+- *One lane.* What happens to a project (a record, an edit, a git sync, the link, a
+  backup) is an event in its inbox. One job at a time, on a worker, hands them over in
+  order, merges and brings back what is to be sent, committed and shown; the open project
+  goes first. Nobody else touches that state, so the GUI thread waits for nothing. A
+  result is thrown away when the project was removed meanwhile, and nothing is sent when
+  the link it was made for is gone.
+- *Which way.* A merge needs a history to put things back from: git on this PC, a clone
+  in the folder, and the note of the last record. Without one of them the way of 1.4.6
+  stays, as described above, patches included (`HubController.take_in_as_before`,
+  `bump_hub`). It writes the note, so a project changes over with the first record after
+  its first commit. The Lab is never merged. On the merged way `_taken_in`, the layouts
+  to keep, `offline_loss` and the commit before a replacement have no part any more.
+- *Changing over* is a turn of its own, the look: it finishes what a crash has
+  interrupted, and finds out what 1.4.x has left behind. An edit made before the look is
+  done still goes the old way, because a layout that is missing without a noted edit counts
+  as one that 1.4.x could not write, and is not deleted for everybody.
+- *The notes* beside the folder: `.applied` as before (and `app`, the version that wrote
+  it), `.offline` for an edit the hub has not got, `.sent` for the last publish until it
+  is answered. Create and share write `.sent` before the note, as all that a colleague adds
+  before the answer is made from it. While an edit is unsent, `project.json` is one version
+  ahead of the note: a 1.4.6 that is installed again publishes it then.
+- *The backup* (the floor above) is made before the first merge that meets edits of ours;
+  records that meet none are taken in before that. One at a time: all projects at once
+  would keep every worker busy, and an export waiting. If it fails nothing is merged, it is
+  tried again after five minutes, and the chip says why, also for a project that is not
+  open.
+- *What the user reads.* Nothing for a merge without a question. Once in the status bar:
+  how many changes meet a colleague's and need a decision, and how many changes made here a
+  record has put back (the Log lists both). A notice for a damaged file that was set aside,
+  with its path, for a layout this PC cannot store, and for a hub that is back at an older
+  state. That the hub had another record when ours came is no news any more: it is merged,
+  and goes up again.
+- *Closing* gives the last edits one second to go up. Else they are noted as unsent.
+- *No git sync* while a merge is half in the folder (on Windows another program can hold
+  one of the files open).
 
 **The working layout is bound to a shared layout (1.4.2, bug #20 cause 1).** A
 hub project's dashboard lived only in this machine's `working.json` (per machine,

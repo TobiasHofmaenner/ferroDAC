@@ -60,7 +60,7 @@ class _Project:
 
     def __init__(self, pid: str, store: RecordStore, inbox: list):
         self.pid, self.store, self.inbox = pid, store, inbox
-        self.records: "ProjectRecords | None" = None
+        self.records: "ProjectRecords | None" = None    # None: the next turn is a look
         self.looked = False             # the merge has taken over from the way of 1.4.x
         self.edited_before = False      # an edit went that way while a turn was looking
         self.again: "float | None" = None   # when it wants a turn if nothing happens
@@ -317,11 +317,6 @@ class RecordIntake(QObject):
                 return self._name(p), p.why
         return "", ""
 
-    def idle(self) -> bool:
-        """Nothing runs, waits for its turn, or is still to be told."""
-        return (self._running is None and self._backing_up is None and not self._tell
-                and not any(self._may_run(p) for p in self._line))
-
     def close(self, timeout: float = 1.0) -> None:
         """The app is closing. What was edited in the last moment still goes up if that takes
         no more than ``timeout`` seconds; else it is noted as unsent, and goes up after the
@@ -435,7 +430,7 @@ class RecordIntake(QObject):
             return False
         p = next((p for p in ready if p.pid == active), ready[0])
         self._line.remove(p)
-        look, p.edited_before = not p.looked, False
+        look, p.edited_before = p.records is None, False
         turn = _Turn(p, self._me(), self._link, [] if look else p.inbox, look)
         if not look:
             p.inbox = []
@@ -475,9 +470,11 @@ class RecordIntake(QObject):
         p.inbox[:0] = t.events
         p.again, p.busy, p.version = done.again, t.busy, t.version or p.version
         if t.broken:                            # made anew, from what is on the disk
-            p.looked, p.inbox = False, [*self._so_far(p.pid), *p.inbox]
+            p.inbox[:0] = self._so_far(p.pid)
         elif t.look and p.records is not None:
             p.looked = not p.edited_before
+            if p.edited_before:
+                p.records = None
             self._more(p)
         here = self._up and t.link == self._link
         if done.send is not None and here:
@@ -502,7 +499,8 @@ class RecordIntake(QObject):
 
     def _more(self, p: _Project) -> None:
         """Back into the line, when there is something left for ``p``."""
-        if p not in self._line and (not p.looked or any(e[0] != "link" for e in p.inbox)):
+        if p not in self._line and (
+                p.records is None or any(e[0] != "link" for e in p.inbox)):
             self._line.append(p)
 
     def _stays(self, p: _Project, rec: dict) -> bool:

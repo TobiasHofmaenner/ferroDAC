@@ -19,10 +19,7 @@ What it does, per hub project (shared on the hub, with a provisioned git remote)
   the active project's record (an edit on another machine, the repo URL
   arriving), and every ``PERIOD_MS`` while the link is up: a sync of the ACTIVE
   project. The others catch up when activated: the hub re-sends every record at
-  each (re)connect, and while a re-sent version is no longer applied
-  (``ProjectManager.apply_hub_record``), applying a newer one rewrites the
-  cache's project.json and layouts, so syncing projects nobody has open would
-  publish those rewrites over a collaborator's git-only edits from every bench.
+  each (re)connect, and what a newer one changes here every other bench has too.
   A nudge inside the ``TOUCH_COOLDOWN_S`` cooldown is not dropped: it re-arms ONE
   deferred sync for when the cooldown ends. At most ``MAX_PARALLEL`` syncs run at
   once (the rest wait their turn, the active project first).
@@ -46,8 +43,9 @@ Never silent: ``eligible(pid)`` says WHY a project does not sync (git missing �
 probed once at startup, see ``set_git`` —, not a hub project, no repo yet, no hub
 link, the Lab — a newer ferroDAC's repo, never synced by this version); a project's last failure stays on record until a sync succeeds; and
 ``describe`` / ``attention`` turn both into the History dialog's line and the
-status-bar chip (``ProjectSyncChip``), which stays up while git is missing or the
-active project's sync is failing. A repo the hub provisioned is private, so it is
+status-bar chip (``ProjectSyncChip``), which stays up while git is missing, the
+active project's sync is failing, or the hub's records of a project cannot be merged
+(``records``: ui/recordintake.py). A repo the hub provisioned is private, so it is
 never synced without the credential the hub hands out: when the hub does not hand
 it out, the sync is skipped and says so (git without it only failed with a
 misleading "could not read Username").

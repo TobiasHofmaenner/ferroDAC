@@ -258,9 +258,10 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, upgr
     write puts the key back into the file, the record and the repository, with
     Legacy blobs that hold that arrangement, and without one A never writes a
     key; A's write keeps the file's version, devices and window (B's) in all
-    three; every content edit reaches the other bench; each bench publishes once
-    per content edit (offline: once, unsent, and once at the reconnect) and
-    never otherwise; A shows a notice only after B changed content, and no
+    three; every content edit reaches the other bench; B publishes once per content
+    edit (offline: once, unsent, and once at the reconnect) and never otherwise, and A
+    does too, but for one record that tells the hub what only git has brought (B's
+    rewritten file; offline A does not try); A shows a notice only after B changed content, and no
     arrangement news line; a bench keeps a copy aside only by 1.4.2's content
     rule (``_Copies``)."""
     from ferrodac.core import arrangement as A
@@ -395,10 +396,14 @@ def test_a_142_and_a_143_bench_take_turns_on_one_layout(world, fleet_cache, upgr
                 assert _key_of(got) is None, (i, where)
         assert {p["id"]: p["title"] for p in rec["layout"]["panels"]} == titles, i
         # one publish per content edit, on both sides: no restore, reopen, restart,
-        # sync, echo or arrangement write publishes (#20's guard, §8.5.4's restore);
-        # an edit made offline is not sent, and goes up once at the reconnect
-        assert len(world.hub.published("A")) - sent["A"] == (2 if i == 6 else 1), i
-        assert len(world.hub.unsent("A")) - unsent["A"] == (1 if i == 7 else 0), i
+        # echo or arrangement write publishes (#20's guard, §8.5.4's restore); an edit
+        # made offline goes up once at the reconnect. And A, once, what came by git
+        # alone: the layout as it was before A's edit
+        by_a = world.hub.published("A")[sent["A"]:]
+        if len(by_a) > (2 if i == 6 else 1):
+            assert json.loads(by_a.pop(0)["record"]["layouts"][name]) == taken_in, i
+        assert len(by_a) == (2 if i == 6 else 1), i
+        assert not world.hub.unsent("A"), i
         assert len(world.hub.published("B")) - sent["B"] == (1 if b_edits else 0), i
         assert len(world.hub.unsent("B")) - unsent["B"] == (1 if i == 5 else 0), i
 
@@ -665,11 +670,11 @@ def test_a_rollback_to_142_and_the_upgrade_back_lose_no_arrangement(world, fleet
 def test_two_shares_and_competing_restores_converge_on_the_later_one(world, fleet_cache):
     """Two 1.4.3 benches each give the layout a shared arrangement (File ▸ Add
     Layout, replacing it: A's first, then C's, stamped later); a 1.4.2 bench drops
-    the key. A, which has not reopened since its own, restores the earlier key with
-    its next content write; C keeps its later one at its reopen (rule 1) and
-    restores it with its own content write; at A's next reopen A shows C's. Both
-    end on C's arrangement, and so do the file, the record and the repository,
-    with Legacy blobs (the group box's too) that hold it."""
+    the key. A takes in both records: C's later key, and one without a key, which only
+    says that its author does not know keys. So A keeps C's in the file, and its next
+    content write puts it back into the record. At A's next reopen A shows C's
+    arrangement. Both end on it, and so do the file, the record and the repository, with
+    Legacy blobs (the group box's too) that hold it."""
     _need(fleet_cache, "1.4.2")
     world.seed({"Main": SEED})
     a, st_a0, key_a = _keyed_layout(world)
@@ -700,10 +705,10 @@ def test_two_shares_and_competing_restores_converge_on_the_later_one(world, flee
     _sync(a)
     a.reopen()
     a.rename(panel="chart-3", title="Flow (A)")
-    a.autosave()                                     # restores what A knows: A's
+    a.autosave()                                     # restores what A knows: C's
     _sync(a)
     wrote.append(fleet.titles(a.state()))
-    assert _key_of(world.record_layout("Bake-out")) == key_a
+    assert _key_of(world.record_layout("Bake-out")) == key_c
     c.deliver()
     _sync(c)
     st_c = c.reopen()
@@ -766,6 +771,7 @@ def test_records_applied_while_a_git_sync_runs_do_not_fail_it(world, fleet_cache
         for j, panel in enumerate(("chart-3", "numeric-6", "chart-2")):
             q.rename(panel=panel, title=f"Try {k}.{j}")
             q.autosave()
+            q.deliver()                          # (the hub's answer: the next may go)
         _sync(q)
         r = p.deliver_during_sync(gap=gap)
         tries.append(r)

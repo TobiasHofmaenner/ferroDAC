@@ -1293,13 +1293,15 @@ class MainWindow(QMainWindow):
         A changed project.json is read into the project first: the rest shows, and
         publishes, what it says."""
         mgr = self._project_mgr
+        shown = mgr.active is not None and mgr.active.id == pid
         if "project.json" in files:
             mgr.reread_meta(pid)
-        self._refresh_explorer()
-        if mgr.active is None or mgr.active.id != pid:
+        if shown and "project.json" in files:         # its name, its campaign
+            self._update_project_title()              # (and the navigator)
+        else:
+            self._refresh_explorer()
+        if not shown:
             return
-        if "project.json" in files:                   # its name, its campaign
-            self._update_project_title()
         acts = getattr(self, "_arr_actions", None)
         if acts is not None:                          # a Share that arrived by git:
             acts.on_arrival(pid)                      # the chip (shown at the next open)
