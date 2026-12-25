@@ -1,18 +1,13 @@
 """Random fleets on one hub project (tests/fleet): it ends, everybody has the same, and no edit
 is lost between benches of this version. Fixed seeds, no processes, about half a minute of one
-core. The long hunts and the fleets with released versions run with ``-m fleet``."""
+core. Long hunts, and fleets with released versions: test_record_releases.py."""
 
 from __future__ import annotations
-
-import json
-import os
 
 import pytest
 
 from tests.fleet import situations as T
-from tests.fleet.contents import PID
 from tests.fleet.faults import FAULTS
-from tests.harness import fleet as released
 
 #: Seeds in which an edit is lost, and why. The hub's record is then as if it had not been made,
 #: but the bench that made it says so.

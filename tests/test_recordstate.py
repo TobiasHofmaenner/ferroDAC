@@ -32,7 +32,7 @@ class Pc:
 
     def __init__(self, root, rec=None):
         self.hub = wire(rec or first_record())
-        self.folder = os.path.join(str(root), "hub_projects", PID)
+        self.folder = os.path.join(str(root), "cache", PID)
         os.makedirs(os.path.join(self.folder, ".git"))
         self.store = S.RecordStore(self.folder)
         self.store.backed_up = lambda: True
