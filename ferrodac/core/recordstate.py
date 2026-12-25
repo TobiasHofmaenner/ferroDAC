@@ -1,0 +1,771 @@
+"""What one bench does with the hub records of ONE project: take them in, put them into the
+folder, and publish. No Qt, no threads, no clock of its own.
+
+``ProjectRecords`` decides, ``RecordStore`` is the disk below it. One worker job at a time
+calls them, nobody else, so nothing in here is shared between threads. What happens elsewhere
+is an event; the worker hands the events over in the order they happened and then calls
+``work`` once:
+
+    link(up)  heard(rec)  edited()  synced()  backed_up(ok)        cheap
+    work() -> Done                                                  merge, replace, publish
+
+The rules, and why it ends:
+
+* An arriving record is merged: the base is the last record this bench had from the hub (the
+  note ``applied``), the other side the files as they are.
+* A bench publishes when its files say something that record does not say, and only then. A
+  bench with nothing of its own has exactly the content of the record after a merge, so it
+  has no reason to answer.
+* A publish always has the version of the note + 1, and there is one at a time. So the hub
+  takes it only if nobody was faster, and never over something this bench has not seen. The
+  answer is the record itself, which the hub sends to everybody, also to its author.
+* Before a file is replaced, everything that will be done is written down (the note
+  ``taking``, the journal). After a crash it is carried on, so a merge is there completely or
+  not at all.
+"""
+
+from __future__ import annotations
+
+import errno
+import hashlib
+import json
+import logging
+import os
+import shutil
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from typing import Any
+
+from . import recordmerge as merging
+from .errors import report
+from .projectgit import ProjectRepo, _atomic_write, _on_disk
+from .projectlock import LockTimeout, project_lock
+from .projects import _safe
+from .recordmerge import FOLLOWERS, PROJECT, SOURCES, VERSION, documents, is_layout
+from .sharedstate import Side, classify, dump, merge_file
+from .sharedstate.text import read
+from .wirecheck import contained
+
+log = logging.getLogger("ferrodac")
+
+#: what stands for a file that this PC cannot show: it says nothing (recordmerge), so it is
+#: neither an edit nor a deletion
+UNKNOWN = b""
+
+
+class NoBackup(Exception):
+    """Both sides changed something, and the folder has no backup yet."""
+
+
+class Closed(Exception):
+    """The project was removed while a job was running (``RecordStore.closed``)."""
+
+
+# --- the disk ----------------------------------------------------------------------------
+
+@dataclass
+class Put:
+    """What ``RecordStore.put`` could not simply do. ``moved``: {file: what it holds now}, it
+    was changed since the merge read it. ``held``: {file: why}, it cannot be replaced at the
+    moment. ``absent``: this PC cannot have a file of that name at all."""
+    moved: dict = field(default_factory=dict)
+    held: dict = field(default_factory=dict)
+    absent: list = field(default_factory=list)
+
+
+class RecordStore:
+    """The folder of one hub project, and the notes beside it: ``<folder>.<kind>``, never in
+    the folder, so never in its files or its history. All of it raises OSError when the disk
+    refuses, and LockTimeout when somebody else has the folder for too long; then nothing
+    was done, or the journal knows the rest.
+
+        applied   {version, at, record, app}: the last record as received. 1.4.3 to 1.4.6
+                  read and write it too, without ``app``
+        offline   {base, at}: the user edited something the hub has not got. As 1.4.x has it
+        base      what the base of the next merge has other than that record
+        sent      the record of our last publish, until it is answered
+        taking    the journal of a merge that is being put into the folder
+        mine      changes of ours that are watched, and
+        gone      what went away: both only for the user to look up
+    """
+
+    PATIENCE = 0.5                          # s to wait for the lock of the folder
+
+    def __init__(self, folder: str):
+        self.folder = os.path.abspath(folder)
+        self._lock = project_lock(self.folder)
+        #: set when the project is removed. Nothing is replaced any more; a journal stays,
+        #: and is carried on should the hub list the project again
+        self.closed = False
+
+    def usable(self) -> bool:
+        """Whether records can be merged into this folder at all: it is a git clone with a
+        project in it, and there is a readable note of the last record."""
+        return ProjectRepo(self.folder).is_repo() and \
+            os.path.isfile(os.path.join(self.folder, PROJECT)) and \
+            self.note("applied") is not None
+
+    def backed_up(self) -> bool:
+        return not ProjectRepo(self.folder).backup_due()
+
+    # -- the files -------------------------------------------------------------------------
+    @contextmanager
+    def _alone(self, why: str) -> Iterator[None]:
+        with self._lock.hold(why, timeout=self.PATIENCE):
+            if self.closed:
+                raise Closed
+            if not os.path.isfile(os.path.join(self.folder, PROJECT)):
+                # Wiped, or on a drive that is away. Read as it is, it would say that every
+                # layout was deleted, and the next publish would tell everybody.
+                raise FileNotFoundError(errno.ENOENT, "there is no project here", self.folder)
+            yield
+
+    def read(self) -> dict:
+        """All typed files of the folder. Alone in it: never half of a git merge."""
+        with self._alone("reading the project for a hub record"):
+            files = ((rel, self._content(rel)) for rel in self._names())
+            return {rel: raw for rel, raw in files if raw is not None}
+
+    def _names(self) -> list:
+        """The typed files there can be, layouts as they are spelled on the disk. One whose
+        name the app would not write is left out: it has never been in a record either."""
+        try:
+            found = os.listdir(os.path.join(self.folder, "layouts"))
+        except FileNotFoundError:           # git keeps no empty folder
+            found = []
+        return [*_FIXED, *filter(_is_ours, (f"layouts/{n}" for n in found))]
+
+    def _content(self, rel: str) -> "bytes | None":
+        """The bytes of a file, None when there is none. A link out of the folder (git can
+        bring one) and a folder of that name are UNKNOWN: what they lead to is not the
+        project's, and must not get into a record."""
+        path = os.path.join(self.folder, rel)
+        if not os.path.lexists(path):
+            return None
+        if not os.path.isfile(path) or contained(self.folder, rel) is None:
+            return UNKNOWN
+        with open(path, "rb") as fh:
+            return fh.read()
+
+    def put(self, changes: dict) -> Put:
+        """``{file: (was, new)}``, None for no file: each file that still holds ``was`` gets
+        ``new``. What takes time, writing the new files to the disk, is done before the lock
+        is taken; with it there is only comparing and renaming, a few milliseconds."""
+        _only_ours(changes)
+        # Not beside the files: a name can be too long for that, and what a crash leaves
+        # behind goes with the next call.
+        ready = self._own_dir("taking")
+        try:
+            new_file = {}
+            for n, (rel, (_was, new)) in enumerate(sorted(changes.items())):
+                if new is not None:
+                    new_file[rel] = os.path.join(ready, str(n))
+                    with open(new_file[rel], "wb") as fh:
+                        fh.write(new)
+                    _on_disk(new_file[rel])
+            with self._alone("putting a hub record into the project"):
+                got = self._replace(changes, new_file)
+            for folder in {os.path.dirname(os.path.join(self.folder, rel)) for rel in changes}:
+                _names_on_disk(folder)
+            return got
+        finally:
+            shutil.rmtree(ready, ignore_errors=True)
+
+    def _replace(self, changes: dict, new_file: dict) -> Put:
+        got, there = Put(), set(self._names())
+        # Deletions first: where "main" and "Main" are one file, a layout can only be
+        # renamed from one to the other that way. project.json last: 1.4.x goes by the
+        # version in it.
+        for rel in sorted(changes, key=lambda r: (
+                r == PROJECT, not is_layout(r), changes[r][1] is not None, r)):
+            was, new = changes[rel]
+            path = os.path.join(self.folder, rel)
+            try:
+                now = self._content(rel) if rel in there else None
+                if now == new:
+                    continue
+                if now is None and was == UNKNOWN:
+                    now = was               # not here so far; now it may be possible
+                if now != was:
+                    got.moved[rel] = now
+                    continue
+                parent = os.path.dirname(rel)
+                os.makedirs(os.path.join(self.folder, parent), exist_ok=True)
+                if parent and contained(self.folder, parent) is None:
+                    raise PermissionError(errno.EPERM, "its folder is a link out of the project")
+                if rel not in there and os.path.lexists(path):
+                    # a file system that does not tell "main" from "Main", and the other
+                    # one is there: as its content this would be lost at once
+                    other = next((r for r in got.held if r.lower() == rel.lower()), None)
+                    if other is None:
+                        got.absent.append(rel)
+                    else:                   # it is on its way out
+                        got.held[rel] = got.held[other]
+                elif new is None:
+                    os.remove(path)
+                else:
+                    os.replace(new_file[rel], path)
+            except OSError as exc:
+                if rel not in there and new is not None and exc.errno in _NO_SUCH_NAME:
+                    got.absent.append(rel)
+                else:                       # Windows: another program has it open
+                    got.held[rel] = f"{rel}: {exc.strerror or exc}"
+        return got
+
+    def _own_dir(self, name: str) -> str:
+        """A folder of ours in ``.git``, which git leaves alone (``ProjectRepo.back_up`` has
+        its state there too)."""
+        if not ProjectRepo(self.folder).is_repo():
+            raise FileNotFoundError(errno.ENOENT, "not a git repository", self.folder)
+        path = os.path.join(self.folder, ".git", "ferrodac", name)
+        os.makedirs(path, exist_ok=True)
+        return path
+
+    def keep(self, rel: str, data: bytes) -> str:
+        """Bytes of a file that cannot be read, before they are replaced; the path they are
+        kept at. The same bytes again: the same file."""
+        name, ext = os.path.splitext(rel.replace("/", "-"))
+        path = os.path.join(self._own_dir("aside"),
+                            f"{name[:40]}-{hashlib.sha256(data).hexdigest()[:8]}{ext}")
+        if not os.path.exists(path):
+            _atomic_write(path, data)
+        return path
+
+    # -- the notes ---------------------------------------------------------------------------
+    def _path(self, kind: str) -> str:
+        return f"{self.folder}.{kind}"
+
+    def note(self, kind: str) -> Any:
+        """A note; None when there is none, or none that can be used (that is logged)."""
+        try:
+            with open(self._path(kind), "rb") as fh:
+                raw = fh.read()             # (an OSError here may pass: it goes on)
+        except FileNotFoundError:
+            return None
+        try:
+            return _SHAPES[kind](json.loads(raw))
+        except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            report(log, "hub project note read", key=self._path(kind))
+            # there was an edit, only its time is lost
+            return {} if kind == "offline" else None
+
+    def write(self, kind: str, data: Any) -> None:
+        _atomic_write(self._path(kind), json.dumps(data, default=_as_text).encode())
+        if kind in _IN_ORDER:
+            _names_on_disk(os.path.dirname(self.folder))
+
+    def drop(self, kind: str) -> None:
+        try:
+            os.remove(self._path(kind))
+        except FileNotFoundError:
+            return
+        if kind in _IN_ORDER:
+            _names_on_disk(os.path.dirname(self.folder))
+
+
+#: The notes whose order counts: when ``write`` or ``drop`` returns, no power cut undoes it.
+#: The journal must be there before the first file is replaced, and go after the record it
+#: brought is noted; and a publish is noted before the hub can have it.
+_IN_ORDER = ("applied", "sent", "taking")
+
+_FIXED = (PROJECT, SOURCES, *FOLLOWERS)
+
+
+def _is_ours(rel: str) -> bool:
+    """Whether records and this module have to do with a file. The names of layouts go
+    through ``_safe``, whoever made them up, so none leads out of the folder."""
+    return rel in _FIXED or is_layout(rel) and _safe(rel[8:-5]) == rel[8:-5]
+
+
+def _only_ours(files: Iterable[str]) -> None:
+    strange = [rel for rel in files if not _is_ours(rel)]
+    if strange:
+        raise ValueError(f"not a file of a record: {strange}")
+
+
+#: errors that say: a file of that name cannot be here, today or tomorrow. (Windows calls a
+#: path that is too long "not found".)
+_NO_SUCH_NAME = {errno.ENAMETOOLONG, errno.EINVAL, errno.EILSEQ, errno.ENOENT}
+
+
+def _names_on_disk(folder: str) -> None:
+    """What was renamed or removed in ``folder`` is so after a power cut, too. (Windows
+    cannot flush a folder; its file system keeps the order by itself.)"""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except FileNotFoundError:
+        return                              # the last layout was deleted, and its folder
+    try:
+        os.fsync(fd)
+    except OSError as exc:                  # some network drives cannot, either
+        if exc.errno not in (errno.EINVAL, errno.ENOTSUP):
+            raise
+    finally:
+        os.close(fd)
+
+
+# The bytes of a file as JSON text: readable, and exact for any bytes.
+def _as_text(raw: bytes) -> str:
+    return raw.decode("utf-8", "surrogateescape")
+
+
+def _as_bytes(text: "str | None") -> "bytes | None":
+    return None if text is None else text.encode("utf-8", "surrogateescape")
+
+
+# What a note has to look like: one that somebody edited, or that a disk error has damaged, is
+# no note. Each raises one of the errors ``note`` catches.
+def _record(rec: Any) -> dict:
+    for key, kind in (("layouts", dict), ("sources", list), ("windows", list)):
+        if not isinstance(rec.get(key) or kind(), kind):
+            raise TypeError(f"{key} of a record is not a {kind.__name__}")
+    if not all(isinstance(t, str) for t in (rec.get("layouts") or {}).values()):
+        raise TypeError("a layout of a record is not text")
+    return {**rec, "version": int(rec["version"])} if rec else {}
+
+
+def _files(files: dict) -> dict:
+    return {rel: _as_bytes(text) for rel, text in files.items()}
+
+
+def _journal(n: dict) -> dict:
+    _only_ours(n["files"])
+    return {"was": list(n["was"]), "record": _record(n["record"]), "base": _files(n["base"]),
+            "files": {rel: [_as_bytes(was), _as_bytes(new)]
+                      for rel, (was, new) in n["files"].items()},
+            "renamed": dict(n["renamed"]), "changed": list(n["changed"]),
+            "absent": list(n["absent"])}
+
+
+_SHAPES: dict[str, Callable[[Any], Any]] = {
+    # (version 0 with an empty record: created or shared here, and no hub has answered yet)
+    "applied": lambda n: {**n, "record": _record(
+        {**n["record"], "version": int(n["version"])} if n["record"] else {})},
+    "sent": _record,
+    "offline": lambda n: {"base": int(n.get("base") or 0), "at": float(n.get("at") or 0) or None},
+    "base": lambda n: {**n, "files": _files(n["files"]), "absent": list(n["absent"])},
+    "taking": _journal,
+    "mine": lambda n: [[rel, tuple(path), new, was, at] for rel, path, new, was, at in n],
+    "gone": lambda n: [[rel, dict(entry), at] for rel, entry, at in n],
+}
+
+
+# --- the state machine ---------------------------------------------------------------------
+
+@dataclass
+class Done:
+    """What ``work`` did, and what it wants now."""
+    send: "dict | None" = None              # hand this record to the hub link
+    again: "float | None" = None            # call ``work`` at this time, if nothing happens
+    backup: bool = False                    # make the backup, then call ``backed_up``
+    why: str = ""                           # what it waits for, when it cannot go on
+    version: int = 0                        # the record that was taken in; 0: none
+    changed: list = field(default_factory=list)     # files that hold something else now
+    asked: list = field(default_factory=list)       # (file, entry) open in the result
+    aside: list = field(default_factory=list)       # (file, where its bytes are now, why)
+    absent: list = field(default_factory=list)      # layouts this PC cannot have, by name
+    gone: list = field(default_factory=list)        # (file, entry) nobody here has answered
+    undone: list = field(default_factory=list)      # (file, path, ours, now): put back by it
+    renamed: dict = field(default_factory=dict)     # {file: {space: {old id: new id}}}
+    went_back: bool = False                 # the hub is back at an older state
+
+
+class ProjectRecords:
+    """See the module. ``me``: who works here, on which bench (a ``Side`` without a time).
+    ``now``: a clock that only runs forward, for the waits, ``wall``: the PC's, for the
+    stamps a person sees (it may be wrong, and jump). ``rng``: a ``random.Random``.
+
+    The store must be ``usable``. An OSError or a LockTimeout from the constructor: the disk
+    refuses, or the folder is taken at the moment; try again later."""
+
+    ANSWER = (1.0, 3.0)                     # s before news that are no edit go up. Else all
+    #                                         benches answer the same record at the same time
+    LONGEST = 300.0                         # s, for every wait that doubles
+    WAIT = 30.0                             # s for the hub's answer to a publish
+    RETRY = (1.0, 5.0, 30.0)                # s until the disk is tried again
+    ROUNDS = 5                              # merges of a file that changes all the time
+    REMEMBER = 20                           # records, for a hub that went back
+    MINE, GONE = 300, 50                    # rows in the notes of that name
+
+    def __init__(self, store: Any, me: Side, now: Callable[[], float], rng: Any,
+                 wall: Callable[[], float]):
+        self.store, self.me, self.now, self.rng, self.wall = store, me, now, rng, wall
+        got = store.note("applied")
+        self.note: dict = {"version": 0, **got["record"]}
+        docs = documents(self.note)
+        self.base, self.absent = docs, frozenset()      # what the next merge starts from,
+        base = store.note("base")                       # and what this PC cannot have
+        if base and _name(self.note) in base["for"]:
+            self.base = {r: v for r, v in {**docs, **base["files"]}.items() if v is not None}
+            self.absent = frozenset(base["absent"])
+        self.sent: "dict | None" = store.note("sent")   # our last publish, unanswered
+        offline = store.note("offline")
+        self.own = offline is not None      # the user edited something the hub has not got
+        self.own_at = (offline or {}).get("at")
+        if "app" not in got:
+            self._first_start(docs)
+        self.taking: "dict | None" = store.note("taking")
+        # -- in memory only
+        self.up = self.listed = False       # the hub has sent the project on this link
+        self.new: "dict | None" = None      # its newest record, not taken in yet
+        self.due: "float | None" = None     # when to look whether to publish
+        self.waiting: "float | None" = None     # until when, for the answer to our publish
+        self.own_sent = False               # the own edit is in the record on its way
+        self.answers = 0                    # publishes since the last own edit
+        self.deaf = 0                       # publishes in a row that nobody answered
+        self.tried = 0                      # times in a row that the disk refused
+        self.no_backup: "float | None" = None   # it failed: not before this time again
+        self.older = [(self.note["version"], docs)]     # the last records, oldest first
+
+    def _first_start(self, docs: dict) -> None:
+        """The last record was taken in by the way of 1.4.x, which notes less.
+
+        It counts project.json up with a publish, and that is all: a higher version there
+        than in the note means the hub has our publish, or not.
+
+        And it says nothing about a layout that it could not write. So one that is missing
+        without an edit here is not taken for a deletion, or everybody would lose it."""
+        files = self.store.read()
+        if self.sent is None and not self.own:
+            v = (read(files[PROJECT])[0] or {}).get("version")
+            if isinstance(v, int) and v > self.note["version"]:
+                self.sent = merging.record_of(files, self.note, v, _iso(self.wall()))
+                self.store.write("sent", self.sent)
+            else:
+                self.absent = frozenset(r for r in docs if is_layout(r) and r not in files)
+
+    @property
+    def busy(self) -> bool:
+        """A merge is half in the folder: no git sync now."""
+        return self.taking is not None
+
+    def unsent(self) -> bool:
+        """Whether there is something here that the hub's last record does not have."""
+        return self.own or bool(merging.news(self._read(), self.note))
+
+    # -- events --------------------------------------------------------------------------------
+    def link(self, up: bool) -> None:
+        """The connection to the hub is there, or gone."""
+        self.up, self.listed, self.waiting = up, False, None
+
+    def edited(self) -> None:
+        """The user changed something a record carries."""
+        self.own, self.own_sent, self.own_at = True, False, self.wall()
+        self.answers, self.due = 0, self.now()
+        self._try(self.store.write, "offline", {"base": self.note["version"], "at": self.own_at})
+
+    def synced(self) -> None:
+        """A git sync changed files."""
+        if self.due is None:
+            self.due = self._soon()
+
+    def heard(self, rec: dict) -> None:
+        """A record from the hub: every one, in the order of the link."""
+        if not self.listed:                 # the first on this link: look whether the files
+            self.due = self._soon()         # say more, whatever is noted about an edit
+        self.listed, self.deaf = True, 0
+        sent = self.sent
+        if sent and rec["version"] == sent["version"] and (
+                _name(rec) == _name(sent)
+                # (the hub's stamp is another one after a restart)
+                or not merging.news(documents(rec), sent, own=True)):
+            self.waiting = None
+            if self._try(self._accepted, rec):
+                self.new, self.due = None, self._soon()
+                return
+        elif sent and rec["version"] >= sent["version"]:
+            self.waiting = None             # somebody was faster
+        self.new = rec
+
+    def backed_up(self, ok: bool) -> None:
+        """The backup that ``Done.backup`` asked for is there, or could not be made."""
+        self.no_backup = None if ok else self.now() + self.LONGEST
+
+    def _accepted(self, rec: dict) -> None:
+        """Our publish, back from the hub: from now on that is what the hub says."""
+        docs = documents(rec)
+        self._watch(documents(self.note), docs)
+        self._noted(rec, docs, self.absent)
+        self._drop_sent()
+        if self.own and self.own_sent:      # and nothing was edited since
+            self._nothing_own()
+
+    # -- work ----------------------------------------------------------------------------------
+    def work(self) -> Done:
+        """The only call that takes time: at most one record in, then at most one out."""
+        done = Done()
+        try:
+            if self.taking is not None:
+                self._put_in(done)
+            if self.own:
+                self._count_ahead()
+            if self.new is not None:
+                self._take_in(done)
+            self._publish(done)
+        except Closed:
+            return Done()
+        except NoBackup:
+            done.why = "there is no backup of the project yet"
+            done.backup = self.no_backup is None or self.now() >= self.no_backup
+            done.again = None if done.backup else self.no_backup
+        except LockTimeout as exc:
+            done.why, done.again = str(exc), self.now() + self.RETRY[0]
+        except OSError as exc:
+            report(log, "hub record", key=self.store.folder)
+            done.why = str(exc)
+            done.again = self.now() + self.RETRY[min(self.tried, len(self.RETRY) - 1)]
+            self.tried += 1
+        else:
+            self.tried = 0
+        return done
+
+    def _read(self) -> dict:
+        return {**dict.fromkeys(self.absent, UNKNOWN), **self.store.read()}
+
+    # -- a record is taken in --------------------------------------------------------------------
+    def _take_in(self, done: Done) -> None:
+        rec: Any = self.new
+        docs, last = documents(rec), self.note["version"]
+        base, newer = self.base, rec["version"] > last
+        # (the deployed hub sends the address of a new repository at the same version)
+        same = not merging.news(docs, {**self.note, "git_remote": _remote(rec)}, own=True)
+        if same and not newer and (
+                rec["version"] < last or _remote(rec) == _remote(self.note)):
+            self._noted(rec, base, self.absent)     # sent again, or as it was before
+            self.new = None
+            return
+        if not same and not newer:
+            # The hub was restored from a backup: this record does not come after ours. The
+            # base is the one it was made from: of those before it the closest, else the
+            # record itself (then everything that differs here counts as ours).
+            done.went_back = True
+            old = [d for v, d in reversed(self.older) if v < rec["version"]]
+            base = min(old, key=lambda d: len(merging.differences(d, docs))) if old else docs
+            self._drop_sent()
+        files = self._read()
+        said = documents(merging.record_of(files, self.note, 0))
+        ours = self.own or bool(merging.differences(said, base))
+        if ours and not merging.news(files, rec, own=True):
+            got, base = merging.Merge(dict(files)), docs    # both came to the same
+        else:
+            if ours and not self.store.backed_up():
+                raise NoBackup
+            got = merging.take_in(files, base, rec, self._side(self.own_at), self._maybe(rec))
+            base = merging.next_base(base, docs, got.files)
+        meta = read(got.files[PROJECT])[0] or {}
+        got.files[PROJECT] = dump(classify(PROJECT), {
+            **meta, "version": rec["version"] + int(self.own)})
+        done.aside = self._keep_aside(got.aside)
+        done.asked, done.gone = got.asked, merging.unanswered(files, got.files)
+        self._note_gone(done.gone)
+        if not done.went_back:
+            done.undone = self._undone(docs, got.files)
+        job = {"was": _name(self.note), "record": rec, "renamed": got.renamed,
+               "base": _apart(base, docs), "changed": [], "absent": [],
+               "files": {r: [files.get(r), got.files.get(r)]
+                         for r in sorted(files.keys() | got.files.keys())
+                         if files.get(r) != got.files.get(r)}}
+        self.store.write("taking", job)
+        self.taking = job
+        self._put_in(done)
+
+    def _maybe(self, rec: dict) -> "dict | None":
+        """Our last publish, when the hub may have taken it before ``rec``."""
+        between = self.sent and self.note["version"] < self.sent["version"] <= rec["version"]
+        return self.sent if between else None
+
+    def _side(self, at: "float | None") -> Side:
+        return replace(self.me, at=at or self.wall(), version=VERSION)
+
+    def _put_in(self, done: Done) -> None:
+        """Carry out what the journal says: after a merge, and after a crash.
+
+        A file that no longer holds what the merge was made from was changed meanwhile: by
+        an edit, or a git merge. That change is merged with what the merge made of the file,
+        and its base is what the merge was made from.
+
+        While another program holds a file open, the journal goes on for that file alone. The
+        others are done, and if they stayed in it, what the user deletes from one of them now
+        would come back with the next try."""
+        job: Any = self.taking
+        rec = job["record"]
+        if _name(self.note) not in (job["was"], _name(rec)):
+            self._drop_taking()             # a 1.4.x has taken records in meanwhile
+            return
+        for _ in range(self.ROUNDS):
+            got = self.store.put(job["files"])
+            if not got.moved:
+                break
+            files = dict(job["files"])
+            for rel, now in got.moved.items():
+                was, new = files[rel]
+                m = merge_file(rel, was, now, new, (self._side(None), merging.hub_side(rec)))
+                done.aside += self._keep_aside((rel, a.data, a.why) for a in m.aside)
+                files[rel] = [now, m.data if m.merged else now]
+            job = self._journal({**job, "files": files})    # before anything goes over it
+        else:
+            raise OSError(errno.EBUSY, "the project is being changed all the time",
+                          self.store.folder)
+        if got.held:
+            if got.held.keys() != job["files"].keys():
+                self._journal({
+                    **job, "files": {r: job["files"][r] for r in got.held},
+                    "changed": sorted({*job["changed"], *job["files"]}),
+                    "absent": sorted({*job["absent"], *got.absent})})
+            raise OSError(errno.EBUSY, "; ".join(got.held.values()))
+        docs = documents(rec)
+        done.absent = sorted({*job["absent"], *got.absent})
+        # one that is not mentioned in this merge is still where it was, as far as it exists
+        still = {r for r in self.absent if r in docs and r not in job["files"]}
+        base = {**docs, **job["base"]}
+        self._noted(rec, {r: v for r, v in base.items() if v is not None},
+                    still.union(done.absent))
+        if self.sent and rec["version"] >= self.sent["version"]:
+            self._drop_sent()
+        self._drop_taking()
+        done.version, done.renamed = rec["version"], job["renamed"]
+        done.changed = sorted({*job["changed"], *job["files"]}.difference(done.absent))
+        if self.new is not None and self.new["version"] == rec["version"]:
+            self.new = None
+        self.due = self._soon()
+
+    def _journal(self, job: dict) -> dict:
+        self.store.write("taking", job)
+        self.taking = job
+        return job
+
+    def _keep_aside(self, rows: Iterable) -> list:
+        return [(rel, self.store.keep(rel, data), why) for rel, data, why in rows if data]
+
+    def _count_ahead(self) -> None:
+        """While an own edit is unsent, project.json is one version ahead of the note, as a
+        1.4.x leaves it. Only that one reads it: after a rollback it publishes the edit,
+        which it would otherwise replace with the next record."""
+        raw = self.store.read()[PROJECT]
+        doc, ahead = read(raw)[0], self.note["version"] + 1
+        if doc is not None and doc.get("version") != ahead:
+            # (moved or held: at the next call)
+            self.store.put({PROJECT: [raw, dump(classify(PROJECT), {**doc, "version": ahead})]})
+
+    # -- publishing --------------------------------------------------------------------------------
+    def _soon(self) -> float:
+        many = 0 if self.own else min(self.answers, 12)
+        return self.now() + min(self.LONGEST, self.rng.uniform(*self.ANSWER) * 2.0 ** many)
+
+    def _publish(self, done: Done) -> None:
+        now = self.now()
+        if self.waiting is not None and now >= self.waiting:
+            self.waiting = None
+            self.deaf += 1
+            self.due = now + min(self.LONGEST, 2.0 ** self.deaf)
+        if not (self.up and self.listed):
+            return                          # the hub has not said yet what it has
+        if self.waiting is not None or self.due is None or now < self.due:
+            done.again = self.due if self.waiting is None else self.waiting
+            return
+        files = self._read()
+        if not merging.news(files, self.note, self.own):
+            if self.own:
+                self._nothing_own()
+            self.due, self.answers = None, 0
+            return
+        sent = merging.record_of(files, self.note, self.note["version"] + 1, _iso(self.wall()))
+        self.store.write("sent", sent)      # before anybody can have it
+        self.sent, self.own_sent, self.due = sent, self.own, None
+        self.waiting = now + self.WAIT
+        self.answers += 1
+        done.send, done.again = sent, self.waiting
+
+    # -- notes ---------------------------------------------------------------------------------------
+    def _noted(self, rec: dict, base: dict, absent: Iterable) -> None:
+        """``rec`` is the last record of the hub from now on, ``base`` what the next merge
+        starts from."""
+        docs, last = documents(rec), self.older[-1][1]
+        apart, absent = _apart(base, docs), frozenset(absent)
+        if apart or absent:                 # First, and for both: a power cut now must not
+            self.store.write("base", {      # leave a record without its base.
+                "for": [_name(self.note), _name(rec)], "files": apart, "absent": sorted(absent)})
+        if self.note is not rec:
+            self.store.write("applied", {"version": rec["version"], "at": self.wall(),
+                                         "record": rec, "app": VERSION})
+        self.note, self.base, self.absent = rec, dict(base), absent
+        # (most layouts are the same in all of them: kept in memory once)
+        docs = {r: last[r] if last.get(r) == v else v for r, v in docs.items()}
+        self.older = [*((v, d) for v, d in self.older if v < rec["version"]),
+                      (rec["version"], docs)][-self.REMEMBER - 1:]
+        if not (apart or absent):
+            self.store.drop("base")
+
+    def _drop_sent(self) -> None:
+        self.store.drop("sent")
+        self.sent = None
+
+    def _drop_taking(self) -> None:
+        self.store.drop("taking")
+        self.taking = None
+
+    def _nothing_own(self) -> None:
+        self.store.drop("offline")
+        self.own = False
+
+    def _try(self, fn: Callable, *args: Any) -> bool:
+        """For a note that the work can do without: a full disk must not stop an event."""
+        try:
+            fn(*args)
+            return True
+        except OSError:
+            report(log, "hub project note save", key=self.store.folder)
+            return False
+
+    # What went away, for the user to look up. The bench never changes a value because of
+    # these, so they cannot start an exchange.
+    def _watch(self, before: dict, after: dict) -> None:
+        """Our publish is what the hub says: remember what we changed with it, and what was
+        there before."""
+        mine = {(row[0], row[1]): row for row in self.store.note("mine") or ()}
+        for (rel, path), (_old, new) in merging.changes(before, after).items():
+            was = [*mine.pop((rel, path), (0, 0, 0, []))[3],
+                   *(merging.value(d, rel, path) for _v, d in self.older)]
+            mine[rel, path] = [rel, path, new, [v for v in dict.fromkeys(was) if v != new][
+                -self.REMEMBER:], self.wall()]
+        self._try(self.store.write, "mine", list(mine.values())[-self.MINE:])
+
+    def _undone(self, docs: dict, files: dict) -> list:
+        """What of that a record has put back."""
+        mine = self.store.note("mine") or []
+        left, undone = merging.taken_back(mine, docs, files)
+        self._note_gone((rel, {"field": list(path), "here": ours, "now": now})
+                        for rel, path, ours, now in undone)
+        if len(left) != len(mine):
+            self._try(self.store.write, "mine", left)
+        return undone
+
+    def _note_gone(self, entries: Iterable) -> None:
+        kept = self.store.note("gone") or []
+        new = [[rel, entry, self.wall()] for rel, entry in entries
+               if not any(row[:2] == [rel, entry] for row in kept)]
+        if new:
+            self._try(self.store.write, "gone", [*kept, *new][-self.GONE:])
+
+
+def _iso(t: float) -> str:
+    return datetime.fromtimestamp(t, timezone.utc).isoformat()
+
+
+def _name(rec: dict) -> list:
+    """What tells two records of a project apart: a hub restored from a backup counts the
+    same versions again."""
+    return [rec["version"], rec.get("modified", "")]
+
+
+def _remote(rec: dict) -> str:
+    return rec.get("git_remote") or ""
+
+
+def _apart(base: dict, docs: dict) -> dict:
+    return {r: base.get(r) for r in sorted(base.keys() | docs.keys())
+            if base.get(r) != docs.get(r)}
