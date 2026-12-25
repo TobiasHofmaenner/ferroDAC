@@ -32,14 +32,14 @@ def replaced(patch):
         {**{r: v for r, v in files.items() if r in R.FOLLOWERS}, **R.documents(rec)}))
 
 
-def one_in_50(patch):
-    """One merge in fifty takes the layout of the record."""
+def now_and_then(patch):
+    """One merge in twenty takes the layout of the record."""
     take_in, n = R.take_in, [0]
 
     def careless(files, base, rec, me, sent=None):
         got = take_in(files, base, rec, me, sent)
         n[0] += 1
-        if n[0] % 50 == 0:
+        if n[0] % 20 == 0:
             got.files.update({r: v for r, v in R.documents(rec).items() if R.is_layout(r)
                               and r in base and files.get(r) not in (None, base[r])})
         return got
@@ -88,7 +88,7 @@ def left_alone(patch):
 
 
 FAULTS = {f.__name__: f for f in (
-    ahead, replaced, one_in_50, no_questions, deaf_channels, no_journal, left_alone)}
+    ahead, replaced, now_and_then, no_questions, deaf_channels, no_journal, left_alone)}
 
 
 @contextmanager

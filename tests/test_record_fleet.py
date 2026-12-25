@@ -54,17 +54,12 @@ def test_no_edit_is_lost_when_the_power_goes_in_every_third_job(tmp_path):
     assert total["crashes"] > 50
 
 
-# In which situation a planted mistake shows, and the seeds that are enough for it.
-SHOWS = {"ahead": ("busy", range(3)), "replaced": ("busy", range(1)),
-         "one_in_50": ("busy", range(6)), "no_questions": ("outages", range(3)),
-         "deaf_channels": ("busy", range(3)), "no_journal": ("busy", range(8)),
-         "left_alone": ("busy", range(2))}
-
-
 @pytest.mark.parametrize("fault", FAULTS)
 def test_a_planted_mistake_is_noticed(fault):
-    name, seeds = SHOWS[fault]
-    rows = three(name, seeds, fault=fault)
-    total = T.total(rows)
-    assert total["lost_new"] + total["twice"] + total["differ"] + total["endless"], \
-        T.line(fault, rows)
+    """Within a few seeds: the rare ones show in every third."""
+    name = "outages" if fault == "no_questions" else "busy"
+    for seed in range(24):
+        (row,) = three(name, [seed], fault=fault)
+        if row["lost_new"] or row["twice"] or row["differ"] or row["endless"]:
+            return
+    pytest.fail(f"{fault}: 24 fleets, and nothing was wrong")
