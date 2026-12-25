@@ -340,6 +340,12 @@ class Bench:
         self.settle(0.2)
         return self.op_state()
 
+    def op_attach(self):
+        """A bench that was started without a link (``hub=False``) gets one."""
+        self._attach_hub(git=True)
+        self.settle(0.2)
+        return self.op_state()
+
     def op_offline(self):
         """The hub link drops: publishes are not sent (the hub logs them as unsent),
         nothing is delivered, and what the client noted as sent goes with the link

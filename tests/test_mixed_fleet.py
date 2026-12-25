@@ -1,18 +1,20 @@
 """A mixed fleet on one shared project (DESIGN §8.5.9, §8.5.11; PR 16).
 
-Benches of 1.4.0, 1.4.1 and 1.4.2 (the real released code, pinned by commit:
+Benches of 1.4.0 to 1.4.2 and 1.4.6 (the real released code, pinned by commit:
 ``tests/harness/fleet.py``) and of this checkout run in separate processes, each
 with its own data root and settings, on one hub project whose files also travel by
 git. They take turns: saves, publishes, git syncs, fresh opens, restarts, offline
-edits, File ▸ Open, an upgrade and a rollback. Every test asserts that no
-arrangement and no content is lost, and that no bench keeps copies aside or says a
-colleague changed the layout when only an arrangement moved.
+edits, File ▸ Open, an upgrade and a rollback. The tests of the arrangement assert that
+no arrangement and no content is lost, and that no bench keeps copies aside or says a
+colleague changed the layout when only an arrangement moved; those of the merged hub
+records, that an edit stays, a question reaches everybody, and a 1.4.x is no worse off.
 
 These tests are slow (each bench is a process that builds the real MainWindow) and
 need the released sources, so they run only when asked for: ``-m fleet`` or
 ``FERRODAC_FLEET=1`` (``tests/conftest.py``). CI runs them in their own job, with
 the release tags fetched. ``FERRODAC_FLEET_CURRENT=<tree>`` runs another build as
-the new bench: with the 1.4.2 tree there, every test here fails.
+the new bench: with the 1.4.2 tree there, every test of the arrangement fails, and with
+the 1.4.6 tree every one of the merged records.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import math
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -789,6 +792,347 @@ def test_records_applied_while_a_git_sync_runs_do_not_fail_it(world, fleet_cache
             assert here == record == repo and here["chart-2"] == f"Try {k}.2", tries
     st = p.reopen()
     assert fleet.titles(st)["chart-2"] == "Try 3.2", fleet.titles(st)
+
+
+# -- hub records that are merged (1.5.0, DESIGN §8.2) -------------------------------------
+def _side_by_side(*calls):
+    """Two worlds at the same time (within one, commands run one at a time: ``FileHub``)."""
+    with ThreadPoolExecutor(len(calls)) as pool:
+        return [f.result() for f in [pool.submit(fn) for fn in calls]]
+
+
+def _edit(bench, **titles):
+    """The user of ``bench`` gives charts another title: ``chart_1="..."``."""
+    for panel, title in titles.items():
+        bench.rename(panel=panel.replace("_", "-"), title=title)
+    bench.autosave()
+
+
+def _meet(*benches, sync=True):
+    """What everybody has done reaches everybody, by the hub and by git, until nobody has
+    anything to say any more."""
+    for _ in range(2):
+        for b in benches:
+            b.deliver()
+        for b in benches if sync else ():
+            _sync(b)
+
+
+def _in_record(world):
+    return fleet.titles({"session": world.record_layout("Main")})
+
+
+def _asked(layout):
+    """The questions that are open in a layout file: {field: the values}. (The entry of one
+    that somebody has answered by an edit stays in the file until the next merge.)"""
+    from ferrodac.core.sharedstate import classify, open_conflicts
+    return {c["field"]: {v.get("value") for v in c["values"]}
+            for c in open_conflicts(classify("layouts/Main.json").schema, layout)}
+
+
+def _bookmark(bench, name):
+    """A campaign window with a name, as the navigator adds one."""
+    bench.py(f"p = w._project_mgr.get(PID)\np.add_window({name!r}, 1.0, 2.0)\n"
+             "w._republish_if_hub(p)\nsettle()")
+
+
+def _bookmarks(world):
+    return [w["name"] for w in world.hub.record().get("windows") or []]
+
+
+TOLD = "need a decision", "needs a decision"
+
+
+@pytest.mark.parametrize("old", ["1.4.0", "1.4.6"])
+def test_a_1_4_x_bench_is_no_worse_off_beside_this_version(world, fleet_cache, tmp_path, old):
+    """The same six steps twice: bench B of a release works beside A, which is a 1.4.6 in
+    the one world and this checkout in the other. Each step has an edit on both sides
+    before either has seen the other's: whose record is first is whose the hub takes.
+
+    What B does is in the project as often as beside a 1.4.6, and it reads of a colleague's
+    change only where there is one. A loses nothing any more beside a 1.4.6. A 1.4.0 puts
+    its whole screen over the layout whenever it opens it: that undoes what A did, as
+    before, but now A is told."""
+    _need(fleet_cache, old, "1.4.6")
+
+    def work(world, other):
+        world.seed({"Main": SEED})
+        a, b = _start(world, "A", other)[0], _start(world, "B", old)[0]
+        _meet(a, b)
+        a.reopen(), b.reopen()
+        steps, seen = [], _in_record(world)
+
+        def step(ours, theirs):
+            nonlocal seen
+            _meet(a, b)
+            had, st_a, st_b = {**seen, theirs[0]: theirs[1]}, a.reopen(), b.reopen()
+            _meet(a, b)                     # (a 1.4.0 has published its screen again)
+            seen = _in_record(world)
+            assert fleet.titles(st_b) == seen, (other, len(steps), st_b["messages"])
+            steps.append({
+                "a": seen[ours[0]] == ours[1], "b": seen[theirs[0]] == theirs[1],
+                "came": {k for k in seen if seen[k] != had[k]},     # to what B had
+                "told": [m for m in st_b["messages"] if any(n in m for n in NOTICE)],
+                "all": st_b["messages"],
+                "told_a": st_a["messages"] + a.state()["messages"]})
+
+        def edit(bench, panel, title):
+            _edit(bench, **{panel.replace("-", "_"): title})
+            return panel, title
+        mine = edit(a, "chart-2", "T 1")                    # 1: A's is first
+        step(mine, edit(b, "chart-1", "P 1"))
+        his = edit(b, "chart-1", "P 2")                     # 2: B's is first
+        step(edit(a, "chart-2", "T 2"), his)
+        b.offline()                                         # 3: B has no link for a while
+        his, mine = edit(b, "chart-1", "P 3"), edit(a, "chart-2", "T 3")
+        b.online()
+        step(mine, his)
+        a.offline()                                         # 4: and now A
+        mine, his = edit(a, "chart-2", "T 4"), edit(b, "chart-1", "P 4")
+        a.online()
+        step(mine, his)
+        his = edit(b, "chart-3", "F of B")                  # 5: the same chart
+        step(edit(a, "chart-3", "F of A"), his)
+        _meet(a, b)
+        step(("chart-3", _in_record(world)["chart-3"]),     # 6: B alone
+             edit(b, "chart-5", "S 6"))
+        return steps, a.py("result = w._project_mgr.get(PID).version")
+
+    here = fleet.World(tmp_path / "beside-1.4.6", cache=fleet_cache)
+    try:
+        (now, v), (then, _v) = _side_by_side(lambda: work(world, fleet.CURRENT),
+                                             lambda: work(here, "1.4.6"))
+    finally:
+        here.close()
+    for i, (n, t) in enumerate(zip(now, then, strict=True), 1):
+        assert n["a"] or old == "1.4.0" and any(
+            "has put back" in m for m in n["told_a"]), (
+                i, "an edit of this version is gone", n)
+        assert n["b"] >= t["b"] or i == 5, (i, "B lost more than beside a 1.4.6", n, t)
+        assert bool(n["told"]) <= bool(n["came"]), (i, "told of a change nobody made", n)
+        assert not [m for m in n["all"] if "decision" in m], (i, n)
+    assert not all(t["a"] for t in then)            # (what the merge is for)
+    if old != "1.4.0":
+        assert _in_record(world)["chart-3"] == "F of A"     # the newer one is in force
+    assert v == world.hub.record()["version"]
+
+
+def test_a_question_reaches_everybody_and_so_does_the_answer(world, fleet_cache):
+    """Two benches of this version give the same chart another title at the same time. The
+    newer one is in force everywhere, a 1.4.6 included, both of them say once that it needs
+    a decision, and the 1.4.6 hands the question on with what it writes itself. Who edits
+    the title answers it, for everybody.
+
+    A 1.4.0 drops the questions of a layout it opens. That counts as an answer, but both
+    benches say so and keep the other value where it can be found."""
+    _need(fleet_cache, "1.4.0", "1.4.6")
+    world.seed({"Main": SEED})
+    a, b, d = (_start(world, n, v)[0] for n, v in (
+        ("A", fleet.CURRENT), ("B", fleet.CURRENT), ("D", "1.4.6")))
+    _meet(a, b, d)
+    for x in (a, b, d):
+        x.reopen()
+
+    def ask(first, second, *others):
+        _edit(a, chart_1=first)
+        _edit(b, chart_1=second)            # b has not heard of it
+        _meet(a, b, *others, sync=False)
+        field = "layout/panels[chart-1]/title"
+        for doc in (world.record_layout("Main"),
+                    *(_file(x, "Main") for x in (a, b, *others))):
+            assert _asked(doc) == {field: {first, second}}
+            assert fleet.titles({"session": doc})["chart-1"] == second
+        for x in (a, b):
+            said = [m for m in x.state()["messages"] if any(t in m for t in TOLD)]
+            assert said == ["Project “Shared bench”: 1 change meets a colleague's and needs "
+                            "a decision"], (x.name, said)
+        sent = len(world.hub.published())
+        _meet(a, b, *others, sync=False)    # and that was that
+        assert len(world.hub.published()) == sent
+
+    ask("P of A", "P of B", d)
+    st = d.reopen()
+    assert fleet.titles(st)["chart-1"] == "P of B"
+    assert not [m for m in st["messages"] if "decision" in m or "kept aside" in m]
+    _edit(d, chart_3="Flow of D")
+    _meet(a, b, d)
+    assert all(map(_asked, (world.record_layout("Main"), world.remote_layout("Main"),
+                            _file(a, "Main"))))
+    assert _in_record(world)["chart-3"] == "Flow of D"
+    a.reopen()
+    _edit(a, chart_1="P for good")
+    _meet(a, b, d)
+    for doc in (world.record_layout("Main"), world.remote_layout("Main"),
+                *(_file(x, "Main") for x in (a, b, d))):
+        assert not _asked(doc)
+        assert fleet.titles({"session": doc})["chart-1"] == "P for good"
+    for x in (a, b):
+        assert not [m for m in x.state()["messages"] if "closed" in m or "put back" in m]
+
+    d.quit()
+    for x in (a, b):
+        x.reopen()
+    ask("P 2 of A", "P 2 of B")
+    e, _ = _start(world, "E", "1.4.0")
+    e.autosave()
+    _edit(e, chart_5="Speed of E")
+    _meet(a, b, e)
+    assert not _asked(world.record_layout("Main"))
+    got = _in_record(world)
+    assert (got["chart-1"], got["chart-5"]) == ("P 2 of B", "Speed of E")
+    for x in (a, b):
+        assert any("has closed 1 open question" in m for m in x.state()["messages"]), x.name
+        gone = x.py("import json\nresult = json.load(open(w._project_mgr.get(PID).path"
+                    " + '.gone', encoding='utf-8'))")
+        assert any("P 2 of A" in json.dumps(row) for row in gone), gone
+
+
+def test_a_bench_comes_back_with_a_day_of_work(world, fleet_cache):
+    """It was closed and started again without a link meanwhile. Colleagues of this version
+    and of 1.4.6 have worked on. All of it is in the project then, on every bench, in the
+    record and in the repository, once each."""
+    _need(fleet_cache, "1.4.6")
+    world.seed({"Main": SEED})
+    a, b, c = (_start(world, n, v)[0] for n, v in (
+        ("A", fleet.CURRENT), ("B", "1.4.6"), ("C", fleet.CURRENT)))
+    _meet(a, b, c)
+    for x in (a, b, c):
+        x.reopen()
+    a.offline()
+    _edit(a, chart_2="T of A")
+    _bookmark(a, "found by A")
+    chart = a.add_panel(kind="chart", title="A's own")
+    a.autosave()
+    a.quit()
+    a = world.bench("A", fleet.CURRENT)
+    a.start(hub=False)
+    a.switch()
+    _edit(a, chart_5="S of A")
+    assert not world.hub.published("A")
+    _edit(b, chart_1="P of B")
+    b.py("p = w._project_mgr.get(PID)\np.rename('Shared, by B')\nw._republish_if_hub(p)")
+    _meet(b, c)
+    c.reopen()
+    _edit(c, chart_3="F of C")
+    _bookmark(c, "found by C")
+    _meet(b, c)
+    a.attach()
+    _meet(a, b, c)
+    want = {"chart-1": "P of B", "chart-2": "T of A", "chart-3": "F of C", chart: "A's own",
+            "chart-5": "S of A", "group-4": "Turbo", "numeric-6": "Current"}
+    for doc in (world.record_layout("Main"), world.remote_layout("Main"),
+                *(_file(x, "Main") for x in (a, b, c))):
+        assert fleet.titles({"session": doc}) == want
+        assert len(doc["layout"]["panels"]) == len(want) and not _asked(doc)
+    assert sorted(_bookmarks(world)) == ["found by A", "found by C"]
+    assert world.hub.record()["name"] == "Shared, by B"
+    for x in (a, b, c):
+        st = x.reopen()
+        assert fleet.titles(st) == want, x.name
+        assert x.py("p = w._project_mgr.get(PID)\nresult = [p.name, sorted("
+                    "x['name'] for x in p.windows())]") == \
+            ["Shared, by B", ["found by A", "found by C"]]
+
+
+def test_back_to_1_4_6_with_work_no_hub_has_and_to_this_version_again(world, fleet_cache):
+    """Bench A has an edit that never went up, and a question is open, when 1.4.6 is
+    installed again. That one publishes the edit, works on, and knows nothing of our notes;
+    so it leaves them, and this version finds them again when it is back. Nothing is lost,
+    doubled or asked a second time."""
+    _need(fleet_cache, "1.4.6")
+    world.seed({"Main": SEED})
+    a, b = (_start(world, n, fleet.CURRENT)[0] for n in "AB")
+    _meet(a, b)
+    a.reopen(), b.reopen()
+    _edit(a, chart_1="P of A")
+    _edit(b, chart_1="P of B")
+    _meet(a, b)
+    a.reopen(), b.reopen()
+    a.offline()
+    _edit(a, chart_2="T, unsent")
+    a, st = _restart(world, a, "1.4.6")
+    assert fleet.titles(st)["chart-2"] == "T, unsent"
+    _meet(a, b)
+    assert _in_record(world)["chart-2"] == "T, unsent"
+    assert len(_asked(world.record_layout("Main"))) == 1
+    a.offline()                             # (as 1.4.6 does it: the hub's list is gone)
+    a.py("w._project_mgr.set_hub_offline()")
+    _edit(a, chart_3="F, by 1.4.6")
+    a, st = _restart(world, a, fleet.CURRENT)
+    _meet(a, b)
+    b.reopen()
+    _edit(b, chart_5="S of B")
+    _meet(a, b)
+    want = {"chart-1": "P of B", "chart-2": "T, unsent", "chart-3": "F, by 1.4.6",
+            "chart-5": "S of B", "group-4": "Turbo", "numeric-6": "Current"}
+    for doc in (world.record_layout("Main"), world.remote_layout("Main"),
+                *(_file(x, "Main") for x in (a, b))):
+        assert fleet.titles({"session": doc}) == want
+        assert len(doc["layout"]["panels"]) == len(want) and len(_asked(doc)) == 1
+    said = [m for m in a.state()["all_messages"] if any(t in m for t in TOLD)]
+    assert len(said) <= 1, said
+
+
+@pytest.mark.parametrize("then", [fleet.CURRENT, "1.4.6"])
+def test_killed_while_a_record_is_half_in_the_folder(world, fleet_cache, then):
+    """The process is gone after the first of three files. The next start carries on before
+    it reads the project. If a 1.4.6 starts instead, it replaces the project with the hub's
+    record, as it does with every record; and this version, back again, does not put the
+    rest of an old merge over what came since."""
+    _need(fleet_cache, "1.4.6")
+    world.seed({"Main": SEED, "Other": SEED})
+    a, b = (_start(world, n, fleet.CURRENT)[0] for n in "AB")
+    _meet(a, b)
+    a.reopen(), b.reopen()
+    a.offline()
+    _edit(a, chart_2="T of A")
+    for name in ("Main", "Other"):          # the colleague changes both, and the bookmarks
+        b.open_layout(name=name)
+        _edit(b, chart_1=f"P in {name}")
+        b.deliver()
+    _bookmark(b, "of B")
+    b.deliver()
+    assert a.py("""
+import os, threading, time
+real, done, stuck = os.replace, [], threading.Event()
+def replace(src, dst):
+    if os.sep + "taking" + os.sep in str(src):
+        done.append(dst)
+        if len(done) == 2:
+            stuck.set()
+            threading.Event().wait()        # for ever: the kill comes now
+    return real(src, dst)
+os.replace = replace
+w._hub_records.linked(True)
+w.hub._on_project_gui(bench.hub.record())
+end = time.monotonic() + 30
+while not stuck.is_set() and time.monotonic() < end:
+    bench.app.processEvents()
+result = [os.path.basename(f) for f in done]
+""") == ["Main.json", "Other.json"]
+    folder = a.py("result = w._project_mgr.get(PID).path")
+    a.kill()
+    assert os.path.exists(folder + ".taking")
+    if then != fleet.CURRENT:
+        a, _ = _start(world, "A", then)
+        _meet(a, b)
+        a.reopen()
+        _edit(a, chart_3="F by 1.4.6")
+        _meet(a, b)
+        a.quit()
+    a, st = _start(world, "A", fleet.CURRENT)
+    assert not os.path.exists(folder + ".taking")
+    _meet(a, b)
+    for doc in (world.record_layout("Main"), world.remote_layout("Main"),
+                *(_file(x, "Main") for x in (a, b))):
+        got = fleet.titles({"session": doc})
+        assert got["chart-1"] == "P in Main"
+        if then == fleet.CURRENT:
+            assert got["chart-2"] == "T of A"
+        else:
+            assert got["chart-3"] == "F by 1.4.6"
+    assert fleet.titles({"session": _file(a, "Other")})["chart-1"] == "P in Other"
+    assert _bookmarks(world) == ["of B"]
 
 
 # -- the backup floor (§8.2) -----------------------------------------------------------

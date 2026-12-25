@@ -231,6 +231,37 @@ def test_an_edit_while_a_merge_runs(qapp, pc, hub, monkeypatch):
     assert it.mgr.hub_copy(PID).to_record()["layouts"] == rec["layouts"]
 
 
+@pytest.mark.parametrize("git", [True, False])
+def test_many_records_at_a_connect_are_the_worker_s_work(qapp, pc, hub, monkeypatch, git):
+    """After a weekend every project is news when the link comes. In 1.4.6 the window stood
+    still for 0.8 s with 50 of 2 MB, because its thread wrote the layouts. Who does that can
+    be asked on a PC of any speed. Without git the way of 1.4.6 stays, so there it is that
+    thread: the question is asked right."""
+    pids = [PID, *(f"more{i}" for i in range(5))]  # (a project new here has no history yet)
+    for pid in pids[1:]:
+        hub.new({**first_record(), "id": pid, "name": pid, "git_remote": ""})
+    it = pc(pids=pids, git=git)
+    assert it.settled()
+    for pid in pids:
+        hub.colleague(pid, retitle(0, "after the weekend"))
+    gui, by_gui, by_worker = threading.get_ident(), set(), set()
+
+    def noted(real):
+        def call(path, *a, **k):
+            if isinstance(path, str) and path.startswith(os.path.dirname(it.folder)) and (
+                    "Main" in os.path.basename(path)):
+                (by_gui if threading.get_ident() == gui else by_worker).add(path)
+            return real(path, *a, **k)
+        return call
+    monkeypatch.setattr("builtins.open", noted(open))
+    monkeypatch.setattr(os, "replace", noted(os.replace))
+    hub.connect(it.w)
+    assert pump(qapp, lambda: all(map(it.mgr.is_on_hub, pids))) and it.settled()
+    monkeypatch.undo()
+    assert {titles(read(it, MAIN, pid))[0] for pid in pids} == {"after the weekend"}
+    assert (not by_gui and by_worker) if git else by_gui, (by_gui, by_worker)
+
+
 def test_nothing_waits_for_a_folder_that_is_taken(qapp, pc, hub):
     """A git merge has the folder for a second: the user interface goes on, the record comes
     after it."""
