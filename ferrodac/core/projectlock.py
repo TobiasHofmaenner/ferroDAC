@@ -46,39 +46,51 @@ class ProjectLock:
 
     def __init__(self, path: str):
         self.path, self._lock = path, threading.RLock()
-        self._depth, self.slow, self.why = 0, False, ""
+        self._owner, self._depth = 0, 0     # the thread that has it, and how many times
+        self.slow, self.why = False, ""
+
+    def _take(self, timeout: float) -> bool:
+        if not self._lock.acquire(timeout=timeout):
+            return False
+        self._owner, self._depth = threading.get_ident(), self._depth + 1
+        return True
+
+    def _give(self) -> None:
+        self._depth -= 1
+        self._owner = self._owner if self._depth else 0
+        self._lock.release()
 
     @contextmanager
     def hold(self, why: str, timeout: "float | None" = None, slow: bool = False):
         """A worker, alone in the folder. ``why`` is what others are told who find it held.
         ``timeout`` in seconds, None waits as long as it takes; ``slow``: it may take longer
         than a few milliseconds, so the GUI must not wait for it."""
-        if not self._lock.acquire(timeout=-1 if timeout is None else timeout):
-            raise LockTimeout(f"{self.path} is held by: {self.why}")
+        if not self._take(-1 if timeout is None else timeout):
+            raise LockTimeout(f"{self.path} is held by: {self.why or 'the user interface'}")
         was = self.slow, self.why
-        self._depth, self.slow, self.why = self._depth + 1, slow or self.slow, why
+        self.slow, self.why = slow or self.slow, why
         try:
             yield
         finally:
-            self._depth, (self.slow, self.why) = self._depth - 1, was
-            self._lock.release()
+            self.slow, self.why = was
+            self._give()
 
     @contextmanager
     def let_go(self):
         """Not held in here, however often this thread has taken it. Nothing, if it has not."""
-        mine = self._lock._is_owned()
-        n, was = (self._depth, (self.slow, self.why)) if mine else (0, None)
-        if mine:
-            self._depth, self.slow, self.why = 0, False, ""
-            for _ in range(n):
-                self._lock.release()
+        n = self._depth if self._owner == threading.get_ident() else 0
+        was = self.slow, self.why
+        if n:
+            self.slow, self.why = False, ""
+        for _ in range(n):
+            self._give()
         try:
             yield
         finally:
-            if mine:
-                for _ in range(n):
-                    self._lock.acquire()
-                self._depth, (self.slow, self.why) = n, was
+            for _ in range(n):
+                self._take(-1)
+            if n:
+                self.slow, self.why = was
 
     @contextmanager
     def brief(self):
@@ -86,17 +98,14 @@ class ProjectLock:
         that is not slow, and never longer than ``PATIENCE``. Beside a slow one, git's own
         merge, it writes at once, as up to 1.4.6; the sync finds such a write
         (``_merge_settled``, ``_keep_newest``). Yields whether it has the lock."""
-        end, got = time.monotonic() + self.PATIENCE, False
-        while not (got := self._lock.acquire(timeout=0.002)):
+        end = time.monotonic() + self.PATIENCE
+        while not (got := self._take(0.002)):
             if self.slow or time.monotonic() > end:
                 break
-        if got:
-            self._depth += 1
-        elif not self.slow:
+        if not got and not self.slow:
             log.warning("wrote into %s without its lock, held by: %s", self.path, self.why)
         try:
             yield got
         finally:
             if got:
-                self._depth -= 1
-                self._lock.release()
+                self._give()

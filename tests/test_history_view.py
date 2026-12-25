@@ -60,7 +60,7 @@ def test_pull_takes_a_file_written_while_it_fetches(qapp, tmp_path, git_isolated
     real, done = ra._remote_op, []
 
     def op(*args, **kw):
-        if args[0] == "pull" and not done:
+        if args[0] == "fetch" and not done:
             done.append(1)
             (a / "f.txt").write_text("mine\n2\n3\n4\n5\n")
         return real(*args, **kw)
