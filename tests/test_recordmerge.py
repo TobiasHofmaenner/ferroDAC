@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import random
+from dataclasses import replace
 
 import pytest
 from sharedstate_files import file_of
@@ -13,7 +14,7 @@ from ferrodac.core import recordmerge as R
 from ferrodac.core.projects import Project, _safe, canonical_layout
 from ferrodac.core.sharedstate import Side, open_conflicts
 from ferrodac.net import convert
-from tests.fleet.contents import first_record, layout_doc, open_marks, panel, slider
+from tests.fleet.contents import first_record, iso, layout_doc, open_marks, panel, slider
 from tests.fleet.sim import wire
 
 ME = Side(1_766_000_000.0, "", "Anna", "Durga", R.VERSION)
@@ -324,8 +325,11 @@ def test_a_publish_that_may_be_in_the_record(taken):
     assert titles(got.files) == ["theirs", "b", "ours, renamed"] and not got.asked
 
 
-def test_what_names_a_reading_follows_its_new_id():
-    """Also through both steps: the hub did not take our reading, a colleague's has its id."""
+@pytest.mark.parametrize("ours_first", [False, True])
+def test_what_names_a_reading_follows_its_new_id(ours_first):
+    """The later one of the two gets a new id. A name that was given here is our reading's, also
+    when it is the colleague's that is called otherwise from now on. Also through both steps:
+    the hub did not take our reading, a colleague's has its id."""
     def layout(*readings):
         doc = layout_doc([panel("image-1", "b1", "a")])
         doc["layout"]["detectors"] = [{"id": "det1", "name": n, "sink": "image-1",
@@ -333,15 +337,17 @@ def test_what_names_a_reading_follows_its_new_id():
         return json.dumps(doc)
     base, sent, rec = (record(v, layouts={"X": layout(*r)}) for v, r in (
         (5, []), (6, ["ours"]), (6, ["theirs"])))
+    me = replace(ME, at=1.0 if ours_first else ME.at)
+    sent["modified"] = iso(me.at)
     files = {**R.documents(sent), "source_names.json": b'{"names": {"cv/det1": "Chamber"}}'}
     for more in ({}, {"sent": sent}):
-        got = R.take_in(files, R.documents(base), rec, ME, **more)
+        got = R.take_in(files, R.documents(base), rec, me, **more)
         ids = {d["name"]: d["id"] for d in json.loads(got.files[X])["layout"]["detectors"]}
-        assert set(ids) == {"ours", "theirs"} and len(set(ids.values())) == 2
+        assert set(ids) == {"ours", "theirs"} and (ids["ours"] == "det1") == ours_first
         assert json.loads(got.files["source_names.json"]) == {
             "names": {"cv/" + ids["ours"]: "Chamber"}}
         new = got.renamed.get(X, {}).get("reader", {})
-        assert new.get("det1", "det1") == ids["ours"], got.renamed
+        assert new.get("det1", "det1") == ids["ours"]
 
 
 # --- the base of the next merge ---------------------------------------------------------------------------------

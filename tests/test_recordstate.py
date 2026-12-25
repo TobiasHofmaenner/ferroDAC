@@ -17,7 +17,7 @@ from ferrodac.core import recordmerge as R
 from ferrodac.core import recordstate as S
 from ferrodac.core.projectlock import LockTimeout, project_lock
 from ferrodac.core.sharedstate import Side
-from tests.fleet.contents import PID, T0, first_record, layout_doc, open_marks, panel
+from tests.fleet.contents import PID, T0, first_record, iso, layout_doc, open_marks, panel
 from tests.fleet.disk import Disk
 from tests.fleet.sim import wire
 
@@ -119,10 +119,17 @@ def titles(files, rel=MAIN):
 def both_changed(root):
     """A bench comes back with edits of its own, and the hub has a newer record. Everything
     a take-in does happens at once: a file that comes, one that goes, one that is merged with
-    a question and a new id, one that cannot be read."""
+    a question, a reading that gets a new id and has its name in another file, a layout that
+    cannot be read."""
     rec = first_record()
     rec["layouts"]["Damaged"] = rec["layouts"]["Second"]
     pc = Pc(root, rec)
+
+    def reading(text, name):                # both have added one, with the same id
+        doc = json.loads(text)
+        doc["layout"]["detectors"] = [
+            {"id": "det1", "name": name, "sink": "image-1", "roi": [len(name), 2, 3, 4]}]
+        return json.dumps(doc, indent=2)
 
     def ours(panels):
         panels[0]["title"] = "from here"
@@ -130,7 +137,8 @@ def both_changed(root):
     pc.layout(ours)
     pc.write({"sources.json": b'{"sources": [{"key": "s0"}, {"key": "s1"}, {"key": "s9"}]}',
               "layouts/Damaged.json": b'{"half',
-              "source_names.json": b'{"names": {"s0": "Pressure"}}'})
+              MAIN: reading(pc.files()[MAIN], "ours").encode(),
+              "source_names.json": b'{"names": {"cv/det1": "Water"}}'})
     pc.store.write("offline", {"base": rec["version"], "at": T0})
 
     def theirs(panels):
@@ -141,7 +149,9 @@ def both_changed(root):
     del layouts["Second"]
     layouts["New"] = json.dumps(layout_doc([panel("chart-1", "bNew", "t")]))
     layouts["Damaged"] = layouts["New"].replace("bNew", "bRepaired")
-    pc.hub = by_colleague({**pc.hub, "layouts": layouts}, theirs, name="renamed there")
+    layouts["Main"] = reading(layouts["Main"], "theirs")
+    pc.hub = by_colleague({**pc.hub, "layouts": layouts}, theirs, name="renamed there",
+                          modified=iso(T0 - 100))       # (the later one gets the new id: ours)
     return pc
 
 
@@ -155,8 +165,13 @@ def said(rec):
 def check_both_changed(pc):
     assert not R.news(pc.files(), pc.hub, True)
     t = titles(pc.hub)
-    assert (t["bHere"], t["bThere"]) == ("new here", "new there") and "bMain3" not in t
+    assert (t.get("bHere"), t.get("bThere")) == ("new here", "new there") and "bMain3" not in t
     assert len(t) == 5
+    names = {f"cv/{d['id']}": d["name"]
+             for d in json.loads(pc.hub["layouts"]["Main"])["layout"]["detectors"]}
+    (key, name), = json.loads(pc.files()["source_names.json"])["names"].items()
+    assert sorted(names.values()) == ["ours", "theirs"]
+    assert (names.get(key), name) == ("ours", "Water") and key != "cv/det1"
     (_rel, question), = open_marks(R.documents(pc.hub))
     assert "from here" in str(question) and "from there" in str(question)
     assert pc.hub["name"] == "renamed there"
@@ -170,13 +185,13 @@ def check_both_changed(pc):
     assert not pc.records.busy
 
 
-def test_the_same_comes_out_wherever_the_power_goes(tmp_path):
-    """Before every step on the disk, and again before every step of what follows, as often
-    as one likes: every state the disk can be left in is started from once. The hub may have
-    our publish by then, or not."""
-    pc = both_changed(tmp_path)
+def cut_everywhere(root):
+    """The power goes before every step on the disk, and again before every step of what
+    follows, as often as one likes: every state the disk can be left in is started from once.
+    The hub may have our publish by then, or not. Returns how many states there are."""
+    pc = both_changed(root)
     result, states = None, 0
-    with Disk(tmp_path) as disk:
+    with Disk(root) as disk:
         todo, seen = [(dict(disk.safe), pc.hub)], set()
 
         def left_like_this():
@@ -199,7 +214,31 @@ def test_the_same_comes_out_wherever_the_power_goes(tmp_path):
             check_both_changed(pc)
             result = result or said(pc.hub)
             assert said(pc.hub) == result
-    assert states > 30
+    return states
+
+
+def test_the_same_comes_out_wherever_the_power_goes(tmp_path):
+    assert cut_everywhere(tmp_path) > 30
+
+
+@pytest.mark.parametrize("what", ["the files", "the folders", "the journal", "what is put aside"])
+def test_and_that_would_notice_what_is_not_safe(tmp_path, monkeypatch, what):
+    if what == "the files":
+        monkeypatch.setattr(S, "_on_disk", lambda path: None)
+    elif what == "the folders":
+        if sys.platform == "win32":
+            pytest.skip("they cannot be flushed there, and need not")
+        flush = S._names_on_disk
+        monkeypatch.setattr(S, "_names_on_disk", lambda folder: (
+            None if os.path.basename(folder) == "layouts" else flush(folder)))
+    elif what == "the journal":
+        write = S.RecordStore.write
+        monkeypatch.setattr(S.RecordStore, "write", lambda self, kind, data: (
+            None if kind == "taking" else write(self, kind, data)))
+    else:
+        monkeypatch.setattr(S.RecordStore, "keep", lambda self, rel, data: "")
+    with pytest.raises((AssertionError, FileNotFoundError, ValueError)):
+        cut_everywhere(tmp_path)
 
 
 def test_the_same_comes_out_whenever_the_disk_refuses(tmp_path):

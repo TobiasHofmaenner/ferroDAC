@@ -291,11 +291,11 @@ def take_in(files: Files, base: Files, rec: dict, me: Side,
     (a crash, a broken link). Then it may be in ``rec``, with a colleague's changes on top.
     So what we did is put onto ``rec`` in two steps, base -> sent and sent -> files. In one
     step a chart of ours that comes back would look like a second new one."""
-    files = _channels_once(files)
-    rest = {rel: files[rel] for rel in FOLLOWERS if rel in files}   # the same on all sides
-    base, theirs, first = {**base, **rest}, {**documents(rec), **rest}, None
+    before = files
+    files = {r: v for r, v in _channels_once(files).items() if r not in FOLLOWERS}
+    theirs, first = documents(rec), None
     if sent is not None:
-        ours = {**documents(sent), **rest}
+        ours = documents(sent)
         first = merge_trees(base, ours, theirs, (
             Side(_when(sent), str(sent["version"]), me.by, me.bench, VERSION, record=True),
             hub_side(rec)))
@@ -307,6 +307,9 @@ def take_in(files: Files, base: Files, rec: dict, me: Side,
     if first is not None:
         got.renamed = _one_after_the_other(first.renamed, got.renamed)
         got.aside[:0] = first.aside
+    # What no record carries names our items, so it goes by our new ids alone.
+    got.files.update({r: v for r, v in {**before, **follow_ids(before, got.renamed)}.items()
+                      if r in FOLLOWERS})
     return got
 
 
