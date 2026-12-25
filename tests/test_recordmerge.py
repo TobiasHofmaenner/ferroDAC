@@ -1,0 +1,470 @@
+"""``core/recordmerge``: a hub record merged into the files of a folder, and the record made
+from them. Files are ``{relpath: bytes}`` here, nothing is on a disk."""
+
+from __future__ import annotations
+
+import json
+import random
+
+import pytest
+from sharedstate_files import file_of
+
+from ferrodac.core import recordmerge as R
+from ferrodac.core.projects import Project, _safe, canonical_layout
+from ferrodac.core.sharedstate import Side, open_conflicts
+from ferrodac.net import convert
+from tests.fleet.contents import first_record, layout_doc, open_marks, panel, slider
+from tests.fleet.sim import wire
+
+ME = Side(1_766_000_000.0, "", "Anna", "Durga", R.VERSION)
+X = "layouts/X.json"
+
+
+def record(version=6, **more):
+    return {**first_record(), "version": version, **more}
+
+
+def text(*names, **more):
+    """A layout with a chart per name; the chart itself is told by its place."""
+    return json.dumps({**layout_doc([
+        panel(f"chart-{i}", f"b{i}", t) for i, t in enumerate(names, 1)]), **more}, indent=2)
+
+
+def titles(files, rel=X):
+    return [p["title"] for p in json.loads(files[rel])["layout"]["panels"]]
+
+
+def take(base, rec, files, **more):
+    """The three as {layout name: text}, the rest of the project is the same everywhere."""
+    base, rec, files = (record(v, layouts=t) for v, t in ((5, base), (6, rec), (5, files)))
+    return R.take_in(R.documents(files), R.documents(base), rec, ME, **more)
+
+
+# --- what comes out: base / record / files (DESIGN) ---------------------------------------------------
+
+A, B, C = text("a"), text("b"), text("c")
+HALF = A[:40]
+
+
+@pytest.mark.parametrize("base, theirs, ours, result, asks", [
+    ("", A, "", ["a"], False),              # a new layout
+    (A, "", A, None, False),                # deleted there
+    (A, "", B, ["b"], True),                # deleted there, changed here: it stays, and asks
+    (A, A, "", None, False),                # deleted here
+    (A, B, "", ["b"], True),                # deleted here, changed there: it comes back
+    (A, B, A, ["b"], False),                # changed there
+    (A, A, B, ["b"], False),                # changed here
+    (A, B, B, ["b"], False),                # the same on both sides
+    ("", A, A, ["a"], False),
+    (A, B, C, ["c"], True),                 # both: one is in force, both are in the question
+], ids=range(10))
+def test_one_layout(base, theirs, ours, result, asks):
+    got = take(*({"X": t} if t else {} for t in (base, theirs, ours)))
+    assert (titles(got.files) if X in got.files else None) == result
+    assert bool(got.asked) == bool(open_marks(got.files)) == asks and not got.aside
+    if asks:
+        assert all(t[0] in str(open_marks(got.files)) for t in ("a", "b") if t in str(ours + theirs))
+
+
+def test_a_layout_that_was_renamed_there_and_edited_here():
+    """A record knows a renamed layout as one that went and one that came."""
+    got = take({"X": A}, {"Y": A}, {"X": B})
+    assert titles(got.files) == ["b"] and titles(got.files, "layouts/Y.json") == ["a"]
+    assert len(got.asked) == 1
+
+
+def test_a_new_chart_on_both_sides():
+    """They have the same id, and are two."""
+    got = take({"X": A}, {"X": text("a", "theirs")}, {"X": text("a", "ours")})
+    assert sorted(titles(got.files)) == ["a", "ours", "theirs"] and not got.asked
+    ids = [p["id"] for p in json.loads(got.files[X])["layout"]["panels"]]
+    assert len(set(ids)) == 3
+    renamed = got.renamed.get(X, {}).get("panels", {})
+    assert set(renamed) <= {"chart-2"}      # (whose id is a new one, the ids decide)
+
+
+@pytest.mark.parametrize("base, theirs, ours, result, aside", [
+    (A, B, HALF, B, HALF),                  # ours: the record's, our bytes are put aside
+    ("", B, HALF, B, HALF),
+    (A, HALF, C, C, HALF),                  # the record's: ours, which goes up and repairs it
+    (A, HALF, HALF + " ", HALF, HALF + " "),        # neither: what everybody has
+    (A, A, HALF, A, HALF),                  # it is repaired although nobody changed it
+], ids=str.split("ours new_and_ours theirs neither ours_alone"))
+def test_a_layout_that_cannot_be_read(base, theirs, ours, result, aside):
+    old, new = (record(v, layouts={"X": t} if t else {}) for v, t in ((5, base), (6, theirs)))
+    files = {**R.documents(old), X: ours.encode()}
+    got = R.take_in(files, R.documents(old), new, ME)
+    if result == HALF:
+        assert got.files[X] == HALF.encode()
+    else:
+        assert titles(got.files) == titles({X: result.encode()})
+    assert [(rel, raw) for rel, raw, _why in got.aside] == [(X, aside.encode())]
+    # and it is never news: an unreadable file is neither an edit nor a deletion
+    assert not R.news({**R.documents(new), X: HALF.encode()}, new, own=True)
+    assert R.record_of({**R.documents(new), X: HALF.encode()}, new, 7)["layouts"] == new["layouts"]
+
+
+def test_names_that_differ_only_in_case_are_two_layouts():
+    """Here. What a disk makes of them is recordstate's."""
+    got = take({"Main": A}, {"Main": A, "main": B}, {"Main": C})
+    assert titles(got.files, "layouts/Main.json") == ["c"]
+    assert titles(got.files, "layouts/main.json") == ["b"]
+
+
+def test_a_channel_that_stands_twice_counts_once():
+    """git's line merge makes that of two equal additions. Deleted there, it is gone."""
+    rec, twice = record(5), b'{"sources": [{"key": "s0"}, {"key": "s1"}, {"key": "s0", "l": 1}]}'
+    files = {**R.documents(rec), "sources.json": twice}
+    assert R.record_of(files, rec, 6)["sources"] == ["s0", "s1"]
+    got = R.take_in(files, R.documents(record(5, sources=["s0", "s1"])),
+                    record(sources=["s1", "s3"]), ME)
+    assert R.record_of(got.files, rec, 7)["sources"] == ["s1", "s3"]
+
+
+def test_an_arrangement_that_only_a_record_has_lost():
+    """A 1.4.0 has written the layout without it, and git has brought that here."""
+    arranged = {"arrangement": {"shared_at": "2026-12-20T10:00:00+00:00", "areas": {}}}
+    got = take({"X": text("a", "b", **arranged)}, {"X": text("a", "theirs", **arranged)},
+               {"X": text("ours", "b")})
+    assert titles(got.files) == ["ours", "theirs"]
+    assert "arrangement" in json.loads(got.files[X])
+
+
+# --- nothing of our own: exactly the record --------------------------------------------------------------
+
+NAMES = ["Main", "ä ö", "a.b", "x (copy)", " lead", "CON", "läyout—dash", "a_b", "..hidden",
+         "Trailing.", "main"]
+
+
+def some_files(rng):
+    """A folder as anybody may have left it: other line ends, a byte order mark, numbers and
+    texts of every kind, keys nobody knows."""
+    files = {}
+    for name in rng.sample(NAMES, rng.randrange(5)):
+        doc = layout_doc([panel(f"chart-{i}", f"b{i}", rng.choice(
+            ["t", "ä\u2028", "\U0001f600", 'a\\"b', "\x00x"])) for i in range(1, rng.randrange(2, 5))])
+        if rng.random() < .5:
+            doc["later"] = rng.choice([1, 1.0, 1e300, -0.0, None, {}, [], "", True, 2 ** 70])
+        raw = json.dumps(doc, indent=rng.choice([None, 2]), ensure_ascii=rng.random() < .5)
+        raw = raw.replace("\n", "\r\n") if rng.random() < .3 else raw
+        files[f"layouts/{_safe(name)}.json"] = \
+            (b"\xef\xbb\xbf" if rng.random() < .1 else b"") + raw.encode()
+    files["project.json"] = json.dumps({
+        "id": "p0", "name": rng.choice(["n", "m"]), "version": 3, "created": "2026-12-01",
+        "description": rng.choice(["", "d\r\ne"]), "favorites": {"windows": rng.choice([
+            [], [{"name": "a", "t0": 0, "t1": 1}], [{"name": "", "t0": "5", "t1": 7}],
+            [{"name": "a", "t0": 1766000000.123456789, "t1": None}]])},
+        "span": rng.choice([None, {"t0": 1766000000, "t1": None},
+                            {"t0": 1766000000.5, "t1": 1766000001}]),
+        "git_remote": rng.choice(["", "http://h/g.git"]), "filters": {"a": 1}}).encode()
+    if rng.random() < .8:
+        files["sources.json"] = json.dumps({"sources": rng.choice([
+            [], [{"key": "b"}, {"key": "a"}], [{"key": "a", "x": 1}], ["a", "b"]])}).encode()
+    return files
+
+
+def test_a_record_is_the_same_after_the_network_and_after_the_hub(tmp_path):
+    """No news in what comes back, else every bench would answer it."""
+    rng = random.Random(1)
+    for i in range(200):
+        files = some_files(rng)
+        rec = R.record_of(files, {"git_remote": ""}, 4)
+        back = wire(rec)
+        hub = Project(str(tmp_path / str(i)))       # as the hub stores a record
+        hub.apply_record(rec)
+        again = wire(Project(hub.path).to_record())
+        for r in (back, again):
+            assert not R.news(files, r, own=True), files
+            # and what a bench makes of it says the same
+            assert not R.news(R.documents(r), r, own=True)
+
+
+def test_a_bench_with_nothing_of_its_own_has_exactly_the_record():
+    """So it has no reason to answer. What a record does not carry stays: also a campaign
+    and an address, when it comes without them. (Nobody can take those away; it is a hub from
+    before there were campaigns that leaves them out.)"""
+    rng, more = random.Random(2), {"source_names.json": b'{"names": {"a": "A"}}'}
+    for _ in range(200):
+        old, new = (wire(R.record_of(some_files(rng), {}, v)) for v in (5, 6))
+        files = {**R.documents(old), **more}
+        meta = json.loads(files["project.json"])
+        files["project.json"] = json.dumps({**meta, "filters": {"a": 1}}).encode()
+        got = R.take_in(files, R.documents(old), new, ME)
+        for keys in (("span_t0", "span_t1"), ("git_remote",)):
+            if keys[0] not in new:
+                new = {**new, **{k: old[k] for k in keys if k in old}}
+        assert not R.news(got.files, new, own=True) and not got.asked and not got.aside
+        assert got.files.keys() == R.documents(new).keys() | more.keys()
+        for rel, raw in R.documents(new).items():
+            if R.is_layout(rel):
+                assert json.loads(got.files[rel]) == json.loads(raw.decode("utf-8-sig"))
+        assert got.files["source_names.json"] == more["source_names.json"]
+        assert json.loads(got.files["project.json"])["filters"] == {"a": 1}
+
+
+@pytest.mark.parametrize("version", ["1.4.0", "1.4.6"])
+@pytest.mark.parametrize("name", ["record.json", "record_cleared.json"])
+def test_records_of_released_versions(version, name):
+    """As the hub has them, and the folders that hold them."""
+    rec = json.loads(file_of(version, "hub", name))
+    for r in (rec, wire(convert.project_from_proto(convert.project_to_proto(rec)))):
+        assert not R.news(R.documents(r), rec, own=True)
+    folder = {n: file_of(version, "hub", n) for n in ("project.json", "sources.json")}
+    folder.update({k: v for k, v in R.documents(rec).items() if R.is_layout(k)})
+    assert bool(R.news(folder, rec, own=True)) == (name == "record_cleared.json")
+    new = {**rec, "version": 99, "name": "another"}
+    got = R.take_in(folder, R.documents(rec) if name == "record.json" else folder, new, ME)
+    assert not R.news(got.files, new, own=True)
+
+
+# --- documents and records ---------------------------------------------------------------------------------
+
+def test_a_record_of_strange_files():
+    """What git brings may be anything. It must not stop the bench, nor delete anything."""
+    last = record(5)
+    good = R.documents(last)
+    for odd in (b"[]", b"3", b'"x"', b"null", b"", b"{", b"\xff\xfe", b"[" * 5000):
+        for rel in ("project.json", "sources.json", "layouts/Main.json"):
+            files = {**good, rel: odd}
+            assert not R.news(files, last, own=True), (rel, odd)
+            rec = R.record_of(files, last, 6)
+            assert (rec["id"], rec["name"], rec["sources"]) == ("p0", "n0", ["s0", "s1", "s2"])
+            R.take_in(files, good, record(name="new"), ME)
+    meta = {"id": "p0", "name": 5, "favorites": [1], "span": "x", "created": None,
+            "description": {"a": 1}, "git_remote": 7}
+    rec = R.record_of({"project.json": json.dumps(meta).encode(),
+                       "sources.json": b'{"sources": [null, 5, {"key": 6}, {"x": 1}]}'}, last, 6)
+    assert wire(rec) and rec["name"] == "5" and rec["windows"] == [] and rec["sources"] == ["5", "6"]
+    windows = {"favorites": {"windows": [1, {"name": 3, "t0": "x", "t1": [1]}, {"t0": 10 ** 400}]}}
+    rec = R.record_of({"project.json": json.dumps(windows).encode()}, last, 6)
+    assert wire(rec)["windows"] and rec["windows"][0] == {"name": "3", "t0": 0.0, "t1": 0.0}
+
+
+def test_no_channel_list_is_an_empty_one_and_a_damaged_one_says_nothing():
+    last = record(5)
+    files = {r: v for r, v in R.documents(last).items() if r != "sources.json"}
+    assert R.record_of(files, last, 6)["sources"] == []
+    for odd in (b'{"sources": 3}', b'{"other": []}'):
+        assert R.record_of({**files, "sources.json": odd}, last, 6)["sources"] == last["sources"]
+
+
+def test_a_password_in_the_address_does_not_get_into_a_record():
+    last = record(5)
+    files = R.documents({**last, "git_remote": "https://anna:secret@hub/git/p0.git"})
+    assert "secret" not in str(R.record_of(files, last, 6))
+    assert not R.news(R.documents(last), last, own=True)
+    # and a folder without an address does not take it from the others
+    assert R.record_of(R.documents({**last, "git_remote": ""}), last, 6)["git_remote"]
+
+
+def test_an_empty_record_speaks_of_nothing():
+    """A project that was made here, and no hub has answered yet."""
+    assert R.documents({}) == R.documents({"version": 0}) == {}
+    assert R.news(R.documents(record(5)), {"version": 0})
+
+
+# --- news ----------------------------------------------------------------------------------------------------
+
+def test_what_is_no_news():
+    rec = record(5)
+    files = R.documents(rec)
+    doc = json.loads(files["layouts/Main.json"])
+    doc["layout"] = dict(reversed(doc["layout"].items()))
+    raw = b"\xef\xbb\xbf" + json.dumps(doc).replace("{", "{\r\n").encode()
+    assert not R.news({**files, "layouts/Main.json": raw}, rec, own=True)
+    one = files["layouts/Main.json"].replace(b"1.0", b"1")
+    assert not R.news({**files, "layouts/Main.json": one}, rec)
+    assert not R.news({**files, "source_names.json": b'{"names": {"a": "b"}}'}, rec, own=True)
+    meta = json.loads(files["project.json"])
+    assert not R.news({**files, "project.json": json.dumps(
+        {**meta, "version": 77, "modified": "x", "filters": {"a": 1}}).encode()}, rec, own=True)
+
+
+@pytest.mark.parametrize("what, change", [
+    ("slider", lambda d: d["layout"]["panels"][-3]["state"].update(pos=.7)),
+    ("toggle", lambda d: d["layout"]["panels"][-2]["state"].update(on=True)),
+    ("group box", lambda d: d["layout"]["panels"][-1]["state"].update(dock="BBBB")),
+    ("order", lambda d: d["layout"]["panels"].reverse()),
+])
+def test_what_1_4_6_compares_is_news_only_after_an_edit_here(what, change):
+    """A slider that was moved goes up with the user's edit. That it stands elsewhere is no
+    reason to publish: two benches would answer each other for ever."""
+    doc = layout_doc([panel("chart-1", "b1", "a"), panel("chart-2", "b2", "b"), slider(.1),
+                      {"id": "toggle-1", "kind": "toggle", "title": "H",
+                       "state": {"on": False, "label": "On"}},
+                      {"id": "group-1", "kind": "group", "title": "G", "state": {"dock": "AAAA"}}])
+    rec = record(5, layouts={"X": json.dumps(doc)})
+    before = canonical_layout(doc["layout"])
+    change(doc)
+    files = {**R.documents(rec), X: json.dumps(doc).encode()}
+    assert not R.news(files, rec)
+    assert R.news(files, rec, own=True) == ([X] if canonical_layout(doc["layout"]) != before else [])
+
+
+def test_an_arrangement_and_an_address_are_news_only_after_an_edit_here():
+    rec = record(5, layouts={"X": A})
+    doc = {**json.loads(A), "arrangement": {"shared_at": "2026-12-20T10:00:00+00:00", "areas": {}}}
+    files = {**R.documents(rec), X: json.dumps(doc).encode()}
+    assert not R.news(files, rec) and R.news(files, rec, own=True) == [X]
+    files = R.documents({**rec, "git_remote": "http://hub/other.git"})
+    assert not R.news(files, rec) and R.news(files, rec, own=True) == ["project.json"]
+
+
+# --- a publish whose answer never came ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("taken", [True, False])
+def test_a_publish_that_may_be_in_the_record(taken):
+    """The hub had taken our new chart, or not, a colleague has changed something since, and
+    so have we. The chart is there once."""
+    base = record(5, layouts={"X": text("a", "b")})
+    sent = record(6, layouts={"X": text("a", "b", "ours")})
+    rec = record(7, layouts={"X": text("theirs", "b", *["ours"] * taken)})
+    files = {**R.documents(sent), X: text("a", "b", "ours, renamed").encode()}
+    got = R.take_in(files, R.documents(base), rec, ME, sent=sent)
+    assert titles(got.files) == ["theirs", "b", "ours, renamed"] and not got.asked
+
+
+def test_what_names_a_reading_follows_its_new_id():
+    """Also through both steps: the hub did not take our reading, a colleague's has its id."""
+    def layout(*readings):
+        doc = layout_doc([panel("image-1", "b1", "a")])
+        doc["layout"]["detectors"] = [{"id": "det1", "name": n, "sink": "image-1",
+                                       "roi": [len(n), 2, 3, 4]} for n in readings]
+        return json.dumps(doc)
+    base, sent, rec = (record(v, layouts={"X": layout(*r)}) for v, r in (
+        (5, []), (6, ["ours"]), (6, ["theirs"])))
+    files = {**R.documents(sent), "source_names.json": b'{"names": {"cv/det1": "Chamber"}}'}
+    for more in ({}, {"sent": sent}):
+        got = R.take_in(files, R.documents(base), rec, ME, **more)
+        ids = {d["name"]: d["id"] for d in json.loads(got.files[X])["layout"]["detectors"]}
+        assert set(ids) == {"ours", "theirs"} and len(set(ids.values())) == 2
+        assert json.loads(got.files["source_names.json"]) == {
+            "names": {"cv/" + ids["ours"]: "Chamber"}}
+        new = got.renamed.get(X, {}).get("reader", {})
+        assert new.get("det1", "det1") == ids["ours"], got.renamed
+
+
+# --- the base of the next merge ---------------------------------------------------------------------------------
+
+def test_two_benches_that_kept_the_same_chart_have_it_once():
+    """Deleted at the hub, changed by both of them, and they come back one after the other."""
+    base, gone = (record(v, layouts={"X": text(*t)}) for v, t in ((5, ["a", "b"]), (6, ["a"])))
+    kept, bases = [], []
+    for title in ("one", "two"):
+        got = R.take_in({**R.documents(base), X: text("a", title).encode()},
+                        R.documents(base), gone, ME)
+        assert titles(got.files) == ["a", title] and len(got.asked) == 1
+        kept.append(got.files)
+        bases.append(R.next_base(R.documents(base), R.documents(gone), got.files))
+        assert titles(bases[-1]) == ["a", "b"], "as both last had it"
+    first = R.record_of(kept[0], gone, 7)
+    got = R.take_in(kept[1], bases[1], first, ME)
+    assert len(titles(got.files)) == 2 and any("one" in str(m) and "two" in str(m)
+                                               for _rel, m in open_marks(got.files))
+
+
+def test_a_whole_layout_that_was_kept_stays_in_the_base_too():
+    base, gone = record(5, layouts={"X": A}), record(6, layouts={})
+    files = {**R.documents(base), X: B.encode()}
+    got = R.take_in(files, R.documents(base), gone, ME)
+    assert R.next_base(R.documents(base), R.documents(gone), got.files)[X] == \
+        R.documents(base)[X]
+    clean = R.take_in(R.documents(base), R.documents(base), gone, ME)
+    assert R.next_base(R.documents(base), R.documents(gone), clean.files) == R.documents(gone)
+
+
+def test_an_edit_from_before_a_question_is_no_answer_to_it():
+    base, gone = (record(v, layouts={"X": text(*t)}) for v, t in (
+        (5, ["a", "b"]), (6, ["a"])))
+    got = R.take_in({**R.documents(base), X: text("a", "kept").encode()},
+                    R.documents(base), gone, ME)
+    asks = R.record_of(got.files, gone, 7)          # the hub's record with the question
+    # another bench has an unsent edit of another chart when that arrives
+    here = R.take_in({**R.documents(base), X: text("mine", "b").encode()},
+                     R.documents(base), asks, ME)
+    assert titles(here.files) == ["mine", "kept"] and open_marks(here.files)
+    after = R.next_base(R.documents(base), R.documents(asks), here.files)
+    assert "_conflicts" not in after[X].decode() or not open_marks(after)
+    # its next merge must not see the question as answered
+    later = R.record_of(here.files, asks, 8)
+    again = R.take_in(here.files, after, {**later, "name": "x"}, ME)
+    assert open_marks(again.files)
+
+
+# --- what went away -----------------------------------------------------------------------------------------------
+
+def asked():
+    got = take({"X": A}, {"X": B}, {"X": C})
+    (_rel, mark), = open_marks(got.files)
+    return got.files, mark
+
+
+def test_a_question_that_went_away_without_an_edit():
+    files, mark = asked()
+    doc = json.loads(files[X])
+    del doc["_conflicts"]
+    without = {**files, X: json.dumps(doc).encode()}
+    assert R.unanswered(files, without) == [(X, mark)]
+    assert R.unanswered(files, files) == R.unanswered(without, files) == []
+    doc["layout"]["panels"][0]["title"] = "decided"
+    assert R.unanswered(files, {**files, X: json.dumps(doc).encode()}) == []
+    assert R.unanswered(files, {r: v for r, v in files.items() if r != X}) == []
+    assert R.unanswered(files, {**files, X: b"{half"}) == []
+
+
+def test_changes_one_entry_per_thing():
+    a = R.documents(record(5, layouts={"X": text("a", "b"), "Y": A}))
+    b = R.documents(record(6, layouts={"X": text("a2"), "Z": A}, name="n1",
+                           sources=["s0", "s1", "s2", "s3"], windows=[]))
+    got = {(rel, path[-1] if path else ""): v for (rel, path), v in R.changes(a, b).items()}
+    assert got == {
+        (X, "title"): ('"a"', '"a2"'), (X, "0 chart-2"): ('"b"', None),
+        ("layouts/Y.json", ""): ("there", None), ("layouts/Z.json", ""): (None, "there"),
+        ("project.json", "name"): ('"n0"', '"n1"'), ("sources.json", "0 s3"): (None, "s3"),
+        **{("project.json", path[-1]): v for (rel, path), v in R.changes(a, b).items()
+           if "windows" in path}}
+    assert R.changes(a, a) == {}
+    for (rel, path), (old, new) in R.changes(a, b).items():
+        assert (R.value(a, rel, path), R.value(b, rel, path)) == (old, new)
+
+
+def test_what_a_record_has_taken_back():
+    """``mine``: a chart that was renamed twice, one that was made, a layout, one deleted."""
+    now = {"X": text("two", "made", "x"), "New": A}
+    title = next(p for (_r, p) in R.changes(*(R.documents(record(layouts={"X": text(t)}))
+                                              for t in "ab")))
+    made = next(p for (_r, p) in R.changes(*(R.documents(record(layouts={"X": text(*t)}))
+                                             for t in (["a"], ["a", "made"]))))
+    mine = [[X, title, '"two"', ['"zero"', '"one"'], 1.0], [X, made, '"made"', [None], 1.0],
+            ["layouts/New.json", (), "there", [None], 1.0],
+            ["layouts/Old.json", (), None, ["there"], 1.0]]
+
+    def after(**layouts):
+        docs = R.documents(record(layouts=layouts))
+        left, undone = R.taken_back(mine, docs, docs)
+        return [row[2] for row in left], [(rel, new, there) for rel, _p, new, there in undone]
+    assert after(**now) == ([row[2] for row in mine], [])
+    assert after(X=text("one", "made"), New=A)[1] == [(X, '"two"', '"one"')]
+    assert after(X=text("other", "made"), New=A)[1] == []           # an ordinary next edit
+    assert after(X=text("two", "by another name"), New=A)[1] == []  # it is still there
+    assert after(X=text("two"), New=A)[1] == [(X, '"made"', None)]
+    assert after(X=now["X"])[1] == [("layouts/New.json", "there", None)]
+    assert after(**now, Old=A)[1] == [("layouts/Old.json", None, "there")]
+    # it is noted only when the folder has it so, too
+    docs = R.documents(record(layouts={"X": text("one", "made"), "New": A}))
+    assert R.taken_back(mine, docs, R.documents(record(layouts=now)))[1] == []
+
+
+def test_the_same_input_gives_the_same_bytes():
+    """On every bench: this is why two that merge the same things have the same after it."""
+    rng = random.Random(3)
+    for _ in range(50):
+        base, files = some_files(rng), some_files(rng)
+        rec = wire(R.record_of(some_files(rng), {"git_remote": ""}, 9))
+        one = R.take_in(files, base, rec, ME)
+        R.facts.cache_clear()
+        other = R.take_in(dict(reversed(files.items())), dict(reversed(base.items())), rec, ME)
+        assert one.files == other.files and one.asked == other.asked
+        for rel, raw in one.files.items():
+            if R.is_layout(rel) and b"_conflicts" in raw:
+                assert open_conflicts(R._schema(rel), json.loads(raw)) is not None
