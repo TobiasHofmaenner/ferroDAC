@@ -856,19 +856,31 @@ def test_an_edit_while_the_answer_is_on_its_way(pc):
     assert titles(pc.hub)["bMain1"] == "first" and list(pc.hub["layouts"]) == ["Main"]
 
 
-def test_a_refused_publish_and_an_edit_of_what_was_new_in_it(pc):
-    """A colleague was faster, with a new chart of the same id. Ours gets another id, and what
-    was edited in it since is about that one."""
-    pc.layout(lambda ps: ps.append(panel("chart-9", "bHere", "new here")))
-    pc.store.write("sent", R.record_of(pc.files(), pc.hub, 6, iso(T0)))
-    pc.store.write("applied", {"version": 5, "record": pc.hub, "app": R.VERSION})
-    own_edit(pc, lambda ps: ps[-1].update(title="renamed here"))
-    pc.hub = by_colleague(pc.hub, lambda ps: ps.append(panel("chart-9", "bThere", "new there")),
-                          modified=iso(T0 - 100))       # (the later one gets the new id: ours)
+def test_two_edits_of_a_chart_that_got_another_id_meanwhile(pc):
+    """Two colleagues made a chart with the same id. One of them reached us, and we have changed
+    it twice: once in a publish that was refused, and once since. The record that was faster
+    has it under a new id, with a change of its own, and the other chart under the old one."""
+    five = pc.hub
+
+    def new(birth):
+        return lambda ps: ps.append(panel("chart-9", birth, f"title of {birth}"))
+    six = by_colleague(five, new("bOne"), modified=iso(T0))
+    other = R.documents(by_colleague(five, new("bOther")))      # made before that one
+    got = R.take_in(other, R.documents(five), six, Side(T0 - 100, by="other", bench="other"))
+    pc.hub = wire(R.record_of(got.files, six, 7, iso(T0 + 10)))
+    pc.hub = by_colleague({**pc.hub, "version": 6}, lambda ps: next(
+        p for p in ps if p["title"] == "title of bOne")["state"].update(grid=True))
+    pc.write(R.documents(six))
+    pc.store.write("applied", {"version": 6, "record": six, "app": R.VERSION})
+    pc.layout(lambda ps: ps[-1].update(title="once"))
+    pc.store.write("sent", R.record_of(pc.files(), six, 7, iso(T0)))
+    own_edit(pc, lambda ps: ps[-1].update(title="twice"))
     pc.start()
     pc.connect()
-    assert not open_marks(pc.files()) and titles(pc.files()) == titles(pc.hub)
-    assert (titles(pc.hub)["bHere"], titles(pc.hub)["bThere"]) == ("renamed here", "new there")
+    new_ones = [(p["state"]["ylabel"], p["title"]) for p in json.loads(
+        pc.hub["layouts"]["Main"])["layout"]["panels"][4:]]
+    assert sorted(new_ones) == [("bOne", "twice"), ("bOther", "title of bOther")]
+    assert not open_marks(pc.files())
 
 
 def test_a_hub_that_is_back_at_an_older_state(pc):

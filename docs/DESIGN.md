@@ -1402,13 +1402,13 @@ on a screen. This version is not released before the first two of these limits a
   what it takes goes on to the hub. In the same fleets with a repository that is 7 of 2,600
   edits, and 1 in 10 where everything goes wrong at once.
 - *Old screens of 1.4.x.* 1.4.0 and 1.4.1 write their whole screen over a layout when they
-  open it, and any 1.4.x whose screen is older than the file does it with its next edit. That puts
-  old values back over what came meanwhile, for everybody. The benches of this version then
-  say that a colleague's version has put changes back, the Log lists them, and `.gone`
-  beside the folder keeps them; about three of four are noticed. They are not put in again
-  by themselves: tried, and it also undid every second change that somebody had taken back
-  on purpose. It ends with the last 1.4.x, so all benches of a project should be updated
-  within days.
+  open it, and any 1.4.x whose screen is older than the file does it with its next edit.
+  That puts old values back over what came meanwhile, for everybody. The benches of this
+  version then say that a colleague's version has put changes back, the Log lists them,
+  and `.gone` beside the folder keeps them; about three of four are noticed. They are not
+  put in again by themselves: tried, and it also undid every second change that somebody
+  had taken back on purpose. It ends with the last 1.4.x, so all benches of a project
+  should be updated within days.
 - *Edits every few seconds on a slow link* (0.5 to 5 s) beside a 1.4.6: that one publishes
   without having heard of ours, and its version overtakes. With an edit every 2 s about one
   in five is lost, with one every 20 s one in 500. A fleet of 1.4.6 loses 44 % there.
