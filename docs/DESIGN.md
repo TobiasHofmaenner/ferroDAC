@@ -1156,9 +1156,10 @@ edited meanwhile. Instead the sync takes in what was written:
   `source_colors.json` and `procedures/instances.json`, where a save is what was changed
   here since the file was read. An open question of a merge (`_conflicts`) and keys of a
   later version stay in all of them, and a file that cannot be read at the moment is not
-  written over (`project.json` is, from memory, as before). A layout file is written through `put_layout`, and who keeps a part of it
-  holds the lock from the read to the write. The hub's folders are written as in 1.4.6
-  (`tests/test_hub_as_released.py` compares the two).
+  written over (`project.json` is, from memory, as before). A layout file is written
+  through `put_layout`, and who keeps a part of it holds the lock from the read to the
+  write. The hub's folders are written as in 1.4.6 (`tests/test_hub_as_released.py`
+  compares the two).
 
 **Channel colours (1.4.3, §8.5.13 Q-A5).** Up to 1.4.2 every bench coloured a
 channel in the order its process first met it (`ui/_common.color_for`, a round
@@ -1357,6 +1358,65 @@ where the rules are; `ui/recordintake.py` is the Qt part around it.
 - *Closing* gives the last edits one second to go up. Else they are noted as unsent.
 - *No git sync* while a merge is half in the folder (on Windows another program can hold
   one of the files open).
+- *Git comes later than the hub.* An edit is with everybody by the hub in a moment. In the
+  repository it is with the next commit or the sync every two minutes, as in 1.4.6.
+- *What the window's thread pays.* 50 projects of 2 MB, one layout of each changed, come in
+  at one connect (the dev box, 2026-12-25): the longest time without an answer of the
+  window is 56 ms, against 0.8 s in 1.4.6. All are in after 3.4 s (1.2 s in 1.4.6). With a
+  small edit every 50 ms meanwhile it is 80 ms, and such an edit takes 1 ms, 75 ms at
+  worst (3 ms in 1.4.6). The aim was 50 and 10 ms. What is left is Python: the window waits
+  until the worker or a commit lets go of the interpreter. `sys.setswitchinterval(0.001)`
+  brings it to 57 and 50 ms; that is a setting for the whole app and not made. For the
+  same reason a layout that is the same in all three versions is not even parsed, and the
+  layouts go into the message to the hub as they are (`project_to_proto`): the search
+  through 2 MB of text for its field names held the window for 60 to 85 ms per publish.
+- *New on this PC.* A project that has no folder here yet is written as in 1.4.6, on the
+  window's thread, and so are all of them when a new PC connects for the first time.
+
+*What stays open.* Between benches of this version, on a normal link or with outages, the
+hub loses next to nothing: 3 of 11,600 edits in the simulated fleets (`tests/fleet`; three
+benches of 1.4.6 lose 12 % of theirs). These are the limits:
+- *Git still takes one side's whole file.* Its sync does not merge with the library yet, and
+  what it takes goes on to the hub. In the same fleets with a repository that is 7 of 2,600
+  edits, and 1 in 10 where everything goes wrong at once. So this is not released without
+  the merge of the git sync.
+- *Old screens.* 1.4.0 and 1.4.1 write their whole screen over a layout when they open it,
+  and any 1.4.x whose screen is older than the file does it with its next edit. That puts
+  old values back over what came meanwhile, for everybody. The benches of this version then
+  say that a colleague's version has put changes back, the Log lists them, and `.gone`
+  beside the folder keeps them; about three of four are noticed. They are not put in again
+  by themselves: tried, and it also undid every second change that somebody had taken back
+  on purpose. It ends with the last 1.4.x, so all benches of a project should be updated
+  within days.
+- *Edits every few seconds on a slow link* (0.5 to 5 s) beside a 1.4.6: that one publishes
+  without having heard of ours, and its version overtakes. With an edit every 2 s about one
+  in five is lost, with one every 20 s one in 500. A fleet of 1.4.6 loses 44 % there.
+- *A lost answer.* The link breaks after the hub took our record and before we hear of it.
+  What a colleague deleted in the same minute can come back, and a new chart that he
+  changed at once can stand there twice.
+- *A hub that was restored from a backup* counts its versions again. The bench sees it by
+  the last 20 records, and what the hub lacks goes up again. After a restart of the app
+  those 20 are gone and it has to guess (up to 1 edit in 20 in rough fleets). When the hub
+  has passed our version before we connect, nobody can see it.
+- *A damaged layout file.* It is set aside and the hub's takes its place. What was edited in
+  it and had not gone up is only in the damaged file.
+- *A deleted note* (`.applied`): the next record replaces, as in 1.4.6.
+- *After going back to 1.4.6* that bench loses edits as 1.4.6 does, and one that had not
+  gone up can go with them. Its notes stay, and this version finds them again.
+- *A 1.4.x that stays different.* When the hub refuses its publish it does not try again, so
+  now and then it shows another layout than everybody else. It does so among its own kind
+  too.
+- *Opening a layout that came merged* still says that it was changed on another bench and
+  keeps this bench's screen aside (the rule of 1.4.2 below), although the change made here
+  is in it. The copy is not needed then.
+- *Questions have no dialog yet.* Who edits the field answers it.
+
+`tests/test_mixed_fleet.py` (`-m fleet`) has real windows of 1.4.0 and 1.4.6 beside this
+version: edits on both sides, a question and its answer, a bench that comes back after a
+day, the way back to 1.4.6 and up again, and a kill in the middle of a merge. What a 1.4.x
+does stays as often as beside a 1.4.6. (Only of two titles for the same chart the newer one
+is in force, and the other one is in the question.) `python -m tests.fleet` runs the
+simulated fleets.
 
 **The working layout is bound to a shared layout (1.4.2, bug #20 cause 1).** A
 hub project's dashboard lived only in this machine's `working.json` (per machine,
@@ -4108,8 +4168,8 @@ where it differs from §8.5.11, and why:
 
 Until now one side's whole file won, or the sync stopped. `ferrodac/core/sharedstate/`
 merges the shared JSON files field by field instead, and asks where two people changed
-the same field. It is pure functions: no git, no disk, no clock, no Qt. Nothing in the
-app calls it yet; the git sync and the hub records will. How it is used stands in the
+the same field. It is pure functions: no git, no disk, no clock, no Qt. The hub records
+are merged with it (§8.2, 2026-12-25), the git sync is not yet. How it is used stands in the
 package's docstring, what a schema can say in `types.py`, what a conflict entry looks
 like in `conflicts.py`, which file is what in `table.py`. Here is why it is so: first the
 engine (8.6.1), then the files of a project (8.6.2 to 8.6.6), then what later steps must
@@ -4350,12 +4410,11 @@ changes that. But a merge could start a trusted script in a way nobody asked for
 - **What was recorded** under `cv/det2` stays there. After a merge that renumbered the
   reading, the bench that made it records under the new id, and its chart shows nothing of
   the time before. The sync has to deal with that, or at least say it.
-- **The app's own writers have to keep `_conflicts`** before a sync writes any.
-  `Project.set_source_name`, `Project.set_sources` (every applied hub record calls it) and
-  the procedures' `_save_entries` write the file from what they know. So to name one
-  channel drops the question about another, and of a 1.5.0 that counts as an answer. All
-  versions of 1.4.x do the same in these three files. (A layout and `project.json` keep
-  theirs: a layout since 1.4.3.)
+- **The app's own writers keep `_conflicts`**, or to name one channel would drop the
+  question about another, and of a 1.5.0 that counts as an answer. Since 2026-12-25 all of
+  them do (§8.2, "Setters change their own keys"); a new writer has to as well. The
+  versions of 1.4.x drop them in `source_names.json`, `sources.json` and the procedures'
+  entries. (A layout keeps its questions since 1.4.3, `project.json` always did.)
 - **A chart with two quantities.** Anna routes a pressure into an empty chart, Bob a
   voltage. Nobody's edit is lost, so nobody is asked. But a chart shows one quantity, so
   every bench that opens the layout makes a new chart for the other one by itself
@@ -4369,18 +4428,19 @@ changes that. But a merge could start a trusted script in a way nobody asked for
 - **Procedures.** After every sync, switch off what `to_switch_off` names, before the
   procedures are read again. `file` in an entry can be any text: that it stays inside
   `procedures/` is for the app to check, not for the merge.
-- **Hub records** are merged with the same schemas: turn the record into the documents
-  of `project.json`, `sources.json` and the layouts, with `Side(record=True)`, and the
-  last record that was applied as the base, made the same way. What a record leaves out
-  because it is empty (description, bookmarks, channels) has to be written out as empty.
-  What it leaves out because it says nothing (`git_remote`, `created`, `span`) must stay
-  out. `record_documents` in `test_sharedstate_records.py` is the model. Fields a record
-  never carries (`in_record=False`) stay as they are in the file, and are never asked
-  about. A record carries the questions of the layouts only.
+- **Hub records** are merged with the same schemas (built 2026-12-25,
+  `core/recordmerge.py`): the record is turned into the documents of `project.json`,
+  `sources.json` and the layouts, with `Side(record=True)`, and the last record that was
+  applied is the base, made the same way. What a record leaves out because it is empty
+  (description, bookmarks, channels) is written out as empty. What it leaves out because it
+  says nothing (`git_remote`, `created`, `span`) stays out. Fields a record never carries
+  (`in_record=False`) stay as they are in the file, and are never asked about. A record
+  carries the questions of the layouts only.
 - **1.4.0 to 1.4.2 drop open questions** when they only open a layout. That counts as an
-  answer (whoever drops the block closes it), and the value in force stays. The other
-  value is then only in the git history. As long as such benches are in use, the sync
-  may want to tell when a question went away without an edit.
+  answer (whoever drops the block closes it), and the value in force stays. A bench that
+  gets such a layout as a hub record says that a question was closed and keeps the other
+  value in the Log and in `.gone` (`recordmerge.unanswered`). The git sync has to do the
+  same.
 - **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
   without the arrangement. The app deals with that as before (8.5).
 - **Unique ids for new panels** make the rules for counted ids unnecessary, but they have
@@ -4404,6 +4464,12 @@ people in every pair of versions from 1.4.0 to 1.4.6, gives the same content and
 three questions. `test_sharedstate_fleet.py` (opt-in, `-m fleet`) lets 1.4.0, 1.4.2,
 1.4.5 and the current app open, show and save merged files. The fixtures were made by
 `python -m tests.harness.sharedstate_fixtures <folder>`, which needs the release tags.
+
+For the hub records: `test_recordmerge.py` has what a merge makes of the files,
+`test_recordstate.py` what survives a crash at every step on the disk, `test_record_exchange.py`
+exchanges between benches case by case, `test_record_fleet.py` random fleets on a fake clock
+and mistakes planted in them, `test_record_releases.py` the released versions beside them,
+and `test_record_intake.py` the real app on a real link.
 
 ---
 

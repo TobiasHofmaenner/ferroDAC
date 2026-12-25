@@ -513,9 +513,15 @@ program keeps writing for longer holds the sync up; the status bar then names it
 A project's name, channels, bookmarks and layouts also come over the hub itself, within
 a moment. When you and a colleague change different things at the same time, both changes stay,
 also when one of you was offline. If you both changed the same thing, the status bar says that
-it needs a decision; until then everybody shows the same one of the two. If a message in
-the status bar says that changes from the hub are waiting, it also says why. Nothing is lost
-then, and ferroDAC tries again on its own.
+it needs a decision; until then everybody shows the newer one. Whoever sets it again decides
+for all. If a message in the status bar says that changes from the hub are waiting, it also
+says why. Nothing is lost then, and ferroDAC tries again on its own.
+
+This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
+colleague's 1.4 still loses changes of his own, and now and then puts an old title or panel
+back over yours. The status bar then says that a colleague's version has put changes back, and
+the **Log** lists what they were, so you can set them again. So update all computers of a
+project within a few days, those with 1.4.0 to 1.4.2 first.
 
 In a hub project your dashboard is always kept in one of the project's shared
 **layouts** (the one marked as open in the Workspace tree), so a chart name or a
