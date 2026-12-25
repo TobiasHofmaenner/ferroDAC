@@ -270,8 +270,9 @@ class RecordStore:
 
 #: The notes whose order counts: when ``write`` or ``drop`` returns, no power cut undoes it.
 #: The journal must be there before the first file is replaced, and go after the record it
-#: brought is noted; and a publish is noted before the hub can have it.
-_IN_ORDER = ("applied", "sent", "taking")
+#: brought is noted; that one never without its base; and a publish is noted before the hub
+#: can have it.
+_IN_ORDER = ("base", "applied", "sent", "taking")
 
 _FIXED = (PROJECT, SOURCES, *FOLLOWERS)
 
@@ -449,7 +450,8 @@ class ProjectRecords:
         return self.taking is not None
 
     def unsent(self) -> bool:
-        """Whether there is something here that the hub's last record does not have."""
+        """Whether there is something here that the hub's last record does not have. It reads
+        the folder: unlike ``work`` it raises what the store raises."""
         return self.own or bool(merging.news(self._read(), self.note))
 
     # -- events --------------------------------------------------------------------------------

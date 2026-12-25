@@ -181,15 +181,60 @@ def check_both_changed(pc):
     aside = os.path.join(pc.folder, ".git", "ferrodac", "aside")
     kept = [os.path.join(aside, n) for n in os.listdir(aside) if not n.endswith(".tmp")]
     assert [open(path, "rb").read() for path in kept] == [b'{"half']
-    assert not pc.notes() & {"taking", "sent", "offline"}
-    assert not pc.records.busy
 
 
-def cut_everywhere(root, **like):
+def own_edit(pc, change):
+    pc.layout(change)
+    pc.store.write("offline", {"base": 5, "at": T0})
+
+
+def made_here(root):
+    """No hub has answered yet, and a colleague was faster than our second edit."""
+    pc = Pc(root)
+    pc.store.write("sent", pc.hub)
+    pc.store.write("applied", {"version": 0, "record": {}, "app": R.VERSION})
+    own_edit(pc, lambda ps: ps.append(panel("chart-9", "bHere", "new here")))
+    pc.hub = by_colleague(pc.hub, lambda ps: ps[1].update(title="theirs"))
+    return pc
+
+
+def answer_lost(root):
+    """The hub has our new chart, a colleague's edit on top, and the chart has changed here."""
+    pc = Pc(root)
+    pc.layout(lambda ps: ps.append(panel("chart-9", "bHere", "new here")))
+    sent = R.record_of(pc.files(), pc.hub, 6, iso(T0))
+    pc.store.write("sent", sent)
+    pc.store.write("applied", {"version": 5, "record": pc.hub, "app": R.VERSION})
+    own_edit(pc, lambda ps: ps[-1].update(title="renamed here"))
+    pc.hub = by_colleague(wire(sent), lambda ps: ps[1].update(title="theirs"))
+    return pc
+
+
+def base_apart(root):
+    """The next merge starts from something else than the record: a chart and a layout that were
+    deleted there stay, because they were changed here, and one layout this PC cannot have."""
+    pc = Pc(root)
+    pc.write({SECOND: pc.files()[SECOND].replace(b"tSecond1", b"changed here")})
+    own_edit(pc, lambda ps: (ps[0].update(title="kept"), ps[1].update(title="mine")))
+    pc.hub = by_colleague({**pc.hub, "layouts": {
+        "Main": pc.hub["layouts"]["Main"], "ä" * 200: pc.hub["layouts"]["Main"]}},
+        lambda ps: ps.pop(0))
+    return pc
+
+
+def check(pc, prepare, result):
+    if prepare is both_changed:
+        check_both_changed(pc)
+    assert said(pc.hub) == result
+    assert not pc.notes() & {"taking", "sent", "offline"} and not pc.records.busy
+    assert set(R.news(pc.files(), pc.hub)) <= pc.records.absent     # everybody has the same
+
+
+def cut_everywhere(prepare, root, **like):
     """The power goes before every step on the disk, and again before every step of what
     follows, as often as one likes: every state the disk can be left in is started from once.
     The hub may have our publish by then, or not. Returns how many states there are."""
-    pc = both_changed(root)
+    pc = prepare(root)
     result, states = None, 0
     with Disk(root, **like) as disk:
         todo, seen = [(dict(disk.safe), pc.hub)], set()
@@ -211,23 +256,29 @@ def cut_everywhere(root, **like):
             disk.before_step = pc.sent = left_like_this     # (sent: the hub never gets it)
             pc.start()
             pc.connect()
-            check_both_changed(pc)
             result = result or said(pc.hub)
-            assert said(pc.hub) == result
+            check(pc, prepare, result)
     return states
 
 
-def test_the_same_comes_out_wherever_the_power_goes(tmp_path):
-    assert cut_everywhere(tmp_path) > 30
+SITUATIONS = [both_changed, made_here, answer_lost, base_apart]
 
 
-def test_and_so_it_does_on_windows(tmp_path, monkeypatch):
+@pytest.mark.parametrize("prepare", SITUATIONS)
+def test_the_same_comes_out_wherever_the_power_goes(tmp_path, prepare):
+    assert cut_everywhere(prepare, tmp_path) > 30
+
+
+@pytest.mark.parametrize("prepare", SITUATIONS)
+def test_and_so_it_does_on_windows(tmp_path, monkeypatch, prepare):
     monkeypatch.setattr(S, "_names_on_disk", lambda folder: None)
-    assert cut_everywhere(tmp_path, ordered=True) > 30
+    assert cut_everywhere(prepare, tmp_path, ordered=True) > 30
 
 
-@pytest.mark.parametrize("what", ["the files", "the folders", "the journal", "what is put aside"])
+@pytest.mark.parametrize("what", ["the files", "the folders", "the journal", "what is put aside",
+                                  "the base"])
 def test_and_that_would_notice_what_is_not_safe(tmp_path, monkeypatch, what):
+    prepare = both_changed
     if what == "the files":
         monkeypatch.setattr(S, "_on_disk", lambda path: None)
     elif what == "the folders":
@@ -240,15 +291,21 @@ def test_and_that_would_notice_what_is_not_safe(tmp_path, monkeypatch, what):
         write = S.RecordStore.write
         monkeypatch.setattr(S.RecordStore, "write", lambda self, kind, data: (
             None if kind == "taking" else write(self, kind, data)))
+    elif what == "the base":
+        if sys.platform == "win32":
+            pytest.skip("that disk can have the name")
+        prepare = base_apart
+        monkeypatch.setattr(S, "_IN_ORDER", ("applied", "sent", "taking"))
     else:
         monkeypatch.setattr(S.RecordStore, "keep", lambda self, rel, data: "")
     with pytest.raises((AssertionError, FileNotFoundError, ValueError)):
-        cut_everywhere(tmp_path)
+        cut_everywhere(prepare, tmp_path)
 
 
-def test_the_same_comes_out_whenever_the_disk_refuses(tmp_path):
+@pytest.mark.parametrize("prepare", SITUATIONS)
+def test_the_same_comes_out_whenever_the_disk_refuses(tmp_path, prepare):
     """Each step fails once, or it and the eleven after it. The app goes on running."""
-    pc = both_changed(tmp_path)
+    pc = prepare(tmp_path)
     hub, result = pc.hub, None
     with Disk(tmp_path) as disk:
         before, k, n = dict(disk.safe), 0, 1
@@ -262,9 +319,8 @@ def test_the_same_comes_out_whenever_the_disk_refuses(tmp_path):
                 pc.connect()
                 disk.refuse_at = range(0)
                 n = len(disk.steps) if many == 1 else n
-                check_both_changed(pc)
                 result = result or said(pc.hub)
-                assert said(pc.hub) == result
+                check(pc, prepare, result)
                 if many > 1 and k < 10:
                     assert "No space left" in str([d.why for d in pc.done])
             k += 1
