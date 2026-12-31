@@ -4235,7 +4235,9 @@ keep (8.6.7).
   like any new value. And what a merge fills in is no edit: it does not close a question.
 - **Ids counted per bench** (`chart-3`, up to 1.4.6): `ids.py` decides whether two are
   one chart, and gives the later one a new id of the form `chart-u` + 10 hex digits. The
-  `u` is there because the old counters read a tail of digits as a number.
+  `u` is there because the old counters read a tail of digits as a number. Since
+  2026-12-31 the app gives every new panel, detector and processor such an id
+  (`workspace._new_id`; 8.6.7), and what has a counted one keeps it for ever.
 - **An item with a new id is found again.** Whoever made it goes on calling it `chart-3`
   until the bench has the merge, and `chart-3` is somebody else's in the file it gets then.
   So the next merge first looks what became of the items of the base (`renumbered`); else
@@ -4267,7 +4269,7 @@ questions, given `changes`. Not promised:
   parts the other two changed may have been put together before or not;
 - when all three made the same counted id: "the same chart" is not transitive (A looks
   like B and B like C, but A not like C). Nothing is lost, but there may be one chart
-  more. Unique ids for new panels end that;
+  more. It takes three benches with 1.4.x: a new panel has an id of its own since;
 - when benches pull from each other without one shared branch: a chart that two merges give
   a new id at the same time, after different edits, can end up there twice;
 - a channel that one bench took out of a chart, or a chart out of a box, while another
@@ -4440,9 +4442,9 @@ changes that. But a merge could start a trusted script in a way nobody asked for
 - **A chart with two quantities.** Anna routes a pressure into an empty chart, Bob a
   voltage. Nobody's edit is lost, so nobody is asked. But a chart shows one quantity, so
   every bench that opens the layout makes a new chart for the other one by itself
-  (`_migrate_refused_route`), and the next merge finds two or three of them. The merge does
-  not know quantities. When new panels get unique ids, this one should get
-  `unique_id("chart-", chart + source)`: then all benches make the same.
+  (`_migrate_refused_route`). The merge does not know quantities. So the id of that chart
+  is made of the two it is about, `unique_id("chart-", chart + source)`: all benches make
+  the same. (Up to 1.4.6 each makes its own.)
 - **The dialog.** An alternative can name an item that is gone by now: a gauge asked
   whether it shows `cur/cur1` or a channel, and a third bench has deleted that cursor. The
   question stays, as nobody has answered it, but that alternative has to be shown as one
@@ -4465,8 +4467,14 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   same.
 - **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
   without the arrangement. The app deals with that as before (8.5).
-- **Unique ids for new panels** make the rules for counted ids unnecessary, but they have
-  to stay while 1.4.x is in use.
+- **Unique ids for new panels** (built 2026-12-31) make the rules for counted ids
+  unnecessary, but they have to stay while 1.4.x is in use. A merge takes two items with
+  one unique id for one item. So what somebody makes gets a random id, and what the app
+  makes by itself on every bench gets one that they all arrive at: the chart for a second
+  quantity, the analysis of a gas composition panel, and the first chart of a new project,
+  which is still `chart-1`. Titles are counted as before ("Chart 3"), so two benches can
+  make two charts of that title; the merge keeps both. A processor has no title of its
+  own: "Gas composition 2" is counted each time a layout opens, and nothing refers to it.
 
 #### 8.6.8 Tests
 

@@ -53,6 +53,7 @@ from ..core import panelorder, units
 from ..core.markers import MEDIA, RECORDING
 from ..core.plotbuffer import CurveBuffer
 from ..core.reading import status_text
+from ..core.sharedstate.ids import unique_id
 from ..core.trace import Trace
 from ..analysis.library import DEFAULT_GASES, LIBRARY
 from ..vision.runner import FrameRef
@@ -4950,7 +4951,13 @@ class CompositionPanel(Panel):
                 self._proc_id = existing[0].id
                 return
         if self._add is not None:
-            self._proc_id = self._add("gas", key, **self._cfg)
+            # Every computer that shows this panel makes the analysis by itself, if the
+            # layout does not have it yet. So its id is made of what it is for: then it
+            # is one analysis for all of them, and its results have one name. An
+            # analysis of this name that reads something else now is somebody's own.
+            pid = unique_id("gas", f"{self.panel_id} {key}")
+            taken = self._get is not None and self._get(pid) is not None
+            self._proc_id = self._add("gas", key, pid=None if taken else pid, **self._cfg)
 
     def remove_source(self, key):
         if key == self._src_key:

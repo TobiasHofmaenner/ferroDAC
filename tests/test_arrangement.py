@@ -93,14 +93,16 @@ def _resolve(node, ids):
             "items": [_resolve(c, ids) for c in node["items"]]}
 
 
-def _build(qapp, w, intent=S1, panels=S1_PANELS):
+def _build(qapp, w, intent=S1, panels=S1_PANELS, same=None):
     """A dashboard of ``panels`` arranged as ``intent`` (by title) — this bench's
-    arrangement, as an open applies it. Returns ({title: id}, the canonical tree)."""
+    arrangement, as an open applies it. Returns ({title: id}, the canonical tree).
+    ``same``: the ids of a dashboard built before, for the same one again."""
     d = w.dashboard
     d.import_layout({})
     ids = {}
     for kind, title, group in panels:
-        ids[title] = d.add_panel(kind, title=title, group=ids.get(group) if group else None)
+        ids[title] = d.add_panel(kind, pid=(same or {}).get(title), title=title,
+                                 group=ids.get(group) if group else None)
     tree = {"format": 1,
             "areas": {a: {"size": x["size"], "node": _resolve(x["node"], ids)}
                       for a, x in intent["areas"].items()},
@@ -658,7 +660,7 @@ def test_an_older_version_rearranging_working_json_wins_over_the_record(
     other = json.loads(json.dumps(S1))
     other["areas"]["top"]["node"]["sizes"] = [0.6, 0.4]   # what 1.4.2 arranged
     w1 = _start(qapp, make_window, (780, 740), tmp_path / "older", side=False)
-    _ids2, older = _build(qapp, w1, other)
+    _ids2, older = _build(qapp, w1, other, same=ids)
     blob = w1._b64(w1.workspace.saveState())
     w1.close()
     data = json.loads(open(p.working_path, encoding="utf-8").read())

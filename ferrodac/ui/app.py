@@ -412,7 +412,7 @@ class MainWindow(QMainWindow):
         self.chart_feed.attach(engine,
                                self.replay.bus if self.replay is not None else None,
                                is_derived=lambda k: self.dashboard.is_derived_key(k))
-        self.dashboard.add_panel("chart")
+        self.dashboard.add_first_chart()
         # Uncertainty bands (DESIGN §19.0): charts get a σ provider — reconstruct over the
         # window, with the per-source model timeline CACHED so a live redraw is pure numpy
         # and never reads the store lock on the hot path. The cache follows the store's
@@ -6703,7 +6703,7 @@ class MainWindow(QMainWindow):
             problems = self._open_session_data({**session, "layout": {}}, wpath,
                                                geometry=geometry, devices=devices)
         if not self.dashboard.panels():
-            self.dashboard.add_panel("chart")      # a default chart to start from
+            self.dashboard.add_first_chart()
         if session is None:
             problems += self._arrange_fresh(None)
         path = p.layout_path("Default")
