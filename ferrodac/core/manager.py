@@ -19,7 +19,7 @@ from .. import _qtbinding  # noqa: F401  selects QT_API before qtpy import
 from qtpy.QtCore import QObject, QThread, Signal
 
 from .device import Device, DeviceDescriptor, SinkKind, sink_schema_errors
-from .serial_arbiter import port_scan
+from .serial_arbiter import connect_wanted, port_scan
 from .serial_connect import port_busy
 from .devicelane import (FAILED, MERGE_NONE, MERGE_SETPOINT, MERGE_TAIL, DeviceLane,
                          LaneOp)
@@ -83,6 +83,12 @@ def _identity_fingerprints(registry: DeviceRegistry, instance_id: str, device) -
     if registry.uuid_for(fp) is not None:
         return (fp,)
     return (fp,) + _legacy_fingerprints(fp, device)
+
+
+def _port_of(device) -> str:
+    """The port a device's interface names ("COM5"), "" when it names none."""
+    interface = device.describe().interface
+    return str((getattr(interface, "params", None) or {}).get("port") or "")
 
 
 def _scoped_from(entry: dict, fp: Fingerprint) -> bool:
@@ -260,10 +266,11 @@ RETIRE_WAIT_S = 10.0
 
 # A connect that fails because its port is busy (serial_connect.port_busy: a discovery
 # probe still in it, a handle Windows has not freed yet, another program) is tried
-# again after each of these delays before the failure is reported: ~12 s in all,
-# longer than the slowest discovery probe holds a port (QMS 200: 7.95 s per baud
-# rate), each try itself waiting up to serial_arbiter.CONNECT_CLAIM_WAIT_S for the
-# port's claim. Any other failure is reported at once.
+# again after each of these delays before the failure is reported: ~12 s in all, each
+# try itself waiting up to serial_arbiter.CONNECT_CLAIM_WAIT_S for the port's claim.
+# With those waits 32.75 s, twice what the slowest probe in flight holds a port (QMS 200:
+# 7.95 s at each of two baud rates, under one claim), and no other probe starts there
+# meanwhile (serial_arbiter.connect_wanted). Any other failure is reported at once.
 CONNECT_BUSY_RETRY_S = (0.25, 0.5, 1.0, 2.0, 4.0, 4.0)
 _BACKOFF_POLL_S = 0.05     # how often a backoff looks whether the device was removed
 
@@ -685,7 +692,9 @@ class DeviceManager(QObject):
         Otherwise it connects (lifecycle 'connecting'; 'failed' and re-raised on an
         error) and starts streaming ('active'). A connect that fails because the port is
         busy (port_busy) is tried again after each CONNECT_BUSY_RETRY_S delay, logged at
-        INFO, the device shown connecting meanwhile; only the last failure is raised. A
+        INFO, the device shown connecting meanwhile; only the last failure is raised. From
+        the first try to the last no new discovery probe starts on the device's port, not
+        in the pauses either (connect_wanted). A
         removal during such a backoff ends it like a removal before the connect. A
         removal during the connect skips the streaming; the work queued behind this op,
         then the disconnect, run as usual."""
@@ -699,23 +708,24 @@ class DeviceManager(QObject):
             return
         lane.lifecycle = "connecting"
         retries = len(CONNECT_BUSY_RETRY_S)
-        for attempt in range(retries + 1):
-            try:
-                device.connect()
-                break
-            except Exception as exc:
-                if attempt == retries or lane.stop_requested or not port_busy(exc):
-                    lane.lifecycle = "failed"
-                    raise
-                delay = CONNECT_BUSY_RETRY_S[attempt]
-                log.info("%s: port busy, retry %d/%d in %g s (%s)",
-                         lane.name, attempt + 1, retries, delay, exc)
-            mark = getattr(device, "mark_connecting", None)
-            if mark is not None:
-                mark()                   # still connecting, not failed (yet)
-            if self._backoff(lane, delay):
-                lane.cancel(lambda o: o.kind != "disconnect")
-                return                   # removed during the backoff: never connects
+        with connect_wanted(_port_of(device)):       # ends with the loop, whatever ends it
+            for attempt in range(retries + 1):
+                try:
+                    device.connect()
+                    break
+                except Exception as exc:
+                    if attempt == retries or lane.stop_requested or not port_busy(exc):
+                        lane.lifecycle = "failed"
+                        raise
+                    delay = CONNECT_BUSY_RETRY_S[attempt]
+                    log.info("%s: port busy, retry %d/%d in %g s (%s)",
+                             lane.name, attempt + 1, retries, delay, exc)
+                mark = getattr(device, "mark_connecting", None)
+                if mark is not None:
+                    mark()               # still connecting, not failed (yet)
+                if self._backoff(lane, delay):
+                    lane.cancel(lambda o: o.kind != "disconnect")
+                    return               # removed during the backoff: never connects
         if lane.stop_requested:
             return                       # removed during the connect: never stream
         if self._engine is not None:

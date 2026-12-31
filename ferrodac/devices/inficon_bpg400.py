@@ -459,7 +459,9 @@ class BPG400Device(BaseDevice):
         for port in due:
             # slow work outside the lock, under a claim re-checked at this moment: a
             # device that took the port meanwhile, or a probe of another driver, wins
-            ran, verdict = probe_claimed(port, listen, who=cls.driver)
+            # sure: two frames with a good checksum that name the sensor type BPG400
+            ran, verdict = probe_claimed(port, listen, who=cls.driver,
+                                         sure=lambda v: v.info is not None)
             if not ran or verdict is None:
                 continue
             if verdict.info is not None:

@@ -38,7 +38,8 @@ from ..core.base import BaseDevice
 from ..core.identity import usb_serial_is_own
 from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
                                    probe_claimed)
-from ..core.serial_connect import TruncatedLine, port_busy, read_line
+from ..core.serial_connect import (TruncatedLine, port_busy, posix_exclusive_kwargs,
+                                   read_line)
 from .uncertainty_specs import keithley_current_uncertainty
 from ..core.device import (
     Interface,
@@ -100,7 +101,8 @@ class Keithley6221:
             raise Keithley6221Error("pyserial not available")
         self._ser = serial.Serial(
             self.port, self.baud, bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
-            stopbits=serial.STOPBITS_ONE, timeout=self.timeout, write_timeout=self.timeout)
+            stopbits=serial.STOPBITS_ONE, timeout=self.timeout, write_timeout=self.timeout,
+            **posix_exclusive_kwargs())
         time.sleep(0.15)  # let the USB-serial adapter settle after open
         try:
             self._ser.reset_input_buffer()
@@ -339,7 +341,8 @@ class Keithley6221Device(BaseDevice):
             to_probe = [p for p in present
                         if p not in cls._cache and p not in cls._active_ports]
         for p in to_probe:                            # slow work outside the lock, under a claim
-            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            # sure: its *IDN? names the model
+            ran, res = probe_claimed(p, probe_port, who=cls.driver, sure=bool)
             if not ran:
                 continue                              # claimed or busy: no verdict, next pass
             if res is not None:

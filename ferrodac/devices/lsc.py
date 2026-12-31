@@ -819,7 +819,8 @@ class LSCDevice(BaseDevice):
                              or (cls._cache[p] is None
                                  and now >= cls._probe_cooldown.get(p, 0.0)))]
         for p in to_probe:                            # slow work outside the lock, under a claim
-            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            # sure: its *IDN? names maker and model
+            ran, res = probe_claimed(p, probe_port, who=cls.driver, sure=bool)
             if not ran:
                 continue                              # claimed or busy: no verdict, next pass
             with cls._cls_lock:

@@ -39,7 +39,8 @@ from ..core.reading import (STATUS_FAILED, STATUS_IDENT_ERROR, STATUS_INVALID,
                             STATUS_SENSOR_ERROR, STATUS_SENSOR_OFF, STATUS_UNDERRANGE)
 from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
                                    probe_claimed)
-from ..core.serial_connect import TruncatedLine, port_busy, read_line
+from ..core.serial_connect import (TruncatedLine, port_busy, posix_exclusive_kwargs,
+                                   read_line)
 from .uncertainty_specs import gauge_uncertainty
 from ..core.device import (
     Interface,
@@ -250,7 +251,8 @@ class _Link:
 def _open_serial(port: str, baud: int, timeout: float = 0.6):
     return serial.Serial(
         port, baud, bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
-        stopbits=serial.STOPBITS_ONE, timeout=timeout, write_timeout=timeout)
+        stopbits=serial.STOPBITS_ONE, timeout=timeout, write_timeout=timeout,
+        **posix_exclusive_kwargs())
 
 
 def _gauges_from_idents(idents: Sequence[str]) -> list:
@@ -415,7 +417,8 @@ class TPG256ADevice(BaseDevice):
             to_probe = [p for p in present
                         if p not in cls._cache and p not in cls._active_ports]
         for p in to_probe:                      # slow work outside the lock, under a claim
-            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            # sure: only a six-channel MaxiGauge acknowledges TID and names six gauges
+            ran, res = probe_claimed(p, probe_port, who=cls.driver, sure=bool)
             if not ran:
                 continue                        # claimed or busy: no verdict, next pass
             if res is not None:
@@ -432,6 +435,9 @@ class TPG256ADevice(BaseDevice):
     def _connect(self) -> None:
         if not HAVE_SERIAL:
             raise RuntimeError("pyserial not available")
+        if self._link is not None:              # already connected (check()): a second open of
+            self._link.close()                  # the port is refused, on Linux too
+            self._link = None
         # claim before opening (waits for a discovery probe in flight); kept while
         # connected, released if the open fails
         self._port_claim.acquire(should_stop=lambda: self._stop_requested)
