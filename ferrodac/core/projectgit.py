@@ -682,12 +682,12 @@ class ProjectRepo:
         ``_status`` has it: [] when there is nothing to commit. git sizes a file and opens
         it in two steps, so one that is replaced in between is staged cut to its old
         length, and one that shrank fails the add ("short read") or kills git (over
-        32 KB: it is mapped). The status shows such a file as changed since the add (and one created since as
-        untracked): it is staged again after a short pause, a few times. A file some
-        program never stops writing is then taken as it is, and one that only looks
-        changed (nothing wrote it since the last look) costs one more add. A file over
-        ``RESTAGE_MAX`` is staged once and left out of the further tries, its own and
-        those another file causes: the next commit takes the rest of it."""
+        32 KB: it is mapped). The status shows such a file as changed since the add (and
+        one created since as untracked): it is staged again after a short pause, a few
+        times. A file some program never stops writing is then taken as it is, and one
+        that only looks changed (nothing wrote it since the last look) costs one more add.
+        A file over ``RESTAGE_MAX`` is staged once and left out of the further tries, its
+        own and those another file causes: the next commit takes the rest of it."""
         before, state = None, []
         large: set = set()
         for pause in (*_STAGE_PAUSES, None):
