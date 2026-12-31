@@ -1101,10 +1101,18 @@ index and no branch changes until the result is complete. Then it is put in (bel
   repository whose `project.json` is another project's is refused.
 - *Older benches* beside this one leave out what they do not know when they rewrite a file (the
   export theme, the order of the panels). The merge puts it back into what they pushed.
-- *What it costs.* On the test PC a sync with one file changed on both sides starts 45 git
-  processes and takes 0.3 s (31 and 0.2 s in 1.4.6), one with nothing to do 14 (18). 20 layouts
-  of 40 panels, all changed on both sides, take 0.5 s. A document that both sides changed costs
-  two more processes. Windows is not measured; there a process costs far more.
+- *What it costs*, on the test PC (in brackets 1.4.6): a sync with nothing to do 12 git
+  processes and 0.06 s (16, 0.06), one that publishes a file 26 and 0.15 s (30, 0.12), one that
+  brings a file 27 and 0.18 s (18, 0.08), one with a file changed on both sides 44 and 0.3 to
+  0.4 s (31 to 37, 0.2), one that brings 100 commits 30 and 0.3 s (18, 0.17). Large layouts
+  cost more than processes do, as every state that a layout had is read to find the base: 100
+  commits on each side, half of them of layouts of 84 KB, take 1.3 s (0.4), 40 such layouts
+  changed on both sides 1.7 s.
+- *What the window's thread pays:* nothing directly, all that is a worker's time. It is without
+  an answer for 21 to 29 ms at the longest during a merge of 0.9 s (10 such layouts; 1.4.6: 11
+  ms), for 17 to 23 ms while 4,000 files come in (7 to 13), and once for 55 ms shortly after 40
+  such layouts came. Windows, where a process costs ten times as much, prints its numbers at the
+  end of the test run in CI (`test_what_a_sync_costs`).
 
 **After the merge (built 2026-12-31, 1.5.0).** `ProjectSyncService.took` handles what git's
 work did in a folder, whoever asked for it: a sync, *History ▸ Pull*, a commit that finished an
@@ -1151,7 +1159,7 @@ Nothing of that is needed any more, since git does not touch the folder:
   stays and the merge's goes to `conflicts/`, but a plot that was made again meanwhile just
   stays. None of 956 records was lost that were written 0 to 20 ms after a merge began to be
   computed or put in (Linux; Windows is not measured). A program that does not know the lock can
-  still fall into the 0.2 ms between the last look at a file and its replacement.
+  still fall into the 0.2 to 0.4 ms between the last look at a file and its replacement.
 - *The lock* is held for the comparing and renaming, never while git or the network is at work.
   A worker that writes a record takes it (`hold`). The user interface never waits longer than
   50 ms for it (`brief`) and then writes anyway, which is found like any other edit. A second app
@@ -1256,6 +1264,48 @@ nobody else has moved it; the journal goes. After a crash the same steps are don
   stop the merge for everybody.
 - *A merge that cannot be finished for an hour* is dropped and made anew: nothing can be
   committed while its journal is there.
+
+**What git's merge cannot do (2026-12-31, 1.5.0).** Known, and left as it is:
+- *Going back to 1.4.6 while a file waits* because another program has it open or this PC cannot
+  have its name (`behind.json`), or a `git commit` typed by hand then: neither knows that note, so
+  the old version in the folder counts as the user's own edit, and the colleague's newer one is
+  taken back for everybody. It stays in the history.
+- *`git stash` typed by hand* in the few milliseconds in which a merge is put in: what came is
+  committed as taken back. `git pull` typed by hand merges by lines, as git does. A layout that
+  it deletes has no mark, so it comes back, unless the hub's record has deleted it as well.
+- *A program that knows no lock* and writes back what it read before the merge undoes the merge
+  in that file. That is an edit like any other for ferroDAC. git still has the colleague's.
+- *Beside a 1.4.x.* That bench merges as it always did, by lines, and where lines meet keeps its
+  own file. So a sixth of its user's own edits is lost, as up to now, and one to four in a
+  hundred of ours. Of a document whose same lines others have changed it keeps its own version,
+  and theirs is gone for everybody, without a copy; the history has it.
+  In the race of three of this version and a 1.4.6, all writing at the end of one document,
+  that was so in each of four runs. It ends with the last 1.4.x.
+- *A hub that was restored from a backup:* no better than for the records alone (above).
+- *After a restart* a bench knows only the last hub record and what the messages of the commits
+  say, until new ones come. A merge in that moment can take an older state for the common one.
+  Then it asks about something that nobody has done, or a chart that somebody has deleted is
+  back.
+- *A deletion that comes back.* Somebody makes a chart and deletes it again within the time in
+  which git has the first and the hub the second. A colleague's bench can then take it for new.
+  It needs edits every few seconds, and nothing is lost by it.
+
+*How it was tested, with the shipped code (Linux, 2026-12-31).* These runs are too long for the
+test suite:
+- *Power cut.* The disk (ext4) as it was at each of the 23 steps of a merge, continued by this
+  version, by 1.4.6 and by a user who edits first, with git 2.53 and 2.30: no damaged
+  repository, nothing lost, nothing twice. The same on NTFS with Linux's driver, but only for
+  the app being killed: a disk of a PC with Windows that loses its power was not tried.
+- *Killed twice.* All 380 pairs of steps (in 294 of them the second death came): the third start
+  finishes it.
+- *Fleets with real git*, 36 of three benches with outages and crashes. Layouts open: 0 of 1,560
+  edits lost, 2 charts there twice. Closed: 0 of 1,596. Two of this version and a 1.4.6, 18
+  fleets: 5 of 522 and 20 of 524 of ours, 70 of 464 of the 1.4.6's.
+- *Everything at once.* A user, the lane of the records and git in three benches, twenty times
+  faster than life, files held open now and then, and in half of the runs git's merge killed (93
+  times) and the lane started anew: 14 of 2,763 charts and layouts were not at the end what
+  their user had said last. 12 of them had been deleted and were back, 2 had an older title or
+  were gone. All benches had the same files.
 
 **After a power cut (built 2026-12-31, 1.5.0).** git does not wait for the disk by default, and
 a power cut could leave a branch that points to a commit that is not there. The commands of
@@ -4282,7 +4332,8 @@ where it differs from §8.5.11, and why:
 Until now one side's whole file won, or the sync stopped. `ferrodac/core/sharedstate/`
 merges the shared JSON files field by field instead, and asks where two people changed
 the same field. It is pure functions: no git, no disk, no clock, no Qt. The hub records
-are merged with it (§8.2, 2026-12-25), the git sync is not yet. How it is used stands in the
+are merged with it (§8.2, 2026-12-25), and what git brings (§8.2, "Two commits become one",
+2026-12-31). A layout that is open is not yet. How it is used stands in the
 package's docstring, what a schema can say in `types.py`, what a conflict entry looks
 like in `conflicts.py`, which file is what in `table.py`. Here is why it is so: first the
 engine (8.6.1), then the files of a project (8.6.2 to 8.6.6), then what later steps must
@@ -4506,12 +4557,12 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   so that an older version that drops it has not deleted it. A key without a line is
   kept, as one value.
 - **A new file** gets a row in the table.
-- **Git sync.** Pass `Side.version` (from the commit; without it a side counts as
-  older than everything with a `since`). For layouts always pass `Side.changes`, as they
-  tell which item is which; for the other files it is enough to merge again with them when
-  a merge asks something. Each costs the reading of two versions of the file (2 ms for
-  200 KB), so hand over documents instead of bytes where a version is in two of them. A
-  side that could not be read comes back in `aside`, and has to be kept.
+- **Git sync** (built 2026-12-31, `core/gitmerge.py`; the rest of this list says what of it
+  the next steps need). It passes `Side.version` (from the commit; without it a side counts
+  as older than everything with a `since`), for layouts always `Side.changes`, as they tell
+  which item is which, and for the other files only when a merge asks something: each costs
+  the reading of two versions of the file (2 ms for 200 KB). A side that could not be read
+  comes back in `aside` and is kept beside the project's folder.
 - **The other files follow the new ids of a layout.** The name of a channel, its colour,
   the channel list and the channels of a procedure say `cv/det2` for a reading. If that is
   Bob's after the merge and Anna's is `cv/detu40af58c777`, her procedure would run on his
@@ -4524,7 +4575,7 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   left alone, as nothing says which one is meant (the app takes the layout that is open).
 - **What was recorded** under `cv/det2` stays there. After a merge that renumbered the
   reading, the bench that made it records under the new id, and its chart shows nothing of
-  the time before. The sync has to deal with that, or at least say it.
+  the time before. The git sync says it (`syncnews`), and does nothing about it.
 - **The app's own writers keep `_conflicts`**, or to name one channel would drop the
   question about another, and of a 1.5.0 that counts as an answer. Since 2026-12-25 all of
   them do (§8.2, "Setters change their own keys"); a new writer has to as well. The
@@ -4540,9 +4591,10 @@ changes that. But a merge could start a trusted script in a way nobody asked for
   whether it shows `cur/cur1` or a channel, and a third bench has deleted that cursor. The
   question stays, as nobody has answered it, but that alternative has to be shown as one
   that is not there any more.
-- **Procedures.** After every sync, switch off what `to_switch_off` names, before the
-  procedures are read again. `file` in an entry can be any text: that it stays inside
-  `procedures/` is for the app to check, not for the merge.
+- **Procedures.** What `to_switch_off` names is switched off before the merged file goes into
+  the folder (`ProjectRepo.switches`; hub records carry no procedures). `file` in an entry
+  can be any text: that it stays inside `procedures/` is for the app to check, not for the
+  merge.
 - **Hub records** are merged with the same schemas (built 2026-12-25,
   `core/recordmerge.py`): the record is turned into the documents of `project.json`,
   `sources.json` and the layouts, with `Side(record=True)`, and the last record that was
@@ -4554,8 +4606,8 @@ changes that. But a merge could start a trusted script in a way nobody asked for
 - **1.4.0 to 1.4.2 drop open questions** when they only open a layout. That counts as an
   answer (whoever drops the block closes it), and the value in force stays. A bench that
   gets such a layout as a hub record says that a question was closed and keeps the other
-  value in the Log and in `.gone` (`recordmerge.unanswered`). The git sync has to do the
-  same.
+  value in the Log and in `.gone` (`recordmerge.unanswered`). The git sync does the same
+  (`SyncResult.gone`, `ProjectRecords.closed`).
 - **An edit by 1.4.0 to 1.4.2 that meets no other** comes through byte for byte, and so
   without the arrangement. The app deals with that as before (8.5).
 - **Unique ids for new panels** (built 2026-12-31) make the rules for counted ids

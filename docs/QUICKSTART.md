@@ -553,8 +553,10 @@ on one layout, open it again before you change it.
 This needs git on your computer and ferroDAC 1.5 on **every** computer of the project. A
 colleague's 1.4 still loses some of their own changes, and now and then puts an old title or panel
 back over yours. The status bar then says that a colleague's version has put changes back, and
-the **Log** lists what they were, so you can set them again. So update all computers of a
-project within a few days, those with 1.4.0 to 1.4.2 first.
+the **Log** lists what they were, so you can set them again. If you both write into the same
+place of a document, only the 1.4 computer's text is left, and yours is to be found in the
+project's history only. So update all computers of a project within a few days, those with 1.4.0
+to 1.4.2 first.
 
 In a hub project your dashboard is always kept in one of the project's shared
 **layouts** (the one marked as open in the Workspace tree), so a chart name or a
