@@ -15,6 +15,7 @@ import tempfile
 
 from ferrodac.core import gitbase
 from ferrodac.core.gitmerge import merge_typed
+from ferrodac.core.gitobjects import old
 from ferrodac.core.sharedstate import Change, Side
 
 ALL: list = []                          # every commit of the running world, oldest first
@@ -88,7 +89,8 @@ def merge_by_library(head, theirs, records, made: dict):
     base = merge_base(head, theirs)
     btree = dict(base.tree if base is not None else {})
     lines = [_first_parents(c) for c in (head, theirs)]
-    steps = [[gitbase.Step(c.at, c.record, c.exact) for c in line] for line in lines]
+    steps = [[gitbase.Step(c.at, c.record, c.exact, old(c.version)) for c in line]
+             for line in lines]
     taken = [next((i for i, c in enumerate(line) if base and c.has(base)), None)
              for line in lines]
     records = dict(records)
@@ -96,13 +98,17 @@ def merge_by_library(head, theirs, records, made: dict):
     for line, step in zip(lines, steps, strict=True):
         for n, at in gitbase.learnt(step, made).items():
             records.setdefault(n, line[at].tree)
+    alone = (head.mask & ~theirs.mask, theirs.mask & ~head.mask)
+    heard = None if base is None else gitbase.heard(*(
+        [s for s, c in zip(step, line, strict=True) if mask >> c.n & 1]
+        for step, line, mask in zip(steps, lines, alone, strict=True)))
     for rel in head.tree.keys() | theirs.tree.keys():
         o, t = head.tree.get(rel), theirs.tree.get(rel)
         if o != t:
             both = gitbase.side_by_side(*(gitbase.states(
                 steps[i], [c.tree.get(rel) for c in lines[i]],
                 {n: files.get(rel) for n, files in records.items()}, made, taken[i])
-                for i in (0, 1)))
+                for i in (0, 1)), heard)
             btree[rel] = _TYPED.base(rel, both, btree.get(rel))
     apart = [[c for c in _of(a.mask & ~b.mask) if len(c.parents) < 2]
              for a, b in ((head, theirs), (theirs, head))]

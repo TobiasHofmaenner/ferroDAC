@@ -189,6 +189,11 @@ class _Past:
                 ours.update(c.parents)
         self.sides = ([c for c in apart if c.sha in ours], [c for c in apart if c.sha not in ours])
 
+    @functools.cached_property
+    def alone(self) -> tuple:
+        """The ids of ``sides``."""
+        return tuple({c.sha for c in side} for side in self.sides)
+
     def own_merge(self, bench: str) -> str:
         """If our side ends with a merge that this bench has made and nobody has got: what we
         had before it, else "". It lost a race for the server, and such a merge is made anew
@@ -398,11 +403,23 @@ class _Merge:
                     records.setdefault(n, content[at])
         return gitbase.side_by_side(*(
             gitbase.states(steps[i], contents[i], records, self.made, self.past.taken(i))
-            for i in (0, 1)))
+            for i in (0, 1)), self._heard(rel, steps))
+
+    def _heard(self, rel: str, steps: tuple) -> "int | None":
+        """``gitbase.heard``. Nobody can tell for a document, which people also write together,
+        line by line and by no record. And two that have no common commit may have got what is
+        alike in any way."""
+        if self.plan.first or self.kinds[rel] == DOCUMENT:
+            return None
+        if not travels(rel):                    # names, colours, procedures: by git alone
+            return 0
+        return gitbase.heard(*([step for step, c in zip(line, self.past.lines[i], strict=True)
+                                if c.sha in self.past.alone[i]]
+                               for i, line in enumerate(steps)))
 
     def _line(self, i: int, rel: str) -> tuple:
         """(the steps of one folder, the file's entry after each of them)"""
-        steps = [gitbase.Step(c.at, c.record, c.exact) for c in self.past.lines[i]]
+        steps = [gitbase.Step(c.at, c.record, c.exact, old(c.version)) for c in self.past.lines[i]]
         contents: list = []
         now = (self.ours, self.theirs)[i].get(rel)
         found = [(n, self.past.changes.get(c.sha, {}).get(rel))

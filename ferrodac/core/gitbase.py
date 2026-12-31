@@ -20,6 +20,10 @@ Two things are known without comparing anything:
   than that commit (one side had the commit already when it took the record in), and then
   the commit says nothing more.
 
+And one thing the content cannot say: whether it came from the other one. If neither has
+heard anything of the other since they parted (``heard``), all later states are made here or
+there, and two that are alike say only that two people had the same idea.
+
 A state's ``content`` is whatever the caller likes, None for no such file. What it says,
 ``key`` tells, which may have to read the file, and it is asked only where it matters.
 """
@@ -74,6 +78,7 @@ class Step:
     at: float
     record: "int | None" = None
     exact: bool = False
+    old: bool = False               # by a version that does not say which record it had
 
 
 @dataclass(frozen=True)
@@ -96,6 +101,18 @@ def learnt(line: Sequence[Step], made: Mapping[int, float]) -> dict:
                 n < (s.record or 0) and at > s.at + SLACK for n, at in made.items()):
             out[s.record] = i
     return out
+
+
+def heard(ours: Sequence[Step], theirs: Sequence[Step]) -> "int | None":
+    """The record that both sides had taken in last, 0 if none, where nothing newer has gone
+    from one to the other by the hub; None: something has, or nobody can tell. The steps are
+    those that only one side has: what came by git, git knows."""
+    if any(s.old for s in (*ours, *theirs)):
+        return None
+    if not any(s.record for s in (*ours, *theirs)):
+        return 0
+    last = {line[-1].record if line else None for line in (ours, theirs)}
+    return last.pop() if len(last) == 1 else None
 
 
 def states(steps: Sequence[Step], contents: Sequence, records: Mapping[int, Any],
@@ -123,13 +140,16 @@ def states(steps: Sequence[Step], contents: Sequence, records: Mapping[int, Any]
 @dataclass(frozen=True)
 class Lines:
     """Two folders' states of a file, from the newest record on that both have taken in.
-    ``limited``: only what both have at or after git's merge base counts."""
+    ``limited``: only what both have at or after git's merge base counts. ``apart``: neither
+    has heard anything of the other since the first of these states."""
     ours: list
     theirs: list
     limited: bool
+    apart: bool = False
 
 
-def side_by_side(ours: Sequence[State], theirs: Sequence[State]) -> Lines:
+def side_by_side(ours: Sequence[State], theirs: Sequence[State],
+                 heard: "int | None" = None) -> Lines:
     both = max({s.record or 0 for s in ours} & {s.record or 0 for s in theirs}, default=0)
     if both:
         ours, theirs = (line[next(i for i, s in enumerate(line) if s.record == both):]
@@ -137,7 +157,7 @@ def side_by_side(ours: Sequence[State], theirs: Sequence[State]) -> Lines:
     # (nobody has git's merge base: there is none, or the lines were cut short)
     limited = any(s.has_base for line in (ours, theirs) for s in line) \
         and not (both and (ours[0].has_base or theirs[0].has_base))
-    return Lines(_runs(ours), _runs(theirs), limited)
+    return Lines(_runs(ours), _runs(theirs), limited, both == heard)
 
 
 def _runs(line: Sequence[State]) -> list:
@@ -157,8 +177,14 @@ def common(lines: Lines, key: Callable[[Any], Hashable]) -> "tuple[list, list] |
 
     It is the end of the longest line of states that both have gone through in the same order.
     Not simply the newest state that is on both: if somebody has taken his own change back, his
-    file says again what it said before, and the change of the other side came in between."""
+    file says again what it said before, and the change of the other side came in between.
+
+    Of two that are ``apart`` only the first state can be one that both had. If one of them
+    tries a setting and takes it back, and then the other one makes the same setting, it is
+    no base: it would be the first one's to take back."""
     a, b = (_said(line, key) for line in (lines.ours, lines.theirs))
+    if lines.apart:
+        a, b = a[:1], b[:1]
     upto = [[0] * (len(b) + 1) for _ in range(len(a) + 1)]      # how long, in a[:i] and b[:j]
     ends = []
     for i, x in enumerate(a):

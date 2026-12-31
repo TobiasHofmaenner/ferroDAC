@@ -1093,7 +1093,13 @@ index and no branch changes until the result is complete. Then it is put in (bel
   (It was also tried to ask the same question once more for each chart, bookmark and channel.
   That was left out: it gained nothing that could be measured, 19 wrong of 4,496 edits with it
   and 19 of 4,442 without, and a single chart says the same on two benches by chance much more
-  often than a whole file does.)
+  often than a whole file does.) A state counts only if it can have come from the other one.
+  Somebody tries a setting and takes it back; after that a colleague makes the same setting,
+  because he wants it. If neither had heard of the other in between, both have "had" it, and
+  as the base it would be taken back from the colleague without a word. That can be told: the
+  last commits of both sides name the same record, or none is named anywhere. Then the base is
+  that record, or git's merge base. With a 1.4.x among the commits nobody can tell, because it
+  does not say what it had, and the setting is lost as it was before.
 - *It ends.* Two benches that merge the same two commits get the same files, but for the choice
   which version stays and which is the copy. And a merge that this bench made and nobody has
   got yet is made anew instead of being merged again, when somebody else's push was faster.

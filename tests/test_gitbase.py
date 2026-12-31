@@ -155,6 +155,44 @@ def test_a_record_that_is_newer_than_gits_merge_base():
     assert B.side_by_side(a, b).limited and base(a, b) == base(b, a) == "m"
 
 
+def test_what_two_people_made_alike_is_no_base():
+    """We tried a setting (b) and took it back; after that they made the same one. If nothing
+    can have gone from one to the other in between, then it is theirs to keep."""
+    a = line(("a", None), ("b", None), ("a", None), taken=0)
+    b = line(("a", None), ("b", None), taken=0)
+    assert B.common(B.side_by_side(a, b), str)[0][-1].content == "b"        # (we took theirs back)
+    for x, y in ((a, b), (b, a)):
+        assert B.common(B.side_by_side(x, y, heard=0), str)[0][-1].content == "a"
+    # From the last record on that both had. Any other one than what both have heard of last:
+    # we do not know what that one said, so it is as before.
+    records = {3: "r"}
+    a = line(("r", 3), ("b", 3), ("r", 3), records=records)
+    b = line(("c", 1), ("r", 3), ("b", 3), records=records)
+    assert [B.common(B.side_by_side(a, b, n), str)[0][-1].content for n in (None, 3, 4)] == \
+        ["b", "r", "b"]
+    # Both had that record before they had git's merge base (m): then it is that commit.
+    a = line(("m", 3), ("b", 3), ("m", 3), records=records, taken=0)
+    b = line(("m", 3), ("b", 3), records=records, taken=0)
+    assert B.common(B.side_by_side(a, b, 3), str) is None
+
+
+def steps(text):
+    """"5 7 - o": commits that name 5, 7 and no record, and one by an older version."""
+    return [Step(0.0, int(x) if x.isdigit() else None, old=x == "o") for x in text.split()]
+
+
+@pytest.mark.parametrize("ours, theirs, says", [
+    ("- -", "-", 0),                            # no hub
+    ("5 5", "5", 5), ("4 5", "5", 5),
+    ("5 6", "5", None),                         # we have taken in something of theirs, perhaps
+    ("5", "-", None),
+    ("5 -", "5", None), ("5 -", "-", None),     # one that could not say it
+    ("- o", "-", None), ("5", "o 5", None),     # one that never does
+])
+def test_what_the_two_have_heard_of_each_other(ours, theirs, says):
+    assert B.heard(steps(ours), steps(theirs)) == B.heard(steps(theirs), steps(ours)) == says
+
+
 def test_a_long_history_is_looked_at_from_its_end():
     a = line(*((f"a{i}", None) for i in range(500)), ("x", None), ("y", None))
     b = line(*((f"b{i}", None) for i in range(500)), ("x", None))

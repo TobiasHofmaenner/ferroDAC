@@ -629,6 +629,23 @@ def test_a_record_that_is_newer_than_gits_merge_base(h, start):
     assert sorted(panels(m.files[MAIN])) == [ONE, TWO, own, z]
 
 
+@pytest.mark.parametrize("version, says", [("1.5.0", ""), ("1.5.0", "2"), ("1.4.6", "")])
+@pytest.mark.parametrize("rel", [MAIN, "source_colors.json"])
+def test_a_setting_that_one_tried_and_the_other_one_wants(h, start, rel, version, says):
+    """A changes a chart and takes it back. After that B makes the same change, to keep it.
+    Nobody else touches it, so it stays; that both have had it once was a coincidence. A 1.4.6
+    does not say whether it had it from a record: there it could be A who took B's back."""
+    was, now = (_colours(p1="#4fc3f7"), _colours(p1="#e57373")) if rel != MAIN else \
+        (layout(ONE, TWO), layout(("chart-1", "One (log)"), TWO))
+    known = [record(2, ONE, TWO)] if says else []
+    more = {"record": says, "version": version}
+    start = h.commit({rel: was}, start, **more)
+    a = h.commit({rel: was}, h.commit({rel: now}, start, **more), **more)
+    b = h.commit({rel: now, "docs/b.md": b"b\n"}, start, by="B", **more)
+    kept = version != "1.4.6" or rel != MAIN
+    assert h.both(a, b, records=known).files[rel] == (now if kept else was)
+
+
 def test_a_first_sync_with_the_record_in_common(h, start):
     """A folder that the hub had made, and only now gets its repository."""
     known = [record(7, ONE, TWO)]
