@@ -553,8 +553,9 @@ def test_an_own_merge_that_lost_the_race_is_made_anew(h, start):
     assert h.merge(on, c, bench="A").commit.parents == (on, c)
 
 
-def test_the_same_result_whatever_the_order_of_a_set(h, start):
-    """Python mixes the order of sets from one start to the next."""
+def test_the_same_result_whatever_the_order_of_a_set(h, start, tmp_path):
+    """Python mixes the order of sets from one start to the next. (Each stores its objects in a
+    folder of its own: Windows does not always let two write the same one at the same time.)"""
     files = {f"layouts/{x}.json": layout(ONE, TWO) for x in "abcdef"}
     o = h.commit(files, start)
     a = h.commit({r: layout(("chart-1", "A"), TWO, (f"chart-{i}", "new")) for i, r in
@@ -563,12 +564,17 @@ def test_the_same_result_whatever_the_order_of_a_set(h, start):
                   enumerate(files, 3)}, o, by="B")
     h.git().close()
     code = ("import sys; from ferrodac.core.gitmerge import *\n"
-            "with Git(sys.argv[1]) as g:\n"
-            "    for a, b in (sys.argv[2:], sys.argv[:1:-1]):\n"
+            "path, own, a, b = sys.argv[1:]\n"
+            "with Git(path, {'GIT_OBJECT_DIRECTORY': own,\n"
+            "                'GIT_ALTERNATE_OBJECT_DIRECTORIES': path + '/objects'}) as g:\n"
+            "    for a, b in ((a, b), (b, a)):\n"
             "        p = GitMerge(g, (), ('x', 'x')).plan(a, b)\n"
             "        print(g.line('rev-parse', p.commit + '^{tree}'))\n")
-    runs = [subprocess.Popen([sys.executable, "-c", code, h.path, a, b], stdout=subprocess.PIPE,
-                             env={**os.environ, "PYTHONHASHSEED": seed}) for seed in "1234"]
+    for seed in "1234":
+        os.mkdir(tmp_path / seed)
+    runs = [subprocess.Popen(
+        [sys.executable, "-c", code, h.path, str(tmp_path / seed), a, b], stdout=subprocess.PIPE,
+        env={**os.environ, "PYTHONHASHSEED": seed}) for seed in "1234"]
     assert len({line for p in runs for line in p.communicate(timeout=60)[0].split()}) == 1
     assert not any(p.returncode for p in runs)
 
