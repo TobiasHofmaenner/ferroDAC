@@ -7,14 +7,16 @@ git. They take turns: saves, publishes, git syncs, fresh opens, restarts, offlin
 edits, File ▸ Open, an upgrade and a rollback. The tests of the arrangement assert that
 no arrangement and no content is lost, and that no bench keeps copies aside or says a
 colleague changed the layout when only an arrangement moved; those of the merged hub
-records, that an edit stays, a question reaches everybody, and a 1.4.x is no worse off.
+records, that an edit stays, a question reaches everybody, and a 1.4.x is no worse off;
+those of git's merge, that a file which both sides have changed has both changes in it, and
+that they come to rest.
 
 These tests are slow (each bench is a process that builds the real MainWindow) and
 need the released sources, so they run only when asked for: ``-m fleet`` or
 ``FERRODAC_FLEET=1`` (``tests/conftest.py``). CI runs them in their own job, with
 the release tags fetched. ``FERRODAC_FLEET_CURRENT=<tree>`` runs another build as
 the new bench: with the 1.4.2 tree there, every test of the arrangement fails, and with
-the 1.4.6 tree every one of the merged records.
+the 1.4.6 tree every one of the merged records and of git's merge.
 """
 
 from __future__ import annotations
@@ -1163,6 +1165,315 @@ result = [os.path.basename(f) for f in done]
             assert got["chart-3"] == "F by 1.4.6"
     assert fleet.titles({"session": _file(a, "Other")})["chart-1"] == "P in Other"
     assert _bookmarks(world) == ["of B"]
+
+
+# -- git's merge (1.5.0, DESIGN §8.2 "Two commits become one") -----------------------------
+LOG = "".join(f"line {i}\n" for i in range(1, 16))
+KEYS = "sim-1/temp", "sim-2/flow"
+
+
+def _write(bench, files):
+    """Somebody writes these files with another program (None: deletes one), and only git
+    brings them to the others."""
+    bench.py(f"""
+import os
+for rel, text in {files!r}.items():
+    path = os.path.join(w._project_mgr.get(PID).path, *rel.split("/"))
+    if text is None:
+        os.remove(path)
+        continue
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+""")
+
+
+def _lines(bench, **lines):
+    """The user of ``bench`` changes lines of docs/log.md: ``line_2="..."``."""
+    text = _files(bench)["docs/log.md"].splitlines()
+    for line, new in lines.items():
+        text[int(line.partition("_")[2]) - 1] = new
+    _write(bench, {"docs/log.md": "\n".join(text) + "\n"})
+
+
+def _files(bench):
+    """{file: text} of the project's folder, as far as it is git's."""
+    folder = bench.py("result = w._project_mgr.get(PID).path")
+    names = subprocess.run(["git", "-C", folder, "ls-files", "-z"], capture_output=True,
+                           text=True, encoding="utf-8", check=True).stdout.split("\0")
+    out = {}
+    for rel in filter(None, names):
+        with open(os.path.join(folder, rel), encoding="utf-8", errors="replace") as fh:
+            out[rel] = fh.read()
+    return out
+
+
+def _procedure(bench):
+    """What the project's only procedure is set to, as this bench shows it."""
+    return bench.py("[e] = w.procedures.entries()\n"
+                    "result = {k: e[k] for k in ('id', 'name', 'params', 'heading')}")
+
+
+def _head(world):
+    return subprocess.run(["git", "-C", str(world.remote), "rev-parse", "main"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _at_rest(world, *benches):
+    """All have the same files, and when nobody edits, nobody has anything to merge or to
+    publish any more. The files."""
+    _meet(*benches)
+    head, sent = _head(world), len(world.hub.published())
+    for b in benches:
+        _sync(b)
+    assert not any([b.deliver() for b in benches])
+    assert (_head(world), len(world.hub.published())) == (head, sent), "they go on merging"
+    files = [_files(b) for b in benches]
+    for b, got in zip(benches[1:], files[1:], strict=True):
+        assert got == files[0], (b.name, [r for r in got.keys() | files[0].keys()
+                                          if got.get(r) != files[0].get(r)])
+    assert not [r for r, text in files[0].items() if "<<<<<<<" in text]
+    return files[0]
+
+
+def _copies_in(files):
+    return {r: text for r, text in files.items() if r.startswith("conflicts/")}
+
+
+def _colours(bench, colours):
+    bench.py("from ferrodac.core import channelcolors\n"
+             f"channelcolors.write(w._project_mgr.get(PID).path, {colours!r})")
+
+
+@pytest.mark.parametrize("old", ["1.4.0", "1.4.6"])
+def test_both_sides_change_the_same_files(world, fleet_cache, old):
+    """A of this version and Z of a release change the same files before either has seen the
+    other's: a layout, a document, the settings of a procedure, channel names and colours, and
+    a file that one deletes. Whatever A merges has both in it, on every bench, also for B, who
+    has done nothing. What Z merges by itself it merges as it always did, and that ends it: a
+    line that it drops nobody of this version brings back again and again."""
+    _need(fleet_cache, old)
+    world.seed({"Main": SEED})
+    a, b, z = (_start(world, n, v)[0] for n, v in (
+        ("A", fleet.CURRENT), ("B", fleet.CURRENT), ("Z", old)))
+    _meet(a, b, z)
+    pid = a.py("result = w.procedures.add('pumpdown', trust=True)")
+    _write(a, {"docs/log.md": LOG, "docs/plan.md": "the plan\n", "docs/old.md": "old\n",
+               "data/run.csv": "0\n", "data/raw.csv": "0\n"})
+    _colours(a, dict.fromkeys(KEYS, "#808080"))
+    _at_rest(world, a, b, z)
+    assert _procedure(z)["id"] == pid
+
+    # 1. Z is first at the server, so A merges
+    for x in (a, z):
+        x.reopen()
+    _edit(z, chart_1="P of Z")
+    _lines(z, line_2="line 2 of Z")
+    _write(z, {"docs/plan.md": None})
+    z.py(f"w.procedures.update({pid!r}, name='Pump-down of Z')")
+    z.py(f"w._project_mgr.get(PID).set_source_name({KEYS[0]!r}, 'Name of Z')")
+    _edit(a, chart_2="T of A")
+    _lines(a, line_9="line 9 of A")
+    _write(a, {"docs/plan.md": "the plan, changed by A\n"})
+    a.py(f"w.procedures.update({pid!r}, heading='Heading of A')")
+    a.py(f"w._project_mgr.get(PID).set_source_name({KEYS[1]!r}, 'Name of A')")
+    _colours(a, {KEYS[1]: "#0000aa"})
+    if old != "1.4.0":                      # (which has no colours)
+        _colours(z, {KEYS[0]: "#00aa00"})
+    _sync(z)
+    _sync(a)
+    got = _at_rest(world, a, b, z)
+    assert "line 2 of Z\n" in got["docs/log.md"] and "line 9 of A\n" in got["docs/log.md"]
+    assert got["docs/plan.md"] == "the plan, changed by A\n"
+    assert json.loads(got["source_names.json"])["names"] == dict(
+        zip(KEYS, ("Name of Z", "Name of A"), strict=True))
+    if old != "1.4.0":
+        colours = json.loads(got["source_colors.json"])["colors"]
+        assert (colours[KEYS[0]], colours[KEYS[1]]) == ("#00aa00", "#0000aa")
+    for x in (a, b, z):
+        shown = _procedure(x)
+        assert (shown["name"], shown["heading"]) == ("Pump-down of Z", "Heading of A"), x.name
+    now = _in_record(world)
+    assert now["chart-1"] == "P of Z"       # (1.4.0 puts its whole screen over a layout)
+    assert now["chart-2"] == "T of A" or old == "1.4.0"
+    assert not _copies_in(got)
+
+    # 2. The same line, the same table and the other way round with a deletion. A merges
+    _lines(z, line_4="line 4 of Z")
+    _write(z, {"data/run.csv": "of Z\n", "docs/old.md": "old, changed by Z\n"})
+    _lines(a, line_4="line 4 of A", line_14="line 14 of A")
+    _write(a, {"data/run.csv": "of A\n"})
+    a.py("w._project_mgr.get(PID).delete_doc('old.md')")
+    _sync(z)
+    _sync(a)
+    got = _at_rest(world, a, b, z)
+    assert "line 4 of A\n" in got["docs/log.md"] and "line 14 of A\n" in got["docs/log.md"]
+    assert got["data/run.csv"] == "of A\n" and got["docs/old.md"] == "old, changed by Z\n"
+    copies = _copies_in(got)
+    assert sorted(r.split(" (")[0] for r in copies) == ["conflicts/data/run",
+                                                        "conflicts/docs/log"]
+    assert any("line 4 of Z\n" in text for text in copies.values())
+    assert "of Z\n" in copies.values()
+    said = [m for m in a.state()["messages"] if "Both sides had changed" in m]
+    assert len(said) == 1 and "docs/log.md" in said[0] and "conflicts/data/run" in said[0], said
+    assert not [m for m in b.state()["messages"] if "conflicts/" in m]
+
+    # 3. A is first, and Z merges by itself: line by line as git does it, and of the same line
+    #    it keeps its own
+    _lines(a, line_6="line 6 of A", line_12="line 12 of A")
+    _lines(z, line_1="line 1 of Z", line_12="line 12 of Z")
+    _sync(a)
+    _sync(z)
+    merged = _files(z)["docs/log.md"]
+    assert "line 12 of Z\n" in merged and "line 1 of Z\n" in merged
+    got = _at_rest(world, a, b, z)
+    assert got["docs/log.md"] == merged and _copies_in(got) == copies
+
+
+def test_nobody_merges_for_ever(world, fleet_cache):
+    """Two benches of this version, a 1.4.6 and a 1.4.0 all change the same files, and sync in
+    another order in every round, so that each has to merge what others have merged. When they
+    stop editing they come to rest, with every line that a bench of this version has
+    written."""
+    _need(fleet_cache, "1.4.0", "1.4.6")
+    world.seed({"Main": SEED})
+    benches = [_start(world, n, v)[0] for n, v in (
+        ("A", fleet.CURRENT), ("Y", "1.4.0"), ("B", fleet.CURRENT), ("Z", "1.4.6"))]
+    _meet(*benches)
+    _write(benches[0], {f"docs/{b.name}.md": LOG for b in benches} | {"docs/log.md": LOG})
+    _at_rest(world, *benches)
+    for n in range(4):
+        for i, b in enumerate(benches):
+            _write(b, {f"docs/{b.name}.md": _files(b)[f"docs/{b.name}.md"] + f"{b.name} {n}\n",
+                       f"docs/{b.name}-{n}.md": f"{n}\n"})
+            _lines(b, **{f"line_{1 + 4 * i}": f"{b.name} {n}"})
+            b.rename(panel="chart-1", title=f"{b.name} {n}")    # all of them the same one
+            b.autosave()
+        for b in (*benches[n:], *benches[:n]):
+            _sync(b)
+    got = _at_rest(world, *benches)
+    for i, b in enumerate(benches):
+        assert got["docs/log.md"].splitlines()[4 * i] == f"{b.name} 3"
+        assert got[f"docs/{b.name}.md"] == LOG + "".join(f"{b.name} {n}\n" for n in range(4))
+        assert {f"docs/{b.name}-{n}.md" for n in range(4)} <= got.keys()
+    assert not _copies_in(got)
+
+
+@pytest.mark.parametrize("then", [fleet.CURRENT, "1.4.6"])
+def test_killed_while_a_merge_is_half_in_the_folder(world, fleet_cache, then):
+    """``kill -9`` after the first files of a merge. This version finishes it before it reads
+    the project. A 1.4.6 that is started instead takes the files that are in for an edit of its
+    own user, and merges what is missing by itself; then this version comes back. Nobody's work
+    is gone, and nothing is there twice."""
+    _need(fleet_cache, "1.4.6")
+    world.seed({"Main": SEED})
+    a, b = (_start(world, n, fleet.CURRENT)[0] for n in "AB")
+    _write(a, {"docs/log.md": LOG, "docs/gone.md": "x\n"})
+    _at_rest(world, a, b)
+    theirs = {f"docs/b-{i}.md": f"{i}\n" for i in range(4)}
+    _write(b, theirs)
+    _lines(b, line_2="line 2 of B")
+    b.py("w._project_mgr.get(PID).delete_doc('gone.md')")
+    _colours(b, {KEYS[0]: "#00aa00"})
+    _sync(b)
+    _lines(a, line_9="line 9 of A")
+    folder = a.py("""
+import threading, time
+from ferrodac.core.gitput import GitPut
+stuck = threading.Event()
+def probe(step):
+    if step == "file docs/b-2.md":
+        stuck.set()
+        threading.Event().wait()            # for ever: the kill comes now
+GitPut.probe = staticmethod(probe)
+w._project_sync.sync(PID, "fleet")
+end = time.monotonic() + 30
+while not stuck.is_set() and time.monotonic() < end:
+    bench.app.processEvents()
+assert stuck.is_set()
+result = w._project_mgr.get(PID).path
+""")
+    a.kill()
+    journal = os.path.join(folder, ".git", "ferrodac", "merge.json")
+    assert os.path.exists(journal)
+    assert os.path.exists(os.path.join(folder, "docs", "b-1.md"))
+    assert not os.path.exists(os.path.join(folder, "docs", "b-3.md"))
+    a, st = _start(world, "A", then)
+    if then != fleet.CURRENT:
+        _sync(a)
+        _lines(a, line_14="line 14 by 1.4.6")
+        _meet(a, b)
+        a, st = _restart(world, a, fleet.CURRENT)
+    else:                                   # (the window has just come up)
+        assert {r: t for r, t in _files(a).items() if r in theirs} == theirs
+    assert not os.path.exists(journal)
+    got = _at_rest(world, a, b)
+    assert {r: got.get(r) for r in theirs} == theirs and "docs/gone.md" not in got
+    text = got["docs/log.md"].splitlines()
+    assert (text[1], text[8]) == ("line 2 of B", "line 9 of A") and len(text) == 15
+    assert then == fleet.CURRENT or text[13] == "line 14 by 1.4.6"
+    assert json.loads(got["source_colors.json"])["colors"][KEYS[0]] == "#00aa00"
+    assert not _copies_in(got)
+    for x in (a, b):
+        said = [m for m in x.state()["all_messages"] if any(
+            t in m for t in ("failed", "failing", "missing", "Both sides", "damaged"))]
+        assert not said, (x.name, said)
+
+
+def test_back_to_1_4_6_after_merges_and_to_this_version_again(world, fleet_cache):
+    """The program on bench A goes back after it has merged: copies are in conflicts/, a
+    question is open, its notes are in .git. 1.4.6 takes all that for ordinary files, works on
+    and merges by itself. Then this version comes again, and the work of all three is there."""
+    _need(fleet_cache, "1.4.6")
+    world.seed({"Main": SEED, "Second": SEED})
+    a, b = (_start(world, n, fleet.CURRENT)[0] for n in "AB")
+    pid = a.py("result = w.procedures.add('pumpdown', trust=True)")
+    _write(a, {"docs/log.md": LOG})
+    _at_rest(world, a, b)
+    for x in (a, b):                        # both: the same line, the same title
+        x.reopen()
+        _lines(x, line_4=f"line 4 of {x.name}")
+        _edit(x, chart_1=f"P of {x.name}")
+    a.py("p = w._project_mgr.get(PID)\np.delete_layout('Second')\nw._republish_if_hub(p)")
+    _sync(b)
+    _sync(a)
+    before = _at_rest(world, a, b)
+    copies = _copies_in(before)
+    assert len(copies) == 1 and "layouts/Second.json" not in before
+    question = _asked(world.record_layout("Main"))
+    assert question == {"layout/panels[chart-1]/title": {"P of A", "P of B"}}
+
+    a, st = _restart(world, a, "1.4.6")
+    assert fleet.titles(st)["chart-1"] == _in_record(world)["chart-1"]
+    _lines(a, line_9="line 9 by 1.4.6")
+    a.py(f"w.procedures.update({pid!r}, name='Renamed by 1.4.6')")
+    _edit(a, chart_2="T by 1.4.6")
+    _lines(b, line_14="line 14 of B")
+    _write(b, {"docs/new.md": "of B\n"})
+    _sync(b)
+    _sync(a)                                # merges as 1.4.6 does it
+    _meet(a, b)
+    _lines(b, line_1="line 1 of B")         # and here B merges what that one has made
+    _lines(a, line_12="line 12 by 1.4.6")
+    _sync(a)
+    _sync(b)
+    _at_rest(world, a, b)
+
+    a, st = _restart(world, a, fleet.CURRENT)
+    _lines(a, line_6="line 6 of A")
+    _lines(b, line_10="line 10 of B")
+    _sync(b)
+    _sync(a)
+    got = _at_rest(world, a, b)
+    text = dict(enumerate(got["docs/log.md"].splitlines(), 1))
+    assert len(text) == 15 and {n: t for n, t in text.items() if t != f"line {n}"} == {
+        1: "line 1 of B", 4: before["docs/log.md"].splitlines()[3], 6: "line 6 of A",
+        9: "line 9 by 1.4.6", 10: "line 10 of B", 12: "line 12 by 1.4.6", 14: "line 14 of B"}
+    assert got["docs/new.md"] == "of B\n" and "layouts/Second.json" not in got
+    assert _copies_in(got) == copies
+    assert _procedure(b)["name"] == _procedure(a)["name"] == "Renamed by 1.4.6"
+    assert _in_record(world)["chart-2"] == "T by 1.4.6"
+    assert _asked(world.record_layout("Main")) == question
 
 
 # -- the backup floor (§8.2) -----------------------------------------------------------

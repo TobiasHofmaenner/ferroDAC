@@ -36,6 +36,7 @@ import re
 import sys
 import time
 import traceback
+from contextlib import suppress
 
 PID = "f1ee7" + "0" * 27                  # the shared hub project's id (32 chars)
 PROJECT_NAME = "Shared bench"
@@ -320,6 +321,11 @@ class Bench:
             s._allow_local = True            # the world's bare repo is a local path
             type(s).TOUCH_COOLDOWN_S = 0.0
             type(s).COMMIT_DEBOUNCE_MS = 50
+            type(s).SPREAD_S = 0.0           # (1.5.0: nobody else syncs at this moment, and
+            type(s).RECORD_WAIT_S = 0.05     # the hub's answer comes with the next deliver)
+        with suppress(ImportError):          # (1.5.0: so it answers a record at once, too)
+            from ferrodac.core.recordstate import ProjectRecords
+            ProjectRecords.ANSWER = (0.05, 0.1)
         self.online = True
         self.hub.set_connected(self.name, True)
         if s is not None and git:
