@@ -620,6 +620,13 @@ class GitPut:
         """Such an edit is merged with what the merge says of the file. The commit stays what it
         is; the edit is in the next one. The files that came with that: copies."""
         self._wait_for_quiet(moved)
+        again = {r: f.after for r in moved if r in job.merged_again and (f := job.files[r]).after}
+        self._write_new(again, job.commit)          # (what waits there has the edit before in it)
+        for rel in again:
+            job.files[rel] = job.files[rel]._replace(new=self._digest(self._new(rel)))
+        for near in (self._near.pop(r, None) for r in moved):
+            if near:
+                self._remove(near)
         more, now = set(), self._look(moved)
         for rel in moved:
             file, (digest, _seen, sha) = job.files[rel], now[rel]
@@ -685,8 +692,6 @@ class GitPut:
         self._set_mode(new + "+", stat.S_IMODE(os.stat(new).st_mode))
         _on_disk(new + "+")
         os.replace(new + "+", new)
-        if near := self._near.pop(rel, None):
-            self._remove(near)
 
     def _copy(self, rel: str, digest: str) -> str:
         """The merge's version of ``rel`` as a new file for conflicts/: its name there."""

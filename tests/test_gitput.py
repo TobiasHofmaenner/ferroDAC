@@ -112,10 +112,10 @@ class Bench:
             return []
 
 
-BEFORE = {"project.json": b'{"v": 1}\n', LAYOUT: _layout("One"), "layouts/Old.json": _layout("Old"),
+BEFORE = {"project.json": b'{"v": 1}\n', "sources.json": b'{"sources": []}\n', LAYOUT: _layout("One"), "layouts/Old.json": _layout("Old"),
           DOC: TEXT, "docs/old/gone.md": b"gone\n", "data/a.csv": b"1;2\n",
           "tools/run.sh": b"echo\n"}
-MERGE = {"project.json": b'{"v": 2}\n', LAYOUT: _layout("Two"), "layouts/Old.json": None,
+MERGE = {"project.json": b'{"v": 2}\n', "sources.json": b'{"sources": ["a"]}\n', LAYOUT: _layout("Two"), "layouts/Old.json": None,
          DOC: TEXT + b"theirs\n", "docs/old/gone.md": None, "data/a.csv": b"1;3\n",
          "docs/new/Prüfung 'x'.md": b"new\n"}
 AFTER = {rel: raw for rel, raw in {**BEFORE, **MERGE}.items() if raw is not None}
@@ -142,8 +142,8 @@ def test_a_merge_goes_in(bench):
     assert out.pulled == sorted(MERGE) and not (out.behind or out.merged_again or out.copies)
     assert bench.left() == ["deleted"] and gitnotes.marks(str(bench.path)) == {"layouts/Old.json"}
     order = [s[5:] for s in steps if s.startswith("file ")]
-    assert order[:3] == ["layouts/Old.json", LAYOUT, "project.json"]
-    assert order[3] == "docs/old/gone.md"
+    assert order[:5] == ["layouts/Old.json", LAYOUT, "sources.json", "project.json",
+                         "docs/old/gone.md"]
     assert put.finish() is None and put.late() is None
 
 
@@ -310,6 +310,31 @@ def test_a_document_that_is_written_meanwhile(bench):
     [[rel, copy]] = out.copies
     assert rel == "data/a.csv" and copy.startswith("conflicts/data/a (merged ")
     assert bench.read(rel) == b"mine\n" and bench.read(copy) == b"theirs\n"
+
+
+@pytest.mark.parametrize("then", [TEXT, b"second\n" + TEXT])
+@pytest.mark.parametrize("dead", [False, True])
+def test_a_document_that_is_written_twice_meanwhile(bench, tmp_path, dead, then):
+    """The second time in the moment when the first edit was merged: of that nothing stays which
+    the user has taken back. The same after the power went in between."""
+    plan, at, put = bench.plan(MERGE), iter(range(9)), GitPut(bench.git, str(bench.path))
+
+    def probe(step):
+        if step == f"file {DOC}":
+            if (n := next(at)) == 0:
+                bench.write({DOC: b"first\n" + TEXT})
+            elif n == 1 and dead:
+                shutil.copytree(bench.path, tmp_path / "copy", symlinks=True)
+            elif n == 1:
+                bench.write({DOC: then})
+    put.probe = probe
+    put.put(plan)
+    if dead:
+        bench = Bench(tmp_path / "copy")
+        bench.write({DOC: then})
+        GitPut(bench.git, str(bench.path)).finish()
+        bench.git.close()
+    assert bench.read(DOC) == then + b"theirs\n" and "conflicts" not in os.listdir(bench.path)
 
 
 def test_a_file_that_is_deleted_meanwhile(bench):
@@ -531,8 +556,10 @@ def test_no_file_gets_into_git(bench):
     assert odd[1] in names <= out.behind.keys() and not (bench.path / "docs" / "git~1").exists()
     assert (long in out.behind) == (bench.read(long) is None)
     assert GitPut(bench.git, str(bench.path)).late() is None
+    bench.write({odd[1]: b"no\n"})                      # (as if Windows had taken .git for it)
     assert not bench.put(bench.plan(dict.fromkeys([*names, long]))).behind
     assert bench.read(".git/config") == config and bench.left() == []
+    assert bench.read(odd[1]) == b"no\n"
 
 
 def test_two_names_that_are_one_file_here(bench, tmp_path):
