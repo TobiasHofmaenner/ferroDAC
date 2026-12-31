@@ -402,9 +402,10 @@ class _Merge:
             for line, content in zip(steps, contents, strict=True):
                 for n, at in gitbase.learnt(line, self.made).items():
                     records.setdefault(n, content[at])
-        return gitbase.side_by_side(*(
+        ours, theirs = (
             gitbase.states(steps[i], contents[i], records, self.made, self.past.taken(i))
-            for i in (0, 1)), self._heard(rel, steps))
+            for i in (0, 1))
+        return gitbase.side_by_side(ours, theirs, self._heard(rel, steps))
 
     def _heard(self, rel: str, steps: tuple) -> "int | None":
         """``gitbase.heard``. Nobody can tell for a document, which people also write together,
@@ -414,9 +415,9 @@ class _Merge:
             return None
         if not travels(rel):                    # names, colours, procedures: by git alone
             return 0
-        return gitbase.heard(*([step for step, c in zip(line, self.past.lines[i], strict=True)
-                                if c.sha in self.past.alone[i]]
-                               for i, line in enumerate(steps)))
+        ours, theirs = ([step for step, c in zip(steps[i], self.past.lines[i], strict=True)
+                         if c.sha in self.past.alone[i]] for i in (0, 1))
+        return gitbase.heard(ours, theirs)
 
     def _line(self, i: int, rel: str) -> tuple:
         """(the steps of one folder, the file's entry after each of them)"""
