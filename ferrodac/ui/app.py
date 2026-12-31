@@ -624,6 +624,8 @@ class MainWindow(QMainWindow):
         self.manager.saved_outputs_pending.connect(self._note_saved_outputs)
         self.manager.devices_left_off.connect(self._note_devices_left_off)
         self.statusBar().messageChanged.connect(self._keep_left_off)
+        # (a message that is longer than the bar can be read there: it is one line, and cut)
+        self.statusBar().messageChanged.connect(self.statusBar().setToolTip)
         self.manager.device_added.connect(self._left_off_acted_on)
         self.interactions.added.connect(self._on_prompt_added)
         self.interactions.resolved.connect(self._on_prompt_resolved)
@@ -7857,12 +7859,15 @@ class MainWindow(QMainWindow):
             except (OSError, subprocess.SubprocessError):
                 return None
             return hub_credential_for(url, p.id, c)  # never the hub's token elsewhere
-        self._history_dialog = HistoryDialog(
+
+        def pulled(res):                            # closed before the pull ended: said here
+            return self._project_sync.took(pid, res, say=self._history_dialog is not dialog)
+        self._history_dialog = dialog = HistoryDialog(
             repo, self._project_mgr.active.name, self,
             on_remote_changed=on_remote_changed, author=self._git_identity(),
             cred=hub_cred, git_ops=self._git_ops,
             sync_status=lambda: self._project_sync.describe(pid),
-            on_pulled=lambda res: self._project_sync.took(pid, res, say=False),
+            on_pulled=pulled,
             backup=self._project_sync.backup_args(pid))
         self._history_dialog.finished.connect(
             lambda _=0: setattr(self, "_history_dialog", None))

@@ -333,7 +333,8 @@ class SyncResult:
     backup: str = ""            # what the backup that was taken first says (once per clone)
     raced: bool = False         # somebody else is at work: nothing is wrong, try again soon
     retried: int = 0            # merges that were made anew, because somebody wrote meanwhile
-    copies: list = field(default_factory=list)      # [(file, its copy, whose: a bench or "")]
+    copies: list = field(default_factory=list)      # [(file, its copy, whose: a bench,
+                                                    # None: this PC's own, "": written just now)]
     asked: list = field(default_factory=list)       # new questions: [(file, what about)]
     notes: list = field(default_factory=list)       # sentences that a merge has for the user
     aside: list = field(default_factory=list)       # unreadable: [(file, where it is now, why)]
@@ -653,7 +654,9 @@ class ProjectRepo:
                 raise _Stop(_UNRESOLVED)
             self._finish_merge()
             if self._project_is_gone():
-                raise _Stop("project.json is missing in the folder; nothing was committed")
+                raise _Stop("project.json is missing in the folder; " + (
+                    "restart ferroDAC to get it back" if self._record_note() is not None
+                    else "nothing was committed"))      # (then there is no hub to get it from)
             self._since = time.time()
             # The last hub record in this folder, from before the files are looked at: so the
             # commit has at least that one in it, and never less than it says.
@@ -1495,7 +1498,9 @@ class ProjectRepo:
         for n in range(PUSHES):
             theirs = self._fetch(cred, quiet=push)
             merged |= self._merge(theirs, cred, author, message)
-            note, head = "Merged." if merged else "", self.head()
+            came, head = len(self.did.pulled), self.head()
+            note = "Merged." if merged else \
+                f"{came} file{'s' if came > 1 else ''} arrived." if came else ""
             if not push:
                 return note or ("Up to date." if theirs else "The remote is empty.")
             if theirs == head:

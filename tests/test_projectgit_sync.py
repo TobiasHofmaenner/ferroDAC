@@ -106,6 +106,7 @@ def test_sync_pushes_pulls_and_lists_what_arrived(tmp_path, git_isolated):
     assert not rb.is_dirty()
     res = ra.sync()
     assert res.ok and not res.pushed and res.pulled == ["reports/run_1/plot.png"], res
+    assert res.message == "1 file arrived."
     assert (a / "reports/run_1/plot.png").read_text() == "PNG\n"
     assert ra.head() == rb.head()
     again = ra.sync()
@@ -393,7 +394,7 @@ def test_a_first_sync_never_pushes_this_folders_files_over_the_teams(tmp_path, g
     assert {rel: _origin_file(bare, copy) for rel, copy, _whose in res.copies} == mine
     assert set(res.pulled) >= team.keys()
     assert news(res, str(b))[0].startswith(
-        "There was another version of project.json already. It stays; this PC's is in conflicts/")
+        "There were other versions of project.json, ")
     assert not rb.in_conflict() and not rb.is_dirty()
     # from now on the folder shares history: what it changes is a change like any other
     res = ra.sync()

@@ -329,7 +329,7 @@ class GitPut:
             else:
                 break
         for rel in todo:
-            job.no[rel] = "held", got.held.get(rel, f"{rel} is being written all the time")
+            job.no[rel] = "held", got.held.get(rel, f"{rel}: it is being written all the time")
         for folder in _all_folders(job.files):
             _names_on_disk(os.path.join(self.folder, folder))
         for rel, stays in job.submodules.items():   # its folder, empty, as git does it: without
@@ -619,7 +619,7 @@ class GitPut:
                 self._remove_empty(folder)
             elif now is None and os.path.lexists(path):
                 if fold(rel) in map(fold, out.held):
-                    out.held[rel] = f"{rel} waits for the other name"
+                    out.held[rel] = f"{rel}: it waits for the other name"
                 else:
                     job.no[rel] = "twin", f"{rel}: this PC takes another file for the same name"
             elif not ready:

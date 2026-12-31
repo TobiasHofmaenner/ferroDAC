@@ -415,6 +415,93 @@ def test_a_layout_that_went_missing_and_was_deleted_on_purpose(qapp, pc, hub, sh
     assert "Second" not in hub.record(PID)["layouts"]
 
 
+def test_the_button_is_about_the_open_project(qapp, pc, hub, shared, repo):
+    a = pc("a").open()
+    a.synced()
+    (a.folder / "layouts" / "Second.json").unlink()
+    a.synced()
+    button = a.w._put_back_button
+    assert not button.isHidden()
+    here = next(p.id for p in a.w._project_mgr.projects() if p.id != PID)
+    a.w._switch_project(here)
+    assert button.isHidden()
+    a.w._switch_project(PID)
+    assert not button.isHidden() and "1 missing file" in button.text()
+
+
+def test_the_next_start_puts_in_what_was_open_elsewhere(qapp, pc, hub, shared, repo, tmp_path,
+                                                        monkeypatch):
+    """Without the hub: it was fetched before the app was closed."""
+    a = pc("a").open()
+    writes({"docs/table.csv": "old\n"})(a.folder)
+    a.synced()
+    a.w.close()
+    colleague(repo, tmp_path, writes({"docs/table.csv": "new\n"}))
+    table, real = a.folder / "docs" / "table.csv", os.replace
+
+    def replace(src, dst, **kw):
+        if str(table) in (str(src), str(dst)):
+            raise PermissionError(13, "The process cannot access the file", str(dst))
+        return real(src, dst, **kw)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", replace)
+        assert ProjectRepo(str(a.folder)).sync(author=("a", "a@example.com")).ok
+    assert table.read_text() == "old\n"
+    pc("a")
+    assert pump(qapp, lambda: table.read_text() == "new\n")
+
+
+def test_project_json_is_gone(qapp, pc, hub, shared, repo):
+    """The chip says what helps, and it is true."""
+    a = pc("a").open()
+    a.synced()
+    (a.folder / "project.json").unlink()
+    writes(NOTES)(a.folder)                             # (something that would be committed)
+    assert a.s.sync(PID, "test") and pump(qapp, a.idle)
+    chip = a.w._sync_chip.text()
+    assert "project.json is missing in the folder; restart ferroDAC to get it back" in chip
+    a.w.close()
+    again = pc("a").open()
+    again.synced()
+    assert (a.folder / "project.json").exists() and again.w._sync_chip.isHidden()
+    assert set(NOTES) <= set(tree(a.folder))
+
+
+# --- documents --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("then", ["the window is closed", "the document is renamed"])
+def test_typed_a_moment_ago(qapp, pc, hub, shared, repo, monkeypatch, then):
+    """The page has not saved it yet, and only the window knows that it has to."""
+    pytest.importorskip("qtpy.QtWebEngineWidgets")
+    from qtpy.QtWidgets import QInputDialog
+
+    from tests.test_docs_save import Page
+    a = pc("a").open()
+    path = a.folder / "docs" / "run.md"
+    writes({"docs/run.md": "# Run\n\nleak found\n"})(a.folder)
+    a.synced()
+    a.w.resize(1200, 800)
+    a.w.show()
+    a.w._open_docs()
+    a.w.docs_dock.show()
+    a.w.docs_dock.raise_()
+    p = Page.__new__(Page)
+    p.qapp, p.path, p.dv = qapp, path, a.w._docs_view
+    p.dv.open(str(path))
+    assert p.until(lambda: p.dv.js_ready and p.js("!!window.__doc") and p.text == p.disk, 20)
+    p.js("document.querySelector('#toolbar [data-mode=split]').click()")
+    p.type_at("leak found", " HERE")
+    if then == "the window is closed":
+        a.w.close()
+    else:
+        monkeypatch.setattr(QInputDialog, "getText", staticmethod(lambda *x, **k: ("new.md", True)))
+        a.w._navigator_edit("rename_doc", {"path": str(path)})
+        old, path = path, path.with_name("new.md")
+        p.pump(1.5)                                     # (longer than the page waits to save)
+        assert not old.exists() and "new.md" in p.header
+    assert path.read_text(encoding="utf-8") == "# Run\n\nleak found HERE\n"
+
+
 # --- procedures ------------------------------------------------------------------------------------
 
 def test_a_procedure_that_is_another_one_now_does_not_run_here(qapp, pc, hub, shared, repo,
@@ -480,6 +567,26 @@ def test_pull_in_the_history_dialog(qapp, pc, hub, shared, repo, tmp_path):
     dialog.close()
     a.synced()
     assert "docs/mine.md" in repo.git("ls-tree", "-r", "--name-only", "main")
+
+
+def test_history_is_closed_before_its_pull_ends(qapp, pc, hub, shared, repo, tmp_path):
+    """What the dialog would have said is said in the window. The bar has one line, so all of it
+    can be read under the mouse."""
+    a = pc("a").open()
+    writes({"docs/x.md": "one\ntwo\nthree\n"})(a.folder)
+    a.synced()
+    colleague(repo, tmp_path, writes({"docs/x.md": "one\nTHEIRS\nthree\n"}))
+    writes({"docs/x.md": "one\nmine\nthree\n"})(a.folder)
+    a.said.clear()
+    a.w._open_history()
+    dialog = a.w._history_dialog
+    dialog._pull()
+    dialog.close()
+    assert pump(qapp, lambda: bool(lines(a.said, "Both sides had changed docs/x.md")))
+    [copy] = (a.folder / "conflicts" / "docs").iterdir()
+    assert copy.read_text() == "one\nTHEIRS\nthree\n" and copy.name in a.w.statusBar().toolTip()
+    a.w.statusBar().clearMessage()
+    assert not a.w.statusBar().toolTip()
 
 
 # --- everything at once ----------------------------------------------------------------------------------

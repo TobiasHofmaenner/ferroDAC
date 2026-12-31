@@ -10,6 +10,8 @@ import types
 
 import pytest
 
+from ferrodac.core.projectgit import SyncResult
+
 pytest.importorskip("qtpy")
 pytestmark = pytest.mark.ui
 
@@ -655,8 +657,8 @@ def test_a_file_that_is_open_elsewhere_follows_when_it_is_closed(
         assert r.svc.sync("p1", "test")
         r.runner.complete_all()
     assert r.synced == [("p1", ["notes.txt"])] and not r.svc.last_error("p1")
-    open_ = ("Project One: table.csv is open in another program. Everything else is synced; "
-             "this file follows when it is closed.")
+    open_ = ("Project One: table.csv is open in another program, or write-protected. Everything "
+             "else is synced; this file follows as soon as that is over.")
     assert r.notices == [open_]
     r.svc.set_connected(False)
     for _ in range(3):                                    # it is still open
@@ -750,6 +752,138 @@ def test_a_file_that_went_missing_comes_back_and_the_user_can_delete_it(
     if deleted:
         assert r.synced[1:] == [("p1", ["layouts/Main.json"])]
         assert r.notices[1:] == ["Project One: layouts/Main.json deleted for everybody."]
+
+
+def test_what_cannot_be_deleted_for_everybody_is_said(qapp, tmp_path, monkeypatch, git_isolated):
+    """One file is held by another program, and then git cannot store it: both are news."""
+    r = _rig(qapp, tmp_path, monkeypatch)
+    for name in "ab":
+        (r.folder / f"{name}.csv").write_text("1\n")
+    r.svc._put_back["p1"] = ["a.csv", "b.csv"]
+    remove = os.remove
+
+    def refuse(path, **kw):
+        if str(path).endswith("b.csv"):
+            raise PermissionError(13, "The process cannot access the file", str(path))
+        return remove(path, **kw)
+    monkeypatch.setattr(os, "remove", refuse)
+    monkeypatch.setattr(r.ProjectRepo, "commit", lambda self, *a, **k: setattr(
+        self, "last_error", "No space left on device"))
+    r.svc.delete_put_back("p1")
+    r.runner.complete_all()
+    assert not (r.folder / "a.csv").exists() and (r.folder / "b.csv").exists()
+    assert r.notices == ["Project One: b.csv cannot be deleted now, another program has it open. "
+                         "Not published yet: No space left on device."]
+
+
+# -- what came of a sync, whatever it was -------------------------------------------------
+
+def _results(r, monkeypatch, *results):
+    """The next syncs of the project end with these."""
+    left = [SyncResult(ok, message, **more) for ok, message, more in results]
+    monkeypatch.setattr(r.ProjectRepo, "sync", lambda self, *a, **k: left.pop(0))
+    r.notices.clear()
+    for _ in results:
+        r.svc._last.clear()
+        r.svc._fail_until.clear()
+        assert r.svc.sync("p1", "test")
+        r.runner.complete_all()
+
+
+@pytest.mark.parametrize("raced", [True, False])
+def test_a_sync_that_did_not_get_to_its_end_says_what_it_has_done(
+        qapp, tmp_path, monkeypatch, git_isolated, raced):
+    """Its merge is in the folder, and the next sync will not speak of the copy again."""
+    r = _rig(qapp, tmp_path, monkeypatch)
+    _results(r, monkeypatch, (False, "Not pushed: no route to host", {
+        "raced": raced, "pulled": ["a.csv"], "copies": [("a.csv", "conflicts/a (Lab).csv", "Lab")]}))
+    assert r.synced[-1] == ("p1", ["a.csv"])
+    said = ("Project One: Both sides had changed a.csv. This PC's version stays; the one from Lab "
+            "is in conflicts/a (Lab).csv.")
+    assert r.notices == [said if raced else
+                         f"{said} Then the sync failed: Not pushed: no route to host"]
+
+
+def test_files_that_were_put_back_wait_together_for_an_answer(qapp, tmp_path, monkeypatch,
+                                                              git_isolated):
+    r = _rig(qapp, tmp_path, monkeypatch)
+    button = _button(r)
+    _results(r, monkeypatch, *((True, "Up to date.", {"missing": m}) for m in (["b"], [], ["a"])))
+    assert r.svc.put_back("p1") == ["a", "b"] and button.text() == "2 missing files put back…"
+
+
+@pytest.mark.parametrize("kind, again", [("name", False), ("twin", True), ("held", True)])
+def test_what_can_never_go_into_the_folder_is_not_tried_again(
+        qapp, tmp_path, monkeypatch, git_isolated, kind, again):
+    from ferrodac.ui.projectsync import ProjectSyncService
+    monkeypatch.setattr(ProjectSyncService, "LATE_S", (0.02,))
+    r = _rig(qapp, tmp_path, monkeypatch)
+    _results(r, monkeypatch, (True, "Up to date.", {"behind": {"a:b": {"kind": kind, "why": ""}}}))
+    assert len(r.notices) == 1
+    assert _pump(qapp, lambda: bool(r.runner.pending()), 2.0 if again else 0.2) == again
+
+
+def test_without_a_credential_an_open_file_is_still_waited_for(
+        qapp, tmp_path, monkeypatch, git_isolated):
+    """What is not in the folder yet has been fetched already: it does not take the hub."""
+    from ferrodac.ui.projectsync import NO_CREDENTIAL, ProjectSyncService
+    monkeypatch.setattr(ProjectSyncService, "LATE_S", (0.02,))
+    r = _rig(qapp, tmp_path, monkeypatch)
+    pid = "c5560ed5" + "0" * 24
+    r.mgr._p[pid], r.mgr._remote[pid] = r.mgr.get("p1"), f"https://hub.invalid/f/{pid}.git"
+    monkeypatch.setattr(r.ProjectRepo, "behind", lambda self: {"a.csv": {"kind": "held", "why": ""}})
+    assert r.svc.sync(pid, "test")
+    r.runner.complete_all()
+    assert r.svc.last_error(pid) == NO_CREDENTIAL and "a.csv is open" in r.notices[-1]
+    assert _pump(qapp, lambda: bool(r.runner.pending()))
+
+
+def test_an_edit_of_a_file_that_was_still_the_old_one_goes_out(
+        qapp, tmp_path, monkeypatch, git_isolated, held):
+    """The new one is merged with it as soon as that is possible, and all of it is published."""
+    from ferrodac.ui.projectsync import ProjectSyncService
+    monkeypatch.setattr(ProjectSyncService, "LATE_S", (0.02,))
+    r = _rig(qapp, tmp_path, monkeypatch)
+    plan = r.folder / "docs" / "plan.md"
+    plan.parent.mkdir()
+    plan.write_text("one\n\ntwo\n")
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    _colleague_pushes(r, "docs/plan.md", "one, says Bob\n\ntwo\n")
+    held.add(str(plan))
+    assert r.svc.sync("p1", "test")
+    r.runner.complete_all()
+    plan.write_text("one\n\ntwo, says Ada\n")
+    held.clear()
+    want = "one, says Bob\n\ntwo, says Ada\n"
+
+    def there():
+        r.runner.complete_all()
+        return subprocess.run(["git", "-C", str(r.bare), "show", "main:docs/plan.md"],
+                              capture_output=True, text=True).stdout == want
+    assert _pump(qapp, there) and plan.read_text() == want
+    assert "Merged with what others had changed" in [h["message"] for h in r.repo.log()]
+
+
+def test_a_result_that_nobody_waits_for_any_more(qapp, tmp_path, monkeypatch, git_isolated):
+    """The project was removed while git worked in it."""
+    r = _rig(qapp, tmp_path, monkeypatch)
+    r.synced.clear()
+    r.mgr._p.clear()
+    assert r.svc.took("p1", SyncResult(True, "Merged.", pulled=["a"], missing=["b"])) == []
+    assert not r.synced and not r.svc.put_back("p1")
+
+
+def test_questions_that_git_closed_are_noted_for_the_hub_s_record(qapp, tmp_path, monkeypatch,
+                                                                  git_isolated):
+    r = _rig(qapp, tmp_path, monkeypatch)
+    closed = []
+    r.svc.records = types.SimpleNamespace(
+        sending=lambda pid: False, busy=lambda pid: False, problem=lambda pid: ("", ""),
+        synced=lambda *a: None, closed=lambda *a: closed.append(a))
+    gone = [("layouts/Main.json", "unit")]
+    _results(r, monkeypatch, (True, "Merged.", {"gone": gone}), (True, "Up to date.", {}))
+    assert closed == [("p1", gone)]
 
 
 # -- not all at the same time, and the record first ---------------------------------------

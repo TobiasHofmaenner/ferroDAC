@@ -463,7 +463,7 @@ def test_two_histories_with_nothing_in_common(h, start):
     assert m.plan.first and m.rest == {**h.files(start), "docs/only.md": b"only here\n"}
     assert {rel for rel, _copy, _whose in m.plan.copies} == {
         "project.json", "docs/notes.md", MAIN}
-    assert all(whose == "N" for *_r, whose in m.plan.copies)
+    assert all(whose is None for *_r, whose in m.plan.copies)       # (our own version)
     # With the same content there is nothing to copy, whatever the order of the keys.
     raw = json.loads(layout(ONE, TWO))
     n = h.commit({MAIN: json.dumps(dict(reversed(raw.items()))).encode()}, by="N")

@@ -9,7 +9,7 @@ import json
 import os
 
 from ..core.gitput import PROCEDURES
-from ..core.projectgit import SyncResult, bench_id
+from ..core.projectgit import SyncResult
 
 NAMED = 3                       # so many files or procedures are named, the others counted
 
@@ -25,13 +25,23 @@ def news(res: SyncResult, folder: str, told: "set | None" = None) -> list:
 
 
 def _copies(copies: list) -> list:
-    out = [_copy(*c) for c in copies[:NAMED]]
-    more = len(copies) - NAMED
-    return out + ([f"… and {more} more, see History."] if more > 0 else [])
+    """One is told in full. Of more there is one sentence, with no names of copies: a status bar
+    has a single line, and they are all in the same folder."""
+    out = []
+    for own in (True, False):
+        rows = [c for c in copies if (c[2] is None) == own]
+        if len(rows) == 1:
+            out.append(_copy(*rows[0]))
+        elif rows:
+            files = some([rel for rel, *_ in rows])
+            out.append(f"There were other versions of {files} already. They stay; this PC's are in "
+                       "conflicts/." if own else f"Both sides had changed {files}. This PC's "
+                       "versions stay; the others are in conflicts/.")
+    return out
 
 
-def _copy(rel: str, copy: str, whose: str) -> str:
-    if whose == bench_id().partition("@")[2]:       # a first sync, or this one was deleted there
+def _copy(rel: str, copy: str, whose: "str | None") -> str:
+    if whose is None:                               # a first sync, or this one was deleted there
         return f"There was another version of {rel} already. It stays; this PC's is in {copy}."
     if not whose:                                   # written while the merge was made
         return (f"{rel} was changed here and by others in the same moment. This PC's version "
@@ -44,6 +54,9 @@ def _asked(asked: list) -> list:
     files: dict = {}
     for rel, what in asked:
         files.setdefault(rel, []).append(what)
+    if len(files) > 1:                              # (one line, as above)
+        return [f"In {some([_called(rel) for rel in files])} both sides had changed the same "
+                "values. One of each is in force, the others are kept."]
     return [f"In {_called(rel)} both sides had changed: {some(what)}. One value is in force, the "
             "other is kept." for rel, what in files.items()]
 
@@ -92,12 +105,15 @@ def _renumbered(renamed: dict) -> list:
 
 #: what lasts, by the kind of the note
 _BEHIND = {
-    "held": "{files} {is} open in another program. Everything else is synced; {this} {follow} "
-            "when {it} {is} closed.",
+    "held": "{files} {is} open in another program, or write-protected. Everything else is "
+            "synced; {this} {follow} as soon as that is over.",
+    "failed": "{files} could not be replaced: {why}. Everything else is synced; {this} {follow} "
+              "as soon as that works.",
     "name": "{files} cannot be stored on this PC under {that}. The others have {it}; {it} {is} "
             "not lost.",
     "twin": "{files}: this PC cannot tell the name from another file's, which differs only in "
-            "upper and lower case. The others have both; nothing is lost.",
+            "upper and lower case. The others have both; nothing is lost. It comes when somebody "
+            "who has both gives one of them another name.",
     "folder": "{files}: something else stands here where the file or its folder belongs. "
               "Everything else is synced; {this} {follow} when that is moved away.",
 }
@@ -106,23 +122,33 @@ _BEHIND = {
 def _behind(res: SyncResult, told: set) -> list:
     now: dict = {}
     for rel, note in res.behind.items():
-        now.setdefault(note["kind"], []).append(rel)
+        if (note["kind"], rel) not in told:
+            now.setdefault(_reason(rel, note), []).append(rel)
     out = []
-    for kind, files in now.items():
-        new = [rel for rel in files if (kind, rel) not in told]
-        if new and kind in _BEHIND:
+    for (kind, why), new in now.items():
+        if kind in _BEHIND:
             many = len(new) > 1
             out.append(_BEHIND[kind].format(
-                files=some(new), **{"is": "are" if many else "is"}, it="they" if many else "it",
+                files=some(new), why=why, it="they" if many else "it",
+                **{"is": "are" if many else "is"},
                 this="these files" if many else "this file",
                 follow="follow" if many else "follows",
                 that="these names" if many else "that name"))
     arrived = [rel for kind, rel in sorted(told) if kind == "held" and rel in res.pulled]
     told.clear()
-    told.update((kind, rel) for kind, files in now.items() for rel in files)
+    told.update((note["kind"], rel) for rel, note in res.behind.items())
     if arrived:
         out.append(f"{some(arrived)} {'are' if len(arrived) > 1 else 'is'} up to date now.")
     return out
+
+
+def _reason(rel: str, note: dict) -> tuple:
+    """(which sentence, what else it says). A file that "cannot be replaced" is open somewhere,
+    as a rule. Where the disk says something else, that is what the user has to know."""
+    kind, why = note["kind"], str(note.get("why") or "")
+    if kind != "held" or not why or why.endswith("in another program"):
+        return kind, ""
+    return "failed", why.removeprefix(rel).lstrip(": ")
 
 
 def _called(rel: str) -> str:

@@ -80,7 +80,8 @@ class Plan:
     changed: dict = field(default_factory=dict)     # {path: (entry before, entry after)}
     asked: list = field(default_factory=list)       # new questions: [(file, what about)]
     aside: list = field(default_factory=list)       # unreadable versions: [(file, bytes, why)]
-    copies: list = field(default_factory=list)      # [(file, its copy, whose)]
+    copies: list = field(default_factory=list)      # [(file, its copy, whose: a
+                                                    # bench, None: this one's own version)]
     gone: list = field(default_factory=list)        # questions nobody answered (R.unanswered)
     renamed: dict = field(default_factory=dict)     # {file: {space: {id here: its new id}}}
     repaired: list = field(default_factory=list)    # files an older version had cut short
@@ -595,7 +596,7 @@ class _Merge:
         while any(files.get(path, copy) != copy for files in (self.out, self.ours, self.theirs)):
             path += "~"                         # somebody has changed the copy of that name
         self.out[path] = copy
-        self.plan.copies.append((rel, path, c.bench))
+        self.plan.copies.append((rel, path, c.bench if i else None))
 
 
 def merge_typed(base: dict, ours: dict, theirs: dict, side: Callable[[int, str], Side]) -> tuple:
