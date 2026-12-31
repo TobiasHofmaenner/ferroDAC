@@ -59,6 +59,7 @@ import subprocess
 import time
 import uuid
 from dataclasses import dataclass, field
+from typing import Any
 
 from . import gitnotes
 from .gitbin import GIT_MISSING
@@ -329,6 +330,7 @@ class SyncResult:
     retried: int = 0            # merges that were made anew, because somebody wrote meanwhile
     copies: list = field(default_factory=list)      # [(file, its copy, whose: a bench or "")]
     asked: list = field(default_factory=list)       # new questions: [(file, what about)]
+    notes: list = field(default_factory=list)       # sentences that a merge has for the user
     aside: list = field(default_factory=list)       # unreadable: [(file, where it is now, why)]
     gone: list = field(default_factory=list)        # questions nobody here has answered
     behind: dict = field(default_factory=dict)      # {file: its note in behind.json}: not in yet
@@ -420,12 +422,12 @@ class ProjectRepo:
 
     #: set once by the app, before the first sync (the hub image never sets them):
     #: folder -> what ``<id>.applied`` notes about the last hub record taken in, or None
-    record_note = None
+    record_note: Any = None
     #: folder -> [(version, when published, {path: bytes})], the hub records this PC knows
-    records = None
+    records: Any = None
     #: (folder, ids of procedures, off) -> those of them that are switched on on this PC.
     #: ``off``: and now they are not any more
-    switches = None
+    switches: Any = None
 
     def __init__(self, path: str):
         self.path = path
@@ -762,6 +764,27 @@ class ProjectRepo:
             did.message = self._failed(exc)
             log.warning("project %s: %s", self.path, did.message)
         return self._end()
+
+    def delete(self, files: list, message: str, author=None) -> list:
+        """Deletes ``files`` for everybody, although they were taken for missing before: with a
+        mark each (``core/gitnotes``), and a commit. Those that are gone now; another program
+        can hold one. Raises nothing for a file; ``last_error`` is that of the commit."""
+        lock, gone = project_lock(self.path), []
+        for i in range(0, len(files), 20):          # (nobody waits for hundreds of them)
+            with lock.hold("deleting files for everybody"):
+                for rel in files[i:i + 20]:
+                    gitnotes.deleted(self.path, rel)
+                    try:
+                        os.remove(os.path.join(self.path, *rel.split("/")))
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        log.warning("%s cannot be deleted: %s", rel, exc)
+                        gitnotes.unmark(self.path, [rel])
+                        continue
+                    gone.append(rel)
+        self.commit(message, author)
+        return gone
 
     def _project_is_gone(self) -> bool:
         """The folder of a project that others have too was wiped, or its disk is away."""
@@ -1423,7 +1446,7 @@ class ProjectRepo:
         did, what = self._begin(), "synced" if push else "pulled"
         try:
             did.message, did.ok = self._merge_and_push(push, cred, author, message, backup), True
-        except Exception as exc:                # noqa: BLE001 — never break the app
+        except Exception as exc:    # noqa: BLE001  # silent-ok: it is logged, and the app shows it
             why = self._failed(exc)
             did.message = why if why == GIT_MISSING else \
                 f"Not {getattr(exc, 'what', '') or what}: {why}"
@@ -1510,7 +1533,8 @@ class ProjectRepo:
         records = type(self).records
         with self.plumbing() as git:
             put = self._put(git)
-            for left in range(EDITED, -1, -1):
+            left = EDITED
+            while True:
                 if self.is_dirty():             # written since the last commit, or while it merged
                     self._commit_pending(message, author)
                 note = self._record_note()
@@ -1527,6 +1551,7 @@ class ProjectRepo:
                     break
                 except gitput.Changed:
                     did.retried += 1
+                    left -= 1
                 except OSError:
                     if os.path.exists(put.journal):     # the rest follows (_finish_merge)
                         self._planned(plan)
@@ -1566,13 +1591,18 @@ class ProjectRepo:
         # (a merge that was made anew, because somebody was faster, can do without a copy)
         did.copies = [c for c in dict.fromkeys(did.copies)
                       if os.path.lexists(os.path.join(self.path, c[1]))]
-        did.behind = {rel: n for rel, n in gitnotes.behind(self.path).items()
-                      if n["kind"] != "missing"}
+        did.behind = self.behind()
         return did
+
+    def behind(self) -> dict:
+        """The files that could not go into the folder yet, with their notes (behind.json). (Not
+        those that are missing: the next sync puts them back.)"""
+        return {rel: n for rel, n in gitnotes.behind(self.path).items() if n["kind"] != "missing"}
 
     def _planned(self, plan) -> None:
         """What a merge has found (``gitmerge.Plan``)."""
         did = self.did
+        did.notes += [x for x in plan.notes if x not in did.notes]
         did.copies += plan.copies
         did.asked += [x for x in plan.asked if x not in did.asked]
         did.gone += [x for x in plan.gone if x not in did.gone]

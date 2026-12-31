@@ -27,8 +27,8 @@ class HistoryDialog(QDialog):
         super().__init__(parent)
         self.repo = repo
         self._on_remote_changed = on_remote_changed   # app: persist URL + share if on hub
-        self._on_pulled = on_pulled                   # app: after a pull, read what it
-        #                                               changed (project.json) again
+        self._on_pulled = on_pulled                   # app: (SyncResult) after a pull; what
+        #                                               there is to say about it, in sentences
         self._author = author                         # (name, email) for commits, or None
         self._cred = cred                             # () -> (user, pass)|None: ephemeral
         #                                               hub git credential for push/pull
@@ -118,7 +118,9 @@ class HistoryDialog(QDialog):
                                "layouts, settled doc edits, or a manual checkpoint.")
             return
         for h in hist:
-            self._list.addItem(f"{h['sha'][:8]}   {_ago(h['time']):>9}   {h['message']}")
+            # below a merge: what became of what both sides had changed
+            notes = "".join(f"\n{'':23}{ln}" for ln in h["notes"])
+            self._list.addItem(f"{h['sha'][:8]}   {_ago(h['time']):>9}   {h['message']}{notes}")
 
     def refresh_sync(self):
         """Re-read the automatic sync's line (cheap: no git runs)."""
@@ -151,26 +153,11 @@ class HistoryDialog(QDialog):
         self._sync(lambda repo: repo.push(self._git_cred()), "Pushing…")
 
     def _pull(self):
-        def op(repo):
-            # record pending local work first, so the merge starts from a clean tree
-            # and `merge --abort` (on a conflict) can't lose uncommitted edits; what is
-            # written after that commit, while the pull fetches, joins it (recommit)
-            backed_up = ""
-            if repo.remote_url():                    # (no remote → pull just says so)
-                if self._backup:                     # a pull merges like a sync: it must
-                    ok, backed_up = repo.back_up(    # not be the first to do so either
-                        **self._backup, author=self._author, message="Before pull")
-                    if not ok:
-                        return False, f"Not pulled: {backed_up}"
-                repo.commit("Before pull", author=self._author)
-                if repo.last_error:
-                    return False, f"Not pulled: {repo.last_error}"
-            ok, msg = repo.pull(self._git_cred(), recommit="Before pull",
-                                author=self._author)
-            if backed_up:                            # said once, like the sync's line
-                msg += f"\nThe project was {backed_up}"
-            return ok, msg
-        self._sync(op, "Pulling…", after=self._on_pulled)
+        # like the automatic sync, without the push: pending work is committed first, and the
+        # folder backed up if this version has not merged anything into it yet
+        self._sync(lambda repo: repo.pull(self._git_cred(), author=self._author,
+                                          **(self._backup or {})),
+                   "Pulling…", after=self._on_pulled)
 
     def _git_cred(self):
         """The ephemeral hub credential for this project (a provisioned repo has no
@@ -182,7 +169,8 @@ class HistoryDialog(QDialog):
         # push/pull hit the network → off the GUI thread (no processEvents freeze).
         # op(repo) runs on a worker: queued on the app's git queue when given (one
         # git at a time per repo), else on the exclusive "project-git-sync" lane.
-        # ``after()`` runs on the GUI thread once the op succeeded.
+        # It returns (ok, message) or a SyncResult. ``after(result)`` runs on the GUI thread,
+        # also when it failed (a part may be done), and returns sentences to show below that.
         from .tasks import run_task
         self._result.setText(busy)
 
@@ -190,11 +178,13 @@ class HistoryDialog(QDialog):
 
         def show(res):
             finished.append(True)
-            ok, msg = res
-            if ok and after is not None:
-                after()                             # first: the dialog may be closed
+            ok, msg = (res.ok, res.message) if hasattr(res, "ok") else res
+            more = after(res) if after is not None else None    # first: the dialog may be closed
             try:
-                self._result.setText(("✔ " if ok else "✕ ") + (msg or ""))
+                lines = [("✔ " if ok else "✕ ") + (msg or ""), *(more or ())]
+                if backup := getattr(res, "backup", ""):     # said once, like the sync's line
+                    lines.append(f"The project was {backup}")
+                self._result.setText("\n".join(lines))
                 self.refresh()
             except RuntimeError:                     # dialog closed
                 pass
@@ -229,12 +219,14 @@ class HistoryDialog(QDialog):
             finished = []
 
             def work(repo):
-                sha = repo.commit(msg.strip() or "Checkpoint", author=self._author)
-                return sha, repo.last_error
+                repo.commit(msg.strip() or "Checkpoint", author=self._author)
+                return repo.did, repo.last_error
 
             def done(res):
                 finished.append(True)
-                _sha, err = res
+                did, err = res
+                if self._on_pulled is not None and (did.pulled or did.behind):
+                    self._on_pulled(did)             # it has finished an interrupted merge
                 if err:                              # refused or failed (e.g. mid-merge)
                     self._safe_result(f"✕ Checkpoint not saved: {err}")
                 self._safe_refresh()

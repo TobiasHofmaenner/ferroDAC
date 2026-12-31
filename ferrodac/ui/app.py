@@ -191,6 +191,12 @@ def _loading_text(names, computing: bool, timeout_s: float, hub: bool = True) ->
             f"written. {advice}")
 
 
+def _switched_on(path: str, ids: list, off: bool) -> list:
+    """``MainWindow._procedures_switched_on`` while nothing runs procedures."""
+    from ..procedures.runner import RunLog
+    return RunLog(path).switched_on(ids, off)
+
+
 # --------------------------------------------------------------------------- #
 #  Main window — dockable shell
 # --------------------------------------------------------------------------- #
@@ -1289,6 +1295,14 @@ class MainWindow(QMainWindow):
         self._refresh_explorer()
         self._on_project_files(pid, files)
 
+    def _procedures_switched_on(self, path: str, ids: list, off: bool) -> list:
+        """Which of the procedures ``ids`` of the project at ``path`` are switched on on this
+        PC; ``off``: and no more from now on. For a sync, on its worker."""
+        host = getattr(self, "procedures", None)
+        if host is not None:
+            return host.runner.switched_on(path, ids, off)
+        return _switched_on(path, ids, off)         # at the start, before there are any
+
     def _on_project_files(self, pid: str, files: list) -> None:
         """Colleagues' changes are in ``files`` of project ``pid``, by git or from the
         hub's record: when it is the active one, refresh what shows its files — the
@@ -2205,8 +2219,18 @@ class MainWindow(QMainWindow):
         # lives in it too. Migrates Phase-1 projects from the old scanned root.
         reg = os.path.join(self._app_dir(), "projects.json")
         hub_cache = os.path.join(self._app_dir(), "hub_cache")
-        from .recordintake import RecordIntake, finish_open_merges
-        finish_open_merges(hub_cache, self._this_side())    # before anything reads there
+        from . import projectsync, recordintake
+        from ..core.projectgit import BACKUP_DIR, ProjectRepo
+        from ..core.recordstate import RecordStore
+        # What whoever makes a ProjectRepo has to know of the app: which hub record a folder
+        # has, and the switches of the procedures (and below: the records that came in lately)
+        ProjectRepo.record_note = staticmethod(lambda path: RecordStore(path).note("applied"))
+        ProjectRepo.switches = staticmethod(self._procedures_switched_on)
+        # Before anything reads there: what a crash has left half done, the hub's records
+        # first, for a git merge waits for them
+        recordintake.finish_open_merges(hub_cache, self._this_side())
+        projectsync.finish_open_merges(self._git_ops, hub_cache,
+                                       lambda path, res: self._project_sync.took_at(path, res))
         self._project_mgr = ProjectManager(reg, hub_cache_dir=hub_cache)
         self._project_mgr.ensure_default(
             default_dir=os.path.join(self._app_dir(), "projects", "Default"),
@@ -2216,23 +2240,26 @@ class MainWindow(QMainWindow):
         # with its shared repo without anyone pressing Push or Pull (DESIGN §8.2).
         # The first sync of each clone by this version backs it up into
         # <data root>/pre-1.5.0/ first (DESIGN §8.2, the backup floor).
-        from ..core.projectgit import BACKUP_DIR
-        from .projectsync import ProjectSyncChip, ProjectSyncService
-        self._project_sync = ProjectSyncService(
+        self._project_sync = projectsync.ProjectSyncService(
             self._git_ops, self._project_mgr, self.hub, identity=self._git_identity,
             backup_dir=os.path.join(self._app_dir(), BACKUP_DIR), parent=self)
         self._project_sync.synced.connect(self._on_project_synced)
         self._project_sync.status.connect(lambda m: self.statusBar().showMessage(m, 8000))
+        self._project_sync.notice.connect(self._on_hub_notice)
+        self._git_ops.on_did = self._project_sync.took_at
         # never silent: a persistent chip while git is missing or the active
         # project's sync is failing; an open History dialog follows the state too
-        self._sync_chip = ProjectSyncChip(self._project_sync, self._active_project_id,
-                                          self)
+        self._sync_chip = projectsync.ProjectSyncChip(
+            self._project_sync, self._active_project_id, self)
+        self._put_back_button = projectsync.PutBackButton(
+            self._project_sync, self._active_project_id, self)
         bar = self.statusBar()
         if bar is not None:
+            bar.addPermanentWidget(self._put_back_button)
             bar.addPermanentWidget(self._sync_chip)
         # …and its record comes from the hub, beside that (opt-in): merged into the
         # folder by a worker, which publishes what the hub's lacks (DESIGN §8.2)
-        self._hub_records = RecordIntake(
+        self._hub_records = recordintake.RecordIntake(
             self._tasks, self._git_ops, self._project_mgr, self.hub, me=self._this_side,
             on_listed=self._on_hub_projects_changed, identity=self._git_identity,
             backup_args=self._project_sync.backup_args, parent=self)
@@ -2241,6 +2268,7 @@ class MainWindow(QMainWindow):
         self._hub_records.notice.connect(self._on_hub_notice)
         self._hub_records.changed.connect(self._project_sync.changed)
         self._project_sync.records = self._hub_records
+        ProjectRepo.records = staticmethod(self._hub_records.known)
         self.hub.set_projects(self._project_mgr, self._on_hub_projects_changed,
                               keep_offline=self._keep_offline_copy,
                               intake=self._hub_records)
@@ -2248,6 +2276,7 @@ class MainWindow(QMainWindow):
         self._project_sync.changed.connect(self._schedule_colour_pins)
         self._project_sync.changed.connect(self._on_sync_state)   # waiting layout writes
         self._probe_git()
+        self._project_sync.look_for_rests()
         self._hub_records.start()
         self._migrate_legacy_session()
         # new tags file under the active project; tags themselves stay GLOBAL
@@ -4083,6 +4112,7 @@ class MainWindow(QMainWindow):
         chip = getattr(self, "_sync_chip", None)
         if chip is not None:
             chip.refresh()                         # the chip follows the active project
+            self._put_back_button.refresh()
         self._update_project_title()
         self._refresh_explorer()                   # show the new project's contents
         if self._docs_view is not None:
@@ -7815,18 +7845,12 @@ class MainWindow(QMainWindow):
             except (OSError, subprocess.SubprocessError):
                 return None
             return hub_credential_for(url, p.id, c)  # never the hub's token elsewhere
-        def pulled():                               # a manual Pull: read what it changed
-            self._hub_records.synced(pid)           # (project.json) like the auto sync
-            self._project_mgr.reread_meta(pid)
-            self._refresh_explorer()
-            if self._active_project_id() == pid:    # …and the channel names and colours
-                self._apply_source_names()          # a colleague's commits may carry
-                self._apply_source_colours()
         self._history_dialog = HistoryDialog(
             repo, self._project_mgr.active.name, self,
             on_remote_changed=on_remote_changed, author=self._git_identity(),
             cred=hub_cred, git_ops=self._git_ops,
-            sync_status=lambda: self._project_sync.describe(pid), on_pulled=pulled,
+            sync_status=lambda: self._project_sync.describe(pid),
+            on_pulled=lambda res: self._project_sync.took(pid, res, say=False),
             backup=self._project_sync.backup_args(pid))
         self._history_dialog.finished.connect(
             lambda _=0: setattr(self, "_history_dialog", None))
@@ -8242,6 +8266,17 @@ class MainWindow(QMainWindow):
                 self._tag_view_timer.stop()      # (a lens toggle, a hide) → write it
                 self._save_tag_view()            # now, or a quick quit forgets it
 
+        def git() -> None:
+            ops = getattr(self, "_git_ops", None)
+            if ops is not None:
+                ops.shutdown()
+            # A job that is at work still ends (a merge is not left half in the folder if there
+            # is time for it), and asks for the switches of the procedures
+            from ..core.projectgit import ProjectRepo
+            if ProjectRepo.switches == self._procedures_switched_on:
+                ProjectRepo.records = None
+                ProjectRepo.switches = staticmethod(_switched_on)
+
         def plot_render() -> None:
             if (getattr(self, "_plot_render", None) is not None
                     or getattr(self, "_render_queue", None)):
@@ -8279,7 +8314,7 @@ class MainWindow(QMainWindow):
             # unsubscribe the playback bus (+ cancel any in-flight re-stream)
             ("replay", optional("replay", "stop")),
             # drop unstarted git ops (the next commit's add -A records their changes)
-            ("git", optional("_git_ops", "shutdown")),
+            ("git", git),
             ("background tasks", optional("_tasks", "shutdown")),  # exports/loads
             ("default task runner", default_runner),
             # stop the benchmark worker QThread cleanly

@@ -224,7 +224,7 @@ class GitPut:
         if self.switches is None or after is None:
             return []
         before = before or self.git.tree(head).get(PROCEDURES)
-        ids = to_switch_off(*(e and self.git.blob(e[1]) for e in (before, after)))
+        ids = to_switch_off(*(self.git.blob(e[1]) if e else None for e in (before, after)))
         return self.switches(self.folder, ids, False) if ids else []
 
     def _late(self, commit: str) -> dict:

@@ -24,20 +24,24 @@ What it does, per hub project (shared on the hub, with a provisioned git remote)
   deferred sync for when the cooldown ends. At most ``MAX_PARALLEL`` syncs run at
   once (the rest wait their turn, the active project first).
 
-The conflict policy and the never-leave-markers rule live in ``ProjectRepo.sync``
-(files the hub re-materialises and documents keep OUR copy — in a folder's first
-sync only the record files do, the rest take origin's and save ours beside it;
-anything else aborts the merge and is reported — the History dialog is the
-manual path). A failed sync
-backs off for ``FAIL_BACKOFF_S`` and is reported once per distinct reason; a sync
-that pulled files emits ``synced`` so the app refreshes what shows them.
+What becomes of a file that both sides have changed is decided in ``core/gitmerge``, by its
+kind; nothing blocks a sync, and nothing is lost. ``took`` handles what came of it, whoever
+merged (a sync, the History dialog's Pull, a commit that finished an interrupted merge): it
+emits ``synced`` so the app and the hub's record follow, says what the user has to know
+(``syncnews``), and comes back for files that could not go into the folder yet, because
+another program has them open (``LATE_S``). A failed sync backs off for ``FAIL_BACKOFF_S``
+and is reported once per distinct reason.
 
-Files written while a sync runs (a hub record, a rename, a document) are committed
-and merged inside that sync (``ProjectRepo.sync``, DESIGN §8.2 "Written during a
-sync"). A folder that is written faster than that gives ``SyncResult.raced``: nothing
-is wrong, so there is no back-off and no message; the sync runs again after
-``RACE_RETRY_S``. Only when ``RACE_QUIET`` syncs in a row end that way is it reported
-like a failure, still tried again every ``RACE_RETRY_SLOW_S``.
+When somebody else is at work in the folder or at origin (``SyncResult.raced``), nothing is
+wrong, so there is no back-off and no message; the sync runs again after ``RACE_RETRY_S``.
+Only when ``RACE_QUIET`` syncs in a row end that way is it reported like a failure, still
+tried again every ``RACE_RETRY_SLOW_S``.
+
+The record goes first: an edit of what the hub's record carries (a layout, a name) reaches
+colleagues within a second as a record, and git only stores it. So a sync waits a moment for an
+edit that is still on its way (``RECORD_WAIT_S``). And all benches hear of a record, or of a
+hub that is back, in the same moment: each waits for a random part of ``SPREAD_S``, or they
+would all commit and push at once.
 
 Never silent: ``eligible(pid)`` says WHY a project does not sync (git missing —
 probed once at startup, see ``set_git`` —, not a hub project, no repo yet, no hub
@@ -70,164 +74,29 @@ The hub credential is fetched on that worker and never stored.
 
 from __future__ import annotations
 
-import dataclasses
 import logging
 import math
 import os
-import re
+import random
+import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from qtpy.QtCore import QObject, QTimer
 from qtpy.QtCore import Signal  # pyright: ignore[reportPrivateImportUsage] — qtpy re-export
-from qtpy.QtWidgets import QLabel
+from qtpy.QtWidgets import QLabel, QMessageBox, QPushButton
 
-from ..core import channelcolors
+from ..core import gitnotes
 from ..core.channelcolors import FILE_NAME as COLOURS_FILE
 from ..core.gitbin import GIT_MISSING
-from ..core.proc import run_hidden
-from ..core.projectgit import SyncResult, keep_ours
-from ..core.projectlock import project_lock
+from ..core.projectgit import SyncResult
 from ..core.reserved import is_reserved_project_id, lab_refusal
 from .recordintake import WAITING
+from .syncnews import news, some
 
 log = logging.getLogger("ferrodac.projectsync")
-
-
-def _rel(relpath: str) -> str:
-    rel = relpath.replace("\\", "/")
-    while rel.startswith("./"):
-        rel = rel[2:]
-    return rel
-
-
-def sync_keep_ours(relpath: str) -> bool:
-    """The automatic sync's conflict policy: ``projectgit.keep_ours`` plus the
-    channel colours (``source_colors.json``, core.channelcolors): two benches that
-    gave channels colours at the same time must not block the sync. Git keeps this
-    bench's whole file then; ``sync_project`` puts the other side's colours back
-    key by key. In a folder's first sync origin's copy wins and this bench's is
-    saved beside it (``ProjectRepo.sync``). It lives here and not in projectgit,
-    which the hub imports and which stays as it was."""
-    return keep_ours(relpath) or _rel(relpath) == COLOURS_FILE
-
-
-class ColourConflicts:
-    """``sync_keep_ours`` as a sync's conflict policy, noting each conflict on the
-    channel colours file it resolves: the three sides git holds at that moment
-    (the common ancestor's entries, ours, theirs). Keeping ours keeps this bench's
-    WHOLE file, which would drop the colours a colleague gave (a colour chosen by
-    hand put back by another bench's automatic one); ``merged`` says what the file
-    must hold instead. A folder's first sync (no history shared with origin) is not
-    noted: there origin's copy is taken and ours saved beside it, as for every
-    file. Never raises (it runs inside the merge: an exception there would leave
-    the folder mid-merge)."""
-
-    def __init__(self, path: str):
-        self.path = path
-        self.seen: list = []                # (base, ours, theirs) entries, merge order
-
-    def __call__(self, relpath: str) -> bool:
-        if _rel(relpath) == COLOURS_FILE:
-            try:
-                sides = self._sides(relpath)
-            except Exception as exc:        # noqa: BLE001 — keep-ours then, as before
-                log.warning("could not read the sides of the channel colours "
-                            "conflict in %s: %s", self.path, exc)
-                sides = None
-            if sides is not None:
-                self.seen.append(sides)
-        return sync_keep_ours(relpath)
-
-    def _git(self, *args):
-        env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-        return run_hidden(["git", "-C", self.path, *args], capture_output=True,
-                          env=env, timeout=30)
-
-    def _sides(self, rel: str):
-        if self._git("merge-base", "HEAD", "MERGE_HEAD").returncode != 0:
-            return None                     # a first sync (or unsure): left to git
-        sides = []
-        for stage in (1, 2, 3):
-            r = self._git("cat-file", "blob", f":{stage}:{rel}")
-            if r.returncode != 0:
-                if stage == 1:              # both sides added the file
-                    sides.append({})
-                    continue
-                return None                 # a side removed it: keep ours
-            entries = channelcolors.entries_of(r.stdout)
-            if entries is None:             # a side this version cannot read
-                return None
-            sides.append(entries)
-        return tuple(sides)
-
-    def merged(self, current: dict) -> dict:
-        """The entries the file must hold, given ``current`` (what it holds after
-        the sync): each noted conflict merged key by key (``channelcolors.merge3``),
-        a later one on top of the earlier one's result, and what the merges after
-        it changed (``current`` against the copy git kept) on top of that."""
-        result = None
-        for base, ours, theirs in self.seen:
-            result = channelcolors.merge3(base, ours if result is None else result,
-                                          theirs)
-        return channelcolors.merge3(self.seen[-1][1], current, result or {})
-
-
-def _colours_note(message: str) -> str:
-    """A sync's ``Merged (…).`` message once the colours were merged key by key:
-    the file leaves the "kept this copy of" list, the merge is said instead."""
-    m = re.fullmatch(r"Merged \((.*)\)\.", message, re.S)
-    if not m:
-        return message
-    parts = []
-    for part in m.group(1).split("; "):
-        if part.startswith("kept this copy of "):
-            files = [f for f in part[len("kept this copy of "):].split(", ")
-                     if _rel(f) != COLOURS_FILE]
-            if files:
-                parts.append("kept this copy of " + ", ".join(files))
-        else:
-            parts.append(part)
-    said = "merged the channel colours key by key"
-    if said not in parts:
-        parts.append(said)
-    return f"Merged ({'; '.join(parts)})."
-
-
-def sync_project(repo, cred=None, **kw) -> SyncResult:
-    """``repo.sync(cred, **kw)`` as the automatic sync runs it: ``sync_keep_ours``
-    as the conflict policy, and where a conflict on the channel colours kept this
-    bench's whole file, the colleague's colours put back key by key
-    (``ColourConflicts``): the merged file is written and a second sync publishes
-    it at once (at most twice, if origin keeps moving; then the next sync). Never
-    raises, like ``repo.sync``."""
-    noted = ColourConflicts(repo.path)
-    res = repo.sync(cred, keep_ours=noted, **kw)
-    for _ in range(2):
-        if not (noted.seen and getattr(res, "ok", False)):
-            break
-        with project_lock(repo.path).hold("the channel colours"):
-            cur = channelcolors.read(repo.path)
-            done = (channelcolors.replace_entries(repo.path, noted.merged(cur.entries))
-                    if cur.writable else None)
-        if done is None or not done.wrote:
-            break
-        pulled = list(dict.fromkeys([*res.pulled, COLOURS_FILE]))
-        noted = ColourConflicts(repo.path)
-        again = repo.sync(cred, keep_ours=noted, **kw)
-        pushed = res.pushed or (again.ok and again.pushed)
-        msg = _colours_note(res.message.removesuffix(" Pushed."))
-        res = dataclasses.replace(
-            res, message=msg + (" Pushed." if pushed else ""), pushed=pushed,
-            pulled=list(dict.fromkeys([*pulled, *again.pulled])),
-            backup=res.backup or again.backup)
-        if not again.ok:                    # the merged file waits for the next sync
-            res = dataclasses.replace(res, raced=again.raced)   # (soon, if only raced)
-            log.warning("project %s: the merged channel colours were not published "
-                        "yet: %s", repo.path, again.message)
-            break
-    return res
 
 
 NO_CREDENTIAL = ("Not synced: the hub did not hand out the git credential for this "
@@ -295,9 +164,39 @@ def _short(msg: str) -> str:
     return first if len(first) <= 70 else first[:69].rstrip(" ,;:") + "…"
 
 
+def finish_open_merges(git_ops, cache: str, took: "Callable[[str, SyncResult], None]",
+                       timeout: float = 3.0) -> None:
+    """At the start of the app, before anything reads the hub projects in ``cache``: a merge that
+    was only half in a folder, because the app was closed or the power went, is finished, as the
+    first job of its git queue. ``took(folder, result)`` later hears what came of it. The start
+    waits for that, but no longer than ``timeout`` seconds: what comes then comes like any
+    other sync. (There is hardly ever one. The hub's records are finished before this:
+    ``recordintake.finish_open_merges``.)"""
+    try:
+        folders = [os.path.join(cache, n) for n in sorted(os.listdir(cache))]
+    except OSError:                             # no hub project here yet
+        return
+    end, done = time.monotonic() + timeout, []
+    for folder in folders:
+        if os.path.exists(gitnotes.path(folder, "merge.json")):
+            done.append(threading.Event())
+
+            def work(repo, ready=done[-1]) -> SyncResult:
+                try:
+                    return repo.late()
+                finally:
+                    ready.set()
+            git_ops.run(folder, work, title="Finishing an interrupted sync",
+                        why="The app was closed while files of a project were replaced",
+                        on_done=lambda res, folder=folder: took(folder, res))
+    for ready in done:
+        ready.wait(max(0.0, end - time.monotonic()))
+
+
 class ProjectSyncService(QObject):
     synced = Signal(str, list)      # (project id, paths origin's commits changed here)
     status = Signal(str)            # one line for the status bar: changes + failures only
+    notice = Signal(str)            # … that must not be missed: what a merge has to say
     changed = Signal(str)           # a project's sync state changed ("": every project)
 
     COMMIT_DEBOUNCE_MS = 5000       # a run's tags, plot and block → one sync
@@ -310,6 +209,11 @@ class ProjectSyncService(QObject):
     RACE_QUIET = 3                  # … this often in a row before the user is told
     RACE_RETRY_SLOW_S = 30.0        # … and this far apart from then on
     MAX_PARALLEL = 2                # syncs running at once; the rest wait their turn
+    SPREAD_S = 3.0                  # all benches are not to sync in the same moment
+    RECORD_WAIT_S = 1.0             # an own edit is on its way to the hub: look again after this
+    RECORD_TRIES = 10               # … so often, and then sync anyway
+    LATE_S = (5.0, 15.0, 60.0)      # a file could not go in: tried again after this, the last
+    #                                 one again and again
 
     def __init__(self, git_ops, manager, hub=None, *, identity=None,
                  allow_local: bool = False, backup_dir: str = "", parent=None):
@@ -328,7 +232,11 @@ class ProjectSyncService(QObject):
         self._asset_until: dict = {}           # pid -> ignore image reports before this
         self._fail_until: dict = {}            # pid -> back off until this
         self._failed_msg: dict = {}            # pid -> the failure already reported
-        self._raced: dict = {}                 # pid -> syncs in a row the folder outran
+        self._raced: dict = {}                 # pid -> syncs in a row that somebody outran
+        self._record_waits: dict = {}          # pid -> times its sync waited for the record
+        self._told: dict = {}                  # pid -> what the user knows already (syncnews)
+        self._late: dict = {}                  # pid -> (timer, tries) for files not in yet
+        self._put_back: dict = {}              # pid -> files that were missing, and are back
         self._debounce: dict = {}              # pid -> the after-commit timer
         self._deferred: dict = {}              # pid -> the ONE sync a cooled-down nudge armed
         self._waiting: list = []               # pids waiting for a free slot, in order
@@ -426,8 +334,8 @@ class ProjectSyncService(QObject):
         if self.in_flight(pid):
             return f"{head}: running…"
         if pid in self._raced:
-            return (f"{head}: on — files of the project were being written during the "
-                    "last sync; it runs again in a few seconds.")
+            return (f"{head}: on — somebody else was at work in the project's folder or "
+                    "repository during the last sync; it runs again in a few seconds.")
         if pid in self._ok_at:
             at = time.strftime("%H:%M", time.localtime(self._ok_at[pid]))
             return f"{head}: on — last synced at {at}: {_sentence(self._ok_msg[pid])}"
@@ -520,17 +428,22 @@ class ProjectSyncService(QObject):
         (activation and the link always sync). Inside the cooldown a nudge is not
         dropped: it arms ONE deferred sync for when the cooldown ends (later nudges
         join it, and any sync that starts first covers it) — except the cadence's
-        own tick, which simply waits for the next one. Returns True if a sync was
+        own tick, which simply waits for the next one. What all benches hear at the same
+        time is spread (``SPREAD_S``). Returns True if a sync was
         queued, deferred or is already running."""
         if not self.eligible(pid):
             return False
+        wait = 0.0
         if reason not in ("connect", "activate"):
-            wait = self._last.get(pid, -1e9) + self.TOUCH_COOLDOWN_S - time.monotonic()
-            if wait > 0:
-                if reason == "period":
-                    return False
-                self._defer(pid, wait)
-                return True
+            wait = max(wait, self._last.get(pid, -1e9) + self.TOUCH_COOLDOWN_S
+                       - time.monotonic())
+            if wait and reason == "period":
+                return False
+        if reason in ("connect", "records"):
+            wait += random.uniform(0, self.SPREAD_S)
+        if wait:
+            self._defer(pid, wait)
+            return True
         return self.sync(pid, reason or "touch")
 
     def _defer(self, pid: str, wait_s: float) -> None:
@@ -589,6 +502,12 @@ class ProjectSyncService(QObject):
             return False
         if time.monotonic() < self._fail_until.get(pid, 0.0):
             return False
+        if self.records is not None and self.records.sending(pid):
+            n = self._record_waits[pid] = self._record_waits.get(pid, 0) + 1
+            if n <= self.RECORD_TRIES:
+                self._sync_within(pid, self.RECORD_WAIT_S)
+                return True
+        self._record_waits.pop(pid, None)
         t = self._deferred.get(pid)
         if t is not None:
             t.stop()                           # this sync covers the deferred nudge
@@ -632,12 +551,11 @@ class ProjectSyncService(QObject):
                 if repo.remote_url() != url:
                     repo.set_remote(url, allow_local=allow_local)
             except FileNotFoundError:          # no git: say so, not "[WinError 2]"
-                return SyncResult(False, GIT_MISSING)
+                return SyncResult(False, GIT_MISSING, behind=repo.behind())
             cred = hub.git_credential(pid) if hub is not None else None
             if not cred and needs_hub_credential(url, pid):
-                return SyncResult(False, NO_CREDENTIAL)
-            return sync_project(repo, hub_credential_for(url, pid, cred),
-                                author=author, **backup)
+                return SyncResult(False, NO_CREDENTIAL, behind=repo.behind())
+            return repo.sync(hub_credential_for(url, pid, cred), author=author, **backup)
 
         self._ops.run(p.path, work, title="Syncing project with the hub",
                       why="Publishing this project's files and fetching the others' "
@@ -646,67 +564,176 @@ class ProjectSyncService(QObject):
                       on_error=lambda msg, pid=pid: self._error(pid, str(msg)))
         self.changed.emit(pid)
 
-    def _done(self, pid: str, res) -> None:
-        backup = getattr(res, "backup", "") or ""
-        raced = bool(getattr(res, "raced", False))
-        if getattr(res, "retried", 0):
-            log.info("project %s: files were written during the sync; committed and "
-                     "merged again %d time(s): %s", pid[:8], res.retried, res.message)
-        pulled = list(getattr(res, "pulled", None) or [])
-        if not getattr(res, "ok", False):
-            if raced:
-                self._outrun(pid, res.message, backup)
-            else:
-                # taken, then the sync failed: one line says both, the failure last (a
-                # second line would overwrite the first in the status bar)
-                self._error(pid, getattr(res, "message", "") or "sync failed",
-                            backup=backup)
-            if pulled:                         # merged before it failed (the push did not
-                self.synced.emit(pid, pulled)  # go through): the files are in the folder,
-            return                             # and the next sync will not name them again
+    def _done(self, pid: str, res: SyncResult) -> None:
+        if res.retried:
+            log.info("project %s: files were written during the sync; merged again %d time(s): "
+                     "%s", pid[:8], res.retried, res.message)
         self._inflight.discard(pid)
         asked_by_image = pid in self._asset_reason
         self._asset_reason.discard(pid)
+        # Also of a sync that failed: what it has merged is in the folder, and the next one
+        # will not say it again
+        lines = self.took(pid, res, say=False)
+        if not res.ok:
+            if res.raced:
+                self._outrun(pid, res.message, res.backup, lines)
+            else:
+                self._error(pid, res.message or "sync failed", res.backup, lines)
+            return
         self._fail_until.pop(pid, None)
         self._failed_msg.pop(pid, None)
         self._raced.pop(pid, None)
         self._ok_at[pid] = time.time()
-        self._ok_msg[pid] = getattr(res, "message", "") or "Synced."
-        pushed = bool(getattr(res, "pushed", False))
-        if pulled:
-            self.synced.emit(pid, pulled)
-        line = self._summary(pid, pulled, pushed, res.message) if pulled or pushed else ""
-        if backup:                             # said once: the watermark makes it once
-            line = (f"{line.rstrip('.')}; {backup}" if line
-                    else self._backup_line(pid, backup))
-        if line:
-            self.status.emit(line)
-        if asked_by_image and not pulled:
+        self._ok_msg[pid] = res.message or "Synced."
+        if lines:
+            backup = _sentence(res.backup) if res.backup else ""
+            self.notice.emit(self._about(pid, *lines, backup[:1].upper() + backup[1:]))
+        else:
+            line = self._summary(pid, res.pulled, res.pushed) if res.pulled or res.pushed else ""
+            if res.backup:                     # said once: the watermark makes it once
+                line = (f"{line.rstrip('.')}; {res.backup}" if line
+                        else self._about(pid, res.backup))
+            if line:
+                self.status.emit(line)
+        if asked_by_image and not res.pulled:
             self._asset_until[pid] = time.monotonic() + self.ASSET_IDLE_COOLDOWN_S
         if pid in self._again:
             self._again.discard(pid)
             # bound to this service: a follow-up left queued when it is deleted
             # (its window closed) is dropped, not run on the deleted object
             QTimer.singleShot(0, self, lambda pid=pid: self.sync(pid, "again"))
-        elif raced:                            # synced, but its follow-up (the merged
-            self._sync_within(pid, self.RACE_RETRY_S)     # colours) was outrun
         self._next_later()
         self.changed.emit(pid)
 
-    def _outrun(self, pid: str, msg: str, backup: str) -> None:
-        """A sync that gave up because the project's files kept being written
+    # -- what git's work did in a folder -----------------------------------------
+    def took(self, pid: str, res: SyncResult, say: bool = True) -> list:
+        """``res`` has happened in the folder of project ``pid``: the app and the hub's record
+        hear of the files, and what could not go in is tried again later. Returns what there is
+        to tell the user, in sentences; ``say``: it is said here."""
+        p = self._mgr.get(pid)
+        if p is None:                          # removed meanwhile
+            return []
+        if res.pulled:
+            self.synced.emit(pid, res.pulled)
+        if res.gone and self.records is not None:
+            self.records.closed(pid, res.gone)
+        lines = news(res, p.path, self._told.setdefault(pid, set()))
+        for line in lines:
+            log.info("project %s: %s", pid[:8], line)
+        if res.repaired:
+            log.info("project %s: put back what an older version had left out: %s", pid[:8],
+                     some(res.repaired))
+        if res.missing:
+            self._put_back[pid] = sorted({*self._put_back.get(pid, ()), *res.missing})
+            self.changed.emit(pid)
+        self._come_back(pid, any(n["kind"] != "name" for n in res.behind.values()))
+        if say and lines:
+            self.notice.emit(self._about(pid, *lines))
+        return lines
+
+    def took_at(self, path: str, res: SyncResult) -> None:
+        """``took`` for the project whose folder is ``path``."""
+        pid = self.project_id_for(path)
+        if pid:
+            self.took(pid, res)
+
+    def look_for_rests(self) -> None:
+        """At the start: the projects with files that could not go in, or with a merge that is
+        half in, get a look each."""
+        for p in self._mgr.projects():
+            if gitnotes.behind(p.path) or os.path.exists(gitnotes.path(p.path, "merge.json")):
+                self._try_late(p.id)
+
+    def _come_back(self, pid: str, wanted: bool) -> None:
+        """The timer for files that are not in the folder yet. Each time a little later, and from
+        the start when it was none."""
+        timer, n = self._late.get(pid, (None, 0))
+        if not wanted:
+            if timer is not None:
+                timer.stop()
+                del self._late[pid]
+            return
+        if timer is None:
+            timer = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: self._try_late(pid))
+        if not timer.isActive():
+            self._late[pid] = timer, n + 1
+            timer.start(int(self.LATE_S[min(n, len(self.LATE_S) - 1)] * 1000))
+
+    def _try_late(self, pid: str) -> None:
+        p = self._mgr.get(pid)
+        if p is None:
+            self._come_back(pid, False)
+            return
+        author = self._identity() if self._identity is not None else None
+
+        def work(repo) -> SyncResult:
+            did = repo.late()
+            if did.merged_again:                # with what was made of the old one meanwhile
+                repo.commit("Merged with what others had changed", author=author)
+            return did
+
+        def done(did: SyncResult) -> None:
+            self.took(pid, did)
+            if did.merged_again:
+                self.after_commit(pid)
+        self._ops.run(p.path, work, title="Updating files that were in use",
+                      why="A sync could not replace them, another program had them open",
+                      on_done=done)
+
+    # -- files that were missing ---------------------------------------------------
+    def put_back(self, pid: str) -> list:
+        """The files of ``pid`` that were gone, though nobody had deleted them in ferroDAC, and
+        that are back since. Until the user has said what he thinks of it."""
+        return self._put_back.get(pid, [])
+
+    def keep_put_back(self, pid: str) -> None:
+        self._put_back.pop(pid, None)
+        self.changed.emit(pid)
+
+    def delete_put_back(self, pid: str) -> None:
+        """They were deleted on purpose: gone again, and for everybody."""
+        p, files = self._mgr.get(pid), self._put_back.pop(pid, [])
+        self.changed.emit(pid)
+        if p is None or not files:
+            return
+        author = self._identity() if self._identity is not None else None
+
+        def work(repo) -> tuple:
+            return repo.delete(files, f"Deleted for everybody: {some(files)}", author), \
+                repo.last_error
+
+        def done(got: tuple) -> None:
+            gone, error = got
+            if gone:
+                self.synced.emit(pid, gone)     # the views and the hub's record follow
+                self.after_commit(pid)
+            left = [f for f in files if f not in gone]
+            say = f"{some(gone)} deleted for everybody." if gone and not error else ""
+            if left:
+                say += f" {some(left)} cannot be deleted now, another program has it open."
+            if error:
+                say += f" Not published yet: {_sentence(error)}"
+            self.notice.emit(self._about(pid, say.strip()))
+        self._ops.run(p.path, work, title="Deleting files for everybody",
+                      why="They were missing in the project's folder", on_done=done)
+
+    def _outrun(self, pid: str, msg: str, backup: str, lines: list) -> None:
+        """A sync that gave way to somebody else in the folder or at origin
         (``SyncResult.raced``): run it again in seconds. Not a failure, so nothing is
-        shown until ``RACE_QUIET`` in a row ended like this."""
-        self._inflight.discard(pid)
-        self._asset_reason.discard(pid)
+        shown until ``RACE_QUIET`` in a row ended like this. (``lines``: of what it had done
+        by then.)"""
+        if lines:
+            self.notice.emit(self._about(pid, *lines))
         self._again.discard(pid)               # the retry stands for it
         n = self._raced[pid] = self._raced.get(pid, 0) + 1
         tell = n >= self.RACE_QUIET
         wait = self.RACE_RETRY_SLOW_S if tell else self.RACE_RETRY_S
-        log.info("project %s: sync outrun by writes (%d in a row), again in %g s: %s",
+        log.info("project %s: sync outrun (%d in a row), again in %g s: %s",
                  pid[:8], n, wait, msg)
         if backup:                             # said once (the watermark)
-            self.status.emit(self._backup_line(pid, backup))
+            self.status.emit(self._about(pid, backup))
         if tell:
             self._failed_msg[pid] = msg        # (the files it names may change: said once)
             if n == self.RACE_QUIET:
@@ -716,16 +743,21 @@ class ProjectSyncService(QObject):
         self._next_later()
         self.changed.emit(pid)
 
-    def _error(self, pid: str, msg: str, backup: str = "") -> None:
+    def _error(self, pid: str, msg: str, backup: str = "", lines: "list | None" = None) -> None:
         self._raced.pop(pid, None)
         self._inflight.discard(pid)
         self._asset_reason.discard(pid)
         self._again.discard(pid)               # the backoff below would refuse it
         self._fail_until[pid] = time.monotonic() + self.FAIL_BACKOFF_S
-        if backup:                             # said once (the watermark), with
-            self._failed_msg[pid] = msg        # the failure that followed it
+        if lines:                              # what it had done by then, and the failure in
+            self._failed_msg[pid] = msg        # one: a second line would replace the first
             log.warning("project %s: sync failed: %s", pid[:8], msg)
-            self.status.emit(f"{self._backup_line(pid, backup).rstrip('.')}; "
+            self.notice.emit(self._about(pid, *lines, backup and _sentence(backup),
+                                         f"Then the sync failed: {msg}"))
+        elif backup:                           # said once (the watermark), likewise
+            self._failed_msg[pid] = msg
+            log.warning("project %s: sync failed: %s", pid[:8], msg)
+            self.status.emit(f"{self._about(pid, backup).rstrip('.')}; "
                              f"then the sync failed: {msg}")
         elif self._failed_msg.get(pid) != msg:
             self._failed_msg[pid] = msg
@@ -745,13 +777,11 @@ class ProjectSyncService(QObject):
         while self._waiting and len(self._inflight) < self.MAX_PARALLEL:
             self.sync(self._waiting.pop(0), "queued")
 
-    def _backup_line(self, pid: str, backup: str) -> str:
+    def _about(self, pid: str, *lines: str) -> str:
         p = self._mgr.get(pid)
-        return f"{getattr(p, 'name', '') or pid[:8]}: {backup}"
+        return f"{getattr(p, 'name', '') or pid[:8]}: {' '.join(filter(None, lines))}"
 
-    def _summary(self, pid: str, pulled: list, pushed: bool, message: str) -> str:
-        p = self._mgr.get(pid)
-        name = getattr(p, "name", "") or pid[:8]
+    def _summary(self, pid: str, pulled: list, pushed: bool) -> str:
         parts = []
         if pulled:
             n = len(pulled)
@@ -760,11 +790,7 @@ class ProjectSyncService(QObject):
                 parts.append("channel colours updated")
         if pushed:
             parts.append("changes published")
-        text = f"{name}: synced with the hub ({', '.join(parts)})"
-        note = message.removesuffix(" Pushed.")          # "Merged (…)." [+ " Pushed."]
-        if note.startswith("Merged (") and note.endswith(")."):
-            text += " — " + note[len("Merged ("):-2] + "."
-        return text
+        return self._about(pid, f"synced with the hub ({', '.join(parts)})")
 
 
 class ProjectSyncChip(QLabel):
@@ -789,3 +815,45 @@ class ProjectSyncChip(QLabel):
         self.setText(f"⚠ {text}" if text else "")
         self.setToolTip(tip)
         self.setVisible(bool(text))
+
+
+class PutBackButton(QPushButton):
+    """In the status bar while files of the open project were missing and are put back
+    (``ProjectSyncService.put_back``): whoever has deleted them with another program can say so
+    here. Else they would come back each time."""
+
+    def __init__(self, service: ProjectSyncService, active_id, parent=None):
+        super().__init__(parent)
+        self._svc, self._active_id = service, active_id     # () -> the active project's id
+        self.setFlat(True)
+        self.setStyleSheet("color:#4dabf7; padding:0 6px;")
+        self.clicked.connect(self._ask)
+        service.changed.connect(self.refresh)
+        self.hide()
+
+    def refresh(self, _pid: str = "") -> None:
+        files = self._svc.put_back(self._active_id() or "")
+        self.setText(f"{len(files)} missing file{'s' if len(files) != 1 else ''} put back…")
+        self.setToolTip(some(files, 10))
+        self.setVisible(bool(files))
+
+    def _ask(self) -> None:
+        pid = self._active_id() or ""
+        files = self._svc.put_back(pid)
+        if not files:
+            return
+        box = QMessageBox(QMessageBox.Icon.Question, "Files were put back",
+                          "These files were missing in the project's folder, and nobody had "
+                          "deleted them in ferroDAC. So they were put back:\n\n"
+                          + "\n".join(files[:12])
+                          + (f"\n… and {len(files) - 12} more" if len(files) > 12 else "")
+                          + "\n\nWere they deleted on purpose?", parent=self.window())
+        delete = box.addButton("Delete for everybody", QMessageBox.ButtonRole.DestructiveRole)
+        keep = box.addButton("Keep them", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Later", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(keep)
+        box.exec()
+        if box.clickedButton() is delete:
+            self._svc.delete_put_back(pid)
+        elif box.clickedButton() is keep:
+            self._svc.keep_put_back(pid)

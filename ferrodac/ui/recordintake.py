@@ -66,6 +66,7 @@ class _Project:
         self.again: "float | None" = None   # when it wants a turn if nothing happens
         self.version = 0                # of the hub's last record that is in the folder
         self.busy = False               # a merge is half in the folder
+        self.own = False                # an edit made here that the hub has not got yet
         self.why = ""                   # what holds it up, and since when
         self.since = 0.0
         self.no_backup = ""             # why the backup could not be made
@@ -91,6 +92,7 @@ class _Turn:
     git_remote: str = ""                # the repository's address, as the hub has it
     version: int = 0
     busy: bool = False
+    own: bool = False                   # an edit made here is not at the hub yet
 
     def run(self) -> None:
         """On a worker. Never raises."""
@@ -112,7 +114,7 @@ class _Turn:
                 self.usable = p.store.usable()
             self.heard = self.heard or bool(self.done.version)
             self.settled = r.new is None and not r.busy
-            self.listed, self.busy = r.up and r.listed, r.busy
+            self.listed, self.busy, self.own = r.up and r.listed, r.busy, r.own
             self.version, self.git_remote = r.note["version"], r.note.get("git_remote") or ""
         except Closed:                          # removed; nobody waits for the result
             return
@@ -138,10 +140,8 @@ class _Turn:
             r.link(r.up)                        # not listed any more: nothing goes up
             r.new = None
             self.deleted = arg
-        elif what == "edited":
-            r.edited()
         else:
-            getattr(r, what)(arg)               # link, synced, backed_up
+            getattr(r, what)(*(() if arg is None else (arg,)))  # edited, link, synced, …
 
 
 def _records(store: RecordStore, me: Side) -> ProjectRecords:
@@ -271,6 +271,7 @@ class RecordIntake(QObject):
             if self._closed:
                 self._note_unsent(p)
             elif p.inbox[-1:] != [_EDITED]:
+                p.own = True
                 p.inbox.append(_EDITED)
                 self._queue(p)
             return
@@ -280,17 +281,26 @@ class RecordIntake(QObject):
         if rec:
             self._hub.publish_project(rec)
 
-    def synced(self, pid: str, files: "list | None" = None) -> None:
-        """A git sync or pull changed ``files`` of a project (None: some)."""
+    def synced(self, pid: str, files: list) -> None:
+        """A git sync or pull changed ``files`` of a project."""
         p = self._projects.get(pid)
         if p is None or not p.looked:
             copy = self._mgr.hub_copy(pid)      # its first sync has made it a clone
             p = self._of(pid) if copy is not None and self._mgr.get(pid) is copy else None
             if p is not None:
                 self._queue(p)
-        elif files is None or any(f in _TYPED or is_layout(f) for f in files):
-            p.inbox.append(("synced", files))
+        elif any(f in _TYPED or is_layout(f) for f in files):
+            p.inbox.append(("synced",))
             self._queue(p)
+
+    def closed(self, pid: str, questions: list) -> None:
+        """A git sync brought files of a project in which these questions are not open any
+        more, and nobody has answered them here: ``[(file, entry)]``."""
+        p = self._projects.get(pid)
+        if p is not None and p.looked and questions:
+            p.inbox.append(("closed", questions))
+            self._queue(p)
+            self._say(p, Done(gone=questions))
 
     def removed(self, pid: str) -> None:
         """The project left the list here, or is made anew: a turn that runs changes nothing
@@ -310,6 +320,12 @@ class RecordIntake(QObject):
         """Whether the records of ``pid`` are merged. (Any thread: it only looks it up.)"""
         p = self._projects.get(pid)
         return p is not None and p.looked
+
+    def sending(self, pid: str) -> bool:
+        """An edit made here is on its way to the hub, or waits for its turn. A git sync that
+        comes first would bring colleagues a state that they then hear of again as a record."""
+        p = self._projects.get(pid)
+        return p is not None and p.looked and self._up and (p.own or _EDITED in p.inbox)
 
     def busy(self, pid: str) -> bool:
         """A merge is half in the folder (another program holds one of the files open): no
@@ -493,7 +509,7 @@ class RecordIntake(QObject):
             self._as_before(p)
             return
         p.inbox[:0] = t.events
-        p.again, p.busy, p.version = done.again, t.busy, t.version or p.version
+        p.again, p.busy, p.own, p.version = done.again, t.busy, t.own, t.version or p.version
         if t.broken:                            # made anew, from what is on the disk
             p.inbox[:0] = self._so_far(p.pid)
         elif t.look and p.records is not None:

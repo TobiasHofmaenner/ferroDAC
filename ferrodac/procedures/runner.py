@@ -280,6 +280,15 @@ class RunLog:
                 self._data["enabled_at"][pid] = float(t)
             self._save()
 
+    def switched_on(self, pids: list, off: bool = False) -> list:
+        """Those of ``pids`` that are switched on; ``off``: and are not any more."""
+        with self._lock:
+            on = [pid for pid in pids if self._data["enabled"].get(pid)]
+            if on and off:
+                self._data["enabled"].update(dict.fromkeys(on, False))
+                self._save()
+            return on
+
     def has(self, key: str) -> bool:
         with self._lock:
             return key in self._data["runs"]
@@ -560,6 +569,7 @@ class ProcedureRunner:
     def _log(self, project_path: str) -> RunLog:
         # run threads and the dispatcher both get here: exactly one RunLog per file,
         # or two in-memory copies would overwrite each other's entries
+        project_path = os.path.abspath(project_path)
         with self._logs_lock:
             rl = self._logs.get(project_path)
             if rl is None:
@@ -597,6 +607,21 @@ class ProcedureRunner:
 
     def set_enabled(self, pid: str, flag: bool) -> None:
         self._post(lambda: self._set_enabled(pid, bool(flag), ""))
+
+    def switched_on(self, project_path: str, pids: list, off: bool = False) -> list:
+        """Those of ``pids`` that are switched on in the project's folder, whether it is open or
+        not. ``off``: and are not any more, when this returns: a sync is about to make other
+        procedures of them. (Any thread.)"""
+        rl = self._log(project_path)
+        on = rl.switched_on(pids, off)
+        for pid in on if off else ():
+            self._post(lambda pid=pid: self._changed_by_a_sync(rl, pid))
+        return on
+
+    def _changed_by_a_sync(self, rl: RunLog, pid: str) -> None:
+        inst = self._insts.get(pid)
+        if inst is not None and self._log(inst.spec.project_path) is rl:
+            self._set_enabled(pid, False, "changed by a sync")
 
     def set_bindings(self, pid: str, mapping: dict) -> None:
         mapping = dict(mapping)

@@ -509,7 +509,7 @@ class ProjectRecords:
         self.tried = 0                      # times in a row that the disk refused
         self.no_backup: "float | None" = None   # it failed: not before this time again
         self.older = [(self.note["version"], docs)]     # the last records, oldest first
-        #: layouts that went with a git sync, or are left out of our publish on its way
+        #: layouts that are left out of our publish on its way
         self.deleted = self._layouts().difference(documents(self.sent)) if self.sent else set()
         self.put_back = False               # to be tried with the next work: the absent ones
         if self.taking is None:             # (else half of a merge is in the folder)
@@ -550,8 +550,7 @@ class ProjectRecords:
     def _vanished(self, here: Iterable) -> set:
         """Layouts of the hub's record that are not among ``here`` and that nobody deleted. A
         virus scanner took one away, or somebody has tidied up the folder. Everybody would lose
-        them if that went up. (Without any marks yet: nobody did if no edit of ours is unsent.
-        A git sync says which ones it deleted, ``synced``.)"""
+        them if that went up. (Without any marks yet: nobody did if no edit of ours is unsent.)"""
         gone, marks = self._layouts().difference(here, self.deleted), self.store.marks()
         return (set() if self.own else gone) if marks is None else gone - marks
 
@@ -576,11 +575,14 @@ class ProjectRecords:
         self.answers, self.due = 0, self.now()
         self._try(self.store.write, "offline", {"base": self.note["version"], "at": self.own_at})
 
-    def synced(self, files: "Iterable | None" = None) -> None:
-        """A git sync changed ``files`` (None: it is not known which)."""
-        self.deleted |= self._layouts() if files is None else self._layouts().intersection(files)
+    def synced(self) -> None:
+        """A git sync changed something that a record carries. (What it deleted is marked.)"""
         if self.due is None:
             self.due = self._soon()
+
+    def closed(self, questions: Iterable) -> None:
+        """A git sync brought files without these questions (``recordmerge.unanswered``)."""
+        self._note_gone(questions)
 
     def heard(self, rec: dict) -> None:
         """A record from the hub: every one, in the order of the link."""
