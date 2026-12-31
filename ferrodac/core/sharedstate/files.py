@@ -16,7 +16,7 @@ from typing import Any
 
 from . import conflicts, text
 from .ids import Names, renumbered
-from .merge3 import Side, merge3, open_conflicts
+from .merge3 import Side, _Merge, merge3, open_conflicts
 from .text import same
 from .types import WHOLE, Keyed, Map, Node, Record, pick, same_document
 
@@ -176,3 +176,17 @@ def _tidy(node: Node, value: Any) -> Any:
     if isinstance(node, Keyed):
         return [_tidy(node.item, v) for v in value]
     return text.Ordered(value, getattr(node, "order", ()))
+
+
+def completed(relpath: str, base: "bytes | None", new: "bytes | None", side: Side) -> "bytes | None":
+    """``new`` with what an older ferroDAC cannot know and so left out since ``base`` (theme,
+    panel order, open questions). ``merge_file`` gives a file that only one side changed back as
+    it is; this one goes through the walk itself."""
+    kind = classify(relpath)
+    if kind.schema is None or base is None or new is None:
+        return new
+    b, n = (text.read(raw)[0] for raw in (base, new))
+    if b is None or n is None:
+        return new
+    got = _Merge(kind.schema, (Side(), side), kind.label).run(b, b, n)
+    return new if same(got.value, n) else dump(kind, got.value, crlf=text.crlf(new))

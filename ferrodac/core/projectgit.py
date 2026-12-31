@@ -324,6 +324,16 @@ class SyncResult:
     backup: str = ""            # what the backup this sync took says (once per clone)
     raced: bool = False
     retried: int = 0
+    # What a merge found (core/gitmerge.py, core/gitput.py), for the user and for what follows:
+    copies: list = field(default_factory=list)      # [(file, its copy in conflicts/, whose)]
+    asked: list = field(default_factory=list)       # questions: both changed the same value
+    aside: list = field(default_factory=list)       # files that could not be read, kept aside
+    gone: list = field(default_factory=list)        # what the merge had to leave out
+    behind: dict = field(default_factory=dict)      # {file: why it is not in the folder yet}
+    missing: list = field(default_factory=list)     # gone, and nobody deleted them: put back
+    repaired: list = field(default_factory=list)    # what an older ferroDAC had left out
+    merged_again: list = field(default_factory=list)    # edited while the merge was made
+    switch_off: list = field(default_factory=list)  # procedures that were changed: now off
 
 
 @dataclass
@@ -413,6 +423,12 @@ def _credential_helper(cred) -> tuple:
 
 class ProjectRepo:
     """A thin git wrapper over a project directory."""
+
+    #: set once by the app, before the first sync (the hub image never sets them):
+    #: folder -> what ``<id>.applied`` notes about the last hub record taken in, or None
+    record_note = None
+    #: folder -> [(version, when published, {path: bytes})], the hub records this PC knows
+    records = None
 
     def __init__(self, path: str):
         self.path = path
