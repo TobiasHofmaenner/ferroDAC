@@ -35,6 +35,12 @@ to write is before the merge or after it. The user does not wait for git: what t
 writes beside a merge is committed too and the merge done again (``_merge_settled``), and
 a commit never takes a file half read (``_stage``); DESIGN §8.2, "Written during a sync".
 
+What is not in the folder is not always deleted. A commit leaves out the files that the last
+merge could not put into the folder yet, and those that are gone though nobody has deleted them
+(``core/gitnotes``); the next sync puts them there. And a commit of a hub project says which hub
+record is in it (``ferroDAC-Record: 17``), so that a merge can tell which of two states is the
+newer one (``core/gitbase``). DESIGN §8.2, "Missing is not deleted" and "The record in a commit".
+
 Everything is defensive: git missing or a failure never raises into the app — a commit
 just doesn't happen.
 """
@@ -52,6 +58,7 @@ import subprocess
 import time
 import uuid
 
+from . import gitnotes
 from .gitbin import GIT_MISSING
 from .proc import run_hidden
 from .projectlock import project_lock
@@ -67,6 +74,12 @@ _IN_PROGRESS = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge",
 
 # an index.lock this old is a crashed/killed git's leftover, not a live one's
 _LOCK_STALE_S = 900
+
+# The git commands of ours that write objects a branch then points to: flushed to the disk
+# (gitmerge.safe), or a power cut leaves a branch without its files.
+_WRITES = frozenset(("add", "commit", "merge", "fetch"))
+# … which takes a slow hard disk minutes for thousands of new files
+_ADD_TIMEOUT_S = 600
 
 _UNRESOLVED = "unresolved merge — resolve it with git first"
 
@@ -159,13 +172,14 @@ def trailers() -> str:
     return f"ferroDAC-Version: {version}\nBench: {bench_id()}"
 
 
-def with_trailers(message: str) -> str:
+def with_trailers(message: str, record: str = "") -> str:
     """``message`` with the trailer block (``trailers``) appended as its own last
     paragraph — written into the message itself, not via ``git commit --trailer``,
     which older git (Linux distributions) lacks. ``git interpret-trailers`` and
-    ``%(trailers)`` read them back."""
+    ``%(trailers)`` read them back. ``record``: one more line of the block, which hub
+    record is in the commit (``ProjectRepo.record_line``)."""
     body = (message or "").rstrip() or "checkpoint"
-    return f"{body}\n\n{trailers()}"
+    return f"{body}\n\n{trailers()}" + (f"\n{record}" if record else "")
 
 
 def without_attributes_block(data: bytes):
@@ -215,6 +229,31 @@ def _on_disk(path: str) -> None:
     """Not only in the system's cache: the PC may crash the next moment."""
     with open(path, "rb+") as fh:           # (Windows flushes only what may be written)
         os.fsync(fh.fileno())
+
+
+def _listdir(folder: str) -> list:
+    try:
+        return os.listdir(folder)
+    except OSError:
+        return []
+
+
+def _pc_started() -> float:
+    """When this PC was started, 0.0 when that cannot be told. (Windows with its "fast startup"
+    counts on over a shutdown. So this can be too early, which only means that a lock file
+    stays, and never too late.)"""
+    try:
+        import psutil                   # (the hub has none, and never asks)
+        return float(psutil.boot_time())
+    except Exception as exc:            # noqa: BLE001 — a system it does not know
+        log.warning("cannot tell when this PC was started: %s", exc)
+        return 0.0
+
+
+def _documents(note: "dict | None") -> dict:
+    """The files that the hub record of a note speaks of."""
+    from .recordmerge import documents
+    return documents(note["record"]) if note else {}
 
 
 def _complaints(said) -> list:
@@ -435,6 +474,9 @@ class ProjectRepo:
         # why the last commit() returned None because it FAILED or REFUSED (None after
         # a commit or a clean no-op); reset at the start of every commit()
         self.last_error = None
+        # the files that the last commit() put into the folder, because it had to finish a
+        # merge first that was only half there: whoever watches the files wants to know
+        self.pulled: list = []
 
     # -- low-level -----------------------------------------------------------
     def _git(self, *args, check=True, timeout=30, extra_env=None, encoding=None,
@@ -453,7 +495,12 @@ class ProjectRepo:
         # that commits or merges here.
         # stdout: DEVNULL for what nobody reads and may be gigabytes.
         env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", **(extra_env or {})}
-        return run_hidden(["git", "-C", self.path, *args], check=check,
+        conf: list = []
+        if not _WRITES.isdisjoint(args):
+            from .gitmerge import safe
+            conf = [x for k, v in safe("git", many="add" in args).items()
+                    for x in ("-c", f"{k}={v}")]
+        return run_hidden(["git", "-C", self.path, *conf, *args], check=check,
                           stdout=stdout, stderr=subprocess.PIPE, text=True,
                           encoding=encoding, errors=errors, env=env, timeout=timeout,
                           stoppable=stoppable)
@@ -478,7 +525,22 @@ class ProjectRepo:
     def _clear_stale_lock(self) -> None:
         """Remove .git/index.lock if it is older than _LOCK_STALE_S (a git that crashed
         or was killed), so one dead process can't fail every later commit. A fresh
-        lock may belong to a live git (a terminal, another tool) and is never touched."""
+        lock may belong to a live git (a terminal, another tool) and is never touched.
+
+        After a power cut there can be others, too, and git itself never removes one ("remove
+        the file manually"): any lock file from before this PC was started is nobody's."""
+        gitdir = os.path.join(self.path, ".git")
+        found = [os.path.join(gitdir, n) for n in _listdir(gitdir) if n.endswith(".lock")]
+        for folder, _dirs, names in os.walk(os.path.join(gitdir, "refs")):
+            found += [os.path.join(folder, n) for n in names if n.endswith(".lock")]
+        started = _pc_started() if found else 0.0
+        for lock in found:
+            try:
+                if os.path.getmtime(lock) < started:
+                    os.remove(lock)
+                    log.warning("removed %s, left by a git before this PC was started", lock)
+            except OSError as exc:
+                log.warning("could not remove stale %s: %s", lock, exc)
         lock = self._index_lock()
         try:
             age = time.time() - os.path.getmtime(lock)
@@ -536,10 +598,15 @@ class ProjectRepo:
         return [p for p in out.stdout.split("\0") if p]
 
     def is_dirty(self) -> bool:
-        """True if there are uncommitted changes (or nothing committed yet)."""
+        """True if there are uncommitted changes (or nothing committed yet). A file that the
+        last merge could not put into the folder yet differs from the branch and is none."""
         if not self.is_repo():
             return os.path.isdir(self.path) and bool(os.listdir(self.path))
         try:
+            if behind := gitnotes.behind(self.path):
+                return any(p not in behind or behind[p]["kind"] == "missing"
+                           and os.path.lexists(os.path.join(self.path, p))     # (put back by hand)
+                           for _xy, p in self._status())
             return bool(self._git("status", "--porcelain").stdout.strip())
         except Exception:                       # noqa: BLE001
             return False
@@ -611,9 +678,14 @@ class ProjectRepo:
         index.lock first, and the lock its own git left if that git timed out or was
         killed. A file written while git reads it is staged again, whole
         (``_stage``). The message gets the version and bench trailers
-        (``with_trailers``)."""
+        (``with_trailers``) and says which hub record is in it (``record_line``).
+
+        A merge that is only half in the folder is finished first (``pulled``), or this fails:
+        half of a merge must not be committed as somebody's own work. Files that are not in the
+        folder yet, or missing there, are not committed as deleted (``_hold_back``). And
+        without a project.json there is no commit at all: the folder is not what it was."""
         from .projects import unsafe_project_dir
-        self.last_error = None
+        self.last_error, self.pulled = None, []
         reason = unsafe_project_dir(self.path)      # never git a system/home ROOT —
         if reason:                                  # `git add -A` would scan the whole tree
             log.warning("refusing git in unsafe project dir %s: %s", self.path, reason)
@@ -627,14 +699,34 @@ class ProjectRepo:
                 self.last_error = _UNRESOLVED
                 log.warning("not committing %s: %s", self.path, _UNRESOLVED)
                 return None
+            try:
+                self.pulled = self._finish_merge()
+            except OSError as exc:
+                self.last_error = ("a merge is not in the folder completely yet: "
+                                   f"{exc.strerror or exc}")
+                log.warning("not committing %s: %s", self.path, self.last_error)
+                return None
+            if self._project_is_gone():
+                self.last_error = "project.json is missing in the folder; nothing was committed"
+                log.warning("not committing %s: %s", self.path, self.last_error)
+                return None
             t0 = time.time()                    # a lock newer than this is our git's
+            # The last hub record in this folder, from before the files are looked at: so the
+            # commit has at least that one in it, and never less than it says.
+            note = self._record_note()
             self.ensure_ignore()
-            if not self._stage():
+            staged = self._stage()
+            if not staged:
                 return None                     # clean → nothing to record
+            held = self._hold_back(staged)
+            if held and not self._git("diff", "--cached", "--quiet", check=False).returncode:
+                return None                     # nothing else has changed
             pre = []
             if author and author[0] and author[1]:
                 pre = ["-c", f"user.name={author[0]}", "-c", f"user.email={author[1]}"]
-            self._git(*pre, "commit", "-q", "-m", with_trailers(message))
+            self._git(*pre, "commit", "-q", "-m", with_trailers(message, self._staged_line(
+                note, held)))
+            self._tidy_marks()
             return self._git("rev-parse", "HEAD").stdout.strip()
         except FileNotFoundError:
             log.warning("git not installed — project history disabled")
@@ -653,9 +745,9 @@ class ProjectRepo:
             self.last_error = (_complaints(getattr(exc, "stderr", None)) or [str(exc)])[0]
             return None
 
-    def _stage(self) -> bool:
-        """`add -A` until what is staged is what the files hold; False when there is
-        nothing to commit. git sizes a file and opens it in two steps, so one that is
+    def _stage(self) -> list:
+        """`add -A` until what is staged is what the files hold; then what is staged, as
+        ``_status`` has it: [] when there is nothing to commit. git sizes a file and opens it in two steps, so one that is
         replaced in between is staged cut to its old length, and one that shrank
         fails the add ("short read") or kills git (over 32 KB: it is mapped). The
         status shows such a file as changed since the add (and one created since as
@@ -670,7 +762,8 @@ class ProjectRepo:
             t0 = time.time()
             rest = ["--", ".", *(f":(exclude,literal){p}" for p in sorted(large))]
             try:
-                self._git("add", "-A", *(rest if large else ()), extra_env=_ENGLISH)
+                self._git("add", "-A", *(rest if large else ()), extra_env=_ENGLISH,
+                          timeout=_ADD_TIMEOUT_S)
                 state = self._status()
             except subprocess.CalledProcessError as exc:
                 killed = exc.returncode < 0
@@ -689,7 +782,207 @@ class ProjectRepo:
                 break
             before = now
             time.sleep(pause)
-        return any(xy[0] not in " ?" for xy, _p in state)
+        return [(xy, p) for xy, p in state if xy[0] not in " ?"]
+
+    # -- files that are not where the branch has them (core/gitnotes, core/gitput) -------
+    def plumbing(self):
+        """The git commands that work on objects and lists of files. ``close`` it."""
+        from .gitmerge import Git
+        return Git(self.path)
+
+    def _put(self, git):
+        from .gitput import GitPut
+        from .recordmerge import VERSION
+        from .sharedstate import Side
+        return GitPut(git, self.path, Side(time.time(), bench=bench_id().partition("@")[2],
+                                           version=VERSION))
+
+    def _finish_merge(self) -> list:
+        """Goes on with a merge that is only half in the folder (the app was closed, the power
+        went); the files that it put there. Raises an OSError if it cannot go on now."""
+        if not os.path.exists(gitnotes.path(self.path, "merge.json")):
+            return []
+        git = self.plumbing()
+        try:
+            done = self._put(git).finish()
+            return done.pulled if done else []
+        finally:
+            git.close()
+
+    def late(self) -> list:
+        """Puts files into the folder that are not where the branch has them: the rest of a
+        merge that was interrupted, files that another program had open, and files that were
+        missing though nobody had deleted them. The ones that changed here. For the sync, and
+        for a timer; cheap when there is nothing to do. Never raises: what does not work now is
+        still noted, and tried again."""
+        if not self.is_repo() or not (gitnotes.behind(self.path) or os.path.exists(
+                gitnotes.path(self.path, "merge.json"))) or self.in_conflict():
+            return []
+        git, out = self.plumbing(), []
+        try:
+            put = self._put(git)
+            for step in (put.finish, put.late):
+                if done := step():
+                    out += done.pulled
+        except Exception as exc:                # noqa: BLE001 — never break the app
+            log.warning("project %s: some files cannot be put into the folder yet: %s",
+                        self.path, exc)
+        finally:
+            git.close()
+        return list(dict.fromkeys(out))
+
+    def _project_is_gone(self) -> bool:
+        """The folder of a project that others have too was wiped, or its disk is away."""
+        return not os.path.lexists(os.path.join(self.path, "project.json")) \
+            and bool(self.remote_url()) \
+            and not self._git("cat-file", "-e", "HEAD:project.json", check=False).returncode
+
+    def _hold_back(self, staged: list) -> set:
+        """What of the ``staged`` changes is none of the user's is taken back again: in the
+        index these files are then as in the last commit. The files.
+
+        They are the ones that the last merge could not put into the folder (behind.json), and
+        those that are gone though nobody has deleted them. The latter are noted in behind.json
+        as well, and so the next sync puts them back (``late``). Only where there is somebody
+        else: a project without origin has no sync, and nobody who would lose a file."""
+        from .gitput import ANY_NAME, Names, write_behind
+        before = gitnotes.behind(self.path)
+        gone = {p for xy, p in staged if xy[0] == "D"}
+        if not before and not (gone and self.remote_url()):
+            return set()
+        git = self.plumbing()
+        try:
+            head, there = git.tree(self.head()), Names(self.path)
+            marks = gitnotes.marks(self.path)
+            notes = {rel: n for rel, n in before.items()
+                     if head.get(rel) != (n["has"] and tuple(n["has"])) and not (
+                         n["kind"] == "missing" and (rel in (marks or ()) or there.has(rel)))}
+            gone -= notes.keys()
+            if marks is None:           # A mark means nothing yet. Then a layout is missing if
+                known = () if os.path.exists(os.path.abspath(self.path) + ".offline") \
+                    else _documents(self._record_note())    # the hub has it, and no edit is unsent
+                lost = {rel for rel in gone if rel.startswith("layouts/") and rel in known}
+            else:
+                lost = gitnotes.missing(gone, marks | self._moved(git, gone, head), head)
+            notes.update({rel: {"has": None, "kind": "missing", "why": f"{rel} was missing"}
+                          for rel in sorted(lost)})
+            entries = {rel: head.get(rel) for rel in notes}
+            for rel, n in notes.items():
+                if n["kind"] == "twin":
+                    entries.update(self._twins(git, rel, head, there))
+            if entries:
+                nothing = "0", "0" * len(self.head())
+                git.cmd("update-index", "-z", "--index-info", config=ANY_NAME, data="".join(
+                    "{} {}\t{}\0".format(*(entry or nothing), rel) for rel, entry in sorted(
+                        entries.items())).encode("utf-8", "surrogateescape"))
+            if notes != before:
+                write_behind(self.path, notes)
+            if lost:
+                log.warning("project %s: %d file(s) are missing and nobody has deleted them: %s",
+                            self.path, len(lost), ", ".join(sorted(lost)[:10]))
+            return set(entries)
+        finally:
+            git.close()
+
+    @staticmethod
+    def _moved(git, gone: set, head: dict) -> set:
+        """Those of the files ``gone`` that are in the folder under another name now, unchanged:
+        somebody has renamed or tidied up a folder. (Not the project's own: ferroDAC renames
+        those, and the hub's record still has the old name.)"""
+        if len(gone) < gitnotes.AT_ONCE:
+            return set()
+        rows = git.text("diff-index", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev",
+                        "--diff-filter=A", "HEAD").split("\0")
+        new = {row.split(" ")[3] for row in rows if row.startswith(":")}
+        return {rel for rel in gone if head[rel][1] in new
+                and gitnotes.classify(rel).name != gitnotes.TYPED}
+
+    @staticmethod
+    def _twins(git, rel: str, head: dict, there) -> dict:
+        """Where "main.json" and "Main.json" are one file, git stages an edit of the one that is
+        there under the name of the other. What the index has to say of the one that is there."""
+        from .gitput import fold
+        folder = rel.rpartition("/")[0]
+        names = (f"{folder}/{n}" if folder else n for n in there.of(folder) or ())
+        return {twin: (head.get(twin, ("100644",))[0], git.line("hash-object", "-w", "--", twin))
+                for twin in names if twin != rel and fold(twin) == fold(rel)}
+
+    def _tidy_marks(self) -> None:
+        """A mark goes when nobody can take its file for missing any more: it is there again, or
+        neither the last commit nor the hub's record has it. Never raises: the commit is made."""
+        from .gitput import Names
+        try:
+            if not (marks := gitnotes.marks(self.path)):
+                gitnotes.begin(self.path)
+                return
+            git = self.plumbing()
+            try:
+                known = git.tree("HEAD").keys() | _documents(self._record_note()).keys()
+            finally:
+                git.close()
+            # (whoever deletes a file marks it and deletes it in one hold of the lock)
+            with project_lock(self.path).hold("tidying up notes of deleted files"):
+                there = Names(self.path)
+                gitnotes.unmark(self.path, [r for r in marks if r not in known or there.has(r)])
+        except Exception as exc:                # noqa: BLE001 — the next commit does it
+            log.warning("project %s: notes of deleted files not tidied up: %s", self.path, exc)
+
+    # -- which hub record a commit has in it (core/gitbase reads it) ---------------------
+    def _record_note(self) -> "dict | None":
+        """What this PC has noted of the last hub record that went into the folder
+        (``record_note``), None when there is none."""
+        ask = type(self).record_note
+        try:
+            note = ask(self.path) if ask is not None else None
+            return note if note and note["version"] > 0 and note["record"] else None
+        except Exception as exc:                # noqa: BLE001 — then the commit does not say it
+            log.warning("project %s: cannot read which hub record it has: %s", self.path, exc)
+            return None
+
+    def _staged_line(self, note: "dict | None", held: set) -> str:
+        """``record_line`` for what is staged."""
+        if note is None:
+            return ""
+        from . import gitbase
+        from .gitmerge import TYPED_MAX, travels
+        git, files = self.plumbing(), {}
+        try:
+            for row in filter(None, git.text("ls-files", "-s", "-z", "--", "project.json",
+                                             "sources.json", "layouts").split("\0")):
+                (mode, sha, _stage), rel = row.partition("\t")[0].split(" "), row.partition("\t")[2]
+                if travels(rel) and mode != "120000":
+                    # (what is in them only matters for the word "exact")
+                    files[rel] = git.blob(sha, TYPED_MAX) or b"" \
+                        if getattr(gitbase, "SAY_EXACT", False) else b""
+            return self.record_line(note, files, held)
+        finally:
+            git.close()
+
+    def record_line(self, note: "dict | None", files: dict, held=(),
+                    below: "int | None" = None) -> str:
+        """The line of a commit's message that says which hub record is in it, "" for none.
+        ``note``: ``_record_note`` from before the files were read. ``files``: those of the
+        commit that records carry, {file: bytes}. ``held``: files that it has as the last commit
+        had them, because the folder has not (``_hold_back``).
+
+        ``N``: the commit has all of record N, and maybe more. ``N exact`` (gitbase.SAY_EXACT):
+        and nothing else. No line when a part of the record is not in it: a layout that this PC
+        cannot have, or that nobody has deleted.
+
+        ``below``: for a merge, the highest record that a commit below it names, 0 for none. A
+        record can come in after the commit that the merge was made from. So a merge is only
+        said to have the note's record if it says exactly that, and else has ``below``."""
+        from . import gitbase
+        from .gitmerge import travels
+        from .recordmerge import is_layout, news
+        exact = getattr(gitbase, "SAY_EXACT", False)
+        if note is not None and not any(map(travels, held)):
+            deleted = gitnotes.marks(self.path) or ()
+            if all(rel in files or rel in deleted for rel in _documents(note) if is_layout(rel)):
+                same = (exact or below is not None) and not news(files, note["record"], True)
+                if same or below is None:
+                    return f"ferroDAC-Record: {note['version']}" + " exact" * (exact and same)
+        return f"ferroDAC-Record: {below}" if below else ""
 
     def _status(self) -> list:
         """``[(XY, path), …]``: git status' two letters for every file that differs
@@ -1495,11 +1788,15 @@ class ProjectRepo:
         backup = ""
 
         met = _Merge()
+        missing: list = []                      # files that are gone, and nobody deleted them
 
         def result(ok, msg, pushed=False, **kw) -> SyncResult:
             # also of a sync that failed later: what it had merged is in the folder
+            behind = {f: n["why"] for f, n in gitnotes.behind(self.path).items()
+                      if n["kind"] != "missing"}
             return SyncResult(ok, msg, list(dict.fromkeys(met.pulled)), pushed,
-                              backup=backup, retried=met.retried, **kw)
+                              backup=backup, retried=met.retried, behind=behind,
+                              missing=missing, **kw)
 
         try:
             # inside the try: without git, remote_url() raises (FileNotFoundError)
@@ -1525,6 +1822,9 @@ class ProjectRepo:
             if self.is_dirty():
                 if self.commit(message, author=author) is None and self.last_error:
                     return SyncResult(False, f"Not synced: {self.last_error}")
+                met.pulled += self.pulled
+            missing = [f for f, n in gitnotes.behind(self.path).items() if n["kind"] == "missing"]
+            met.pulled += self.late()
             note = ""                                    # a conflict the merge resolved
             for attempt in (1, 2):
                 ok, msg, remote_head = self._integrate(cred, keep, author, message, met)

@@ -1,30 +1,52 @@
-"""what the app notes about git in
-``<folder>/.git/ferrodac/``. No git, no Qt; whoever deletes a project file imports it.
+"""What ferroDAC notes about a project folder in ``<folder>/.git/ferrodac/``, and what follows
+from it for files that are gone. Only files: no git and no Qt, so whoever deletes a project
+file can import it.
 
     merge.json   the journal of a merge that is going into the folder (gitput.py)
-    behind.json  files in which the folder is behind the branch: another program holds them,
-                 or this PC cannot have the name. {file: {"has": [mode, blob] the folder's file
-                 was made from or null, "kind": "held" | "name" | "twin" | "folder", "why": text}}
-    deleted/     one small file per project file that the app has deleted. What is gone without
-                 such a mark is missing, not deleted: no commit and no record says so
+    behind.json  the files in which the folder is not where the branch is:
+                 {file: {"kind", "why" (for the user), "has": [mode, id] of the version that
+                 the folder's file was made from, null when there was none}}
+                   held     another program has it open
+                   name     this PC cannot have a file of that name
+                   twin     "main.json", and here "Main.json" is the same file
+                   folder   something else stands where it or its folder belongs
+                   missing  it is gone, and nobody has deleted it (``missing``)
+    deleted/     one small file per project file that ferroDAC has deleted, a "mark"
+
+(``backup.json`` in the same folder belongs to the backup, projectgit.py.)
 """
+from __future__ import annotations
+
 import hashlib
 import json
 import os
 import time
+from collections import defaultdict
+from collections.abc import Iterable
 
-FRESH = 60.0                # s: so long the two journals wait for each other
+from .sharedstate.files import TYPED, classify
+
+FRESH = 60.0                # s; an older journal belongs to somebody who cannot go on
+
+# git takes every file that is gone for deleted, and a commit then deletes it for everybody.
+# But a virus scanner, a full disk or a slip in the file manager also makes files disappear.
+# The project's own files (layouts, settings) only ferroDAC deletes, and it notes that. People
+# delete the others with other programs, too. So these count as deleted, unless a whole lot is
+# gone at the same time:
+AT_ONCE = 5                 # so many of one folder of the project, and nothing is left in it
+SHARE = 0.5                 # or more than this part of all files (and no fewer than AT_ONCE)
 
 
-def path(folder: str, *name) -> str:
+def path(folder: str, *name: str) -> str:
     return os.path.join(os.path.abspath(folder), ".git", "ferrodac", *name)
 
 
 def at_work(journal: str) -> bool:
-    """Whether another job (git's merge, a hub record) has just begun to change the folder: its
-    journal is there, and not old. Two at a time lose nothing, each finds the other's files
-    changed and merges them. But what one deletes the other can bring back. An old journal
-    belongs to somebody who cannot go on now (a held file, no git, no hub): nobody waits."""
+    """Whether another job has just begun to change the files of the folder: its journal is
+    there, and not old. git's merge and a hub record wait for each other that way. Two at a time
+    would not lose anything, each finds the other's files changed and merges them, but one could
+    bring back what the other has deleted. Nobody waits for an old journal: its owner cannot go
+    on now (a file is held, there is no git, no hub), and that may last."""
     try:
         return abs(time.time() - os.path.getmtime(journal)) < FRESH
     except OSError:
@@ -32,22 +54,31 @@ def at_work(journal: str) -> bool:
 
 
 def behind(folder: str) -> dict:
+    """``behind.json``, {} when there is none."""
     try:
         with open(path(folder, "behind.json"), encoding="utf-8") as fh:
-            return {r: v for r, v in json.load(fh).items() if isinstance(v, dict)}
-    except (OSError, ValueError, AttributeError):
+            notes = json.load(fh)
+    except (OSError, ValueError):
         return {}
+    return {rel: n for rel, n in notes.items() if isinstance(n, dict) and {"kind", "why", "has"}
+            <= n.keys()} if isinstance(notes, dict) else {}
 
+
+# --- the marks ---------------------------------------------------------------------------------
 
 def _mark(folder: str, rel: str) -> str:
-    return path(folder, "deleted", hashlib.sha256(rel.encode("utf-8", "surrogateescape")).hexdigest()[:20])
+    # (a file name is not always one that can stand inside another path)
+    return path(folder, "deleted",
+                hashlib.sha256(rel.encode("utf-8", "surrogateescape")).hexdigest()[:20])
 
 
-def deleted(folder: str, *rels) -> None:
-    """The app is about to delete these files, on purpose. (No git folder: nothing to note.)
-    Raises nothing: at worst the file comes back."""
+def deleted(folder: str, *rels: str) -> None:
+    """ferroDAC is about to delete these project files ("/" between folders). To be called
+    before that, and in the same hold of the folder's lock (projectlock.py): a commit tidies up
+    marks of files that are there. Raises nothing: at worst the file comes back. A folder without
+    git needs no marks."""
     try:
-        if os.path.isdir(os.path.dirname(path(folder))):
+        if os.path.isdir(os.path.join(folder, ".git")):
             os.makedirs(path(folder, "deleted"), exist_ok=True)
             for rel in rels:
                 with open(_mark(folder, rel), "wb") as fh:
@@ -57,23 +88,52 @@ def deleted(folder: str, *rels) -> None:
 
 
 def marks(folder: str) -> "set | None":
-    """The files that have a mark; None: this folder has never had marks (the first commit
-    after the update makes the folder for them)."""
+    """The files with a mark. None: no version that makes marks has deleted or committed
+    anything in this folder yet, so a missing mark means nothing."""
     out = set()
     try:
         for name in os.listdir(path(folder, "deleted")):
-            with open(path(folder, "deleted", name), "rb") as fh:
-                out.add(fh.read().decode("utf-8", "surrogateescape"))
+            try:
+                with open(path(folder, "deleted", name), "rb") as fh:
+                    out.add(fh.read().decode("utf-8", "surrogateescape"))
+            except OSError:
+                pass                        # tidied up just now
     except FileNotFoundError:
-        return out if out else None
+        return None
     except OSError:
         pass
     return out
 
 
-def unmark(folder: str, rels) -> None:
+def begin(folder: str) -> None:
+    """From now on a missing mark means something (``marks``)."""
+    os.makedirs(path(folder, "deleted"), exist_ok=True)
+
+
+def unmark(folder: str, rels: Iterable) -> None:
     for rel in rels:
         try:
             os.remove(_mark(folder, rel))
         except OSError:
             pass
+
+
+def missing(gone: set, meant: set, every: Iterable) -> set:
+    """Those of the files ``gone`` from the folder that nobody has deleted. ``meant``: what
+    is gone on purpose, by a mark or because it now has another name. ``every``: all files of
+    the last commit."""
+    rest = {r for r in gone - meant if not r.startswith("conflicts/")}
+    own = {r for r in rest if classify(r).name == TYPED}
+    rest -= own
+    lost: set = set()
+    if len(rest) >= AT_ONCE:
+        every, tops = set(every), defaultdict(set)
+        for rel in every:
+            if "/" in rel:
+                tops[rel.partition("/")[0]].add(rel)
+        for files in tops.values():
+            if files <= gone and len(files & rest) >= AT_ONCE:
+                lost |= files & rest
+        if len(rest) > SHARE * len(every):
+            lost = rest
+    return own | lost

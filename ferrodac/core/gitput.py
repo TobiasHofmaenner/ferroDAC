@@ -1,531 +1,671 @@
-"""a computed merge (gitmerge.Plan) goes into the
-folder. The order, and what a power cut leaves:
+"""Puts a finished merge into the project folder.
 
-    1  the new files, complete, in .git/ferrodac/merge/        nothing has happened
-    2  the journal .git/ferrodac/merge.json                    from here on it is finished
-    3  under the lock, per file: is it what it was? rename     each file old or new
-       First the project's own (typed) files, all of them in one hold, or none (``Changed``)
-    4  behind.json: the files that could not go in             (the others are all in)
-    5  the index becomes the merge's
-    6  the branch, only if it is still where it was            the merge is done
+``gitmerge`` has computed the merge of two commits and stored it as a commit that no branch
+points to yet. Here its files go into the folder, where the user and the hub's records go on
+writing meanwhile, and where the PC can lose its power at any moment. In this order:
+
+    1  the new files, complete, in .git/ferrodac/merge/       nothing has happened yet
+    2  the journal, .git/ferrodac/merge.json                  from here on it will be finished
+    3  with the folder's lock, file by file: does it still
+       hold what the merge was made from? Then a rename       each file is old or new
+    4  behind.json: the files that could not go in
+    5  git's index
+    6  the branch, if nobody else has moved it
     7  the journal goes
 
-Only forward: there is no undo. ``finish`` carries out 3 to 7 again, from any of these states.
-Nothing waits for a single file: one that another program holds open, or that this PC cannot
-have, is noted in step 4, and goes in later (``late``), the same way.
+Each step is on the disk before the next one begins. There is no way back, only forward:
+``finish`` does 3 to 7 again, whatever of it is done already.
+
+No single file stops a merge. One that another program has open, or whose name this PC cannot
+have, is noted in step 4 and goes in later (``late``); until then a commit takes it as the
+branch has it (``ProjectRepo.commit``).
+
+The user interface waits for the folder's lock. So it is never held while git works or a large
+file is read, and not for long at a time.
 """
 from __future__ import annotations
 
 import errno
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
+import stat
 import time
 import unicodedata
+from collections import Counter
+from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from contextlib import suppress
+from dataclasses import asdict, dataclass, field
+from typing import NamedTuple
 
-from ferrodac.core import gitmerge, gitnotes
-from ferrodac.core.projectgit import _atomic_write, _on_disk
-from ferrodac.core.projectlock import project_lock
-from ferrodac.core.projects import contained
-from ferrodac.core.recordmerge import VERSION
-from ferrodac.core.sharedstate import Side, classify, merge_file
-from ferrodac.core.sharedstate.files import DOCUMENT, TYPED
+from . import gitmerge, gitnotes
+from .projectgit import _atomic_write, _on_disk
+from .projectlock import project_lock
+from .recordmerge import PROJECT, VERSION
+from .recordstate import _names_on_disk
+from .sharedstate import Side, classify, merge_file
+from .sharedstate.files import DOCUMENT, TYPED
+from .wirecheck import contained
 
-READ_MAX = 4 << 20              # bytes; a larger file is compared, never read or merged
-ROUNDS = 8                      # tries for a file that is written again and again
-HELD = (0.1, 0.3, 0.6)          # s between the tries for a file that is held (virus scanners)
-QUIET = 0.2
+log = logging.getLogger("ferrodac")
+
+LARGE = 4 << 20                 # bytes; a larger file is only compared, and not with the lock held
 HOLD = 0.02                     # s with the lock, for files that are not the project's own
-PAUSE = 0.003                   # … and without it, so that a waiting user interface gets it
-FILTERS = 3600.0                # s for git's filters: git-lfs may fetch large files
-FLUSHES = 32                    # files flushed at once (one by one: 4 ms and more each)
-KEEP_FREE = 16 << 20            # bytes left on the disk of the project
-_NO_SUCH_NAME = (errno.EINVAL, errno.ENAMETOOLONG, errno.EILSEQ)
+PAUSE = 0.003                   # … and without it, or a waiting user interface does not get it
+HELD = (0.1, 0.3, 0.6)          # s between the tries for a file that is held (virus scanners)
+ROUNDS = 8                      # tries for a file that is written again and again
+QUIET = 0.2                     # s: a file that was written less than this ago may be half written
+FILTERS = 3600.0                # s for git where it runs filters: git-lfs may fetch large files
+FLUSHES = 32                    # files flushed at the same time (one by one: 4 ms and more each)
+KEEP_FREE = 16 << 20            # bytes left on the disk
+GIVE_UP = 3600.0                # s; a merge that cannot be finished for so long is dropped
+_WHY = "putting in what git brought"
+_ZERO_MODE, _SUBMODULE, _LINK, _RUN = "000000", "160000", "120000", "100755"
 
 
 class Busy(OSError):
-    """git's index is locked, or a hub record is going in. What the journal says is still to
-    be done, if there is one; try again in a moment."""
+    """Somebody else is at work on this folder with git, or a hub record is going in. If the
+    journal is there already, the rest of the merge is still to be done. Try again in a
+    moment."""
 
 
 class Changed(Exception):
     """One of the project's own files was edited after the merge was computed. Nothing has
-    happened: commit the edit, and compute the merge anew. (To merge the edit with the result
-    is no good: in that a chart can have another number already.)"""
+    happened: commit the edit, and compute the merge anew. (Merging the edit with the result
+    is worse: there a chart can have another number already.)"""
 
 
 @dataclass
 class Report:
-    commit: str = ""
+    """What has happened. ``head`` and ``commit``: from where to where the branch went."""
+    head: str
+    commit: str
     pulled: list = field(default_factory=list)      # files that changed here, deleted ones too
     behind: dict = field(default_factory=dict)      # {file: why it is not in yet}
-    merged_again: list = field(default_factory=list)    # edited while the merge was made
-    copies: list = field(default_factory=list)      # of those, what was put into conflicts/
-    aside: list = field(default_factory=list)
+    merged_again: list = field(default_factory=list)    # were edited while the merge was made
+    copies: list = field(default_factory=list)      # [(file, its copy in conflicts/)] of those
+    aside: list = field(default_factory=list)       # (file, bytes, why) of a broken file
+
+
+#: Instead of a digest: it is not what the merge was made from; it is a folder; it is large,
+#: and not known at the moment.
+CHANGED, FOLDER, UNREAD = "?", "a folder", "not read"
+
+
+class File(NamedTuple):
+    """One file of a merge, as the journal has it. ``was``: what it held when the merge was
+    ready, ``new``: what it is to hold, as digests (None: no file). ``before``: the (mode, id)
+    in git that the merge was made from, ``after``: the one it has made of it."""
+    was: "str | None"
+    new: "str | None"
+    before: "tuple | None"
+    after: "tuple | None"
+
+
+@dataclass
+class _Job:
+    """A merge that is going into the folder: the journal."""
+    head: str
+    commit: str
+    branch: str                 # the branch that is to move
+    at: float                   # when it began
+    files: dict = field(default_factory=dict)       # {file: File}
+    no: dict = field(default_factory=dict)          # {file: (kind, why)}, see behind.json
+    submodules: dict = field(default_factory=dict)  # {path: whether it is still there}
+    merged_again: list = field(default_factory=list)
+    copies: list = field(default_factory=list)
+    format: int = 1
+
+    @classmethod
+    def read(cls, raw: bytes) -> "_Job":
+        job = cls(**json.loads(raw))
+        if job.format != 1:
+            raise ValueError("the journal of another version")
+        job.files = {rel: File(was, new, before and tuple(before), after and tuple(after))
+                     for rel, (was, new, before, after) in job.files.items()}
+        return job
+
+    def written(self) -> bytes:
+        return json.dumps(asdict(self)).encode()
+
+
+@dataclass
+class _Round:
+    """The files that did not simply go in."""
+    held: dict = field(default_factory=dict)        # {file: why}: another program has it open
+    moved: list = field(default_factory=list)       # written since the merge was computed
+    lost: list = field(default_factory=list)        # the new file is not in merge/ any more
+    far: list = field(default_factory=list)         # its folder is on another disk
 
 
 class GitPut:
-    #: for the tests: called with the name of each step before and after it
-    probe = staticmethod(lambda what: None)
+    #: for the tests: called with the name of each step, before it
+    probe: "Callable[[str], None]" = staticmethod(lambda step: None)
 
-    def __init__(self, git: "gitmerge.Git", folder: str, me: Side = Side()):
-        self.git, self.folder, self.me = git, os.path.abspath(folder), me
-        self.own = gitnotes.path(folder)
-        self.ready, self.journal = gitnotes.path(folder, "merge"), gitnotes.path(folder, "merge.json")
+    def __init__(self, git: "gitmerge.Git", folder: str, me: "Side | None" = None):
+        """``me``: who edits here, for an edit that is merged with the result."""
+        self.git, self.folder = git, os.path.abspath(folder)
+        self.me = me or Side(version=VERSION)
+        self.ready = gitnotes.path(folder, "merge")
+        self.journal = gitnotes.path(folder, "merge.json")
         self.lock = project_lock(self.folder)
-        self._names: dict = {}              # {folder: its files}, during one hold of the lock
+        self._there = Names(self.folder)        # looked up anew in each hold of the lock
+        self._near: dict = {}           # {file: the new one, beside its place} (``_bring_near``)
 
-    # -- in ---------------------------------------------------------------------------------
-    def put(self, plan, insist: bool = False) -> Report:
-        """``insist``: somebody edits all the time. The edit is merged with the result."""
-        files = {r: v for r, v in plan.changed.items() if "160000" not in
-                 {e[0] for e in v if e}}                    # a submodule is not ours to move
-        links = {r: v[1] is not None for r, v in plan.changed.items() if r not in files}
-        old = gitnotes.behind(self.folder)
-        if old:                             # these files are older than the branch says
-            tree = self.git.tree(plan.commit)
-            for rel, note in old.items():
-                files[rel] = (tuple(note["has"]) if note["has"] else None, tree.get(rel))
-        no = {}
+    # -- the whole --------------------------------------------------------------------------
+    def put(self, plan: "gitmerge.Plan", insist: bool = False) -> Report:
+        """The files of ``plan`` go into the folder, and the branch moves to its commit. Raises
+        ``Changed`` when one of the project's own files was edited meanwhile. ``insist``: then
+        the edit is merged with the result, for somebody who edits without a pause.
+
+        An error before the journal is there leaves nothing behind."""
+        if self._head() != plan.head:
+            raise Busy(errno.EBUSY, "somebody has just made a commit in this folder with git")
+        job = _Job(plan.head, plan.commit, _branch(self.folder), time.time())
+        files = {}
+        for rel, (before, after) in plan.changed.items():
+            if _SUBMODULE in {e[0] for e in (before, after) if e}:
+                job.submodules[rel] = after is not None     # its files are another repository's
+            else:
+                files[rel] = before, after
+        late = self._late(plan.commit)
+        files.update(late)
         for rel, (_before, after) in files.items():
-            if after and not can_have(rel):
-                no[rel] = ("name", f"{rel}: this PC cannot have a file of that name")
-                files[rel] = (None, after)
-        new = {r: v[1] for r, v in files.items() if v[1] and r not in no}
+            if not can_have(rel):
+                if after:
+                    job.no[rel] = "name", f"{rel}: this PC cannot have a file of that name"
+                files[rel] = None, after        # (nor does it have one to delete)
+        new = {r: after for r, (_b, after) in files.items() if after and r not in job.no}
         self.probe("ready")
-        shutil.rmtree(self.ready, ignore_errors=True)
         try:
-            os.makedirs(self.ready)
+            shutil.rmtree(self.ready, ignore_errors=True)
+            os.makedirs(self.ready, exist_ok=True)
+            _names_on_disk(os.path.join(self.folder, ".git"))
             self._room(new)
             self._write_new(new, plan.commit)
-            now = self._look([r for r in files if r not in no])
-            job = {"format": 1, "head": plan.head, "commit": plan.commit,
-                   "branch": os.path.basename(_branch_file(self.folder)), "report": {},
-                   "links": links, "changed": [], "no": no, "files": {}}
+            now = self._look(r for r in files if r not in job.no)
             for rel, (before, after) in files.items():
-                if rel in no:
-                    job["files"][rel] = [None, "", None, after]
+                if rel in job.no:
+                    job.files[rel] = File(None, "", None, after)
                     continue
-                # "?": it is not what the merge was made from
-                was = now[rel][0] if self._as_committed(before, now[rel]) else "?"
-                job["files"][rel] = [was, after and self._digest(self._new(rel)), before, after]
-            own = set() if insist else {r for r in job["files"].keys() - old.keys() - no.keys()
+                as_it_was = now[rel].id == (before and before[1])
+                job.files[rel] = File(now[rel].digest if as_it_was else CHANGED,
+                                      self._digest(self._new(rel)) if after else None, before, after)
+            own = set() if insist else {r for r in files.keys() - late.keys() - job.no.keys()
                                         if classify(r).name == TYPED}
-            if any(job["files"][r][0] == "?" for r in own):
+            if any(job.files[r].was == CHANGED and now[r].digest != UNREAD for r in own):
                 raise Changed
-            fsync_dir(self.ready)
+            _names_on_disk(self.ready)
             self.probe("journal")
-            self._open(job)
+            self._begin(job)
         except BaseException:
-            shutil.rmtree(self.ready, ignore_errors=True)       # (a full disk stays full else)
+            shutil.rmtree(self.ready, ignore_errors=True)       # (a full disk would stay full)
             raise
         self.probe("journal written")
-        return self._carry_out(job, {r: n[1] for r, n in now.items()}, own)
+        return self._carry_out(job, now, own)
+
+    def _late(self, commit: str) -> dict:
+        """The files that have not gone in so far: what the folder has is older than the branch."""
+        notes = gitnotes.behind(self.folder)
+        if not notes:
+            return {}
+        tree, there = self.git.tree(commit), Names(self.folder)
+        return {rel: (n["has"] and tuple(n["has"]), tree.get(rel)) for rel, n in notes.items()
+                if not (n["kind"] == "missing" and there.has(rel))}     # (put back by hand)
 
     def late(self) -> "Report | None":
-        """The files that could not go in, those that can by now. None: there are none."""
-        notes, self._names = gitnotes.behind(self.folder), {}
-        if not any(self._may_go(rel, n) for rel, n in notes.items()):
+        """The files that could not go in so far, if one of them can now. None: nothing to do."""
+        there = Names(self.folder)
+        if not any(self._can_go(rel, n["kind"], there)
+                   for rel, n in gitnotes.behind(self.folder).items()):
             return None
-        head = self.git.line("rev-parse", "-q", "--verify", "HEAD", check=False)
+        head = self._head()
         return self.put(gitmerge.Plan(head, head, head)) if head else None
 
-    def _may_go(self, rel: str, note: dict) -> bool:
+    def _can_go(self, rel: str, kind: str, there: "Names") -> bool:
         path = self._path(rel)
-        if note["kind"] == "name":          # only a new version of it is tried again
+        if kind == "name":              # only a new version of it is tried again
             return False
-        if note["kind"] == "twin":
-            return not os.path.lexists(path) or self._is_there(rel)
-        if note["kind"] == "folder":
-            parent = os.path.dirname(path)
-            while not os.path.lexists(parent):
-                parent = os.path.dirname(parent)
-            return os.path.isdir(parent) and not os.path.isdir(path)
+        if kind == "twin":
+            return not os.path.lexists(path) or there.has(rel)
+        if kind == "folder":
+            return there.of(rel.rpartition("/")[0]) is not None and not _is_folder(path)
         try:
-            if os.path.lexists(path):       # (Windows: refused while somebody has it open)
+            if os.path.lexists(path):   # (Windows refuses that while somebody has it open)
                 os.replace(path, path)
             return True
         except OSError:
             return False
 
     def finish(self) -> "Report | None":
-        """Go on with a merge that is in the folder in part. None: there is none, or it is
-        none of ours any more: somebody has committed something else meanwhile, or the merge is
-        gone from git. The next sync merges anew, and what is in already is equal there."""
+        """Goes on with a merge that is in the folder only in part. None: there is none, or it
+        is not ours to finish any more, because somebody has made a commit or changed the branch
+        meanwhile, or because it is gone from git. Then the next sync merges anew, and what is in
+        already is no difference there."""
         try:
-            with open(self.journal, encoding="utf-8") as fh:
-                job = json.load(fh)
-            mine = job["format"] == 1
+            with open(self.journal, "rb") as fh:
+                job = _Job.read(fh.read())
         except FileNotFoundError:
             shutil.rmtree(self.ready, ignore_errors=True)
             return None
-        except (OSError, ValueError, TypeError, KeyError):
-            mine = False
+        except PermissionError as exc:
+            raise Busy(errno.EBUSY, "the journal of the merge is open in another program") from exc
+        except (OSError, ValueError, TypeError, AttributeError):
+            job = None
         if gitnotes.at_work(f"{self.folder}.taking"):
             raise Busy(errno.EBUSY, "a change from the hub is still going in")
-        if mine:
-            branch = _branch_file(self.folder)
-            if job["head"] and branch and _broken(branch):  # git before 2.36, and the power went
-                _atomic_write(branch, job["head"].encode() + b"\n")
-            head = self.git.line("rev-parse", "-q", "--verify", "HEAD", check=False)
-            self.git.cmd("cat-file", "-e", job["commit"] + "^{tree}", check=False)
-            mine = not self.git.last.returncode and os.path.basename(branch) == job["branch"] \
-                and head in (job["head"] or "", job["commit"])
-        if not mine:
+        if job is None or not self._still_ours(job):
+            log.info("%s: a merge that was half in the folder is done anew", self.folder)
             self._drop()
             return None
-        os.makedirs(self.ready, exist_ok=True)
-        return self._carry_out(job, {})
+        try:
+            os.makedirs(self.ready, exist_ok=True)
+            return self._carry_out(job, {})
+        except Busy:
+            raise
+        except Exception:
+            if abs(time.time() - job.at) > GIVE_UP:     # nothing can be committed while it is there
+                self._drop()
+            raise
 
-    def _carry_out(self, job: dict, stamps: dict, own=()) -> Report:
-        out = Report(job["commit"], **job["report"])
-        no = dict(job["no"])                # {file: (kind, why)}
-        waits, again = list(HELD), ROUNDS
-        todo = set(job["files"])
+    def _still_ours(self, job: _Job) -> bool:
+        if _branch(self.folder) != job.branch:
+            return False
+        ref = os.path.join(self.folder, ".git", *job.branch.split("/"))
+        if job.head and job.branch and _is_damaged(ref):
+            _atomic_write(ref, job.head.encode() + b"\n")   # the power went; git before 2.36
+        if self._head() not in (job.head, job.commit):
+            return False
+        self.git.cmd("cat-file", "-e", job.commit + "^{tree}", check=False)
+        return not self.git.last.returncode
+
+    def _carry_out(self, job: _Job, now: dict, own: "Iterable[str]" = ()) -> Report:
+        """Steps 3 to 7. ``now``: what ``_look`` has found."""
+        out = Report(job.head, job.commit)
+        todo, waits, rounds = job.files.keys() - job.no.keys(), list(HELD), ROUNDS
         while True:
-            held, moved, lost = self._replace(job, todo - no.keys(), stamps, no, own)
-            stamps, own, todo = {}, (), {*held, *moved, *lost}
-            if moved and again:
-                again -= 1
-                before, job = job, self._once_more(job, moved, no, out)
-                todo |= job["files"].keys() - before["files"].keys()
-            elif lost and again:
-                again -= 1
-                self._write_new({r: job["files"][r][3] for r in lost}, job["commit"])
-            elif held and waits:
+            got = self._replace(job, todo, now, own)
+            now, own = {}, ()
+            for rel in got.far:
+                if why := self._bring_near(rel):
+                    got.held[rel] = why
+            todo = {*got.held, *got.moved, *got.lost, *got.far}
+            if (got.moved or got.lost or got.far) and rounds:
+                rounds -= 1
+                if got.lost:
+                    self._write_new({r: job.files[r].after for r in got.lost}, job.commit)
+                if got.moved:
+                    todo |= self._once_more(job, got.moved, out)
+                todo -= job.no.keys()
+            elif got.held and waits:
                 time.sleep(waits.pop(0))
             else:
                 break
-        no.update({r: ("held", why) for r, why in held.items()})
-        no.update({r: ("held", f"{r} is written all the time") for r in moved})
-        no.update({r: ("held", f"{r} cannot be written here") for r in lost})
-        for parent in {"", *map(os.path.dirname, job["files"])}:
-            fsync_dir(os.path.join(self.folder, parent))
-        for rel, stays in job["links"].items():     # a submodule: its folder, empty, as git
-            try:                                    # does it. Without, it would count as deleted
+        for rel in todo:
+            job.no[rel] = "held", got.held.get(rel, f"{rel} is being written all the time")
+        for folder in _all_folders(job.files):
+            _names_on_disk(os.path.join(self.folder, folder))
+        for rel, stays in job.submodules.items():   # its folder, empty, as git does it: without
+            with suppress(OSError):                 # one it would count as deleted
                 (os.makedirs if stays else os.rmdir)(self._path(rel))
-            except OSError:
-                pass
         self.probe("behind")
-        notes = {}                          # all others are in: what was noted before is over
-        for rel, (kind, why) in no.items():
-            _was, _new, before, after = job["files"][rel]
-            if before != after:
-                notes[rel] = {"has": before, "kind": kind, "why": why}
-        write_behind(self.folder, notes)
+        write_behind(self.folder, {
+            rel: {"has": f.before, "kind": kind, "why": why} for rel, (kind, why) in job.no.items()
+            if (f := job.files[rel]).before != f.after})    # (all others are in: no note any more)
         self.probe("index")
-        self.git.cmd("read-tree", "-m", "-i", job["commit"], check=False,
-                     config={"core.protectNTFS": "false"})
-        if self.git.last.returncode:
-            raise Busy(errno.EBUSY, _said(self.git.last.stderr))
+        if job.commit != job.head:
+            self._git_or_busy("read-tree", "-m", "-i", job.commit, config=ANY_NAME)
         self.probe("branch")
-        if self.git.line("rev-parse", "-q", "--verify", "HEAD", check=False) != job["commit"]:
-            self.git.cmd("update-ref", "-m", "ferroDAC: merged", "HEAD", job["commit"],
-                         job["head"] or "0" * len(job["commit"]), check=False)
-            if self.git.last.returncode:
-                raise Busy(errno.EBUSY, _said(self.git.last.stderr))
-        flush_refs(self.folder)             # on the disk before the journal goes
+        if self._head() != job.commit:
+            self._git_or_busy("update-ref", "-m", "ferroDAC: merged", "HEAD", job.commit,
+                              job.head or "0" * len(job.commit))
+        flush_refs(self.folder)
         self.probe("done")
         self._drop()
         self.probe("clean")
-        out.behind = {r: why for r, (_kind, why) in no.items()}
-        out.pulled = sorted({*job["files"], *job["changed"]} - no.keys())
+        out.behind = {rel: why for rel, (_kind, why) in job.no.items()}
+        out.pulled = sorted(job.files.keys() - job.no.keys())
+        out.merged_again, out.copies = job.merged_again, job.copies
         return out
 
-    # -- the new files --------------------------------------------------------------------
+    def _head(self) -> str:
+        return self.git.line("rev-parse", "-q", "--verify", "HEAD", check=False)
+
+    def _git_or_busy(self, *args, **kw) -> None:
+        self.git.cmd(*args, check=False, **kw)
+        if self.git.last.returncode:
+            said = self.git.last.stderr.decode(errors="replace").strip()
+            raise Busy(errno.EBUSY, "another git program is working in this folder"
+                       if ".lock" in said and "File exists" in said else said[:300])
+
+    # -- the new files ------------------------------------------------------------------------
     def _path(self, rel: str) -> str:
         return os.path.join(self.folder, *rel.split("/"))
 
     def _new(self, rel: str) -> str:
+        """Where the new ``rel`` waits, by a name that any disk can have."""
         return os.path.join(self.ready, _sha(rel.encode("utf-8", "surrogateescape"))[:20])
 
     def _room(self, files: dict) -> None:
-        need = sum(self.git.size(e[1]) for e in files.values()) + KEEP_FREE
-        if shutil.disk_usage(self.own).free < need:
+        """Raises unless all of them fit on the disk."""
+        need = sum(self.git.size(sha) for _mode, sha in files.values()) + KEEP_FREE
+        if shutil.disk_usage(self.ready).free < need:
             raise OSError(errno.ENOSPC, "there is not enough room on the disk of the project")
 
     def _write_new(self, files: dict, commit: str) -> None:
-        """Every new file as this PC wants it (line ends, filters), by the attributes of the
-        merge itself, under a name that any disk can have."""
+        """``{file: (mode, id)}`` as they are to be in the folder of this PC, with its line ends
+        and filters. git takes the attributes for that from the merge itself, not from the
+        folder, as it works in an empty one: a file can arrive together with its attribute."""
         if not files:
             return
         there = os.path.join(self.ready, "tree")
         os.makedirs(there, exist_ok=True)
-        env = {"GIT_INDEX_FILE": os.path.join(self.ready, "index"), "GIT_WORK_TREE": there,
-               "GIT_DIR": os.path.join(self.folder, ".git")}
-        conf = {"core.protectNTFS": "false"}
-        self.git.cmd("read-tree", commit, env=env, config=conf)
-        rows = self.git.text("checkout-index", "--temp", "-z", "--stdin", env=env, config=conf,
-                             timeout=FILTERS, data=b"".join(
+        env = {"GIT_DIR": os.path.join(self.folder, ".git"), "GIT_WORK_TREE": there,
+               "GIT_INDEX_FILE": os.path.join(self.ready, "index")}
+        self.git.cmd("read-tree", commit, env=env, config=ANY_NAME)
+        rows = self.git.text("checkout-index", "--temp", "-z", "--stdin", env=env,
+                             config=ANY_NAME, timeout=FILTERS, data=b"".join(
                                  r.encode("utf-8", "surrogateescape") + b"\0" for r in files))
-        with open(os.path.join(self.ready, "mode"), "wb"):
-            pass
-        mode = os.stat(os.path.join(self.ready, "mode")).st_mode & 0o777
-        plain, done = [], 0
-        for row in filter(None, rows.split("\0")):
-            name, _tab, rel = row.partition("\t")
-            made, new = os.path.join(there, name), self._new(rel)
-            done += 1
-            if files[rel][0] == "120000" and os.name == "posix":
-                with open(made, "rb") as fh:
-                    to = fh.read()
-                self._clear(new)
-                os.symlink(to, os.fsencode(new))
-                continue
-            if os.name == "posix":
-                os.chmod(made, mode | (mode & 0o444) >> 2 if files[rel][0] == "100755" else mode)
-            os.replace(made, new)
-            plain.append(new)
-        if done < len(files):
+        made = {rel: os.path.join(there, name) for name, _tab, rel in
+                (row.partition("\t") for row in rows.split("\0") if row)}
+        if made.keys() != files.keys():
             raise RuntimeError("git did not write all files: "
-                               + self.git.last.stderr.decode(errors="replace")[-300:].strip())
+                               + self.git.last.stderr.decode(errors="replace").strip()[-300:])
+        links = any(mode == _LINK for mode, _id in files.values()) and self.git.line(
+            "config", "--type=bool", "core.symlinks", check=False) != "false"
+        mode = self._usual_mode()
+        flush = []
+        for rel, path in made.items():
+            new = self._new(rel)
+            if files[rel][0] == _LINK and links:
+                with open(path, "rb") as fh:
+                    to = os.fsdecode(fh.read())
+                self._remove(new)
+                os.symlink(to, new, os.path.isdir(os.path.join(os.path.dirname(self._path(rel)), to)))
+                continue
+            self._set_mode(path, _may_run(mode, files[rel][0] == _RUN))
+            os.replace(path, new)
+            flush.append(new)
         with ThreadPoolExecutor(FLUSHES) as pool:
-            list(pool.map(_on_disk, plain))
+            list(pool.map(_on_disk, flush))
         shutil.rmtree(there, ignore_errors=True)
 
-    @staticmethod
-    def _clear(path: str) -> None:
-        try:
-            os.remove(path)
-        except FileNotFoundError:
+    def _usual_mode(self) -> int:
+        """What this user's new files may be used for (git makes its temporary ones private)."""
+        probe = os.path.join(self.ready, "mode")
+        with open(probe, "wb"):
             pass
+        return stat.S_IMODE(os.stat(probe).st_mode)
 
-    # -- what is in the folder ---------------------------------------------------------------
-    def _look(self, rels) -> dict:
-        """{file: (digest or None, stamp, git's id of it)}. The stamp is from before."""
-        out, ask = {}, []
-        self._names = {}
+    @staticmethod
+    def _set_mode(path: str, mode: int) -> None:
+        if os.name == "posix" and stat.S_IMODE(os.stat(path).st_mode) != mode:
+            with suppress(PermissionError):         # (a disk that has no such modes)
+                os.chmod(path, mode)
+
+    @staticmethod
+    def _remove(path: str) -> None:
+        with suppress(FileNotFoundError):
+            os.remove(path)
+
+    def _bring_near(self, rel: str) -> str:
+        """Another disk is mounted at the file's folder, so the new file cannot simply be renamed
+        into it: a copy beside its place can. (git ignores ``*.tmp``.) "" or why that failed."""
+        new = self._new(rel)
+        near = os.path.join(os.path.dirname(self._path(rel)), os.path.basename(new) + ".tmp")
+        try:
+            self._remove(near)
+            shutil.copy2(new, near, follow_symlinks=False)
+            if not os.path.islink(near):
+                _on_disk(near)
+        except OSError as exc:
+            with suppress(OSError):
+                self._remove(near)
+            return f"{rel}: {exc.strerror or exc}"
+        self._near[rel] = near
+        return ""
+
+    # -- what is in the folder ------------------------------------------------------------------
+    class _Found(NamedTuple):
+        digest: "str | None"
+        stamp: "tuple | None"           # from before it was read
+        id: "str | None"                # what git would call it; None also when that is not known
+
+    def _look(self, rels: "Iterable[str]") -> dict:
+        """{file: _Found}"""
+        out, ask, there = {}, [], Names(self.folder)
         for rel in rels:
             path = self._path(rel)
-            stamp = _stamp(path)
-            if stamp is None or not self._is_there(rel):
-                out[rel] = (None, None, None)
+            seen = _stamp(path)
+            if seen is None or not there.has(rel):
+                out[rel] = self._Found(None, None, None)
             elif os.path.islink(path):
-                link = os.fsencode(os.readlink(path))
-                out[rel] = (_sha(link), stamp, self.git.line("hash-object", "--stdin", data=link))
+                to = os.fsencode(os.readlink(path))
+                out[rel] = self._Found(_sha(to), seen, self.git.line("hash-object", "--stdin", data=to))
             elif os.path.isdir(path):
-                out[rel] = ("a folder", stamp, None)
+                out[rel] = self._Found(FOLDER, seen, FOLDER)
             else:
-                ask.append((rel, stamp, self._digest(path)))
-        self._names = {}
-        odd = [x for x in ask if "\n" in x[0] or x[0].startswith('"')]
-        even = [x for x in ask if x not in odd]
-        ids = self.git.text("hash-object", "--stdin-paths", timeout=FILTERS, data="".join(
-            f"{r}\n" for r, _s, _d in even).encode("utf-8", "surrogateescape")).split() \
-            if even else []
-        ids += [self.git.line("hash-object", "--", r) for r, _s, _d in odd]
-        for (rel, stamp, digest), sha in zip(even + odd, ids, strict=True):
+                try:
+                    out[rel] = self._Found(self._digest(path), seen, None)
+                    ask.append(rel)
+                except OSError:             # Windows: another program lets nobody read it
+                    out[rel] = self._Found(UNREAD, seen, UNREAD)
+        for rel, sha in zip(ask, self._ids(ask), strict=True):
+            digest, seen, _id = out[rel]
             path = self._path(rel)
-            same = _stamp(path) == stamp and (stamp[0] > READ_MAX or self._digest(path) == digest)
-            out[rel] = (digest if same else "?", stamp, sha if same else None)
+            with suppress(OSError):
+                if sha and _stamp(path) == seen and (seen[0] > LARGE or self._digest(path) == digest):
+                    out[rel] = self._Found(digest, seen, sha)
+                    continue
+            out[rel] = self._Found(CHANGED, seen, CHANGED)      # it was written just now
         return out
 
-    @staticmethod
-    def _as_committed(before, now) -> bool:
-        return now[0] is None and before is None or before is not None and now[2] == before[1]
+    def _ids(self, rels: list) -> list:
+        """The ids that git would give these files. None: it cannot read one."""
+        odd = [r for r in rels if "\n" in r or r.startswith('"')]
+        if rels and not odd:
+            said = self.git.text("hash-object", "--stdin-paths", check=False, timeout=FILTERS, data=(
+                "\n".join(rels) + "\n").encode("utf-8", "surrogateescape")).split()
+            if not self.git.last.returncode:
+                return said
+        return [self.git.line("hash-object", "--", r, check=False, timeout=FILTERS) or None
+                for r in rels]
 
     @staticmethod
     def _digest(path: str) -> str:
         if os.path.islink(path):
             return _sha(os.fsencode(os.readlink(path)))
-        h = hashlib.sha256()
         with open(path, "rb") as fh:
-            for part in iter(lambda: fh.read(1 << 20), b""):
-                h.update(part)
-        return h.hexdigest()
+            return hashlib.file_digest(fh, "sha256").hexdigest()
 
-    def _is_there(self, rel: str) -> bool:
-        """By its own name: where "main" and "Main" are one file, only one is there."""
-        parent, _s, name = rel.rpartition("/")
-        if parent not in self._names:
-            try:
-                self._names[parent] = set(os.listdir(self._path(parent) if parent else self.folder))
-            except OSError:
-                self._names[parent] = set()
-        return name in self._names[parent]
+    # -- replacing ----------------------------------------------------------------------------
+    def _replace(self, job: _Job, todo: "Iterable[str]", now: dict, own: "Iterable[str]") -> _Round:
+        """Each file of ``todo`` that still holds what it held gets what the merge made of it. If
+        one of ``own`` does not, nothing happens at all (``Changed``).
 
-    # -- replacing ---------------------------------------------------------------------------
-    def _replace(self, job: dict, todo: set, stamps: dict, no: dict, own) -> tuple:
-        """Each file of ``todo`` that is still what it was gets what the merge made of it. If one
-        of ``own`` is not, nothing at all happens (``Changed``).
-        ({file: why} that another program holds, [changed since], [whose new file is gone])
-
-        The project's own files first, in one go, then the others, a few at a time: the user
-        interface waits for this lock, and a first sync can bring thousands."""
-        held, moved, lost, big = {}, [], [], {}
-        files = {r: job["files"][r] for r in todo}
-        folds: dict = {}
+        The project's own files go in together, in one hold of the lock: that is a few. The
+        others in portions: a first sync can bring thousands."""
+        out, seen = _Round(), {r: (f.stamp, f.digest) for r, f in now.items()}
+        files = {r: job.files[r] for r in todo}
         for rel in files:
-            folds[_fold(rel)] = folds.get(_fold(rel), 0) + 1
-        for rel, (was, _new, *_ids) in files.items():       # what takes long, before the lock
             st = _stamp(self._path(rel))
-            if st and was not in (None, "?") and st[0] > READ_MAX and stamps.get(rel) != st \
-                    and not os.path.isdir(self._path(rel)):
-                big[rel] = (st, self._digest(self._path(rel)))
-        order = sorted(files, key=lambda r: (
-            r == "project.json", files[r][1] is not None, not r.startswith("layouts/"), r))
+            if st and st[0] > LARGE and seen.get(rel, (None,))[0] != st:
+                with suppress(OSError):
+                    seen[rel] = st, self._digest(self._path(rel))
+        same = Counter(map(fold, files))
+        # What is deleted goes first: a new file may need its place, or the place of its folder.
+        # And project.json last of the project's own: 1.4.x goes by the version in it.
+        order = sorted(files, key=lambda r: (r == PROJECT, files[r].new is not None, r))
         typed = [r for r in order if classify(r).name == TYPED]
         rest = [r for r in order if classify(r).name != TYPED]
-        while rest or typed:
-            with self.lock.hold("putting in what git brought"):
-                self._names = {}
-                end = time.monotonic() + HOLD
-                if any(self._now(r, files[r][0], stamps, big) not in files[r][:2]
-                       for r in typed if r in own):
-                    self._drop()
-                    raise Changed
-                while typed or rest and time.monotonic() < end:
-                    rel = (typed or rest).pop(0)
-                    self._one(rel, files[rel], stamps, big, held, moved, lost, no, folds)
+        edited = False
+        while typed or rest:
+            with self.lock.hold(_WHY):
+                self._there = Names(self.folder)
+                if edited := any(self._was_edited(r, files[r], seen) for r in typed if r in own):
+                    break
+                while typed:
+                    rel = typed.pop(0)
+                    self._one(job, rel, seen, same[fold(rel)] > 1, out)
+                end = None              # (the first one lists its folder, which can be a large one)
+                while rest and (end is None or time.monotonic() < end):
+                    rel = rest.pop(0)
+                    self._one(job, rel, seen, same[fold(rel)] > 1, out)
+                    end = end or time.monotonic() + HOLD
             if rest:
                 time.sleep(PAUSE)
-        return held, moved, lost
+        if edited:
+            self._drop()
+            raise Changed
+        return out
 
-    def _now(self, rel: str, was, stamps: dict, big: dict) -> "str | None":
-        """What the file holds: its digest, None, or "a folder"."""
-        path = self._path(rel)
-        if not self._is_there(rel):
-            return None
-        if os.path.isdir(path) and not os.path.islink(path):
-            return "a folder"
-        st = _stamp(path)
-        return was if stamps.get(rel) == st and st[0] > READ_MAX else \
-            big[rel][1] if rel in big and big[rel][0] == st else self._digest(path)
-
-    def _one(self, rel, row, stamps, big, held, moved, lost, no, folds) -> None:
-        was, new, before, after = row
-        path = self._path(rel)
-        self.probe(f"file {rel}")
+    def _was_edited(self, rel: str, file: File, seen: dict) -> bool:
         try:
-            now = self._now(rel, was, stamps, big)
-            waits = new is not None and os.path.lexists(self._new(rel))
-            if now == new:
-                if new is not None and before and after and before[0] != after[0]:
-                    self._mode(path, after[0])
-            elif new is not None and not waits and now != was:
-                pass                        # it is in, and was edited since
-            elif now != was:
-                moved.append(rel)
-            elif new is None:
-                gitnotes.deleted(self.folder, rel)
-                os.remove(path)
-                self._names[rel.rpartition("/")[0]].discard(rel.rpartition("/")[2])
-                self._empty_folders(rel)
-            elif now is None and os.path.lexists(path):   # main.json, and Main.json is there
-                if _fold(rel) in {_fold(h) for h in held}:
-                    held[rel] = f"{rel} waits for the other name"
-                else:
-                    no[rel] = ("twin", f"{rel}: this PC takes another file for the same name")
-            elif not waits:
-                lost.append(rel)
-            else:
-                parent, _s, name = rel.rpartition("/")
-                if parent and not os.path.isdir(os.path.join(self.folder, parent)):
-                    os.makedirs(os.path.join(self.folder, parent), exist_ok=True)
-                    self._names.clear()
-                    self._is_there(rel)
-                if parent and contained(self.folder, parent) is None:
-                    raise OSError(errno.ELOOP, "its folder is a link out of the project")
-                self._move_in(rel, folds[_fold(rel)] > 1)
-                self._names[parent].add(name)
-        except (NotADirectoryError, FileExistsError):       # a file is where its folder belongs
-            no[rel] = ("folder", f"{rel}: a file is in the way of its folder")
-        except PermissionError:
-            held[rel] = f"{rel} is open in another program"
-        except OSError as exc:
-            if new is not None and exc.errno in _NO_SUCH_NAME:
-                no[rel] = ("name", f"{rel}: this PC cannot have a file of that name")
-            else:
-                held[rel] = f"{rel}: {exc.strerror or exc}"
+            return self._now(rel, seen) not in (file.was, file.new)
+        except OSError:
+            return False                # (nobody can read it at the moment: held)
 
-    @staticmethod
-    def _mode(path: str, mode: str) -> None:
-        if os.name == "posix" and not os.path.islink(path):
-            now = os.stat(path).st_mode & 0o777
-            os.chmod(path, now | (now & 0o444) >> 2 if mode == "100755" else now & ~0o111)
+    def _now(self, rel: str, seen: dict) -> "str | None":
+        """What the file holds. A large one is not read for that: ``seen`` has what was found in
+        it shortly before, {file: (stamp, digest)}."""
+        path = self._path(rel)
+        if not self._there.has(rel):
+            return None
+        if _is_folder(path):
+            return FOLDER
+        st = _stamp(path)
+        if st is None or st[0] <= LARGE:
+            return self._digest(path)
+        if rel in seen and seen[rel][0] == st:
+            return seen[rel][1]
+        with open(path, "rb"):          # (raises if another program lets nobody read it)
+            return UNREAD
 
-    def _move_in(self, rel: str, careful: bool) -> None:
-        for _ in range(2 if careful else 0):    # (Linux gives a new "plan.md" the name of a
-            os.replace(self._new(rel), self._path(rel))     # "Plan.md" just deleted on NTFS)
-            self._names.clear()
-            if self._is_there(rel):
+    def _one(self, job: _Job, rel: str, seen: dict, twin: bool, out: _Round) -> None:
+        file = job.files[rel]
+        self.probe(f"file {rel}")
+        path, new = self._path(rel), self._new(rel)
+        folder = rel.rpartition("/")[0]
+        try:
+            if self._there.of(folder) is None:
+                if file.new is not None:
+                    job.no[rel] = "folder", f"{rel}: something else is in the place of its folder"
                 return
-            os.replace(self._path(rel), self._new(rel))
-        os.replace(self._new(rel), self._path(rel))
-        if careful:
-            self._names.clear()
-            self._is_there(rel)
+            now, ready = self._now(rel, seen), os.path.lexists(new)
+            if now == file.new or now == FOLDER and file.new is None:
+                if now and file.before and file.after and file.before[0] != file.after[0] \
+                        and not os.path.islink(path):       # only whether it may be run has changed
+                    self._set_mode(path, _may_run(stat.S_IMODE(os.stat(path).st_mode),
+                                                  file.after[0] == _RUN))
+            elif now != file.was:
+                if ready or file.new is None:
+                    out.moved.append(rel)
+                # (else it went in before the app was closed, and was edited since)
+            elif file.new is None:
+                if classify(rel).name == TYPED:
+                    gitnotes.deleted(self.folder, rel)
+                _although_read_only(path, lambda: os.remove(path))
+                self._there.gone(rel)
+                self._remove_empty(folder)
+            elif now is None and os.path.lexists(path):
+                if fold(rel) in map(fold, out.held):
+                    out.held[rel] = f"{rel} waits for the other name"
+                else:
+                    job.no[rel] = "twin", f"{rel}: this PC takes another file for the same name"
+            elif not ready:
+                out.lost.append(rel)
+            else:
+                self._move_in(rel, twin)
+        except PermissionError:
+            out.held[rel] = f"{rel} is open in another program"
+        except OSError as exc:
+            if exc.errno == errno.EXDEV and rel not in self._near:
+                out.far.append(rel)
+            elif file.new is not None and _no_such_name(exc, path):
+                job.no[rel] = "name", f"{rel}: this PC cannot have a file of that name"
+            else:
+                out.held[rel] = f"{rel}: {exc.strerror or exc}"
 
-    def _empty_folders(self, rel: str) -> None:
-        parent = os.path.dirname(rel)
-        while parent:
+    def _move_in(self, rel: str, twin: bool) -> None:
+        path, new = self._path(rel), self._near.get(rel) or self._new(rel)
+        if not os.path.isdir(os.path.dirname(path)):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            self._there = Names(self.folder)
+        _although_read_only(path, lambda: os.replace(new, path))
+        if self._near.pop(rel, None):
+            self._remove(self._new(rel))
+        self._there.new(rel)
+        if twin:
+            self._there = Names(self.folder)
+            if not self._there.has(rel):    # Linux gives a new "plan.md" on NTFS the name of the
+                os.replace(path, new)       # "Plan.md" that was deleted just now, but only once
+                os.replace(new, path)
+                self._there = Names(self.folder)
+
+    def _remove_empty(self, folder: str) -> None:
+        while folder:
             try:
-                os.rmdir(self._path(parent))
+                os.rmdir(self._path(folder))
             except OSError:
                 return
-            self._names.clear()
-            parent = os.path.dirname(parent)
+            self._there = Names(self.folder)
+            folder = folder.rpartition("/")[0]
 
-    # -- edited while the merge was made -----------------------------------------------------
-    def _once_more(self, job: dict, moved: list, no: dict, out: Report) -> dict:
-        """That edit is merged with what the merge says of the file. The commit stays what it
-        is, and the next one has the edit."""
-        self._quiet(moved)
-        files = dict(job["files"])
-        now = self._look(moved)
+    # -- what was edited while the merge was made ------------------------------------------------
+    def _once_more(self, job: _Job, moved: "Iterable[str]", out: Report) -> set:
+        """Such an edit is merged with what the merge says of the file. The commit stays what it
+        is; the edit is in the next one. The files that came with that: copies."""
+        self._wait_for_quiet(moved)
+        more, now = set(), self._look(moved)
         for rel in moved:
-            _was, new, before, after = files[rel]
-            digest = now[rel][0]
-            if digest == "a folder":
-                no[rel] = ("folder", f"{rel} is a folder here, and a file at the others")
+            file, (digest, _seen, sha) = job.files[rel], now[rel]
+            if digest == FOLDER:
+                job.no[rel] = "folder", f"{rel} is a folder here, and a file for the others"
                 continue
-            if digest == "?":               # it was written again just now
+            if digest in (CHANGED, UNREAD):         # written again just now
                 continue
-            if self._as_committed(before, now[rel]):
-                files[rel] = [digest, new, before, after]       # written again, as it was
+            if sha == (file.before and file.before[1]):
+                job.files[rel] = file._replace(was=digest)      # written again, as it was
                 continue
-            result, copy = digest, False    # what is here stays …
-            if digest is None:              # deleted here: what changed there comes
-                result = new if (before and before[1]) != (after and after[1]) else None
-            elif new is not None and new != digest:
-                got = self._merge_now(rel, before, out)
-                if got is None:
-                    copy = True             # … and the merge's goes to conflicts/
-                else:
-                    result = _sha(got)
+            new = digest                            # what is here stays …
+            if digest is None:                      # deleted here: what has changed there comes
+                new = file.new if (file.before and file.before[1]) != (file.after and file.after[1]) \
+                    else None
+            elif file.new is not None and file.new != digest:
+                got = self._merge_now(rel, file.before, out)
+                if got is not None:
+                    new = _sha(got)
                     self._write_ready(rel, got)
-            files[rel] = [digest, result, before, after]
-            if copy:
-                name = _copy_name(rel, new)
-                self._also(rel, name)
-                files[name] = [None, new, None, None]
-                out.copies.append((rel, name))
-            out.merged_again = sorted({*out.merged_again, rel})
-        job = {**job, "files": files, "report": {
-            "merged_again": out.merged_again, "copies": out.copies}}
-        fsync_dir(self.ready)
-        _atomic_write(self.journal, json.dumps(job).encode())   # before anything goes over a file
-        return job
+                else:                               # … and what the merge has goes to conflicts/
+                    name = self._copy(rel, file.new)
+                    job.files[name] = File(None, file.new, None, None)
+                    job.copies.append([rel, name])
+                    more.add(name)
+            job.files[rel] = file._replace(was=digest, new=new)
+            job.merged_again = sorted({*job.merged_again, rel})
+        _names_on_disk(self.ready)
+        _atomic_write(self.journal, job.written())      # before anything goes over a file
+        return more
 
-    def _quiet(self, rels) -> None:
-        """Until none of the files was written for a moment: a program that empties a file
-        first and then fills it must not be read in between. At most a second."""
+    def _wait_for_quiet(self, rels: "Iterable[str]") -> None:
+        """Until none of the files was written for a moment, but no longer than a second: a
+        program that empties a file first and fills it then must not be read in between."""
         for _ in range(20):
-            now = max((_stamp(self._path(r)) or (0, 0))[1] / 1e9 for r in rels)
-            if time.time() - now > QUIET or now > time.time() + 1:
+            last = max((st[1] / 1e9 for r in rels if (st := _stamp(self._path(r)))), default=0.0)
+            if not -1 < time.time() - last < QUIET:
                 return
             time.sleep(0.05)
 
-    def _merge_now(self, rel, before, out) -> "bytes | None":
-        """What is in the folder, merged with the merge's version; None: keep both."""
+    def _merge_now(self, rel: str, before, out: Report) -> "bytes | None":
+        """What is in the folder merged with the merge's version, or None: keep both."""
         kind, path, new = classify(rel).name, self._path(rel), self._new(rel)
         if kind not in (TYPED, DOCUMENT) or rel.startswith(gitmerge.COPIES + "/") \
-                or any(os.path.islink(p) or os.path.getsize(p) > READ_MAX for p in (path, new)) \
-                or before and (before[0] == "120000" or self.git.size(before[1]) > READ_MAX):
+                or any(os.path.islink(p) or os.path.getsize(p) > LARGE for p in (path, new)) \
+                or before and (before[0] == _LINK or self.git.size(before[1]) > LARGE):
             return None
         with open(path, "rb") as fh:
             mine = fh.read()
@@ -540,44 +680,57 @@ class GitPut:
 
     def _write_ready(self, rel: str, raw: bytes) -> None:
         new = self._new(rel)
-        mode = os.stat(new).st_mode & 0o777
         with open(new + "+", "wb") as fh:
             fh.write(raw)
-        os.chmod(new + "+", mode)
+        self._set_mode(new + "+", stat.S_IMODE(os.stat(new).st_mode))
         _on_disk(new + "+")
         os.replace(new + "+", new)
+        if near := self._near.pop(rel, None):
+            self._remove(near)
 
-    def _also(self, rel: str, name: str) -> None:
-        """The merge's version of ``rel`` under a second name, for conflicts/."""
-        self._clear(self._new(name))
+    def _copy(self, rel: str, digest: str) -> str:
+        """The merge's version of ``rel`` as a new file for conflicts/: its name there."""
+        name = _copy_name(rel, digest)
+        while os.path.lexists(self._path(name)) and self._digest(self._path(name)) != digest:
+            name += "~"
+        self._remove(self._new(name))
         try:
             os.link(self._new(rel), self._new(name), follow_symlinks=False)
         except (OSError, NotImplementedError):
             shutil.copy2(self._new(rel), self._new(name), follow_symlinks=False)
-            _on_disk(self._new(name))
+            if not os.path.islink(self._new(name)):
+                _on_disk(self._new(name))
+        return name
 
-    # -- the journal ---------------------------------------------------------------------------
-    def _open(self, job: dict) -> None:
-        """Never while the journal of a hub record is there (recordstate.py), nor the other way
-        round: each looks for the other's and puts its own in place under one hold of the
-        lock. So there is no state in which both wait."""
-        with open(self.journal + ".new", "wb") as fh:
-            fh.write(json.dumps(job).encode())
-        _on_disk(self.journal + ".new")
-        with self.lock.hold("putting in what git brought"):
-            if gitnotes.at_work(f"{self.folder}.taking"):
-                os.remove(self.journal + ".new")
-                raise Busy(errno.EBUSY, "a change from the hub is still going in")
-            os.replace(self.journal + ".new", self.journal)
-        fsync_dir(self.own)
+    # -- the journal ------------------------------------------------------------------------------
+    def _begin(self, job: _Job) -> None:
+        """Never while a hub record is going in, nor the other way round: each side looks for the
+        other's journal and puts its own in place in one hold of the lock. So never do both
+        begin, and wait for each other."""
+        ready = self.journal + ".new"
+        with open(ready, "wb") as fh:
+            fh.write(job.written())
+        _on_disk(ready)
+        with self.lock.hold(_WHY):
+            wait = gitnotes.at_work(f"{self.folder}.taking")
+            if not wait:
+                os.replace(ready, self.journal)
+        if wait:
+            os.remove(ready)
+            raise Busy(errno.EBUSY, "a change from the hub is still going in")
+        _names_on_disk(os.path.dirname(self.journal))
 
     def _drop(self) -> None:
-        self._clear(self.journal)
-        fsync_dir(self.own)
+        self._remove(self.journal)
+        _names_on_disk(os.path.dirname(self.journal))
+        for near in self._near.values():
+            with suppress(OSError):
+                self._remove(near)
+        self._near = {}
         shutil.rmtree(self.ready, ignore_errors=True)
 
 
-# --- small things ---------------------------------------------------------------------------
+# --- notes and names ---------------------------------------------------------------------------
 
 def write_behind(folder: str, notes: dict) -> None:
     path = gitnotes.path(folder, "behind.json")
@@ -586,85 +739,142 @@ def write_behind(folder: str, notes: dict) -> None:
         _atomic_write(path, json.dumps(notes).encode())
     elif os.path.exists(path):
         os.remove(path)
-    fsync_dir(os.path.dirname(path))
+    else:
+        return
+    _names_on_disk(os.path.dirname(path))
 
 
-#: every spelling of ``.git`` that some file system takes for it (git itself refuses them)
+#: git refuses names that Windows cannot have, or that lead into ``.git`` there. A colleague's odd
+#: name must not stop the merge, so that is switched off, and ``can_have`` looks instead.
+ANY_NAME = {"core.protectNTFS": "false", "core.protectHFS": "false"}
+#: every spelling of ``.git`` that some file system takes for it: "git~1", ".GIT. ", ".git::$DATA"
 _GIT = re.compile(r"(\.git|git~\d+)[ .]*(:.*)?", re.IGNORECASE)
-_UNSEEN = dict.fromkeys([*range(0x200c, 0x2010), *range(0x202a, 0x202f), *range(0x206a, 0x2070), 0xfeff])
-_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"{p}{n}" for p in ("COM", "LPT") for n in range(1, 10))}
+_UNSEEN = dict.fromkeys([*range(0x200c, 0x2010), *range(0x202a, 0x202f), *range(0x206a, 0x2070),
+                         0xfeff])
+_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+             *(f"{p}{n}" for p in ("COM", "LPT") for n in "123456789¹²³")}
 
 
-def can_have(rel: str) -> bool:
+def can_have(rel: str, windows: bool = os.name == "nt") -> bool:
     """Whether this PC can have a file of that name, as far as the name tells. One that leads
-    into ``.git`` nobody can."""
+    into ``.git`` no PC gets: it could set up programs for git to start."""
     parts = rel.split("/")
     if any(_GIT.fullmatch(q.translate(_UNSEEN)) for p in parts for q in p.split("\\")):
         return False
-    return os.name != "nt" or not any(
+    return not windows or not any(
         p.rstrip(" .") != p or set(p) & set('<>:"\\|?*') or any(c < " " for c in p)
         or p.partition(".")[0].rstrip().upper() in _RESERVED for p in parts)
 
 
-def _branch_file(folder: str) -> str:
+def _no_such_name(exc: OSError, path: str) -> bool:
+    """Whether the error says that this PC cannot have a file of that name. (Windows says "not
+    found" of a path that is too long for it.)"""
+    return exc.errno in (errno.EINVAL, errno.ENAMETOOLONG, errno.EILSEQ) \
+        or os.name == "nt" and exc.errno == errno.ENOENT and len(path) > 240
+
+
+def in_the_way(folder: str, rel: str) -> bool:
+    """Whether something else is where the folder ``rel`` of the project belongs: a file, or a
+    link. git does not go through links either."""
+    path = folder
+    for part in filter(None, rel.split("/")):
+        path = os.path.join(path, part)
+        if not os.path.lexists(path):
+            return False
+        if os.path.islink(path) or not os.path.isdir(path):
+            return True
+    return bool(rel) and contained(folder, rel) is None     # (Windows has more kinds of links)
+
+
+class Names:
+    """What is in the folders of a project, each listed once, when it is asked for."""
+
+    def __init__(self, folder: str):
+        self.folder = folder
+        self._listed: dict = {}
+
+    def of(self, folder: str) -> "set | None":
+        """The names in one folder of the project. None: it cannot be one (``in_the_way``)."""
+        if folder not in self._listed:
+            names: "set | None" = None
+            if not in_the_way(self.folder, folder):
+                try:
+                    names = set(os.listdir(os.path.join(self.folder, *folder.split("/"))))
+                except OSError:
+                    names = set()
+            self._listed[folder] = names
+        return self._listed[folder]
+
+    def has(self, rel: str) -> bool:
+        """Whether the file is there by its own name. Where "main" and "Main" are the same file,
+        both can be opened, but only one is there."""
+        folder, _s, name = rel.rpartition("/")
+        return name in (self.of(folder) or ())
+
+    def new(self, rel: str) -> None:
+        folder, _s, name = rel.rpartition("/")
+        (self.of(folder) or set()).add(name)
+
+    def gone(self, rel: str) -> None:
+        folder, _s, name = rel.rpartition("/")
+        (self.of(folder) or set()).discard(name)
+
+
+def _is_folder(path: str) -> bool:
+    return os.path.isdir(path) and not os.path.islink(path)
+
+
+def _all_folders(files: "Iterable[str]") -> set:
+    """The folders of these files, and those above them."""
+    out = {""}
+    for rel in files:
+        while (rel := rel.rpartition("/")[0]) and rel not in out:
+            out.add(rel)
+    return out
+
+
+def _although_read_only(path: str, do: "Callable[[], None]") -> None:
+    """Windows neither replaces nor deletes a file that is write-protected. git does, and so
+    do we: what a person means by it is not to change it by accident."""
     try:
-        with open(os.path.join(folder, ".git", "HEAD"), encoding="utf-8") as fh:
-            ref = fh.read().partition("ref: ")[2].strip()
-    except OSError:
-        return ""
-    return os.path.join(folder, ".git", *ref.split("/")) if ref else ""
+        do()
+    except PermissionError:
+        try:
+            mode = os.lstat(path).st_mode
+        except OSError:
+            mode = stat.S_IWRITE
+        if mode & stat.S_IWRITE or stat.S_ISLNK(mode):
+            raise
+        os.chmod(path, stat.S_IMODE(mode) | stat.S_IWRITE)
+        try:
+            do()
+        except OSError:
+            with suppress(OSError):
+                os.chmod(path, stat.S_IMODE(mode))
+            raise
 
 
-def _broken(path: str) -> bool:
-    """A file with the id of a commit that a power cut has left empty, or full of zeros."""
-    try:
-        with open(path, "rb") as fh:
-            raw = fh.read(100).strip()
-    except OSError:
-        return False
-    return not raw.startswith(b"ref: ") and not (len(raw) >= 40 and raw.isalnum())
+def _may_run(mode: int, yes: bool) -> int:
+    """Everybody who may read it may run it, or nobody."""
+    return mode | (mode & 0o444) >> 2 if yes else mode & ~0o111
 
 
-def flush_refs(folder: str) -> None:
-    """The branch and what was fetched. git before 2.36 does not flush them."""
-    branch = _branch_file(folder)
-    for path in (branch, branch.replace(os.path.join("refs", "heads"),
-                                        os.path.join("refs", "remotes", "origin"))):
-        if path and os.path.isfile(path):
-            _on_disk(path)
-            fsync_dir(os.path.dirname(path))
-    fsync_dir(os.path.join(folder, ".git"))
+def _copy_name(rel: str, digest: str) -> str:
+    """As ``gitmerge`` calls its copies; there the bench is named that the version is from, and
+    this one is from the merge."""
+    folder, _s, name = rel.removeprefix(gitmerge.COPIES + "/").rpartition("/")
+    stem, ext = os.path.splitext(gitmerge._COPY.sub("", name) or name)
+    tail = f" (merged {time.strftime('%Y-%m-%d', time.gmtime())} {digest[:8]}){ext}"
+    folder = f"{gitmerge.COPIES}/{folder}" if folder else gitmerge.COPIES
+    return f"{folder}/{gitmerge._short(stem, 150 - len(folder) - len(tail))}{tail}"
 
 
-def _said(err: bytes) -> str:
-    text = err.decode(errors="replace").strip()
-    if ".lock" in text and "File exists" in text:
-        return "another git program is working in this folder"
-    return next((x for x in text.splitlines() if x.startswith(("fatal:", "error:"))), text[:200])
-
-
-def _sha(raw: bytes) -> str:
-    return hashlib.sha256(raw).hexdigest()
-
-
-def fsync_dir(path: str) -> None:
-    if os.name != "posix":
-        return
-    try:
-        fd = os.open(path, os.O_RDONLY)
-    except (FileNotFoundError, NotADirectoryError):
-        return
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _fold(rel: str) -> str:
+def fold(rel: str) -> str:
     return unicodedata.normalize("NFC", rel).casefold()
 
 
 def _stamp(path: str) -> "tuple | None":
+    """(size, time, inode, time of the last change of name or mode), None: no file."""
     try:
         st = os.lstat(path)
     except (OSError, ValueError):
@@ -672,7 +882,38 @@ def _stamp(path: str) -> "tuple | None":
     return st.st_size, st.st_mtime_ns, st.st_ino, st.st_ctime_ns
 
 
-def _copy_name(rel: str, digest: str) -> str:
-    folder, _s, name = rel.removeprefix("conflicts/").rpartition("/")
-    stem, ext = os.path.splitext(gitmerge._COPY.sub("", name) or name)
-    return "/".join(filter(None, ("conflicts", folder, f"{stem[:150]} (merged {digest[:8]}){ext}")))
+def _sha(raw: bytes) -> str:
+    return hashlib.sha256(raw).hexdigest()
+
+
+# --- git's own files -----------------------------------------------------------------------------
+
+def _branch(folder: str) -> str:
+    """"refs/heads/main", or "" when no branch is checked out."""
+    try:
+        with open(os.path.join(folder, ".git", "HEAD"), encoding="utf-8") as fh:
+            return fh.read().partition("ref: ")[2].strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def _is_damaged(ref: str) -> bool:
+    """A file with the id of a commit that a power cut has left empty, or full of zeros."""
+    try:
+        with open(ref, "rb") as fh:
+            raw = fh.read(100).strip()
+    except OSError:
+        return False
+    return not raw.startswith(b"ref: ") and not (len(raw) >= 40 and raw.isalnum())
+
+
+def flush_refs(folder: str) -> None:
+    """The index, the branch, and what was fetched of it. (git before 2.36 does not do that.)"""
+    git, branch = os.path.join(folder, ".git"), _branch(folder)
+    for ref in ("index", branch, branch.replace("refs/heads/", "refs/remotes/origin/")):
+        path = os.path.join(git, *ref.split("/"))
+        if ref and os.path.isfile(path):
+            with suppress(PermissionError):         # (a virus scanner has it open)
+                _on_disk(path)
+            _names_on_disk(os.path.dirname(path))
+    _names_on_disk(git)
