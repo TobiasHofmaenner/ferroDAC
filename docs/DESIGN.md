@@ -1136,8 +1136,14 @@ interrupted merge.
   Files that arrived and were merged without a question are the normal case: the short line
   of an ordinary sync. The message of the merge commit lists everything, and History shows it
   below the title of the merge.
+- *It is one line,* since a status bar has no more. One copy is told in full, of several there is
+  one sentence with the first three files, and so with questions. What still does not fit can be
+  read under the mouse. The merge says whose version is in a copy, not the name of the PC: two
+  can have the same one. If *History* is closed before its pull ends, the window says it.
+  Another message can take its place, until the questions have a dialog of their own.
 - *A file that another program has open* does not stop anything (`behind.json`). It is tried
-  again after 5 and 15 seconds and then every minute, without a sync, and at the next start.
+  again after 5 and 15 seconds and then every minute, without a sync, and at the next start. If
+  the disk gives another reason than "refused", the user reads that one.
 - *Missing files that came back* have a button in the status bar until the user has said what he
   thinks of it: *Delete for everybody*, or *Keep them*.
 - *A procedure whose entry names another script* after a merge, or that a merge brings back, is
@@ -1213,16 +1219,25 @@ look just the same. So a commit asks who deleted it (`ProjectRepo._hold_back`):
 - *Marks.* Whoever deletes a project file in ferroDAC notes it first, one small file per name
   in `.git/ferrodac/deleted/` (`gitnotes.deleted`, before the deletion and in the same hold of
   the folder's lock). A mark goes when the file is there again, or when neither the last
-  commit nor the last hub record has it.
+  commit nor the last hub record has it. Not while a record is going in, or the hub has not
+  answered our own last one: until then nobody knows what the hub's record has.
 - *The rule* (`gitnotes.missing`). The project's own files (layouts, `project.json`, …) are
   only deleted in ferroDAC: without a mark they are missing. Everything else people also
-  delete with other programs, so it is deleted, unless a whole folder of the project with 5
-  files or more is gone, or more than half of all files. What is in the folder unchanged
-  under another name was moved. The numbers are constants at the top of `core/gitnotes.py`.
+  delete with other programs, so it is deleted, unless it looks like an accident:
+  - a whole folder of the project with 5 files or more is gone, and nothing has come into it.
+    (Whoever replaces the tables of last week by new ones has deleted the old ones.)
+  - 5 files or more, and more than half of all
+  - all of them, however few: only what ferroDAC itself writes is there. The hub puts
+    `project.json` and the layouts back within a moment, and then a folder that was wiped
+    looked like a project whose two notes somebody had deleted.
+
+  What is in the folder unchanged under another name was moved. The numbers are constants at
+  the top of `core/gitnotes.py`.
 - *What happens.* The commit keeps these files as the last one had them, they are noted in
   `.git/ferrodac/behind.json`, and the next sync puts them back and names them
   (`SyncResult.missing`). A mark that is made later ("delete it for everybody") ends that.
-  Without `project.json` there is no commit at all: the folder is not what it was.
+  Without `project.json` there is no commit at all: the folder is not what it was. It comes
+  back with the next start, or the next edit of the project's settings, and the chip says so.
 - *The first commit after the update* finds no marks, because no version made any. Then only
   a layout counts as missing, and only if the hub's last record has it and no edit of this
   bench is unsent: that edit may be the deletion.
@@ -1263,6 +1278,12 @@ nobody else has moved it; the journal goes. After a crash the same steps are don
   result by lines; where that does not work, and for any other file, the merge's version
   becomes a copy in `conflicts/`. (Not of a plot: the one made meanwhile is the later one.)
 - *No single file stops it.* What is held open is tried for a second and then noted.
+- *What git has in another form is no edit.* With `core.autocrlf` git gives a file that it has
+  with Windows line ends another id than the one it has, though it calls the file unchanged. So a
+  file is as it was if it has the id the merge was made from in either way. (The first version
+  took each such file for edited here, and the colleague's change of it was taken back.) And
+  where a PC cannot tell `notes.md` from `Notes.md`, a file that was renamed only so is still the
+  same file, under the name git knows, unless git knows both.
 - *The lock* is held for all of the project's own files at once (100 layouts of 170 KB: 80 ms
   on the test PC), for the others 20 ms at a time with a pause, or the user interface gets no
   turn; never while git runs or a file over 4 MB is read.
@@ -1275,6 +1296,11 @@ nobody else has moved it; the journal goes. After a crash the same steps are don
   committed while its journal is there.
 
 **What git's merge cannot do (2026-12-31, 1.5.0).** Known, and left as it is:
+- *Two files that differ only in upper and lower case.* A PC with Windows has only one of them,
+  and says so, until somebody who has both gives one another name. It can come to that by itself:
+  somebody renames a layout only so in the file manager and edits it at once. The hub's record
+  has the new name, git on that PC goes on with the old one, and then there are two layouts with
+  the same content.
 - *Going back to 1.4.6 while a file waits* because another program has it open or this PC cannot
   have its name (`behind.json`), or a `git commit` typed by hand then: neither knows that note, so
   the old version in the folder counts as the user's own edit, and the colleague's newer one is
@@ -4808,7 +4834,8 @@ it, and the next sync took it out for everybody.
   the header says "deleted", and with the next change the file is whole again.
 - **A save that failed is not forgotten:** the page goes on from a text that is not in the
   file. So Python keeps the base of the first one that failed, and the page tries again
-  after 5 s, and when it closes.
+  after 5 s, and when it closes. If another document was open in between, the page has read
+  the file anew, and that is the base.
 - **Closing waits for the page.** Closing a window, removing the panel or quitting within
   0.6 s of the last key lost that text. Now the view goes when the page has saved, after a
   second at most.

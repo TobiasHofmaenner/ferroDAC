@@ -526,16 +526,16 @@ has Push and Pull for when you want it at once.
 
 The status bar says so when there is a copy, and where it is. If a file is open in another
 program, for example a table in Excel, only this file waits: it follows within a minute after
-you close it. When a colleague has changed a procedure so that it runs another script, it is switched
+you close it. If a message is too long for the bar, rest the mouse on it to read all of it. When a colleague has changed a procedure so that it runs another script, it is switched
 off on your computer until you have looked at it and switch it on again.
 
 Delete a layout in ferroDAC, not in the file manager. In a project that you share, a layout or
 settings file that is just gone comes back with the next sync, because it was more likely lost
-than deleted. The same goes for your other files when a whole folder with five or more of them,
-or more than half of the project, is gone at once. The button **missing file put back…** in the
-status bar deletes them for everybody, if that is what you wanted. Single documents and data files
-you can delete with any program. If `project.json` itself is missing, nothing is synced until it
-is there again.
+than deleted. The same goes for your other files when many are gone at once: a whole folder with
+five or more of them, five or more that are over half of the project, or all there were. The
+button **missing file put back…** in the status bar deletes them for everybody, if that is what
+you wanted. Single documents and data files you can delete with any program. If `project.json`
+itself is missing, nothing is synced until it is there again: restart ferroDAC, and it is.
 
 A project's name, channels, bookmarks and layouts also come over the hub itself, within
 a moment. When you and a colleague change different things at the same time, both changes stay,
