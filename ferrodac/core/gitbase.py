@@ -26,10 +26,15 @@ A state's ``content`` is whatever the caller likes, None for no such file. What 
 
 from __future__ import annotations
 
+import functools
 import re
 from collections.abc import Callable, Hashable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Any
+
+from . import recordmerge as R
+from .sharedstate import classify, dump
+from .sharedstate.text import read
 
 #: Whether a commit that holds what record N says and nothing else says that, too:
 #: ``ferroDAC-Record: N exact``. A bench that was away gets only the newest record; from such
@@ -179,3 +184,78 @@ def _said(line: list, key: Callable[[Any], Hashable]) -> list:
         else:
             out.append([k, [s.content], s.at, s.has_base])
     return out
+
+
+# --- the project's own files ---------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Said:
+    """What a version of a file says, to compare it with others."""
+    facts: Any                  # what a person has put into it
+    items: dict                 # {path: the same of one item of a list}, a chart or a bookmark
+    everything: Any             # with the open questions; of project.json also what no record has
+
+
+class Typed:
+    """The base of a file that the library merges. ``raw``: the content of a state -> bytes."""
+
+    def __init__(self, raw: Callable[[Any], "bytes | None"]):
+        self.raw = raw
+        self.said = functools.cache(self._said)     # (a state that both had is read once)
+
+    def base(self, rel: str, lines: Lines, older: Any, ours: Any, theirs: Any) -> "bytes | None":
+        """``older``: the file in git's merge base; ``ours``, ``theirs``: as it is now."""
+        found = common(lines, lambda content: self.said(rel, content).facts)
+        if found is None:
+            was = self.raw(older)
+        elif found[0][0] is None:               # the last thing both had is: no such file
+            was = None
+        else:
+            was = self._one_of(rel, found)
+        if was is None or ours is None or theirs is None:
+            return was
+        return self._item_by_item(rel, was, lines, older, ours, theirs)
+
+    def _one_of(self, rel: str, found: tuple) -> bytes:
+        """Of versions of a file that say the same: the one for the base."""
+        # Not all have the same open questions (a hub record has none of project.json). One
+        # that both had with the same ones; if there is none, the base has none. The longest
+        # is a folder's own, not what a record says of it.
+        both = set.intersection(*({self.said(rel, c).everything for c in side} for side in found))
+        same = [c for side in found for c in side if self.said(rel, c).everything in both]
+        raw = max((self.raw(c) or b"" for c in same or [*found[0], *found[1]]),
+                  key=lambda raw: (len(raw), raw))
+        doc = read(raw)[0]
+        if same or doc is None or "_conflicts" not in doc:
+            return raw
+        return dump(classify(rel), {k: v for k, v in doc.items() if k != "_conflicts"})
+
+    def _item_by_item(self, rel: str, was: bytes, lines: Lines, older: Any, ours: Any,
+                      theirs: Any) -> bytes:
+        """The base ``was`` of a file, and in it the same question once more for each chart,
+        detector, processor, bookmark and channel that the two sides differ in. A side can have
+        had a chart that is still in the other one's last commit, and have deleted it since,
+        with no state of the whole file that both went through."""
+        now, other, base = (self.said(rel, c).items for c in (ours, theirs, was))
+        doc = None
+        for path in sorted(p for p in now.keys() | other.keys() if now.get(p) != other.get(p)):
+            found = common(lines, lambda c, p=path: self.said(rel, c).items.get(p))
+            content = found[0][-1] if found else older
+            items = {} if content is None else self.said(rel, content).items
+            if items.get(path) != base.get(path):
+                doc = doc or read(was)[0] or {}
+                R.put_item(doc, path, R.item(read(self.raw(content) or b"")[0], path))
+        return was if doc is None else dump(classify(rel), doc)
+
+    def _said(self, rel: str, content: Any) -> Said:
+        raw = self.raw(content)
+        if raw is None:                         # no plain file: the same only if it is the same
+            return Said(content, {}, content)
+        facts, asked = R.facts(rel, raw), R.questions(rel, raw)
+        everything = hash((frozenset(facts.items()), frozenset(asked.items())))
+        if rel == R.PROJECT:            # only what a record says of it, or a state from a record
+            rec = R.record_of({rel: raw}, {}, 0)        # and one from a commit never are the same
+            raw = R.documents(rec)[rel] if rec["id"] else raw
+        return Said(hash(frozenset(R.facts(rel, raw).items())),
+                    {path: hash(frozenset(said)) for path, said in R.items(rel, raw).items()},
+                    everything)

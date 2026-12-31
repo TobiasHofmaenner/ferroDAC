@@ -1,5 +1,5 @@
 """Random fleets on one hub project (tests/fleet): it ends, everybody has the same, and no edit
-is lost between benches of this version. Fixed seeds, no processes, about half a minute of one
+is lost between benches of this version. Fixed seeds, no processes, less than a minute of one
 core. Long hunts, and fleets with released versions: test_record_releases.py."""
 
 from __future__ import annotations
@@ -35,6 +35,26 @@ def test_no_edit_is_lost(name, seeds):
     assert total["sent"] < total["edits"] and total["most_after_end"] <= 4, T.line(name, rows)
 
 
+@pytest.mark.parametrize("line", [True, "exact"])
+def test_no_edit_is_lost_when_records_and_commits_cross(line):
+    """The project is open, and each edit goes out on both ways. The commits name the record
+    that is in them, and with the word "exact" (gitbase.SAY_EXACT) a bench also learns from
+    them the records that it was too late for."""
+    rows = three("git", range(10, 20), line=line)
+    total = T.total(rows)
+    assert not _lost(rows) and not total["differ"] and not total["endless"], T.why(rows)
+    # Without the word one that was away takes a chart for new that everybody has: seed 19.
+    assert total["twice"] <= (0 if line == "exact" else 2), T.why(rows)
+    assert total["edits"] > 400 and total["crashes"] and total["moved"], T.line("git", rows)
+
+
+def _lost(rows):
+    """A layout that was deleted in the moment before an app dies can come back: without a note
+    of the edit nobody can tell that from one that something else has taken away."""
+    return [op for r in rows for op in r["why"]["lost"]
+            if not (op[0][0] == "lay" and op[1].startswith("DEL"))]
+
+
 @pytest.mark.parametrize("name, more", [
     ("outages", {"hold": .2, "broken": 1, "crlf": True, "unknown": True,
                  "backup": (1, 60, .5), "slide": .2, "skew": 5.0}),
@@ -52,11 +72,7 @@ def test_no_edit_is_lost_when_the_power_goes_in_every_third_job(tmp_path):
     rows = [r for name in ("busy", "outages")
             for r in three(name, range(2), crash=.3, disk=tmp_path)]
     total = T.total(rows)
-    # A layout that was deleted in the moment before can come back: without a note of the edit
-    # nobody can tell that from one that something else has taken away.
-    lost = [op for r in rows for op in r["why"]["lost"]
-            if not (op[0][0] == "lay" and op[1].startswith("DEL"))]
-    assert not lost and not total["differ"] and not total["endless"], T.why(rows)
+    assert not _lost(rows) and not total["differ"] and not total["endless"], T.why(rows)
     assert total["crashes"] > 50
 
 

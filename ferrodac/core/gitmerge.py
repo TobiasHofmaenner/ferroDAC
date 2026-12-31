@@ -44,7 +44,7 @@ from . import gitbase
 from . import recordmerge as R
 from .gitobjects import Commit, Git, Refused, old, safe
 from .projects import is_readme_starter
-from .sharedstate import Change, Side, classify, dump, text3
+from .sharedstate import Change, Side, classify, text3
 from .sharedstate.files import (
     BYTES,
     CODE,
@@ -252,14 +252,6 @@ def _touched(commits: list, changes: Mapping) -> dict:
     return out
 
 
-@dataclass(frozen=True)
-class _Said:
-    """What a version of a typed file says, to compare it with others."""
-    facts: Any                  # what a person has put into it
-    items: dict                 # {path: the same of one item of a list}, a chart or a bookmark
-    everything: Any             # with the open questions; of project.json also what no record has
-
-
 class _Merge:
     """One merge of two commits that both have something the other one has not. ``out`` is
     the result as it grows, {path: entry}."""
@@ -273,7 +265,8 @@ class _Merge:
         self.out: dict = {}
         self.records = {n: files for n, _at, files in job.records}
         self.made = {n: at for n, at, _files in job.records}
-        self.said = functools.cache(self._said)     # (a state that both had is read once)
+        self.typed = gitbase.Typed(         # (an entry, or the file as a hub record has it)
+            lambda c: _content(self.git, c) if isinstance(c, tuple) else c)
 
     def _base_files(self) -> dict:
         """The files of git's merge base. There can be several, if somebody has pulled from
@@ -358,9 +351,8 @@ class _Merge:
         git, plan = self.git, self.plan
         base, ours, theirs = {}, {}, {}
         self.done = set()
-        differ = []
         for rel in (r for r, kind in self.kinds.items() if kind == TYPED):
-            _b, *entries = self._three(rel)
+            older, *entries = self._three(rel)
             raws = [_content(git, e) for e in entries]
             if any(e and raw is None for e, raw in zip(entries, raws, strict=True)):
                 continue                        # a link, or absurdly large
@@ -370,27 +362,17 @@ class _Merge:
                     files[rel] = raw
             was = raws[0]
             if entries[0] != entries[1]:
-                differ.append(rel)
-                was = self._typed_base(rel)
+                was = self.typed.base(rel, self._lines(rel), older, *entries)
                 if was is None and plan.first and None not in raws:
                     # Two histories that have nothing in common: the team's file stays whole,
                     # as if we had not touched it since the base, and ours is copied.
                     was = raws[0]
-                    if self.said(rel, entries[0]).facts != self.said(rel, entries[1]).facts:
+                    if len({self.typed.said(rel, e).facts for e in entries}) > 1:
                         self._copy(rel, entries[0], 0)
             if was is not None:
                 base[rel] = was
-        for rel in differ:                      # what an older version could not know has not
-            for i, mine, other in ((0, ours, theirs), (1, theirs, ours)):       # been deleted
-                side = self._side(i, rel)
-                if rel in mine and rel in base and other.get(rel) == base[rel] != mine[rel] \
-                        and side.changes and old(side.version):
-                    full = completed(rel, base[rel], mine[rel], side)
-                    if full is not None and _says_more(rel, mine[rel], full):
-                        mine[rel] = full
-                        plan.repaired.append(rel)
-        got = R.merge_trees(base, ours, theirs,
-                            lambda rel: (self._side(0, rel), self._side(1, rel)))
+        got, repaired = merge_typed(base, ours, theirs, self._side)
+        plan.repaired += repaired
         new = []
         for rel, raw in got.files.items():
             stored = [e for e in (self.ours.get(rel), self.theirs.get(rel))
@@ -405,46 +387,6 @@ class _Merge:
             ("_conflicts", c["field"]) in R.questions(rel, files[rel])
             for files in (ours, theirs) if rel in files)]
         plan.aside, plan.renamed = got.aside, got.renamed
-
-    def _typed_base(self, rel: str) -> "bytes | None":
-        lines = self._lines(rel)
-        found = gitbase.common(lines, lambda content: self.said(rel, content).facts)
-        if found is None:
-            was = _content(self.git, self.old.get(rel))
-        elif found[0][0] is None:               # the last thing both had is: no such file
-            was = None
-        else:
-            was = self._one_of(rel, found)
-        if was is None or rel not in self.ours or rel not in self.theirs:
-            return was
-        return self._item_by_item(rel, was, lines)
-
-    def _one_of(self, rel: str, found: tuple) -> bytes:
-        """Of versions of a file that say the same: the one for the base."""
-        # Not all have the same open questions (a hub record has none of project.json). One
-        # that both had with the same ones; if there is none, the base has none. The longest
-        # is a folder's own, not what a record says of it.
-        both = set.intersection(*({self.said(rel, c).everything for c in side} for side in found))
-        same = [c for side in found for c in side if self.said(rel, c).everything in both]
-        raw = max((self._raw(c) or b"" for c in same or [*found[0], *found[1]]),
-                  key=lambda raw: (len(raw), raw))
-        return raw if same else _without_questions(rel, raw)
-
-    def _item_by_item(self, rel: str, was: bytes, lines: gitbase.Lines) -> bytes:
-        """The base ``was`` of a file, and in it the same question once more for each chart,
-        detector, processor, bookmark and channel that the two sides differ in. A side can have
-        had a chart that is still in the other one's last commit, and have deleted it since,
-        with no state of the whole file that both went through."""
-        ours, theirs = (self.said(rel, files[rel]).items for files in (self.ours, self.theirs))
-        base, doc = self.said(rel, was).items, None
-        for path in sorted(p for p in ours.keys() | theirs.keys() if ours.get(p) != theirs.get(p)):
-            found = gitbase.common(lines, lambda c, p=path: self.said(rel, c).items.get(p))
-            content = found[0][-1] if found else self.old.get(rel)
-            items = {} if content is None else self.said(rel, content).items
-            if items.get(path) != base.get(path):
-                doc = doc or read(was)[0] or {}
-                R.put_item(doc, path, R.item(read(self._raw(content) or b"")[0], path))
-        return was if doc is None else dump(classify(rel), doc)
 
     def _lines(self, rel: str) -> gitbase.Lines:
         """What the file went through in both folders."""
@@ -472,23 +414,6 @@ class _Merge:
             contents += [now] * (n - len(contents))
             now = after
         return steps, contents + [now] * (len(steps) - len(contents))
-
-    def _raw(self, content: Any) -> "bytes | None":
-        """``content`` of a state: an entry, or the file as a hub record has it."""
-        return _content(self.git, content) if isinstance(content, tuple) else content
-
-    def _said(self, rel: str, content: Any) -> "_Said":
-        raw = self._raw(content)
-        if raw is None:
-            return _Said(content, {}, content)
-        facts, asked = R.facts(rel, raw), R.questions(rel, raw)
-        everything = hash((frozenset(facts.items()), frozenset(asked.items())))
-        if rel == R.PROJECT:            # only what a record says of it, or a state from a record
-            rec = R.record_of({rel: raw}, {}, 0)        # and one from a commit never are the same
-            raw = R.documents(rec)[rel] if rec["id"] else raw
-        return _Said(hash(frozenset(R.facts(rel, raw).items())),
-                     {p: hash(frozenset(said)) for p, said in R.items(rel, raw).items()},
-                     everything)
 
     def _side(self, i: int, rel: str) -> Side:
         """Who has changed a file on one side."""
@@ -656,6 +581,23 @@ class _Merge:
         self.plan.copies.append((rel, path, c.bench))
 
 
+def merge_typed(base: dict, ours: dict, theirs: dict, side: Callable[[int, str], Side]) -> tuple:
+    """(the library's merge of the project's own files, those that an older version had cut
+    short): what it did not write because it does not know it has not been deleted."""
+    ours, theirs, repaired = dict(ours), dict(theirs), []
+    for i, mine, other in ((0, ours, theirs), (1, theirs, ours)):
+        for rel in base.keys() & mine.keys():
+            if mine[rel] != base[rel] == other.get(rel):
+                who = side(i, rel)
+                full = completed(rel, base[rel], mine[rel], who) \
+                    if who.changes and old(who.version) else None
+                if full is not None and _says_more(rel, mine[rel], full):
+                    mine[rel] = full
+                    repaired.append(rel)
+    return R.merge_trees(base, ours, theirs, lambda rel: (side(0, rel), side(1, rel))), \
+        sorted(repaired)
+
+
 # --- a copy, and its name ----------------------------------------------------------------------
 
 def copy_name(rel: str, mark: str) -> str:
@@ -764,13 +706,6 @@ def _says_more(rel: str, was: bytes, now: bytes) -> bool:
     a, b = ({k: v for k, v in R.facts(rel, raw).items() if v not in ("{}", "[]", '""', "null")}
             for raw in (was, now))
     return a != b or R.questions(rel, was) != R.questions(rel, now)
-
-
-def _without_questions(rel: str, raw: bytes) -> bytes:
-    doc = read(raw)[0]
-    if doc is None or "_conflicts" not in doc:
-        return raw
-    return dump(classify(rel), {k: v for k, v in doc.items() if k != "_conflicts"})
 
 
 def travels(rel: str) -> bool:
