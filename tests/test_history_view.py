@@ -154,6 +154,43 @@ def test_pull_commits_pending_changes_first(qapp, tmp_path, git_isolated, sync_t
         dlg.deleteLater()
 
 
+def test_a_pull_says_what_has_become_of_a_file_and_the_history_too(
+        qapp, tmp_path, git_isolated, sync_tasks):
+    """Both have changed a table. Below the result stands what there is to know, also when a
+    part of it failed, and the list has it below the merge."""
+    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.ui.history_view import HistoryDialog
+    from ferrodac.ui.syncnews import news
+    bare = tmp_path / "remote.git"
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(bare)], check=True)
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    (a / "table.csv").write_text("1\n")
+    ra = ProjectRepo(str(a))
+    ra.set_remote(str(bare))
+    assert ra.sync().ok
+    ProjectRepo.clone(str(bare), str(b), allow_local=True)
+    (b / "table.csv").write_text("theirs\n")
+    assert ProjectRepo(str(b)).sync().ok
+    (a / "table.csv").write_text("mine\n")
+    dlg = HistoryDialog(ra, "P", None, on_pulled=lambda res: news(res, str(a)))
+    try:
+        dlg._pull()
+        [copy] = (a / "conflicts").iterdir()
+        ok, said = dlg._result.text().split("\n")
+        assert ok == "✔ Merged." and said.endswith(f"is in conflicts/{copy.name}.")
+        first = dlg._list.item(0).text().split("\n")
+        assert "Merge branch" in first[0] and any("table.csv" in line for line in first[1:])
+        assert not any("ferroDAC-Version" in line for line in first)
+        assert "\n" not in dlg._list.item(1).text()
+        dlg._pull()                                     # once
+        assert dlg._result.text() == "✔ Up to date."
+        assert _git(bare, "log", "-1", "--format=%s") == "Synced with hub"  # nothing was pushed
+        assert len(_git(bare, "log", "--format=%H").split()) == 2
+    finally:
+        dlg.deleteLater()
+
+
 def test_checkpoint_refused_mid_merge_says_why(qapp, tmp_path, git_isolated,
                                                monkeypatch, sync_tasks):
     from ferrodac.core.projectgit import ProjectRepo
@@ -212,7 +249,7 @@ def test_busy_git_lane_is_reported(qapp, tmp_path, monkeypatch):
 def test_dialog_routes_git_through_the_app_queue(qapp, tmp_path, monkeypatch):
     """Given the app's GitOpQueue, Push / Pull / Checkpoint queue on the project's repo
     (serialized with the app's own commits) instead of the 'project-git-sync' lane."""
-    from ferrodac.core.projectgit import ProjectRepo
+    from ferrodac.core.projectgit import ProjectRepo, SyncResult
     from ferrodac.ui import history_view, tasks
 
     def no_lane(*_a, **_k):
@@ -222,9 +259,9 @@ def test_dialog_routes_git_through_the_app_queue(qapp, tmp_path, monkeypatch):
                         staticmethod(lambda *a, **k: ("Mine", True)))
     did = []
     worker_repo = types.SimpleNamespace(
-        last_error=None, remote_url=lambda: "",
+        last_error=None, remote_url=lambda: "", did=SyncResult(True, "", pulled=["late.csv"]),
         push=lambda cred: (did.append("push") or (True, "Pushed.")),
-        pull=lambda cred, **kw: (did.append("pull") or (True, "Up to date.")),
+        pull=lambda cred, **kw: (did.append("pull") or SyncResult(True, "Up to date.")),
         commit=lambda msg, author=None: did.append(f"commit:{msg}") or "f" * 40)
     calls = []
 
@@ -233,15 +270,18 @@ def test_dialog_routes_git_through_the_app_queue(qapp, tmp_path, monkeypatch):
         on_done(fn(worker_repo))                     # the queue hands fn a repo
     git_ops = types.SimpleNamespace(run=run)
     repo = ProjectRepo(str(tmp_path / "p"))
-    dlg = history_view.HistoryDialog(repo, "P", None, git_ops=git_ops)
+    took = []
+    dlg = history_view.HistoryDialog(repo, "P", None, git_ops=git_ops, on_pulled=took.append)
     try:
         dlg._push()
-        assert dlg._result.text() == "✔ Pushed."
+        assert dlg._result.text() == "✔ Pushed." and not took
         dlg._pull()
         assert dlg._result.text() == "✔ Up to date."
         dlg._checkpoint()
         assert did == ["push", "pull", "commit:Mine"]
         assert calls == [repo.path] * 3
+        # the app hears what came: of a pull, and of a commit that has finished a merge
+        assert [res.pulled for res in took] == [[], ["late.csv"]]
     finally:
         dlg.deleteLater()
 
