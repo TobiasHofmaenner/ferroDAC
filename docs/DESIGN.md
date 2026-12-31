@@ -1149,8 +1149,9 @@ Nothing of that is needed any more, since git does not touch the folder:
   committed and the merge made anew, up to four times, and the fifth merges the edit into the
   result. An edited document is merged with the result by lines. Of any other file the user's
   stays and the merge's goes to `conflicts/`, but a plot that was made again meanwhile just
-  stays. 0 of 1,163 records written 0 to 20 ms after the start of a merge were lost, in any of
-  its phases (`window.py` of the study, Linux; Windows is not measured).
+  stays. None of 956 records was lost that were written 0 to 20 ms after a merge began to be
+  computed or put in (Linux; Windows is not measured). A program that does not know the lock can
+  still fall into the 0.2 ms between the last look at a file and its replacement.
 - *The lock* is held for the comparing and renaming, never while git or the network is at work.
   A worker that writes a record takes it (`hold`). The user interface never waits longer than
   50 ms for it (`brief`) and then writes anyway, which is found like any other edit. A second app
