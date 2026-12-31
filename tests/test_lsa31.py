@@ -12,6 +12,8 @@ import pytest
 
 pytest.importorskip("serial")
 
+from port_looks import others_kept_away  # noqa: E402
+
 import ferrodac.devices.lsa31 as mod  # noqa: E402
 from ferrodac.core.reading import STATUS_SENSOR_OFF, STATUS_UNDERRANGE, status_text  # noqa: E402
 from ferrodac.devices.lsa31 import (  # noqa: E402
@@ -807,4 +809,6 @@ def test_a_busy_port_is_not_cached_and_is_found_on_the_next_pass(fake, monkeypat
     assert LSA31Device.discover() == []
     assert LSA31Device._cache == {} and not is_claimed("/dev/ttyACM0")
     monkeypatch.setattr(mod.serial, "Serial", lambda *a, **k: fake)
+    assert not others_kept_away("/dev/ttyACM0")       # a busy port is no find
     assert [d.instance_id for d in LSA31Device.discover()] == ["lsa31:LSA31-000042"]
+    assert others_kept_away("/dev/ttyACM0")

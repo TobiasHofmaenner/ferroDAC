@@ -122,10 +122,11 @@ The driver opens a free port (claimed in the shared arbiter), listens, and close
 Other Lutron-built **four-channel** thermometers with this format (TM-947SD, Omega
 RDXL4SD, PCE-T390, REED SD-947) cannot be told apart from an SDL200 and are offered as one.
 
-**Other drivers.** The probing drivers still ask their questions on the meter's port once
-per start. Nothing reaches the meter, and none of them, nor the listening BPG400 driver,
-takes its stream for their own instrument (tested with simulated ports). A silent port is
-held 0.7 s longer per 30 s than before.
+**Other drivers.** Once the meter is found they leave its port alone (DESIGN §5.5). Before,
+while it is off, they ask their questions there as on any port: nothing reaches the meter,
+and none of them, nor the listening BPG400 driver, takes its stream for their own
+instrument (tested with simulated ports). A silent port is held 0.7 s longer per 30 s than
+without this driver.
 
 ## Hazards
 

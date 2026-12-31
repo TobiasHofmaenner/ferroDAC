@@ -1,7 +1,7 @@
 """Discovery latency (roadmap v1 item 6): the pass publishes after every driver, one
 serial-port enumeration serves the whole pass, Bluetooth ports are left out.
 
-Qt-free: ``_discovery_pass`` is the worker's loop body without the QThread; the
+Without the QThread: ``_discovery_pass`` is the worker's loop body; the
 drivers here are stand-ins whose discover() records calls and can take fake time.
 """
 
@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from ferrodac.core import serial_arbiter
-from ferrodac.core.manager import _SLOW_DISCOVER_S, _discovery_pass
+from ferrodac.core.manager import _SLOW_DISCOVER_S, DeviceManager, _discovery_pass
 from ferrodac.core.serial_arbiter import discovery_ports, port_scan
 
 
@@ -76,14 +76,30 @@ def test_previous_pass_devices_stay_listed_while_their_driver_is_still_probing()
     assert emitted[0] == ["sim:1", "tpg:COM3"]
 
 
-def test_unchanged_intermediate_results_are_not_re_emitted_but_the_final_one_is():
-    a = _driver("a", [_dev("a:1")])
-    b = _driver("b", [])
-    c = _driver("c", [])
-    previous, _, _ = _run([a, b, c])
-    _, emitted, _ = _run([a, b, c], previous)
-    # a: same ids as nothing emitted yet → emit; b: unchanged → skip; c: final → emit
-    assert emitted == [["a:1"], ["a:1"]]
+def test_a_removed_device_is_available_again_before_the_pass_is_over(qapp):
+    """Nothing changed in what the drivers find, yet the list is published after each: a
+    device removed during a pass (its Add had failed, the instrument was off) came back
+    with the pass's last list only, 28 s later when the others then looked at its port."""
+    seen = []
+
+    class _Step:
+        def __init__(self, do):
+            self.do = do
+
+        def discover(self):
+            seen.append("k:1" in mgr._available)
+            return self.do() or []
+
+    dev = _dev("k:1")
+    mgr = DeviceManager([], engine=None, registry=None)
+    mgr._active["k:1"] = dev
+    try:
+        _discovery_pass([_Step(lambda: [dev]), _Step(lambda: mgr._active.clear()),
+                         _Step(lambda: None)], {}, threading.Event(), mgr._merge_found,
+                        lambda drv: pytest.fail("discover() raised"))
+        assert seen == [False, False, True]        # the third driver may take its time
+    finally:
+        mgr.stop()
 
 
 def test_a_vanished_device_drops_out_once_its_driver_has_rescanned():

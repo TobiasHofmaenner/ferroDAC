@@ -47,6 +47,44 @@ arbitration.
   the port is probed again on the next pass; a connect that fails so is retried by the
   manager (DeviceManager._connect_and_stream).
 
+A connect goes first
+--------------------
+No new probe starts on a port somebody wants to connect to (``connect_wanted``):
+``claim`` counts as wanting it while it waits, the manager from a connect's first try to
+its last, the pauses between them included. The probe in flight is waited for, as it
+cannot be stopped. ``probe_claimed`` then says "no verdict", so the drivers that were kept
+away look on a later pass. Wanting a port keeps probes off, never another connect: two
+devices that want one port are served as before, whoever finds it free first. An active
+device whose link is lost wants its port as well, until it is connected again or removed,
+the port is gone or a minute is over (``BaseDevice._want_port``).
+
+A found port is left alone
+--------------------------
+Once a probe has recognised the instrument on a port for sure, the other drivers have
+nothing to find there; they used to look all the same, for up to 33 s, and the connect of
+the device just offered had to wait for them (2026-12-24: 23 s in the middle, 1 of 30
+failed). A driver says what is sure with ``probe_claimed(..., sure=...)``: only evidence
+that no other instrument gives. A guess (the Modbus module's: any slave may answer that
+read) keeps nobody away, else a wrong one would hide the real instrument. The sure find
+of ``who`` stands until
+
+* the port is gone, or its name belongs to another adapter (Windows gives COM5 to the
+  next one), as seen by the next port list,
+* a device claims the port to connect: whatever is there when it lets go, everybody who
+  has not looked yet may look,
+* ``who`` itself looks again and does not find it. That also happens on behalf of another
+  driver that wants to look, at most every ``FOUND_CHECK_S``: the cable may have been moved
+  to another instrument behind the same adapter, which no port list shows.
+
+The kept-away driver caches nothing (no verdict), so nothing is lost when the find ends.
+A driver that passes no ``sure`` (an extension's, which need not know any of this) looks
+at every free port, as always, and a find of its own keeps nobody away: an extension for
+an instrument ferroDAC knows too is offered next to ferroDAC's driver, and the user
+chooses. The same goes for an extension's subclass of one of ours, which passes the ``sure``
+it inherits: ours give a fixed name as ``who``, not ``cls.driver``, and one name never
+keeps itself away. Of two drivers that both pass ``sure``, the first in the order of the
+drivers is offered alone.
+
 The claim is advisory and process-wide: it serialises ferroDAC's own opens of a port.
 A port another program holds is seen only as a busy open.
 """
@@ -57,7 +95,8 @@ import contextlib
 import logging
 import threading
 import time
-from typing import Callable, Optional, TypeVar
+from dataclasses import dataclass
+from typing import Any, Callable, Iterator, Optional, TypeVar
 
 from .serial_connect import PortBusy, port_busy
 
@@ -73,6 +112,11 @@ PORTS_IN_USE: set = set()
 CLAIM_POLL_S = 0.05           # how often claim() looks again while a port is claimed
 CONNECT_CLAIM_WAIT_S = 3.0    # how long a connect waits for a probe in flight
 CLOSE_SETTLE_S = 0.1          # a closed port stays claimed this long before release
+# How long a sure find keeps the other drivers away before its own driver has to find the
+# instrument again. Below the 30 s after which the LSC, BPG 400 and SDL200 drivers look
+# again at a port, so that the longest they take to find an instrument that was swapped
+# onto it does not grow.
+FOUND_CHECK_S = 20.0
 
 
 def held_ports() -> set:
@@ -93,19 +137,42 @@ def try_claim(port: str) -> bool:
 
 def claim(port: str, timeout: float, *,
           should_stop: Optional[Callable[[], bool]] = None) -> bool:
-    """Claim ``port``, waiting up to ``timeout`` seconds while someone else holds it
-    (polled every ``CLAIM_POLL_S``). False when it stayed claimed, or when
-    ``should_stop()`` turned true while waiting."""
+    """Claim ``port`` for a device, waiting up to ``timeout`` seconds while someone else
+    holds it (polled every ``CLAIM_POLL_S``); no new probe starts there meanwhile. False
+    when it stayed claimed, or when ``should_stop()`` turned true while waiting. A sure
+    find on the port ends here: the device's own answer counts now."""
     deadline = time.monotonic() + max(0.0, timeout)
-    while True:
-        if try_claim(port):
-            return True
-        if should_stop is not None and should_stop():
-            return False
-        left = deadline - time.monotonic()
-        if left <= 0:
-            return False
-        time.sleep(min(CLAIM_POLL_S, left))
+    with connect_wanted(port):
+        while True:
+            if try_claim(port):
+                with SERIAL_LOCK:
+                    _found.pop(port, None)
+                return True
+            if should_stop is not None and should_stop():
+                return False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            time.sleep(min(CLAIM_POLL_S, left))
+
+
+_wanted: "dict[str, int]" = {}          # port -> how many connects want it (SERIAL_LOCK)
+
+
+@contextlib.contextmanager
+def connect_wanted(port: str) -> Iterator[None]:
+    """While the block runs somebody wants to connect to ``port``: no new probe starts
+    there. A block, so that it ends with the connect, however that ends. Any text will do
+    ("" for a device without a port)."""
+    with SERIAL_LOCK:
+        _wanted[port] = _wanted.get(port, 0) + 1
+    try:
+        yield
+    finally:
+        with SERIAL_LOCK:
+            _wanted[port] -= 1
+            if not _wanted[port]:
+                del _wanted[port]
 
 
 def release(port: str) -> None:
@@ -176,22 +243,71 @@ class PortClaim:
 _busy_noted: set = set()      # (who, port) a busy probe was logged for at INFO
 
 
-def probe_claimed(port: str, probe: Callable[[str], T], *,
-                  who: str = "") -> "tuple[bool, Optional[T]]":
+@dataclass
+class _Found:
+    """A sure find: the driver, how it finds the instrument again, and when it has to."""
+    who: str
+    probe: Callable[[str], Any]
+    sure: Callable[[Any], bool]
+    check_at: float
+
+
+_found: "dict[str, _Found]" = {}        # port -> the sure find there (under SERIAL_LOCK)
+
+
+def _left_alone(port: str, who: str) -> bool:
+    """True when another driver's sure find on ``port`` keeps ``who`` away; when that find
+    is ``FOUND_CHECK_S`` old its own driver looks again first (module docstring)."""
+    now = time.monotonic()
+    with SERIAL_LOCK:
+        found = _found.get(port)
+        if found is None or found.who == who:
+            return False
+        if now < found.check_at:
+            return True
+        found.check_at = now + FOUND_CHECK_S    # also when the port turns out to be busy
+    probe_claimed(port, found.probe, who=found.who, sure=found.sure)
+    with SERIAL_LOCK:
+        return port in _found
+
+
+def _note_find(port: str, who: str, probe, sure, result) -> None:
+    """Remember the sure find of ``who``, or end the one it does not find any more."""
+    with SERIAL_LOCK:
+        if sure(result):
+            _found[port] = _Found(who, probe, sure, time.monotonic() + FOUND_CHECK_S)
+        elif port in _found and _found[port].who == who:
+            del _found[port]
+            log.info("discovery: %s no longer answers as %s; the other drivers look again",
+                     port, who)
+
+
+def probe_claimed(port: str, probe: Callable[[str], T], *, who: str = "",
+                  sure: Optional[Callable[[T], bool]] = None) -> "tuple[bool, Optional[T]]":
     """Run ``probe(port)`` under a claim on ``port`` (the probe contract above).
 
     Returns ``(True, result)`` when the probe ran. Returns ``(False, None)`` when it
     did not get to a verdict: the port was claimed (a device connected or is
-    connecting, another driver is probing it), or the probe raised an exception that
+    connecting, another driver is probing it), somebody wants to connect to it, another
+    driver has found its instrument there for sure, or the probe raised an exception that
     ``port_busy`` recognises (another program holds the port, or Windows has not freed
     a handle yet). The caller then caches nothing and leaves the port for the next
     pass. Any other exception propagates. The claim is released in a finally, after
-    ``CLOSE_SETTLE_S`` when the probe may have opened the port."""
-    if not try_claim(port):
+    ``CLOSE_SETTLE_S`` when the probe may have opened the port.
+
+    ``sure(result)`` says whether the result is evidence no other instrument gives: the
+    other drivers then leave the port alone. Without ``sure`` the driver has no part in
+    that, neither its finds nor its looks ("A found port is left alone" above)."""
+    if sure is not None and _left_alone(port, who):
         return False, None
+    with SERIAL_LOCK:                           # one step: no connect gets in between
+        if port in _wanted or not try_claim(port):
+            return False, None
     settle = True
     try:
         result = probe(port)
+        if sure is not None:
+            _note_find(port, who, probe, sure, result)
     except Exception as exc:
         if not port_busy(exc):
             raise
@@ -233,12 +349,23 @@ def _is_bluetooth(port) -> bool:
     return "BTHENUM" in text or "BLUETOOTH" in text
 
 
+_adapters: dict = {}                    # port -> its adapter in the last list (SERIAL_LOCK)
+
+
 def _enumerate_ports() -> list:
     try:
         import serial.tools.list_ports as list_ports
     except ImportError:
         return []
-    return [p for p in list_ports.comports() if not _is_bluetooth(p)]
+    ports = [p for p in list_ports.comports() if not _is_bluetooth(p)]
+    now = {p.device: tuple(getattr(p, a, None) for a in ("hwid", "serial_number", "location"))
+           for p in ports}
+    with SERIAL_LOCK:                   # a sure find ends with its port, or its adapter
+        for port in [p for p in _found if now.get(p) != _adapters.get(p)]:
+            del _found[port]
+        _adapters.clear()
+        _adapters.update(now)
+    return ports
 
 
 @contextlib.contextmanager

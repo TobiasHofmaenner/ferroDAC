@@ -127,10 +127,9 @@ def posix_exclusive_kwargs() -> dict:
     TIOCEXCL), so a second opener that also asks for the lock (another ferroDAC, a
     pyserial tool with ``exclusive=True``) fails with "Could not exclusively lock port",
     while a plain ``cat`` / ``screen`` still opens the port. Empty off POSIX, where a
-    Windows serial port is exclusive anyway. The LSA3.1 asks for it this way (the LSC and
-    edwards_next set ``exclusive`` themselves); the TPG 256 A, QMS 200, Keithley 6221 and
-    Modbus drivers do not. Inside ferroDAC it is the serial arbiter's claims
-    (core.serial_arbiter) that keep two opens of one port apart, on every OS."""
+    Windows serial port is exclusive anyway. Every serial driver asks for it (the LSC and
+    edwards_next set ``exclusive`` themselves). Inside ferroDAC it is the serial arbiter's
+    claims (core.serial_arbiter) that keep two opens of one port apart, on every OS."""
     if sys.platform.startswith(("linux", "darwin")):
         return {"exclusive": True}
     return {}

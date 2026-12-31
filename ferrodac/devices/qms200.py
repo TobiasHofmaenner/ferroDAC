@@ -44,7 +44,8 @@ from ..core.base import BaseDevice
 from ..core.identity import usb_serial_is_own
 from ..core.serial_arbiter import (PORTS_IN_USE, SERIAL_LOCK, PortClaim, discovery_ports,
                                    probe_claimed)
-from ..core.serial_connect import TruncatedLine, port_busy, read_line
+from ..core.serial_connect import (TruncatedLine, port_busy, posix_exclusive_kwargs,
+                                   read_line)
 from ..core.reading import Reading
 from ..core.device import (
     Interface,
@@ -304,7 +305,8 @@ class _Link:
 def _open_serial(port: str, baud: int, timeout: float = 0.8):
     return serial.Serial(
         port, baud, bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
-        stopbits=serial.STOPBITS_ONE, timeout=timeout, write_timeout=timeout)
+        stopbits=serial.STOPBITS_ONE, timeout=timeout, write_timeout=timeout,
+        **posix_exclusive_kwargs())
 
 
 @dataclass
@@ -497,7 +499,9 @@ class QMS200Device(BaseDevice):
             to_probe = [p for p in present
                         if p not in cls._cache and p not in cls._active_ports]
         for p in to_probe:                      # slow work outside the lock, under a claim
-            ran, res = probe_claimed(p, probe_port, who=cls.driver)
+            # never sure: one digit is no name. And a sure find is looked at again and
+            # again, but this probe takes the analyzer over (CMO ,1: computer control)
+            ran, res = probe_claimed(p, probe_port, who=cls.driver, sure=lambda _res: False)
             if not ran:
                 continue                        # claimed or busy: no verdict, next pass
             if res is not None:
@@ -827,6 +831,8 @@ class QMS200Device(BaseDevice):
         self._port_claim.release()
 
     def _open_link(self) -> None:
+        if self._link is not None:              # already connected (check()): a second open of
+            self._link.close()                  # the port is refused, on Linux too
         self._link = _Link(_open_serial(self._port, self._baud), self._port, self._baud)
 
     def _reopen(self) -> bool:

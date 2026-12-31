@@ -11,6 +11,8 @@ import pytest
 
 pytest.importorskip("serial")
 
+from port_looks import others_kept_away  # noqa: E402
+
 import ferrodac.devices.lsc as mod  # noqa: E402
 from ferrodac.devices.lsc import (  # noqa: E402
     LSC,
@@ -1193,6 +1195,14 @@ def test_discover_holds_a_port_only_while_probing_and_skips_one_claimed_mid_swee
         release(late[0])
     LSCDevice.discover()
     assert [p for p, _ in seen] == [seen[0][0], late[0]]
+
+
+def test_an_lsc_is_found_for_sure(lsc_state, fake, monkeypatch):
+    """Its *IDN? names maker and model: no other driver has anything to find there."""
+    _ports(monkeypatch, "/dev/probe1")
+    (dev,) = LSCDevice.discover()
+    assert dev.describe().interface.params["port"] == "/dev/probe1"
+    assert others_kept_away("/dev/probe1")
 
 
 def test_the_cooldown_reprobe_skips_a_claimed_port(lsc_state, monkeypatch):

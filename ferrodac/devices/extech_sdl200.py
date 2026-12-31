@@ -466,7 +466,10 @@ class SDL200Device(BaseDevice):
         for port in due:
             # slow work outside the lock, under a claim re-checked at this moment: a
             # device that took the port meanwhile, or a probe of another driver, wins
-            ran, verdict = probe_claimed(port, listen, who=cls.driver)
+            # sure: only this meter sends its four channels, no fifth, in this format, and
+            # with no line towards it no other driver could learn more
+            ran, verdict = probe_claimed(port, listen, who="extech_sdl200",
+                                         sure=lambda v: v.info is not None)
             if not ran or verdict is None:
                 continue
             if verdict.info is not None:
