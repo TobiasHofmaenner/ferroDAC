@@ -365,7 +365,8 @@ class DocView(QWidget):
         #                                  name; the header says so until the next open)
         self._shown: dict = {}           # every doc this view showed (ordered, bounded):
         #                                  its path then, and where it is now
-        self._made_from: dict = {}       # path -> the base of the save of it that failed
+        self._made_from: dict = {}       # path -> the save of it that failed: its text, and
+        #                                  what that was made from
         self._loaded = False             # the page has (or gets) the open doc's text
         self._trouble = ""               # what is wrong with the open doc's file
         self._gave_way = ""              # the file's version went here: same lines changed
@@ -574,9 +575,10 @@ class DocView(QWidget):
         open doc or one this view showed before, with what came into the file since
         ``base`` (``docwrite.save_text``). Returns what the file holds now, None if it
         could not be saved: then the next save of this doc is made from the same base,
-        though the page goes on from the text that did not get there. For the open doc,
-        records our own mtime so the watcher doesn't treat our save as an external
-        change.
+        though the page goes on from the text that did not get there. (Unless it does not:
+        another document was open in between, and the page has read the file anew.) For the
+        open doc, records our own mtime so the watcher doesn't treat our save as an
+        external change.
 
         A failed save is reported to the log (rate-limited, per path) and shown in
         the header, which reads "⚠ <name> — NOT saved" until a save succeeds. A
@@ -585,7 +587,9 @@ class DocView(QWidget):
         the open doc unsaved. A failing post-save hook (``services.saved``) is
         reported; the save stands."""
         current = target == self._path
-        base, joined = self._made_from.pop(target, (base, joined))
+        failed, *before = self._made_from.pop(target, (None,))
+        if failed == base:
+            base, joined = before
         try:
             now, gave_way = save_text(target, base, text, joined)
             if gave_way:
@@ -607,7 +611,7 @@ class DocView(QWidget):
                     report(log, "post-save hook", key=target)
         except Exception:                        # noqa: BLE001 — reported + shown in the header
             report(log, "document save", key=target)
-            self._made_from[target] = base, joined
+            self._made_from[target] = text, base, joined
             if current:
                 self._save_failed = True
             else:                                # a late save of the doc shown before

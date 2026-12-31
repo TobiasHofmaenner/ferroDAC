@@ -395,6 +395,30 @@ def test_a_save_that_failed_is_made_up_for(page, monkeypatch, then):
     assert p.settled() and p.header == "run.md" and p.text == want
 
 
+def test_what_did_not_get_there_is_no_base_of_the_text_that_is_read_anew(page, tmp_path,
+                                                                         monkeypatch):
+    """After the failure somebody opens another document and comes back. The page has what the
+    file holds, with a line of Bob's; if that is deleted, it is gone, as it says."""
+    p, other = page(), tmp_path / "docs" / "other.md"
+    other.write_text("# other\n", encoding="utf-8")
+    p.type_at("leak found", " here")
+
+    def full(*_a, **_k):
+        raise OSError(28, "No space left on device")
+    with monkeypatch.context() as disk:
+        disk.setattr(docwrite, "write_text_atomic", full)
+        assert p.until(lambda: "NOT saved" in p.header)
+        p.dv.open(str(other))
+        assert p.until(lambda: p.text == "# other\n")
+    p.put(BASE.replace("done\n", "by Bob: 3e-6\ndone\n"))
+    p.dv.open(str(p.path))
+    assert p.until(lambda: "by Bob" in p.text)
+    p.js(f"window.__ferrodac.applyText({json.dumps(BASE)}, {json.dumps(str(p.path))}); return true")
+    assert p.until(lambda: p.disk == BASE) and p.settled()
+    p.pump(0.3)
+    assert p.disk == p.text == BASE and not _copies(tmp_path)
+
+
 def test_a_document_that_is_renamed_right_after_typing(page, tmp_path):
     p = page()
     p.type_at("leak found", " here")
