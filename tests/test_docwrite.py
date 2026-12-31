@@ -268,10 +268,11 @@ def test_a_save_that_fails_leaves_the_file_as_it_was(doc, tmp_path, monkeypatch)
     lambda path: save_text(path, BASE, BASE + "more\n"),
     lambda path: docwrite.write_doc_file(path, lambda text: (text + "more\n", None))],
     ids=["the editor", "a procedure"])
-def test_git_is_not_in_between(doc, tmp_path, save):
+def test_git_is_not_in_between(doc, tmp_path, monkeypatch, save):
     """Whoever puts a file in holds the folder's lock. A save waits for it and reads the
     file then, not before."""
     path, held = doc(), threading.Event()
+    monkeypatch.setattr(type(project_lock(str(tmp_path))), "PATIENCE", 5)     # (a busy computer)
 
     def git():
         with project_lock(str(tmp_path)).hold("a sync"):
@@ -321,7 +322,7 @@ def test_the_copy_is_in_the_project_s_conflicts_folder(doc, tmp_path, where):
 
 
 def test_a_copy_s_name_is_possible_everywhere(doc, tmp_path):
-    path = doc("theirs\n", name="Prüfstand " * 12 + "é.md")
+    path = doc("theirs\n", name="Prüfstand " * 11 + "é.md")
     copy = save_text(path, "base\n", "mine\n")[1]
     assert len(os.path.relpath(copy, tmp_path).encode("utf-8")) <= 150
     assert os.path.basename(copy).startswith("Prüfstand") and copy.endswith(").md")

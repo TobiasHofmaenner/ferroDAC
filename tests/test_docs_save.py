@@ -315,6 +315,7 @@ def test_closed_right_after_typing(page, qapp, how):
 
 def test_a_panel_that_is_removed_saves_first(page, qapp):
     from ferrodac.ui.panels import DocPanel
+    from qtpy.QtCore import QEvent
     p = page()
     panel = DocPanel()
     panel.resize(600, 400)
@@ -327,6 +328,7 @@ def test_a_panel_that_is_removed_saves_first(page, qapp):
     look.type_at("leak found", " here")
     panel.cleanup()
     panel.deleteLater()
+    qapp.sendPostedEvents(panel, QEvent.DeferredDelete)      # (it is gone at once)
     assert p.until(lambda: p.disk == BASE.replace("found", "found here")), p.disk
 
 
@@ -472,6 +474,16 @@ def test_the_session_and_what_git_brings(page):
     assert not _offered(a)
 
 
+def test_typed_at_the_moment_of_the_reload(page):
+    p = page()
+    _join(p, Room(p), True)
+    p.put(BASE + "by Bob\n")
+    assert p.until(lambda: _offered(p))
+    p.js("document.getElementById('reload').click();"
+         "window.__doc.cursor(0); window.__doc.type('typed'); return true")
+    assert p.until(lambda: p.text == p.disk == "typed" + BASE + "by Bob\n"), (p.text, p.disk)
+
+
 def test_who_leaves_the_session_sees_what_git_brought(page):
     p = page()
     _join(p, Room(p), True)
@@ -530,7 +542,9 @@ def test_the_changes_make_the_one_text_of_the_other(page):
     and nothing touched that is the same in both."""
     p = page("x\n")
     pairs, rnd = [], random.Random(3)
-    alphabet = ["", "", "a", "b", "leak 🙂", "leak 🙃", "a🙂", "line", "line 2", "Prüfstand"]
+    # (the second one begins like the first, the third one ends like it: half of it is the same)
+    faces = ["leak \U0001f642", "leak \U0001f643", "leak \U0001fa42"]
+    alphabet = ["", "", "a", "b", *faces, "a\U0001f642", "line", "line 2", "Prüfstand"]
     for _ in range(400):
         a = [rnd.choice(alphabet) for _ in range(rnd.randint(0, 12))]
         b = [x for x in a if rnd.random() < 0.8]

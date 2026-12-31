@@ -1,12 +1,10 @@
-"""In-app document view (slice 1: render-only).
+"""In-app document view: shows a document, edits it, alone or live with others.
 
-The **`.md` file is the source of truth**. This view never writes disk — it renders
-the file and re-renders whenever *anything* changes it (so editing the raw file in
-your own editor, e.g. Neovim, Just Works: the watcher notices the save). QtWebEngine
-hosts the bundled web renderer (``ferrodac/ui/web/dist``), built offline — no CDN.
-
-Later slices add in-app editing (CodeMirror), git history, and a live-collab overlay;
-all keep this same file-as-truth contract (the live layer materialises to the file).
+The **`.md` file is the source of truth**. The view follows whatever *anything* writes
+into it (so editing the raw file in your own editor, e.g. Neovim, Just Works: the
+watcher notices the save), and its own saves leave in it what came while somebody typed
+(``docwrite.save_text``). A live session lands in the file, too. QtWebEngine hosts the
+bundled web page (``ferrodac/ui/web/dist``), built offline — no CDN.
 """
 
 from __future__ import annotations
