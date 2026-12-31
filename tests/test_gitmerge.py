@@ -616,33 +616,6 @@ def test_a_record_that_both_have_taken_in_is_the_base(h, start):
     assert panels(m.files[MAIN]) == [ONE, ("chart-2", "B")] and not m.plan.asked
 
 
-def test_a_chart_that_we_had_and_deleted(h, start):
-    """B commits his new chart X before it is out as a record. A gets X by record 2, together
-    with somebody's Y, and deletes it. No state of the whole file was ever on both sides, but
-    one of X was."""
-    x, y = ("chart-x", "X"), ("chart-y", "Y")
-    known = record(1, ONE, TWO), record(2, ONE, TWO, x, y), record(3, ONE, TWO, y)
-    a, b = (h.commit({"docs/x.md": who.encode()}, start, by=who, record="1") for who in "AB")
-    b = h.commit({"docs/x.md": b"A", MAIN: layout(ONE, TWO, x)}, b, by="B", record="1")
-    a = h.commit({MAIN: known[2][2][MAIN]}, a, record="3")
-    m = h.both(a, b, records=known)
-    assert panels(m.files[MAIN]) == [ONE, TWO, y] and b"_conflicts" not in m.files[MAIN]
-
-
-def test_a_bookmark_that_we_had_and_deleted(h, start):
-    def marks(*names):
-        return {"favorites": {"windows": [{"name": n, "t0": 1.0, "t1": 2.0} for n in names]}}
-    known = (record(1, ONE, TWO, **marks("a")), record(2, ONE, TWO, **marks("a", "x", "y")),
-             record(3, ONE, TWO, **marks("a", "y")))
-    a, b = (h.commit({"project.json": project(**marks("a")), "docs/x.md": who.encode()}, start,
-                     by=who, record="1") for who in "AB")
-    b = h.commit({"docs/x.md": b"A", "project.json": project(**marks("a", "x"))}, b, by="B",
-                 record="1")
-    a = h.commit({"project.json": project(**marks("a", "y"))}, a, record="3")
-    got = json.loads(h.both(a, b, records=known).files["project.json"])["favorites"]["windows"]
-    assert [w["name"] for w in got] == ["a", "y"]
-
-
 def test_a_record_that_is_newer_than_gits_merge_base(h, start):
     """A took record 2 in before he merged B's first commit, B after it. So git's merge base is
     B's first commit, and record 2 is newer: both have had it."""

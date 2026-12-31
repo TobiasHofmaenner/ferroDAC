@@ -103,7 +103,7 @@ def merge_by_library(head, theirs, records, made: dict):
                 steps[i], [c.tree.get(rel) for c in lines[i]],
                 {n: files.get(rel) for n, files in records.items()}, made, taken[i])
                 for i in (0, 1)))
-            btree[rel] = _TYPED.base(rel, both, btree.get(rel), o, t)
+            btree[rel] = _TYPED.base(rel, both, btree.get(rel))
     apart = [[c for c in _of(a.mask & ~b.mask) if len(c.parents) < 2]
              for a, b in ((head, theirs), (theirs, head))]
     return merge_typed({r: raw for r, raw in btree.items() if raw is not None}, head.tree,

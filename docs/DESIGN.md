@@ -1086,11 +1086,14 @@ index and no branch changes until the result is complete. Then it is put in (bel
 - *The base* (`core/gitbase.py`). A merge needs to know what both had last, and git's answer is
   often too old, because every bench commits a hub record for itself. So the states of a file
   on both sides, commits and records (`ferroDAC-Record`, below), are laid side by side, and the
-  last one that both have had is the base; and once more for each chart, bookmark and channel
-  in which they differ. States that differ only in what nobody is asked about, the place of a
-  dock, a slider, a colour, say the same as questions go, but not as bases go: the base is the
-  one that both have had with all its values. The first version took the older one, and a
-  slider that one bench had moved went back to where it was for everybody.
+  last one that both have had is the base. States that differ only in what nobody is asked
+  about, the place of a dock, a slider, a colour, say the same as questions go, but not as
+  bases go: the base is the one that both have had with all its values. The first version took
+  the older one, and a slider that one bench had moved went back to where it was for everybody.
+  (It was also tried to ask the same question once more for each chart, bookmark and channel.
+  That was left out: it gained nothing that could be measured, 19 wrong of 4,496 edits with it
+  and 19 of 4,442 without, and a single chart says the same on two benches by chance much more
+  often than a whole file does.)
 - *It ends.* Two benches that merge the same two commits get the same files, but for the choice
   which version stays and which is the copy. And a merge that this bench made and nobody has
   got yet is made anew instead of being merged again, when somebody else's push was faster.

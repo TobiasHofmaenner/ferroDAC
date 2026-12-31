@@ -442,44 +442,6 @@ def is_item(path: tuple) -> bool:
     return bool(path) and bool(_NTH.match(str(path[-1])))
 
 
-def items(rel: str, raw: bytes) -> dict:
-    """``{path: all that a person put into it}`` of each chart, detector, processor, bookmark
-    and channel. The path is as in ``facts``."""
-    out: dict = {}
-    for path, text in facts(rel, raw).items():
-        n = next((n for n in range(1, len(path) + 1) if is_item(path[:n])), 0)
-        if n:
-            out.setdefault(path[:n], []).append((path[n:], text))
-    return out
-
-
-def item(doc: Any, path: tuple) -> Any:
-    """The item at such a path of a document; None: there is none."""
-    rows, n = _find(doc, path)
-    return None if n is None else rows[n]
-
-
-def put_item(doc: dict, path: tuple, new: Any) -> None:
-    """``new`` in place of the item at that path, or at the end of its list; None: without
-    that item. Where the document has no such list, nothing."""
-    rows, n = _find(doc, path)
-    if n is not None:
-        rows[n:n + 1] = [] if new is None else [new]
-    elif new is not None and isinstance(rows, list):
-        rows.append(new)
-
-
-def _find(doc: Any, path: tuple) -> tuple:
-    """(the list, the number of the item in it or None) of ``(..., "panels", "0 chart-3")``."""
-    nth, _s, name = str(path[-1]).partition(" ")
-    for key in path[:-1]:
-        doc = doc.get(key) if isinstance(doc, dict) else None
-    same = [n for n, x in enumerate(_list(doc))
-            if (str(x.get(next((k for k in ("id", "key", "name") if k in x), ""))
-                    if isinstance(x, dict) else x)) == name]
-    return doc, same[int(nth)] if len(same) > int(nth) else None
-
-
 @functools.lru_cache(maxsize=32)
 def _things(rel: str, raw: bytes) -> dict:
     """``facts``, and one entry more for each item of a list and for the file itself: the

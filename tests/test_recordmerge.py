@@ -514,26 +514,3 @@ def test_a_big_record_goes_on_the_wire_without_a_search_through_its_layouts(monk
         assert convert.project_from_proto(got).get("layouts", {}) == rec.get("layouts", {})
     with pytest.raises(UnicodeEncodeError):             # half a character is still refused
         convert.project_to_proto(record(layouts={"X": '"\ud800"'}))
-
-
-def test_the_items_of_a_file_are_told_apart_also_with_the_same_id():
-    """What a merge takes from an earlier state goes by these paths: two charts that two
-    benches numbered alike are two items."""
-    doc = json.loads(text("a", "b", "c"))
-    doc["layout"]["panels"][2]["id"] = "chart-1"
-    rows = ("layout", "panels")
-    paths = [(*rows, "0 chart-1"), (*rows, "0 chart-2"), (*rows, "1 chart-1")]
-    found = R.items(X, json.dumps(doc).encode())
-    assert set(found) == set(paths)
-    assert [R.item(doc, p)["title"] for p in paths] == ["a", "b", "c"]
-    assert found[paths[0]] != found[paths[2]]
-    assert R.item(doc, (*rows, "2 chart-1")) is None is R.item(doc, ("nothing", "0 chart-1"))
-
-    def after(path, new):
-        changed = json.loads(json.dumps(doc))
-        R.put_item(changed, path, new)
-        return [p["title"] for p in changed["layout"]["panels"]]
-    assert after(paths[2], {"title": "new"}) == ["a", "b", "new"]
-    assert after(paths[0], None) == ["b", "c"]
-    assert after((*rows, "0 chart-9"), {"title": "new"}) == ["a", "b", "c", "new"]
-    assert after((*rows, "0 chart-9"), None) == after(("nothing", "0 x"), {}) == ["a", "b", "c"]

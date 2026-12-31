@@ -362,7 +362,7 @@ class _Merge:
                     files[rel] = raw
             was = raws[0]
             if entries[0] != entries[1]:
-                was = self.typed.base(rel, self._lines(rel), older, *entries)
+                was = self.typed.base(rel, self._lines(rel), older)
                 if was is None and plan.first and None not in raws and rel != gitbase.COLOURS:
                     # Two histories that have nothing in common: the team's file stays whole,
                     # as if we had not touched it since the base, and ours is copied.

@@ -198,7 +198,6 @@ def _said(line: list, key: Callable[[Any], Hashable]) -> list:
 class Said:
     """What a version of a file says, to compare it with others."""
     facts: Any                  # what a person has put into it
-    items: dict                 # {path: the same of one item of a list}, a chart or a bookmark
     everything: Any             # with the open questions; of project.json also what no record has
     values: Any                 # and with what the app sets by itself
 
@@ -210,18 +209,14 @@ class Typed:
         self.raw = raw
         self.said = functools.cache(self._said)     # (a state that both had is read once)
 
-    def base(self, rel: str, lines: Lines, older: Any, ours: Any, theirs: Any) -> "bytes | None":
-        """``older``: the file in git's merge base; ``ours``, ``theirs``: as it is now."""
+    def base(self, rel: str, lines: Lines, older: Any) -> "bytes | None":
+        """``older``: the file in git's merge base."""
         found = common(lines, lambda content: self.said(rel, content).facts)
         if found is None:
-            was = self.raw(older)
-        elif found[0][0].content is None:       # the last thing both had is: no such file
-            was = None
-        else:
-            was = self._one_of(rel, Lines(*found, lines.limited))
-        if was is None or ours is None or theirs is None:
-            return was
-        return self._item_by_item(rel, was, lines, older, ours, theirs)
+            return self.raw(older)
+        if found[0][0].content is None:         # the last thing both had is: no such file
+            return None
+        return self._one_of(rel, Lines(*found, lines.limited))
 
     def _one_of(self, rel: str, lines: Lines) -> bytes:
         """Of versions of a file that say the same: the one for the base."""
@@ -243,35 +238,15 @@ class Typed:
         return max((self.raw(s.content) or b"" for s in (*ours, *theirs)),
                    key=lambda raw: (len(raw), raw))
 
-    def _item_by_item(self, rel: str, was: bytes, lines: Lines, older: Any, ours: Any,
-                      theirs: Any) -> bytes:
-        """The base ``was`` of a file, and in it the same question once more for each chart,
-        detector, processor, bookmark and channel that the two sides differ in. A side can have
-        had a chart that is still in the other one's last commit, and have deleted it since,
-        with no state of the whole file that both went through."""
-        now, other, base = (self.said(rel, c).items for c in (ours, theirs, was))
-        doc = None
-        for path in sorted(p for p in now.keys() | other.keys() if now.get(p) != other.get(p)):
-            found = common(lines, lambda c, p=path: self.said(rel, c).items.get(p))
-            content = found[0][0].content if found else older
-            items = {} if content is None else self.said(rel, content).items
-            if items.get(path) != base.get(path):
-                doc = doc or read(was)[0] or {}
-                raw = self._nearest(rel, Lines(*found, lines.limited)) if found else self.raw(older)
-                R.put_item(doc, path, R.item(read(raw or b"")[0], path))
-        return was if doc is None else dump(classify(rel), doc)
-
     def _said(self, rel: str, content: Any) -> Said:
         raw = self.raw(content)
         if raw is None:                         # no plain file: the same only if it is the same
-            return Said(content, {}, content, content)
+            return Said(content, content, content)
         facts, asked, values = R.facts(rel, raw), R.questions(rel, raw), hash(loose(read(raw)[0]))
         everything = hash((frozenset(facts.items()), frozenset(asked.items())))
         if rel == R.PROJECT:            # only what a record says of it, or a state from a record
             rec = R.record_of({rel: raw}, {}, 0)        # and one from a commit never are the same
             raw = R.documents(rec)[rel] if rec["id"] else raw
         if rel == COLOURS:                      # (nobody is asked about a colour, so none is a
-            return Said(values, {}, values, values)     # fact. And yet they are all there is)
-        return Said(hash(frozenset(R.facts(rel, raw).items())),
-                    {path: hash(frozenset(said)) for path, said in R.items(rel, raw).items()},
-                    everything, values)
+            return Said(values, values, values)     # fact. And yet they are all there is)
+        return Said(hash(frozenset(R.facts(rel, raw).items())), everything, values)
