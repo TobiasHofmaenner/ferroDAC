@@ -530,6 +530,24 @@ def test_the_first_edit_after_the_update_deletes_a_layout(qapp, pc, hub, monkeyp
     assert it.settled() and not os.path.exists(it.mgr.active.layout_path("Second"))
 
 
+@pytest.mark.parametrize("does", ["rename_layout", "delete_layout"])
+def test_a_layout_deleted_or_renamed_here_is_so_for_everybody(qapp, pc, hub, monkeypatch, does):
+    """In a folder where ferroDAC has noted a deletion before: one that is gone without being
+    noted would count as missing, stay in the record, and be back at the next start."""
+    from qtpy.QtWidgets import QInputDialog
+    monkeypatch.setattr(QInputDialog, "getText", lambda *a, **k: ("Third", True))
+    it = connected(qapp, hub, pc())
+    gitnotes.deleted(it.folder, "layouts/of long ago.json")
+    it.w._switch_project(PID)
+    it.w._navigator_edit(does, {"path": it.mgr.active.layout_path("Second")})
+    left = ["Main", "Third"] if does == "rename_layout" else ["Main"]
+    assert pump(qapp, lambda: sorted(hub.record(PID)["layouts"]) == left)
+    assert it.settled()
+    it.w.close()
+    it = connected(qapp, hub, pc())
+    assert sorted(hub.record(PID)["layouts"]) == it.mgr.hub_copy(PID).layouts() == left
+
+
 def test_an_edit_while_the_project_is_looked_at(qapp, pc, hub, monkeypatch):
     """The look may have read the files before it: they are looked at again."""
     gate = Gate(monkeypatch, ProjectRecords, "work")

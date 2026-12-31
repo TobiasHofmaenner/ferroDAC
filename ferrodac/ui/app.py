@@ -5204,6 +5204,7 @@ class MainWindow(QMainWindow):
         if not project_path or not rels:
             return []
         from ..core.media import MediaService
+        from ..core.projects import deleting
         referenced = set()
         for m in self.dashboard.markers.snapshot():
             pl = m.payload if isinstance(m.payload, dict) else {}
@@ -5220,6 +5221,7 @@ class MainWindow(QMainWindow):
             p = MediaService._contained(rel, project_path)
             if p is None or not os.path.abspath(p).startswith(media_root):
                 continue
+            deleting(project_path, p)
             try:
                 os.remove(p)
                 removed.append(rel)

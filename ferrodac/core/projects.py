@@ -23,6 +23,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 
+from . import gitnotes
 from .errors import report
 from .projectlock import project_lock
 from .reserved import ReservedProjectError, is_reserved_project_id, lab_refusal
@@ -72,6 +73,18 @@ def put_file(path: str, raw: bytes) -> bool:
         except OSError:
             pass
     return True
+
+
+def deleting(folder: str, *paths: str) -> None:
+    """To be called BEFORE ferroDAC deletes or renames files of the project in ``folder``:
+    ``paths``, a folder with all that is in it. Whoever deletes something for good says so
+    here. What is gone without it counts as missing (a virus scanner, a disk error), no commit
+    and no hub record tells the others that it was deleted, and it is put back."""
+    files: list = []
+    for path in paths:
+        files += [os.path.join(d, n) for d, _dirs, names in os.walk(path) for n in names] \
+            if os.path.isdir(path) else [path]
+    gitnotes.deleted(folder, *(os.path.relpath(f, folder).replace(os.sep, "/") for f in files))
 
 
 def read_json(path: str) -> dict:
@@ -369,6 +382,7 @@ class Project:
 
     def delete_layout(self, name: str) -> None:
         with project_lock(self.path).brief():
+            deleting(self.path, self.layout_path(name))
             try:
                 os.remove(self.layout_path(name))
             except OSError:
@@ -380,6 +394,7 @@ class Project:
         with project_lock(self.path).brief():
             if not new or os.path.exists(dst) or not os.path.exists(src):
                 return False
+            deleting(self.path, src)
             os.rename(src, dst)
         return True
 
@@ -552,6 +567,7 @@ class Project:
                 if names or len(doc) > 1:
                     put_file(self.source_names_path, json_bytes(doc, sort_keys=True))
                 elif os.path.exists(self.source_names_path):
+                    deleting(self.path, self.source_names_path)
                     os.remove(self.source_names_path)
         except OSError as exc:
             logging.getLogger("ferrodac").warning(
@@ -631,6 +647,7 @@ class Project:
         return dest
 
     def delete_doc(self, name: str) -> None:
+        deleting(self.path, os.path.join(self.docs_dir, name))
         try:
             os.remove(os.path.join(self.docs_dir, name))
         except OSError:
@@ -642,6 +659,7 @@ class Project:
         dst = os.path.join(self.docs_dir, new)
         if not new or os.path.exists(dst) or not os.path.exists(src):
             return False
+        deleting(self.path, src)
         os.rename(src, dst)
         return True
 
@@ -651,6 +669,7 @@ class Project:
         rd = os.path.abspath(self.reports_dir)
         ap = os.path.abspath(path)
         if ap.startswith(rd + os.sep) and os.path.isdir(ap):
+            deleting(self.path, ap)
             shutil.rmtree(ap, ignore_errors=True)
 
     # -- favourites: saved time-windows (bookmarks) — a nav aid, in the meta --
@@ -813,6 +832,7 @@ class Project:
         keep = {_safe(n) for n in wanted}
         for stale in self.layouts():
             if _safe(stale) not in keep:
+                deleting(self.path, self.layout_path(stale))    # (the hub's copy has no git)
                 try:
                     os.remove(self.layout_path(stale))
                 except OSError:
