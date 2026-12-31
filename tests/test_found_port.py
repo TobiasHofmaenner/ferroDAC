@@ -285,9 +285,9 @@ def test_a_find_ends_when_a_device_has_taken_the_port(bench):
                                   "modbus_temp", "qms200", "tpg256a"])
 def test_an_instrument_swapped_behind_the_same_adapter_is_found(then, bench, caplog):
     """No port list shows it. The find is checked at most every FOUND_CHECK_S when others
-    want to look, and ends when its own driver does not recognise it any more: later than
-    before by nothing for the drivers that look again after 30 s, and the others, which
-    used to have said no for good by now, find theirs at all."""
+    want to look, and ends when its own driver does not recognise it any more. The drivers
+    that look again after 30 s wait no longer than that, and the others, which used to have
+    said no for good by now, find theirs at all."""
     _found(bench, "keithley6221")
     bench.scan(60.0)
     bench.answers[PORT] = (then,)

@@ -110,7 +110,8 @@ CONNECT_CLAIM_WAIT_S = 3.0    # how long a connect waits for a probe in flight
 CLOSE_SETTLE_S = 0.1          # a closed port stays claimed this long before release
 # How long a sure find keeps the other drivers away before its own driver has to find the
 # instrument again. Below the 30 s after which the LSC, BPG 400 and SDL200 drivers look
-# again at a port, so none of them finds an instrument later for being kept away.
+# again at a port, so that the longest they take to find an instrument that was swapped
+# onto it does not grow.
 FOUND_CHECK_S = 20.0
 
 

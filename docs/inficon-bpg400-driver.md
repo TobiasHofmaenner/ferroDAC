@@ -78,8 +78,10 @@ The driver **listens and never transmits** during discovery and polling. For eac
 port (claimed in the shared arbiter for the probe, closed afterwards) it listens for 0.3 s
 for two valid frames of a known sensor type:
 
-- **gauge**: found. Identity is the USB adapter's serial number (plus `:if<n>` on a
-  non-zero interface of a multi-port adapter), else the port name. The BPG400 itself sends
+- **gauge**: found. The other drivers then leave the port alone, and while nobody has added
+  the gauge it is listened to again every 20 s (DESIGN §5.5). Identity is the USB adapter's
+  serial number (plus `:if<n>` on a non-zero interface of a multi-port adapter), else the
+  port name. The BPG400 itself sends
   no serial number, so a gauge moved to another adapter is a new device, and a different
   gauge on the same adapter keeps the old one's UUID.
 - **foreign**: other traffic, or frames of another sensor type. Not listened to again

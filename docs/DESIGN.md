@@ -329,6 +329,69 @@ rules follow (the lost bytes and the wrong port speed were both recorded on a re
 
 Details: [extech-sdl200-driver.md](extech-sdl200-driver.md).
 
+### 5.5 Finding serial instruments: a found port is left alone, a connect goes first (decided 2026-12-31)
+
+Discovery is one thread. Every two seconds it lists the serial ports and lets each driver
+look, one after the other in the order of their ids, at the ports it has no answer for yet;
+a look opens the port, asks (or listens), and closes it, all under a claim that the whole
+process shares (`core/serial_arbiter.py`, whose docstring is the contract). Nine drivers
+take 30 s to look at one silent port. Until 1.4.6 they did that also after one of them had
+recognised its instrument, and Add then met a look that had nothing to find: 23 s to wait
+in the middle for an instrument added when it appeared, 32.7 s at most, and one Add in
+thirty failed (simulated bench, 2026-12-24). Two rules end that:
+
+- **A port with a sure find is left alone** by the other drivers. Sure means evidence that
+  only this instrument gives:
+
+  | driver | sure | because |
+  |---|---|---|
+  | Edwards nEXT | yes | the pump names its type (`nEXT…`), on an Edwards USB bridge |
+  | Extech SDL200 | yes | its own message format, four channels and no fifth; with no line towards the meter no other driver could learn more |
+  | INFICON BPG400 | yes | two frames with a good checksum that name the sensor type |
+  | Keithley 6221, LSA3.1, LSC | yes | `*IDN?` names the model |
+  | TPG 256 A | yes | only a six-channel MaxiGauge acknowledges `TID` and names six gauges |
+  | Modbus temperature | **no** | any slave at address 1 answers the read of a register |
+  | QMS 200 | **no** | one digit is no name. And a sure find is looked at again now and then, but this look switches the analyzer to computer control |
+
+  For the two guesses everything stays as it was: the others look, and the real instrument
+  is offered next to a wrong guess.
+- **A connect goes first.** From its first try to its last, the manager's pauses between
+  them included, no new look starts on the port it wants. A look in flight cannot be
+  stopped, it is waited for: the slowest is the QMS 200's with 16 s at a silent port, the
+  tries of a connect last 32.75 s. So the Modbus module, whose find is a guess, can still
+  take 16 s to add. Wanting a port keeps looks away and never another connect: two devices
+  on one port compete as they always did. It ends with the connect, however that ends.
+
+**When a sure find ends.** Nobody may be kept away from an instrument that is no longer the
+one that was found:
+
+- The port is gone, or another adapter has its name (USB serial number, location and
+  hardware id are compared between two port lists).
+- A device takes the port. When it lets go, all may look, whatever is on the cable then.
+- Its own driver no longer recognises it. When another driver wants to look, the arbiter
+  asks the finder again first, at most every 20 s. That is how a cable moved to another
+  instrument behind the same adapter is noticed, which no port list shows. Before, only the
+  three drivers that look again after 30 s ever found theirs after such a swap; now those
+  that had not looked yet do as well. 20 s, so that the longest wait of the three does not
+  grow (simulated: 29 s, it was 32), though at a single moment it can be 20 s longer.
+
+**What stays.** The order of the drivers, so nothing appears later at the start. A driver's
+own memory of a port: one that said no looks again after 15 to 30 s or not at all, and the
+old find stays offered next to the new one while the adapter is plugged in. What a cable
+moved within the first half minute after plugging in leads to is found up to 33 s later than
+before: the looks that were under way then come after the check now.
+
+**Two drivers, one port.** Of two drivers that are both sure, the first in order is offered
+alone: each asks for its own instrument's name, no instrument gives two. A driver from an
+extension does not take part, since the published interface says nothing of being sure: it
+looks at every free port as always and keeps nobody away, and an instrument that both an
+extension and ferroDAC know is offered twice, the user chooses.
+
+All drivers now open their port exclusively on Linux too (TPG 256 A, QMS 200, Keithley 6221
+and Modbus did not): a second program gets an error instead of half of every answer. Not
+done: probing several ports at once, or one question for several drivers, which would
+shorten the 30 s of a silent port.
+
 ---
 
 ## 6. Data model

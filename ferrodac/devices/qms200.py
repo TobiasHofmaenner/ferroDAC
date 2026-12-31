@@ -790,9 +790,6 @@ class QMS200Device(BaseDevice):
     def _connect(self) -> None:
         if not HAVE_SERIAL:
             raise RuntimeError("pyserial not available")
-        if self._link is not None:              # already connected (check()): a second open of
-            self._link.close()                  # the port is refused, on Linux too
-            self._link = None
         # claim before opening (waits for a discovery probe in flight); kept while
         # connected, released if the connect fails
         self._port_claim.acquire(should_stop=lambda: self._stop_requested)
@@ -834,6 +831,8 @@ class QMS200Device(BaseDevice):
         self._port_claim.release()
 
     def _open_link(self) -> None:
+        if self._link is not None:              # already connected (check()): a second open of
+            self._link.close()                  # the port is refused, on Linux too
         self._link = _Link(_open_serial(self._port, self._baud), self._port, self._baud)
 
     def _reopen(self) -> bool:

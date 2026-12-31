@@ -61,8 +61,9 @@ Remaining for v1 (in suggested order):
    The discovery worker runs every driver in sequence and publishes only after the
    whole pass; six serial drivers each enumerate the COM ports every 2 s pass; on
    the first pass every port that is not a given driver's instrument costs that
-   driver its full probe (two baud rates × retries × a 0.6–1.5 s timeout, ~20 s per
-   unknown port over all drivers), and Windows' Bluetooth COM ports never answer
+   driver its full probe (two baud rates × retries × a 0.6–1.5 s timeout, 30 s per
+   unknown port over the nine drivers there are by now, measured on a simulated bench
+   2026-12-24), and Windows' Bluetooth COM ports never answer
    and can block for seconds on open. Plan: publish the cumulative list after each
    driver; one port enumeration per pass shared through the serial arbiter; skip
    Bluetooth ports; a timing line per driver per pass; then, if still slow,

@@ -113,7 +113,14 @@ is connected). The module docstring holds the full contract; in a driver:
   probing (a port a device claimed after your sweep began is skipped), runs the probe,
   keeps the claim `CLOSE_SETTLE_S` (0.1 s) after the probe closed the port, and releases
   it in a `finally`. `(False, None)` means "no verdict": cache nothing, the next pass tries
-  again.
+  again. You also get it while some device waits to connect to the port: it goes first.
+- **Inside ferroDAC, say what is sure.** Its own drivers also pass `sure=`, a function of
+  the probe's result: true when no other instrument gives that evidence (it named itself),
+  and the other drivers then leave the port alone (DESIGN §5.5). When in doubt it is not
+  sure: a wrong guess would hide the real instrument. The probe of a sure find is repeated
+  every 20 s, so it must not change anything at the instrument. In an extension leave
+  `sure` out: ferroDAC up to 1.4.6 does not know it, and without it your driver looks at
+  every free port as always.
 - **Probe closes the port** — `discover` must not hold it open.
 - **A busy port is not a verdict.** In `probe_port`, an open that fails with
   `serial_connect.port_busy(exc)` (Windows "Access is denied" in any language, POSIX
